@@ -1,0 +1,84 @@
+# ADR-0016: Local address, and how a client finds the engine and its key
+
+- **Status:** Accepted
+- **Date:** 2026-12-03
+- **Amended:** 2026-12-05, names of the key variable and the settings file settled ([ADR-0018](0018-product-name.md))
+
+## Context
+
+Agents reach the server over HTTP on the loopback address, and every request carries a key ([ADR-0010](0010-process-architecture.md), [ADR-0005](0005-agent-keys.md)). The engine is a plain program kept running by Homebrew ([ADR-0015](0015-packaging-and-running.md)). This record settles the address and port, how a client learns them, how a key reaches a client, and what happens when the command-line tool and the running server are different versions.
+
+The following was checked on 2026-12-03.
+
+- **Local servers listen on the loopback address.** Ollama "binds 127.0.0.1 port 11434 by default", and Syncthing's default is 127.0.0.1:8384. The MCP specification says that local servers "SHOULD bind only to localhost (127.0.0.1)".
+- **Port ranges.** RFC 6335 reserves ports 49152 to 65535 for temporary use. Linux hands out ports 32768 to 60999 by default, and the development Mac hands out 49152 to 65535. Port 12507 lies in a block the official registry lists as unassigned, 12346 to 12545, and has no known unofficial use.
+- **`localhost` is not one address.** On the development Mac it resolves to both 127.0.0.1 and the IPv6 loopback address.
+- **A port that moves breaks stored addresses.** Vite, a development server, "will automatically try the next available port", and a person reads the new address from the screen. An agent's settings hold a fixed address.
+- **Agent clients take a key from an environment variable.** Claude Code expands `${VAR}` in the `headers` of an MCP server entry. OpenAI Codex has a `bearer_token_env_var` setting. GitHub's command-line tool reads its token from an environment variable, which "takes precedence over previously stored credentials".
+- **A secret on the command line is recorded.** Docker's documentation says that passing a password through standard input "prevents the password from ending up in the shell's history, or log-files".
+- **A Homebrew service does not see the owner's shell variables.** Its environment comes from the formula, as Ollama's formula shows, and from a file Homebrew keeps for that one service, `~/.homebrew/services/<formula>.env`.
+- **Some agents block local addresses.** OpenAI Codex states that "By default, the agent runs with network access turned off", and that its default setting "blocks loopback, link-local, and private destinations". Claude Code's sandbox is off by default; when it is on, on Linux "A direct connection to `localhost` or `127.0.0.1` doesn't reach servers on the host".
+- **An agent in a container has its own loopback address.** Claude Code's documentation says that in a development container commands "execute inside it rather than on the host machine".
+- **HTTP libraries use a proxy unless told otherwise.** The reqwest documentation says "System proxies are enabled by default". Go's standard library makes an exception: when the host is "localhost" or a loopback address, no proxy is used.
+- **Any program can listen on a free port.** On the development Mac an ordinary program was able to listen on port 12507.
+- **Homebrew does not restart a service on upgrade.** It prints "To restart ... after an upgrade". After every upgrade the new command-line tool therefore meets the old server until the owner restarts it.
+- **Others warn or refuse on a version difference.** Tailscale prints "Warning: client version ... != tailscaled server version", and Ollama prints a similar warning; both keep old and new versions compatible. Docker refuses a client it knows it cannot serve: "client version ... is too new".
+
+The following was checked on 2026-12-05, for the names of the key variable and the settings file.
+
+- **Tools name the key variable after the product, followed by `_API_KEY`.** Ollama's documentation says `export OLLAMA_API_KEY`, and the Anthropic and OpenAI libraries read `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. GitHub's command-line tool reads `GH_TOKEN`.
+- **Settings files are JSON or TOML.** Docker's daemon reads `daemon.json`, and Claude Code reads `settings.json`. uv reads `uv.toml`, and Poetry reads `config.toml`. The engine already includes a JSON reader ([ADR-0014](0014-standard-building-blocks.md)); TOML would add a parser package.
+
+## Decision
+
+### Address
+
+1. **The server listens on 127.0.0.1 only.** Version 1 has no setting that changes the address.
+2. **The port is 12507.**
+3. **If the port is taken, the server stops with a clear error.** It never chooses another port.
+4. **One setting changes the port number.** It is kept in `settings.json`, a small file in the data folder ([ADR-0017](0017-data-folder-backups-and-upgrades.md)). The server and the command-line tool both read it. The file never holds a key.
+5. **Documentation and examples write `127.0.0.1`, never `localhost`.**
+
+### Finding the engine and its key
+
+6. **The address is built into the command-line tool.** With the default port, a client needs no setup to find the server.
+7. **A key reaches a client through one environment variable.** Its name is `BAGANG_API_KEY`. An MCP client sends the key in the request's authorization header, taken from the same variable where the client supports it.
+8. **Each key is set in that agent's own settings.** It is not placed in the owner's shell profile, which every program started from a terminal reads.
+9. **The command-line tool has no option that takes a key, and no shared file holds one.**
+10. **A request without a key is refused with a clear error.** The command-line tool never falls back to the owner channel.
+11. **Owner-only commands need no key, and every other command does.** The owner makes a key for their own use, in the same way as for an agent.
+12. **The command-line tool connects to the server directly.** It never uses a proxy for this connection.
+
+### Versions
+
+13. **The command-line tool and the server must be the same version.** Each request states the tool's version. When the two differ, the request is refused with an error that names both versions and the command that restarts the server. The same holds on the owner channel. Agents that connect through MCP do not use the tool and are not affected.
+
+## Alternatives considered
+
+- **A setting for the listening address.** Its only use in version 1 would be to expose the server to the network, which the remote interface will do with its own protections.
+- **A port chosen at each start, or the next free port.** The address stored in each agent's settings would stop working without explanation.
+- **A port from the range systems hand out.** Another program could be given it by chance before the server starts.
+- **The port setting in an environment variable.** A variable set in the owner's shell does not reach a server started by Homebrew. Homebrew's own file for a service's variables reaches the server but not the command-line tool, and it does not exist after a plain download.
+- **`BAGANG_KEY` or `BAGANG_TOKEN` as the variable's name.** Both are shorter. The `_API_KEY` form is the one that the tools agents already use have in common, and these records call the secret a key.
+- **A TOML settings file.** It is common among tools written in Rust and allows comments. It would add a parser package to hold one number.
+- **A key as a command-line option.** It would be saved in the shell's history and shown in the list of running programs.
+- **A key in a settings file that every client reads.** Every agent would use the same key, and the journal could no longer tell agents apart.
+- **The owner channel as the fallback when no key is given.** Any agent with a terminal would then receive the owner's power by leaving its key out.
+- **A warning when versions differ.** Enough for tools that promise compatibility between versions. The interface between the tool and the server is internal and promises none ([ADR-0010](0010-process-architecture.md)), so a mismatched request could write wrong data, and an agent can ignore a warning.
+- **Negotiating a common version, as Docker does.** It needs a compatibility promise and the code to keep it.
+- **Encrypting the local connection so that the server proves its identity.** A certificate would have to be created, stored, and trusted on each machine, against a program that already runs on the owner's machine.
+
+## Consequences
+
+- An agent whose commands run in a sandbox may be unable to reach the server until its settings allow the local address. The documentation gives the setting for each supported agent, and each supported agent is tested from start to finish.
+- An agent that runs inside a container or a virtual machine cannot reach the server in version 1. Reaching it belongs to the remote interface.
+- The connection is plain HTTP on the loopback address, so nothing proves which program answers on port 12507. If the server is stopped, another program on the machine could take the port and receive a key. Such a program already runs on the owner's machine, which is the limit recorded in ADR-0010, and the server refuses to start while the port is taken.
+- A key in an environment variable can be read by other programs running under the owner's account. That is the same limit.
+- After each upgrade every command fails until the owner restarts the server. The error states the command.
+- The owner holds a key of their own for everyday commands.
+- The settings file allows no comments.
+
+## Open items
+
+- For each supported agent: whether its sandbox lets a command reach the server, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and one chat application.
+- Which address a sandboxed client must use where a sandbox treats `localhost` and `127.0.0.1` differently.

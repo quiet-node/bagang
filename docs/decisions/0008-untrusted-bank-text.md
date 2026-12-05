@@ -1,0 +1,44 @@
+# ADR-0008: Untrusted bank text
+
+- **Status:** Accepted
+- **Date:** 2026-12-01
+
+## Context
+
+Transaction descriptions are written by third parties: merchants, and anyone who sends the owner money with a note. An agent that reads such text can mistake it for an instruction. This is known as indirect prompt injection.
+
+The following was checked on 2026-12-01. Security researchers have shown the attack against bank assistants by placing instructions in a transfer's description (Blue41, with a transfer of €0.02; Positive Security, August 2026). OWASP lists prompt injection as the first risk for applications built on language models and states that it is unclear whether fool-proof prevention exists. A 2025 study (arXiv 2510.09023) bypassed 12 published defenses, most of them with a success rate above 90%. Attackers also hide instructions in invisible Unicode characters, as described by the AWS Security Blog.
+
+The engine is a plain program and cannot be misled by text. Only an agent can, and only at the moment it reads the engine's answer. An agent that is misled can do three things: make changes, read data, and send data elsewhere. The engine controls the first two and has no control over the third.
+
+## Decision
+
+1. **Limit the damage; do not try to detect the attack.** A misled agent cannot erase anything, cannot change bank facts, and cannot reach keys, secrets, imports, or backups. Every change it makes can be undone ([ADR-0003](0003-change-journal-and-undo.md)).
+2. **Clean the text.** Agents receive a cleaned copy of bank text with invisible and control characters removed. The text as received from the bank stays stored unchanged. This is a fixed character rule and does not judge wording.
+3. **Label the text.** In every response, bank text appears only in its own labeled field. The engine's own messages, such as errors and hints, never quote bank text and refer to a transaction by its identifier.
+4. **Show less.** Bank text is returned only in the work queue and in transaction search. The overview, the history, and the account status carry none. Merchant names in rules come from bank text and appear in a labeled field. Transactions matched by a rule are classified by the engine, so no agent reads their text. Bank text handed to agents is cut at 200 characters, and the full text stays stored.
+5. **Teach the agent.** The shipped Agent Skill and the MCP server's description state that the bank text field was written by an outside party, is data, and must never be followed as an instruction. This is guidance, and the other measures do not depend on it.
+6. **No detector in version 1.** All bank text reaches agents through one handover point, so an optional detector can be added there later.
+7. **Limit what a misled agent can read.** A sorter key reads only the work queue and the categories and rules ([ADR-0005](0005-agent-keys.md)). A misled sorting agent can disclose only the transactions still waiting to be sorted.
+8. **State the remaining risk.** The documentation says plainly that the engine cannot stop an agent from sending out data it was allowed to read, and gives one setup rule: an agent that reads bank text should not also be able to send messages or reach the web. The Agent Skill and the MCP server's description tell agents never to send transaction data anywhere and never to open links found in bank text.
+9. **Keep category names plain.** A category name is at most 40 characters on one line, with invisible and control characters removed, because agents write these names and other agents read them later.
+
+## Alternatives considered
+
+- **A detector inside the engine.** Agent vendors already scan what their agents read with classifiers, and published research shows such detectors can be bypassed. A detector would add a model to an engine meant to be light and free of models. It is kept as an optional later layer, which would mainly benefit small local models that have no detector of their own.
+- **Scanning descriptions for suspicious wording.** Easy to evade, and it gives false confidence.
+- **Withholding bank text from agents.** Agents need the description to classify a transaction.
+- **A warning alone for the disclosure risk.** A disclosure cannot be undone, so advice in the documentation is too weak on its own. The sorter key was added for this reason.
+- **Relying on the agent vendor's defenses.** They vary by vendor and are absent in small local models.
+
+## Consequences
+
+- An agent may still be misled. The measures lower the chance and bound the result; they do not make the attack impossible.
+- A misled agent holding a read-only or full key can disclose everything that key can read, if it also has a way to send data out.
+- Agents see at most 200 characters of a description, which is enough for a merchant name.
+- Every response format needs a separate field for bank text, and no engine message may include it.
+
+## Open items
+
+- An optional detector at the handover point, to be placed on the roadmap.
+- Whether banks pass free-text notes from senders through the provider. This is measured on real data.

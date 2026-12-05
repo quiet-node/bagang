@@ -1,0 +1,55 @@
+# ADR-0022: Release pipeline: the project's own Homebrew tap and prebuilt programs
+
+- **Status:** Accepted
+- **Date:** 2026-12-06
+
+## Context
+
+The owner installs, starts, and upgrades the engine with Homebrew, and a plain download is the second way to install ([ADR-0015](0015-packaging-and-running.md)). This record settles where the Homebrew formula lives, what a release contains, how it is built, and which machines it is built for.
+
+The following was checked on 2026-12-05.
+
+- **Homebrew's main list is closed to a new project.** It requires a stable release and a build from source. For software submitted by its own author it requires 225 stars, and it refuses a repository that is "less than 30 days old".
+- **A tap is a formula list that a project keeps itself.** Litestream is installed from its own tap.
+- **A formula can declare a service.** The formulae of Atuin, Ollama, Syncthing, and Tailscale each contain a `service` block, which is what `brew services start` runs.
+- **The release generator dist does not fit.** Its documentation states that "the core Homebrew tap does not accept prebuilt binaries from third parties" and that it "Does not support creating a formula which builds from source". The formula it generates has no `service` block, and it does not notarize.
+- **A program installed by a formula is not quarantined.** Programs installed by Homebrew formulae on the development Mac carry no `com.apple.quarantine` mark. Homebrew casks are quarantined.
+- **Intel Macs.** Homebrew places macOS on Intel in its third and lowest support tier.
+- **Signing.** An Apple Developer ID costs 99 US dollars a year. GitHub's artifact attestations record which workflow built a file and reach SLSA Build Level 2.
+- **zoxide publishes prebuilt programs** from a workflow written by hand in its repository.
+
+## Decision
+
+1. **The formula lives in the project's own tap,** a repository named `homebrew-tap`.
+2. **A release is a set of prebuilt programs** attached to a GitHub release, one archive for each target.
+3. **Three targets are built:** `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. SQLite is built into each ([ADR-0011](0011-database-access.md)).
+4. **Each archive has a `.sha256` file and a GitHub artifact attestation.**
+5. **One workflow, written in the repository, builds a release** when a version tag is pushed. It builds with `--locked` ([ADR-0020](0020-code-layout-and-rust-tools.md)).
+6. **The formula declares the service** and marks it to be kept alive, as ADR-0015 requires.
+7. **The formula is updated by hand for each release:** the version and the checksums.
+8. **The first release is made in the first sprint,** before any bank code, so that installation and upgrade are tested on real machines early ([product requirements](../prd/product-requirements.md), section 8).
+
+## Alternatives considered
+
+- **Homebrew's main list.** The project does not meet its conditions today. It is reconsidered when it does.
+- **dist, or GoReleaser.** Each generates the workflow and the formula. dist's formula lacks the service block the engine needs, so the formula would be written by hand in any case, and the generator would remain as a tool to pin and to understand.
+- **A formula in the tap that builds from source.** Every install and upgrade would compile the engine and would need the Rust compiler on the owner's machine.
+- **A Homebrew cask.** A cask is quarantined by macOS, and it cannot declare the service.
+- **An Intel Mac build in version 1.** A fourth target to build and to test, on a system Homebrew supports least.
+- **Statically linked Linux builds (musl).** They run on any Linux system. They are a further pair of targets, and no need for them has appeared.
+- **Signing and notarizing with an Apple Developer ID.** A yearly cost and an added step, for a warning that may not appear for a formula. It is decided by the test in the open items.
+- **A tool that opens release pull requests automatically.** The version changes rarely enough to be done by hand.
+
+## Consequences
+
+- The owner installs with the tap's name in front of the formula's name. The tap's name follows the GitHub organization, which is not yet chosen ([ADR-0018](0018-product-name.md)).
+- An owner with an Intel Mac cannot install version 1 with Homebrew or from a release.
+- The programs are not signed by Apple. A plain download through a browser is quarantined by macOS and may be refused until the owner allows it.
+- An owner can verify a download with its checksum and its attestation.
+- A second repository, the tap, is maintained, and each release needs a change to it.
+
+## Open items
+
+- Whether a formula in a tap can install a prebuilt archive from a release, and whether macOS then shows a warning. To be tested in the first sprint on a real Mac and on a clean Linux system. This also settles the first open item of ADR-0015.
+- Whether the Linux builds run on the systems Homebrew supports, given the version of the C library they are built against.
+- When to add signing and notarization, an Intel Mac build, and an application to Homebrew's main list.

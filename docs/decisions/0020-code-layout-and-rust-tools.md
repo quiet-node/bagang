@@ -1,0 +1,53 @@
+# ADR-0020: Code layout and Rust tools
+
+- **Status:** Accepted
+- **Date:** 2026-12-06
+
+## Context
+
+The engine is one program ([ADR-0010](0010-process-architecture.md)). This record settles how its source is laid out and which tools check it. [ADR-0001](0001-agent-harness.md) left the tool choices open until they could be checked against current documentation.
+
+The following was checked on 2026-12-05.
+
+- **Small and medium Rust programs are one package.** zoxide, bat, fd, and miniserve each build from a single package.
+- **Workspaces belong to larger projects.** ripgrep has 9 packages, tokio 10, rustls 14, Atuin 15, uv 94, and OpenAI Codex 175.
+- **The published advice ties a workspace to size.** matklad, an author of rust-analyzer, writes that Cargo "provides a set of good defaults for small projects", and recommends a flat workspace "for projects in between ten thousand and one million lines of code".
+- **`cargo test` runs every kind of test.** The nextest runner states that it is "Up to 3× faster" and that "Doctests are currently not supported", so a project that uses it runs `cargo test --doc` as a second step. uv, OpenAI Codex, and tokio use nextest. rustls, Vaultwarden, Goose, and ripgrep use `cargo test`.
+- **Coverage.** cargo-llvm-cov describes its purpose as "Generate very precise coverage data". cargo-tarpaulin's documentation says its results "may still contain minor inaccuracies".
+- **Dependency checks.** cargo-deny checks advisories, licenses, banned packages, and package sources. uv, OpenAI Codex, Goose, rustls, and tokio use it. cargo-audit checks advisories only. cargo-vet requires a person to audit each dependency.
+- **Lints.** Vaultwarden sets `unsafe_code = "forbid"` in its package settings. Treating clippy warnings as errors with `-D warnings`, and checking formatting with `cargo fmt --check`, are common to the projects above.
+- **Reproducible builds.** uv, Atuin, Goose, Vaultwarden, and OpenAI Codex pin the compiler in `rust-toolchain.toml`. Programs commit `Cargo.lock`, and CI builds with `--locked` so that a build fails when the file is out of date.
+- **No measurement was found** that compares build time or defect rates between these tools or layouts. The choices rest on what the projects above do.
+
+## Decision
+
+1. **The engine is one package with modules.** The boundaries from earlier records, such as the single storage boundary ([ADR-0002](0002-sqlite-storage.md)), are module boundaries. Items are visible outside their module only where another module needs them, with `pub(crate)`.
+2. **Tests run with `cargo test`.**
+3. **Coverage is measured with cargo-llvm-cov,** in the hardening phase and in CI, not during implementation.
+4. **Dependencies are checked with cargo-deny:** advisories, licenses, banned packages, and sources.
+5. **Clippy runs with `-D warnings`, and formatting is checked with `cargo fmt --check`.**
+6. **Unsafe code is forbidden** in the engine's own source, with `unsafe_code = "forbid"` in the package's lint settings.
+7. **The compiler version is pinned** in `rust-toolchain.toml`.
+8. **`Cargo.lock` is committed,** and every build in CI and in the release uses `--locked`.
+
+## Alternatives considered
+
+- **A workspace of several packages from the start.** Package boundaries are enforced by the compiler and can shorten rebuilds in a large project. The engine is far below the size at which the published advice recommends one, and each package adds a manifest and a public interface to maintain. A module can become a package later without changing its code.
+- **cargo-nextest.** Faster on large test suites. It needs a second step for documentation tests, and the engine has no large suite yet.
+- **cargo-tarpaulin.** Its own documentation reports inaccuracies.
+- **cargo-audit.** It covers one of the four checks, and the license check is required by [ADR-0019](0019-license-and-repository.md).
+- **cargo-vet.** It asks for a human audit of every dependency, which one owner cannot keep up.
+- **An unpinned compiler.** A new compiler release could fail the lint gate on a pull request that changed nothing related.
+
+## Consequences
+
+- The compiler does not stop one module from reaching into another's crate-visible items. Review and the Rust standards skill ([ADR-0001](0001-agent-harness.md)) carry that boundary.
+- A change anywhere recompiles the one package.
+- The pinned compiler is updated by a deliberate pull request.
+- Unsafe code inside dependencies, such as the SQLite binding, is outside the lint. The dependency checks cover those packages.
+
+## Open items
+
+- The coverage level the merge gate requires.
+- The list of allowed licenses for cargo-deny.
+- Whether to move to cargo-nextest, to be decided from the measured duration of the test suite.
