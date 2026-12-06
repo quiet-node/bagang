@@ -4,7 +4,7 @@
 - **Date:** 2026-12-03
 - **Amended:** 2026-12-05, names of the key variable and the settings file settled ([ADR-0018](0018-product-name.md))
 - **Amended:** 2026-12-06, status needs no key, data folder override, port and sandbox consequences corrected ([foundation audit](../audit/2026-12-06-foundation-audit.md))
-- **Amended:** 2026-12-06, the version header, the route paths, and one request and response type per operation named (build-readiness audit)
+- **Amended:** 2026-12-06, the version header, the route paths, and one request and response type per operation named, a port of 0 for tests (build-readiness audit)
 
 ## Context
 
@@ -37,7 +37,7 @@ The following was checked on 2026-12-05, for the names of the key variable and t
 
 1. **The server listens on 127.0.0.1 only.** Version 1 has no setting that changes the address.
 2. **The port is 12507.**
-3. **If the port is taken, the server stops with a clear error.** It never chooses another port.
+3. **If the port is taken, the server stops with a clear error.** It never chooses another port. A `settings.json` port of 0 asks the operating system for a free port; only tests use it ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 18), and the server then reports the address it bound.
 4. **One setting changes the port number.** It is kept in `settings.json`, a small file in the data folder ([ADR-0017](0017-data-folder-backups-and-upgrades.md)). The server and the command-line tool both read it. The file never holds a key.
 5. **Documentation and examples write `127.0.0.1`, never `localhost`.**
 
