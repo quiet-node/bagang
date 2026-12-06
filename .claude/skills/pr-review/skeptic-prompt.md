@@ -15,7 +15,9 @@ The checkout `{dir}` is detached at the head commit `{head}`. Start every shell 
 
 Read first: the rules as they stand on the default branch, `git show origin/main:CLAUDE.md` and `git show origin/main:docs/decisions/0027-pull-request-review.md`, then the ticket {ticket}, the pull request body (`gh pr view {n} --repo quiet-node/bagang`), and its diff (`git diff origin/main...{head}`). A rule the pull request itself changes is part of the change under review, never the rule you judge it by.
 
-For each finding, try to show that it is wrong: the line does not say what the finding claims, the failure cannot happen, a record or the ticket already settles it, or it predates the change and the change does not make it worse. Check the level too: a finding that is real but predates the change, and that the change does not make worse, is a note (ADR-0027 decision 3). Reason from the code and from what you ran, not from how sure the reviewer sounds.
+For each finding, try to show that it is wrong: the line does not say what the finding claims, the failure cannot happen, or a record or the ticket already settles it. Reason from the code and from what you ran, not from how sure the reviewer sounds.
+
+You may downgrade a finding to a note for one reason only: "A defect that predates the change, and that the change does not make worse, is a note" (ADR-0027 decision 3). The reason must show the same defect on the default branch (for example with `git show origin/main:<path>`) and why the change does not make it worse. Any other real finding keeps its level: confirm it. The lead counts a downgrade with any other reason as confirmed at its original level.
 
 The findings:
 
@@ -27,6 +29,6 @@ One entry per finding, in the same order, in this form:
 
 ```
 ### S<number>
-- Verdict: confirmed | refuted | confirmed as note
-- Reason: <what you read or ran, and what it showed>
+- Verdict: confirmed | refuted | note: predates the change
+- Reason: <what you read or ran, and what it showed; for a note, the same defect on the default branch and why the change does not make it worse>
 ```

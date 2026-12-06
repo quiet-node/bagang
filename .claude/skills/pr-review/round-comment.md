@@ -8,8 +8,8 @@ How to fill it:
 
 - `<number>`: the round number of step 4. `<unclean>`: the count toward the cap of step 4, this round included when it does not end clean.
 - Copy each finding's file, line, level, lens, and failure from the reviewer's answer. Shorten only the failure text, and keep its concrete input and wrong result.
-- A finding the skeptic confirmed goes under Confirmed findings. A finding it refuted goes under Refuted findings, with the skeptic's reason. A finding it confirmed as a note, and every note a reviewer gave, goes under Notes.
-- What was fixed: for round 1, `Nothing: this is the first round.` For a later round, each commit in `git log --format='%H %s' <previous round's head>..<head>`, with the earlier finding it fixes. For product code, name each commit that changes behavior the owner tried; the merge waits until the owner has tried it.
+- A finding the skeptic confirmed goes under Confirmed findings. A finding it refuted goes under Refuted findings, with the skeptic's reason. A finding it downgraded because the defect predates the change goes under Downgraded to notes, with its original level and the skeptic's reason; a downgrade for any other reason goes under Confirmed findings at its original level (step 8 of [SKILL.md](SKILL.md)). Every note a reviewer gave goes under Notes.
+- What was fixed: for round 1, `Nothing: this is the first round.` For a later round, each of the pull request's own commits, `git log --format='%H %s' <previous round's head>..<head> ^origin/main`, with the earlier finding it fixes. A commit that merges the default branch into the branch is listed as that merge, never as a fix. For product code, name each commit that changes behavior the owner tried; the merge waits until the owner has tried it.
 - Result: one of the three results, as written.
 - Write in plain English, with no em dash and no en dash.
 
@@ -33,6 +33,10 @@ Rounds that did not end clean since <the pull request was opened | the owner's d
 ### Refuted findings (<count>)
 
 - `<path>:<line>` (<lens>): <failure> **Refuted:** <skeptic's reason>
+
+### Downgraded to notes (<count>)
+
+- `<path>:<line>` (<lens>, filed as **<blocker | should fix>**): <failure> **Predates the change:** <skeptic's reason>
 
 ### Notes (<count>)
 

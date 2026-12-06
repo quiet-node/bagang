@@ -9,7 +9,7 @@ arguments: pr
 
 One run of this skill is one round. The loop of [ADR-0027](../../../docs/decisions/0027-pull-request-review.md) decision 6 is the lead running it again after the author's fixes. The record wins over this skill: read ADR-0027 in full on `origin/main` before the first round of a session.
 
-Placeholders: `<n>` is `$pr`. `<head>` is the full 40-character head hash pinned in step 4. `<dir>` is the review checkout made in step 5. Every `gh` command takes `--repo quiet-node/bagang`.
+Placeholders: `<n>` is `$pr`. `<head>` and `<base>` are the full 40-character hashes pinned in step 2. `<dir>` is the review checkout made in step 5. Every `gh` command takes `--repo quiet-node/bagang`.
 
 Files of this skill, read when a step names them:
 
@@ -23,38 +23,58 @@ Files of this skill, read when a step names them:
 
 "The author never acts as a reviewer or as the skeptic of its own change." (ADR-0027 decision 8)
 
-If this session wrote, edited, or committed any part of pull request #<n>, it is the author. The author's session may run this skill only if it does nothing but dispatch other agents and copy their output: it never reads the diff to judge it, never writes, merges, levels, or drops a finding, and never decides a skeptic verdict. If you cannot hold to that, stop and say: "This session wrote pull request #<n>, so it cannot run its review."
+If this session wrote, edited, or committed any part of pull request #<n>, it is the author: stop and say "This session wrote pull request #<n>, so it cannot run its review."
 
-## 2. Refuse to review this skill with itself
+## 2. Pin the head, and refuse a change to the review rules
 
-Run `git fetch origin main` and then `gh pr diff <n> --repo quiet-node/bagang --name-only`. If the list has a path under `.claude/skills/pr-review/`, or `CLAUDE.md` with a change to its Review section, stop. That pull request is reviewed with the default branch's copy of this skill, or by hand with the built-in commands (ADR-0027 decision 12).
+1. `gh pr view <n> --repo quiet-node/bagang --json headRefOid,baseRefOid`. Write down `headRefOid` as `<head>` and `baseRefOid` as `<base>`, in full. Every later step reads the pull request at `<head>`, never at its live branch.
+2. `git fetch origin main "pull/<n>/head"`, then `git cat-file -t <head>` and `git cat-file -t <base>` must each print `commit`.
+3. List the changed paths that touch a skill or the rules, compared without regard to case:
 
-Then check that the copy you are running is the default branch's copy. In the checkout where this session started, `git diff --quiet origin/main -- .claude/skills/pr-review/` must exit 0, and `git status --porcelain -- .claude/skills/pr-review/` must print nothing. Otherwise the copy differs: stop and run the skill from a checkout of `origin/main`.
+   ```sh
+   git -c core.quotePath=false diff --no-renames --name-only <base>...<head> | grep -i -E '\.claude/(skills|commands)|^"?claude\.md"?$'
+   ```
+
+Stop if it prints any path other than `CLAUDE.md`: a path with a `.claude/skills` or `.claude/commands` folder, at the root or in any folder below it, or a name that differs from `CLAUDE.md` only in case. A file in `.claude/commands/` makes the same slash command as a skill. If it prints `CLAUDE.md`, stop when its Review section changed, that is when these two commands print different hashes:
+
+```sh
+git show "$(git merge-base <base> <head>)":CLAUDE.md | sed -n '/^## Review$/,/^## /p' | git hash-object --stdin
+git show <head>:CLAUDE.md | sed -n '/^## Review$/,/^## /p' | git hash-object --stdin
+```
+
+When you stop, say: "Pull request #<n> changes a skill or the review rules, so this skill does not review it: it would run, or load, the change it reviews. The lead reviews it by hand (ADR-0027 decision 12), with the default branch's reviewer-prompt.md, skeptic-prompt.md, and round-comment.md (`git show origin/main:.claude/skills/pr-review/<file>`), and with agents started from a session in a checkout of the default branch. No agent reads files in a checkout at the pull request's head, because the skills in that checkout load into a session that reads files there: agents read the change with `gh pr diff <n>` and `git show <head>:<path>`."
+
+Then check that the skills and the rules of this session are the default branch's. In the checkout where this session started, both commands must print nothing; otherwise stop and run the skill from a checkout of `origin/main`.
+
+```sh
+git diff --name-only origin/main -- .claude/skills/ .claude/commands/ CLAUDE.md
+git status --porcelain --ignored --untracked-files=all -- .claude/skills/ .claude/commands/ CLAUDE.md
+```
 
 ## 3. Check that the review may run now
 
-Follow ADR-0027 decision 13. Use [classes.md](classes.md) to tell whether the pull request changes product code.
+Follow ADR-0027 decision 13. Run the harness-path check of [classes.md](classes.md) to tell whether the pull request changes product code.
 
-- No product code: CI is green on the head (`gh pr checks <n> --repo quiet-node/bagang` shows `required` as `pass`), or a comment on the pull request holds the recorded stand-in of ADR-0026 decision 27 for that head. Otherwise stop: the review waits.
+- No product code: CI is green on `<head>` (`gh pr checks <n> --repo quiet-node/bagang` shows `required` as `pass`), or a comment on the pull request holds the recorded stand-in of ADR-0026 decision 27 for `<head>`. Otherwise stop: the review waits.
 - Product code: a comment by the owner confirms the trial on a named commit, and the tests and coverage are in the pull request. Otherwise stop. List each commit after the confirmed one that changes behavior the owner tried: the round comment names it, and the merge waits for a new trial.
 
-## 4. Pin the head and count the round
+## 4. Count the round
 
-1. `gh pr view <n> --repo quiet-node/bagang --json headRefOid,body,comments`. Write down `headRefOid` as `<head>`, in full.
-2. Find every earlier comment whose first line starts with `## Review round` and every one that starts with `## After round`. Every comment is posted from the owner's account, so the author login does not tell a round from an owner's decision: only these headings do.
-3. This round's number is one more than the highest earlier `## Review round` number, or 1 if there is none.
-4. Its count toward the cap is the number of `## Review round` comments that did not end clean, after the last `## After round` comment that records the owner choosing more fixes. If this round does not end clean, it adds 1. "After 3 rounds that do not end clean, the work stops and goes to the owner with the open findings. ... After the owner chooses more fixes, the count restarts at 0." (ADR-0027 decision 6)
-5. If the latest `## Review round` comment ends with the stopped result, and no `## After round` comment after it records the owner choosing more fixes, stop: the work waits for the owner.
+1. `gh pr view <n> --repo quiet-node/bagang --json comments`. Find every comment whose first line starts with `## Review round` and every one that starts with `## After round`. Every comment is posted from the owner's account, so the author login does not tell a round from an owner's decision: only these headings do.
+2. This round's number is one more than the highest earlier `## Review round` number, or 1 if there is none.
+3. Its count toward the cap is the number of `## Review round` comments that did not end clean, after the last `## After round` comment that records the owner choosing more fixes. If this round does not end clean, it adds 1. "After 3 rounds that do not end clean, the work stops and goes to the owner with the open findings. ... After the owner chooses more fixes, the count restarts at 0." (ADR-0027 decision 6)
+4. If the latest `## Review round` comment ends with the stopped result, and no `## After round` comment after it records the owner choosing more fixes, stop: the work waits for the owner.
 
 ## 5. Make the review checkout
 
 Every agent reads the pull request at `<head>`. `/security-review` reviews the diff between the session's checkout and `origin/HEAD`, so the checkout's HEAD must be `<head>`.
 
 ```sh
-git fetch origin main "pull/<n>/head"
 git rev-parse --verify origin/HEAD || git remote set-head origin --auto
 git worktree add --detach ".claude/worktrees/review-<n>-<first 12 characters of head>" <head>
 ```
+
+Step 2 stopped every pull request that changes a path in a `.claude/skills` or `.claude/commands` folder, so the skills in `<dir>` are those of the default branch at the merge base, never a skill from the pull request. The skills that load when an agent reads files in `<dir>` are therefore the default branch's.
 
 Then run `cd <dir> && git rev-parse HEAD` as a command of its own, so that the session, and each agent started after it, works in `<dir>`. The output must be `<head>`.
 
@@ -69,13 +89,13 @@ For each lens, start one agent with the Agent tool, `subagent_type: general-purp
 - Never fork the conversation for a reviewer: a fork inherits this session's history, and a reviewer "starts with fresh context" (ADR-0027 decision 1).
 - Every lens except security runs `/code-review high <n>`. The security lens runs `/security-review`.
 
-Collect the findings. Drop none. Each finding has a file and line, a concrete failure, and one level.
+Collect the findings. Drop none. Each finding has a file and line, a concrete failure, and one level. A security reviewer that answers `Wrong checkout:` voids the round: post nothing, fix the checkout, and start the round again.
 
 ## 8. Start the skeptic
 
 If there is at least one blocker or should-fix finding, start one more agent the same way, filled from [skeptic-prompt.md](skeptic-prompt.md), with every blocker and every should-fix finding, numbered. It is never one of the reviewers. Notes do not go to the skeptic.
 
-A finding the skeptic confirms counts. A finding it refutes is listed with its reason, never dropped.
+A finding the skeptic confirms counts. A finding it refutes is listed with its reason, never dropped. A finding it downgrades to a note is listed with its original level and the skeptic's reason; a downgrade whose reason is not that the defect predates the change and the change does not make it worse (ADR-0027 decision 3) counts as confirmed at its original level.
 
 ## 9. Check that no agent changed the branch
 
@@ -94,4 +114,4 @@ If any check fails, the round is void: post nothing, find out what changed the b
 
 - Not clean, below the cap: hand the confirmed blockers and should-fix findings to the author. "The author fixes every confirmed blocker and every confirmed should-fix finding." (ADR-0027 decision 5) Run this skill again on the new head.
 - Stopped at the cap: the work goes to the owner. When the owner decides, post that decision as a comment whose first line is `## After round <number>`, from the second template in [round-comment.md](round-comment.md).
-- Clean: the merge pins `<head>` with `--match-head-commit`, as the Merge rules of `CLAUDE.md` set out. Any later push needs a new round, except a push that only merges the default branch into the branch, with no conflict to resolve: for that push, follow [head-update-comment.md](head-update-comment.md).
+- Clean: the merge pins `<head>` with `--match-head-commit`, as ADR-0021 decision 21 rule 8 sets out. Any later push needs a new round, except a push that only merges the default branch into the branch, with no conflict to resolve: for that push, follow [head-update-comment.md](head-update-comment.md).

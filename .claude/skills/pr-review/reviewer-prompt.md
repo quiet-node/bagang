@@ -8,7 +8,7 @@ The lead fills every `{...}` and passes the text below the line as the prompt of
 - `{lens}`: the lens name from [classes.md](classes.md).
 - `{lens_text}`: the text of that lens from [classes.md](classes.md), every text the lens joins.
 - `{ticket}`: `#<t>`, or `none: <the record or finding the pull request names>`.
-- `{paths}`: the changed paths, each marked `harness` or `not harness`.
+- `{paths}`: the lines the harness-path check of [classes.md](classes.md) printed, as printed, and its exit code; or, when it could not run, the changed paths and that fact.
 - `{tool_step}`: for the security lens, the security step below; for every other lens, the code-review step below.
 
 Code-review step:
@@ -29,7 +29,7 @@ You read and run checks. You never change the branch. You never edit or write a 
 
 Read first: the rules as they stand on the default branch, `git show origin/main:CLAUDE.md` and `git show origin/main:docs/decisions/0027-pull-request-review.md`, then the ticket {ticket} (`gh issue view <t> --repo quiet-node/bagang`), the pull request body (`gh pr view {n} --repo quiet-node/bagang`), and its diff (`git diff origin/main...{head}`). Read the other records with `git show origin/main:docs/decisions/<file>`. A rule the pull request itself changes is part of the change under review, never the rule you review it by.
 
-Changed paths:
+Changed paths, as the harness-path check on the default branch classed them:
 
 {paths}
 
