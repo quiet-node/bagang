@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # PreToolUse hook for Bash (ADR-0021 decision 3): before a `git commit` it builds the tree that commit will store in a temporary folder, runs `cargo fmt --check` and `cargo check --all-targets --locked` there, and blocks the commit when either fails.
 # The settings set "onFailure": "block", so a crash of this script blocks the command too. The matcher is only a hint, so the script reads the command itself and lets every other command through.
-# It places a commit in three plain forms only: `git commit`, `git -C <dir> commit`, and `cd <dir> && git commit` (or `;`). It refuses a `git commit` it cannot place, and one whose stored tree it cannot build: a commit that names paths, or uses `-i`, `-o`, `-p`, `--interactive`, or `--pathspec-from-file`.
+# It places a commit in three plain forms only: `git commit`, `git -C <dir> commit`, and `cd <dir> && git commit` (or `;`), with nothing else before the commit in the same command, since a command there would run after the checks. It refuses a `git commit` it cannot place, and one whose stored tree it cannot build: a commit that names paths, or uses `-i`, `-o`, `-p`, `--interactive`, or `--pathspec-from-file`.
 # Other commands that create a commit (merge, cherry-pick, revert, pull, am, rebase) are not checked. The hook guards against an honest mistake, not against a command written to evade it; the CI check is the gate that binds.
 
 input=$(cat)
+# Bash 5.2 replaces an & in the replacement of ${var//pattern/replacement} with the match unless this is off. Older versions lack the option.
+shopt -u patsub_replacement 2>/dev/null
 
 if ! command -v jq >/dev/null 2>&1; then
   case "$input" in
@@ -17,9 +19,7 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty') || exit 1
-# A backslash before a newline continues the line, as in the shell.
 nl=$'\n'
-cmd=${cmd//\\$nl/ }
 
 block() {
   echo "Commit blocked: $1" >&2
@@ -27,13 +27,83 @@ block() {
 }
 plain="Commit with one of the plain forms the hook can place: \`git commit\`, \`git -C <dir> commit\`, or \`cd <dir> && git commit\`, with one commit per command."
 
-# Each quoted string becomes a token QSTR<n>Q, so a separator, a flag, or a directory change inside a message cannot mislead the reading below. The originals are kept for a quoted directory.
+# Reads the command as the shell splits it, so a separator, a flag, or a directory change inside a message cannot mislead the reading below. Each quoted string, and each character escaped with a backslash, becomes a token QSTR<n>Q; the originals are kept for a quoted directory. A backslash before a newline continues the line. A comment is dropped. The body of a here-document whose delimiter is quoted is dropped and its operator becomes <<QHDQ; such a body is not expanded by the shell, so it runs nothing.
+sq="'"
+plain_re="^[^\"$sq\\\\#<$nl]+"
+dq_re="^\"([^\"\\\\]|\\\\.)*\""
+sq_re="^${sq}[^${sq}]*${sq}"
+hd_re="^<<(-?)[[:blank:]]*($sq([[:alnum:]_.-]+)$sq|\"([[:alnum:]_.-]+)\"|\\\\([[:alnum:]_.-]+))"
 quoted=()
-s=$cmd
-quoted_re="(\"[^\"]*\"|'[^']*')"
-while [[ "$s" =~ $quoted_re ]]; do
-  quoted+=("${BASH_REMATCH[0]}")
-  s=${s/"${BASH_REMATCH[0]}"/QSTR$((${#quoted[@]} - 1))Q}
+bodies=()
+stripped=0
+s=
+r=$cmd
+while [ -n "$r" ]; do
+  if [[ "$r" =~ $plain_re ]] || [[ "$r" =~ $sq_re ]] || [[ "$r" =~ $dq_re ]]; then
+    m=${BASH_REMATCH[0]}
+    r=${r:${#m}}
+    case "$m" in
+      [\"\']*)
+        quoted+=("$m")
+        s+="QSTR$((${#quoted[@]} - 1))Q"
+        ;;
+      *) s+=$m ;;
+    esac
+    continue
+  fi
+  c=${r:0:1}
+  r=${r:1}
+  case "$c" in
+    \\)
+      e=${r:0:1}
+      r=${r:1}
+      if [ "$e" = "$nl" ]; then
+        s+=" "
+      elif [ -n "$e" ]; then
+        if [ "$e" = "$sq" ]; then quoted+=("\"$e\""); else quoted+=("$sq$e$sq"); fi
+        s+="QSTR$((${#quoted[@]} - 1))Q"
+      fi
+      ;;
+    '#')
+      case "${s: -1}" in
+        '' | [[:space:]\;\&\|\(\)\<\>])
+          r=${r#"${r%%"$nl"*}"}
+          ;;
+        *) s+=$c ;;
+      esac
+      ;;
+    '<')
+      if [ "${r:0:2}" = "<<" ]; then
+        s+="<<<"
+        r=${r:2}
+      elif [[ "<$r" =~ $hd_re ]]; then
+        # A body entry is 1 or 0, for <<- or <<, then the delimiter.
+        bodies+=("${#BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}${BASH_REMATCH[5]}")
+        r=${r:${#BASH_REMATCH[0]}-1}
+        s+="<<QHDQ"
+        stripped=$((stripped + 1))
+      else
+        s+=$c
+      fi
+      ;;
+    "$nl")
+      s+=$c
+      # Each pending here-document body ends at a line that holds only its delimiter, after leading tabs for <<-, or at the end of the command.
+      for b in ${bodies[@]+"${bodies[@]}"}; do
+        while [ -n "$r" ]; do
+          line=${r%%"$nl"*}
+          r=${r:${#line}}
+          r=${r#"$nl"}
+          if [ "${b:0:1}" = 1 ]; then
+            while [ "${line:0:1}" = $'\t' ]; do line=${line:1}; done
+          fi
+          [ "$line" != "${b:1}" ] || break
+        done
+      done
+      bodies=()
+      ;;
+    *) s+=$c ;;
+  esac
 done
 
 # A git invocation whose subcommand is commit, after optional global options such as `-C <dir>`, `-c k=v`, and `--no-pager`.
@@ -42,7 +112,8 @@ arg='[^[:space:];&|()`]+'
 opt="(-C$ws+$arg|-c$ws+$arg|--(git-dir|work-tree|namespace|exec-path)$ws+$arg|--[[:alnum:]-]+(=$arg)?|-[[:alpha:]])"
 commit_re="(^|[^[:alnum:]_.-])git($ws+$opt)*$ws+commit([[:space:];&|)\`]|$)"
 if ! [[ "$s" =~ $commit_re ]]; then
-  flat=${cmd//[\"\']/}
+  flat=${cmd//\\$nl/ }
+  flat=${flat//[\"\']/}
   if [[ "$flat" =~ $commit_re ]]; then
     block "the command names a git commit only inside a quoted string, so the hook cannot tell where it runs. $plain Text that only mentions a commit goes in a file, for example with \`--body-file\`."
   fi
@@ -51,6 +122,9 @@ fi
 match=${BASH_REMATCH[0]}
 before=${s%%"$match"*}
 after=${s#*"$match"}
+# The character the match starts with, when it is not git itself, belongs to the text before the commit.
+lead=${match%%git*}
+before=$before$lead
 if [[ "$after" =~ $commit_re ]]; then
   block "the command holds more than one commit. $plain"
 fi
@@ -59,7 +133,7 @@ if [[ "$s" =~ $mover_re ]]; then
   block "the command uses \`pushd\`, \`popd\`, \`GIT_DIR\`, \`GIT_WORK_TREE\`, \`GIT_INDEX_FILE\`, \`--git-dir\`, or \`--work-tree\`, which can move the commit to another repository or index. $plain"
 fi
 # A subshell, written with ( or a backtick, can undo a `cd` before the commit runs.
-case "$before$match" in
+case "$before" in
   *[\(\`]*) block "the command opens a subshell before the commit, which can undo a directory change. $plain" ;;
 esac
 
@@ -85,16 +159,16 @@ join_dir() {
   esac
 }
 
-# The commit runs in the input cwd, moved by each `cd <dir> &&` or `cd <dir>;` before it that starts the command, a line, or follows `;` or an earlier such `cd`, then by each `git -C <dir>`, as git applies them. Any other `cd` blocks, including one after `|`, `||`, or `&&`, which may not run in the shell that commits.
+# The commit runs in the input cwd, moved by each `cd <dir> &&` or `cd <dir>;` that starts the command or follows an earlier such `cd`, then by each `git -C <dir>`, as git applies them. Any other `cd` blocks, including one after `|`, `||`, or `&&`, which may not run in the shell that commits.
 dir=$(printf '%s' "$input" | jq -r '.cwd // empty') || exit 1
 [ -n "$dir" ] || block "the hook input has no cwd, so the repository the commit targets is unknown."
-cd_re="(^|;|$nl)[[:blank:]]*cd[[:blank:]]+($arg)[[:blank:]]*(&&|;)"
+cd_re="^[[:space:]]*cd[[:blank:]]+($arg)[[:blank:]]*(&&|;)"
 resolved=0
-rest=$before
-while [[ "$rest" =~ $cd_re ]]; do
-  join_dir "${BASH_REMATCH[2]}" || block "the directory in \`cd ${BASH_REMATCH[2]}\` cannot be resolved without running the shell. Commit with a literal directory."
+lead_text=$before
+while [[ "$lead_text" =~ $cd_re ]]; do
+  join_dir "${BASH_REMATCH[1]}" || block "the directory in \`cd ${BASH_REMATCH[1]}\` cannot be resolved without running the shell. Commit with a literal directory."
   resolved=$((resolved + 1))
-  rest=${rest#*"${BASH_REMATCH[0]}"}
+  lead_text=${lead_text:${#BASH_REMATCH[0]}}
 done
 cd_word_re="(^|[^[:alnum:]_./-])cd([^[:alnum:]_./-]|$)"
 words=0
@@ -104,6 +178,8 @@ while [[ "$rest" =~ $cd_word_re ]]; do
   rest=${rest#*"${BASH_REMATCH[0]}"}
 done
 [ "$words" -eq "$resolved" ] || block "the command changes directory in a form the hook does not follow, such as \`cd\` before a newline or \`||\`, or after the commit. $plain"
+# The hook runs before the whole command, so any other command before the commit would run after the checks and before git stores the tree.
+[[ "$lead_text" =~ ^[[:space:]]*$ ]] || block "the command runs other text before the commit, which would run after the hook checked the tree and before git stores it. Run \`git add\`, \`cargo fmt\`, or anything else as its own command first, then commit. $plain"
 c_re="-C$ws+($arg)"
 rest=$match
 while [[ "$rest" =~ $c_re ]]; do
@@ -120,6 +196,13 @@ case "$match" in
   *[\;\&\|\)\`"$nl"]) segment= ;;
 esac
 segment=${segment%%[;&|)\`"$nl"]*}
+# The hook reads past a here-document body only when the commit itself reads it, so a body that another command runs is never skipped unread.
+others=${segment//<<QHDQ/}
+[ $(((${#segment} - ${#others}) / 6)) -eq "$stripped" ] || block "the command holds a here-document that the commit does not read, and the hook does not read its body. Run that command on its own. $plain"
+# The shell expands a here-document whose delimiter is not quoted, so a command in its body would run before git stores the tree.
+case "${others//<<</}" in
+  *'<<'*) block "the commit reads a here-document whose delimiter is not quoted, so the shell expands its body before git runs. Quote the delimiter, as in <<'EOF', or write the message to a file and commit with \`-F <file>\`." ;;
+esac
 cannot="the commit names paths, or uses an option that stores a tree other than the index (or, with -a, the tracked files as they are in the working tree), so the hook cannot build the tree the commit stores. Stage what the commit should hold with \`git add\`, then commit without paths, \`--\`, \`-i\`, \`-o\`, \`-p\`, \`--interactive\`, or \`--pathspec-from-file\`. $plain"
 long_values=" --message --file --reedit-message --reuse-message --author --date --fixup --squash --template --trailer --cleanup --unified --inter-hunk-context "
 long_flags=" --all --signoff --no-signoff --amend --no-verify --verify --quiet --verbose --reset-author --allow-empty --allow-empty-message --edit --no-edit --status --no-status --gpg-sign --no-gpg-sign --dry-run --untracked-files --no-post-rewrite --post-rewrite --short --branch --porcelain --long --null "
@@ -189,7 +272,8 @@ if [ "$all" -eq 1 ]; then
 fi
 GIT_INDEX_FILE=$tmp/index git checkout-index -a --prefix="$tree/" || block "\`git checkout-index\` failed, so the hook cannot build the tree the commit stores."
 cd "$tree" || exit 1
-export CARGO_TARGET_DIR=$root/target
+# A target folder of its own, so the build of the exported tree never stands in for a build of the working tree.
+export CARGO_TARGET_DIR=$root/target/commit-checks
 
 # Paths in the output name the repository, not the temporary folder.
 fail() {

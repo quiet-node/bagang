@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Tries the commit hook and the stop hook against a small throwaway crate, by feeding each hook the JSON input Claude Code sends it. Run: bash .claude/hooks/test-hooks.sh
 
+for tool in jq git cargo; do
+  command -v "$tool" >/dev/null 2>&1 || {
+    echo "The hook tests need $tool." >&2
+    exit 1
+  }
+done
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -11,6 +17,8 @@ hooktmp="$work/hooktmp"
 mkdir -p "$plain" "$hooktmp"
 failures=0
 nl=$'\n'
+tab=$'\t'
+runs_before="runs other text before the commit"
 
 # Writes a crate with modules a and b. Module b's test fails when the first argument is "b-fails".
 make_crate() {
@@ -112,13 +120,14 @@ check "unformatted crate: git 'commit' is blocked as a commit it cannot place" 2
 run commit-checks.sh "$(pre 'git "commit" -m x')"
 check "unformatted crate: git \"commit\" is blocked as a commit it cannot place" 2 stderr "only inside a quoted string"
 run commit-checks.sh "$(pre 'env git commit -m x')"
-check "unformatted crate: env git commit is blocked" 2 stderr "cargo fmt --check"
+check "unformatted crate: env git commit is blocked as text before the commit" 2 stderr "$runs_before"
 run commit-checks.sh "$(pre "sh -c 'git commit -m x'")"
 check "unformatted crate: sh -c 'git commit' is blocked as a commit it cannot place" 2 stderr "only inside a quoted string"
 run commit-checks.sh "$(pre 'gh pr comment 54 --body "run git commit"' "$clean")"
 check "clean crate: a quoted mention of git commit is blocked with the file advice" 2 stderr "--body-file"
 run commit-checks.sh "$(pre 'cargo fmt && git commit -m x')"
-check "unformatted crate: cargo fmt && git commit is blocked" 2 stderr "Run \`cargo fmt\` as its own command"
+check "unformatted crate: cargo fmt && git commit is blocked" 2 stderr "$runs_before"
+check "same command: the reason says to run cargo fmt as its own command first" 2 stderr "Run \`git add\`, \`cargo fmt\`, or anything else as its own command first"
 
 run commit-checks.sh "$(pre "git -C \"$crate\" commit -m x" "$clean")"
 check "cwd in a clean crate: git -C <unformatted crate> commit is blocked" 2 stderr "cargo fmt --check"
@@ -173,6 +182,24 @@ run commit-checks.sh "$(pre "cd \"$work\" && cd clean && git commit -m x")"
 check "cwd in the unformatted crate: cd <dir> && cd <subdir> && git commit checks the clean crate" 0 stderr ""
 run commit-checks.sh "$(pre "GIT_INDEX_FILE=/tmp/i git commit -m x" "$clean")"
 check "clean crate: GIT_INDEX_FILE= git commit is blocked" 2 stderr "which can move the commit"
+
+echo "-- nothing runs between the hook and the commit"
+make_crate b-passes
+printf 'pub fn two() -> u8 {\n    "x"\n}\n' >>src/a.rs
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "clean index, broken working tree: git commit passes, since it stores the index" 0 stderr ""
+out=
+err=
+cargo check --all-targets --locked >/dev/null 2>&1 && code=0 || code=1
+check "same state, after the hook passed: cargo check in the working tree still fails" 1 stderr ""
+for c in 'git add -A && git commit -m x' 'git add . ; git commit -m x' "git add -A${nl}git commit -m x" 'cargo fmt && git add -A && git commit -m x' "printf 'broken(' > src/lib.rs && git commit -am x" "cd \"$crate\" && git add -A && git commit -m x" 'true; git commit -m x' 'X=1 git commit -m x'; do
+  run commit-checks.sh "$(pre "$c")"
+  check "same state: ${c//$nl/<newline>} is blocked" 2 stderr "$runs_before"
+done
+run commit-checks.sh "$(pre "bash <<'EOF'${nl}git add -A${nl}git commit -m x${nl}EOF")"
+check "same state: a commit inside a here-document that bash runs is blocked" 2 stderr "only inside a quoted string"
+run commit-checks.sh "$(pre "cd \"$crate\";git commit -m x" "$clean")"
+check "cwd in another crate: cd <crate>;git commit passes" 0 stderr ""
 
 echo "-- the tree the commit stores"
 make_crate b-passes
@@ -275,6 +302,34 @@ for c in 'git commit -mx' 'git commit -s -m x' 'git commit --message=x' 'git com
 done
 run commit-checks.sh "$(pre "git commit -F - <<'EOF'${nl}Add a${nl}EOF")"
 check "clean crate: git commit -F - with a heredoc passes" 0 stderr ""
+
+echo "-- messages"
+run commit-checks.sh "$(pre "git commit -s -F - <<'EOF'${nl}Fix the cd handling; git commit it with pushd's help${nl}EOF")"
+check "clean crate: a here-document body that mentions cd, git commit, ;, and pushd is not read" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -s -F - <<-\"EOF\"${nl}${tab}Fix the cd handling${nl}${tab}EOF")"
+check "clean crate: <<- with a quoted delimiter and tabs passes" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -s -F - <<\\EOF${nl}Fix the cd handling${nl}EOF")"
+check "clean crate: a delimiter quoted with a backslash passes" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -s -F - <<'EOF'${nl}Fix it${nl}EOF${nl}git commit -m y")"
+check "clean crate: a commit after the here-document is still read" 2 stderr "more than one commit"
+run commit-checks.sh "$(pre "git commit -s -F - <<'EOF'${nl}Fix it${nl}EOF${nl}cd ..")"
+check "clean crate: a cd after the here-document is still read" 2 stderr "changes directory in a form the hook does not follow"
+run commit-checks.sh "$(pre "git commit -s -F - <<'EOF'${nl}Fix it")"
+check "clean crate: a here-document with no end line passes" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -s -F - <<EOF${nl}\$(git add -A)${nl}EOF")"
+check "clean crate: a here-document with an unquoted delimiter is blocked" 2 stderr "delimiter is not quoted"
+run commit-checks.sh "$(pre "git commit -m x && cat <<'EOF'${nl}git commit -m y${nl}EOF")"
+check "clean crate: a here-document read by another command is blocked" 2 stderr "here-document that the commit does not read"
+run commit-checks.sh "$(pre "cat >msg <<'EOF'${nl}x${nl}EOF${nl}git commit -F msg")"
+check "clean crate: a here-document written before the commit is blocked" 2 stderr "$runs_before"
+run commit-checks.sh "$(pre "git commit -s -m 'Don'\\''t break'")"
+check "clean crate: '\\'' inside a single-quoted message passes" 0 stderr ""
+run commit-checks.sh "$(pre 'git commit -s -m "Say \"cd\" here"')"
+check "clean crate: escaped double quotes inside a message pass" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -s -m Fix\\ it")"
+check "clean crate: an escaped space in a message passes" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -m x # don't")"
+check "clean crate: an apostrophe in a comment passes" 0 stderr ""
 
 run commit-checks.sh 'not json'
 check "input that is not JSON: the hook fails, so onFailure blocks" 1 stderr "parse error"
