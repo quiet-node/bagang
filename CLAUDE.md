@@ -13,9 +13,12 @@ The repository is private, so no ruleset enforces these rules on GitHub's side (
 - Every change reaches the default branch through a pull request.
 - Nobody pushes to the default branch directly.
 - A pull request is merged only when the one CI check is green.
-- A pull request that changes harness files or documents, and no product code, may be merged by the agent that leads the work once CI is green.
-- A pull request that changes product code is merged only after the owner has tried the change and confirmed it. Tests and coverage are added to the same pull request before the merge.
+- A pull request that changes harness files or documents, and no product code, may be merged by the agent that leads the work once CI is green and a review round that ended clean is recorded.
+- A pull request that changes product code is merged only after the owner has tried the change and confirmed it, and after a review round that ended clean is recorded. Tests and coverage are added to the same pull request before the merge. A fix made after the owner's trial that changes behavior the owner tried waits for a new trial.
 - The test-first areas below stay test first.
+- Every pull request is reviewed by a panel of fresh agents and a skeptic before it merges ([ADR-0027](docs/decisions/0027-pull-request-review.md)). The panel is sized by risk. The review loops until a round ends clean. If 3 rounds do not end clean, the work goes to the owner.
+- The author never reviews its own change and never acts as its skeptic.
+- Each review round is recorded as a comment on the pull request. A clean round counts only for the last commit: any push after it needs a new round.
 
 ## Git
 
