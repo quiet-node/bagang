@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, the tap's account and install command, tag ruleset, pinned actions, the Linux build runner, a schema change in the second release, the release build marked by the workflow ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
 
 ## Context
 
@@ -29,8 +30,8 @@ The following was checked on 2026-12-05.
 6. **The formula declares the service** and marks it to be kept alive, as ADR-0015 requires.
 7. **The formula is updated by hand for each release:** the version and the checksums.
 8. **The first release is made in the first sprint,** before any bank code, so that installation and upgrade are tested on real machines early ([product requirements](../prd/product-requirements.md), section 8). The release `v0.0.2` carries a schema change, so that an upgrade of an installed engine and its database is proven.
-9. **A second ruleset protects version tags.** Only the owner creates a tag that starts a release.
-10. **The release workflow refuses a tag whose commit is not on the default branch.**
+9. **A second ruleset protects version tags.** Only the owner creates a tag that starts a release. Deferred until the repository is public ([ADR-0019](0019-license-and-repository.md) decision 7).
+10. **The release workflow refuses a tag whose commit is not on the default branch.** This check holds while the repository is private.
 11. **Every action in every workflow is pinned to a full commit hash,** and each workflow asks for the least permission it needs.
 12. **The Linux programs are built on the oldest Ubuntu runner that GitHub still lists,** so that they link against an older C library and run on more systems.
 13. **The install command names the tap in full:** `brew install quiet-node/tap/bagang`. The README and the tickets write that form only.
@@ -55,7 +56,7 @@ The following was checked on 2026-12-05.
 - The programs are not signed by Apple. A plain download through a browser is quarantined by macOS and may be refused until the owner allows it.
 - An owner can verify a download with its checksum and its attestation.
 - A second repository, the tap, is maintained, and each release needs a change to it, made by the owner.
-- A release needs the owner, because only the owner creates a version tag. An agent cannot publish one.
+- Once the repository is public, a release needs the owner, because only the owner creates a version tag, and an agent cannot publish one. Until then, nothing on GitHub's side stops another actor with write access from pushing a version tag. The rule that only the owner creates one is guidance in `CLAUDE.md` ([ADR-0021](0021-gates-and-harness-build-order.md) decision 21), and the release workflow still refuses a tag whose commit is not on the default branch.
 
 ## Open items
 
@@ -63,3 +64,5 @@ The following was checked on 2026-12-05.
 - The version of the C library the Linux builds are built against, and whether they run on the systems Homebrew supports. To be confirmed in the first sprint: record the version from the build runner, and test the install on a second Linux machine with an older C library, for example Ubuntu 22.04. The result is recorded here.
 - How the `aarch64` Linux target gets a C toolchain for the built-in SQLite: a native arm64 runner or a cross toolchain. Settled in the first-sprint release ticket.
 - When to add signing and notarization, an Intel Mac build, and an application to Homebrew's main list.
+- Whether GitHub artifact attestations work for a private repository on the Free plan (decision 4).
+- How the formula in the tap downloads a release archive from a private repository, which needs a token. To be settled in the install ticket, together with ADR-0015.

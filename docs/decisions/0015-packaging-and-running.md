@@ -4,6 +4,7 @@
 - **Date:** 2026-12-03
 - **Amended:** 2026-12-06, the formula lives in the project's own tap, and the Mac build is for Apple Silicon only ([ADR-0022](0022-release-pipeline.md))
 - **Amended:** 2026-12-06, restart delay and exit codes, lingering on Linux, one job at a time, the bank poll every 4 hours, a failed job retried after 15 minutes ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
 
 ## Context
 
@@ -58,5 +59,6 @@ The following was checked on 2026-12-02 and 2026-12-03.
 
 - Whether macOS shows a warning when the program is installed with Homebrew, and whether the program has to be signed and notarized. To be tested on a real Mac in the first sprint ([ADR-0022](0022-release-pipeline.md)).
 - How the server is kept running after a plain download, without Homebrew.
+- How the formula in the tap downloads a release archive while the repository is private, which needs a token ([ADR-0019](0019-license-and-repository.md), [ADR-0022](0022-release-pipeline.md)). To be settled in the install ticket.
 - A check on a Linux machine with systemd and a real login session, in the first sprint: occupy port 12507 and confirm that the retries are spaced and that the server recovers when the port is free; then log out and log in and confirm the state of the service.
 - Placed on the roadmap: a container image together with the remote interface, and a setup that runs the engine under a separate account.

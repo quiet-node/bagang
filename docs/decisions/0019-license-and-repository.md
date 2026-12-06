@@ -1,12 +1,13 @@
-# ADR-0019: License and repository: AGPL-3.0, public from the first commit
+# ADR-0019: License and repository: AGPL-3.0, private until open sourced
 
 - **Status:** Accepted
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, secret scanning and push protection are switched on, the limit of a sign-off for contributions, the repository's account ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then
 
 ## Context
 
-The product is open source and self-hosted, and a paid hosted option is on the roadmap ([product requirements](../prd/product-requirements.md)). This record settles the license, who holds the copyright, and whether the repository is public or private while version 1 is built. The merge gates of the harness ([ADR-0001](0001-agent-harness.md)) depend on the second question.
+The product is open source and self-hosted, and a paid hosted option is on the roadmap ([product requirements](../prd/product-requirements.md)). This record settles the license, who holds the copyright, whether the repository is public or private while version 1 is built, and what is done before it is made public. The merge gates of the harness ([ADR-0001](0001-agent-harness.md)) depend on the third question.
 
 The following was checked on 2026-12-05 and 2026-12-06. It is a reading of licenses and documentation, not a lawyer's opinion.
 
@@ -16,32 +17,39 @@ The following was checked on 2026-12-05 and 2026-12-06. It is a reading of licen
 - **A release cannot be withdrawn.** Code published under a permissive license stays available under it. A project can tighten only its later versions.
 - **AGPL-3.0 places no condition on private use.** Section 2 states: "You may make, run and propagate covered works that you do not convey, without conditions". Section 13 applies to a modified version that users interact with over a network: its operator must offer them the source.
 - **Permissively licensed packages can be combined with it.** The Apache Software Foundation states that "Apache 2 software can therefore be included in GPLv3 projects". The license of each package the engine depends on has not been read one by one; decision 5 makes that a check in CI.
-- **GitHub's branch rules are free only on public repositories.** GitHub's documentation states: "Rulesets are available in public repositories with GitHub Free". A private repository on the free plan has none. Secret scanning is also free on public repositories.
+- **GitHub's branch rules are free only on public repositories.** GitHub's documentation, checked on 2026-12-06, states: "Rulesets are available in public repositories with GitHub Free and GitHub Free for organizations". In a private repository they need a paid plan. Free secret scanning and push protection are for public repositories, and private vulnerability reporting is offered for public repositories.
 - **No strong study links license type to adoption.** The published studies are correlational and their results are mixed.
 
 ## Decision
 
 1. **The license is AGPL-3.0.** The `LICENSE` file is part of the first commit.
 2. **The copyright is held by the owner of the project.**
-3. **The repository is public from the first commit.** It lives under the `quiet-node` account ([ADR-0018](0018-product-name.md)).
+3. **The repository is private until the project is ready to be open sourced.** It lives under the `quiet-node` account ([ADR-0018](0018-product-name.md)), which stays on GitHub's Free plan. Only the owner and the AI agents the owner runs work on it. Until it is public, the binding merge gate of [ADR-0021](0021-gates-and-harness-build-order.md) is deferred, and the merge rules are guidance in `CLAUDE.md`. The repository is made public by following the checklist in decision 7.
 4. **No outside contribution is accepted yet.** A contribution from another person would add a second copyright holder. The terms under which contributions are taken are decided first.
 5. **The license of every dependency is checked in CI** against a list of allowed licenses ([ADR-0020](0020-code-layout-and-rust-tools.md)).
-6. **The owner switches on secret scanning, push protection, and private vulnerability reporting** for the repository. `SECURITY.md` says how to report.
+6. **The owner switches on secret scanning, push protection, and private vulnerability reporting** for the repository. `SECURITY.md` says how to report. Deferred until the repository is public: the checklist in decision 7 does it.
+7. **The going-public checklist.** The owner does each step, in this order.
+   1. Before the repository is made public: create the separate identity for agents ([ADR-0021](0021-gates-and-harness-build-order.md) decision 9), proven with one pull request that it opens and the owner approves.
+   2. Before the repository is made public: search the whole history for secrets, and remove any secret that is found.
+   3. Before the repository is made public: confirm that `CONTRIBUTING.md` and `SECURITY.md` are true for a public repository.
+   4. Once the repository is public: switch on the ruleset on the default branch and the ruleset on version tags, with the settings ADR-0021 records (decisions 5 to 8 and 16). Prove them with a pull request that fails the check, with an attempt by the author to approve a pull request, and with the test in ADR-0021's open items of whether an empty bypass list binds the owner.
+   5. Once the repository is public: switch on secret scanning, push protection, and private vulnerability reporting.
 
 ## Alternatives considered
 
+- **A public repository from the first commit.** This was decision 3 until 2026-12-06. It gave the free rulesets that make the merge gate bind every actor, and free secret scanning and push protection. The owner chose to open source the project only when it is ready. The cost is that, while the repository is private, nothing on GitHub's side enforces the merge rules: they are guidance, backed by the local gates and the CI check.
 - **MIT or Apache-2.0.** Anyone could offer the engine as a paid service without publishing changes. Every project in the context that began this way and built a hosted business changed its license later, and its earlier releases stayed permissive.
 - **A source-available license, such as the Business Source License or the Functional Source License.** It protects a hosted business more strongly. It is not an open-source license, and the product is described as open source.
 - **MPL-2.0.** It covers changed files only and has no condition for network use, so it does not address a hosted copy.
-- **A private repository until the first release.** The ruleset that binds agents to the merge gate would not be available, and the harness depends on it.
-- **A private repository on a paid plan.** A recurring cost that buys only secrecy for code that is to be published anyway.
+- **A private repository on a paid plan.** It would keep the rulesets while private, for a recurring cost. The account stays on the Free plan.
 
 ## Consequences
 
 - An owner who runs the engine for themselves, changed or unchanged, has no obligation under the license.
 - A company that offers a changed engine as a service must publish its changes.
 - Some companies forbid AGPL software. They will not adopt the engine.
-- Every commit is public, including early and unfinished work. Secrets and the owner's data never enter the repository; secret scanning and push protection, switched on by the owner, are a second check, not the first.
+- Every commit becomes public when the repository does, including early and unfinished work. Secrets and the owner's data never enter the repository. Until the repository is public, no scan on GitHub's side checks for them; the history search in decision 7 is the check before it is published, and secret scanning and push protection are a second check after.
+- Until the repository is public, the merge rules are guidance. The local gates bind only an agent running under this project's settings, and the CI check runs and reports on every pull request. Nothing on GitHub's side blocks a direct push to the default branch or a merge while the check is red ([ADR-0021](0021-gates-and-harness-build-order.md) decision 22).
 - The owner can offer the hosted option and can license the code on other terms, as long as the owner holds all of the copyright, or holds the rights to license it through an agreement with each contributor.
 
 ## Open items

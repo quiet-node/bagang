@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, coverage level, allowed licenses, lints, and release profile set, the release profile told apart from a release build ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
 
 ## Context
 
@@ -25,7 +26,7 @@ The following was checked on 2026-12-05.
 1. **The engine is one package with modules.** The boundaries from earlier records, such as the single storage boundary ([ADR-0002](0002-sqlite-storage.md)), are module boundaries. Items are visible outside their module only where another module needs them, with `pub(crate)`.
 2. **Tests run with `cargo test`.**
 3. **Coverage is measured with cargo-llvm-cov,** in the hardening phase and in CI, not during implementation. The required level is 85% of lines ([ADR-0026](0026-test-strategy-and-engineering-standards.md)). Lines are counted rather than branches because branch coverage needs a nightly compiler, and the engine is built only with the compiler pinned by decision 7.
-4. **Dependencies are checked with cargo-deny:** advisories, licenses, banned packages, and sources. The allowed licenses are MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, ISC, Unicode-3.0, Zlib, and CC0-1.0. A license is added to the list only through a reviewed pull request. The list is the project's reading of which licenses fit the AGPL-3.0 license ([ADR-0019](0019-license-and-repository.md)). It is not a lawyer's opinion.
+4. **Dependencies are checked with cargo-deny:** advisories, licenses, banned packages, and sources. The allowed licenses are MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, ISC, Unicode-3.0, Zlib, and CC0-1.0. A license is added to the list only through a pull request that the owner reviews once the repository is public, and until then through a pull request under the merge rules of [ADR-0021](0021-gates-and-harness-build-order.md) decision 21. The list is the project's reading of which licenses fit the AGPL-3.0 license ([ADR-0019](0019-license-and-repository.md)). It is not a lawyer's opinion.
 5. **Clippy runs with `-D warnings`, and formatting is checked with `cargo fmt --check`.**
 6. **Unsafe code is forbidden** in the engine's own source, with `unsafe_code = "forbid"` in the package's lint settings.
 7. **The compiler version is pinned** in `rust-toolchain.toml`.

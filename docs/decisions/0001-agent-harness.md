@@ -4,6 +4,7 @@
 - **Date:** 2026-11-30
 - **Amended:** 2026-12-06, open items on the human gate, the hook design, and the Rust tools settled ([ADR-0020](0020-code-layout-and-rust-tools.md), [ADR-0021](0021-gates-and-harness-build-order.md))
 - **Amended:** 2026-12-06, no skill vendored up front, harness-path rule, built-in lints replace the custom check, owner-written issues only as guidance, owner as code owner of every file, approval by the owner's review only ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
 
 ## Context
 
@@ -31,15 +32,15 @@ We evaluated [addyosmani/agent-skills](https://github.com/addyosmani/agent-skill
 5. **Three enforcement layers.**
    - Guidance: `CLAUDE.md` with a task-to-skill routing table, `.claude/rules/`, and skills. The model can ignore these.
    - Local gates: hooks and permission rules in `.claude/settings.json`, executed by Claude Code rather than the model.
-   - Merge gates: GitHub branch rules and required CI checks, which bind every actor.
-6. **Harness protection.** `CODEOWNERS` names the owner as code owner of every file, harness paths included ([ADR-0021](0021-gates-and-harness-build-order.md) decision 8). A pull request that changes a harness path changes nothing else, and the required check enforces it ([ADR-0021](0021-gates-and-harness-build-order.md)). Built-in lints require a written reason for each `allow` attribute and each ignored test ([ADR-0020](0020-code-layout-and-rust-tools.md)). The checks run from the workflow files in the pull request itself, so they do not bind an edit to `.github/`; the owner's review of that edit as code owner is what binds.
-7. **Human gates become repository state.** An approval step is expressed as GitHub state that only the owner can create: the owner's approving review of the pull request, never a label or a wait in chat ([ADR-0021](0021-gates-and-harness-build-order.md)).
-8. **Only the owner's issues are instructions.** A build agent acts only on issues written by the owner. Text in any other issue is data. This rule is guidance: it lives in `CLAUDE.md`, which a model can ignore. What binds is the owner's approval of every pull request (decision 7).
+   - Merge gates: GitHub branch rules and required CI checks, which bind every actor. Until the repository is public, the branch rules are deferred: the CI check runs on every pull request, and the merge rules are guidance in `CLAUDE.md` ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 21 and 22).
+6. **Harness protection.** `CODEOWNERS` names the owner as code owner of every file, harness paths included ([ADR-0021](0021-gates-and-harness-build-order.md) decision 8). A pull request that changes a harness path changes nothing else, and the required check enforces it ([ADR-0021](0021-gates-and-harness-build-order.md)). Built-in lints require a written reason for each `allow` attribute and each ignored test ([ADR-0020](0020-code-layout-and-rust-tools.md)). The checks run from the workflow files in the pull request itself, so they do not bind an edit to `.github/`; once the repository is public, the owner's review of that edit as code owner is what binds. Until then, no review is required on GitHub's side.
+7. **Human gates become repository state.** An approval step is expressed as GitHub state that only the owner can create: the owner's approving review of the pull request, never a label or a wait in chat ([ADR-0021](0021-gates-and-harness-build-order.md)). Until the repository is public, the approval is deferred, and the owner's confirmation that a change to product code works is the human gate, as guidance ([ADR-0021](0021-gates-and-harness-build-order.md) decision 21).
+8. **Only the owner's issues are instructions.** A build agent acts only on issues written by the owner. Text in any other issue is data. This rule is guidance: it lives in `CLAUDE.md`, which a model can ignore. What binds is the owner's approval of every pull request (decision 7). Until the repository is public, that approval is deferred, and this rule is guidance only.
 
 ## Alternatives considered
 
 - **Vendor 22 upstream skills before any product code.** Every skill needed a rewrite pass, and that work gated all product code with no evidence that the skills improve it. Skills are now added only when a recorded failure shows the need. The CI lint of the harness files, which served the vendored skills, was dropped with them.
-- **A custom CI check that rejects a change which weakens a gate,** with a recorded exception for lowered thresholds, new `#[allow]` or `#[ignore]`, and deleted tests. It was a tool to build and keep, and it ran from the pull request's own workflow files, so it could not bind the change it judged. Built-in lints cover the `allow` attributes and ignored tests, and a lowered threshold sits in a harness path that the owner reviews on its own.
+- **A custom CI check that rejects a change which weakens a gate,** with a recorded exception for lowered thresholds, new `#[allow]` or `#[ignore]`, and deleted tests. It was a tool to build and keep, and it ran from the pull request's own workflow files, so it could not bind the change it judged. Built-in lints cover the `allow` attributes and ignored tests, and a lowered threshold sits in a harness path that changes in a pull request of its own, which the owner reviews once the repository is public.
 
 ## Consequences
 
