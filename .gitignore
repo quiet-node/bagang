@@ -4,3 +4,6 @@
 .env.*
 .claude/settings.local.json
 .claude/worktrees/
+*.db
+*.db-wal
+*.db-shm

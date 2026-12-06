@@ -4,6 +4,7 @@
 - **Date:** 2026-12-02
 - **Amended:** 2026-12-03, full flush on macOS and the upgrade procedure settled in [ADR-0017](0017-data-folder-backups-and-upgrades.md)
 - **Amended:** 2026-12-06, backup by `VACUUM INTO`, optimize on the write connection only, decision 7 withdrawn, a panic ends the process ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, how work reaches the database threads settled, the number of read connections kept in a named constant, a restore reopens every connection (build-readiness audit)
 
 ## Context
 
@@ -24,8 +25,8 @@ The following was checked on 2026-12-02.
 ## Decision
 
 1. **The engine uses rusqlite with SQLite compiled in.** Every installation runs the same SQLite version.
-2. **Database work runs on its own threads.** It never runs on the threads that serve requests.
-3. **One connection writes.** A small, fixed number of read-only connections serve reads, and the database itself refuses a write on them. The daily backup uses a connection of its own, with `VACUUM INTO`. One setup function configures every connection, and applies only the settings that are valid on a read-only connection; SQLite's optimize command is not one of them, because it fails on a read-only connection.
+2. **Database work runs on its own threads.** It never runs on the threads that serve requests. This code is written in the project, with no pool library. One dedicated `std::thread` owns the write connection and takes jobs over a channel. Each job replies on a oneshot channel. A dropped reply receiver never cancels a job. Read connections follow the same pattern.
+3. **One connection writes.** A small, fixed number of read-only connections, kept in a named constant, serve reads, and the database itself refuses a write on them. A restore ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 15) reopens every connection, the read connections included. The daily backup uses a connection of its own, with `VACUUM INTO`. One setup function configures every connection, and applies only the settings that are valid on a read-only connection; SQLite's optimize command is not one of them, because it fails on a read-only connection.
 4. **Each change is one transaction on the write connection.** It takes the write lock when it begins and runs to completion whether or not the caller is still connected.
 5. **A change is reported as saved only once it is on disk.** The engine uses SQLite's FULL setting. On macOS it also switches on SQLite's two full-flush settings, one for saves and one for checkpoints, without which FULL does not force data onto the disk there. They are set out in [ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 6.
 6. **Standard settings.** Write-ahead mode is on. Foreign key checks are on. Tables are strict about column types. The schema version is kept in SQLite's built-in version number, and the engine upgrades the schema at startup with an upgrade runner, as set out in [ADR-0017](0017-data-folder-backups-and-upgrades.md), including how foreign key checks are handled during an upgrade. The engine runs SQLite's optimize command on the write connection only: with the full analysis option when it opens the database, and plainly once a day.
@@ -59,5 +60,5 @@ The following was checked on 2026-12-02.
 ## Open items
 
 - The number of read connections, set by measurement.
-- Whether the code that passes work to the database threads, and the code that upgrades the schema, are written in the project or taken from small libraries.
+- Whether the code that upgrades the schema is written in the project or taken from a small library.
 - The save time on slow disks.

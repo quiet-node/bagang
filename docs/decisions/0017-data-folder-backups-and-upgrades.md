@@ -4,6 +4,7 @@
 - **Date:** 2026-12-03
 - **Amended:** 2026-12-05, name of the data folder settled ([ADR-0018](0018-product-name.md))
 - **Amended:** 2026-12-06, backup method, restore, pre-upgrade backups, file checks, moving the data folder, its contents, and the port of a development build, a release build marked by the release workflow, no reuse of a backup before an upgrade and its name with the time, restore stops serving before its backup, restore refused during a sign-in, what a restore keeps connected ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, the environment and the settings file read once in `main`, how a test gets its folder and its port (build-readiness audit)
 
 ## Context
 
@@ -59,9 +60,9 @@ The following was checked on 2026-12-05, for the folder's name.
 
 ### Moving the data folder
 
-16. **One variable, `BAGANG_DATA_DIR`, moves the data folder.** The server and the command-line tool both read it, and both read the port from the settings file in that folder. `XDG_DATA_HOME` is not honored in version 1.
+16. **One variable, `BAGANG_DATA_DIR`, moves the data folder.** The server and the command-line tool both read it, and both read the port from the settings file in that folder. `XDG_DATA_HOME` is not honored in version 1. `main` reads the environment and `settings.json` once and passes one settings value down; library code never reads an environment variable.
 17. **Only a release build may use the default data folder and the default port.** A release build is one made by the release workflow from a version tag; the workflow marks the build when it compiles it ([ADR-0022](0022-release-pipeline.md) decision 5). Every other build is a development build, whatever its profile, including one compiled locally with the release profile, `cargo build --release`, or `cargo install`. A development build refuses both defaults. It runs only against a folder named by `BAGANG_DATA_DIR`, so a schema change on a branch never upgrades the owner's real database. It starts only when `settings.json` in that folder names a port other than 12507, so a development server or command-line tool never reaches the owner's real server.
-18. **Tests use a temporary folder and a port of their own.**
+18. **Tests use a temporary folder and a port of their own.** The program reads `BAGANG_DATA_DIR` only in `main` and passes the folder down (decision 16). A test passes a temporary folder directly, or sets the variable on a child process with `Command::env`, never `std::env::set_var`. A test writes port 0 to `settings.json`, which asks the operating system for a free port, and reads back the address the server reports it bound ([ADR-0016](0016-local-address-and-finding-the-engine.md) decision 3).
 
 ## Alternatives considered
 
