@@ -85,10 +85,10 @@ join_dir() {
   esac
 }
 
-# The commit runs in the input cwd, moved by each `cd <dir> &&` or `cd <dir>;` before it that starts a command, then by each `git -C <dir>`, as git applies them. Any other `cd` blocks, including one after `|` or `||`, which may not move the shell that commits.
+# The commit runs in the input cwd, moved by each `cd <dir> &&` or `cd <dir>;` before it that starts the command, a line, or follows `;` or an earlier such `cd`, then by each `git -C <dir>`, as git applies them. Any other `cd` blocks, including one after `|`, `||`, or `&&`, which may not run in the shell that commits.
 dir=$(printf '%s' "$input" | jq -r '.cwd // empty') || exit 1
 [ -n "$dir" ] || block "the hook input has no cwd, so the repository the commit targets is unknown."
-cd_re="(^|&&|;|$nl)[[:blank:]]*cd[[:blank:]]+($arg)[[:blank:]]*(&&|;)"
+cd_re="(^|;|$nl)[[:blank:]]*cd[[:blank:]]+($arg)[[:blank:]]*(&&|;)"
 resolved=0
 rest=$before
 while [[ "$rest" =~ $cd_re ]]; do
