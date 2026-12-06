@@ -32,7 +32,7 @@ The repository is private, so no ruleset enforces these rules on GitHub's side (
 ## Secrets and data
 
 - Never put a secret, a bank credential, or real financial data in the repository, an issue, or a pull request.
-- Development never touches real data. A development build runs only against a folder named by `BAGANG_DATA_DIR` ([ADR-0017](docs/decisions/0017-data-folder-backups-and-upgrades.md) decision 17).
+- Development never touches real data. A development build runs only against a folder named by `BAGANG_DATA_DIR`, and starts only when `settings.json` in that folder names a port other than 12507 ([ADR-0017](docs/decisions/0017-data-folder-backups-and-upgrades.md) decision 17).
 
 ## Always written test first
 
@@ -42,6 +42,6 @@ These areas are written test first ([ADR-0026](docs/decisions/0026-test-strategy
 
 - [Product requirements](docs/prd/product-requirements.md).
 - [Decision records](docs/decisions/).
-- [Foundation audit](docs/audit/2026-12-06-foundation-audit.md).
+- [Foundation audit](docs/audit/2026-12-06-foundation-audit.md): a dated record, written before the repository went private.
 
-A record wins over memory. When a memory and a record disagree, follow the record.
+A record wins over memory. When a memory and a record disagree, follow the record. A decision record wins over the product requirements and over the dated files in `docs/audit/`.
