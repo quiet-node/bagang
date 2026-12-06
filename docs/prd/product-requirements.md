@@ -271,7 +271,7 @@ Open items are listed in each decision record.
 
 ### Before product code
 
-The harness is built first, in this order: an empty package, CI, `CLAUDE.md` with the deny rule and the two hooks, the two skills written in the project (Rust standards and money correctness), and the lints and the harness-path check. Other skills are added one at a time, when a recorded failure shows the need. The separate identity for agents and the rulesets are steps of the checklist for making the repository public ([ADR-0019](../decisions/0019-license-and-repository.md)). See [ADR-0001](../decisions/0001-agent-harness.md) and [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
+The harness is built first, in this order: an empty package, CI, `CLAUDE.md` with the deny rule and the two hooks, the two skills written in the project (Rust standards and money correctness), and the harness-path check. The lints were set with the empty package. Other skills are added one at a time, when a recorded failure shows the need. The separate identity for agents and the rulesets are steps of the checklist for making the repository public ([ADR-0019](../decisions/0019-license-and-repository.md)). See [ADR-0001](../decisions/0001-agent-harness.md) and [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
 
 ### First sprint
 
@@ -283,7 +283,7 @@ The first sprint builds one thin path through the whole product, including a rel
 4. One write and one read through the journal with a key check, by command line and by MCP, verified with a real MCP client.
 5. Verify which agent clients without a terminal reach the local MCP address, before any further MCP work (section 5, "To verify before finalizing").
 6. The scheduler, the daily backup, and restore.
-7. The release: a tag `v0.0.1` produces archives, checksums, and attestations.
+7. The release: a tag `v0.0.1` produces archives and checksums. Attestations are added once the repository is public ([ADR-0019](../decisions/0019-license-and-repository.md) decision 7).
 8. The install: the tap and the formula with its service. The engine is installed and started with Homebrew on a real Mac and on a clean Linux system.
 9. The upgrade: a second release, `v0.0.2`, carries a real schema change and proves `brew upgrade`, the backup before the upgrade, the restart, and the version error until the restart.
 

@@ -4,6 +4,7 @@
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, deny rules cut to one, harness-path rule, required check contents, identity before ruleset, release and repository protection, build order, the rule on owner-written issues stated as guidance ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
+- **Amended:** 2026-12-06, `clippy.toml` added to the harness paths, and the lints moved to step 2 of the build order (as built in #1 and #2)
 
 ## Context
 
@@ -55,12 +56,12 @@ A decision marked "Deferred until the repository is public" is the design that r
     3. CI with the one required job.
     4. `CLAUDE.md`, the deny rule, and the two hooks, each tried once.
     5. The two skills written here (ADR-0001).
-    6. The lints ([ADR-0020](0020-code-layout-and-rust-tools.md)) and the harness-path check.
+    6. The harness-path check, and a pull request that proves the lints of [ADR-0020](0020-code-layout-and-rust-tools.md) fail the required check. The lints themselves were set with step 2.
     7. The first sprint ([product requirements](../prd/product-requirements.md), section 8), as product code in small pull requests.
 
 ### Harness and repository protection
 
-15. **A pull request that changes a harness path changes nothing else.** The required check enforces it. The harness paths are `.github/`, `.claude/`, `CLAUDE.md`, `CODEOWNERS`, `deny.toml`, `rust-toolchain.toml`, and the lint settings in `Cargo.toml`. A change elsewhere in `Cargo.toml`, such as a new dependency, is not a harness change.
+15. **A pull request that changes a harness path changes nothing else.** The required check enforces it. The harness paths are `.github/`, `.claude/`, `CLAUDE.md`, `CODEOWNERS`, `deny.toml`, `rust-toolchain.toml`, `clippy.toml`, and the lint settings in `Cargo.toml`. A change elsewhere in `Cargo.toml`, such as a new dependency, is not a harness change.
 16. **A second ruleset protects version tags.** Only the owner creates a tag. The release workflow refuses a tag whose commit is not on the default branch. The ruleset is deferred until the repository is public; the release workflow's refusal holds now ([ADR-0022](0022-release-pipeline.md)).
 17. **Every action is pinned to a full commit hash,** and each workflow asks for the least permission it needs.
 18. **A scheduled workflow checks advisories every day** on the default branch.

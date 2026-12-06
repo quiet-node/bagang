@@ -34,6 +34,7 @@ The following was checked on 2026-12-05 and 2026-12-06. It is a reading of licen
    3. Before the repository is made public: confirm that `CONTRIBUTING.md` and `SECURITY.md` are true for a public repository.
    4. Once the repository is public: switch on the ruleset on the default branch and the ruleset on version tags, with the settings ADR-0021 records (decisions 5 to 8 and 16). Prove them with a pull request that fails the check, with an attempt by the author to approve a pull request, and with the test in ADR-0021's open items of whether an empty bypass list binds the owner.
    5. Once the repository is public: switch on secret scanning, push protection, and private vulnerability reporting.
+   6. Once the repository is public: add the artifact attestation to the release workflow ([ADR-0022](0022-release-pipeline.md) decision 4).
 
 ## Alternatives considered
 

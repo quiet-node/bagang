@@ -8,7 +8,7 @@ The name comes from the three-span bag in the Vietnamese folk tale of the starfr
 
 ## Status
 
-The design has been reviewed and corrected ([foundation audit](docs/audit/2026-12-06-foundation-audit.md)). No code exists yet. Nothing here can be installed or run. The repository is private until the project is ready to be open sourced ([ADR-0019](docs/decisions/0019-license-and-repository.md)).
+The design has been reviewed and corrected ([foundation audit](docs/audit/2026-12-06-foundation-audit.md)). No product code exists yet: the repository holds the design documents, an empty Rust package, and CI. Nothing here can be installed or run. The repository is private until the project is ready to be open sourced ([ADR-0019](docs/decisions/0019-license-and-repository.md)).
 
 ## Documents
 
