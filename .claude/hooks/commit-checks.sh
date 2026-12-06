@@ -29,73 +29,168 @@ block() {
 }
 plain="Commit with one of the plain forms the hook can place: \`git commit\`, \`git -C <dir> commit\`, or \`cd <dir> && git commit\`, with one commit per command."
 
+# Every check below needs the word commit in the command, once line continuations, backslashes, and quotes are gone, so a command without it is let through before the costlier reading.
+case "$(printf '%s' "$cmd" | tr -d "\\\\\"'$nl")" in
+  *commit*) ;;
+  *) exit 0 ;;
+esac
+
 # Reads the command as the shell splits it, so a separator, a flag, or a directory change inside a message cannot mislead the reading below. Each quoted string, and each character escaped with a backslash, becomes a token QSTR<n>Q; the originals are kept for a quoted directory. A backslash before a newline continues the line. A comment is dropped. The body of a here-document whose delimiter is quoted is dropped and its operator becomes <<QHDQ; such a body is not expanded by the shell, so it runs nothing.
+# The reading moves a position through the command and matches each pattern against a short window from that position, widened only while a token may run past it, so its cost grows with the length of the command, not its square.
 sq="'"
 plain_re="^[^\"$sq\\\\#<$nl]+"
 dq_re="^\"([^\"\\\\]|\\\\.)*\""
 sq_re="^${sq}[^${sq}]*${sq}"
 hd_re="^<<(-?)[[:blank:]]*($sq([[:alnum:]_.-]+)$sq|\"([[:alnum:]_.-]+)\"|\\\\([[:alnum:]_.-]+))"
+hd_open_re="^<<-?[[:blank:]]*([$sq\"\\\\]?[[:alnum:]_.-]*)$"
+window=128
+len=${#cmd}
+pos=0
+base=0
+buf=${cmd:0:4096}
 quoted=()
+nq=0
 bodies=()
 stripped=0
-s=
-r=$cmd
-while [ -n "$r" ]; do
-  if [[ "$r" =~ $plain_re ]] || [[ "$r" =~ $sq_re ]] || [[ "$r" =~ $dq_re ]]; then
-    m=${BASH_REMATCH[0]}
-    r=${r:${#m}}
-    case "$m" in
-      [\"\']*)
-        quoted+=("$m")
-        s+="QSTR$((${#quoted[@]} - 1))Q"
-        ;;
-      *) s+=$m ;;
-    esac
-    continue
+parts=()
+np=0
+last=
+
+add() {
+  parts[np]=$1
+  np=$((np + 1))
+  last=${1: -1}
+}
+
+add_quoted() {
+  quoted[nq]=$1
+  add "QSTR${nq}Q"
+  nq=$((nq + 1))
+}
+
+# Sets got to $2 bytes of the command from position $1. Bash 3.2 measures the whole string for each substring, so short reads come from a 4 KB slice that moves forward with the position.
+take() {
+  if [ "$1" -lt "$base" ] || { [ $(($1 + $2)) -gt $((base + 4096)) ] && [ $((base + 4096)) -lt "$len" ]; }; then
+    if [ "$2" -gt 2048 ]; then
+      got=${cmd:$1:$2}
+      return
+    fi
+    base=$1
+    buf=${cmd:base:4096}
   fi
-  c=${r:0:1}
-  r=${r:1}
+  got=${buf:$1-base:$2}
+}
+
+# Matches $1 at pos, widening the window while the window ends inside the token, and sets m. With $2, a match that fills a cut window, or no match where the window is a prefix that $2 matches, widens it; without $2, a quoted string with no closing quote in a cut window does.
+match_at() {
+  local w=$window win
+  while :; do
+    take "$pos" "$w"
+    win=$got
+    if [[ "$win" =~ $1 ]]; then
+      m=${BASH_REMATCH[0]}
+      [ $((pos + w)) -lt "$len" ] && [ -n "$2" ] && [ "${#m}" -eq "${#win}" ] || return 0
+    elif [ $((pos + w)) -ge "$len" ]; then
+      return 1
+    elif [ -n "$2" ] && ! [[ "$win" =~ $2 ]]; then
+      return 1
+    fi
+    w=$((w * 2))
+  done
+}
+
+# Sets eol to the position of the next newline at or after pos, or to len when there is none.
+next_nl() {
+  local w=$window win
+  while :; do
+    take "$pos" "$w"
+    win=$got
+    case "$win" in
+      *"$nl"*)
+        win=${win%%"$nl"*}
+        eol=$((pos + ${#win}))
+        return
+        ;;
+    esac
+    if [ $((pos + w)) -ge "$len" ]; then
+      eol=$len
+      return
+    fi
+    w=$((w * 2))
+  done
+}
+
+while [ "$pos" -lt "$len" ]; do
+  take "$pos" 1
+  c=$got
+  case "$c" in
+    "$sq" | \")
+      if [ "$c" = "$sq" ]; then re=$sq_re; else re=$dq_re; fi
+      if match_at "$re"; then
+        add_quoted "$m"
+        pos=$((pos + ${#m}))
+        continue
+      fi
+      ;;
+    \\ | '#' | '<' | "$nl") ;;
+    *)
+      take "$pos" "$window"
+      [[ "$got" =~ $plain_re ]]
+      m=${BASH_REMATCH[0]}
+      add "$m"
+      pos=$((pos + ${#m}))
+      continue
+      ;;
+  esac
+  pos=$((pos + 1))
   case "$c" in
     \\)
-      e=${r:0:1}
-      r=${r:1}
+      take "$pos" 1
+      e=$got
+      pos=$((pos + 1))
       if [ "$e" = "$nl" ]; then
-        s+=" "
+        add " "
       elif [ -n "$e" ]; then
-        if [ "$e" = "$sq" ]; then quoted+=("\"$e\""); else quoted+=("$sq$e$sq"); fi
-        s+="QSTR$((${#quoted[@]} - 1))Q"
+        if [ "$e" = "$sq" ]; then add_quoted "\"$e\""; else add_quoted "$sq$e$sq"; fi
       fi
       ;;
     '#')
-      case "${s: -1}" in
+      case "$last" in
         '' | [[:space:]\;\&\|\(\)\<\>])
-          r=${r#"${r%%"$nl"*}"}
+          next_nl
+          pos=$eol
           ;;
-        *) s+=$c ;;
+        *) add "$c" ;;
       esac
       ;;
     '<')
-      if [ "${r:0:2}" = "<<" ]; then
-        s+="<<<"
-        r=${r:2}
-      elif [[ "<$r" =~ $hd_re ]]; then
-        # A body entry is 1 or 0, for <<- or <<, then the delimiter.
-        bodies+=("${#BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}${BASH_REMATCH[5]}")
-        r=${r:${#BASH_REMATCH[0]}-1}
-        s+="<<QHDQ"
-        stripped=$((stripped + 1))
+      take "$pos" 2
+      if [ "$got" = "<<" ]; then
+        add "<<<"
+        pos=$((pos + 2))
       else
-        s+=$c
+        pos=$((pos - 1))
+        if match_at "$hd_re" "$hd_open_re"; then
+          # A body entry is 1 or 0, for <<- or <<, then the delimiter.
+          bodies+=("${#BASH_REMATCH[1]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}${BASH_REMATCH[5]}")
+          pos=$((pos + ${#m}))
+          add "<<QHDQ"
+          stripped=$((stripped + 1))
+        else
+          pos=$((pos + 1))
+          add "$c"
+        fi
       fi
       ;;
     "$nl")
-      s+=$c
+      add "$c"
       # Each pending here-document body ends at a line that holds only its delimiter, after leading tabs for <<-, or at the end of the command.
       for b in ${bodies[@]+"${bodies[@]}"}; do
-        while [ -n "$r" ]; do
-          line=${r%%"$nl"*}
-          r=${r:${#line}}
-          r=${r#"$nl"}
+        while [ "$pos" -lt "$len" ]; do
+          next_nl
+          take "$pos" $((eol - pos))
+          line=$got
+          pos=$((eol + 1))
           if [ "${b:0:1}" = 1 ]; then
             while [ "${line:0:1}" = $'\t' ]; do line=${line:1}; done
           fi
@@ -104,9 +199,11 @@ while [ -n "$r" ]; do
       done
       bodies=()
       ;;
-    *) s+=$c ;;
+    *) add "$c" ;;
   esac
 done
+s=
+[ "$np" -eq 0 ] || printf -v s '%s' "${parts[@]}"
 
 # A git invocation whose subcommand is commit, after optional global options such as `-C <dir>`, `-c k=v`, and `--no-pager`.
 ws='[[:space:]]'

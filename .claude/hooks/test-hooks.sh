@@ -333,15 +333,24 @@ run commit-checks.sh "$(pre "git commit -m x # don't")"
 check "clean crate: an apostrophe in a comment passes" 0 stderr ""
 
 echo "-- cost"
-quoted=$(i=0; while [ "$i" -lt 1000 ]; do printf '  "key%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
 TIMEFORMAT=%R
-{ time run commit-checks.sh "$(pre "cat > fixture.json <<'EOF'${nl}{${nl}${quoted}${nl}}${nl}EOF")"; } 2>"$work/time"
-check "clean crate: a 30 KB here-document full of double quotes is not a commit" 0 stderr ""
-secs=$(cat "$work/time")
-out=
-err="took $secs seconds"
-awk -v s="$secs" 'BEGIN { exit !(s <= 2) }' && code=0 || code=1
-check "same command: the hook takes 2 seconds or less" 0 stderr "took"
+# timed <name> <command>: the command is not a commit, passes, and takes the hook 2 seconds or less.
+timed() {
+  { time run commit-checks.sh "$(pre "$2")"; } 2>"$work/time"
+  check "clean crate: $1 is not a commit" 0 stderr ""
+  secs=$(cat "$work/time")
+  out=
+  err="took $secs seconds"
+  awk -v s="$secs" 'BEGIN { exit !(s <= 2) }' && code=0 || code=1
+  check "same command: the hook takes 2 seconds or less" 0 stderr "took"
+}
+quoted=$(i=0; while [ "$i" -lt 1000 ]; do printf '  "key%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
+timed "a 30 KB here-document full of double quotes" "cat > fixture.json <<'EOF'${nl}{${nl}${quoted}${nl}}${nl}EOF"
+timed "a 30 KB here-document with an unquoted delimiter" "cat > fixture.json <<EOF${nl}{${nl}${quoted}${nl}}${nl}EOF"
+words=$(i=0; while [ "$i" -lt 2000 ]; do printf 'x#y \\< commit '; i=$((i + 1)); done)
+timed "30 KB of plain text with comment marks, escapes, and the word commit" "echo $words"
+keyed=$(i=0; while [ "$i" -lt 1000 ]; do printf '  "commit%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
+timed "a 30 KB unquoted here-document whose keys say commit" "cat > fixture.json <<EOF${nl}{${nl}${keyed}${nl}}${nl}EOF"
 
 run commit-checks.sh 'not json'
 check "input that is not JSON: the hook fails, so onFailure blocks" 1 stderr "parse error"
