@@ -5,6 +5,7 @@
 - **Amended:** 2026-12-06, deny rules cut to one, harness-path rule, required check contents, identity before ruleset, release and repository protection, build order, the rule on owner-written issues stated as guidance ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
 - **Amended:** 2026-12-06, `clippy.toml` added to the harness paths, and the lints moved to step 2 of the build order (as built in #1 and #2)
+- **Amended:** 2026-12-06, pull request review added ([ADR-0027](0027-pull-request-review.md))
 
 ## Context
 
@@ -55,9 +56,10 @@ A decision marked "Deferred until the repository is public" is the design that r
     2. An empty package with one test and the pinned compiler.
     3. CI with the one required job.
     4. `CLAUDE.md`, the deny rule, and the two hooks, each tried once.
-    5. The two skills written here (ADR-0001).
-    6. The harness-path check, and a pull request that proves the lints of [ADR-0020](0020-code-layout-and-rust-tools.md) fail the required check. The lints themselves were set with step 2.
-    7. The first sprint ([product requirements](../prd/product-requirements.md), section 8), as product code in small pull requests.
+    5. The review skill ([ADR-0027](0027-pull-request-review.md)).
+    6. The two skills written here (ADR-0001).
+    7. The harness-path check, and a pull request that proves the lints of [ADR-0020](0020-code-layout-and-rust-tools.md) fail the required check. The lints themselves were set with step 2.
+    8. The first sprint ([product requirements](../prd/product-requirements.md), section 8), as product code in small pull requests.
 
 ### Harness and repository protection
 
@@ -73,10 +75,11 @@ A decision marked "Deferred until the repository is public" is the design that r
 21. **The merge rules are guidance in `CLAUDE.md`:**
     1. Every change reaches the default branch through a pull request. Nobody pushes to the default branch directly.
     2. A pull request is merged only when the one CI check of decision 7 is green.
-    3. A pull request that changes harness files or documents, and no product code, may be merged by the agent that leads the work once CI is green.
+    3. A pull request that changes harness files or documents, and no product code, may be merged by the agent that leads the work once CI is green and a review round has ended clean.
     4. A pull request that changes product code is merged only after the owner has tried the change and confirmed it (decision 12). Tests and coverage are added to the same pull request before the merge.
     5. The areas written test first stay test first (decision 13).
     6. Only the owner creates a version tag. An agent never creates or pushes one ([ADR-0022](0022-release-pipeline.md) decision 9).
+    7. A pull request is merged only after a review round that ended clean is recorded ([ADR-0027](0027-pull-request-review.md)).
 22. **What still enforces something mechanically, at no cost:** the deny rule against a push to the default branch, the hook before each commit, and the hook when the agent stops (decisions 2 to 4), and the CI check on every pull request (decision 7). The deny rule and the hooks bind only an agent running under this project's settings. The CI check reports a failure; nothing stops a merge while it is red. Nothing on GitHub's side blocks a direct push to the default branch while the repository is private.
 
 ## Alternatives considered

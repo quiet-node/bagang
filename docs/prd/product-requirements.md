@@ -4,6 +4,7 @@
 - **Last updated:** 2026-12-06
 - **Amended:** 2026-12-06, trust boundary, operations and owner commands, money rules, detailed boundaries, metric methods, roadmap, work queue, removed connections, reconnecting a bank, restore order and what it keeps connected, and release builds ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](../decisions/0019-license-and-repository.md))
+- **Amended:** 2026-12-06, pull request review added ([ADR-0027](../decisions/0027-pull-request-review.md))
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
@@ -265,13 +266,15 @@ Decided so far:
 
 - **Test strategy and engineering standards:** property tests for the money invariants, an upgrade test from every released version, a backup and restore round trip, and an authorization table with one row for every operation and kind of key. SQL uses bound parameters only, a panic ends the process, line coverage is at least 85%, and CI runs on Linux and macOS. See [ADR-0026](../decisions/0026-test-strategy-and-engineering-standards.md).
 
+- **Pull request review:** every pull request is reviewed by a panel of agents with fresh context, other than its author, sized by risk from 1 to 4 reviewers. A skeptic agent tries to refute each serious finding, the author fixes what survives, and the panel reviews again until a round ends clean, at most 3 rounds before the owner steps in. Each round is recorded as a comment on the pull request. Only Claude Code's own commands and subagents are used. See [ADR-0027](../decisions/0027-pull-request-review.md).
+
 Open items are listed in each decision record.
 
 ## 8. Roadmap
 
 ### Before product code
 
-The harness is built first, in this order: an empty package, CI, `CLAUDE.md` with the deny rule and the two hooks, the two skills written in the project (Rust standards and money correctness), and the harness-path check. The lints were set with the empty package. Other skills are added one at a time, when a recorded failure shows the need. The separate identity for agents and the rulesets are steps of the checklist for making the repository public ([ADR-0019](../decisions/0019-license-and-repository.md)). See [ADR-0001](../decisions/0001-agent-harness.md) and [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
+The harness is built first, in this order: an empty package, CI, `CLAUDE.md` with the deny rule and the two hooks, the review skill ([ADR-0027](../decisions/0027-pull-request-review.md)), the two skills written in the project (Rust standards and money correctness), and the harness-path check. The lints were set with the empty package. Other skills are added one at a time, when a recorded failure shows the need. The separate identity for agents and the rulesets are steps of the checklist for making the repository public ([ADR-0019](../decisions/0019-license-and-repository.md)). See [ADR-0001](../decisions/0001-agent-harness.md) and [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
 
 ### First sprint
 
