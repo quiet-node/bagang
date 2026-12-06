@@ -16,6 +16,9 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty') || exit 1
+# A backslash before a newline continues the line, as in the shell.
+nl=$'\n'
+cmd=${cmd//\\$nl/ }
 
 block() {
   echo "Commit blocked: $1" >&2
@@ -80,7 +83,6 @@ join_dir() {
 # The commit runs in the input cwd, moved by each `cd <dir> &&` or `cd <dir>;` before it, then by each `git -C <dir>`, as git applies them. Any other `cd` blocks.
 dir=$(printf '%s' "$input" | jq -r '.cwd // empty') || exit 1
 [ -n "$dir" ] || block "the hook input has no cwd, so the repository the commit targets is unknown."
-nl=$'\n'
 cd_re="(^|[;&|(\`$nl])[[:blank:]]*cd[[:blank:]]+($arg)[[:blank:]]*(&&|;)"
 resolved=0
 rest=$before
