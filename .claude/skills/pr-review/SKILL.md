@@ -43,7 +43,7 @@ Follow ADR-0027 decision 13. Use [classes.md](classes.md) to tell whether the pu
 1. `gh pr view <n> --repo quiet-node/bagang --json headRefOid,body,comments`. Write down `headRefOid` as `<head>`, in full.
 2. Find every earlier comment whose first line starts with `## Review round` and every one that starts with `## After round`. Every comment is posted from the owner's account, so the author login does not tell a round from an owner's decision: only these headings do.
 3. This round's number is one more than the highest earlier `## Review round` number, or 1 if there is none.
-4. Its count toward the cap is the number of `## Review round` comments after the last `## After round` comment that records the owner choosing more fixes, plus 1. "After 3 rounds that do not end clean, the work stops and goes to the owner with the open findings. ... After the owner chooses more fixes, the count restarts at 0." (ADR-0027 decision 6)
+4. Its count toward the cap is the number of `## Review round` comments that did not end clean, after the last `## After round` comment that records the owner choosing more fixes. If this round does not end clean, it adds 1. "After 3 rounds that do not end clean, the work stops and goes to the owner with the open findings. ... After the owner chooses more fixes, the count restarts at 0." (ADR-0027 decision 6)
 5. If the latest `## Review round` comment ends with the stopped result, and no `## After round` comment after it records the owner choosing more fixes, stop: the work waits for the owner.
 
 ## 5. Make the review checkout
@@ -86,8 +86,8 @@ If any check fails, the round is void: post nothing, find out what changed the b
 
 ## 10. Post the round comment
 
-1. Fill [round-comment.md](round-comment.md). The result is clean when it has no confirmed blocker and no confirmed should-fix finding. If it is not clean and its count toward the cap is 3, use the stopped result.
-2. Write the comment to a file outside the repository, `f="$(mktemp -d)/round.md"`, and post it with `gh pr comment <n> --repo quiet-node/bagang --body-file "$f"`. Never pass the comment as inline text.
+1. Fill [round-comment.md](round-comment.md). The result is clean when it has no confirmed blocker and no confirmed should-fix finding. If it is not clean and, with this round, 3 counted rounds have not ended clean, use the stopped result.
+2. Run `mktemp -d` and note the absolute folder it prints. Write the comment to `round.md` in that folder, outside the repository, and post it with `gh pr comment <n> --repo quiet-node/bagang --body-file <that folder>/round.md`. Never pass the comment as inline text.
 3. Leave `<dir>`: `cd` back to the checkout where this session started, then `git worktree remove <dir>`.
 
 ## 11. After the round

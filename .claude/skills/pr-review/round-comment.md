@@ -6,7 +6,7 @@ The lead fills the template below, writes it to a file outside the repository, a
 
 How to fill it:
 
-- `<number>`: the round number of step 4. `<count>`: its count toward the cap.
+- `<number>`: the round number of step 4. `<unclean>`: the count toward the cap of step 4, this round included when it does not end clean.
 - Copy each finding's file, line, level, lens, and failure from the reviewer's answer. Shorten only the failure text, and keep its concrete input and wrong result.
 - A finding the skeptic confirmed goes under Confirmed findings. A finding it refuted goes under Refuted findings, with the skeptic's reason. A finding it confirmed as a note, and every note a reviewer gave, goes under Notes.
 - What was fixed: for round 1, `Nothing: this is the first round.` For a later round, each commit in `git log --format='%H %s' <previous round's head>..<head>`, with the earlier finding it fixes. For product code, name each commit that changes behavior the owner tried; the merge waits until the owner has tried it.
@@ -20,7 +20,7 @@ How to fill it:
 
 Commit reviewed: `<head, all 40 characters>`
 
-Round <count> of 3 since <the pull request was opened | the owner's decision of <link to the `## After round` comment>>.
+Rounds that did not end clean since <the pull request was opened | the owner's decision of <link to the `## After round` comment>>: <unclean> of 3.
 
 **Class:** <classes, each with its reason>.
 

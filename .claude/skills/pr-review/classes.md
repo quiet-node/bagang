@@ -1,6 +1,6 @@
 # Class and lenses
 
-The rules are ADR-0027 decision 2, ADR-0021 decision 15, and ADR-0026 decision 13, as they stand on `origin/main`. Quoted text below is copied from those records. When a record and this file disagree, the record wins: read it with `git show origin/main:docs/decisions/<file>`.
+The rules are ADR-0027 decision 2, ADR-0021 decision 15, and ADR-0026 decision 13, as they stand on `origin/main`. Quoted text below is copied from those records. A line marked **Skill's own test** is not a record's wording: no record defines a document or product code, so the skill applies that test until a record does. When a record and this file disagree, the record wins: read it with `git show origin/main:docs/decisions/<file>`.
 
 ## Inputs
 
@@ -18,21 +18,21 @@ A pull request is in every class whose test it meets.
 
 The paths, from ADR-0021 decision 15: "The harness paths are `.github/`, `.claude/`, `CLAUDE.md`, `CODEOWNERS`, `deny.toml`, `rust-toolchain.toml`, `clippy.toml`, the lint and profile settings in `Cargo.toml` (`[lints]` and `[profile.*]`), and the three gate records: `docs/decisions/0021-gates-and-harness-build-order.md`, `docs/decisions/0026-test-strategy-and-engineering-standards.md`, and `docs/decisions/0027-pull-request-review.md`." It adds: "A change elsewhere in `Cargo.toml`, such as a new dependency, is not a harness change."
 
-For `Cargo.toml`, read `git -C <dir> show <head>:Cargo.toml` beside the diff. A changed line belongs to the last table header (`[...]`) above it. A changed line under `[lints]`, a `[lints.*]` table, or a `[profile.*]` table is a harness change. A changed line under any other table is not.
+**Skill's own test** for `Cargo.toml`: read `git -C <dir> show <head>:Cargo.toml` beside the diff. A changed line belongs to the last table header (`[...]`) above it. A changed line under `[lints]`, a `[lints.*]` table, or a `[profile.*]` table is a harness change. A changed line under any other table is not.
 
 ### Test first
 
 "A pull request is in the test-first class when its ticket's Test first section says yes, when it touches an area of ADR-0026 decision 13, or when the change is otherwise sensitive for security, can lose data, or is hard to reverse (the same decision)." (ADR-0027 decision 2)
 
-The areas, from ADR-0026 decision 13: "money; the journal and undo; keys and authorization; upgrades; backup and restore; import and duplicate matching; secrets." With no ticket, the class comes from the paths and the catch-all alone. When unsure, put the pull request in the class: a lens too many costs time, a lens too few misses a defect.
+The areas, from ADR-0026 decision 13: "money; the journal and undo; keys and authorization; upgrades; backup and restore; import and duplicate matching; secrets." With no ticket, the class comes from the paths and the catch-all alone. **Skill's own test:** when unsure, put the pull request in the class.
 
 ### Documents only
 
-"A pull request that changes documents only" (ADR-0027 decision 2). Every changed path is a document: a Markdown file (`*.md`). A document that is also a harness path, such as `CLAUDE.md` or a gate record, puts the pull request in the harness class as well.
+"A pull request that changes documents only" (ADR-0027 decision 2). **Skill's own test:** every changed path is a Markdown file (`*.md`). A document that is also a harness path, such as `CLAUDE.md` or a gate record, puts the pull request in the harness class as well.
 
 ### Standard code change
 
-Any changed path that is neither a document nor a harness path is product code: for example `src/`, `tests/`, `Cargo.lock`, or `Cargo.toml` outside `[lints]` and `[profile.*]`. A pull request with product code is a standard code change, and also test first when that test holds.
+"A standard code change" (ADR-0027 decision 2). **Skill's own test:** any changed path that is neither a Markdown file nor a harness path is product code, for example `src/`, `tests/`, `Cargo.lock`, or `Cargo.toml` outside `[lints]` and `[profile.*]`. A pull request with product code is a standard code change, and also test first when that test holds.
 
 ## The lenses of each class
 
@@ -49,7 +49,7 @@ Any changed path that is neither a document nor a harness path is product code: 
 
 Give the reviewer its lens text exactly as written here.
 
-- **records**: "1 reviewer, for agreement with the records." (ADR-0027 decision 2) The reviewer checks the changed documents against the records in `docs/decisions/` and the product requirements in `docs/prd/`.
+- **records**: "1 reviewer, for agreement with the records." (ADR-0027 decision 2)
 - **correctness**, standard code change: "One reviews correctness." (ADR-0027 decision 2)
 - **correctness**, harness: "The other checks that the change is correct and does what its ticket asks." (ADR-0027 decision 2)
 - **tests and simplicity**: "The other reviews tests and simplicity: the acceptance criteria of the ticket are met, the tests prove them, none is ignored, skipped, or weakened unless the ticket says so, nothing needless was added, and the records are followed." (ADR-0027 decision 2)
