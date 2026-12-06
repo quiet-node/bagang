@@ -1,5 +1,9 @@
 //! Bagang: a budgeting engine built for AI agents.
 
+#[test]
+#[ignore]
+fn t() {}
+
 #[cfg(test)]
 mod tests {
     #[test]
