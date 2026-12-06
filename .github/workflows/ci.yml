@@ -72,15 +72,25 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: cargo test --locked
-      # No lint asks for a reason on an ignored documentation test, so CI refuses one that rustdoc reports as ignored (ADR-0026 decision 20).
-      - name: Refuse an ignored documentation test
+      # No lint asks for a reason on an ignored documentation test, so CI refuses any test that the run reports as ignored with no reason (ADR-0026 decision 20). A test ignored with a reason ends its line with `... ignored, <reason>`; a test ignored with none, such as a documentation test fenced `ignore`, ends it with `... ignored`. The step fails correctly with or without `set -e` and `pipefail`.
+      - name: Run the tests and refuse a test ignored with no reason
         shell: bash
         run: |
-          cargo test --locked --doc -- --color never | tee "$RUNNER_TEMP/doctests.log"
-          if grep -E '\.\.\. ignored$' "$RUNNER_TEMP/doctests.log"; then
-            echo "::error::rustdoc reports a documentation test as ignored. Fence it no_run or text instead (ADR-0026 decision 20)."
+          log="$(mktemp)"
+          rc=0
+          cargo test --locked -- --color never > "$log" 2>&1 || rc=$?
+          cat "$log"
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          found=0
+          grep -E '\.\.\. ignored$' "$log" || found=$?
+          if [ "$found" -eq 0 ]; then
+            echo "::error::The test run reports a test as ignored with no reason. Give an ignored test a reason, and fence a documentation test no_run or text instead of ignore (ADR-0026 decision 20)."
             exit 1
+          elif [ "$found" -ne 1 ]; then
+            echo "::error::The test output could not be read."
+            exit 2
           fi
 
   deny:

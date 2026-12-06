@@ -60,7 +60,7 @@ CAP_LINTS = '[build]\nrustflags = ["--cap-lints", "allow"]\n'
 
 
 # Each case: name, changes as {path: new text, or None to delete, or ("rename", new path),
-# or ("symlink", link target)},
+# or ("symlink", link target), or ("index", text) to stage a file in the index only},
 # commits that land on the base branch after the case branched, and the expected exit code.
 CASES = [
     ("harness only", {".github/workflows/ci.yml": "name: CI 2\n"}, None, 0),
@@ -110,14 +110,24 @@ CASES = [
     ("no change", {}, None, 0),
 ]
 
+# Case variants of harness names, each added with a src change. Each must fail as mixed and be
+# listed as a harness path. They are staged in the index only, so that a case-insensitive file
+# system does not fold them into the base files of the same name.
+CASE_VARIANTS = [
+    ("claude.md", "# Bagang\n"),
+    ("cargo.toml", CARGO),
+    (".Cargo/config.toml", CAP_LINTS),
+    (".Claude/settings.json", "{}\n"),
+]
 
-def git(repo, *args):
-    """Run git in the temporary repository with a fixed identity and no signing."""
-    subprocess.run(
+
+def git(repo, *args, stdin=None):
+    """Run git in the temporary repository with a fixed identity and no signing, and return its output."""
+    return subprocess.run(
         ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid",
          "-c", "commit.gpgsign=false", *args],
-        cwd=repo, check=True, capture_output=True, text=True,
-    )
+        cwd=repo, check=True, capture_output=True, text=True, input=stdin,
+    ).stdout
 
 
 def write(repo, files):
@@ -129,6 +139,10 @@ def write(repo, files):
         elif content[0] == "rename":
             (repo / content[1]).parent.mkdir(parents=True, exist_ok=True)
             git(repo, "mv", path, content[1])
+        elif content[0] == "index":
+            blob = git(repo, "hash-object", "-w", "--stdin", stdin=content[1]).strip()
+            git(repo, "-c", "core.ignorecase=false", "update-index", "--add",
+                "--cacheinfo", f"100644,{blob},{path}")
         elif content[0] == "symlink":
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
@@ -177,6 +191,10 @@ def main():
     for name, changes, base_moves, expected in CASES:
         code, output = run_case(changes, base_moves)
         report(name, expected, code, output, code == expected)
+    for path, text in CASE_VARIANTS:
+        code, output = run_case({path: ("index", text), "src/lib.rs": "//! Changed.\n"}, None)
+        report(f"case variant {path} and src", 1, code, output,
+               code == 1 and f"harness: {path}\n" in output)
     code, output = run_case({}, None, base="0" * 40)
     report("unknown base commit", 2, code, output, code == 2)
     print(f"{total - failures} of {total} cases passed.")

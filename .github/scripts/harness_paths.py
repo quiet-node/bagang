@@ -6,11 +6,13 @@ Usage: harness_paths.py BASE HEAD
 The change is the diff from the merge base of BASE and HEAD to HEAD, the same
 range a pull request shows. The harness paths are those of ADR-0021 decision 15,
 with their alternate names: a harness directory named without its slash, a
-symbolic link, `.clippy.toml`, and `rust-toolchain`. A changed Cargo.toml is
-split by meaning: its lint and profile settings (`[lints]` and `[profile.*]`)
-are harness settings, and the rest of the file is not. A Cargo.toml change that
-alters no setting at all, such as a comment, is counted as a harness change, so
-that the check fails closed.
+symbolic link, `.clippy.toml`, and `rust-toolchain`. Names are compared
+without regard to case, so `claude.md` and `.Cargo/config.toml` are harness
+paths, and so is a path that differs from Cargo.toml only in case. A changed
+Cargo.toml is split by meaning: its lint and profile settings (`[lints]` and
+`[profile.*]`) are harness settings, and the rest of the file is not. A
+Cargo.toml change that alters no setting at all, such as a comment, is counted
+as a harness change, so that the check fails closed.
 
 Exit codes: 0 when the change is harness only or has no harness path, 1 when
 the change mixes the two, 2 when the check could not run.
@@ -49,6 +51,8 @@ HARNESS_FILES = frozenset(
 )
 SYMLINK_MODE = "120000"
 CARGO_TOML = "Cargo.toml"
+FOLDED_DIRS = tuple(name.casefold() for name in HARNESS_DIRS)
+FOLDED_FILES = frozenset(name.casefold() for name in HARNESS_FILES | {CARGO_TOML})
 CARGO_HARNESS_KEYS = ("lints", "profile")
 
 
@@ -95,8 +99,12 @@ def cargo_parts(base, head):
 
 
 def is_harness(path):
-    """Say whether a path other than Cargo.toml is a harness path."""
-    return path in HARNESS_FILES or path.startswith(HARNESS_DIRS)
+    """Say whether a path other than Cargo.toml is a harness path, without regard to case.
+
+    A path that differs from Cargo.toml only in case is a harness path.
+    """
+    name = path.casefold()
+    return name in FOLDED_FILES or name.startswith(FOLDED_DIRS)
 
 
 def classify(base, head):
