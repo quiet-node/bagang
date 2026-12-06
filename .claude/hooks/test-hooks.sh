@@ -365,6 +365,11 @@ words=$(i=0; while [ "$i" -lt 3000 ]; do printf 'x#y \\< commit '; i=$((i + 1));
 timed "42 KB of plain text with comment marks, escapes, and the word commit" "echo $words"
 keyed=$(i=0; while [ "$i" -lt 1500 ]; do printf '  "commit%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
 timed "a 51 KB unquoted here-document whose keys say commit" "cat > fixture.json <<EOF${nl}{${nl}${keyed}${nl}}${nl}EOF"
+# These two are sized so that a pattern substitution over the whole command for each backslash-newline takes over 4 seconds on a recent Mac.
+continued=$(i=0; while [ "$i" -lt 900 ]; do printf 'run_step_%04d --flag value --other-flag value2 \\\n' "$i"; i=$((i + 1)); done)
+timed "a 44 KB quoted here-document that mentions a commit, with 900 backslash-newlines" "cat > setup.sh <<'EOF'${nl}# release commit${nl}${continued}${nl}EOF"
+continued=$(i=0; while [ "$i" -lt 6000 ]; do printf 'a\\\n'; i=$((i + 1)); done)
+timed "echo commit with 6000 backslash-newlines" "echo commit ${continued}"
 
 run commit-checks.sh 'not json'
 check "input that is not JSON: the hook fails, so onFailure blocks" 1 stderr "parse error"
@@ -399,6 +404,18 @@ mkdir .cargo
 printf '[build]\n' >.cargo/config.toml
 run stop-checks.sh "$(stop false)"
 check "change under .cargo: every test runs" 0 stdout "\`cargo test --locked\` failed"
+
+make_crate b-fails
+printf '' >.clippy.toml
+run stop-checks.sh "$(stop false)"
+check "change to .clippy.toml: every test runs" 0 stdout "\`cargo test --locked\` failed"
+
+# The file names the toolchain already in use, so rustup installs nothing.
+toolchain=$(rustup show active-toolchain 2>/dev/null)
+make_crate b-fails
+printf '%s\n' "${toolchain%% *}" >rust-toolchain
+run stop-checks.sh "$(stop false)"
+check "change to rust-toolchain: every test runs" 0 stdout "\`cargo test --locked\` failed"
 
 make_crate b-passes
 printf 'pub fn two() -> u8 {\n    let unused = 3;\n    2\n}\n' >>src/a.rs

@@ -209,8 +209,8 @@ arg='[^[:space:];&|()`]+'
 opt="(-C$ws+$arg|-c$ws+$arg|--(git-dir|work-tree|namespace|exec-path)$ws+$arg|--[[:alnum:]-]+(=$arg)?|-[[:alpha:]])"
 commit_re="(^|[^[:alnum:]_.-])git($ws+$opt)*$ws+commit([[:space:];&|)\`]|$)"
 if ! [[ "$s" =~ $commit_re ]]; then
-  flat=${cmd//\\$nl/}
-  flat=$(printf '%s' "$flat" | tr -d "\"'")
+  # Joins each backslash-newline and drops quotes in one external pass, since a bash pattern substitution over the whole command is slow on bash 3.2.
+  flat=$(printf '%s\n' "$cmd" | awk '{ if (sub(/\\$/, "")) printf "%s", $0; else print }' | tr -d "\"'")
   if [[ "$flat" =~ $commit_re ]]; then
     block "the command names a git commit only inside a quoted string, so the hook cannot tell where it runs. $plain Text that only mentions a commit goes in a file, for example with \`--body-file\`."
   fi
@@ -218,7 +218,8 @@ if ! [[ "$s" =~ $commit_re ]]; then
 fi
 match=${BASH_REMATCH[0]}
 before=${s%%"$match"*}
-after=${s#*"$match"}
+# Slices by position, since ${s#*"$match"} takes time in the square of the length on bash 3.2.
+after=${s:${#before}+${#match}}
 # The character the match starts with, when it is not git itself, belongs to the text before the commit.
 lead=${match%%git*}
 before=$before$lead
@@ -272,7 +273,8 @@ words=0
 rest=$s
 while [[ "$rest" =~ $cd_word_re ]]; do
   words=$((words + 1))
-  rest=${rest#*"${BASH_REMATCH[0]}"}
+  pre=${rest%%"${BASH_REMATCH[0]}"*}
+  rest=${rest:${#pre}+${#BASH_REMATCH[0]}}
 done
 [ "$words" -eq "$resolved" ] || block "the command changes directory in a form the hook does not follow, such as \`cd\` before a newline or \`||\`, or after the commit. $plain"
 # The hook runs before the whole command, so any other command before the commit would run after the checks and before git stores the tree.
@@ -294,10 +296,11 @@ case "$match" in
 esac
 segment=${segment%%[;&|)\`"$nl"]*}
 # The hook reads past a here-document body only when the commit itself reads it, so a body that another command runs is never skipped unread.
-others=${segment//<<QHDQ/}
+# The removals run in sed: a bash pattern substitution with many matches is slow on bash 3.2. The segment holds no newline.
+others=$(printf '%s' "$segment" | sed 's/<<QHDQ//g')
 [ $(((${#segment} - ${#others}) / 6)) -eq "$stripped" ] || block "the command holds a here-document that the commit does not read, and the hook does not read its body. Run that command on its own. $plain"
 # The shell expands a here-document whose delimiter is not quoted, so a command in its body would run before git stores the tree.
-case "${others//<<</}" in
+case "$(printf '%s' "$others" | sed 's/<<<//g')" in
   *'<<'*) block "the commit reads a here-document whose delimiter is not quoted, so the shell expands its body before git runs. Quote the delimiter, as in <<'EOF', or write the message to a file and commit with \`-F <file>\`." ;;
 esac
 cannot="the commit names paths, or uses an option that stores a tree other than the index (or, with -a, the tracked files as they are in the working tree), so the hook cannot build the tree the commit stores. Stage what the commit should hold with \`git add\`, then commit without paths, \`--\`, \`-i\`, \`-o\`, \`-p\`, \`--interactive\`, or \`--pathspec-from-file\`. $plain"

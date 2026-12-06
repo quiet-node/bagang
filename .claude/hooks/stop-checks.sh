@@ -27,7 +27,7 @@ full=0
 set --
 while IFS= read -r f; do
   case "$f" in
-    src/lib.rs | src/main.rs | src/bin/* | build.rs | tests/* | benches/* | examples/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | clippy.toml | .cargo/*)
+    src/lib.rs | src/main.rs | src/bin/* | build.rs | tests/* | benches/* | examples/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | rust-toolchain | clippy.toml | .clippy.toml | .cargo/*)
       rust=1
       full=1
       ;;
