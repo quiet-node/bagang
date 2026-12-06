@@ -64,6 +64,17 @@ Every pull request is reviewed as [ADR-0027](docs/decisions/0027-pull-request-re
 
 These areas are written test first ([ADR-0026](docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 13): money; the journal and undo; keys and authorization; upgrades; backup and restore; import and duplicate matching; secrets. Any other change that is sensitive for security, can lose data, or is hard to reverse is also written test first.
 
+## Definition of done
+
+A pull request is done when all of these hold ([ADR-0026](docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 25):
+
+1. The implementation is complete, and the fast checks and the targeted tests for the new code pass.
+2. The owner has tried the change from the pull request's branch and confirmed that it works. Until the repository is public, this applies to a change to product code only.
+3. The required tests for the areas it touches, and the coverage, are added to the same pull request. In a test-first area, the tests are written before the code and are in the pull request when the owner tries the change.
+4. The required check passes on Linux and macOS, or, for a pull request that changes no product code, the recorded stand-in of ADR-0026 decision 27 exists.
+5. The owner approves after the last push. This is deferred until the repository is public; until then, the merge rules above apply.
+6. A review round that ended clean is recorded on the pull request. For product code the review runs after items 2 and 3; for a pull request with no product code it runs once CI is green, or its recorded stand-in exists.
+
 ## Where the design lives
 
 - [Product requirements](docs/prd/product-requirements.md).
