@@ -47,7 +47,8 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ github.job }}-
       - run: cargo clippy --all-targets --locked -- -D warnings
 
   test:
@@ -71,7 +72,8 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ github.job }}-
       - run: cargo test --locked
 
   deny:
@@ -90,8 +92,8 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ github.job }}-
       - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-deny@0.22.3
@@ -114,17 +116,62 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ github.job }}-
       - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-llvm-cov@0.9.3
       - run: cargo llvm-cov --locked --fail-under-lines 85
 
+  # A pull request that changes a harness path changes nothing else (ADR-0021 decision 15). The check compares the merge base of two commits with the second: on a pull request, its base and head; on a push to the default branch, the commit before the push and the commit pushed; on a manual run, the default branch and the commit run, or the commit's parent when the run is on the default branch itself. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped.
+  harness-paths:
+    name: harness paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test the harness-path check
+        run: python3 .github/scripts/test_harness_paths.py
+      - name: Check that a harness change stands alone
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          case "$EVENT" in
+            pull_request)
+              base="$PR_BASE"
+              head="$PR_HEAD"
+              ;;
+            push)
+              base="$PUSH_BEFORE"
+              head="$SHA"
+              ;;
+            workflow_dispatch)
+              head="$SHA"
+              base="$(git merge-base "origin/$DEFAULT_BRANCH" "$head")"
+              if [ "$base" = "$head" ]; then
+                base="$(git rev-parse "$head^")"
+              fi
+              ;;
+            *)
+              echo "::error::No base commit is defined for the event $EVENT."
+              exit 2
+              ;;
+          esac
+          python3 .github/scripts/harness_paths.py "$base" "$head"
+
   # The one check the merge rules require. No ruleset requires it on GitHub's side while the repository is private (ADR-0021 decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
   required:
     name: required
     if: always()
-    needs: [fmt, clippy, test, deny, coverage]
+    needs: [fmt, clippy, test, deny, coverage, harness-paths]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
