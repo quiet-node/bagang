@@ -13,9 +13,23 @@ The repository is private, so no ruleset enforces these rules on GitHub's side (
 - Every change reaches the default branch through a pull request.
 - Nobody pushes to the default branch directly.
 - A pull request is merged only when the one CI check is green.
-- A pull request that changes harness files or documents, and no product code, may be merged by the agent that leads the work once CI is green.
-- A pull request that changes product code is merged only after the owner has tried the change and confirmed it. Tests and coverage are added to the same pull request before the merge.
+- A pull request that changes harness files or documents, and no product code, may be merged by the agent that leads the work once CI is green and a review round that ended clean is recorded.
+- A pull request that changes product code is merged only after the owner has tried the change and confirmed it, and after a review round that ended clean is recorded. Tests and coverage are added to the same pull request before the merge. A fix made after the owner's trial that changes behavior the owner tried waits for a new trial.
 - The test-first areas below stay test first.
+- Every pull request passes the review below before it merges.
+
+## Review
+
+Every pull request is reviewed as [ADR-0027](docs/decisions/0027-pull-request-review.md) sets out. The record wins over this summary.
+
+- Reviewers are agents other than the author, each with fresh context. A reviewer and the skeptic read and run checks, and never change the branch. The author never reviews its own change and never acts as its skeptic.
+- The panel follows what the pull request changes. Documents only: 1 reviewer. A standard code change: 2. A test-first area: 4, one of them using `/security-review`. A harness path: 2, one asking only whether a gate is weakened. In more than one class: the larger panel, and a harness path always gets the harness panel.
+- A finding names the file and line, a concrete failure, and a level: blocker, should fix, or note. A pull request that mixes unrelated changes is a blocker.
+- A skeptic tries to refute each blocker and each should-fix finding. Only a finding that survives counts.
+- The author fixes every confirmed blocker and every confirmed should-fix finding, and the panel reviews again. A round is clean when it has no confirmed blocker and no confirmed should-fix finding.
+- If 3 rounds do not end clean, the work stops and goes to the owner, who decides how it continues. The merge still needs a clean round.
+- Each round is one comment on the pull request: the reviewers that ran, the confirmed findings, the refuted findings with reasons, and what was fixed. A clean round counts only for the last commit: any push after it needs a new round.
+- When it runs. Documents or harness: once CI is green. Product code: after the owner's trial and after the tests and coverage are added. A fix made after the trial that changes behavior the owner tried is named in the round comment, and the merge waits until the owner has tried that fix and confirmed it.
 
 ## Git
 
