@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stop hook (ADR-0021 decision 4): when Rust code changed against the default branch, it runs `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` scoped to the changed modules, and sends the agent back to work when either fails.
+# Stop and SubagentStop hook (ADR-0021 decision 4): when Rust code changed against the default branch, it runs `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` scoped to the changed modules, and sends the agent back to work when either fails.
 # Guard against an endless loop: when the agent is already continuing because of a stop hook (`stop_hook_active`), a failure is reported to the owner and the agent is allowed to stop.
 
 input=$(cat)
@@ -52,7 +52,8 @@ fail() {
     jq -n --arg m "Stop checks still fail after one retry: \`$1\` failed in $root." '{systemMessage: $m}'
   else
     jq -n --arg r "\`$1\` failed in $root. Fix it, run it again until it passes, then stop. Last lines of its output:
-$tail_out" '{decision: "block", reason: $r}'
+$tail_out
+A reviewer or skeptic never changes the branch and reports this failure as a finding instead (ADR-0027 decision 1)." '{decision: "block", reason: $r}'
   fi
   exit 0
 }

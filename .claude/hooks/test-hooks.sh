@@ -5,6 +5,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 crate="$work/crate"
+clean="$work/clean"
+plain="$work/plain"
+mkdir -p "$plain"
 failures=0
 
 # Writes a crate with modules a and b. Module b's test fails when the first argument is "b-fails".
@@ -33,12 +36,17 @@ run() {
   err=$(cat "$work/err")
 }
 
+# pre <command> [cwd]: the PreToolUse input for a Bash command, run in the crate unless another cwd is given.
 pre() {
-  jq -cn --arg c "$1" --arg d "$crate" '{session_id: "test", cwd: $d, permission_mode: "default", hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: {command: $c}, tool_use_id: "toolu_test"}'
+  jq -cn --arg c "$1" --arg d "${2:-$crate}" '{session_id: "test", cwd: $d, permission_mode: "default", hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: {command: $c}, tool_use_id: "toolu_test"}'
 }
 
 stop() {
   jq -cn --argjson a "$1" --arg d "$crate" '{session_id: "test", cwd: $d, permission_mode: "default", hook_event_name: "Stop", stop_hook_active: $a, last_assistant_message: "done"}'
+}
+
+subagent_stop() {
+  jq -cn --arg d "$crate" '{session_id: "test", transcript_path: "/dev/null", cwd: $d, permission_mode: "default", hook_event_name: "SubagentStop", stop_hook_active: false, agent_id: "def456", agent_type: "general-purpose", agent_transcript_path: "/dev/null", last_assistant_message: "done", background_tasks: [], session_crons: []}'
 }
 
 # check <name> <expected exit code> <stream> <text the stream must contain, or "" for an empty stream>
@@ -63,27 +71,74 @@ check() {
 
 echo "Commit hook (commit-checks.sh)"
 make_crate b-passes
+cp -R "$crate" "$clean"
 run commit-checks.sh "$(pre 'git commit -s -m "Add a"')"
 check "clean crate: git commit passes" 0 stderr ""
 
 printf 'pub fn  one()->u8{1}\n' >>src/a.rs
+git add src/a.rs
 run commit-checks.sh "$(pre 'ls -la')"
 check "unformatted crate: ls is not a commit" 0 stderr ""
 run commit-checks.sh "$(pre 'git status && git log --oneline -3')"
 check "unformatted crate: git status and log are not a commit" 0 stderr ""
 run commit-checks.sh "$(pre 'echo commit')"
 check "unformatted crate: echo commit is not a commit" 0 stderr ""
+run commit-checks.sh "$(pre 'git log --oneline | grep commit')"
+check "unformatted crate: git log | grep commit is not a commit" 0 stderr ""
+run commit-checks.sh "$(pre 'git status; echo commit')"
+check "unformatted crate: git status; echo commit is not a commit" 0 stderr ""
 run commit-checks.sh "$(pre 'git commit -s -m "Add a"')"
 check "unformatted crate: git commit is blocked" 2 stderr "cargo fmt --check"
+check "unformatted crate: the reason says to stage the formatted result" 2 stderr "stage the result with \`git add\`"
 run commit-checks.sh "$(pre 'git -C . commit -m x')"
 check "unformatted crate: git -C . commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre 'git -c user.name=x commit -m x')"
+check "unformatted crate: git -c k=v commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "git 'commit' -m x")"
+check "unformatted crate: git 'commit' is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre 'git "commit" -m x')"
+check "unformatted crate: git \"commit\" is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre 'env git commit -m x')"
+check "unformatted crate: env git commit is blocked" 2 stderr "cargo fmt --check"
 run commit-checks.sh "$(pre "sh -c 'git commit -m x'")"
 check "unformatted crate: sh -c 'git commit' is blocked" 2 stderr "cargo fmt --check"
 run commit-checks.sh "$(pre 'cargo fmt && git commit -m x')"
 check "unformatted crate: cargo fmt && git commit is blocked" 2 stderr "Run \`cargo fmt\` as its own command"
 
+run commit-checks.sh "$(pre "git -C \"$crate\" commit -m x" "$clean")"
+check "cwd in a clean crate: git -C <unformatted crate> commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "git -C \"$crate\" 'commit' -m x" "$clean")"
+check "cwd in a clean crate: git -C <unformatted crate> 'commit' is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "cd \"$crate\" && git commit -m x" "$clean")"
+check "cwd in a clean crate: cd <unformatted crate> && git commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "cd \"$crate\" && git commit -m x" "$plain")"
+check "cwd outside a repository: cd <unformatted crate> && git commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "git -C \"$clean\" commit -m x")"
+check "cwd in the unformatted crate: git -C <clean crate> commit passes" 0 stderr ""
+run commit-checks.sh "$(pre 'git commit -m x' "$plain")"
+check "cwd outside a repository: git commit is blocked" 2 stderr "is not in a git repository"
+run commit-checks.sh "$(pre "cd \"\$TARGET\" && git commit -m x" "$clean")"
+check "cd to a directory only the shell can expand: git commit is blocked" 2 stderr "cannot be resolved"
+
+make_crate b-passes
+printf 'pub fn  three()->u8{3}\n' >>src/a.rs
+git add src/a.rs
+cargo fmt
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "staged code unformatted, working tree formatted: git commit is blocked" 2 stderr "Stage the files again"
+run commit-checks.sh "$(pre 'git commit -m "fix -a flag"')"
+check "same state: -a inside the message is not -a" 2 stderr "Stage the files again"
+run commit-checks.sh "$(pre 'git commit -am x')"
+check "same state: git commit -am checks the working tree it commits" 0 stderr ""
+run commit-checks.sh "$(pre 'git commit --all -m x')"
+check "same state: git commit --all checks the working tree it commits" 0 stderr ""
+git add src/a.rs
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "formatted code staged again: git commit passes" 0 stderr ""
+
 make_crate b-passes
 printf 'pub fn two() -> u8 {\n    missing()\n}\n' >>src/a.rs
+git add src/a.rs
 run commit-checks.sh "$(pre 'git commit -m x')"
 check "crate that does not compile: git commit is blocked" 2 stderr "cargo check --all-targets --locked"
 
@@ -105,6 +160,9 @@ printf '// changed\n' >>src/b.rs
 run stop-checks.sh "$(stop false)"
 check "change to modules a and b: b's failing test blocks the stop" 0 stdout '"decision": "block"'
 check "change to modules a and b: the tests are scoped to both" 0 stdout "cargo test --locked -- a:: b::"
+check "change to modules a and b: the reason ends with the reviewer sentence" 0 stdout 'A reviewer or skeptic never changes the branch and reports this failure as a finding instead (ADR-0027 decision 1)."'
+run stop-checks.sh "$(subagent_stop)"
+check "same failure on SubagentStop: the subagent's stop is blocked" 0 stdout '"decision": "block"'
 run stop-checks.sh "$(stop true)"
 check "same failure with stop_hook_active true: stop is allowed" 0 stdout '"systemMessage"'
 case "$out" in *'"decision"'*) echo "FAIL  stop_hook_active true still blocks" && failures=$((failures + 1)) ;; esac
