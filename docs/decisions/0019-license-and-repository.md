@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-06
+- **Amended:** 2026-12-06, secret scanning and push protection are switched on, the limit of a sign-off for contributions, the repository's account ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 
 ## Context
 
@@ -22,9 +23,10 @@ The following was checked on 2026-12-05 and 2026-12-06. It is a reading of licen
 
 1. **The license is AGPL-3.0.** The `LICENSE` file is part of the first commit.
 2. **The copyright is held by the owner of the project.**
-3. **The repository is public from the first commit.**
+3. **The repository is public from the first commit.** It lives under the `quiet-node` account ([ADR-0018](0018-product-name.md)).
 4. **No outside contribution is accepted yet.** A contribution from another person would add a second copyright holder. The terms under which contributions are taken are decided first.
 5. **The license of every dependency is checked in CI** against a list of allowed licenses ([ADR-0020](0020-code-layout-and-rust-tools.md)).
+6. **The owner switches on secret scanning, push protection, and private vulnerability reporting** for the repository. `SECURITY.md` says how to report.
 
 ## Alternatives considered
 
@@ -39,12 +41,11 @@ The following was checked on 2026-12-05 and 2026-12-06. It is a reading of licen
 - An owner who runs the engine for themselves, changed or unchanged, has no obligation under the license.
 - A company that offers a changed engine as a service must publish its changes.
 - Some companies forbid AGPL software. They will not adopt the engine.
-- Every commit is public, including early and unfinished work. Secrets and the owner's data never enter the repository; secret scanning is a second check, not the first.
-- The owner can offer the hosted option and can license the code on other terms, as long as the owner holds all of the copyright.
+- Every commit is public, including early and unfinished work. Secrets and the owner's data never enter the repository; secret scanning and push protection, switched on by the owner, are a second check, not the first.
+- The owner can offer the hosted option and can license the code on other terms, as long as the owner holds all of the copyright, or holds the rights to license it through an agreement with each contributor.
 
 ## Open items
 
-- The terms for outside contributions: a sign-off on each commit, or an agreement that grants the project rights to the contribution.
+- The terms for outside contributions: a sign-off on each commit, or an agreement that grants the project rights to the contribution. Only an agreement that grants rights keeps the owner's ability to license the code on other terms. A sign-off alone does not.
 - Whether code written by an AI agent affects the owner's copyright. This needs a lawyer.
 - Whether Homebrew's main list accepts AGPL-3.0 software. It matters only when the project applies there ([ADR-0022](0022-release-pipeline.md)).
-- The name of the GitHub organization ([ADR-0018](0018-product-name.md)).

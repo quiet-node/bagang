@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-02
 - **Amended:** 2026-12-03, version 1 runs as a plain program and not in a container ([ADR-0015](0015-packaging-and-running.md))
+- **Amended:** 2026-12-06, two routers, owner socket location, status and connecting a bank on the owner channel, setup rule for unattended agents, only a release build uses the default folder and port ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 
 ## Context
 
@@ -22,13 +23,14 @@ The product is built for AI agents of any kind. That aim, and not the bank polli
 ## Decision
 
 1. **One program.** Its server mode is the engine. Every other command is a thin client that sends a request to the server and prints the answer.
-2. **One always-on server process owns the database.** No other process opens the database file. The server polls the bank provider and makes the daily backup itself.
+2. **One always-on server process owns the database.** No other process opens the database file. The server polls the bank provider and makes the daily backup itself. Connecting a bank is owned by the server too: it stores the sign-in session and polls for its result, so a lost command does not strand a finished sign-in ([ADR-0013](0013-bank-client-and-connecting-a-bank.md)).
 3. **Version 1 serves agents on the same machine as the engine.** Reaching agents on another machine or in the cloud is later work with its own decision, because it needs exposure to the internet, encryption in transit, and a stronger sign-in.
 4. **Agents reach the server over HTTP on the loopback address.** Every request carries the agent's key ([ADR-0005](0005-agent-keys.md)). The server checks the Host and Origin headers and refuses a request that does not name the server itself or that comes from a web page.
 5. **The command-line tool uses that same HTTP interface.** The interface is internal to the project. It is not a public, documented API.
-6. **Owner-only commands travel over a Unix socket and nowhere else.** The socket lives in a folder that only the engine's account can open. The HTTP listener does not offer these commands at all. The owner runs them in a terminal on the machine that runs the engine. There is no owner password.
-7. **MCP is served by the server itself.** It is one path on the same HTTP listener. There is no separate MCP program and no mode in which an agent's client starts a helper program.
-8. **The engine does not defend against a program that runs under its account.** Such a program has the owner's power. In version 1 the engine runs under the owner's own account ([ADR-0015](0015-packaging-and-running.md)), so this covers every program the owner runs. The documentation says so plainly.
+6. **Owner-only commands travel over a Unix socket and nowhere else.** The server builds two routers: the agent router is served on the HTTP listener, and the owner router is mounted on the Unix socket only. The socket is `owner.sock` in the data folder ([ADR-0017](0017-data-folder-backups-and-upgrades.md)), which only the engine's account can open. macOS holds a socket's path in 104 bytes, so the server refuses to start when the path is 104 bytes or longer. The HTTP listener does not offer owner commands at all. `bagang status` is an owner command and needs no key. The owner runs them in a terminal on the machine that runs the engine. There is no owner password.
+7. **MCP is served by the server itself.** It is one path on the same HTTP listener. MCP is how the engine serves agents with no terminal and agents whose commands are confined, and it carries approval of a category change through the client's own dialog ([ADR-0009](0009-owner-approval-for-category-changes.md)). There is no separate MCP program and no mode in which an agent's client starts a helper program.
+8. **The engine does not defend against a program that runs under its account.** Such a program has the owner's power: it can reach the owner channel, the database file, and the Plaid key file, and no key limits it. In version 1 the engine runs under the owner's own account ([ADR-0015](0015-packaging-and-running.md)), so this covers every program the owner runs. The documentation says so plainly.
+9. **An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under the owner's account.** The command-line tool is for the owner and for agents the owner supervises, and it stays the primary interface for supervised use. Running the engine under a separate account stays on the roadmap as the measure that closes the gap in decision 8.
 
 ## Alternatives considered
 
@@ -47,8 +49,9 @@ The product is built for AI agents of any kind. That aim, and not the bank polli
 ## Consequences
 
 - A process is always running and a local port is open. Both are defended and maintained for as long as the engine runs.
-- In version 1 alone the server gives little over a design with no server for an agent that has a terminal on the same machine. The cost is carried so that the remote interface is an addition and not a rewrite.
-- Key limits hold against an agent that cannot run programs under the owner's account: a chat application without a terminal, or an agent whose commands are confined. They do not hold against an agent that can.
+- In version 1 the server and its MCP path serve what a design with no server cannot: agents with no terminal, agents whose commands are confined, and approval through the client's dialog. The same server lets the remote interface be an addition and not a rewrite.
+- Key limits hold against an agent that cannot run programs under the owner's account: an agent connected through MCP with no terminal, or an agent whose commands are confined by a sandbox. They do not hold against an agent that can, which is why decision 9 connects an unattended agent through MCP only.
+- Development and tests never touch the owner's data: `BAGANG_DATA_DIR` moves the data folder, only a build made by the release workflow may use the default folder and the default port, tests use a folder and port of their own, and one data folder holds one Plaid environment ([ADR-0017](0017-data-folder-backups-and-upgrades.md)).
 - An agent client that can connect to MCP only by starting a helper program cannot connect. A bridge is added only when a real client needs it.
 - The owner types owner commands in a terminal on the machine that runs the engine.
 
@@ -59,4 +62,3 @@ The product is built for AI agents of any kind. That aim, and not the bank polli
 - The remote interface for agents on another machine and in the cloud, to be placed on the roadmap.
 - Which agent clients support MCP only through a helper program.
 - The port, how the command-line tool finds the server and its key, and what it does when its version differs from the server's were settled in [ADR-0016](0016-local-address-and-finding-the-engine.md).
-- The exact location of the owner socket.

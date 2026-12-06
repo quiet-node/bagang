@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-02
 - **Amended:** 2026-12-03, source of trusted certificates settled
+- **Amended:** 2026-12-06, two routers instead of shared routes, daily log files, money sign rule, chrono and jiff wording, release profile settings ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 
 ## Context
 
@@ -16,7 +17,7 @@ The following was checked on 2026-12-02.
 - reqwest uses rustls for encrypted connections by default.
 - Cargo, uv, ripgrep, OpenAI Codex, Deno, Goose, and Atuin all use serde for JSON.
 - Cargo, uv, OpenAI Codex, Goose, and Atuin use clap, which generates help text. ripgrep uses a smaller parser that generates none.
-- chrono was recorded as unmaintained in the RustSec advisory database on 2026-09-14. rmcp depends on jiff, and Cargo, uv, and Atuin use it.
+- chrono was reported as unmaintained on 2026-09-14, and published in the RustSec advisory database on 2026-11-17 as RUSTSEC-2026-0543. rmcp pulls in chrono only through its default features, which the engine leaves off ([ADR-0012](0012-mcp-library.md)). Cargo, uv, and Atuin use jiff.
 - Stripe represents an amount as "A positive integer representing how much to charge in the smallest currency unit".
 
 The following was checked on 2026-12-03, for the certificates the engine trusts when it calls the bank provider.
@@ -29,15 +30,16 @@ The following was checked on 2026-12-03, for the certificates the engine trusts 
 ## Decision
 
 1. **Runtime:** tokio.
-2. **HTTP server:** axum, with tower-http for the size limit and the time limit. The same routes serve the local HTTP listener and the owner-only Unix socket.
+2. **HTTP server:** axum, with tower-http for the size limit and the time limit. The server builds two routers. The agent router is mounted on the local HTTP listener. The owner router is mounted on the owner-only Unix socket and never on the HTTP port.
 3. **HTTP client:** reqwest, for the command-line tool's requests to the server and for the server's calls to the bank provider.
 4. **Encrypted connections:** rustls. Certificates are checked by the operating system's own verifier, which is reqwest's default. No certificate is pinned.
 5. **JSON:** serde and serde_json.
 6. **Command-line parsing:** clap. Its generated help text is how an agent learns the tool.
 7. **Errors:** thiserror for the engine's own error types and anyhow at the top level of the program.
-8. **Logging:** tracing.
+8. **Logging:** tracing. Logs are written to a `logs` folder inside the data folder, one file a day, and the last 14 files are kept.
 9. **Dates and times:** jiff.
-10. **Money:** whole cents, stored as integers.
+10. **Money:** whole cents, stored as an `i64`. Positive means money left the account. The rules are in [ADR-0023](0023-data-model-and-money-rules.md).
+11. **The release profile keeps overflow checks on and ends the process on a panic.** A wrong sum stops the program instead of wrapping around, and a panic is never left running half-alive. The profile applies to every build compiled with it, the release build that the release workflow makes included ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 17). See [ADR-0026](0026-test-strategy-and-engineering-standards.md).
 
 Only the features of each package that the engine uses are switched on.
 
@@ -47,7 +49,8 @@ Only the features of each package that the engine uses are switched on.
 - **actix-web.** It cannot mount the kind of service rmcp provides, and it had six advisories in November 2026.
 - **ureq.** Smaller, but it cannot use the Unix socket.
 - **A smaller command-line parser.** It saves about half a megabyte and generates no help text.
-- **chrono or time.** chrono is recorded as unmaintained.
+- **chrono or time.** chrono is reported as unmaintained (RUSTSEC-2026-0543).
+- **The same routes on the HTTP port and on the Unix socket** (decision 2 as first written). The socket needs no key, so every owner route would also have been reachable through the HTTP port.
 - **A decimal number type for money.** Not needed for one currency whose smallest unit is the cent.
 - **A list of trusted certificate authorities built into the program.** It goes out of date until a new version of the engine is released, and projects that ship one also keep a switch to the system's certificates, which makes two paths.
 - **Reading the system's list and checking certificates in the program.** The verifier's documentation describes this as weaker: it ignores limits the system places on certificate authorities and does not check for revoked certificates.

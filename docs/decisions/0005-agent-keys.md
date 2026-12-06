@@ -5,6 +5,7 @@
 - **Amended:** 2026-12-01, sorter key added; approval for category changes added
 - **Amended:** 2026-12-02, key format added
 - **Amended:** 2026-12-05, key prefixes settled ([ADR-0018](0018-product-name.md))
+- **Amended:** 2026-12-06, undo limited by channel, trust boundary stated, sorter kept off transfer categories, no key approves a category change, key text form settled, keys managed by owner command, key creation not undoable, sorter refused an explanation of a category ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 
 ## Context
 
@@ -18,17 +19,18 @@ Transaction descriptions are written by third parties and can mislead an agent t
 
 ## Decision
 
-1. **Every request carries a key.** The engine refuses a request without a valid key.
-2. **Each agent has its own named key.** The name identifies the agent in the change journal, and a key can be removed without affecting other agents.
-3. **The engine generates keys and stores only a one-way hash.** A key is shown once, when it is created. A key is a readable prefix that names the product and the kind of key, followed by 32 random bytes from the operating system written as text. The prefixes are `bagang_readonly_`, `bagang_sorter_`, and `bagang_full_`. The engine stores the SHA-256 hash of the key with its name and kind. It checks a request by hashing the key the request carries and looking that hash up.
-4. **Keys are managed on the server only.** Creating and removing keys is done by a command run on the server. Agents are offered no operation for it. Both actions are journaled.
+1. **Every request carries a key.** The engine refuses a request without a valid key. Owner commands, which reach the engine only on the owner's Unix socket, need no key ([ADR-0010](0010-process-architecture.md)).
+2. **Each agent has its own named key.** The name identifies the agent as the actor of its batches in the change journal, and a key can be removed without affecting other agents. A key name is never reused, even after its key is removed, so a name in the journal always means one key.
+3. **The engine generates keys and stores only a one-way hash.** A key is shown once, when it is created. A key is a readable prefix that names the product and the kind of key, followed by 32 random bytes from the operating system written as 64 lowercase hexadecimal characters. The prefixes are `bagang_readonly_`, `bagang_sorter_`, and `bagang_full_`. The engine stores the SHA-256 hash of the key with its name and kind. It checks a request by hashing the key the request carries and looking that hash up.
+4. **Keys are managed by owner command only.** The owner creates, lists, and removes keys with owner commands, which travel only on the owner channel ([ADR-0010](0010-process-architecture.md) decision 6). Agents are offered no operation for it. Creating and removing a key are both journaled, and neither can be undone. A key created by mistake is removed ([ADR-0003](0003-change-journal-and-undo.md)).
 5. **A key is read-only, sorter, or full.** The kind is set when the key is created.
    - **Read-only:** every read operation. No changes.
-   - **Sorter:** read the work queue and the categories and rules, and classify. Nothing else. It is meant for an agent that sorts transactions unattended.
+   - **Sorter:** read the work queue, list the categories and rules, and classify into spending and income categories only. A category of the transfer kind needs a full key. It cannot ask why a transaction has its category; that needs a read-only or full key ([ADR-0025](0025-operation-contract.md) decision 23). Nothing else. It is meant for an agent that sorts transactions unattended.
    - **Full:** every operation available to agents.
-6. **All full keys are equal.** There is no owner identity. A full key can undo any batch. Changes to the category list wait for the owner's approval: creating, renaming, and merging ([ADR-0009](0009-owner-approval-for-category-changes.md)).
-7. **Existing decisions are protected by how operations are designed, not by identity.** Classification acts only on unclassified transactions, and changing an existing decision is a separate, explicit operation ([ADR-0004](0004-rule-based-classification.md)). Every change is journaled and can be undone ([ADR-0003](0003-change-journal-and-undo.md)).
-8. **The engine server enforces all of this.** The check runs on every operation, for every client. A refused operation is recorded in the access log with the agent and the reason.
+6. **All full keys are equal.** There is no owner identity among keys. A full key can undo only a batch created by an agent change operation: classify, correct, or an earlier agent undo. It cannot undo a provider sync or an owner command, and it cannot undo a change to the category list ([ADR-0003](0003-change-journal-and-undo.md)). No key of any kind approves a change to the category list: creating, renaming, merging, or changing the kind of a category. An agent can request such a change; the approval comes only from the client's own dialog or from an owner command ([ADR-0009](0009-owner-approval-for-category-changes.md)).
+7. **Existing decisions are protected by how operations are designed, not by identity.** Classification acts only on unclassified transactions, and changing an existing decision is a separate, explicit operation ([ADR-0004](0004-rule-based-classification.md)). Every change is journaled, and an agent's own changes can be undone ([ADR-0003](0003-change-journal-and-undo.md)).
+8. **The engine server enforces all of this.** The check runs on every operation, for every client. A refused request is recorded as a line in the engine's log file, not in the database, with the agent and the reason ([ADR-0003](0003-change-journal-and-undo.md)).
+9. **These limits hold only against an agent that cannot run programs under the owner's account.** That is an agent connected through MCP with no terminal, or an agent whose commands are confined by a sandbox. An agent that can run programs under the owner's account has the owner's power: it can reach the owner channel, the database file, and the Plaid key file, and no key limits it ([ADR-0010](0010-process-architecture.md)). An agent that works unattended, or that reads bank text, is therefore connected through MCP and is given no terminal under the owner's account. The command-line tool is for the owner and for agents the owner supervises.
 
 ## Alternatives considered
 
@@ -39,15 +41,18 @@ Transaction descriptions are written by third parties and can mislead an agent t
 - **Fine-grained permissions per operation.** More to configure and to get wrong than a single household needs.
 - **A slow password hash, a checksum inside the key, or a separate key identifier.** The following was checked on 2026-12-02. NIST requires a slow, salted hash only for secrets shorter than 112 bits, and a key here holds 256 random bits; Gitea stores the SHA-256 hash of its tokens. GitHub adds a checksum to its tokens to serve its secret scanners, and the engine has none. A separate identifier protects a lookup made with the key itself, and the engine looks up the hash.
 - **Short codes or a hyphen in the prefix.** The following was checked on 2026-12-05. GitHub separates the prefix of its tokens with an underscore because "An underscore is not a Base64 character" and it "will reliably select the whole token when you double click on it". Whole words match the names of the three kinds of key used everywhere else.
+- **Base64url or base62 for the random bytes.** Base64url uses the hyphen, which stops a double click from selecting the whole key. Base62 avoids it too, but lowercase hexadecimal is simpler and keeps all 256 bits.
+- **A full key can undo any batch.** This was decision 6 until 2026-12-06. It let an agent undo a key removal, a provider sync, or an owner action, and change the category list through undo without the owner's approval.
+- **A sorter key that classifies into any category.** An unattended sorter could then move spending into a transfer category, out of the spending totals.
 
 ## Consequences
 
 - The check is one lookup per request.
 - A read-only or full key does not limit what an agent can read, so it does not prevent an agent from disclosing data it was given.
-- A sorter key limits a disclosure to the transactions still waiting to be sorted. That is every transaction at the first import, and fewer as rules build up.
-- A program running under the owner's account on the server machine can run the key commands and reach the database file. The engine does not defend against that.
+- A sorter key limits a disclosure to the transactions still waiting to be sorted and to the merchant text held in rules. The first is every transaction at the first import, and fewer as rules build up.
+- A program running under the owner's account on the server machine can run the owner commands and reach the database file and the Plaid key file. The engine does not defend against that. Running the engine under a separate account, which stays on the roadmap, is the measure that closes this gap.
 - A hosted offering with several users needs real user identity. That work is deferred until such an offering is built.
 
 ## Open items
 
-- The text form of the random bytes. It must contain no character that stops a double click from selecting the whole key.
+- None.

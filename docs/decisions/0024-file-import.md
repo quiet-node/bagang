@@ -1,0 +1,65 @@
+# ADR-0024: File import
+
+- **Status:** Accepted
+- **Date:** 2026-12-06
+
+## Context
+
+Version 1 imports bank files as well as reading from Plaid ([PRD](../prd/product-requirements.md) section 6). A file downloaded from a bank is free, available at every bank, and the fallback if an aggregator becomes unavailable. The engine asks Plaid for 730 days of history, and some banks return less, so history older than that comes from files. The engine reads OFX and QFX files and CSV files.
+
+The formats differ in what they carry. An OFX file carries the bank's identifier for each transaction and a defined sign ([ADR-0006](0006-duplicate-removal.md), [ADR-0023](0023-data-model-and-money-rules.md)). A CSV file carries no identifier and no account, and each bank lays out its columns, dates, and signs its own way.
+
+Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-and-undo.md)). A file imported into the wrong account therefore needs a remedy that removes nothing. Each file import is its own source and is matched against the transactions already held by amount and date ([ADR-0006](0006-duplicate-removal.md)). This record settles the formats, the import command, the accounts a file goes into, and how a wrong import is put right.
+
+## Decision
+
+1. **OFX and QFX come first, CSV second.** OFX and QFX files are read the same way. CSV support is built after OFX. File import as a whole is built after the Plaid path.
+2. **Import is an owner command.** It runs on the owner socket and needs no key. It is never offered to agents, by the command-line tool or by MCP.
+3. **Every import names its account.** The account must exist and must not be closed. It may be an account from a provider connection or one with no provider.
+4. **OFX and QFX are mapped to the money rules at the edge.** The sign of each amount is reversed, because in these files positive means money entered the account. The date is `DTPOSTED`. The bank's identifier for each transaction is stored on its link to the import ([ADR-0023](0023-data-model-and-money-rules.md)).
+5. **The CSV command states the layout, and the engine never guesses.** The command names the date column, the date format, the description column, and the amount in one of two ways: one amount column with its sign rule (positive means money left the account, or positive means money entered it), or separate debit and credit columns. A debit is stored as positive and a credit as negative. When any of these is missing, the command is refused. A row with an amount in both or neither of the debit and credit columns cannot be read.
+6. **A file is one write transaction and one journal batch, all or nothing.** If any row cannot be read, the whole file is refused, nothing is stored, and the report names the rows.
+7. **Amounts follow the money rules of ADR-0023.** Each amount is parsed from its decimal text, exactly. An amount with more than two decimal places makes its row unreadable. A transaction that is not in US dollars is not stored and is counted as skipped.
+8. **Every transaction from a file is posted.**
+9. **Each file import is its own source, matched as ADR-0006 sets out.** The report states how many transactions were added, how many were linked to transactions already held, and how many were skipped because they were not in US dollars.
+10. **Bank text from a file is treated like bank text from the provider.** It is stored as received, and agents receive the cleaned copy ([ADR-0008](0008-untrusted-bank-text.md)).
+11. **The parsers treat every file as untrusted input.** A file is either imported or refused with a report. No file, whatever it holds, ends the process. The parsers are covered by property tests that feed them arbitrary bytes ([ADR-0026](0026-test-strategy-and-engineering-standards.md)).
+
+### Accounts for file import
+
+12. **The owner can create an account with no provider.** The command names the account. Such an account receives transactions only from file import.
+13. **The owner can list accounts and close an account.** An account that belongs to a provider connection cannot be closed while the connection exists. Removing the connection closes its accounts. The removed connection is kept, and its links stay live ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 13). A closed account keeps its history, and its transactions stay counted. It accepts no import. A closed account is also reopened when the owner confirms, while connecting a bank, that an account the new connection supplies is the same account; it then belongs to the new connection ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5). Closing an account is journaled, and the owner can undo it. Creating an account is journaled and is not undone; an account created by mistake is closed.
+
+### Excluding an import
+
+14. **The owner can exclude one import.** The command names the import, and the import is marked excluded. Its links are kept and are no longer live. A transaction is counted only while it has at least one live link to a source ([ADR-0023](0023-data-model-and-money-rules.md) decisions 5 and 29). A transaction that no other live source supplies is kept and stops being counted. A transaction that another live source also supplies, before or after the import, stays counted. The exclusion is one journaled batch, and the owner can undo it.
+15. **Withdrawn.** It said that a later source is never linked to an excluded transaction. A later source now links to a transaction that has no live link, as [ADR-0006](0006-duplicate-removal.md) matches it, and the transaction is counted again. Undoing an exclusion therefore never creates a duplicate. The number stays so that other records can still cite it.
+16. **An import is not undone; it is excluded.** Undo restores old values, and an import has none to restore, because nothing is erased. An excluded import can be imported again into the right account as a new source.
+
+## Alternatives considered
+
+- **CSV first.** Every bank offers it, but it carries no identifier and no defined sign, so it is the harder format to get right.
+- **Guessing the CSV layout.** Banks lay out their files differently. A wrong guess about the sign flips every amount of a file without any error. Stating the layout on the command turns a wrong layout into a refusal or a visible mistake.
+- **Skipping rows that cannot be read and importing the rest.** A transaction would be lost without notice.
+- **Saving a large file in small batches.** An interrupted import would leave part of the file in, and the owner could not tell which part. One transaction per file keeps the result whole. The word "batch" means only a journal batch.
+- **Reading the account from the file.** A CSV file names none, and one rule for both formats is simpler.
+- **Import as an agent operation.** Imported bank facts are frozen and never erased, so an agent misled into importing a wrong file would add facts the owner can only exclude. Agents cannot reach imports ([ADR-0008](0008-untrusted-bank-text.md) decision 1).
+- **Closing an account that a provider connection still feeds.** The provider would keep sending its transactions. Skipping them would lose them, because a sync covers the whole connection and moves its bookmark past a skipped transaction. Storing them would leave a closed account that still changes. The connection is removed first, and removing it closes its accounts.
+- **Deleting the transactions of a wrong import.** It would break the rule that nothing is erased. Exclusion has the same effect on every total and can be undone.
+- **Adding a later source as a new transaction when it matches an excluded one.** Undoing the exclusion would then leave a visible duplicate for the owner to mark. Linking the later source keeps one copy of the transaction, whatever the order of exclusion, later source, and undo.
+
+## Consequences
+
+- The owner states the CSV layout of each bank once per command. A mistake in the layout shows as a refusal or as amounts with the wrong sign, which exclusion repairs.
+- One bad row blocks the whole file until the file is fixed.
+- Two files that overlap, or a file and a provider sync, are matched by amount and date. When they report different dates, a visible duplicate results and the owner marks it ([ADR-0006](0006-duplicate-removal.md) decision 9).
+- An excluded import stays in the database. Its size is small next to the transactions.
+- File import is the only reason version 1 matches duplicates across sources.
+
+## Open items
+
+- Which OFX parser is used: a maintained package with a permitted license ([ADR-0020](0020-code-layout-and-rust-tools.md) decision 4), or a small parser written in the project. Decided in the file import ticket.
+- Whether the bank's identifier in an OFX file is used to recognize a transaction already imported from an earlier file of the same account. Identifiers are matched within one source today, so a second file is matched by amount and date.
+- The date formats the CSV command accepts.
+- How the currency of a CSV file is known, since the rule that only US dollars are stored applies to every source.
+- How a negative number in a debit or credit column is read.

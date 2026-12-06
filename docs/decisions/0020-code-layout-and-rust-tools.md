@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-06
+- **Amended:** 2026-12-06, coverage level, allowed licenses, lints, and release profile set, the release profile told apart from a release build ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 
 ## Context
 
@@ -23,18 +24,21 @@ The following was checked on 2026-12-05.
 
 1. **The engine is one package with modules.** The boundaries from earlier records, such as the single storage boundary ([ADR-0002](0002-sqlite-storage.md)), are module boundaries. Items are visible outside their module only where another module needs them, with `pub(crate)`.
 2. **Tests run with `cargo test`.**
-3. **Coverage is measured with cargo-llvm-cov,** in the hardening phase and in CI, not during implementation.
-4. **Dependencies are checked with cargo-deny:** advisories, licenses, banned packages, and sources.
+3. **Coverage is measured with cargo-llvm-cov,** in the hardening phase and in CI, not during implementation. The required level is 85% of lines ([ADR-0026](0026-test-strategy-and-engineering-standards.md)). Lines are counted rather than branches because branch coverage needs a nightly compiler, and the engine is built only with the compiler pinned by decision 7.
+4. **Dependencies are checked with cargo-deny:** advisories, licenses, banned packages, and sources. The allowed licenses are MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, ISC, Unicode-3.0, Zlib, and CC0-1.0. A license is added to the list only through a reviewed pull request. The list is the project's reading of which licenses fit the AGPL-3.0 license ([ADR-0019](0019-license-and-repository.md)). It is not a lawyer's opinion.
 5. **Clippy runs with `-D warnings`, and formatting is checked with `cargo fmt --check`.**
 6. **Unsafe code is forbidden** in the engine's own source, with `unsafe_code = "forbid"` in the package's lint settings.
 7. **The compiler version is pinned** in `rust-toolchain.toml`.
 8. **`Cargo.lock` is committed,** and every build in CI and in the release uses `--locked`.
+9. **Lints guard money and error handling.** An `allow` attribute needs a written reason, and so does an ignored test. Floating-point arithmetic and lossy casts are refused. `unwrap` and `expect` are refused outside tests. The exact lint names are confirmed when the package is created ([ADR-0026](0026-test-strategy-and-engineering-standards.md)).
+10. **The release profile keeps overflow checks on and ends the process on a panic,** so that the service manager restarts it ([ADR-0026](0026-test-strategy-and-engineering-standards.md)). The profile is a compiler setting. A release build is something narrower: only a build that the release workflow made and marked ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 17).
 
 ## Alternatives considered
 
 - **A workspace of several packages from the start.** Package boundaries are enforced by the compiler and can shorten rebuilds in a large project. The engine is far below the size at which the published advice recommends one, and each package adds a manifest and a public interface to maintain. A module can become a package later without changing its code.
 - **cargo-nextest.** Faster on large test suites. It needs a second step for documentation tests, and the engine has no large suite yet.
 - **cargo-tarpaulin.** Its own documentation reports inaccuracies.
+- **Branch coverage.** It needs a nightly compiler, which the pinned compiler rules out.
 - **cargo-audit.** It covers one of the four checks, and the license check is required by [ADR-0019](0019-license-and-repository.md).
 - **cargo-vet.** It asks for a human audit of every dependency, which one owner cannot keep up.
 - **An unpinned compiler.** A new compiler release could fail the lint gate on a pull request that changed nothing related.
@@ -48,6 +52,4 @@ The following was checked on 2026-12-05.
 
 ## Open items
 
-- The coverage level the merge gate requires.
-- The list of allowed licenses for cargo-deny.
 - Whether to move to cargo-nextest, to be decided from the measured duration of the test suite.

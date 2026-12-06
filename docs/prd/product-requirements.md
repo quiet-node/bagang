@@ -2,6 +2,7 @@
 
 - **Status:** Draft, in progress
 - **Last updated:** 2026-12-06
+- **Amended:** 2026-12-06, trust boundary, operations and owner commands, money rules, detailed boundaries, metric methods, roadmap, work queue, removed connections, reconnecting a bank, restore order and what it keeps connected, and release builds ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
@@ -14,7 +15,7 @@ The product is named Bagang, after the three-span bag in the Vietnamese folk tal
 ### What makes it different
 
 - **Built for agents first.** Every budgeting operation is designed to be called by an AI agent directly, with no adapter layer. Existing tools were built for people and gained agent access later.
-- **Safe.** Agent actions are recorded and can be undone. Each agent has its own key, which can be limited to reading or to sorting, and the engine enforces every limit itself rather than trusting the agent.
+- **Safe.** Agent changes are recorded and can be undone. Each agent has its own key, which can be limited to reading or to sorting, and the engine enforces every limit itself rather than trusting the agent. These limits hold against an agent that cannot run programs under the owner's account: an agent connected through MCP with no terminal, or an agent whose commands are confined by a sandbox. An agent that can run programs under the owner's account has the owner's power, and no key limits it (section 5).
 - **Private.** Data stays on the owner's machine. The engine works with locally run AI models.
 - **Light.** It runs as one small program on modest hardware.
 
@@ -37,7 +38,7 @@ Version 1 removes one manual chore: sorting transactions into categories by hand
 - Connect bank and credit card accounts.
 - Import every transaction automatically.
 - Classify each transaction into a category, performed by the agent rather than the owner.
-- Show an overview of spending per category. Income is shown separately, and transfers between the owner's own accounts are left out.
+- Show an overview of spending per category. Income, transfers between the owner's own accounts, pending transactions, and uncategorized transactions are each shown on a line of their own, so nothing left out of spending is left out silently.
 
 ### Limits
 
@@ -59,69 +60,90 @@ Version 1 removes one manual chore: sorting transactions into categories by hand
 
 ### Detailed boundaries
 
-To be decided.
+This is a draft that awaits the owner's approval.
+
+- **US dollars only.** A transaction in another currency is not stored. The sync or import report counts it as skipped.
+- **History.** Every bank connection asks Plaid for 730 days of history. Some banks return less. Older history can come from a bank file import.
+- **Pending transactions.** A pending transaction is stored and can be classified. It is not counted in spending and is not matched across sources. It appears on the overview's pending line. When the posted version arrives, the two are linked through the provider's own pending identifier, in the same write transaction as the update. A posted version that is added as a new transaction takes the pending category. When the posted version is linked to a transaction already held, that transaction keeps its category, and the pending category fills it only when it has none. Rules run only for a posted transaction that still has no category. Undoing the change or rule that set the pending category also reaches the posted transaction, unless its category was changed again since.
+- **No split transactions.** A transaction has exactly one category.
+- **No hand-entered transactions.** Every transaction comes from a bank connection or a bank file.
+- **No erasing of imported data.** Bank facts are frozen and nothing is deleted. A file imported into the wrong account is excluded instead: each of its transactions that no other live source supplied is kept but no longer counted, and the exclusion is journaled.
+- **Accounts.** An account is created when a bank is connected, or by the owner for an account that has no provider and is fed by bank files. The engine creates no account outside these two steps: a transaction for an account it does not know is skipped and reported. The owner can close an account. An account that belongs to a provider connection cannot be closed while the connection exists, and removing a connection closes its accounts. A closed account keeps its history, stays counted, and accepts no import. The owner can repair a connection and can remove one. A removed connection is kept, marked with the time it was removed, and its transactions stay counted. Connecting, repairing, and removing a connection are not undone. Reconnecting a bank does not double its history: each account records the institution and the last four digits the provider reports, and when a new connection supplies an account that matches a closed one on both, the connect command asks the owner whether it is the same account. On yes, the closed account is reopened and joined to the new connection, and the new connection's transactions link to those already held by the ordinary matching rule. On no, a new account is created.
+- **What the overview counts.** One rule defines what is counted, and every total uses it: a transaction is counted when it is posted, is not marked as a duplicate, and has at least one live link to a source, as [ADR-0023](../decisions/0023-data-model-and-money-rules.md) decision 5 defines it. So a removal by the provider stops counting a transaction only when no other live source still reports it. The overview shows spending per category, income, transfers (total and count), pending (total and count), and uncategorized (total and count). The pending line totals and counts the pending transactions that are not marked as duplicates and have at least one live link. Periods use the date the bank posted the transaction.
 
 ## 4. Success metrics
 
 Version 1 succeeds when it works for its first user on real data. Wider adoption becomes the measure at the open-source release.
 
-- **Accuracy:** at least 90% of transactions are categorized correctly with no manual fix, measured over 30 days of real transactions. A correction made for a merchant is applied to matching transactions from then on.
-- **Completeness:** every bank transaction appears exactly once, with none lost and none duplicated.
-- **Owner effort:** five minutes a week or less of manual work.
-- **Freshness:** a purchase appears within a few hours where the bank and provider allow it, and within 24 hours at worst.
+- **Accuracy:** at least 90% of transactions are categorized correctly with no manual fix, measured over 30 days of real transactions. A correction made for a merchant is applied to matching transactions from then on. Method: of all transactions imported in the 30 days, the share that received a category that no later correct or undo operation changed, read from the journal. A transaction still uncategorized at the end counts as not correct.
+- **Completeness:** every bank transaction appears exactly once, with none lost and none duplicated. Method: for one statement period per account, the owner compares the engine's count and total with the bank statement.
+- **Owner effort:** five minutes a week or less of manual work. Method: timed by the owner.
+- **Freshness:** a purchase appears within one poll interval (4 hours) of the provider having it, while the machine is awake and the owner is logged in.
 
 ## 5. Agent interface
 
-One engine server owns the data. It checks every request, records every action per agent, and supports undo. No client opens the database directly. The server, the command-line tool, and the MCP interface are one program. See [ADR-0010](../decisions/0010-process-architecture.md).
+One engine server owns the data. It checks every request, records every change and the agent that made it, and supports undo. No client opens the database directly. The server, the command-line tool, and the MCP interface are one program. See [ADR-0010](../decisions/0010-process-architecture.md).
 
 Agents reach the engine in two ways that expose the same operations, and a Skill teaches the first:
 
-1. **Command-line tool (primary).** One command in, compact JSON out. It serves any agent that can run terminal commands, and it doubles as the owner's tool for inspection and manual edits.
-2. **MCP (second, still in version 1).** It is built into the server and reached at a local address, with the agent's key. It serves agents that have no terminal. It exposes the ten agent operations listed below.
+1. **Command-line tool (primary, for supervised use).** One command in, compact JSON out. It serves any agent that can run terminal commands, and it doubles as the owner's tool for inspection and manual edits.
+2. **MCP (second, still in version 1).** It is built into the server and reached at a local address, with the agent's key. It serves agents that have no terminal and agents whose commands are confined by a sandbox, and it lets the engine ask the owner to approve a category change through the client's own dialog. It exposes the ten agent operations listed below.
 3. **Agent Skill.** A small instruction file shipped with the project that teaches agents how to use the command-line tool.
 
 Version 1 serves agents on the same machine as the engine. Agents on another machine, in a container, or in the cloud come later, as separate work.
 
-The server listens on 127.0.0.1, port 12507, and a client finds it with no setup. Each agent's key is set in that agent's own settings and reaches its client through an environment variable. The command-line tool and the running server must be the same version. See [ADR-0016](../decisions/0016-local-address-and-finding-the-engine.md).
+The server listens on 127.0.0.1, port 12507, and a client finds it with no setup. The port is kept in the settings file `settings.json` in the data folder. The variable `BAGANG_DATA_DIR` moves the data folder for the server and the command-line tool, so development and tests never touch real data. Each agent's key is set in that agent's own settings and reaches its client through an environment variable. The command-line tool and the running server must be the same version. See [ADR-0016](../decisions/0016-local-address-and-finding-the-engine.md).
 
 The command-line tool talks to the server over a local HTTP interface that is internal to the project. A public, documented HTTP API is outside version 1. It returns when the human interface needs it.
 
+### Trust boundary
+
+- **Where key limits hold.** The engine enforces key limits against an agent that cannot run programs under the owner's account: an agent connected through MCP with no terminal, or an agent whose commands are confined by a sandbox.
+- **Where they do not.** An agent that can run programs under the owner's account has the owner's power. It can reach the owner channel, the database file, and the Plaid key file, and no key limits it. Running the engine under a separate account closes this gap and stays on the roadmap (section 8).
+- **Setup rule.** An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under the owner's account. The command-line tool is for the owner and for agents the owner supervises.
+
 ### Design rules for operations
 
-- Operations are shaped around tasks, not database rows. One operation classifies a batch of transactions.
+- Operations are shaped around tasks, not database rows. One operation classifies many transactions at once.
 - The engine offers a work queue, such as the list of transactions that still need a category.
-- Any change can be previewed before it is applied.
+- Every agent change operation accepts a preview flag. The engine runs the change, reports what it would do, and rolls it back. Owner commands do not take the flag.
+- Every list returns at most 50 items, with a cursor for the next page and the total. One classify call takes at most 50 transactions. A request is at most 1 MiB. The engine's handling of one request is limited to 30 seconds. Waiting for an answer in a client's dialog is not bounded by that limit: the held request waits, up to its 7 days.
+- Every change is safe to send again after a timeout: classify skips and reports what is already classified, correct states the category it expects to replace and is refused when the current one differs, undo names one batch and refuses one already undone, and a category request refuses a twin.
+- Each operation is defined once, with the kinds of key that may use it. The command-line tool and MCP are thin adapters over the same operation. See [ADR-0025](../decisions/0025-operation-contract.md).
 - Errors state what went wrong and how to correct it.
 - Responses are compact, to keep agent context small.
 
 ### Version 1 operations
 
-Read operations. Read-only and full keys can use all of them; a sorter key can use only the work queue and categories and rules:
+Read operations. Read-only and full keys can use all of them; a sorter key can use only the work queue and the listing of categories and rules, and cannot ask why a transaction has its category:
 
-- **Overview:** spending per category for a period, with income shown separately.
+- **Overview:** for a period, spending per category, income, transfers (total and count), pending (total and count), and uncategorized (total and count).
 - **Find transactions:** search and list.
-- **Work queue:** transactions that have no category yet.
-- **Categories and rules:** list them, and explain why a transaction has its category.
-- **History:** what changed and which agent changed it, filterable by time and by agent.
-- **Accounts and sync status:** each account with its last successful update and any connection error, and the time of the last backup.
+- **Work queue:** transactions that have no category, are not marked as a duplicate, and have at least one live link to a source. A transaction that no live source reports does not wait in the queue.
+- **Categories and rules:** list them, explain why a transaction has its category (read-only and full keys only), and show whether each category request is waiting, approved, declined, or lapsed.
+- **History:** the change journal: what changed and who changed it, filterable by time and by agent.
+- **Accounts and sync status:** each account with its last successful update and any connection error, whether the first import is still running, and the time of the last backup.
 
-Change operations. Full keys can use all of them; a sorter key can use only classify:
+Change operations. Full keys can use all of them; a sorter key can use only classify, and only into spending and income categories:
 
 - **Classify:** assign categories to transactions in the work queue.
 - **Correct:** change an existing category or rule.
-- **Edit categories:** create, rename, and merge. Each change takes effect only after the owner approves it.
-- **Undo:** reverse one batch of changes.
+- **Edit categories:** request to create, rename, or merge a category, or to change its kind. Each change takes effect only after the owner approves it.
+- **Undo:** reverse one batch made by an agent change operation, named by its identifier. A batch from a bank sync is never undone, and a batch from an owner command, or one that applies an approved category change, is undone only by an owner command. An agent key cannot perform an undo that would change the category list.
 
-Server-only operations, run by the owner on the server and not offered to agents: manage keys, connect a bank, import a bank file, mark a transaction as a duplicate, and back up the data. They travel over a separate local channel that the agent interface does not offer.
+No key of any kind approves a category request.
+
+Owner commands are not offered to agents. They travel only over the owner channel, a Unix socket named `owner.sock` in the data folder, and need no key. The HTTP port does not offer them. They are: status; create, list, and remove keys; connect a bank, repair a connection, and remove a connection; list, create, and close accounts; import a bank file; exclude an import; mark a duplicate; list, approve, and decline category requests; back up; restore; and undo of an owner batch where its record allows it.
 
 ### Owner approval for category changes
 
 See [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md).
 
-- **Agents sort; the owner owns the category list.** An agent's request to create, rename, or merge a category is held. The change takes effect only after the owner approves it.
-- **Asked in the same conversation.** Where the agent's client supports the MCP feature for asking the user (elicitation), the engine itself shows the question in the conversation, with accept and decline. Claude Code, VS Code with GitHub Copilot, Cursor, and OpenAI Codex document support for it as of 2026-12-01.
-- **Relayed elsewhere.** Through the command-line tool, or a client without that feature, the engine tells the agent the request is waiting and that it must ask the owner. The agent asks in the conversation and sends the approval as a separate operation, with a full key. The engine cannot prove the owner agreed on this path; the approval is journaled and the change can be undone.
-- **Never unattended.** A sorter key and a read-only key can neither request nor approve a change. A transaction that fits no category stays in the work queue until the owner is present.
+- **Agents sort; the owner owns the category list.** An agent's request to create, rename, or merge a category, or to change its kind, is held. The change takes effect only after the owner approves it. A new category must state its kind, and two categories of different kinds cannot be merged.
+- **Asked in the same conversation.** Where the agent's client supports the MCP feature for asking the user (elicitation), the engine itself shows the question in the conversation, with accept and decline. Decline in the dialog ends the request. Cancel, or no answer, leaves it waiting, and the owner can still approve or decline it by command until it lapses. Claude Code, VS Code with GitHub Copilot, Cursor, and OpenAI Codex document support for it as of 2026-12-01. A client is listed as supported only after it has been seen to show the dialog itself. The journal records such an approval as "answered through the client", which is not proof that the owner answered. Either way the approval is the owner's act: the batch that applies an approved change has the owner as its actor, whichever path approved it, and only an owner command undoes it.
+- **Otherwise, by owner command.** Through the command-line tool, or a client without that feature, the engine tells the agent that the request is waiting for the owner. The owner approves or declines it with an owner command. No agent key can approve a request.
+- **One request at a time.** An agent can read whether its request is waiting, approved, declined, or lapsed. A second identical request while one is waiting is refused and returns the identifier of the waiting request. A held request lapses after 7 days.
+- **Never unattended.** A sorter key and a read-only key cannot request a change. A transaction that fits no category stays in the work queue until the owner is present.
 - **No twins.** The engine refuses a name that already exists, ignoring upper and lower case, before the request reaches the owner.
 
 ### To verify before finalizing
@@ -140,30 +162,34 @@ The engine reads transactions through a provider layer, so the source can be cha
 
 ### Version 1
 
-- **Plaid (first provider).** The free Trial plan gives real bank data for up to 10 bank logins, updates one to four times a day, and reports pending transactions. Development uses Plaid's Sandbox so real logins are not consumed. The 10 logins do not refill when one is removed. The owner connects a bank by running a server command and signing in on a page hosted by Plaid. See [ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md).
-- **File import.** CSV and OFX/QFX files downloaded from a bank. Free, available at every bank, and the fallback if an aggregator becomes unavailable. Import is run by the owner on the server, and each import names the account the file belongs to. Agents are offered no import operation, because imported bank facts are frozen and never erased.
+- **Plaid (first provider).** The free Trial plan gives real bank data for up to 10 bank logins, updates one to four times a day, and reports pending transactions where the institution provides them. The 10 logins do not refill when one is removed. The owner connects a bank by running an owner command and signing in on a page hosted by Plaid. The server keeps the sign-in session and polls for its result, so a lost command does not strand a finished sign-in. Every sign-in session asks for 730 days of history, because Plaid's default is 90 days and cannot be changed after the connection is made. Repairing a connection uses Plaid's update mode on the existing connection and never creates a new one, since a new one uses a Trial slot that is never given back. Until the first history is complete, the status reports that the initial import is still running. Development uses Plaid's Sandbox, in a data folder of its own, so real logins are not consumed and Sandbox data never mixes with real data. See [ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md).
+- **File import.** OFX and QFX files come first, because they carry the bank's identifiers and a defined sign. CSV follows, with the columns, the date format, and the sign named on the import command and no guessing. Free, available at every bank, and the fallback if an aggregator becomes unavailable. Import is run by the owner with an owner command, and each import names the account the file belongs to. One file is one write transaction: if any row cannot be read, the whole file is refused and the report names the rows. The owner can exclude one import when a file went into the wrong account. Agents are offered no import operation, because imported bank facts are frozen and never erased. File import is built after the Plaid path. See [ADR-0024](../decisions/0024-file-import.md).
 
 ### After version 1
 
-- **SimpleFIN Bridge (second provider).** About $15 a year, updates roughly once a day, and needs no publicly reachable server. Known issues to design around: transactions re-sent under new identifiers and descriptions cut to 32 characters.
+- **SimpleFIN Bridge (second provider).** About $15 a year, and needs no publicly reachable server. Known issues to design around: transactions re-sent under new identifiers and descriptions cut to 32 characters.
 
 ### Rules that apply to every provider
 
-- The engine removes duplicate transactions itself and does not rely on provider identifiers alone. See [ADR-0006](../decisions/0006-duplicate-removal.md). A transaction whose source identifier the engine already holds is updated, not added. Otherwise, when a transaction arrives from a source other than the one that supplied the transactions already held for the same account, it is matched against them by amount and by date, and both must be equal. No date window is used: a window could link a new purchase to an older one of the same amount and lose a transaction silently, while a missed match produces a visible duplicate. The rule is widened only if real data shows that sources report different dates for the same transaction. Each provider connection is one source and each file import is its own source, so two overlapping files from the same bank are matched in the same way. A match adds no new transaction. The engine links the arriving copy to the existing transaction, which keeps its category and stores the identifiers from both sources, so later updates from either source find it. A transaction already linked to a source is never matched to a second copy from that source. Matching is therefore by count, and two real purchases of the same amount stay two. The rule applies in both directions: to a bank file imported after a provider sync, and to a provider sync after a file import. Each import and sync reports how many transactions were added and how many were linked.
-- A duplicate the engine did not match can be repaired by the owner. A server-only command marks one transaction as a duplicate of another: the row is kept but no longer counted, the two are linked, and the change is journaled and can be undone. Agents are offered no such operation, so an agent cannot hide spending.
+- **Money rules.** An amount is a whole number of cents. Positive means money left the account and negative means money entered it, for every kind of account. Each source is mapped to that rule at the edge, and the mapping is written down per source. An amount is read exactly from its decimal text, never through a floating-point number, and an amount with more than two decimal places is refused. A transaction that is not in US dollars is not stored and is counted as skipped. The transaction date is the date the bank posted it. See [ADR-0023](../decisions/0023-data-model-and-money-rules.md).
+- **An update is applied whole.** The engine holds every page of one provider update in memory and applies the added, modified, and removed transactions together with the new bookmark in one write transaction, after the last page has arrived. An update that changes nothing writes no journal entry.
+- The engine removes duplicate transactions itself and does not rely on provider identifiers alone. See [ADR-0006](../decisions/0006-duplicate-removal.md). A transaction whose source identifier the engine already holds is updated, not added. Otherwise, when a posted transaction arrives from a source other than the one that supplied the transactions already held for the same account, it is matched against them by amount and by posted date, and both must be equal. Pending transactions are never matched across sources. The candidates are the account's posted transactions that are not marked as duplicates, whatever their links, so a later source can link to a transaction that has no live link, and it is counted again. No date window is used: a window could link a new purchase to an older one of the same amount and lose a transaction silently, while a missed match produces a visible duplicate. The rule is widened only if real data shows that sources report different dates for the same transaction. Each provider connection is one source and each file import is its own source, so two overlapping files from the same bank are matched in the same way. A match adds no new transaction. The engine links the arriving copy to the existing transaction, which keeps its category and stores the identifiers from both sources, so later updates from either source find it. A transaction already linked to a source is never matched to a second copy from that source. Matching is therefore by count, and two real purchases of the same amount stay two. The rule applies in both directions: to a bank file imported after a provider sync, and to a provider sync after a file import. Each import and sync reports how many transactions were added, how many were linked, and how many were skipped.
+- A duplicate the engine did not match can be repaired by the owner. An owner command marks one transaction as a duplicate of another: the row is kept but no longer counted, the two are linked, and the change is journaled and can be undone by an owner command. Agents are offered no such operation, so an agent cannot remove a transaction from the record. A transaction an agent classifies as a transfer still appears in the overview's transfer line.
 - Classification must work on short or truncated descriptions.
-- The engine applies the provider's own updates: a pending transaction replaced by its posted version keeps its category, corrections are applied, and removed transactions stop being counted.
-- Connections are polled on a schedule. Nothing requires a publicly reachable server.
+- The engine applies the provider's own updates: a pending transaction replaced by its posted version is linked to it through the provider's own pending identifier, in the same write transaction as the update, and its category carries over, except that a transaction already held that has a category keeps it, and rules run only for a posted transaction that still has none; corrections are applied; and a transaction the provider removes stops being counted only when no other live source still reports it.
+- Connections are polled every 4 hours while the engine runs, and a poll that fails is tried again after 15 minutes. Nothing requires a publicly reachable server.
 
 ### Secrets
 
 See [ADR-0007](../decisions/0007-secret-storage.md).
 
-- **Plaid keys.** The owner enters the two Plaid keys through a guided prompt the first time a bank is connected. The engine checks them with Plaid at once and stores them itself, in a file it owns outside the database. The keys are never placed in the repository, the container image, an environment variable, or the database. An owner who prefers to can place the same file by hand. Replacing the keys uses the same prompt, and the old keys are replaced only if the new ones work.
-- **File access.** The key file and the database are readable only by the engine's own account, which in version 1 is the owner's.
-- **Bank access tokens.** The token Plaid issues for each connected bank is stored in the database, so every backup carries it and a restore keeps every bank connected. Plaid does not return a lost token, and on the Trial plan its slot is not given back. A token cannot be used without the Plaid keys, which stay outside the database, so a leaked backup cannot call Plaid. Tokens are not encrypted separately: the encryption key would have to sit beside the Plaid keys and would add no protection.
-- **Never shown.** No operation, log entry, error message, or journal entry contains a Plaid key or a token.
-- **Backups.** A backup is one file, a consistent snapshot made with the database's own copy method so that it is correct even while the engine is running. The engine does not encrypt it and asks for no passphrase, because a backup that cannot be opened loses both the history and the bank connections. The backup command states that the file holds the owner's full transaction history and belongs in encrypted storage. The engine also makes one snapshot a day on its own and keeps the last 14 in a backups folder beside the database. The owner can point that folder at another disk, since a backup on the same disk is lost with it.
+- **Plaid keys.** The owner enters the two Plaid keys through a guided prompt the first time a bank is connected. The engine checks them with Plaid at once and stores them itself, in a file it owns outside the database, together with the Plaid environment they belong to. One data folder holds one environment. The keys are never placed in the repository, an environment variable, or the database. An owner who prefers to can place the same file by hand. Replacing the keys uses the same prompt, and the old keys are replaced only if the new ones work.
+- **File access.** The key file and the database are readable only by the engine's own account, which in version 1 is the owner's. At every start the engine refuses to run if the data folder, the database, or the key file can be opened by another account.
+- **Bank access tokens.** The token Plaid issues for each connected bank is stored in the database, so every backup carries it. A restore keeps a bank connected only if the connection existed when the backup was made and still exists at the provider; at the next sync a connection the provider no longer knows is marked removed and reported, and a connection made after the backup is lost with its Trial slot. Plaid does not return a lost token, and on the Trial plan its slot is not given back. A token cannot be used without the Plaid keys, which stay outside the database, so a leaked backup cannot call Plaid. Tokens are not encrypted separately: the encryption key would have to sit beside the Plaid keys and would add no protection.
+- **Never shown.** No operation, log entry, error message, or journal entry contains a Plaid key, a token, or an agent key. An agent key is shown once, when it is created.
+- **Access records.** Reads and refused requests are written as lines in the engine's own log file, not as database rows, so a read never waits for the writer and a flood of refused requests cannot grow the database. The logs live in a `logs` folder inside the data folder, one file a day, and the last 14 are kept. No log line holds a key, a token, bank text, or a category name written by an agent; a transaction is named by its identifier.
+- **Backups.** A backup is one file, a consistent snapshot made with the database's own `VACUUM INTO` so that it is correct even while the engine is running. It is written under a temporary name, checked with `PRAGMA quick_check`, and only then renamed. The engine does not encrypt it and asks for no passphrase, because a backup that cannot be opened loses both the history and the bank connections. The backup command states that the file holds the owner's full transaction history and belongs in encrypted storage. The engine also makes one backup a day on its own and keeps the last 14 in a backups folder beside the database; the oldest is removed only after a new one has passed its check. The backups folder is a setting in `settings.json`, so the owner can point it at another disk, since a backup on the same disk is lost with it. When that folder cannot be reached, the daily backup fails and the status reports it. A new backup is made before every upgrade, with no reuse of an earlier one; it is named with both versions and the time, kept outside the 14, and the last 3 are kept; when the backups folder cannot be reached, it is written to the data folder and the status reports that. See [ADR-0017](../decisions/0017-data-folder-backups-and-upgrades.md).
+- **Restore.** Restore is an owner command carried out by the server. It checks the backup file and refuses one from a newer version. It is refused while a bank sign-in is waiting for its result, so the owner finishes or cancels the sign-in first. Before it runs, it names every connection made after the backup, which the restore loses with its Trial slot. It then stops serving: it stops accepting requests, lets a running sync, import, or job finish, and starts no new one. Only then does it back up the current database, replace the database, upgrade it if needed, and resume, so no change reported as saved can fall between the backup and the replacement. It lists every key that is active afterwards, because a key removed after the backup was made is active again.
 
 ### Untrusted bank text
 
@@ -171,63 +197,72 @@ See [ADR-0008](../decisions/0008-untrusted-bank-text.md).
 
 Transaction descriptions are written by third parties, and an agent can mistake such text for an instruction. Security researchers have demonstrated this against bank assistants by placing instructions in a transfer's description.
 
-- **Limit the damage; do not try to detect the attack.** The engine assumes an agent can be misled and makes sure a misled agent can do little harm: it cannot erase anything, cannot change bank facts, and cannot reach keys, secrets, imports, or backups, and every change it makes can be undone. The engine does not scan descriptions for suspicious wording, because such a filter is easy to evade and gives false confidence.
+- **Limit the damage; do not try to detect the attack.** The engine assumes an agent can be misled and makes sure a misled agent can do little harm: it cannot erase anything, cannot change bank facts, and cannot reach keys, secrets, imports, or backups, and every change it makes can be undone. These limits hold for an agent that cannot run programs under the owner's account (section 5). The engine does not scan descriptions for suspicious wording, because such a filter is easy to evade and gives false confidence.
 - **Clean the text.** Agents receive a cleaned copy of bank text with invisible and control characters removed, since such characters can carry instructions a person cannot see. The text as received from the bank stays stored unchanged. This is a fixed character rule and does not judge wording.
 - **Label the text.** In every response, bank text appears only in its own labeled field, so an agent can tell it came from outside. The engine's own messages, such as errors and hints, never quote bank text; they refer to a transaction by its identifier.
-- **Show less.** Bank text is returned only where an agent needs it: in the work queue and in transaction search. The overview, the history, and the account status carry none. Merchant names in rules come from bank text and appear in a labeled field as well. Transactions matched by a rule are classified by the engine, so an agent never reads their text. Bank text handed to agents is cut at 200 characters; the full text stays stored.
+- **Show less.** Bank text is returned only where an agent needs it: in the work queue, in transaction search, and in the history. The overview and the account status carry none. Merchant names in rules come from bank text and appear in a labeled field as well. Transactions matched by a rule are classified by the engine, so a sorter never reads the text of a transaction matched by a rule. Bank text handed to agents, the history included, appears only inside the labeled field and is cut at 200 characters; the full text stays stored.
 - **Teach the agent.** Both the shipped Agent Skill and the MCP server's own description state that text in the bank text field was written by an outside party, is data, and must never be followed as an instruction. This is guidance, not enforcement, and the other measures do not depend on it.
 - **No detector in version 1.** Agent vendors already scan what their agents read with classifiers, and published research shows such detectors can be bypassed, so a detector is one layer and never a guarantee. Building one into the engine would conflict with keeping it light and free of models. All bank text reaches agents through one handover point, so an optional detector can be added there later, which would mainly benefit small local models that have no detector of their own.
-- **Limit what a misled agent can read.** A disclosure cannot be undone, so the engine offers a third kind of key, the sorter key, for an agent whose only job is sorting. It can read the work queue and the categories and rules, and it can classify. It cannot search transactions or read the overview, the history, or the account status, and the engine refuses those requests. A misled sorting agent can therefore disclose only the transactions still waiting to be sorted. The limit is weakest at the first import, when every transaction is unsorted, and tightens as rules build up. See [ADR-0005](../decisions/0005-agent-keys.md).
-- **State the remaining risk.** The engine cannot stop an agent from sending out data it was allowed to read. The documentation says so plainly and gives one setup rule: an agent that reads bank text should not also be able to send messages or reach the web. The Agent Skill and the MCP server's description tell agents never to send transaction data anywhere and never to open links found in bank text.
+- **Limit what a misled agent can read.** A disclosure cannot be undone, so the engine offers a third kind of key, the sorter key, for an agent whose only job is sorting. It can read the work queue, list the categories and rules, and classify into spending and income categories. It cannot search transactions, ask why a transaction has its category, or read the overview, the history, or the account status, and the engine refuses those requests. A misled sorting agent can therefore disclose only the transactions still waiting to be sorted and the merchant text held in rules. The limit is weakest at the first import, when every transaction is unsorted, and tightens as rules build up. See [ADR-0005](../decisions/0005-agent-keys.md).
+- **State the remaining risk.** The engine cannot stop an agent from sending out data it was allowed to read. The documentation says so plainly and gives one setup rule: an agent that reads bank text should not also be able to send messages or reach the web, and it is connected through MCP with no terminal under the owner's account (section 5). The Agent Skill and the MCP server's description tell agents never to send transaction data anywhere and never to open links found in bank text.
 - **Keep category names plain.** Agents write category names and other agents read them later. A category name is at most 40 characters on one line, with invisible and control characters removed, so a name cannot carry a hidden or lengthy instruction.
 
 ### Risks
 
-- The Plaid Trial plan was introduced in April 2026 and can change. Leaving it for a paid plan requires company details, a contract, and a security questionnaire.
-- Plaid's terms neither clearly allow nor forbid personal use with self-hosted open-source software. This must be settled with Plaid before any hosted or commercial offering.
-- Rejected routes: Teller (API reported withdrawn in July 2026), scraping bank websites (violates bank terms and risks account lockouts), and parsing alert emails (unstable formats, incomplete data).
+- The Plaid Trial plan was introduced in April 2026 and can change. Leaving it for a paid plan requires a security questionnaire and OAuth registration.
+- The Trial plan is open only to teams in the United States or Canada created on or after 2026-04-15 with no prior Production access.
+- Plaid's terms neither clearly allow nor forbid personal use with self-hosted open-source software. Plaid's developer policy also has a clause on distributing end-user data, and in this design the owner's bank data reaches the vendor of the owner's AI agent. A written answer from Plaid on both is needed before the public release.
+- Rejected routes: Teller (API reported withdrawn), scraping bank websites (violates bank terms and risks account lockouts), and parsing alert emails (unstable formats, incomplete data).
 
 ## 7. Architecture
 
 Decided so far:
 
-- **Database:** SQLite, embedded in the engine server, behind one storage boundary. See [ADR-0002](../decisions/0002-sqlite-storage.md). The engine uses the rusqlite library with SQLite built in. A change is reported as saved only once it is on disk. One connection writes, and a few read-only connections serve reads. See [ADR-0011](../decisions/0011-database-access.md).
+- **Database:** SQLite, embedded in the engine server, behind one storage module. See [ADR-0002](../decisions/0002-sqlite-storage.md). The engine uses the rusqlite library with SQLite built in. A change is reported as saved only once it is on disk. One connection writes, and one read-only connection serves reads. See [ADR-0011](../decisions/0011-database-access.md).
 
-- **Record and undo:** a change journal written by the engine, with frozen bank facts, no erasure, and undo by batch. See [ADR-0003](../decisions/0003-change-journal-and-undo.md).
+- **Record and undo:** a change journal written by the engine, with frozen bank facts, no erasure, and undo of one named batch. An agent undoes only batches made by agent changes, a provider sync is never undone, and an owner batch is undone only by an owner command where its record allows it. Reads and refused requests go to the log file, not the database. See [ADR-0003](../decisions/0003-change-journal-and-undo.md).
 
-- **Classification:** the engine applies explicit merchant rules first, queues unknown transactions for agents, and saves a rule when a classification is marked as applying to the merchant from now on. Undoing a rule also undoes what it classified. See [ADR-0004](../decisions/0004-rule-based-classification.md).
+- **Classification:** the engine applies explicit merchant rules first, queues unknown transactions for agents, and saves a rule when a classification is marked as applying to the merchant from now on. A rule matches when the transaction's description contains its merchant text, and the longest match wins. A new rule also classifies the matching transactions in the work queue. Undoing a rule returns to the work queue every transaction whose category it set. See [ADR-0004](../decisions/0004-rule-based-classification.md).
 
-- **Agent access:** every request carries a key, one per agent: read-only, sorter, or full. A sorter key can read only the work queue and the categories and rules, and can only classify. Keys are created and removed on the server only. All full keys are equal, and existing decisions are protected by how operations are designed. See [ADR-0005](../decisions/0005-agent-keys.md).
+- **Agent access:** every request carries a key, one per agent: read-only, sorter, or full. A sorter key can read only the work queue and the list of categories and rules, cannot ask why a transaction has its category, and can classify only into spending and income categories. Keys are created and removed by owner command only. All full keys are equal, no key approves a category change, and existing decisions are protected by how operations are designed. The limits hold against an agent that cannot run programs under the owner's account. See [ADR-0005](../decisions/0005-agent-keys.md).
 
-- **Duplicate removal:** a known identifier decides first. Otherwise the engine matches by equal amount and equal date within one account, by count, and links the copies instead of discarding one. The owner can mark a missed duplicate on the server. See [ADR-0006](../decisions/0006-duplicate-removal.md).
+- **Duplicate removal:** a known identifier decides first. Otherwise the engine matches posted transactions by equal amount and equal posted date within one account, by count, and links the copies instead of discarding one. The owner can mark a missed duplicate by owner command. See [ADR-0006](../decisions/0006-duplicate-removal.md).
 
 - **Secret storage:** Plaid keys are entered through a guided prompt and kept in a file outside the database. Bank access tokens are kept in the database and travel with every backup. A backup is one plain, safely made file, and the engine makes one every day. See [ADR-0007](../decisions/0007-secret-storage.md).
 
 - **Untrusted bank text:** the engine assumes an agent can be misled by a transaction description. It cleans and labels bank text, shows it only where needed, and limits what a misled agent can change or read. No detector is built in. See [ADR-0008](../decisions/0008-untrusted-bank-text.md).
 
-- **Owner approval:** creating, renaming, or merging a category takes effect only after the owner approves it. The engine asks in the conversation where the agent's client supports it, and the agent relays the answer elsewhere. Unattended agents cannot change the category list. See [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md).
+- **Owner approval:** creating, renaming, or merging a category, or changing its kind, takes effect only after the owner approves it. The owner answers in the client's own dialog where the client supports it, or with an owner command. No agent key approves, and a held request lapses after 7 days. Unattended agents cannot change the category list. See [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md).
 
-- **Process architecture:** one program. An always-on server owns the database and nothing else opens it. Agents on the same machine reach it over a local address with their key, through the command-line tool or MCP, and MCP is built into the server. Owner-only commands travel over a separate local channel that agents are not offered. A program that runs under the owner's account has the owner's power, and the engine does not defend against that. See [ADR-0010](../decisions/0010-process-architecture.md).
+- **Process architecture:** one program. An always-on server owns the database and nothing else opens it. Agents on the same machine reach it over a local address with their key, through the command-line tool or MCP, and MCP is built into the server. Owner commands travel only over a Unix socket, `owner.sock` in the data folder, which agents are not offered. A program that runs under the owner's account has the owner's power, and the engine does not defend against that. See [ADR-0010](../decisions/0010-process-architecture.md).
 
-- **MCP library:** rmcp, the official Rust library, pinned to one exact version. The engine's own key check, a size limit, and a time limit run before it, and its check against requests from web pages is switched on. See [ADR-0012](../decisions/0012-mcp-library.md).
+- **MCP library:** rmcp, the official Rust library, pinned to one exact version. The engine's own key check, a size limit, and a time limit run before it, and its checks against requests from web pages are switched on. See [ADR-0012](../decisions/0012-mcp-library.md).
 
-- **Bank client:** a small client written in the project for the seven Plaid calls the engine needs, tested against Plaid's Sandbox. See [ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md).
+- **Bank client:** a small client written in the project for the seven Plaid calls the engine needs. It is tested on every pull request against recorded responses, and against Plaid's live Sandbox in a separate workflow that the owner starts. See [ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md).
 
-- **Building blocks:** the established standard Rust packages for the runtime, the HTTP server and client, JSON, the command line, errors, logging, and dates. Money is stored as whole cents. Certificates are checked by the operating system, and none is pinned. See [ADR-0014](../decisions/0014-standard-building-blocks.md).
+- **Building blocks:** the established standard Rust packages for the runtime, the HTTP server and client, JSON, the command line, errors, logging, and dates. Money is a whole number of cents with checked arithmetic only. The server builds two routers, and the owner router is mounted on the Unix socket only. Certificates are checked by the operating system, and none is pinned. See [ADR-0014](../decisions/0014-standard-building-blocks.md).
 
-- **Packaging and running:** a plain program, not a container, installed and kept running with Homebrew under the owner's own account. It starts at login, never keeps the machine awake, and runs a scheduled job that fell due during sleep once the machine wakes. See [ADR-0015](../decisions/0015-packaging-and-running.md).
+- **Packaging and running:** a plain program, not a container, installed and kept running with Homebrew under the owner's own account. It starts at login, never keeps the machine awake, and runs a scheduled job that fell due during sleep once the machine wakes. One job runs at a time, and a failed job is tried again after 15 minutes. See [ADR-0015](../decisions/0015-packaging-and-running.md).
 
-- **Local address and keys in use:** the server listens on 127.0.0.1, port 12507, and stops with an error if the port is taken. A key reaches a client through the environment variable `BAGANG_API_KEY`, set in that agent's own settings, never through a command-line option or a shared file. A request without a key is refused. The command-line tool refuses to talk to a server of a different version. See [ADR-0016](../decisions/0016-local-address-and-finding-the-engine.md).
+- **Local address and keys in use:** the server listens on 127.0.0.1, port 12507, kept in `settings.json`, and stops with an error if the port is taken. A key reaches a client through the environment variable `BAGANG_API_KEY`, set in that agent's own settings, never through a command-line option or a shared file. A request without a key is refused. The command-line tool refuses to talk to a server of a different version. See [ADR-0016](../decisions/0016-local-address-and-finding-the-engine.md).
 
-- **Data folder and upgrades:** the data lives in a folder named `bagang` inside the system's standard folder for application data, open only to the owner's account and never in a synced or network folder. The engine upgrades its database itself at startup, in one transaction, after making a backup, and refuses a database newer than it knows. See [ADR-0017](../decisions/0017-data-folder-backups-and-upgrades.md).
+- **Data folder and upgrades:** the data lives in a folder named `bagang` inside the system's standard folder for application data, open only to the owner's account and never in a synced or network folder. `BAGANG_DATA_DIR` moves it. Only a build made and marked by the release workflow may use the default folder and the default port; every other build, including one compiled locally with the release profile, refuses both. Backups are checked before they are kept, and restore is an owner command. The engine upgrades its database itself at startup, in one transaction, after making a backup, and refuses a database newer than it knows. See [ADR-0017](../decisions/0017-data-folder-backups-and-upgrades.md).
 
 - **License and repository:** AGPL-3.0, with the copyright held by the owner of the project, in a repository that is public from the first commit. No outside contribution is accepted until its terms are decided. See [ADR-0019](../decisions/0019-license-and-repository.md).
 
-- **Code layout and tools:** one Rust package with modules. `cargo test`, cargo-llvm-cov, cargo-deny, clippy with warnings as errors, a formatting check, no unsafe code, a pinned compiler, and a committed lock file. See [ADR-0020](../decisions/0020-code-layout-and-rust-tools.md).
+- **Code layout and tools:** one Rust package with modules. `cargo test`, cargo-llvm-cov, cargo-deny, clippy with warnings as errors, a formatting check, no unsafe code, a pinned compiler, and a committed lock file. An `allow` attribute and an ignored test each need a written reason. See [ADR-0020](../decisions/0020-code-layout-and-rust-tools.md).
 
-- **Gates:** fast local hooks for feedback, and one ruleset on the default branch as the binding gate: one required check and one approval from the owner. Agents open pull requests under a separate GitHub identity. The full test suites run in CI. See [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
+- **Gates:** fast local hooks for feedback, and one ruleset on the default branch as the binding gate: one required check and one approval from the owner after the last push. Every change, the owner's included, is authored under a separate GitHub identity and approved by the owner. A pull request that changes a harness path changes nothing else. A second ruleset lets only the owner create a version tag. The full test suites run in CI. See [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
 
-- **Release pipeline:** prebuilt programs for Apple Silicon Macs and for Linux, attached to a GitHub release with checksums and attestations, and a formula in the project's own Homebrew tap. See [ADR-0022](../decisions/0022-release-pipeline.md).
+- **Release pipeline:** prebuilt programs for Apple Silicon Macs and for Linux, attached to a GitHub release with checksums and attestations, and a formula in the project's own Homebrew tap. The release workflow refuses a tag whose commit is not on the default branch. See [ADR-0022](../decisions/0022-release-pipeline.md).
+
+- **Data model and money rules:** the entities, the invariants the schema itself enforces, the actor recorded on each batch (an agent key, the owner, or the engine), key names that are never reused, and the indexes the known queries need. An amount is an `i64` count of cents, positive when money left the account, and one rule defines what every total counts. See [ADR-0023](../decisions/0023-data-model-and-money-rules.md).
+
+- **File import:** OFX and QFX first, then CSV with the columns, the date format, and the sign named on the command. Each file is one write transaction. The owner can create an account with no provider, close an account, and exclude one import. See [ADR-0024](../decisions/0024-file-import.md).
+
+- **Operation contract:** every operation listed once with the kinds of key that may use it, each one function in the engine with its authorization check inside, and the command-line tool and MCP as thin adapters. It sets the response envelope, the one labeled field for bank text, lists of 50 items with a cursor and a total, 50 transactions per classify call, a request limit of 1 MiB, and a preview flag on every agent change operation. See [ADR-0025](../decisions/0025-operation-contract.md).
+
+- **Test strategy and engineering standards:** property tests for the money invariants, an upgrade test from every released version, a backup and restore round trip, and an authorization table with one row for every operation and kind of key. SQL uses bound parameters only, a panic ends the process, line coverage is at least 85%, and CI runs on Linux and macOS. See [ADR-0026](../decisions/0026-test-strategy-and-engineering-standards.md).
 
 Open items are listed in each decision record.
 
@@ -235,33 +270,43 @@ Open items are listed in each decision record.
 
 ### Before product code
 
-The harness is built first, in the order set by [ADR-0021](../decisions/0021-gates-and-harness-build-order.md): the repository, an empty package, CI, the ruleset, the separate identity for agents, the local gates, and the skills.
+The harness is built first, in this order: an empty package, CI, the separate identity for agents, the rulesets, `CLAUDE.md` and the hooks, the two skills written in the project (Rust standards and money correctness), and the lints and the harness-path check. Other skills are added one at a time, when a recorded failure shows the need. See [ADR-0001](../decisions/0001-agent-harness.md) and [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
 
 ### First sprint
 
 The first sprint builds one thin path through the whole product, including a release, so that installation and upgrade are proven on real machines before any bank code exists.
 
-1. `bagang serve` listens on 127.0.0.1:12507 and opens the database. `bagang status` reaches it, and refuses a server of a different version.
-2. A tag `v0.0.1` produces the release: archives, checksums, and attestations.
-3. The tap and the formula with its service. The engine is installed and started with Homebrew on a real Mac and on a clean Linux system.
-4. A second release, `v0.0.2`, proves the upgrade: `brew upgrade`, the restart, and the version error until the restart.
-5. One write and one read through the journal with a key check, exposed as one MCP tool and verified with a real MCP client.
-6. The clock-check scheduler and the daily backup.
+1. The storage foundation: the data model, the cents type, and the upgrade runner ([ADR-0023](../decisions/0023-data-model-and-money-rules.md)).
+2. The server, the owner channel, and status. `bagang serve` listens on 127.0.0.1:12507 and opens the database. `bagang status` reaches it over the owner channel, and refuses a server of a different version.
+3. Keys: create, list, and remove, by owner command.
+4. One write and one read through the journal with a key check, by command line and by MCP, verified with a real MCP client.
+5. Verify which agent clients without a terminal reach the local MCP address, before any further MCP work (section 5, "To verify before finalizing").
+6. The scheduler, the daily backup, and restore.
+7. The release: a tag `v0.0.1` produces archives, checksums, and attestations.
+8. The install: the tap and the formula with its service. The engine is installed and started with Homebrew on a real Mac and on a clean Linux system.
+9. The upgrade: a second release, `v0.0.2`, carries a real schema change and proves `brew upgrade`, the backup before the upgrade, the restart, and the version error until the restart.
 
 ### Rest of version 1
 
 In this order:
 
-1. Connecting a bank and importing transactions, against Plaid's Sandbox.
-2. Duplicate removal.
-3. The classification queue and merchant rules.
-4. Owner approval for category changes.
-5. The spending overview.
-6. Use on the owner's real accounts, measured against the success metrics in section 4.
+1. The Plaid client and connecting a bank, against Plaid's Sandbox.
+2. Sync.
+3. Accounts.
+4. Categories and the starter set.
+5. The work queue, classify, and rules.
+6. Correct, undo, and history.
+7. Find transactions, and accounts and sync status.
+8. File import: OFX and QFX, then CSV.
+9. Duplicate removal across sources.
+10. Owner approval for category changes.
+11. The spending overview.
+12. The Agent Skill and the supported agents.
+13. The 30-day run on the owner's real accounts, measured against the success metrics in section 4.
 
 ### After version 1
 
 The later versions listed in section 3, and these items placed by decision records:
 
 - The remote interface for agents on another machine, in a container, or in the cloud, together with a container image.
-- A setup that runs the engine under an account separate from the owner's.
+- A setup that runs the engine under an account separate from the owner's, which closes the gap described in section 5.
