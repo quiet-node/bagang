@@ -25,7 +25,7 @@ The following was checked on 2026-12-05.
 1. **The formula lives in the project's own tap,** a repository named `homebrew-tap` under `quiet-node`, the account that owns the project's repository ([ADR-0018](0018-product-name.md)). Only the owner pushes to the tap.
 2. **A release is a set of prebuilt programs** attached to a GitHub release, one archive for each target.
 3. **Three targets are built:** `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. SQLite is built into each ([ADR-0011](0011-database-access.md)).
-4. **Each archive has a `.sha256` file and a GitHub artifact attestation.**
+4. **Each archive has a `.sha256` file and a GitHub artifact attestation.** The attestation is deferred until the repository is public: on the Free plan, GitHub offers artifact attestations only for public repositories.
 5. **One workflow, written in the repository, builds a release** when a version tag is pushed. It builds with `--locked` ([ADR-0020](0020-code-layout-and-rust-tools.md)). It marks each build as a release build when it compiles it. Only a build with that mark may use the default data folder and the default port; every other build, including one compiled locally with the release profile, refuses both ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 17).
 6. **The formula declares the service** and marks it to be kept alive, as ADR-0015 requires.
 7. **The formula is updated by hand for each release:** the version and the checksums.
@@ -54,7 +54,7 @@ The following was checked on 2026-12-05.
 - Homebrew 6.0.0 and later asks the owner to trust a tap. The short-name path, a `brew tap` followed by `brew install bagang`, fails until the tap is trusted with `brew trust`. The first-sprint runs on a clean machine try that path once and record the error message.
 - An owner with an Intel Mac cannot install version 1 with Homebrew or from a release.
 - The programs are not signed by Apple. A plain download through a browser is quarantined by macOS and may be refused until the owner allows it.
-- An owner can verify a download with its checksum and its attestation.
+- An owner can verify a download with its checksum, and with its attestation once the repository is public.
 - A second repository, the tap, is maintained, and each release needs a change to it, made by the owner.
 - Once the repository is public, a release needs the owner, because only the owner creates a version tag, and an agent cannot publish one. Until then, nothing on GitHub's side stops another actor with write access from pushing a version tag. The rule that only the owner creates one is guidance in `CLAUDE.md` ([ADR-0021](0021-gates-and-harness-build-order.md) decision 21), and the release workflow still refuses a tag whose commit is not on the default branch.
 
@@ -64,5 +64,4 @@ The following was checked on 2026-12-05.
 - The version of the C library the Linux builds are built against, and whether they run on the systems Homebrew supports. To be confirmed in the first sprint: record the version from the build runner, and test the install on a second Linux machine with an older C library, for example Ubuntu 22.04. The result is recorded here.
 - How the `aarch64` Linux target gets a C toolchain for the built-in SQLite: a native arm64 runner or a cross toolchain. Settled in the first-sprint release ticket.
 - When to add signing and notarization, an Intel Mac build, and an application to Homebrew's main list.
-- Whether GitHub artifact attestations work for a private repository on the Free plan (decision 4).
 - How the formula in the tap downloads a release archive from a private repository, which needs a token. To be settled in the install ticket, together with ADR-0015.

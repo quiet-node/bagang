@@ -4,6 +4,7 @@
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, coverage level, allowed licenses, lints, and release profile set, the release profile told apart from a release build ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
+- **Amended:** 2026-12-06, the exact lint names recorded (as built in #1 and #2)
 
 ## Context
 
@@ -31,7 +32,7 @@ The following was checked on 2026-12-05.
 6. **Unsafe code is forbidden** in the engine's own source, with `unsafe_code = "forbid"` in the package's lint settings.
 7. **The compiler version is pinned** in `rust-toolchain.toml`.
 8. **`Cargo.lock` is committed,** and every build in CI and in the release uses `--locked`.
-9. **Lints guard money and error handling.** An `allow` attribute needs a written reason, and so does an ignored test. Floating-point arithmetic and lossy casts are refused. `unwrap` and `expect` are refused outside tests. The exact lint names are confirmed when the package is created ([ADR-0026](0026-test-strategy-and-engineering-standards.md)).
+9. **Lints guard money and error handling.** An `allow` attribute needs a written reason, and so does an ignored test. Floating-point arithmetic and lossy casts are refused. `unwrap` and `expect` are refused outside tests. The lints, each set to deny in `Cargo.toml`, are `allow_attributes_without_reason`, `ignore_without_reason`, `float_arithmetic`, `cast_possible_truncation`, `cast_possible_wrap`, `cast_precision_loss`, `cast_sign_loss`, `unwrap_used`, and `expect_used`. `clippy.toml` allows `unwrap` and `expect` in tests ([ADR-0026](0026-test-strategy-and-engineering-standards.md)).
 10. **The release profile keeps overflow checks on and ends the process on a panic,** so that the service manager restarts it ([ADR-0026](0026-test-strategy-and-engineering-standards.md)). The profile is a compiler setting. A release build is something narrower: only a build that the release workflow made and marked ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 17).
 
 ## Alternatives considered
