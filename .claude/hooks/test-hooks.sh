@@ -9,6 +9,7 @@ clean="$work/clean"
 plain="$work/plain"
 mkdir -p "$plain"
 failures=0
+nl=$'\n'
 
 # Writes a crate with modules a and b. Module b's test fails when the first argument is "b-fails".
 make_crate() {
@@ -95,26 +96,48 @@ check "unformatted crate: git -C . commit is blocked" 2 stderr "cargo fmt --chec
 run commit-checks.sh "$(pre 'git -c user.name=x commit -m x')"
 check "unformatted crate: git -c k=v commit is blocked" 2 stderr "cargo fmt --check"
 run commit-checks.sh "$(pre "git 'commit' -m x")"
-check "unformatted crate: git 'commit' is blocked" 2 stderr "cargo fmt --check"
+check "unformatted crate: git 'commit' is blocked as a commit it cannot place" 2 stderr "only inside a quoted string"
 run commit-checks.sh "$(pre 'git "commit" -m x')"
-check "unformatted crate: git \"commit\" is blocked" 2 stderr "cargo fmt --check"
+check "unformatted crate: git \"commit\" is blocked as a commit it cannot place" 2 stderr "only inside a quoted string"
 run commit-checks.sh "$(pre 'env git commit -m x')"
 check "unformatted crate: env git commit is blocked" 2 stderr "cargo fmt --check"
 run commit-checks.sh "$(pre "sh -c 'git commit -m x'")"
-check "unformatted crate: sh -c 'git commit' is blocked" 2 stderr "cargo fmt --check"
+check "unformatted crate: sh -c 'git commit' is blocked as a commit it cannot place" 2 stderr "only inside a quoted string"
+run commit-checks.sh "$(pre 'gh pr comment 54 --body "run git commit"' "$clean")"
+check "clean crate: a quoted mention of git commit is blocked with the file advice" 2 stderr "--body-file"
 run commit-checks.sh "$(pre 'cargo fmt && git commit -m x')"
 check "unformatted crate: cargo fmt && git commit is blocked" 2 stderr "Run \`cargo fmt\` as its own command"
 
 run commit-checks.sh "$(pre "git -C \"$crate\" commit -m x" "$clean")"
 check "cwd in a clean crate: git -C <unformatted crate> commit is blocked" 2 stderr "cargo fmt --check"
 run commit-checks.sh "$(pre "git -C \"$crate\" 'commit' -m x" "$clean")"
-check "cwd in a clean crate: git -C <unformatted crate> 'commit' is blocked" 2 stderr "cargo fmt --check"
+check "cwd in a clean crate: git -C <unformatted crate> 'commit' is blocked" 2 stderr "only inside a quoted string"
 run commit-checks.sh "$(pre "cd \"$crate\" && git commit -m x" "$clean")"
 check "cwd in a clean crate: cd <unformatted crate> && git commit is blocked" 2 stderr "cargo fmt --check"
 run commit-checks.sh "$(pre "cd \"$crate\" && git commit -m x" "$plain")"
 check "cwd outside a repository: cd <unformatted crate> && git commit is blocked" 2 stderr "cargo fmt --check"
 run commit-checks.sh "$(pre "git -C \"$clean\" commit -m x")"
 check "cwd in the unformatted crate: git -C <clean crate> commit passes" 0 stderr ""
+run commit-checks.sh "$(pre "cd \"$clean\" && git commit -m x")"
+check "cwd in the unformatted crate: cd <clean crate> && git commit passes" 0 stderr ""
+run commit-checks.sh "$(pre "cd \"$clean\"; git commit -m \"Add the git commit hook\"")"
+check "cwd in the unformatted crate: cd <clean crate>; git commit with git commit in the message passes" 0 stderr ""
+run commit-checks.sh "$(pre "cd \"$crate\"${nl}git commit -m x" "$clean")"
+check "cwd in a clean crate: cd <unformatted crate>, newline, git commit is blocked" 2 stderr "changes directory in a form the hook does not follow"
+run commit-checks.sh "$(pre "cd \"$crate\" || exit 1; git commit -m x" "$clean")"
+check "cwd in a clean crate: cd <unformatted crate> || exit 1; git commit is blocked" 2 stderr "changes directory in a form the hook does not follow"
+run commit-checks.sh "$(pre 'git commit -m x && cd ..' "$clean")"
+check "clean crate: a cd after the commit is blocked" 2 stderr "changes directory in a form the hook does not follow"
+run commit-checks.sh "$(pre "pushd \"$crate\" && git commit -m x" "$clean")"
+check "cwd in a clean crate: pushd <unformatted crate> && git commit is blocked" 2 stderr "which can move the commit"
+run commit-checks.sh "$(pre "cd \"$crate\" && popd && git commit -m x" "$clean")"
+check "cwd in a clean crate: popd && git commit is blocked" 2 stderr "which can move the commit"
+run commit-checks.sh "$(pre "GIT_DIR=\"$crate/.git\" GIT_WORK_TREE=\"$crate\" git commit -m x" "$clean")"
+check "cwd in a clean crate: GIT_DIR=<unformatted crate> git commit is blocked" 2 stderr "which can move the commit"
+run commit-checks.sh "$(pre "git --git-dir=\"$crate/.git\" commit -m x" "$clean")"
+check "cwd in a clean crate: git --git-dir=<unformatted crate> commit is blocked" 2 stderr "which can move the commit"
+run commit-checks.sh "$(pre "git commit -m x && git -C \"$crate\" commit -m y" "$clean")"
+check "cwd in a clean crate: two commits in one command are blocked" 2 stderr "more than one commit"
 run commit-checks.sh "$(pre 'git commit -m x' "$plain")"
 check "cwd outside a repository: git commit is blocked" 2 stderr "is not in a git repository"
 run commit-checks.sh "$(pre "cd \"\$TARGET\" && git commit -m x" "$clean")"
@@ -128,6 +151,10 @@ run commit-checks.sh "$(pre 'git commit -m x')"
 check "staged code unformatted, working tree formatted: git commit is blocked" 2 stderr "Stage the files again"
 run commit-checks.sh "$(pre 'git commit -m "fix -a flag"')"
 check "same state: -a inside the message is not -a" 2 stderr "Stage the files again"
+run commit-checks.sh "$(pre 'git commit -m "fix; tidy"')"
+check "same state: ; inside the message, no -a: git commit is blocked" 2 stderr "Stage the files again"
+run commit-checks.sh "$(pre 'git commit -m "fix; tidy" -a')"
+check "same state: ; inside the message does not hide a later -a" 0 stderr ""
 run commit-checks.sh "$(pre 'git commit -am x')"
 check "same state: git commit -am checks the working tree it commits" 0 stderr ""
 run commit-checks.sh "$(pre 'git commit --all -m x')"
@@ -135,6 +162,19 @@ check "same state: git commit --all checks the working tree it commits" 0 stderr
 git add src/a.rs
 run commit-checks.sh "$(pre 'git commit -m x')"
 check "formatted code staged again: git commit passes" 0 stderr ""
+
+make_crate b-passes
+printf 'pub mod a;\npub mod b;\npub mod c;\n' >src/lib.rs
+printf 'pub fn three() -> u8 {\n    3\n}\n' >src/c.rs
+git add src/lib.rs
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "module declared in a staged file, src/c.rs untracked: git commit is blocked" 2 stderr "are not tracked"
+check "same state: the reason names the file and says to stage or remove it" 2 stderr "src/c.rs. Stage each with \`git add\` or remove it"
+run commit-checks.sh "$(pre 'git commit -am x')"
+check "same state: git commit -am is blocked too, since -a adds no untracked file" 2 stderr "are not tracked"
+git add src/c.rs
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "src/c.rs staged: git commit passes" 0 stderr ""
 
 make_crate b-passes
 printf 'pub fn two() -> u8 {\n    missing()\n}\n' >>src/a.rs
