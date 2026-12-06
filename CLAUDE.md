@@ -41,7 +41,7 @@ Every pull request is reviewed as [ADR-0027](docs/decisions/0027-pull-request-re
 - Only the owner creates a version tag. An agent never creates or pushes one.
 - Commit with `git commit -s`. The commit message is a title only.
 - Branch names are `<type>/<issue>-<slug>`, or `<type>/<slug>` for a change with no ticket, where the type is `harness`, `docs`, or `feat`.
-- A pull request description states what the change does and how it was tested. It names its ticket, an issue the owner wrote: `Closes #n` on the last slice, `Part of #n` on an earlier one. A pull request with no ticket says so and names the record it answers. Only the agent that leads the work, or the owner, opens a pull request with no ticket; product code always has a ticket. The description names the class that sets the panel. For product code it says what the owner runs from the branch to try the change, and what the owner should see; where nothing runs yet, the trial is the owner running the tests the ticket requires. It carries no tooling attribution.
+- A pull request description states what the change does and how it was tested. It names its ticket, an issue the owner wrote: `Closes #n` on the last slice, `Part of #n` on an earlier one. A pull request with no ticket says so and names the record or finding it answers. Only the agent that leads the work, or the owner, opens a pull request with no ticket; product code always has a ticket. The description names the class that sets the panel. For product code it says what the owner runs from the branch to try the change, and what the owner should see; where nothing runs yet, the trial is the owner running the tests the ticket requires. It carries no tooling attribution.
 
 ## Commands
 

@@ -6,7 +6,7 @@
 - **Amended:** 2026-12-06, pull request review added ([ADR-0027](0027-pull-request-review.md))
 - **Amended:** 2026-12-06, property tests use proptest, and its saved failing cases are committed
 - **Amended:** 2026-12-06, decision 12 points to where a test gets its folder and its port ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 18)
-- **Amended:** 2026-12-06, the open item on CI minutes closed by decision 27: CI stops when the monthly allowance is spent, and a local record stands in for the green check until CI runs again, only for a pull request that changes no product code, only on a head commit where GitHub refused every CI run, with every recorded command exiting 0 and a link to the refused run; CI runs on every pull request and on every push to the default branch; the local run covers every job but `required`, with the pinned tool versions; if the run on the default branch is red when CI runs again, the next merge is the pull request that makes it green; decision 25 item 6 runs a review with no product code once CI is green or its recorded stand-in exists
+- **Amended:** 2026-12-06, the open item on CI minutes closed by decision 27: CI stops when the monthly allowance is spent, and a local record stands in for the green check until CI runs again, only for a pull request that changes no product code, only on a head commit where GitHub refused every CI run, with every recorded command exiting 0 and a link to the refused run; CI runs on every pull request and on every push to the default branch; the local run covers every job but `required`, with the pinned tool versions; if the run on the default branch is red when CI runs again, the next merge is the pull request that makes it green; decision 25 item 4 accepts that stand-in for a pull request that changes no product code, and item 6 runs a review with no product code once CI is green or its recorded stand-in exists
 
 ## Context
 
@@ -63,7 +63,7 @@ A property test states a rule that must always hold and checks it against many g
     1. The implementation is complete, and the fast checks and the targeted tests for the new code pass.
     2. The owner has tried the change from the pull request's branch and confirmed that it works.
     3. The required tests for the areas it touches, and the coverage, are added to the same pull request.
-    4. The required check passes on Linux and macOS.
+    4. The required check passes on Linux and macOS, or, for a pull request that changes no product code, the recorded stand-in of decision 27 exists.
     5. The owner approves after the last push ([ADR-0021](0021-gates-and-harness-build-order.md), decisions 10 to 12). Deferred until the repository is public; until then, the merge rules of ADR-0021 decision 21 apply, and item 2 applies to a change to product code only.
     6. A review round that ended clean is recorded on the pull request ([ADR-0027](0027-pull-request-review.md)). For product code the review runs after items 2 and 3, and for a pull request with no product code it runs once CI is green, or its recorded stand-in (decision 27) exists (ADR-0027 decision 13).
 26. **A test-first area is the exception.** Its tests are written before its code and are in the pull request when the owner tries the change.
