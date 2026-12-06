@@ -11,6 +11,8 @@ One run of this skill is one round. The loop of [ADR-0027](../../../docs/decisio
 
 Placeholders: `<n>` is `$pr`. `<head>` and `<base>` are the full 40-character hashes pinned in step 2. `<dir>` is the review checkout made in step 5. Every `gh` command takes `--repo quiet-node/bagang`.
 
+A user-level hook can rewrite what `git` and `gh` print (on the owner's machine, `rtk hook claude` does: it can print `ok` for no output, or nothing for a diff against `origin/main`). So every check below that must print nothing, or must pass, tests an exit code or reads `--json` output, and every range names pinned hashes. Run each command exactly as written.
+
 Files of this skill, read when a step names them:
 
 - [classes.md](classes.md): the class and the lenses.
@@ -32,26 +34,27 @@ If this session wrote, edited, or committed any part of pull request #<n>, it is
 3. List the changed paths that touch a skill or the rules an agent session loads, compared without regard to case, and every symbolic link the pull request adds, deletes, or changes:
 
    ```sh
-   git -c core.quotePath=false diff --no-renames --name-only <base>...<head> | grep -i -E '^"?\.claude/(skills|commands|rules|agents)(/|"?$)|/\.claude(/|"?$)|(^"?|/)claude\.md"?$'
+   git -c core.quotePath=false diff --no-renames --name-only <base>...<head> | grep -i -E '^"?\.claude/(skills|commands|rules|agents)(/|"?$)|/\.claude(/|"?$)|(^"?|/)(claude(\.local)?|agents)\.md"?$'
    git diff --no-renames --raw <base>...<head> | grep -E '^:([0-7]{6} )?120000 '
    ```
 
-Run the harness-path check of [classes.md](classes.md) as well. Stop if either command prints anything, or if the check prints a line ending in `(symbolic link)`. The first command prints a path in `.claude/skills/`, `.claude/commands/`, `.claude/rules/`, or `.claude/agents/`, a path with a component named `.claude` below the repository root, or a `CLAUDE.md` at any depth, `.claude/CLAUDE.md` among them. A file in `.claude/commands/` makes the same slash command as a skill. The second prints each change with mode 120000, a symbolic link, on either side: a link can bring a `.claude` folder or a `CLAUDE.md` into the checkout under a name the first command does not see.
+Run the harness-path check of [classes.md](classes.md) as well. Stop if either command prints anything, or if the check prints a line ending in `(symbolic link)`. The first command prints a path in `.claude/skills/`, `.claude/commands/`, `.claude/rules/`, or `.claude/agents/`, a path with a component named `.claude` below the repository root, or a `CLAUDE.md`, `CLAUDE.local.md`, or `AGENTS.md` at any depth, `.claude/CLAUDE.md` among them. Claude Code loads each of these instruction files from a folder once a session reads a file in it. A file in `.claude/commands/` makes the same slash command as a skill. The second prints each change with mode 120000, a symbolic link, on either side: a link can bring a `.claude` folder or an instruction file into the checkout under a name the first command does not see.
 
 When you stop, say: "Pull request #<n> changes a skill, the rules an agent session loads, or a symbolic link, so this skill does not review it: it would run, or load, the change it reviews. The lead reviews it by hand (ADR-0027 decision 12), with the default branch's reviewer-prompt.md, skeptic-prompt.md, and round-comment.md (`git show origin/main:.claude/skills/pr-review/<file>`), and with agents started from a session in a checkout of the default branch. No agent reads files in a checkout at the pull request's head, because the skills in that checkout load into a session that reads files there: agents read the change with `gh pr diff <n>` and `git show <head>:<path>`."
 
-Then check that the skills and the rules of this session are the default branch's: every path under `.claude/`, other than `.claude/worktrees/` and `settings.local.json`, and `CLAUDE.md`. In the checkout where this session started, both commands must print nothing; otherwise stop and run the skill from a checkout of `origin/main`.
+Then check that the skills and the rules of this session are the default branch's: every path under `.claude/`, other than `.claude/worktrees/` and `settings.local.json`, and the root `CLAUDE.md`, `CLAUDE.local.md`, and `AGENTS.md`, tracked or not, ignored or not. In the checkout where this session started, this command must print `same`; otherwise stop and run the skill from a checkout of `origin/main`. An owner's own `CLAUDE.local.md` stops the skill too: its text would load into every reviewer.
 
 ```sh
-git diff --name-only origin/main -- .claude/ CLAUDE.md ':(exclude).claude/worktrees/' ':(exclude,glob)**/settings.local.json'
-git status --porcelain --ignored --untracked-files=all -- .claude/ CLAUDE.md ':(exclude).claude/worktrees/' ':(exclude,glob)**/settings.local.json'
+git diff --quiet origin/main -- .claude/ CLAUDE.md CLAUDE.local.md AGENTS.md ':(exclude).claude/worktrees/' ':(exclude,glob)**/settings.local.json' && test -z "$(git status --porcelain --ignored --untracked-files=all -- .claude/ CLAUDE.md CLAUDE.local.md AGENTS.md ':(exclude,glob)**/settings.local.json' | grep -v -E '^(!!|[?][?]) \.claude/worktrees/')" && echo same
 ```
+
+`git status --ignored` lists an ignored worktree folder even when a pathspec excludes it, so the `grep` drops the lines for `.claude/worktrees/`.
 
 ## 3. Check that the review may run now
 
 Follow ADR-0027 decision 13. Run the harness-path check of [classes.md](classes.md) to tell whether the pull request changes product code.
 
-- No product code: CI is green on `<head>` (`gh pr checks <n> --repo quiet-node/bagang` shows `required` as `pass`), or a comment on the pull request holds the recorded stand-in of ADR-0026 decision 27 for `<head>`. Otherwise stop: the review waits.
+- No product code: CI is green on `<head>` (`gh pr checks <n> --repo quiet-node/bagang --json name,state --jq '.[] | select(.name == "required") | .state'` prints `SUCCESS`, and `gh pr view <n> --repo quiet-node/bagang --json headRefOid --jq .headRefOid` still prints `<head>`), or a comment on the pull request holds the recorded stand-in of ADR-0026 decision 27 for `<head>`. Otherwise stop: the review waits.
 - Product code: a comment by the owner confirms the trial on a named commit, and the tests and coverage are in the pull request. Otherwise stop. List each commit after the confirmed one that changes behavior the owner tried: the round comment names it, and the merge waits for a new trial.
 
 ## 4. Count the round
@@ -70,7 +73,7 @@ git rev-parse --verify origin/HEAD || git remote set-head origin --auto
 git worktree add --detach ".claude/worktrees/review-<n>-<first 12 characters of head>" <head>
 ```
 
-Step 2 stopped every pull request that changes a path in `.claude/skills/`, `.claude/commands/`, `.claude/rules/`, or `.claude/agents/`, a path with a component named `.claude` below the root, a `CLAUDE.md` at any depth, or a symbolic link. So every skill, command, rule, agent, and `CLAUDE.md` in `<dir>` is the same file as at the merge base, a commit of the default branch, never one from the pull request. The skills and rules that load when an agent reads files in `<dir>` are therefore the default branch's, as of the merge base.
+Step 2 stopped every pull request that changes a path in `.claude/skills/`, `.claude/commands/`, `.claude/rules/`, or `.claude/agents/`, a path with a component named `.claude` below the root, a `CLAUDE.md`, `CLAUDE.local.md`, or `AGENTS.md` at any depth, or a symbolic link. So every skill, command, rule, agent, and instruction file in `<dir>` is the same file as at the merge base, a commit of the default branch, never one from the pull request. The skills and rules that load when an agent reads files in `<dir>` are therefore the default branch's, as of the merge base.
 
 Then run `cd <dir> && git rev-parse HEAD` as a command of its own, so that the session, and each agent started after it, works in `<dir>`. The output must be `<head>`.
 
@@ -85,7 +88,7 @@ For each lens, start one agent with the Agent tool, `subagent_type: general-purp
 - Never fork the conversation for a reviewer: a fork inherits this session's history, and a reviewer "starts with fresh context" (ADR-0027 decision 1).
 - Every lens except security runs `/code-review high <n>`. The security lens runs `/security-review`.
 
-Collect the findings. Drop none. Each finding has a file and line, a concrete failure, and one level. A security reviewer that answers `Wrong checkout:` voids the round: post nothing, find out why the checkout was wrong, leave the review checkout and remove it as step 10.3 does, with `git worktree remove --force <dir>`, and start the round again.
+Collect the findings. Drop none. Each finding has a file and line, a concrete failure, and one level. A reviewer that answers `Wrong checkout:` or `Empty diff:` voids the round: post nothing, find out why the checkout was wrong, leave the review checkout and remove it as step 10.3 does, with `git worktree remove --force <dir>`, and start the round again.
 
 ## 8. Start the skeptic
 
@@ -96,7 +99,7 @@ A finding the skeptic confirms counts. A finding it refutes is listed with its r
 ## 9. Check that no agent changed the branch
 
 - `gh pr view <n> --repo quiet-node/bagang --json headRefOid --jq .headRefOid` is still `<head>`.
-- `git -C <dir> rev-parse HEAD` is `<head>`, and `git -C <dir> status --porcelain` prints nothing.
+- `git -C <dir> rev-parse HEAD` is `<head>`, and `test -z "$(git -C <dir> status --porcelain)" && echo clean` prints `clean`.
 
 If any check fails, the round is void: post nothing, find out what changed the branch, leave the review checkout and remove it as step 10.3 does, with `git worktree remove --force <dir>`, and start the round again. The removal comes first, so the retry does not fail on an existing folder.
 

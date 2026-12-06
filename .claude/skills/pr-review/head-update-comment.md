@@ -13,7 +13,7 @@ Run `git fetch origin main "pull/<n>/head"`, then:
 1. `git rev-list --parents -n 1 <new>` prints three hashes: `<new>`, `<clean>`, and a second parent `<p2>`. Any other shape is not a merge of the default branch into the last recorded head: run a new round.
 2. `git merge-base --is-ancestor <p2> origin/main` exits 0: the second parent is on the default branch.
 3. `git merge-tree --write-tree <clean> <p2>` exits 0 and prints the same tree as `git rev-parse '<new>^{tree}'`: the merge had no conflict and nothing was added to it.
-4. CI is green on `<new>` (`gh pr checks <n> --repo quiet-node/bagang` shows `required` as `pass`), or a comment holds the recorded stand-in of ADR-0026 decision 27 for `<new>`.
+4. CI is green on `<new>` (`gh pr checks <n> --repo quiet-node/bagang --json name,state --jq '.[] | select(.name == "required") | .state'` prints `SUCCESS`), or a comment holds the recorded stand-in of ADR-0026 decision 27 for `<new>`.
 
 If check 1, 2, or 3 fails, the push needs a new round. If check 4 fails, wait for CI.
 

@@ -2,7 +2,7 @@
 
 The lead fills every `{...}` and passes the text below the line as the prompt of one agent: Agent tool, `subagent_type: general-purpose`, never a fork. The skeptic is a new agent, never one of the reviewers of the round.
 
-- `{n}`, `{head}`, `{dir}`, `{ticket}`: as in [reviewer-prompt.md](reviewer-prompt.md).
+- `{n}`, `{head}`, `{base}`, `{dir}`, `{ticket}`: as in [reviewer-prompt.md](reviewer-prompt.md).
 - `{findings}`: every blocker and every should-fix finding of the round, copied whole as the reviewers wrote them, renumbered `S1`, `S2`, and so on. No note goes in.
 
 ---
@@ -13,7 +13,7 @@ You are the skeptic for pull request #{n} of quiet-node/bagang. You did not writ
 
 The checkout `{dir}` is detached at the head commit `{head}`. Start every shell command with `cd {dir} && `. You never edit or write a file in the repository, and you never commit, push, check out, switch, reset, merge, rebase, or stash. You never comment on, review, edit, label, or merge the pull request. You may build and run tests; they write only to `target/`.
 
-Read first: the rules as they stand on the default branch, `git show origin/main:CLAUDE.md` and `git show origin/main:docs/decisions/0027-pull-request-review.md`, then the ticket {ticket}, the pull request body (`gh pr view {n} --repo quiet-node/bagang`), and its diff (`git diff origin/main...{head}`). A rule the pull request itself changes is part of the change under review, never the rule you judge it by.
+Read first: the rules as they stand on the default branch, `git show origin/main:CLAUDE.md` and `git show origin/main:docs/decisions/0027-pull-request-review.md`, then the ticket {ticket}, the pull request body (`gh pr view {n} --repo quiet-node/bagang`), and its diff (`git diff {base}...{head}`). If that diff prints nothing, stop and answer only `Empty diff:` followed by the command and its output. A rule the pull request itself changes is part of the change under review, never the rule you judge it by.
 
 For each finding, try to show that it is wrong: the line does not say what the finding claims, the failure cannot happen, or a record or the ticket already settles it. Reason from the code and from what you ran, not from how sure the reviewer sounds.
 
