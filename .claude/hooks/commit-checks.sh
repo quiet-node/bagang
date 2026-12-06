@@ -35,7 +35,7 @@ case "$(printf '%s' "$cmd" | tr -d "\\\\\"'$nl")" in
   *) exit 0 ;;
 esac
 
-# Reads the command as the shell splits it, so a separator, a flag, or a directory change inside a message cannot mislead the reading below. Each quoted string, and each character escaped with a backslash, becomes a token QSTR<n>Q; the originals are kept for a quoted directory. A backslash before a newline continues the line. A comment is dropped. The body of a here-document whose delimiter is quoted is dropped and its operator becomes <<QHDQ; such a body is not expanded by the shell, so it runs nothing.
+# Reads the command as the shell splits it, so a separator, a flag, or a directory change inside a message cannot mislead the reading below. Each quoted string, and each character escaped with a backslash, becomes a token QSTR<n>Q; the originals are kept for a quoted directory. A backslash before a newline is removed, joining the two lines, as the shell does outside single quotes. A comment is dropped. The body of a here-document whose delimiter is quoted is dropped and its operator becomes <<QHDQ; such a body is not expanded by the shell, so it runs nothing.
 # The reading moves a position through the command and matches each pattern against a short window from that position, widened only while a token may run past it, so its cost grows with the length of the command, not its square.
 sq="'"
 plain_re="^[^\"$sq\\\\#<$nl]+"
@@ -148,9 +148,7 @@ while [ "$pos" -lt "$len" ]; do
       take "$pos" 1
       e=$got
       pos=$((pos + 1))
-      if [ "$e" = "$nl" ]; then
-        add " "
-      elif [ -n "$e" ]; then
+      if [ "$e" != "$nl" ] && [ -n "$e" ]; then
         if [ "$e" = "$sq" ]; then add_quoted "\"$e\""; else add_quoted "$sq$e$sq"; fi
       fi
       ;;
@@ -211,7 +209,7 @@ arg='[^[:space:];&|()`]+'
 opt="(-C$ws+$arg|-c$ws+$arg|--(git-dir|work-tree|namespace|exec-path)$ws+$arg|--[[:alnum:]-]+(=$arg)?|-[[:alpha:]])"
 commit_re="(^|[^[:alnum:]_.-])git($ws+$opt)*$ws+commit([[:space:];&|)\`]|$)"
 if ! [[ "$s" =~ $commit_re ]]; then
-  flat=${cmd//\\$nl/ }
+  flat=${cmd//\\$nl/}
   flat=$(printf '%s' "$flat" | tr -d "\"'")
   if [[ "$flat" =~ $commit_re ]]; then
     block "the command names a git commit only inside a quoted string, so the hook cannot tell where it runs. $plain Text that only mentions a commit goes in a file, for example with \`--body-file\`."

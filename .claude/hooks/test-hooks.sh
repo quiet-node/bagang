@@ -115,6 +115,14 @@ run commit-checks.sh "$(pre "git -c user.name='a b' commit -m x")"
 check "unformatted crate: git -c k='a b' commit is blocked" 2 stderr "cargo fmt --check"
 run commit-checks.sh "$(pre "git \\${nl}  commit -m x")"
 check "unformatted crate: git, backslash-newline, commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "git com\\${nl}mit -m x")"
+check "unformatted crate: git com, backslash-newline, mit is joined into a commit and blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "gi\\${nl}t commit -m x")"
+check "unformatted crate: gi, backslash-newline, t commit is joined into a commit and blocked" 2 stderr "cargo fmt --check"
+odd="$work/odd\\${nl}dir"
+cp -R "$clean" "$odd"
+run commit-checks.sh "$(pre "cd '$odd' && git commit -m x")"
+check "unformatted crate: a backslash-newline inside single quotes stays in the directory, so cd <clean crate> && git commit passes" 0 stderr ""
 run commit-checks.sh "$(pre "git 'commit' -m x")"
 check "unformatted crate: git 'commit' is blocked as a commit it cannot place" 2 stderr "only inside a quoted string"
 run commit-checks.sh "$(pre 'git "commit" -m x')"
@@ -346,11 +354,13 @@ timed() {
 }
 quoted=$(i=0; while [ "$i" -lt 1000 ]; do printf '  "key%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
 timed "a 30 KB here-document full of double quotes" "cat > fixture.json <<'EOF'${nl}{${nl}${quoted}${nl}}${nl}EOF"
-timed "a 30 KB here-document with an unquoted delimiter" "cat > fixture.json <<EOF${nl}{${nl}${quoted}${nl}}${nl}EOF"
-words=$(i=0; while [ "$i" -lt 2000 ]; do printf 'x#y \\< commit '; i=$((i + 1)); done)
-timed "30 KB of plain text with comment marks, escapes, and the word commit" "echo $words"
-keyed=$(i=0; while [ "$i" -lt 1000 ]; do printf '  "commit%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
-timed "a 30 KB unquoted here-document whose keys say commit" "cat > fixture.json <<EOF${nl}{${nl}${keyed}${nl}}${nl}EOF"
+# The next three are sized so that a reading whose cost grows with the square of the length takes over 4 seconds on a recent Mac.
+unquoted=$(i=0; while [ "$i" -lt 1500 ]; do printf '  "key%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
+timed "a 46 KB here-document with an unquoted delimiter" "cat > fixture.json <<EOF${nl}{${nl}${unquoted}${nl}}${nl}EOF"
+words=$(i=0; while [ "$i" -lt 3000 ]; do printf 'x#y \\< commit '; i=$((i + 1)); done)
+timed "42 KB of plain text with comment marks, escapes, and the word commit" "echo $words"
+keyed=$(i=0; while [ "$i" -lt 1500 ]; do printf '  "commit%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
+timed "a 51 KB unquoted here-document whose keys say commit" "cat > fixture.json <<EOF${nl}{${nl}${keyed}${nl}}${nl}EOF"
 
 run commit-checks.sh 'not json'
 check "input that is not JSON: the hook fails, so onFailure blocks" 1 stderr "parse error"
