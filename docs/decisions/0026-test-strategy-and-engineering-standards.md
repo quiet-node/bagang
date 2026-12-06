@@ -8,6 +8,7 @@
 - **Amended:** 2026-12-06, decision 12 points to where a test gets its folder and its port ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 18)
 - **Amended:** 2026-12-06, the open item on CI minutes closed by decision 27: CI stops when the monthly allowance is spent, and a local record stands in for the green check until CI runs again, only for a pull request that changes no product code, only on a head commit where GitHub refused every CI run, with every recorded command exiting 0 and a link to the refused run; CI runs on every pull request and on every push to the default branch; the local run covers every job but `required`, with the pinned tool versions; if the run on the default branch is red when CI runs again, the next merge is the pull request that makes it green; decision 25 item 4 accepts that stand-in for a pull request that changes no product code, and item 6 runs a review with no product code once CI is green or its recorded stand-in exists
 - **Amended:** 2026-12-06, the open item on the Linux and macOS minutes of one full CI run closed by decision 28, measured by ticket #8
+- **Amended:** 2026-12-06, a documentation test is never fenced `ignore`, and the harness-path job refuses such a fence (decision 20, ticket #8)
 
 ## Context
 
@@ -46,7 +47,7 @@ A property test states a rule that must always hold and checks it against many g
 17. **A panic ends the process** with a non-zero code, and the service manager restarts it ([ADR-0015](0015-packaging-and-running.md)). A server never runs on after a panic.
 18. **Every error carries a stable code** that the response envelope returns ([ADR-0025](0025-operation-contract.md)).
 19. **No log line holds a key, a token, bank text, or a category name written by an agent.** A transaction is named by its identifier.
-20. **An `allow` attribute and an ignored test each need a written reason.** Built-in lints enforce it.
+20. **An `allow` attribute and an ignored test each need a written reason.** Built-in lints enforce it. A documentation test is never fenced `ignore`, which no lint checks: it is fenced `no_run` or `text` instead, and the harness-path job of `.github/workflows/ci.yml` refuses an `ignore` fence in the Rust sources under `src/` and `tests/`.
 21. **Dependencies carry a license on the allowed list of [ADR-0020](0020-code-layout-and-rust-tools.md) decision 4.** cargo-deny enforces it from `deny.toml`, a harness path.
 
 ### CI machines

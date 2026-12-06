@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail a change that touches a harness path and any other path.
+"""Fail a change that touches a harness path and any other path, and a documentation test fenced `ignore`.
 
 Usage: harness_paths.py BASE HEAD
 
@@ -10,23 +10,30 @@ A changed Cargo.toml is split by meaning: its lint and profile settings
 not. A Cargo.toml change that alters no setting at all, such as a comment, is
 counted as a harness change, so that the check fails closed.
 
-Exit codes: 0 when the change is harness only or has no harness path, 1 when it
-mixes the two, 2 when the check could not run.
+The Rust sources under src/ and tests/ at HEAD are also read for a code fence
+whose info string holds `ignore` or `ignore-<target>`, such as ```ignore or
+```rust,ignore: rustdoc skips such a documentation test, and no lint asks for a
+reason (ADR-0026 decision 20).
+
+Exit codes: 0 when the change is harness only or has no harness path and no
+documentation test is fenced `ignore`, 1 when the change mixes the two or a
+documentation test is fenced `ignore`, 2 when the check could not run.
 """
 
+import re
 import subprocess
 import sys
 import tomllib
 
-HARNESS_DIRS = (".github/", ".claude/")
+HARNESS_DIRS = (".github/", ".claude/", ".cargo/")
 HARNESS_FILES = frozenset(
     {
         "CLAUDE.md",
         "CODEOWNERS",
-        "docs/CODEOWNERS",
         "deny.toml",
         "rust-toolchain.toml",
         "clippy.toml",
+        "docs/decisions/0020-code-layout-and-rust-tools.md",
         "docs/decisions/0021-gates-and-harness-build-order.md",
         "docs/decisions/0026-test-strategy-and-engineering-standards.md",
         "docs/decisions/0027-pull-request-review.md",
@@ -34,12 +41,16 @@ HARNESS_FILES = frozenset(
 )
 CARGO_TOML = "Cargo.toml"
 CARGO_HARNESS_KEYS = ("lints", "profile")
+SOURCE_DIRS = ("src", "tests")
+# A fence of three or more backticks or tildes that opens a line, after an
+# optional doc comment marker or `#[doc = "`; the rest of the line is its info string.
+FENCE = re.compile(r'^\s*(?://[/!]|/\*[*!]|\*|#!?\[doc\s*=\s*r?#*")?\s*(?:`{3,}|~{3,})(.*)$')
 
 
 def git(*args):
     """Run git and return its standard output, raising when git fails."""
     return subprocess.run(
-        ["git", *args], check=True, capture_output=True, text=True
+        ["git", *args], check=True, capture_output=True, encoding="utf-8"
     ).stdout
 
 
@@ -94,6 +105,29 @@ def classify(base, head):
     return harness, other
 
 
+def is_ignore_fence(line):
+    """Say whether a line opens a code fence whose info string marks the test ignored."""
+    match = FENCE.match(line)
+    if not match:
+        return False
+    tokens = re.split(r"[^\w.-]+", match.group(1))
+    return any(token == "ignore" or token.startswith("ignore-") for token in tokens)
+
+
+def ignored_doc_tests(head):
+    """List each line of a Rust source under src/ or tests/ at HEAD that fences a test `ignore`."""
+    names = git("ls-tree", "-r", "-z", "--name-only", head, "--", *SOURCE_DIRS)
+    found = []
+    for path in names.split("\0"):
+        if not path.endswith(".rs"):
+            continue
+        text = git("show", f"{head}:{path}")
+        for number, line in enumerate(text.splitlines(), start=1):
+            if is_ignore_fence(line):
+                found.append(f"{path}:{number}: {line.strip()}")
+    return found
+
+
 def main(argv):
     if len(argv) != 3:
         print("usage: harness_paths.py BASE HEAD", file=sys.stderr)
@@ -101,7 +135,8 @@ def main(argv):
     base, head = argv[1], argv[2]
     try:
         harness, other = classify(base, head)
-    except (subprocess.CalledProcessError, tomllib.TOMLDecodeError) as err:
+        fences = ignored_doc_tests(head)
+    except (subprocess.CalledProcessError, tomllib.TOMLDecodeError, UnicodeDecodeError) as err:
         detail = getattr(err, "stderr", "") or str(err)
         print(f"::error::The harness-path check could not run: {detail.strip()}")
         return 2
@@ -110,12 +145,21 @@ def main(argv):
         print(f"  harness: {path}")
     for path in other:
         print(f"  other:   {path}")
+    failed = False
     if harness and other:
         print(
             "::error::This change touches a harness path and another path. "
             "A pull request that changes a harness path changes nothing else "
             "(ADR-0021 decision 15)."
         )
+        failed = True
+    for fence in fences:
+        print(
+            f"::error::A documentation test is fenced ignore at {fence}. "
+            "Fence it no_run or text instead (ADR-0026 decision 20)."
+        )
+        failed = True
+    if failed:
         return 1
     print("Harness-path check passed.")
     return 0
