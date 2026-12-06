@@ -4,7 +4,12 @@ Each example compiles and passes its tests under this repository's `Cargo.toml` 
 
 ## Code before its first caller
 
-The rule is issue #7. A plain `#[expect(dead_code, reason = "called from #N")]` holds in the normal build, but a unit test that calls the item uses it in the test build, and `cargo clippy --all-targets -- -D warnings` then fails with `this lint expectation is unfulfilled`. Applying the expectation outside the test build keeps the rule in both builds. Replace `N` with the issue that adds the caller.
+The rule is issue #7. `cargo clippy --all-targets -- -D warnings` checks the normal build and the test build, and the form depends on whether a unit test calls the item. Replace `N` with the issue that adds the caller.
+
+- No test calls the item yet: write `#[expect(dead_code, reason = "called from #N")]`. Moving it under `cfg_attr(not(test), ...)` here fails the test build with ``function `...` is never used``.
+- A unit test calls the item: the test build uses it, so the plain form fails there with `this lint expectation is unfulfilled`. Apply the expectation outside the test build, as below.
+
+In both forms, once a non-test caller lands, the normal build fails with `this lint expectation is unfulfilled`, and the attribute comes off.
 
 ```rust
 #[cfg_attr(not(test), expect(dead_code, reason = "called from #N"))]

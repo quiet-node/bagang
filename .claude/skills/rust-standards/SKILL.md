@@ -30,7 +30,7 @@ The rules that bind Rust code in this repository, each quoted from the record or
 - "`src/main.rs` only parses input and calls into `src/lib.rs`." (issue #7)
 - "`main` reads the environment and `settings.json` once and passes one settings value down; library code never reads an environment variable." ([ADR-0017](../../../docs/decisions/0017-data-folder-backups-and-upgrades.md) decision 16)
 - "Only `main` at startup, the adapters, and the scheduler read the clock; they pass the current time into engine functions." ([ADR-0023](../../../docs/decisions/0023-data-model-and-money-rules.md) decision 30)
-- "Code merged before its first caller carries `#[expect(dead_code, reason = "called from #N")]`, never `pub` or `#[allow]`, so the expectation fails once the caller lands." (issue #7) When a unit test calls the item, the test build uses it and the plain attribute fails with `this lint expectation is unfulfilled`; examples.md shows the form that holds in both builds.
+- "Code merged before its first caller carries `#[expect(dead_code, reason = "called from #N")]`, never `pub` or `#[allow]`, so the expectation fails once the caller lands." (issue #7) When a unit test already calls the item, the plain attribute fails the test build; examples.md shows which form to use when.
 - "A package that no record names is added only when the pull request says why the standard library or a named package cannot do the job; its default features are off, and its version requirement is a caret requirement." (ADR-0020 decision 4)
 
 ### Unsafe, lints, and panics
