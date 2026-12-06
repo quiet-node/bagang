@@ -10,7 +10,7 @@ Walk this list before a commit and in a review. The checklist passes only when e
 - Is rusqlite named only in the `storage` module (ADR-0020 decision 1)?
 - Is every value in each SQL statement a bound parameter, with no `format!`, `concat!`, `push_str`, `write!`, or `+` building statement text (ADR-0026 decision 14)?
 - Does each new SQL statement run in a test against the real schema (ADR-0011 decision 8)?
-- Does each change open its transaction with `TransactionBehavior::Immediate`, so it "takes the write lock when it begins" (ADR-0011 decision 4)?
+- Does each change's transaction begin immediate, so it "takes the write lock when it begins" (ADR-0011 decision 4): opened with `transaction_with_behavior(TransactionBehavior::Immediate)`, or with `transaction()` on a connection that `set_transaction_behavior` set to `Immediate`? A read may use a deferred transaction.
 - Does a panic still end the process: no `catch_unwind`, and no `panic = "unwind"` in a profile (ADR-0026 decision 17)?
 - Does only `main` read the environment, and does no test call `std::env::set_var` (ADR-0017 decisions 16 and 18)?
 - Do only `main` at startup, the adapters, and the scheduler read the clock (ADR-0023 decision 30)?
@@ -30,21 +30,21 @@ Walk this list before a commit and in a review. The checklist passes only when e
 
 ## Helper searches
 
-Run the whole block from the repository root in one shell. Each search reads every `.rs`, `.toml`, and `.sql` file outside `target`, `.git`, and `.claude`, so a folder that does not exist yet, such as `tests`, needs no special case. A search with `-A` prints the lines after each hit, so a statement split across lines shows. The block was checked with the macOS grep (BSD grep 2.6.0) against planted hits, single-line and split across lines; it uses only options that GNU grep also has (`-r`, `-n`, `-E`, `-i`, `-w`, `-l`, `-A`, `--include`, `--exclude-dir`, and POSIX character classes).
+Run the whole block from the repository root in one shell. `find` lists every `.rs`, `.toml`, and `.sql` file outside the top-level `target`, `.git`, and `.claude` folders, so a folder that does not exist yet, such as `tests`, needs no special case, and a source folder named `target` under `src/` is still read. `find` runs the `grep` program itself, so the searches print the same in a plain shell and in Claude Code's Bash tool, where `grep` and `find` are shell functions. A search with `-A` prints the lines after each hit, so a statement split across lines shows. The block was checked against planted hits, single-line and split across lines, with the macOS `find` and grep (BSD grep 2.6.0) and in Claude Code's Bash tool; it uses only options that GNU `find` and grep also have (`-path`, `-prune`, `-type`, `-name`, `-exec ... {} +`; `-n`, `-H`, `-E`, `-i`, `-w`, `-l`, `-v`, `-A`, and POSIX character classes).
 
 ```sh
-s() { grep -rnE --include='*.rs' --include='*.toml' --include='*.sql' --exclude-dir=target --exclude-dir=.git --exclude-dir=.claude "$@" .; }
+s() { find . \( -path ./target -o -path ./.git -o -path ./.claude \) -prune -o -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.sql' \) -exec grep -nHE "$@" {} +; }
 s -w 'unsafe'                                        # unsafe
 s '\.(unwrap|expect)\('                              # unwrap and expect
 s 'allow\('                                          # allow attributes, also inside cfg_attr
-s -lw 'rusqlite' | grep -vE '^\./src/storage(\.rs|/)' # rusqlite outside storage
+s -lw 'rusqlite' | grep -vE '^(\./)?src/storage(\.rs|/)' # rusqlite outside storage
 s -iw -A3 'select|insert|update|delete'              # every SQL statement, to read how its text is built
 s -A3 'format!|concat!|push_str|write!'              # text building, with the lines that follow
-s 'transaction\('                                    # a deferred transaction
+s 'transaction\('                                    # transaction(): deferred unless the connection was set to Immediate
 s 'unwind'                                           # catch_unwind, panic = "unwind"
 s -w 'env|set_var|var_os'                            # the environment
 s 'now\('                                            # the clock
 s 'mod [A-Za-z0-9_]+[[:space:]]*(\{|$)'              # inline modules
 s '^[[:space:]]*pub([[:space:]]|$)'                  # pub items, including pub async fn and pub static
-grep -rnE 'coverage\(off\)|ignore-filename-regex' --exclude-dir=target --exclude-dir=.git --exclude-dir=.claude . # coverage exclusions
+find . \( -path ./target -o -path ./.git -o -path ./.claude \) -prune -o -type f -exec grep -nHE 'coverage\(off\)|ignore-filename-regex' {} + # coverage exclusions, in every file
 ```

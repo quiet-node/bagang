@@ -18,7 +18,7 @@ The rules that keep every amount and total exact and every change recorded, each
 
 ## Process
 
-1. Money, and the journal and undo, are written test first: "These areas are written test first: money; the journal and undo; keys and authorization; upgrades; backup and restore; import and duplicate matching; secrets." ([ADR-0026](../../../docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 13) Write the tests below before the code.
+1. Money, and the journal and undo, are written test first: "These areas are written test first: money; the journal and undo; keys and authorization; upgrades; backup and restore; import and duplicate matching; secrets." "Any other change that is sensitive for security, can lose data, or is hard to reverse is also written test first" ([ADR-0026](../../../docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 13) Write the tests below before the code.
 2. Find the rules below that the change touches, and read the cited decision when one is unclear.
 3. Write the code against them. Patterns that compile under this repository's lints are in [examples.md](examples.md).
 4. Before committing, and when reviewing, walk [checklist.md](checklist.md).
@@ -59,7 +59,7 @@ The rules that keep every amount and total exact and every change recorded, each
 
 | Thought | Answer |
 |---|---|
-| "`f64` is fine, it is only for display." | ADR-0023 decision 24: an amount never passes through a floating-point number. The `float_arithmetic` lint refuses it. |
+| "`f64` is fine, it is only for display." | ADR-0023 decision 24: an amount never passes through a floating-point number, not even for display. The `float_arithmetic` lint catches float arithmetic only: parsing text into an `f64`, rounding it with `.round()`, and formatting it pass the lints, so only reading the code finds them. |
 | "Round the third decimal place." | ADR-0023 decision 24: more than two decimal places is refused. |
 | "`saturating_add` is safe enough." | ADR-0023 decision 26: an overflow is an error, never a wrapped value. A clamped total is wrong with no error. |
 | "This report needs a slightly different filter." | ADR-0023 decision 29: one predicate, written once, used by every total. |
@@ -74,8 +74,8 @@ The rules that keep every amount and total exact and every change recorded, each
 - An amount typed as `i32` or `u64`, or `+`, `-`, `wrapping_`, or `saturating_` on a bare `i64` amount.
 - A sign change on an amount before it is stored, anywhere but the mapping of its source.
 - A `WHERE` clause or filter that restates posted, duplicate, or live-link conditions instead of using the one predicate.
-- `UPDATE` or `DELETE` on journal entries, `DELETE FROM` on any table the journal refers to, or `ON DELETE CASCADE`.
-- A write to an amount, posted date, or description outside a provider update.
+- `UPDATE`, `DELETE`, `INSERT OR REPLACE`, or `REPLACE INTO` on journal entries (the last two delete the existing row), `DELETE FROM` on any table the journal refers to, or `ON DELETE CASCADE`.
+- A write outside a provider update to any bank fact of ADR-0023 decision 4: "the account, the amount, the posted date, Plaid's authorized date when present, and the description as received".
 - A `commit()` before the journal entry is written, or a journal write on a second connection.
 - A change with no batch, or ordering by time instead of the identifier.
 

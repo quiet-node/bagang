@@ -12,23 +12,23 @@ Walk this list before a commit and in a review. The checklist passes only when e
 - Is a transaction that is not in US dollars skipped and counted in the report (ADR-0023 decision 25)?
 - Does every total use the one counted predicate, and does the pending line follow its exception (ADR-0023 decision 29, ADR-0025 decision 4)?
 - Is each journal entry written in the same database transaction as its change, inside a batch, in a transaction that takes the write lock when it begins (ADR-0003 decisions 1 and 4, ADR-0011 decision 4)?
-- Is the journal never updated or deleted, and is a correction a new entry (ADR-0003 decision 2)?
+- Is the journal never updated or deleted, with no `UPDATE`, `DELETE`, `INSERT OR REPLACE`, or `REPLACE INTO` on journal entries (the last two delete the existing row), and is a correction a new entry (ADR-0003 decision 2)?
 - Does no table use `ON DELETE CASCADE`, and does nothing the journal refers to disappear (ADR-0023 decision 16)?
-- Can any client, agent, or owner path change an amount, a posted date, or a description (ADR-0003 decision 3)?
+- Can any client, agent, or owner path change any bank fact of ADR-0023 decision 4: "the account, the amount, the posted date, Plaid's authorized date when present, and the description as received" (ADR-0003 decision 3)?
 - Does a preview roll back and leave no journal entry (ADR-0025 decision 14)?
 - Does undo follow ADR-0003 decisions 5 and 8 and ADR-0025 decisions 17 to 22?
 - Were the required tests in SKILL.md written before the code (ADR-0026 decisions 13 and 26)?
 
 ## Helper searches
 
-Run the whole block from the repository root in one shell. Each search reads every `.rs`, `.toml`, and `.sql` file outside `target`, `.git`, and `.claude`, so a folder that does not exist yet needs no special case. Each matches a type or keyword alone, so a line break cannot hide it, and a search with `-A` prints the lines after each hit, where a split statement names its table. The block was checked with the macOS grep (BSD grep 2.6.0) against planted hits, single-line and split across lines; it uses only options that GNU grep also has (`-r`, `-n`, `-E`, `-i`, `-w`, `-A`, `--include`, `--exclude-dir`).
+Run the whole block from the repository root in one shell. `find` lists every `.rs`, `.toml`, and `.sql` file outside the top-level `target`, `.git`, and `.claude` folders, so a folder that does not exist yet needs no special case, and a source folder named `target` under `src/` is still read. `find` runs the `grep` program itself, so the searches print the same in a plain shell and in Claude Code's Bash tool, where `grep` and `find` are shell functions. Each matches a type or keyword alone, so a line break cannot hide it, and a search with `-A` prints the lines after each hit, where a split statement names its table. The block was checked against planted hits, single-line and split across lines, with the macOS `find` and grep (BSD grep 2.6.0) and in Claude Code's Bash tool; it uses only options that GNU `find` and grep also have (`-path`, `-prune`, `-type`, `-name`, `-exec ... {} +`; `-n`, `-H`, `-E`, `-i`, `-w`, `-A`).
 
 ```sh
-s() { grep -rnE --include='*.rs' --include='*.toml' --include='*.sql' --exclude-dir=target --exclude-dir=.git --exclude-dir=.claude "$@" .; }
+s() { find . \( -path ./target -o -path ./.git -o -path ./.claude \) -prune -o -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.sql' \) -exec grep -nHE "$@" {} +; }
 s -w 'f32|f64|round'                                 # floating point and rounding
 s -i 'wrapping|saturating|overflowing'               # wrapped or clamped arithmetic
 s 'impl(<[^>]*>)? [A-Za-z:]*(Add|Sub|Neg|Mul|Div|Rem|Sum|Product)(Assign)?' # operator traits
 s -iw 'real|float|double|numeric|decimal'            # column types other than INTEGER
-s -iw -A2 'update|delete'                            # every UPDATE and DELETE, with the table on the lines that follow
+s -iw -A2 'update|delete|replace'                    # every UPDATE, DELETE, and REPLACE, with the table on the lines that follow
 s -iw 'cascade'                                      # ON DELETE CASCADE
 ```

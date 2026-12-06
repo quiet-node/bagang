@@ -204,7 +204,7 @@ proptest! {
 
 ## A change and its journal entry in one transaction, in `storage`
 
-The entry is written in the same database transaction as the change, so a failed entry leaves no change (ADR-0003 decision 1). The transaction "takes the write lock when it begins" ([ADR-0011](../../../docs/decisions/0011-database-access.md) decision 4), so it opens with `TransactionBehavior::Immediate`; rusqlite's `transaction()` begins deferred and takes the lock only at the first write. The batch row and the ordering identifier of ADR-0003 decision 4 are left out for brevity.
+The entry is written in the same database transaction as the change, so a failed entry leaves no change (ADR-0003 decision 1). The transaction "takes the write lock when it begins" ([ADR-0011](../../../docs/decisions/0011-database-access.md) decision 4), so it opens with `TransactionBehavior::Immediate`; rusqlite's `transaction()` begins deferred, and takes the lock only at the first write, unless `set_transaction_behavior` set the connection to `Immediate`. The batch row and the ordering identifier of ADR-0003 decision 4 are left out for brevity.
 
 ```rust
 use rusqlite::{Connection, TransactionBehavior, params};

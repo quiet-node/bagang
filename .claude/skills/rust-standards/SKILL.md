@@ -54,7 +54,7 @@ The rules that bind Rust code in this repository, each quoted from the record or
 - "SQL uses bound parameters only. A value is never written into the text of a statement." (ADR-0026 decision 14)
 - "Every SQL statement is checked by a test against the real schema." ([ADR-0011](../../../docs/decisions/0011-database-access.md) decision 8)
 - "Database work runs on its own threads. It never runs on the threads that serve requests." (ADR-0011 decision 2)
-- "Each change is one transaction on the write connection. It takes the write lock when it begins and runs to completion whether or not the caller is still connected." (ADR-0011 decision 4) With rusqlite, a change opens with `transaction_with_behavior(TransactionBehavior::Immediate)`; `transaction()` begins deferred and takes the lock only at the first write.
+- "Each change is one transaction on the write connection. It takes the write lock when it begins and runs to completion whether or not the caller is still connected." (ADR-0011 decision 4) With rusqlite 0.43, `transaction()` uses the connection's default behavior, which is deferred and takes the lock only at the first write, unless `set_transaction_behavior(TransactionBehavior::Immediate)` changed it. So a change begins immediate: it opens with `transaction_with_behavior(TransactionBehavior::Immediate)`, or with `transaction()` on a connection set to `Immediate`. A read may use a deferred transaction.
 
 ### Secrets, bank text, and logs
 
@@ -68,7 +68,7 @@ The rules that bind Rust code in this repository, each quoted from the record or
 - "Unit tests sit in a sibling `tests.rs` declared as `#[cfg(test)] mod tests;`. Integration tests sit in `tests/`. No coverage exclusions are added." (issue #7)
 - "a test that runs the built `bagang` program (exit codes, owner socket) goes in `tests/` using `env!("CARGO_BIN_EXE_bagang")`, so no module is widened to `pub` for a test." (ADR-0020 decision 1)
 - "A test passes a temporary folder directly, or sets the variable on a child process with `Command::env`, never `std::env::set_var`. A test writes port 0 to `settings.json`" (ADR-0017 decision 18)
-- "These areas are written test first: money; the journal and undo; keys and authorization; upgrades; backup and restore; import and duplicate matching; secrets." (ADR-0026 decision 13)
+- "These areas are written test first: money; the journal and undo; keys and authorization; upgrades; backup and restore; import and duplicate matching; secrets." "Any other change that is sensitive for security, can lose data, or is hard to reverse is also written test first" (ADR-0026 decision 13)
 
 ## Common Rationalizations
 
@@ -88,7 +88,7 @@ The rules that bind Rust code in this repository, each quoted from the record or
 - `unsafe`, or `.unwrap()` or `.expect(` outside test code.
 - `#[allow(` with no `reason`, `#[allow(dead_code`, or `pub` where `pub(crate)` serves.
 - `rusqlite` named outside the `storage` module, or SQL text built with `format!`, `concat!`, `push_str`, or `+`.
-- A change opened with `transaction()` instead of `TransactionBehavior::Immediate`.
+- A change whose transaction begins deferred: `transaction()` on a connection whose default behavior is still deferred, or `TransactionBehavior::Deferred`. A read may use one.
 - `catch_unwind`, or `panic = "unwind"` in a profile.
 - `std::env::var` outside `main`, or `std::env::set_var` in a test.
 - A key or token held as a plain `String`, or bank text held outside `BankText`.
