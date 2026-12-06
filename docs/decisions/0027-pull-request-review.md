@@ -5,7 +5,7 @@
 
 ## Context
 
-Agents write this project's code, and the owner tries product code before it merges ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 12 and 21). No other record says who reviews a pull request before it merges. This record settles that every pull request is reviewed by agents, how many, how their findings are checked, when the review ends, and with which tools. The review uses only Claude Code's own commands and subagents, with no third-party service and no paid review product.
+Agents write this project's code, and the owner tries product code before it merges ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 12 and 21). No record says which agents review a pull request, or how. This record settles that every pull request is reviewed by agents, how many, how their findings are checked, when the review ends, and with which tools. The review uses only Claude Code's own commands and subagents, with no third-party service and no paid review product.
 
 Three measures recur below. Precision is the share of a reviewer's findings that are real defects. Recall is the share of the real defects that a reviewer finds. F1 is one score that combines the two.
 
@@ -14,11 +14,15 @@ The following was checked on 2026-12-06.
 - **OpenAI loops agent reviews until they are satisfied.** On building with code that agents write, OpenAI states: "we instruct Codex to review its own changes locally, request additional specific agent reviews both locally and in the cloud ... iterate in a loop until all agent reviewers are satisfied". It also states: "Humans may review pull requests, but aren't required to." and "The repository operates with minimal blocking merge gates." Source: <https://openai.com/index/harness-engineering/>
 - **OpenAI names the limits of agent review.** It warns: "Teams could start treating a clean review as a guarantee of safety rather than as one layer of defense." It reports that review quality falls faster on code that a model wrote, and that the author and the reviewer are "the same underlying model with different tasks". Source: <https://openai.com/safety-alignment/scaling-code-verification/>
 - **Anthropic reviews with several agents in separate contexts.** On its own process, "multiple agents automatically review it", through "multiple gates and agents with separate context windows". Human review is kept for "regulated or truly critical code". Source: <https://claude.com/blog/how-anthropic-secures-its-ai-native-software-development-lifecycle>
-- **Claude Code reviews with fresh context.** Its `/code-review` command runs as a fresh subagent, one that never saw the author's conversation. A fresh subagent "isn't swayed by the reasoning that produced the code". The documentation warns: "A review with no findings doesn't mean your code is error-free". It also warns: "A reviewer that's asked to find problems will always find *something*". Sources: <https://code.claude.com/docs/en/code-review-local>, <https://code.claude.com/docs/en/best-practices>, <https://code.claude.com/docs/en/code-review>
+- **Claude Code reviews with fresh context.** Of its `/code-review` command the documentation says: "the review runs as a background subagent with its own context window". Source: <https://code.claude.com/docs/en/code-review-local>
+- **A fresh reviewer is not anchored on the author.** A fresh subagent "isn't swayed by the reasoning that produced the code". Source: <https://code.claude.com/docs/en/best-practices>
+- **Claude Code's documentation names the limits of a review.** It warns: "A review with no findings doesn't mean your code is error-free or secure." Source: <https://code.claude.com/docs/en/code-review>
+- **A reviewer asked for problems reports some.** The same documentation says: "A reviewer that's asked to find problems will always find something." Source: <https://code.claude.com/docs/en/best-practices>
 - **Cloudflare sizes its panel by the change.** It runs a coordinator and up to 7 specialist reviewers, in tiers of 2, 4, or 7 or more agents by the size of the change. The coordinator removes duplicates and drops speculative findings. A critical finding blocks the merge. A change is reviewed 2.7 times on average. Cloudflare calls it "not a replacement for human code review". Source: <https://blog.cloudflare.com/ai-code-review>
 - **Several reviews find more than one.** A benchmark study (SWR-Bench) found that combining several reviews raises the F1 score "by up to 43.67%". Source: <https://arxiv.org/abs/2509.01494>
 - **One reviewer finds a minority of real defects.** Another benchmark measured one AI reviewer's precision at 7.23% to 15.93% and its recall at 11.7% to 28.9%. Source: <https://arxiv.org/html/2608.09290>
-- **The managed review product is paid.** Anthropic's managed review product needs a Team or Enterprise plan and is billed per review. Its approvals feature needs a paid GitHub plan for a private repository. Sources: <https://code.claude.com/docs/en/code-review>, <https://code.claude.com/docs/en/approvals-setup>
+- **The managed review product is paid.** Anthropic's managed review product needs a Team or Enterprise plan and is billed per review. Source: <https://code.claude.com/docs/en/code-review>
+- **Its approvals feature needs a paid GitHub plan** for a private repository. Source: <https://code.claude.com/docs/en/approvals-setup>
 - **No source found gives a fixed number of review rounds.** No controlled study was found that isolates the effect of a refute step.
 
 ## Decision
@@ -28,17 +32,19 @@ The following was checked on 2026-12-06.
    - A pull request that changes documents only: 1 reviewer, for agreement with the records.
    - A standard code change: 2 reviewers. One reviews correctness. The other reviews tests and simplicity: the acceptance criteria of the ticket are met, the tests prove them, nothing needless was added, and the records are followed.
    - A change in a test-first area ([ADR-0026](0026-test-strategy-and-engineering-standards.md) decision 13): 4 reviewers. The two above, plus one for security, which uses Claude Code's `/security-review`, and one for data and money integrity. The last asks whether the change can lose, duplicate, or miscount a transaction or a cent, and whether a crash or a repeat can leave a wrong state.
-   - A pull request that changes a harness path: 2 reviewers. One of them asks only whether the change weakens a gate.
+   - A pull request that changes a harness path: 2 reviewers. One asks only whether the change weakens a gate. The other checks that the change is correct and does what its ticket asks.
+   - A pull request that falls in more than one class gets the larger panel. One that changes a harness path always gets the harness panel. `CLAUDE.md` and files under `.claude/` are harness paths.
 3. **A finding is concrete.** It names the file and the line, and gives a concrete failure: this input leads to this wrong result. It carries one of three levels: blocker, should fix, or note. Reviewers do not report style that the formatter and the lints already check.
-4. **The skeptic step.** A separate agent takes each blocker and each should-fix finding and tries to refute it against the code, by reading the code or by running a test. A finding counts only if it survives. A refuted finding is listed with the reason, and is not dropped silently.
+4. **The skeptic step.** A separate agent takes each blocker and each should-fix finding and tries to refute it against the code, by reading the code or by running a test. Like a reviewer, the skeptic reads and runs checks, and never changes the branch. A finding counts only if it survives. A refuted finding is listed with the reason, and is not dropped silently.
 5. **The author fixes every confirmed blocker and every confirmed should-fix finding.** Notes are optional.
-6. **The panel then reviews the new state.** This repeats until a round ends with no confirmed blocker and no confirmed should-fix finding. After 3 rounds that do not end clean, the work stops and goes to the owner with the open findings.
+6. **The panel then reviews the new state.** This repeats until a round ends with no confirmed blocker and no confirmed should-fix finding. After 3 rounds that do not end clean, the work stops and goes to the owner with the open findings. The owner decides how the work continues: more fixes, a split, or another approach. The merge rule of decision 7 still holds.
 7. **Each round is recorded as one comment on the pull request.** The comment states which reviewers ran, the confirmed findings, the refuted findings with their reasons, and what was fixed. A pull request is merged only after a round that ended clean is recorded.
 8. **The author never acts as a reviewer or as the skeptic of its own change.**
 9. **A pull request holds one ticket or one slice of it.** A reviewer reports a pull request that mixes unrelated changes as a blocker.
-10. **Review is one layer.** The CI check, the test-first rule, and the owner's trial of product code ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 12 and 21) stay. A clean review is not proof that the code is right.
+10. **Review is one layer.** The CI check, the test-first rule, and the owner's trial of product code ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 12 and 21) stay. The owner's approval of [ADR-0021](0021-gates-and-harness-build-order.md) decision 8 returns when the repository is public and stands beside this review. A clean review is not proof that the code is right.
 11. **The review uses only Claude Code's own commands and subagents:** `/code-review`, `/security-review`, and subagents with fresh context. No third-party review service and no paid review product is used.
 12. **A project skill runs the panel, the skeptic step, and the loop, and posts the comment.** It is built by its own harness ticket, after `CLAUDE.md` and the hooks ([ADR-0021](0021-gates-and-harness-build-order.md) decision 14). Until it exists, the agent that leads the work runs the same steps by hand with the built-in commands.
+13. **When the review runs.** For a pull request that changes documents or harness paths, and no product code, the review runs once CI is green. For product code, it runs after the owner's trial and after the tests and coverage are added ([ADR-0021](0021-gates-and-harness-build-order.md) decision 12), so the panel reviews the state that will merge. A fix made after the trial that changes behavior the owner tried is named in the round comment, so that the owner can try it again.
 
 ## Alternatives considered
 
@@ -46,7 +52,7 @@ The following was checked on 2026-12-06.
 - **The largest panel on every change.** Noise and cost rise with each reviewer.
 - **No skeptic step.** A reviewer asked to find problems always finds something, so the author would chase false alarms.
 - **A loop with no cap.** It may never end.
-- **The owner reviews every pull request.** It conflicts with the goal of keeping the owner's effort low, and the owner already tries product code.
+- **The owner reads every pull request in place of an agent panel.** It conflicts with the goal of keeping the owner's effort low, and the owner already tries product code.
 - **The managed review product or a third-party service.** Both are paid, and the managed product needs a plan the project does not have.
 
 ## Consequences
