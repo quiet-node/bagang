@@ -4,6 +4,9 @@
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
 - **Amended:** 2026-12-06, pull request review added ([ADR-0027](0027-pull-request-review.md))
+- **Amended:** 2026-12-06, property tests use proptest, and its saved failing cases are committed
+- **Amended:** 2026-12-06, decision 12 points to where a test gets its folder and its port ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 18)
+- **Amended:** 2026-12-06, the open item on CI minutes closed by decision 27: CI stops when the monthly allowance is spent, and a local record stands in for the green check until CI runs again
 
 ## Context
 
@@ -15,7 +18,7 @@ The lifecycle of a change is set in ADR-0021: the change is built first with fas
 
 ### Required tests
 
-A property test states a rule that must always hold and checks it against many generated inputs, not a few chosen examples.
+A property test states a rule that must always hold and checks it against many generated inputs, not a few chosen examples. Property tests use proptest, a dev-dependency (checked on crates.io on 2026-12-06: version 1.12.0, released 2026-10-10, MIT OR Apache-2.0). The failing cases it saves under `proptest-regressions/` are committed, so every later run replays them.
 
 1. **Duplicate matching.** A property test applies syncs, imports, removals by the provider, and exclusions of an import from several sources in every order. A transaction that a live source reports is counted exactly once, and two real purchases of the same amount stay two ([ADR-0006](0006-duplicate-removal.md), [ADR-0023](0023-data-model-and-money-rules.md) decision 5).
 2. **Undo.** A property test applies a batch and then undoes it, and the state equals the state before the batch ([ADR-0003](0003-change-journal-and-undo.md)).
@@ -28,7 +31,7 @@ A property test states a rule that must always hold and checks it against many g
 9. **SQL.** Every SQL statement runs in a test against the real schema ([ADR-0011](0011-database-access.md)).
 10. **Repeated writes.** A test calls each write twice. The second call changes nothing more and answers as its repeat rule says ([ADR-0025](0025-operation-contract.md)).
 11. **Plaid client.** It is tested on every pull request against recorded responses. Calls to the live Sandbox run in a separate workflow that the owner starts, and they are not part of the required check ([ADR-0013](0013-bank-client-and-connecting-a-bank.md)).
-12. **Tests never touch real data.** They use a temporary data folder and a port of their own.
+12. **Tests never touch real data.** They use a temporary data folder and a port of their own. How a test gets them is set in [ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 18.
 
 ### Areas always written test first
 
@@ -65,6 +68,10 @@ A property test states a rule that must always hold and checks it against many g
     6. A review round that ended clean is recorded on the pull request ([ADR-0027](0027-pull-request-review.md)). For product code the review runs after items 2 and 3, and for a pull request with no product code it runs once CI is green (ADR-0027 decision 13).
 26. **A test-first area is the exception.** Its tests are written before its code and are in the pull request when the owner tries the change.
 
+### CI allowance
+
+27. **CI stops for the month when the included allowance is spent, and nothing is charged.** The account has a payment method, and its Actions budget is $0 with usage blocked, so CI stops once the monthly $12 of included usage is spent. While GitHub blocks CI for the month, the agent that leads the work runs the exact `run:` commands of `.github/workflows/ci.yml` locally on the head commit, on its own machine, and records the commands and their results in a pull request comment that names the full commit hash. That record stands in for the green check until CI runs again ([ADR-0021](0021-gates-and-harness-build-order.md) decision 21). The review of [ADR-0027](0027-pull-request-review.md) is unchanged. The first CI run of the next month must be green on the default branch.
+
 ## Alternatives considered
 
 - **Branch coverage.** It needs a nightly compiler, and the compiler is pinned ([ADR-0020](0020-code-layout-and-rust-tools.md)).
@@ -83,4 +90,4 @@ A property test states a rule that must always hold and checks it against many g
 
 ## Open items
 
-- The monthly limit of free CI minutes for a private repository, and the higher cost of macOS runners against it, with the required check running on Linux and macOS on every pull request (decision 22).
+- The Linux and macOS minutes of one full CI run. Ticket #8 measures them and records them here (decision 27).
