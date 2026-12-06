@@ -274,7 +274,7 @@ Open items are listed in each decision record.
 
 ### Before product code
 
-The harness is built first, in this order: an empty package, CI, `CLAUDE.md` with the deny rule and the two hooks, the review skill ([ADR-0027](../decisions/0027-pull-request-review.md)), the two skills written in the project (Rust standards and money correctness), and the harness-path check. The lints were set with the empty package. Other skills are added one at a time, when a recorded failure shows the need. The separate identity for agents and the rulesets are steps of the checklist for making the repository public ([ADR-0019](../decisions/0019-license-and-repository.md)). See [ADR-0001](../decisions/0001-agent-harness.md) and [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
+The harness is built first, in this order: an empty package, CI, `CLAUDE.md` with the deny rule and the two hooks, the review skill ([ADR-0027](../decisions/0027-pull-request-review.md)), the Rust standards skill and the money correctness skill, and the harness-path check. The lints were set with the empty package. Other skills are added one at a time, when a recorded failure shows the need. The separate identity for agents and the rulesets are steps of the checklist for making the repository public ([ADR-0019](../decisions/0019-license-and-repository.md)). See [ADR-0001](../decisions/0001-agent-harness.md) and [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
 
 ### First sprint
 
