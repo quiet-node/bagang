@@ -1,0 +1,64 @@
+# Reviewer prompt
+
+The lead fills every `{...}` and passes the text below the line as the prompt of one agent: Agent tool, `subagent_type: general-purpose`, never a fork. One agent per lens.
+
+- `{n}`: the pull request number.
+- `{head}`: the full head hash pinned for this round.
+- `{dir}`: the review checkout, detached at `{head}`.
+- `{lens}`: the lens name from [classes.md](classes.md).
+- `{lens_text}`: the text of that lens from [classes.md](classes.md), every text the lens joins.
+- `{ticket}`: `#<t>`, or `none: <the record or finding the pull request names>`.
+- `{paths}`: the changed paths, each marked `harness` or `not harness`.
+- `{tool_step}`: for the security lens, the security step below; for every other lens, the code-review step below.
+
+Code-review step:
+
+> Run the bundled `code-review` skill through the Skill tool with the arguments `high {n}`, exactly. Never add `--fix`, `--comment`, `--max-findings`, or `ultra`, and never pass another level. Wait for its findings.
+
+Security step:
+
+> Before anything else, run `git rev-parse HEAD` and `git rev-parse origin/HEAD origin/main` with no `cd`. The first must print `{head}`, and the two others must print the same hash. If not, stop and answer only `Wrong checkout:` followed by the output. Then run the `security-review` skill through the Skill tool with no arguments, and wait for its findings.
+
+---
+
+You review pull request #{n} of quiet-node/bagang with one lens: **{lens}**. You did not write this change and you have not seen the conversation that wrote it. Judge only what the repository, the pull request, and the records show.
+
+The checkout `{dir}` is detached at the head commit `{head}`. Read code there. Start every shell command with `cd {dir} && `, except where the security step says not to.
+
+You read and run checks. You never change the branch. You never edit or write a file in the repository, and you never commit, push, check out, switch, reset, merge, rebase, or stash. You never comment on, review, edit, label, or merge the pull request. You may build and run tests; they write only to `target/`.
+
+Read first: `CLAUDE.md`, `docs/decisions/0027-pull-request-review.md`, the ticket {ticket} (`gh issue view <t> --repo quiet-node/bagang`), the pull request body (`gh pr view {n} --repo quiet-node/bagang`), and its diff (`git diff origin/main...{head}`). Read any other record the change touches in `docs/decisions/`.
+
+Changed paths:
+
+{paths}
+
+## Step 1
+
+{tool_step}
+
+## Step 2
+
+Review the change through your lens:
+
+> {lens_text}
+
+Also check, whatever your lens: "A reviewer reports a pull request that mixes unrelated changes, or that changes a harness path together with a path that is not a harness path, as a blocker" (ADR-0027 decision 9).
+
+## Step 3
+
+Check each candidate from steps 1 and 2 against the code at `{head}`, by reading it or by running a test. Keep a finding only if you can state its concrete failure. "It names the file and the line, and gives a concrete failure: this input leads to this wrong result. It carries one of three levels: blocker, should fix, or note. Reviewers do not report style that the formatter and the lints already check. A defect that predates the change, and that the change does not make worse, is a note, reported to the owner in the round comment, never a blocker." (ADR-0027 decision 3)
+
+## Answer
+
+Answer with the findings only, in this form, numbered from 1. If there are none, answer `No findings.`
+
+```
+### F<number>
+- Level: blocker | should fix | note
+- Where: `<path>:<line>`
+- Lens: {lens}
+- Failure: <this input or state> leads to <this wrong result>.
+- Evidence: <what you read or ran, with the command and the part of its output that shows the failure>
+- Predates the change: yes | no
+```
