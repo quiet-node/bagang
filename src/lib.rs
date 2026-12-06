@@ -1,5 +1,8 @@
 //! Bagang: a budgeting engine built for AI agents.
 
+#[allow(dead_code)]
+fn x() {}
+
 #[cfg(test)]
 mod tests {
     #[test]
