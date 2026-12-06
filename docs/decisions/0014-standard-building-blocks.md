@@ -45,7 +45,7 @@ The following was checked on 2026-12-06, on crates.io and in the RustSec advisor
 5. **JSON:** serde and serde_json.
 6. **Command-line parsing:** clap. Its generated help text is how an agent learns the tool.
 7. **Errors:** thiserror for the engine's own error types and anyhow at the top level of the program.
-8. **Logging:** tracing. Logs are written to a `logs` folder inside the data folder, one file a day, and the last 14 files are kept. The daily rotation uses tracing-appender, with `Rotation::DAILY` and `max_log_files(14)`.
+8. **Logging:** tracing. Logs are written to a `logs` folder inside the data folder, one file a day, and the last 14 files are kept. The daily rotation uses tracing-appender, with `Rotation::DAILY` and `max_log_files(15)`, because the library's documentation says the number of files kept can dip below the maximum and advises passing one more than the number needed.
 9. **Dates and times:** jiff.
 10. **Money:** whole cents, stored as an `i64`. Positive means money left the account. The rules are in [ADR-0023](0023-data-model-and-money-rules.md).
 11. **The release profile keeps overflow checks on. The dev and release profiles end the process on a panic; tests unwind because Cargo ignores the setting for them.** A wrong sum stops the program instead of wrapping around, and a panic is never left running half-alive. The release profile applies to every build compiled with it, the release build that the release workflow makes included ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 17). See [ADR-0026](0026-test-strategy-and-engineering-standards.md).
