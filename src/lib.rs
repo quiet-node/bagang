@@ -7,3 +7,4 @@ mod tests {
         assert_eq!(env!("CARGO_PKG_NAME"), "bagang");
     }
 }
+// Throwaway line for the proof of ticket #8.
