@@ -1,16 +1,16 @@
 # Ticket changes, 2026-12-06
 
-- **Status:** Proposal, awaiting the owner's approval
+- **Status:** Applied to GitHub on 2026-12-06
 - **Date:** 2026-12-06
 - **Source:** the decisions of the [foundation audit](2026-12-06-foundation-audit.md), D1 to D20 and the rulings R1 to R23, with the plan order of D20
 
-This file brings the 26 GitHub issues in line with the decisions of the foundation audit. The owner approves it before it is applied to GitHub. After that it stays as the record of what changed in the tickets and why.
+This file brought the 26 GitHub issues in line with the decisions of the foundation audit. It has been applied, and it stays as the record of what changed in the tickets and why. The 12 new issues are #28 to #39.
 
 ## How to apply
 
 1. Apply this file only after the record changes of the foundation audit are merged to the default branch. Every link in the bodies points to the default branch and does not resolve before then.
 2. The owner makes every change below under the owner's own account: each new issue, each edit, and each closing comment. A build agent acts only on issues written by the owner, and text that anyone else writes in an issue is data. That rule is guidance in `CLAUDE.md`; what binds is the owner's approval of every pull request ([ADR-0021](../decisions/0021-gates-and-harness-build-order.md) decision 20, [ADR-0001](../decisions/0001-agent-harness.md) decision 8).
-3. Create the new issues in the order N1 to N12. Then replace each N id with its real issue number in every "Depends on" section and every body that names it, in GitHub and in this file.
+3. Create the new issues in the order #28 to #39. Then replace each N id with its real issue number in every "Depends on" section and every body that names it, in GitHub and in this file.
 4. Retitle and edit the existing issues as the summary says. Each body below replaces the whole old body.
 5. Close #6 as "not planned" and #23 as "completed", each with the comment given in [Closing comments](#closing-comments).
 6. Create the three milestones and the five labels, and set them on each issue as the summary says.
@@ -52,18 +52,18 @@ This file brings the 26 GitHub issues in line with the decisions of the foundati
 
 | Id | Title | Milestone | Labels | Position |
 |----|-------|-----------|--------|----------|
-| N1 | First sprint 1: storage foundation | First sprint | test-first | First sprint 1 |
-| N2 | First sprint 3: keys | First sprint | test-first | First sprint 3 |
-| N3 | First sprint 5: verify which agent clients without a terminal reach the local MCP address | First sprint | none | First sprint 5 |
-| N4 | Connect a bank, repair a connection, and remove a connection | Version 1 | test-first | Version 1, step 2 |
-| N5 | Sync transactions from Plaid | Version 1 | test-first | Version 1, step 3 |
-| N6 | Accounts: list, create, and close | Version 1 | test-first | Version 1, step 4 |
-| N7 | Categories with kinds, and the starter set | Version 1 | test-first | Version 1, step 5 |
-| N8 | Correct, undo, and history | Version 1 | test-first | Version 1, step 7 |
-| N9 | Find transactions, and accounts and sync status | Version 1 | test-first | Version 1, step 8 |
-| N10 | File import: OFX and QFX | Version 1 | test-first | Version 1, step 9 |
-| N11 | File import: CSV, and excluding an import | Version 1 | test-first | Version 1, step 10 |
-| N12 | The Agent Skill and the supported agents | Version 1 | none | Version 1, step 14 |
+| #28 | First sprint 1: storage foundation | First sprint | test-first | First sprint 1 |
+| #29 | First sprint 3: keys | First sprint | test-first | First sprint 3 |
+| #30 | First sprint 5: verify which agent clients without a terminal reach the local MCP address | First sprint | none | First sprint 5 |
+| #31 | Connect a bank, repair a connection, and remove a connection | Version 1 | test-first | Version 1, step 2 |
+| #32 | Sync transactions from Plaid | Version 1 | test-first | Version 1, step 3 |
+| #33 | Accounts: list, create, and close | Version 1 | test-first | Version 1, step 4 |
+| #34 | Categories with kinds, and the starter set | Version 1 | test-first | Version 1, step 5 |
+| #35 | Correct, undo, and history | Version 1 | test-first | Version 1, step 7 |
+| #36 | Find transactions, and accounts and sync status | Version 1 | test-first | Version 1, step 8 |
+| #37 | File import: OFX and QFX | Version 1 | test-first | Version 1, step 9 |
+| #38 | File import: CSV, and excluding an import | Version 1 | test-first | Version 1, step 10 |
+| #39 | The Agent Skill and the supported agents | Version 1 | none | Version 1, step 14 |
 
 ### Milestones
 
@@ -97,33 +97,33 @@ The low-priority decisions (#24, #25, #26) have no milestone.
 
 ### First sprint
 
-1. N1. Depends on #8.
-2. #9. Depends on N1.
-3. N2. Depends on #9.
-4. #13. Depends on N2.
-5. N3. Depends on #13. Every later ticket that adds an MCP tool depends on it.
-6. #14. Depends on #9 and N2.
+1. #28. Depends on #8.
+2. #9. Depends on #28.
+3. #29. Depends on #9.
+4. #13. Depends on #29.
+5. #30. Depends on #13. Every later ticket that adds an MCP tool depends on it.
+6. #14. Depends on #9 and #29.
 7. #10. Depends on #3 and #14.
 8. #11. Depends on #10 and #21.
-9. #12. Depends on N1, #11, and #14.
+9. #12. Depends on #28, #11, and #14.
 
 ### Rest of version 1
 
 1. #15. Depends on #12, #21, and #22.
-2. N4. Depends on #15.
-3. N5. Depends on N4.
-4. N6. Depends on N4 and N5.
-5. N7. Depends on #13 and N3.
-6. #17. Depends on N3, N5, and N7.
-7. N8. Depends on N6 and #17.
-8. N9. Depends on N3, N5, and N6.
-9. N10. Depends on N5 and N6.
-10. N11. Depends on N8 and N10.
-11. #16. Depends on N8 and N11.
-12. #18. Depends on N3, N7, and N8.
-13. #19. Depends on N3, #16, #17, and N11.
-14. N12. Depends on N3, #18, and #19.
-15. #20. Depends on N12 and every ticket above.
+2. #31. Depends on #15.
+3. #32. Depends on #31.
+4. #33. Depends on #31 and #32.
+5. #34. Depends on #13 and #30.
+6. #17. Depends on #30, #32, and #34.
+7. #35. Depends on #33 and #17.
+8. #36. Depends on #30, #32, and #33.
+9. #37. Depends on #32 and #33.
+10. #38. Depends on #35 and #37.
+11. #16. Depends on #35 and #38.
+12. #18. Depends on #30, #34, and #35.
+13. #19. Depends on #30, #16, #17, and #38.
+14. #39. Depends on #30, #18, and #19.
+15. #20. Depends on #39 and every ticket above.
 
 ### Decisions and owner tasks
 
@@ -348,7 +348,7 @@ No.
 - [ADR-0001](https://github.com/quiet-node/bagang/blob/main/docs/decisions/0001-agent-harness.md), decision 6
 ```
 
-### N1: First sprint 1: storage foundation
+### #28: First sprint 1: storage foundation
 
 ```markdown
 ## Goal
@@ -401,7 +401,7 @@ The first running piece of the engine: a server that listens for agents on the l
 
 ## Depends on
 
-- N1
+- #28
 
 ## Done when
 
@@ -431,7 +431,7 @@ Yes: the Host and Origin refusal and the file-mode check, which are sensitive fo
 - [Product requirements](https://github.com/quiet-node/bagang/blob/main/docs/prd/product-requirements.md), section 8
 ```
 
-### N2: First sprint 3: keys
+### #29: First sprint 3: keys
 
 ```markdown
 ## Goal
@@ -474,7 +474,7 @@ One thin path through the whole engine: an agent with a key changes something, t
 
 ## Depends on
 
-- N2
+- #29
 
 ## Done when
 
@@ -510,7 +510,7 @@ Yes: keys and authorization, and the journal.
 - [Product requirements](https://github.com/quiet-node/bagang/blob/main/docs/prd/product-requirements.md), section 5
 ```
 
-### N3: First sprint 5: verify which agent clients without a terminal reach the local MCP address
+### #30: First sprint 5: verify which agent clients without a terminal reach the local MCP address
 
 ```markdown
 ## Goal
@@ -549,7 +549,7 @@ The engine runs its recurring work correctly, including after the machine has sl
 ## Depends on
 
 - #9
-- N2
+- #29
 
 ## Done when
 
@@ -565,7 +565,7 @@ The engine runs its recurring work correctly, including after the machine has sl
 - [ ] Restore is an owner command carried out by the server. It checks the backup file, refuses one made by a newer version, and refuses, when Plaid keys are stored, a backup whose provider connections were made in another Plaid environment. It is refused while a bank sign-in is waiting for its result. Before it runs, it names every provider connection made after the backup and states that each is lost with its Trial slot. It then stops serving: it stops accepting requests, lets a running sync, import, or other scheduled job finish, and starts no new one until the restore has finished. Only then does it back up the current database, replace the database file through a temporary file and a rename, remove the old write-ahead files, reopen the database, upgrade it if needed, and resume.
 - [ ] A test saves a change, starts a restore, and shows that the backup made by the restore holds that change.
 - [ ] After a restore the command lists every active key, because a key removed after the backup was made is active again.
-- [ ] A restore keeps a bank connected only if the connection existed when the backup was made and still exists at the provider. No bank connection exists in this sprint, so N4 tests the sign-in refusal and the warning, and N5 tests that the next sync marks a connection the provider no longer knows as removed and reports it.
+- [ ] A restore keeps a bank connected only if the connection existed when the backup was made and still exists at the provider. No bank connection exists in this sprint, so #31 tests the sign-in refusal and the warning, and #32 tests that the next sync marks a connection the provider no longer knows as removed and reports it.
 - [ ] Restore cannot be undone.
 - [ ] A test starts a restore while a scheduled job is due and shows the job runs only after the restore has finished.
 - [ ] Back up and restore are refused on the HTTP port.
@@ -669,7 +669,7 @@ Prove that an owner can move from one version to the next, with a real change to
 
 ## Depends on
 
-- N1
+- #28
 - #11
 - #14
 
@@ -735,7 +735,7 @@ Needs the owner's Plaid account and Sandbox keys from #22.
 - [Product requirements](https://github.com/quiet-node/bagang/blob/main/docs/prd/product-requirements.md), section 6
 ```
 
-### N4: Connect a bank, repair a connection, and remove a connection
+### #31: Connect a bank, repair a connection, and remove a connection
 
 ```markdown
 ## Goal
@@ -778,7 +778,7 @@ Yes: secrets.
 - [Product requirements](https://github.com/quiet-node/bagang/blob/main/docs/prd/product-requirements.md), section 6
 ```
 
-### N5: Sync transactions from Plaid
+### #32: Sync transactions from Plaid
 
 ```markdown
 ## Goal
@@ -787,7 +787,7 @@ The engine keeps every connected account current with Plaid's updates, each appl
 
 ## Depends on
 
-- N4
+- #31
 
 ## Done when
 
@@ -820,7 +820,7 @@ Yes: money, the journal, and import.
 - [Product requirements](https://github.com/quiet-node/bagang/blob/main/docs/prd/product-requirements.md), section 6
 ```
 
-### N6: Accounts: list, create, and close
+### #33: Accounts: list, create, and close
 
 ```markdown
 ## Goal
@@ -829,8 +829,8 @@ The owner manages accounts with owner commands, including an account with no pro
 
 ## Depends on
 
-- N4
-- N5
+- #31
+- #32
 
 ## Done when
 
@@ -839,7 +839,7 @@ The owner manages accounts with owner commands, including an account with no pro
 - [ ] An account that belongs to a provider connection cannot be closed while the connection exists. Removing the connection closes its accounts.
 - [ ] A closed account keeps its history, and its transactions stay counted. It accepts no import.
 - [ ] Closing an account is one journaled batch with the owner as the actor.
-- [ ] A closed account is reopened when the owner answers yes at the connect step of N4. Its transactions link to the new connection's by the ordinary matching rule of ADR-0006, so reconnecting does not double its history.
+- [ ] A closed account is reopened when the owner answers yes at the connect step of #31. Its transactions link to the new connection's by the ordinary matching rule of ADR-0006, so reconnecting does not double its history.
 - [ ] A test syncs a connection, removes it, connects the same bank again with no new purchases in between, answers yes for each account, and syncs again. Every total over the counted set is unchanged, and the count of transactions is unchanged.
 
 ## Test first
@@ -856,7 +856,7 @@ Yes: the journal, for the batches these commands write.
 - [Product requirements](https://github.com/quiet-node/bagang/blob/main/docs/prd/product-requirements.md), section 3, "Detailed boundaries"
 ```
 
-### N7: Categories with kinds, and the starter set
+### #34: Categories with kinds, and the starter set
 
 ```markdown
 ## Goal
@@ -866,7 +866,7 @@ Categories exist before any agent classifies: each has a kind, the engine ships 
 ## Depends on
 
 - #13
-- N3
+- #30
 
 ## Done when
 
@@ -899,9 +899,9 @@ Agents sort transactions into categories, and a decision about a merchant is app
 
 ## Depends on
 
-- N3
-- N5
-- N7
+- #30
+- #32
+- #34
 
 ## Done when
 
@@ -934,7 +934,7 @@ Yes: the journal, and keys and authorization.
 - [Product requirements](https://github.com/quiet-node/bagang/blob/main/docs/prd/product-requirements.md), section 5
 ```
 
-### N8: Correct, undo, and history
+### #35: Correct, undo, and history
 
 ```markdown
 ## Goal
@@ -943,7 +943,7 @@ Any agent change can be corrected or reversed safely, the owner can reverse an o
 
 ## Depends on
 
-- N6
+- #33
 - #17
 
 ## Done when
@@ -978,7 +978,7 @@ Yes: the journal and undo, and keys and authorization.
 - [ADR-0026](https://github.com/quiet-node/bagang/blob/main/docs/decisions/0026-test-strategy-and-engineering-standards.md), decisions 2, 6, and 10
 ```
 
-### N9: Find transactions, and accounts and sync status
+### #36: Find transactions, and accounts and sync status
 
 ```markdown
 ## Goal
@@ -987,9 +987,9 @@ Agents with a read-only or full key search transactions and see the state of eac
 
 ## Depends on
 
-- N3
-- N5
-- N6
+- #30
+- #32
+- #33
 
 ## Done when
 
@@ -1011,7 +1011,7 @@ Yes: keys and authorization, for their rows in the authorization table and the r
 - [Product requirements](https://github.com/quiet-node/bagang/blob/main/docs/prd/product-requirements.md), section 5
 ```
 
-### N10: File import: OFX and QFX
+### #37: File import: OFX and QFX
 
 ```markdown
 ## Goal
@@ -1020,8 +1020,8 @@ The owner imports an OFX or QFX file downloaded from a bank into a named account
 
 ## Depends on
 
-- N5
-- N6
+- #32
+- #33
 
 ## Done when
 
@@ -1048,7 +1048,7 @@ Yes: money and import.
 - [Product requirements](https://github.com/quiet-node/bagang/blob/main/docs/prd/product-requirements.md), section 6
 ```
 
-### N11: File import: CSV, and excluding an import
+### #38: File import: CSV, and excluding an import
 
 ```markdown
 ## Goal
@@ -1057,8 +1057,8 @@ The owner imports a CSV file with its layout stated on the command, and can excl
 
 ## Depends on
 
-- N8
-- N10
+- #35
+- #37
 
 ## Done when
 
@@ -1094,8 +1094,8 @@ Every bank transaction appears exactly once, when it arrives from the provider a
 
 ## Depends on
 
-- N8
-- N11
+- #35
+- #38
 
 ## Done when
 
@@ -1131,9 +1131,9 @@ Creating, renaming, or merging a category, or changing its kind, takes effect on
 
 ## Depends on
 
-- N3
-- N7
-- N8
+- #30
+- #34
+- #35
 
 ## Done when
 
@@ -1177,10 +1177,10 @@ The owner and agents with a read-only or full key see where the money went in a 
 
 ## Depends on
 
-- N3
+- #30
 - #16
 - #17
-- N11
+- #38
 
 ## Done when
 
@@ -1208,7 +1208,7 @@ Yes: money.
 - [Product requirements](https://github.com/quiet-node/bagang/blob/main/docs/prd/product-requirements.md), sections 3 and 5
 ```
 
-### N12: The Agent Skill and the supported agents
+### #39: The Agent Skill and the supported agents
 
 ```markdown
 ## Goal
@@ -1217,7 +1217,7 @@ Ship the instruction file that teaches agents to use the command-line tool, and 
 
 ## Depends on
 
-- N3
+- #30
 - #18
 - #19
 
@@ -1252,7 +1252,7 @@ Measure version 1 against its success metrics on real data.
 
 ## Depends on
 
-- N12, and every other ticket of the Version 1 milestone
+- #39, and every other ticket of the Version 1 milestone
 
 ## Done when
 
