@@ -62,7 +62,7 @@ This record sets the entities and their invariants, the money rules, and the ind
 
 ### Times and dates
 
-30. **Every time is stored in UTC.** This covers batch times, key creation and removal, sync results, and scheduled job runs. A time is an INTEGER of milliseconds since the Unix epoch; a bank date is TEXT YYYY-MM-DD. Only the adapters and the scheduler read the clock; they pass the current time into engine functions.
+30. **Every time is stored in UTC.** This covers batch times, key creation and removal, sync results, and scheduled job runs. A time is an INTEGER of milliseconds since the Unix epoch; a bank date is TEXT YYYY-MM-DD. Only `main` at startup, the adapters, and the scheduler read the clock; they pass the current time into engine functions. Startup reads it to name the backup made before an upgrade ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 9).
 31. **Bank dates are stored as calendar dates.** A posted date or an authorized date has no time and no time zone, so it never shifts when it is shown in another zone.
 
 ### Indexes
