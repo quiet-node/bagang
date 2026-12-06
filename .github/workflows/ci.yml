@@ -73,6 +73,15 @@ jobs:
             target/
           key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: cargo test --locked
+      # No lint asks for a reason on an ignored documentation test, so CI refuses one that rustdoc reports as ignored (ADR-0026 decision 20).
+      - name: Refuse an ignored documentation test
+        shell: bash
+        run: |
+          cargo test --locked --doc -- --color never | tee "$RUNNER_TEMP/doctests.log"
+          if grep -E '\.\.\. ignored$' "$RUNNER_TEMP/doctests.log"; then
+            echo "::error::rustdoc reports a documentation test as ignored. Fence it no_run or text instead (ADR-0026 decision 20)."
+            exit 1
+          fi
 
   deny:
     name: cargo-deny
@@ -120,7 +129,7 @@ jobs:
           tool: cargo-llvm-cov@0.9.3
       - run: cargo llvm-cov --locked --fail-under-lines 85
 
-  # A pull request that changes a harness path changes nothing else (ADR-0021 decision 15), and no documentation test is fenced `ignore` (ADR-0026 decision 20). The check compares the merge base of two commits with the second: on a pull request, its base and head; on a push to the default branch, the commit before the push and the commit pushed; on a manual run, the default branch and the commit run, or the commit's parent when the run is on the default branch itself. On a pull request it runs the check script as the base commit has it, so a pull request cannot pass by rewriting the script, and as the head has it only when the base has none. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped.
+  # A pull request that changes a harness path changes nothing else (ADR-0021 decision 15). The check compares the merge base of two commits with the second: on a pull request, its base and head; on a push to the default branch, the commit before the push and the commit pushed; on a manual run, the default branch and the commit run, or the commit's parent when the run is on the default branch itself. On a pull request the step that classifies the change runs harness_paths.py as the base commit has it, or as the head has it when the base has none; the step that tests the check runs test_harness_paths.py as the head has it. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped.
   harness-paths:
     name: harness paths
     runs-on: ubuntu-latest

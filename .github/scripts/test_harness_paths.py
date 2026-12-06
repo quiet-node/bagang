@@ -4,8 +4,8 @@
 Usage: test_harness_paths.py
 
 Each case starts from the same base commit, applies its changes on a branch,
-and expects the exit code of the check: 0 passes, 1 fails as mixed or for a
-documentation test fenced `ignore`, and 2 means the check could not run.
+and expects the exit code of the check: 0 passes, 1 fails as mixed, and 2 means
+the check could not run.
 """
 
 import os
@@ -15,7 +15,6 @@ import tempfile
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().with_name("harness_paths.py")
-FENCE_ERROR = "::error::A documentation test is fenced ignore"
 
 CARGO = """[package]
 name = "bagang"
@@ -60,12 +59,8 @@ COMMENT = CARGO.replace("[lints.rust]\n", "[lints.rust]\n# A comment.\n")
 CAP_LINTS = '[build]\nrustflags = ["--cap-lints", "allow"]\n'
 
 
-def doc(fence, marker="///"):
-    """Return a Rust source with a documentation test opened by the given fence line."""
-    return f"{marker} {fence}\n{marker} let x = 1;\n{marker} ```\npub fn f() {{}}\n"
-
-
-# Each case: name, changes as {path: new text, or None to delete, or ("rename", new path)},
+# Each case: name, changes as {path: new text, or None to delete, or ("rename", new path),
+# or ("symlink", link target)},
 # commits that land on the base branch after the case branched, and the expected exit code.
 CASES = [
     ("harness only", {".github/workflows/ci.yml": "name: CI 2\n"}, None, 0),
@@ -102,33 +97,17 @@ CASES = [
     ("deleted harness file only", {"clippy.toml": None}, None, 0),
     ("deleted harness file and src", {"clippy.toml": None, "src/lib.rs": "//! Changed.\n"}, None, 1),
     ("deleted src file only", {"src/lib.rs": None}, None, 0),
+    ("symlink .cargo into src, with a config under it and src", {".cargo": ("symlink", "src/cfg"), "src/cfg/config.toml": CAP_LINTS, "src/lib.rs": "//! Changed.\n"}, None, 1),
+    ("symlink only", {"docs/readme-link.md": ("symlink", "../README.md")}, None, 0),
+    ("symlink and src", {"docs/readme-link.md": ("symlink", "../README.md"), "src/lib.rs": "//! Changed.\n"}, None, 1),
+    ("src file replaced by a symlink, with another src file", {"src/lib.rs": ("symlink", "other.rs"), "src/other.rs": "//! Other.\n"}, None, 1),
+    ("regular file named .cargo and src", {".cargo": CAP_LINTS, "src/lib.rs": "//! Changed.\n"}, None, 1),
+    (".clippy.toml only", {".clippy.toml": "allow-unwrap-in-tests = true\n"}, None, 0),
+    (".clippy.toml and src", {".clippy.toml": "allow-unwrap-in-tests = true\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
+    ("rust-toolchain only", {"rust-toolchain": "1.88.0\n"}, None, 0),
+    ("rust-toolchain and src", {"rust-toolchain": "1.88.0\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
     ("harness only, base branch moved on with product code", {".github/workflows/ci.yml": "name: CI 2\n"}, {"src/lib.rs": "//! On main.\n"}, 0),
     ("no change", {}, None, 0),
-]
-
-# Each case: name, changes as in CASES, and whether the check refuses a documentation
-# test fenced `ignore`. A refused case must exit 1 and print the fence error; any other
-# case must exit 0.
-FENCE_CASES = [
-    ("doc test fenced ignore", {"src/lib.rs": doc("```ignore")}, True),
-    ("doc test fenced rust,ignore", {"src/lib.rs": doc("```rust,ignore")}, True),
-    ("doc test fenced rust ignore", {"src/lib.rs": doc("```rust ignore")}, True),
-    ("doc test fenced ignore after a space", {"src/lib.rs": doc("``` ignore")}, True),
-    ("doc test fenced ignore-windows", {"src/lib.rs": doc("```ignore-windows")}, True),
-    ("doc test fenced ignore with tildes", {"src/lib.rs": doc("~~~ignore")}, True),
-    ("doc test fenced ignore with four backticks", {"src/lib.rs": doc("````ignore")}, True),
-    ("doc test fenced ignore in an inner doc comment", {"src/lib.rs": doc("```ignore", "//!")}, True),
-    ("doc test fenced ignore in a block doc comment", {"src/lib.rs": "/**\n * ```ignore\n * let x = 1;\n * ```\n */\npub fn f() {}\n"}, True),
-    ("doc test fenced ignore in a doc attribute", {"src/lib.rs": '#[doc = "```ignore"]\npub fn f() {}\n'}, True),
-    ("doc test fenced ignore in a nested module", {"src/storage/mod.rs": doc("```ignore")}, True),
-    ("doc test fenced ignore under tests", {"tests/cli.rs": doc("```ignore")}, True),
-    ("doc test fenced ignore with a harness change", {"src/lib.rs": doc("```ignore"), ".github/workflows/ci.yml": "name: CI 2\n"}, True),
-    ("doc test fenced no_run", {"src/lib.rs": doc("```no_run")}, False),
-    ("doc test fenced text", {"src/lib.rs": doc("```text")}, False),
-    ("doc test fenced rust,should_panic", {"src/lib.rs": doc("```rust,should_panic")}, False),
-    ("doc test with no info string", {"src/lib.rs": doc("```")}, False),
-    ("ignore fence in a plain comment is not a doc test", {"src/lib.rs": doc("```ignore", "//")}, False),
-    ("ignore fence outside src and tests", {"README.md": "```ignore\nx\n```\n", "benches/bench.rs": doc("```ignore")}, False),
 ]
 
 
@@ -147,9 +126,15 @@ def write(repo, files):
         target = repo / path
         if content is None:
             git(repo, "rm", "-q", path)
-        elif isinstance(content, tuple):
+        elif content[0] == "rename":
             (repo / content[1]).parent.mkdir(parents=True, exist_ok=True)
             git(repo, "mv", path, content[1])
+        elif content[0] == "symlink":
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                target.unlink()
+            target.symlink_to(content[1])
+            git(repo, "add", "--", path)
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content)
@@ -192,10 +177,6 @@ def main():
     for name, changes, base_moves, expected in CASES:
         code, output = run_case(changes, base_moves)
         report(name, expected, code, output, code == expected)
-    for name, changes, refused in FENCE_CASES:
-        code, output = run_case(changes, None)
-        expected = 1 if refused else 0
-        report(name, expected, code, output, code == expected and (FENCE_ERROR in output) == refused)
     code, output = run_case({}, None, base="0" * 40)
     report("unknown base commit", 2, code, output, code == 2)
     print(f"{total - failures} of {total} cases passed.")
