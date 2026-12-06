@@ -204,10 +204,10 @@ proptest! {
 
 ## A change and its journal entry in one transaction, in `storage`
 
-The entry is written in the same database transaction as the change, so a failed entry leaves no change (ADR-0003 decision 1). The batch row and the ordering identifier of ADR-0003 decision 4 are left out for brevity.
+The entry is written in the same database transaction as the change, so a failed entry leaves no change (ADR-0003 decision 1). The transaction "takes the write lock when it begins" ([ADR-0011](../../../docs/decisions/0011-database-access.md) decision 4), so it opens with `TransactionBehavior::Immediate`; rusqlite's `transaction()` begins deferred and takes the lock only at the first write. The batch row and the ordering identifier of ADR-0003 decision 4 are left out for brevity.
 
 ```rust
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Changes one category and writes its journal entry in the same database transaction.
 pub(crate) fn set_category_journaled(
@@ -216,7 +216,7 @@ pub(crate) fn set_category_journaled(
     transaction_id: i64,
     category_id: i64,
 ) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let old: Option<i64> = tx.query_row(
         "SELECT category_id FROM transactions WHERE id = ?1",
         params![transaction_id],

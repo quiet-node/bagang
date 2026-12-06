@@ -39,7 +39,7 @@ The rules that bind Rust code in this repository, each quoted from the record or
 - "No `unwrap` or `expect` outside tests. A lint refuses them." ([ADR-0026](../../../docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 15)
 - "An `allow` attribute and an ignored test each need a written reason. Built-in lints enforce it." (ADR-0026 decision 20)
 - "A panic ends the process with a non-zero code, and the service manager restarts it. A server never runs on after a panic." (ADR-0026 decision 17)
-- The lint and profile settings in `Cargo.toml`, `clippy.toml`, and `rust-toolchain.toml` are harness paths: "A pull request that changes a harness path changes nothing else." ([ADR-0021](../../../docs/decisions/0021-gates-and-harness-build-order.md) decision 15)
+- "A pull request that changes a harness path changes nothing else." ([ADR-0021](../../../docs/decisions/0021-gates-and-harness-build-order.md) decision 15) That decision lists the harness paths, among them the lint and profile settings in `Cargo.toml`, `deny.toml`, and `.cargo/`; read the list there before changing any file outside `src/` and `tests/`.
 
 ### Errors
 
@@ -53,7 +53,8 @@ The rules that bind Rust code in this repository, each quoted from the record or
 
 - "SQL uses bound parameters only. A value is never written into the text of a statement." (ADR-0026 decision 14)
 - "Every SQL statement is checked by a test against the real schema." ([ADR-0011](../../../docs/decisions/0011-database-access.md) decision 8)
-- "Database work runs on its own threads. It never runs on the threads that serve requests." (ADR-0011 decision 2) "Each change is one transaction on the write connection." (ADR-0011 decision 4)
+- "Database work runs on its own threads. It never runs on the threads that serve requests." (ADR-0011 decision 2)
+- "Each change is one transaction on the write connection. It takes the write lock when it begins and runs to completion whether or not the caller is still connected." (ADR-0011 decision 4) With rusqlite, a change opens with `transaction_with_behavior(TransactionBehavior::Immediate)`; `transaction()` begins deferred and takes the lock only at the first write.
 
 ### Secrets, bank text, and logs
 
@@ -86,16 +87,17 @@ The rules that bind Rust code in this repository, each quoted from the record or
 
 - `unsafe`, or `.unwrap()` or `.expect(` outside test code.
 - `#[allow(` with no `reason`, `#[allow(dead_code`, or `pub` where `pub(crate)` serves.
-- `rusqlite` named outside the `storage` module, or SQL text built with `format!`.
+- `rusqlite` named outside the `storage` module, or SQL text built with `format!`, `concat!`, `push_str`, or `+`.
+- A change opened with `transaction()` instead of `TransactionBehavior::Immediate`.
 - `catch_unwind`, or `panic = "unwind"` in a profile.
 - `std::env::var` outside `main`, or `std::env::set_var` in a test.
 - A key or token held as a plain `String`, or bank text held outside `BankText`.
 - An error message, hint, or log line built from bank text, a key, or a token.
 - An inline `mod tests { ... }` block in new code, `#[coverage(off)]`, or a coverage ignore pattern.
-- A change to `[lints]`, `[profile.*]`, `clippy.toml`, or `rust-toolchain.toml` in a pull request with product code.
+- A change to a harness path of ADR-0021 decision 15 in a pull request that changes any other path.
 
 ## Verification
 
 - Light gate while implementing ([CLAUDE.md](../../../CLAUDE.md), Commands): `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked <filter>` scoped to the new code.
-- Full gate while hardening: the `run:` commands of every job of `.github/workflows/ci.yml` except `required`, exactly as written there.
-- The searches in [checklist.md](checklist.md) find nothing that a rule above refuses.
+- Full gate while hardening: the `run:` commands of every job of `.github/workflows/ci.yml` except `required`, with the tool versions that `ci.yml` pins, exactly as written there.
+- Every question in [checklist.md](checklist.md) is answered by reading the changed code. Its searches only point at code to read: an empty result proves nothing.

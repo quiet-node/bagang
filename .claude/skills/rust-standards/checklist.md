@@ -1,25 +1,22 @@
 # Rust standards checklist
 
-Walk this list before a commit and in a review. Each line names the rule it checks in [SKILL.md](SKILL.md). A search that finds something is a lead to read, not a verdict: test code may use `unwrap`, for example.
+Walk this list before a commit and in a review. The checklist passes only when each question below is answered by reading the changed code. A search is a lead, never a proof: an empty search result proves nothing, because a statement split across lines or written another way can escape it. Every hit is read; a hit is not a verdict either, because test code may use `unwrap`, for example.
 
-## Searches
+## Questions
 
-Run from the repository root. Each search uses extended regular expressions (`grep -E`), so `|` separates alternatives.
-
-- `grep -rnE 'unsafe' src tests`: unsafe is forbidden (ADR-0020 decision 6).
-- `grep -rnE '\.unwrap\(\)|\.expect\(' src`: no `unwrap` or `expect` outside tests (ADR-0026 decision 15). Every hit sits in a `tests.rs` file.
-- `grep -rnE '#\[allow\(' src tests`: an `allow` needs a reason (ADR-0026 decision 20); `dead_code` takes `expect` instead (issue #7).
-- `grep -rlE 'rusqlite' src | grep -vE '^src/storage(\.rs|/)'`: rusqlite only in `storage` (ADR-0020 decision 1).
-- `grep -rnE 'format!\(' src | grep -iE 'select|insert|update|delete'`: bound parameters only (ADR-0026 decision 14).
-- `grep -rnE 'catch_unwind|panic = "unwind"' src Cargo.toml`: a panic ends the process (ADR-0026 decision 17).
-- `grep -rnE 'env::(var|set_var)' src tests`: only `main` reads the environment (ADR-0017 decision 16); tests never call `set_var` (ADR-0017 decision 18).
-- `grep -rnE '(SystemTime|Timestamp|Zoned)::now' src`: only `main`, the adapters, and the scheduler read the clock (ADR-0023 decision 30).
-- `grep -rnE 'mod tests \{' src`: unit tests sit in a sibling `tests.rs` (issue #7).
-- `grep -rnE 'coverage\(off\)|ignore-filename-regex' --exclude-dir=target --exclude-dir=.git --exclude-dir=.claude .`: no coverage exclusions (issue #7).
-- `grep -rnE '^\s*pub (fn|struct|enum|mod|const|trait|type|use) ' src`: `pub(crate)` unless another crate needs the item (ADR-0020 decision 1).
-
-## Questions a search cannot answer
-
+- Is `unsafe` absent from the engine's own source (ADR-0020 decision 6)?
+- Does every `unwrap` and `expect` sit in test code (ADR-0026 decision 15)?
+- Does every `allow` attribute carry a written `reason` (ADR-0026 decision 20), and does code with no caller yet carry `expect(dead_code, ...)` instead (issue #7)?
+- Is rusqlite named only in the `storage` module (ADR-0020 decision 1)?
+- Is every value in each SQL statement a bound parameter, with no `format!`, `concat!`, `push_str`, `write!`, or `+` building statement text (ADR-0026 decision 14)?
+- Does each new SQL statement run in a test against the real schema (ADR-0011 decision 8)?
+- Does each change open its transaction with `TransactionBehavior::Immediate`, so it "takes the write lock when it begins" (ADR-0011 decision 4)?
+- Does a panic still end the process: no `catch_unwind`, and no `panic = "unwind"` in a profile (ADR-0026 decision 17)?
+- Does only `main` read the environment, and does no test call `std::env::set_var` (ADR-0017 decisions 16 and 18)?
+- Do only `main` at startup, the adapters, and the scheduler read the clock (ADR-0023 decision 30)?
+- Is every unit test module a sibling `tests.rs` declared as `#[cfg(test)] mod tests;`, with no inline test module (issue #7)?
+- Is no coverage exclusion added (issue #7)?
+- Is every new item `pub(crate)` or narrower unless another crate needs it, and does code with no caller yet carry the expectation rather than `pub` (ADR-0020 decision 1, issue #7)?
 - Does each new error variant have a code in the one `code()` match in `ops`, and does the test of the full sorted list of codes include it (ADR-0025 decision 8)?
 - Does an unexpected storage, IO, or Plaid failure answer `internal` with no source text (ADR-0025 decision 8)?
 - Can any error message, hint, or log line carry bank text, a key, a token, or a category name written by an agent (ADR-0025 decision 9, ADR-0003 decision 7, ADR-0007 decision 6)?
@@ -27,6 +24,27 @@ Run from the repository root. Each search uses extended regular expressions (`gr
 - Is bank text held in `BankText`, and is the full text written only through the `storage` module (ADR-0008 decision 6)?
 - Does an adapter hold a rule of its own, or does an authorization check live outside the `ops` function (ADR-0025 decisions 5 and 6)?
 - Does `src/main.rs` do more than parse input and call into `src/lib.rs` (issue #7)?
-- Does each new SQL statement run in a test against the real schema (ADR-0011 decision 8)?
 - Does the change touch a test-first area, and were its tests written first (ADR-0026 decision 13)?
 - Does the change add a package that no record names, and does the pull request say why (ADR-0020 decision 4)?
+- Does the pull request change a harness path of ADR-0021 decision 15 together with any other path?
+
+## Helper searches
+
+Run the whole block from the repository root in one shell. Each search reads every `.rs`, `.toml`, and `.sql` file outside `target`, `.git`, and `.claude`, so a folder that does not exist yet, such as `tests`, needs no special case. A search with `-A` prints the lines after each hit, so a statement split across lines shows. The block was checked with the macOS grep (BSD grep 2.6.0) against planted hits, single-line and split across lines; it uses only options that GNU grep also has (`-r`, `-n`, `-E`, `-i`, `-w`, `-l`, `-A`, `--include`, `--exclude-dir`, and POSIX character classes).
+
+```sh
+s() { grep -rnE --include='*.rs' --include='*.toml' --include='*.sql' --exclude-dir=target --exclude-dir=.git --exclude-dir=.claude "$@" .; }
+s -w 'unsafe'                                        # unsafe
+s '\.(unwrap|expect)\('                              # unwrap and expect
+s 'allow\('                                          # allow attributes, also inside cfg_attr
+s -lw 'rusqlite' | grep -vE '^\./src/storage(\.rs|/)' # rusqlite outside storage
+s -iw -A3 'select|insert|update|delete'              # every SQL statement, to read how its text is built
+s -A3 'format!|concat!|push_str|write!'              # text building, with the lines that follow
+s 'transaction\('                                    # a deferred transaction
+s 'unwind'                                           # catch_unwind, panic = "unwind"
+s -w 'env|set_var|var_os'                            # the environment
+s 'now\('                                            # the clock
+s 'mod [A-Za-z0-9_]+[[:space:]]*(\{|$)'              # inline modules
+s '^[[:space:]]*pub([[:space:]]|$)'                  # pub items, including pub async fn and pub static
+grep -rnE 'coverage\(off\)|ignore-filename-regex' --exclude-dir=target --exclude-dir=.git --exclude-dir=.claude . # coverage exclusions
+```

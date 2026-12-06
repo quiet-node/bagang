@@ -83,4 +83,4 @@ The rules that keep every amount and total exact and every change recorded, each
 
 - The tests under Required tests that the change touches exist and pass with `cargo test --locked <filter>`. "Its tests are written before its code and are in the pull request when the owner tries the change." ([ADR-0026](../../../docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 26)
 - The light gate of `CLAUDE.md` passes: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`.
-- The searches in [checklist.md](checklist.md) find nothing that a rule above refuses.
+- Every question in [checklist.md](checklist.md) is answered by reading the changed code. Its searches only point at code to read: an empty result proves nothing.
