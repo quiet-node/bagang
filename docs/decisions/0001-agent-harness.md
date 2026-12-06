@@ -5,6 +5,7 @@
 - **Amended:** 2026-12-06, open items on the human gate, the hook design, and the Rust tools settled ([ADR-0020](0020-code-layout-and-rust-tools.md), [ADR-0021](0021-gates-and-harness-build-order.md))
 - **Amended:** 2026-12-06, no skill vendored up front, harness-path rule, built-in lints replace the custom check, owner-written issues only as guidance, owner as code owner of every file, approval by the owner's review only ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
+- **Amended:** 2026-12-06, pull request review added ([ADR-0027](0027-pull-request-review.md))
 
 ## Context
 
@@ -27,7 +28,7 @@ We evaluated [addyosmani/agent-skills](https://github.com/addyosmani/agent-skill
    - Human-only skills (2): `interview-me`, `idea-refine`, marked `disable-model-invocation: true` when added.
    - For `CLAUDE.md` (1): the core rules of `using-agent-skills`, which would be folded into `CLAUDE.md` rather than added as a skill.
    - Not taken (3): `frontend-ui-engineering`, `accessibility-engineering`, `browser-testing-with-devtools`.
-3. **Skills authored here.** Rust standards (unsafe policy, error types, crate boundaries) and money correctness (integer minor units, checked arithmetic, ledger invariants). The harness starts with `CLAUDE.md` and these two skills.
+3. **Skills authored here.** Rust standards (unsafe policy, error types, crate boundaries) and money correctness (integer minor units, checked arithmetic, ledger invariants). A third skill written here runs the review of every pull request ([ADR-0027](0027-pull-request-review.md)). The harness starts with `CLAUDE.md` and these three skills.
 4. **Size budget.** `CLAUDE.md` stays under 200 lines. Each `SKILL.md` targets 250 lines or fewer, with long checklists in side files loaded on demand. Skill descriptions stay near 300 characters.
 5. **Three enforcement layers.**
    - Guidance: `CLAUDE.md` with a task-to-skill routing table, `.claude/rules/`, and skills. The model can ignore these.

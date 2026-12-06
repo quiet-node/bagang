@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
+- **Amended:** 2026-12-06, pull request review added ([ADR-0027](0027-pull-request-review.md))
 
 ## Context
 
@@ -61,6 +62,7 @@ A property test states a rule that must always hold and checks it against many g
     3. The required tests for the areas it touches, and the coverage, are added to the same pull request.
     4. The required check passes on Linux and macOS.
     5. The owner approves after the last push ([ADR-0021](0021-gates-and-harness-build-order.md), decisions 10 to 12). Deferred until the repository is public; until then, the merge rules of ADR-0021 decision 21 apply, and item 2 applies to a change to product code only.
+    6. A review round that ended clean is recorded on the pull request ([ADR-0027](0027-pull-request-review.md)). For product code the review runs after items 2 and 3, and for a pull request with no product code it runs once CI is green (ADR-0027 decision 13).
 26. **A test-first area is the exception.** Its tests are written before its code and are in the pull request when the owner tries the change.
 
 ## Alternatives considered
