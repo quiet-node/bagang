@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, deny rules cut to one, harness-path rule, required check contents, identity before ruleset, release and repository protection, build order, the rule on owner-written issues stated as guidance ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
 
 ## Context
 
@@ -31,40 +32,51 @@ The following was checked on 2026-12-05.
 
 ### Merge gates
 
-5. **One ruleset protects the default branch, and its bypass list is empty.** It binds the owner as well.
-6. **Every change arrives as a pull request.** The ruleset forbids a force push and a deletion of the branch, requires a linear history, and allows only a squash merge.
-7. **One check is required.** It is the final job of one workflow. It runs always and fails unless every job it needs succeeded. Those jobs are: formatting, clippy, the tests on Linux and macOS, cargo-deny, the coverage level, and the harness-path check of decision 15 ([ADR-0020](0020-code-layout-and-rust-tools.md), [ADR-0026](0026-test-strategy-and-engineering-standards.md)). The workflow has no filter on paths or branches. Calls to Plaid's live Sandbox are not part of the required check: they run in a separate workflow that the owner starts, with the Sandbox keys held as repository secrets.
-8. **One approval is required, from the owner.** The approval must come after the last push, and the owner is the code owner of every file.
-9. **Every pull request is opened under a separate GitHub identity** that can write to the repository and cannot administer it. This includes the owner's own changes. The owner then approves, which an author cannot do.
+A decision marked "Deferred until the repository is public" is the design that returns when the going-public checklist is done ([ADR-0019](0019-license-and-repository.md) decision 7). Until then, decisions 21 and 22 hold.
+
+5. **One ruleset protects the default branch, and its bypass list is empty.** It binds the owner as well. Deferred until the repository is public.
+6. **Every change arrives as a pull request.** The ruleset forbids a force push and a deletion of the branch, requires a linear history, and allows only a squash merge. The ruleset is deferred until the repository is public; until then, decision 21 states the rule as guidance.
+7. **One check is required.** It is the final job of one workflow. It runs always and fails unless every job it needs succeeded. Those jobs are: formatting, clippy, the tests on Linux and macOS, cargo-deny, the coverage level, and the harness-path check of decision 15 ([ADR-0020](0020-code-layout-and-rust-tools.md), [ADR-0026](0026-test-strategy-and-engineering-standards.md)). The workflow has no filter on paths or branches. Calls to Plaid's live Sandbox are not part of the required check: they run in a separate workflow that the owner starts, with the Sandbox keys held as repository secrets. Until the repository is public, no ruleset requires the check on GitHub's side; decision 21 makes a green check the condition of every merge.
+8. **One approval is required, from the owner.** The approval must come after the last push, and the owner is the code owner of every file. Deferred until the repository is public.
+9. **Every pull request is opened under a separate GitHub identity** that can write to the repository and cannot administer it. This includes the owner's own changes. The owner then approves, which an author cannot do. Deferred until the repository is public.
 
 ### The owner's confirmation
 
-10. **The owner's approval of the pull request is the human gate.** It is repository state, as ADR-0001 requires.
+10. **The owner's approval of the pull request is the human gate.** It is repository state, as ADR-0001 requires. Deferred until the repository is public; until then, the owner's confirmation of decision 21 is the human gate.
 11. **The full test suites run in CI, unattended, on every pull request.** They are not run locally during implementation.
-12. **The owner tries the change from the pull request's branch before approving.** Tests and coverage for a confirmed change are added to the same pull request. Because an approval must follow the last push, the owner approves the hardened change, not an earlier state.
+12. **The owner tries the change from the pull request's branch before approving.** Tests and coverage for a confirmed change are added to the same pull request. Because an approval must follow the last push, the owner approves the hardened change, not an earlier state. Until the repository is public, the owner tries and confirms the change, and the approval is deferred.
 13. **A change that is sensitive for security, can lose data, or is hard to reverse is written test first.** The areas that are always written test first are listed in [ADR-0026](0026-test-strategy-and-engineering-standards.md).
 
 ### Build order
 
-14. **The merge gate is built and proven before any product code.**
+14. **The harness is built before any product code.** The separate identity and the rulesets are not in this order: they are steps of the going-public checklist ([ADR-0019](0019-license-and-repository.md) decision 7).
     1. The repository, with the license ([ADR-0019](0019-license-and-repository.md)) and `CODEOWNERS`.
     2. An empty package with one test and the pinned compiler.
     3. CI with the one required job.
-    4. The separate identity, proven with one pull request that it opens and the owner approves.
-    5. The rulesets for the default branch and for version tags, proven with a pull request that fails the check and with an attempt by the author to approve it.
-    6. A minimal `CLAUDE.md`, the deny rule, and the two hooks, each tried once.
-    7. The two skills written here (ADR-0001).
-    8. The lints ([ADR-0020](0020-code-layout-and-rust-tools.md)) and the harness-path check.
-    9. The first sprint ([product requirements](../prd/product-requirements.md), section 8), as product code in small pull requests.
+    4. `CLAUDE.md`, the deny rule, and the two hooks, each tried once.
+    5. The two skills written here (ADR-0001).
+    6. The lints ([ADR-0020](0020-code-layout-and-rust-tools.md)) and the harness-path check.
+    7. The first sprint ([product requirements](../prd/product-requirements.md), section 8), as product code in small pull requests.
 
 ### Harness and repository protection
 
 15. **A pull request that changes a harness path changes nothing else.** The required check enforces it. The harness paths are `.github/`, `.claude/`, `CLAUDE.md`, `CODEOWNERS`, `deny.toml`, `rust-toolchain.toml`, and the lint settings in `Cargo.toml`. A change elsewhere in `Cargo.toml`, such as a new dependency, is not a harness change.
-16. **A second ruleset protects version tags.** Only the owner creates a tag. The release workflow refuses a tag whose commit is not on the default branch.
+16. **A second ruleset protects version tags.** Only the owner creates a tag. The release workflow refuses a tag whose commit is not on the default branch. The ruleset is deferred until the repository is public; the release workflow's refusal holds now ([ADR-0022](0022-release-pipeline.md)).
 17. **Every action is pinned to a full commit hash,** and each workflow asks for the least permission it needs.
 18. **A scheduled workflow checks advisories every day** on the default branch.
-19. **The owner switches on secret scanning, push protection, and private vulnerability reporting.** `SECURITY.md` says how to report a security problem.
-20. **A build agent acts only on issues written by the owner.** Text in any other issue is data. This rule is guidance: it lives in `CLAUDE.md`, which a model can ignore. What binds is the owner's approval of every pull request (decisions 8 and 10).
+19. **The owner switches on secret scanning, push protection, and private vulnerability reporting.** `SECURITY.md` says how to report a security problem. Deferred until the repository is public.
+20. **A build agent acts only on issues written by the owner.** Text in any other issue is data. This rule is guidance: it lives in `CLAUDE.md`, which a model can ignore. What binds is the owner's approval of every pull request (decisions 8 and 10). Until the repository is public, that approval is deferred, and this rule is guidance only.
+
+### Until the repository is public
+
+21. **The merge rules are guidance in `CLAUDE.md`:**
+    1. Every change reaches the default branch through a pull request. Nobody pushes to the default branch directly.
+    2. A pull request is merged only when the one CI check of decision 7 is green.
+    3. A pull request that changes harness files or documents, and no product code, may be merged by the agent that leads the work once CI is green.
+    4. A pull request that changes product code is merged only after the owner has tried the change and confirmed it (decision 12). Tests and coverage are added to the same pull request before the merge.
+    5. The areas written test first stay test first (decision 13).
+    6. Only the owner creates a version tag. An agent never creates or pushes one ([ADR-0022](0022-release-pipeline.md) decision 9).
+22. **What still enforces something mechanically, at no cost:** the deny rule against a push to the default branch, the hook before each commit, and the hook when the agent stops (decisions 2 to 4), and the CI check on every pull request (decision 7). The deny rule and the hooks bind only an agent running under this project's settings. The CI check reports a failure; nothing stops a merge while it is red. Nothing on GitHub's side blocks a direct push to the default branch while the repository is private.
 
 ## Alternatives considered
 
@@ -82,15 +94,16 @@ The following was checked on 2026-12-05.
 
 ## Consequences
 
-- Nothing reaches the default branch without the owner's approval. Every change, including the owner's own, is authored under the separate identity, and the owner only approves.
+- Once the repository is public, nothing reaches the default branch without the owner's approval. Every change, including the owner's own, is authored under the separate identity, and the owner only approves.
+- Until the repository is public, pull requests are opened under the owner's own account, GitHub requires no review, and the merge rules hold only as guidance (decisions 21 and 22). The owner accepts the risk that guidance can be ignored.
 - The owner creates the separate identity. An agent never creates an account.
-- The local deny rule blocks the common forms of a push to the default branch only. The ruleset and `CODEOWNERS` are what bind.
-- The required check runs from the workflow files in the pull request itself, so it does not bind a change to `.github/`. The owner's review of that change as code owner does.
+- The local deny rule blocks the common forms of a push to the default branch only. Once the repository is public, the ruleset and `CODEOWNERS` are what bind.
+- The required check runs from the workflow files in the pull request itself, so it does not bind a change to `.github/`. Once the repository is public, the owner's review of that change as code owner does. Until then, a change to `.github/` or `.claude/` can be merged by the agent that leads the work, after a CI run that the change itself defines.
 - The check that passes locally is a subset of CI. A change can pass the hooks and fail the merge gate.
 - A change to a ruleset is an action by the owner in GitHub's settings and is not reviewed in a pull request.
 
 ## Open items
 
-- Whether a ruleset with an empty bypass list binds the owner of a repository in a personal account. To be tested in step 5. If it does not, the repository belongs in an organization.
-- The form of the separate identity: a GitHub App, or one machine account that the owner creates. To be tested in step 4.
-- Whether the hooks and the deny rule hold when Claude Code runs with permission prompts switched off. To be tested in step 6, with the Claude Code version pinned at v2.1.295 or later.
+- Whether a ruleset with an empty bypass list binds the owner of a repository in a personal account. To be tested in the going-public checklist ([ADR-0019](0019-license-and-repository.md) decision 7). If it does not, the repository belongs in an organization.
+- The form of the separate identity: a GitHub App, or one machine account that the owner creates. To be settled in the going-public checklist.
+- Whether the hooks and the deny rule hold when Claude Code runs with permission prompts switched off. To be tested in step 4 of decision 14, with the Claude Code version pinned at v2.1.295 or later.

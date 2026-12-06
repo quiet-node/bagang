@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Report a vulnerability privately through GitHub's private vulnerability reporting on this repository. Never report a vulnerability in a public issue, a pull request, or a discussion.
+The repository is private until the project is ready to be open sourced ([ADR-0019](docs/decisions/0019-license-and-repository.md)). GitHub's private vulnerability reporting is switched on when the repository is made public. From then on, report a vulnerability privately through it. Never report a vulnerability in a public issue, a pull request, or a discussion.
 
 Include:
 

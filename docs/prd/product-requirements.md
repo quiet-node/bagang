@@ -3,6 +3,7 @@
 - **Status:** Draft, in progress
 - **Last updated:** 2026-12-06
 - **Amended:** 2026-12-06, trust boundary, operations and owner commands, money rules, detailed boundaries, metric methods, roadmap, work queue, removed connections, reconnecting a bank, restore order and what it keeps connected, and release builds ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](../decisions/0019-license-and-repository.md))
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
@@ -248,11 +249,11 @@ Decided so far:
 
 - **Data folder and upgrades:** the data lives in a folder named `bagang` inside the system's standard folder for application data, open only to the owner's account and never in a synced or network folder. `BAGANG_DATA_DIR` moves it. Only a build made and marked by the release workflow may use the default folder and the default port; every other build, including one compiled locally with the release profile, refuses both. Backups are checked before they are kept, and restore is an owner command. The engine upgrades its database itself at startup, in one transaction, after making a backup, and refuses a database newer than it knows. See [ADR-0017](../decisions/0017-data-folder-backups-and-upgrades.md).
 
-- **License and repository:** AGPL-3.0, with the copyright held by the owner of the project, in a repository that is public from the first commit. No outside contribution is accepted until its terms are decided. See [ADR-0019](../decisions/0019-license-and-repository.md).
+- **License and repository:** AGPL-3.0, with the copyright held by the owner of the project, in a repository that is private until the project is ready to be open sourced. A checklist is followed to make it public. No outside contribution is accepted until its terms are decided. See [ADR-0019](../decisions/0019-license-and-repository.md).
 
 - **Code layout and tools:** one Rust package with modules. `cargo test`, cargo-llvm-cov, cargo-deny, clippy with warnings as errors, a formatting check, no unsafe code, a pinned compiler, and a committed lock file. An `allow` attribute and an ignored test each need a written reason. See [ADR-0020](../decisions/0020-code-layout-and-rust-tools.md).
 
-- **Gates:** fast local hooks for feedback, and one ruleset on the default branch as the binding gate: one required check and one approval from the owner after the last push. Every change, the owner's included, is authored under a separate GitHub identity and approved by the owner. A pull request that changes a harness path changes nothing else. A second ruleset lets only the owner create a version tag. The full test suites run in CI. See [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
+- **Gates:** fast local hooks for feedback, and the full test suites in one CI check on every pull request. Until the repository is public, the merge rules are guidance in `CLAUDE.md`: every change arrives as a pull request, a pull request merges only when the check is green, and a change to product code merges only after the owner has tried it and confirmed it. Nothing on GitHub's side enforces these rules until then. A pull request that changes a harness path changes nothing else. Once the repository is public, one ruleset on the default branch becomes the binding gate, with one required check and one approval from the owner after the last push; every change is authored under a separate GitHub identity; and a second ruleset lets only the owner create a version tag. See [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
 
 - **Release pipeline:** prebuilt programs for Apple Silicon Macs and for Linux, attached to a GitHub release with checksums and attestations, and a formula in the project's own Homebrew tap. The release workflow refuses a tag whose commit is not on the default branch. See [ADR-0022](../decisions/0022-release-pipeline.md).
 
@@ -270,7 +271,7 @@ Open items are listed in each decision record.
 
 ### Before product code
 
-The harness is built first, in this order: an empty package, CI, the separate identity for agents, the rulesets, `CLAUDE.md` and the hooks, the two skills written in the project (Rust standards and money correctness), and the lints and the harness-path check. Other skills are added one at a time, when a recorded failure shows the need. See [ADR-0001](../decisions/0001-agent-harness.md) and [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
+The harness is built first, in this order: an empty package, CI, `CLAUDE.md` with the deny rule and the two hooks, the two skills written in the project (Rust standards and money correctness), and the lints and the harness-path check. Other skills are added one at a time, when a recorded failure shows the need. The separate identity for agents and the rulesets are steps of the checklist for making the repository public ([ADR-0019](../decisions/0019-license-and-repository.md)). See [ADR-0001](../decisions/0001-agent-harness.md) and [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
 
 ### First sprint
 
