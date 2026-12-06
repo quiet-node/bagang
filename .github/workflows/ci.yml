@@ -72,7 +72,26 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: cargo test --locked
+      # No lint asks for a reason on an ignored documentation test, so CI refuses any test that the run reports as ignored with no reason (ADR-0026 decision 20). A test ignored with a reason ends its line with `... ignored, <reason>`; a test ignored with none, such as a documentation test fenced `ignore`, ends it with `... ignored`. The step fails correctly with or without `set -e` and `pipefail`.
+      - name: Run the tests and refuse a test ignored with no reason
+        shell: bash
+        run: |
+          log="$(mktemp)"
+          rc=0
+          cargo test --locked -- --color never > "$log" 2>&1 || rc=$?
+          cat "$log"
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          found=0
+          grep -E '\.\.\. ignored$' "$log" || found=$?
+          if [ "$found" -eq 0 ]; then
+            echo "::error::The test run reports a test as ignored with no reason. Give an ignored test a reason, and fence a documentation test no_run or text instead of ignore (ADR-0026 decision 20)."
+            exit 1
+          elif [ "$found" -ne 1 ]; then
+            echo "::error::The test output could not be read."
+            exit 2
+          fi
 
   deny:
     name: cargo-deny
@@ -120,11 +139,63 @@ jobs:
           tool: cargo-llvm-cov@0.9.3
       - run: cargo llvm-cov --locked --fail-under-lines 85
 
+  # A pull request that changes a harness path changes nothing else (ADR-0021 decision 15). The check compares the merge base of two commits with the second: on a pull request, its base and head; on a push to the default branch, the commit before the push and the commit pushed; on a manual run, the default branch and the commit run, or the commit's parent when the run is on the default branch itself. On a pull request the step that classifies the change runs harness_paths.py as the base commit has it, or as the head has it when the base has none; the step that tests the check runs test_harness_paths.py as the head has it. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped.
+  harness-paths:
+    name: harness paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test the harness-path check
+        run: python3 .github/scripts/test_harness_paths.py
+      - name: Check that a harness change stands alone
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request)
+              base="$PR_BASE"
+              head="$PR_HEAD"
+              ;;
+            push)
+              base="$PUSH_BEFORE"
+              head="$SHA"
+              ;;
+            workflow_dispatch)
+              head="$SHA"
+              base="$(git merge-base origin/main "$head")"
+              if [ "$base" = "$head" ]; then
+                base="$(git rev-parse "$head^")"
+              fi
+              ;;
+            *)
+              echo "::error::No base commit is defined for the event $EVENT."
+              exit 2
+              ;;
+          esac
+          script=.github/scripts/harness_paths.py
+          if [ "$EVENT" = pull_request ] && git cat-file -e "$base:$script" 2>/dev/null; then
+            echo "Running $script as the base commit $base has it."
+            copy="$(mktemp)"
+            git show "$base:$script" > "$copy"
+            script="$copy"
+          else
+            echo "Running $script as the head commit has it."
+          fi
+          python3 "$script" "$base" "$head"
+
   # The one check the merge rules require. No ruleset requires it on GitHub's side while the repository is private (ADR-0021 decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
   required:
     name: required
     if: always()
-    needs: [fmt, clippy, test, deny, coverage]
+    needs: [fmt, clippy, test, deny, coverage, harness-paths]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
