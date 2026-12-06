@@ -194,7 +194,8 @@ cargo check --all-targets --locked >/dev/null 2>&1 && code=0 || code=1
 check "same state, after the hook passed: cargo check in the working tree still fails" 1 stderr ""
 for c in 'git add -A && git commit -m x' 'git add . ; git commit -m x' "git add -A${nl}git commit -m x" 'cargo fmt && git add -A && git commit -m x' "printf 'broken(' > src/lib.rs && git commit -am x" "cd \"$crate\" && git add -A && git commit -m x" 'true; git commit -m x' 'X=1 git commit -m x'; do
   run commit-checks.sh "$(pre "$c")"
-  check "same state: ${c//$nl/<newline>} is blocked" 2 stderr "$runs_before"
+  label=${c//$nl/<newline>}
+  check "same state: ${label//$crate/<crate>} is blocked" 2 stderr "$runs_before"
 done
 run commit-checks.sh "$(pre "bash <<'EOF'${nl}git add -A${nl}git commit -m x${nl}EOF")"
 check "same state: a commit inside a here-document that bash runs is blocked" 2 stderr "only inside a quoted string"
