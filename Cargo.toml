@@ -20,6 +20,9 @@ cast_sign_loss = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 
+[profile.dev]
+panic = "abort"
+
 [profile.release]
 overflow-checks = true
 panic = "abort"
