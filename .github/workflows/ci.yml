@@ -86,14 +86,6 @@ jobs:
           persist-credentials: false
       - name: Install the pinned compiler
         run: rustup toolchain install
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ github.job }}-
       - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-deny@0.22.3
@@ -142,7 +134,6 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           case "$EVENT" in
             pull_request)
@@ -155,7 +146,7 @@ jobs:
               ;;
             workflow_dispatch)
               head="$SHA"
-              base="$(git merge-base "origin/$DEFAULT_BRANCH" "$head")"
+              base="$(git merge-base origin/main "$head")"
               if [ "$base" = "$head" ]; then
                 base="$(git rev-parse "$head^")"
               fi
