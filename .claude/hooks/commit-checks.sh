@@ -7,6 +7,8 @@
 input=$(cat)
 # Bash 5.2 replaces an & in the replacement of ${var//pattern/replacement} with the match unless this is off. Older versions lack the option.
 shopt -u patsub_replacement 2>/dev/null
+# String operations work byte by byte: under a multibyte locale, bash 3.2 counts characters from the start of the string at every step.
+export LC_ALL=C
 
 if ! command -v jq >/dev/null 2>&1; then
   case "$input" in
