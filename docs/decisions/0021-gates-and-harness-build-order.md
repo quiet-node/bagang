@@ -13,7 +13,7 @@
 - **Amended:** 2026-12-06, a push that only brings the branch up to date keeps the clean round (decision 21, rule 7; [ADR-0027](0027-pull-request-review.md) decision 7)
 - **Amended:** 2026-12-06, rule 7 of decision 21 stays in force once the repository is public, stated where decision 21 opens
 - **Amended:** 2026-12-06, squash merge pinned to the head commit, on a branch current with the default branch (decision 21, rules 8 and 9)
-- **Amended:** 2026-12-06, the scope of the commit hook: the plain forms of a commit only, and a refusal of any command it cannot place (decision 3)
+- **Amended:** 2026-12-06, the scope of the commit hook: `git commit` in its plain forms, checked on the tree that commit will store, and a refusal of a commit it cannot place or whose tree it cannot build (decision 3)
 
 ## Context
 
@@ -37,7 +37,7 @@ The following was checked on 2026-12-05.
 
 1. **Local gates give fast feedback and are not the binding layer.** They run in seconds.
 2. **One deny rule** in `.claude/settings.json` refuses a push to the default branch.
-3. **A hook before each commit** runs `cargo fmt --check` and `cargo check`, and blocks the commit when either fails or when the hook itself fails. It is a Claude Code hook that runs before each Bash command (a `PreToolUse` hook), not a git hook. The hook script inspects the command itself, because the hook's match filter is only a hint. It covers the plain forms of a commit (`git commit`, `git -C <dir> commit`, and `cd <dir> && git commit`) and refuses any command that commits in a way it cannot place. Like the deny rule, which stops only the common forms of a push, it guards against an honest mistake, not against a command written to evade it; the CI check of decision 7 is the gate that binds.
+3. **A hook before each commit** runs `cargo fmt --check` and `cargo check`, and blocks the commit when either fails or when the hook itself fails. It is a Claude Code hook that runs before each Bash command (a `PreToolUse` hook), not a git hook. The hook script inspects the command itself, because the hook's match filter is only a hint. It checks `git commit` in its plain forms (`git commit`, `git -C <dir> commit`, and `cd <dir> && git commit`), by building the tree that commit will store and running the checks there. It refuses a commit it cannot place, and a commit whose tree it cannot build, such as one that names paths. Other commands that create a commit (merge, cherry-pick, revert, pull, am, and rebase) are not checked. Like the deny rule, which stops only the common forms of a push, it guards against an honest mistake, not against a command written to evade it; the CI check of decision 7 is the gate that binds.
 4. **A hook when the agent stops** runs clippy and the unit tests, and sends the agent back to work when either fails. It is guarded so that it does not repeat without end.
 
 ### Merge gates
