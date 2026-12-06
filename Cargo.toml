@@ -1,0 +1,25 @@
+[package]
+name = "bagang"
+version = "0.0.0"
+edition = "2024"
+description = "A budgeting engine built for AI agents: safe, private, and light."
+repository = "https://github.com/quiet-node/bagang"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+ignore_without_reason = "deny"
+float_arithmetic = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_precision_loss = "deny"
+cast_sign_loss = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
