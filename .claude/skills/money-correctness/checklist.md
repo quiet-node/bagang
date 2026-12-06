@@ -17,7 +17,7 @@ Walk this list before a commit and in a review. The checklist passes only when e
 - Can any client, agent, or owner path change any bank fact of ADR-0023 decision 4: "the account, the amount, the posted date, Plaid's authorized date when present, and the description as received" (ADR-0003 decision 3)?
 - Does a preview roll back and leave no journal entry (ADR-0025 decision 14)?
 - Does undo follow ADR-0003 decisions 5 and 8 and ADR-0025 decisions 17 to 22?
-- Were the required tests in SKILL.md written before the code (ADR-0026 decisions 13 and 26)?
+- Where ADR-0026 decision 13 makes the change test first, was every test of the change written before its code (ADR-0026 decision 26)?
 
 ## Helper searches
 

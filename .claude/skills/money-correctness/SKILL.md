@@ -50,9 +50,13 @@ The rules that keep every amount and total exact and every change recorded, each
 
 ### Required tests
 
+[ADR-0026](../../../docs/decisions/0026-test-strategy-and-engineering-standards.md) decisions 1 to 12 are the binding list of required tests: a change adds the ones for every area it touches. The ones that code under this skill falls under, in the record's words:
+
+- "Duplicate matching. A property test applies syncs, imports, removals by the provider, and exclusions of an import from several sources in every order. A transaction that a live source reports is counted exactly once, and two real purchases of the same amount stay two" (ADR-0026 decision 1)
 - "Amount parsing. A property test checks that decimal text becomes the exact count of cents with no floating point, and that an amount with more than two decimal places is refused" (ADR-0026 decision 4)
 - "Journal. A property test checks that every change has its journal entry, written in the same transaction as the change." (ADR-0026 decision 3)
 - "Undo. A property test applies a batch and then undoes it, and the state equals the state before the batch" (ADR-0026 decision 2)
+- "Repeated writes. A test calls each write twice. The second call changes nothing more and answers as its repeat rule says" (ADR-0026 decision 10)
 - "A wrong mapping for one source flips every amount from it, so each mapping is covered by tests" (ADR-0023, Consequences)
 
 ## Common Rationalizations
@@ -81,6 +85,6 @@ The rules that keep every amount and total exact and every change recorded, each
 
 ## Verification
 
-- The tests under Required tests that the change touches exist and pass with `cargo test --locked <filter>`. "Its tests are written before its code and are in the pull request when the owner tries the change." ([ADR-0026](../../../docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 26)
+- The tests that ADR-0026 decisions 1 to 12 require for every area the change touches, including those quoted under Required tests, exist and pass with `cargo test --locked <filter>`. "Its tests are written before its code and are in the pull request when the owner tries the change." ([ADR-0026](../../../docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 26)
 - The light gate of `CLAUDE.md` passes: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`.
 - Every question in [checklist.md](checklist.md) is answered by reading the changed code. Its searches only point at code to read: an empty result proves nothing.
