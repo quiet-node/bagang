@@ -113,7 +113,7 @@ opt="(-C$ws+$arg|-c$ws+$arg|--(git-dir|work-tree|namespace|exec-path)$ws+$arg|--
 commit_re="(^|[^[:alnum:]_.-])git($ws+$opt)*$ws+commit([[:space:];&|)\`]|$)"
 if ! [[ "$s" =~ $commit_re ]]; then
   flat=${cmd//\\$nl/ }
-  flat=${flat//[\"\']/}
+  flat=$(printf '%s' "$flat" | tr -d "\"'")
   if [[ "$flat" =~ $commit_re ]]; then
     block "the command names a git commit only inside a quoted string, so the hook cannot tell where it runs. $plain Text that only mentions a commit goes in a file, for example with \`--body-file\`."
   fi
@@ -277,9 +277,10 @@ export CARGO_TARGET_DIR=$root/target/commit-checks
 
 # Paths in the output name the repository, not the temporary folder.
 fail() {
+  last=$(printf '%s\n' "$3" | tail -n 20)
   block "\`$1\` failed on the tree the commit stores, in $root. $2
 Last lines of its output:
-$(printf '%s\n' "${3//"$tree"/$root}" | tail -n 20)"
+${last//"$tree"/$root}"
 }
 
 if ! out=$(cargo fmt --check 2>&1); then

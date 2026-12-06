@@ -332,6 +332,17 @@ check "clean crate: an escaped space in a message passes" 0 stderr ""
 run commit-checks.sh "$(pre "git commit -m x # don't")"
 check "clean crate: an apostrophe in a comment passes" 0 stderr ""
 
+echo "-- cost"
+quoted=$(i=0; while [ "$i" -lt 1000 ]; do printf '  "key%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
+TIMEFORMAT=%R
+{ time run commit-checks.sh "$(pre "cat > fixture.json <<'EOF'${nl}{${nl}${quoted}${nl}}${nl}EOF")"; } 2>"$work/time"
+check "clean crate: a 30 KB here-document full of double quotes is not a commit" 0 stderr ""
+secs=$(cat "$work/time")
+out=
+err="took $secs seconds"
+awk -v s="$secs" 'BEGIN { exit !(s <= 2) }' && code=0 || code=1
+check "same command: the hook takes 2 seconds or less" 0 stderr "took"
+
 run commit-checks.sh 'not json'
 check "input that is not JSON: the hook fails, so onFailure blocks" 1 stderr "parse error"
 
@@ -359,6 +370,12 @@ case "$out" in *'"decision"'*) echo "FAIL  stop_hook_active true still blocks" &
 printf '// changed\n' >>src/lib.rs
 run stop-checks.sh "$(stop false)"
 check "change to lib.rs: every test runs" 0 stdout "\`cargo test --locked\` failed"
+
+make_crate b-fails
+mkdir .cargo
+printf '[build]\n' >.cargo/config.toml
+run stop-checks.sh "$(stop false)"
+check "change under .cargo: every test runs" 0 stdout "\`cargo test --locked\` failed"
 
 make_crate b-passes
 printf 'pub fn two() -> u8 {\n    let unused = 3;\n    2\n}\n' >>src/a.rs
