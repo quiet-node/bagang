@@ -7,6 +7,8 @@
 - **Amended:** 2026-12-06, property tests use proptest, and its saved failing cases are committed
 - **Amended:** 2026-12-06, decision 12 points to where a test gets its folder and its port ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 18)
 - **Amended:** 2026-12-06, the open item on CI minutes closed by decision 27: CI stops when the monthly allowance is spent, and a local record stands in for the green check until CI runs again, only for a pull request that changes no product code, only on a head commit where GitHub refused every CI run, with every recorded command exiting 0 and a link to the refused run; CI runs on every pull request and on every push to the default branch; the local run covers every job but `required`, with the pinned tool versions; if the run on the default branch is red when CI runs again, the next merge is the pull request that makes it green; decision 25 item 4 accepts that stand-in for a pull request that changes no product code, and item 6 runs a review with no product code once CI is green or its recorded stand-in exists
+- **Amended:** 2026-12-06, the open item on the Linux and macOS minutes of one full CI run closed by decision 28, measured by ticket #8
+- **Amended:** 2026-12-06, CI refuses a documentation test that rustdoc reports as ignored (decision 20, ticket #8)
 
 ## Context
 
@@ -45,7 +47,7 @@ A property test states a rule that must always hold and checks it against many g
 17. **A panic ends the process** with a non-zero code, and the service manager restarts it ([ADR-0015](0015-packaging-and-running.md)). A server never runs on after a panic.
 18. **Every error carries a stable code** that the response envelope returns ([ADR-0025](0025-operation-contract.md)).
 19. **No log line holds a key, a token, bank text, or a category name written by an agent.** A transaction is named by its identifier.
-20. **An `allow` attribute and an ignored test each need a written reason.** Built-in lints enforce it.
+20. **An `allow` attribute and an ignored test each need a written reason.** Built-in lints enforce it. No lint checks an ignored documentation test, so CI refuses a documentation test that rustdoc reports as ignored; use `no_run` or `text`.
 21. **Dependencies carry a license on the allowed list of [ADR-0020](0020-code-layout-and-rust-tools.md) decision 4.** cargo-deny enforces it from `deny.toml`, a harness path.
 
 ### CI machines
@@ -71,6 +73,7 @@ A property test states a rule that must always hold and checks it against many g
 ### CI allowance
 
 27. **CI stops for the month when the included allowance is spent, and nothing is charged.** The account has a payment method, and its Actions budget is $0 with usage blocked, so CI stops once the monthly $12 of included usage is spent. CI runs on every pull request and on every push to the default branch, so the merged state is checked, and a cache saved on the default branch is restored by later pull requests. While GitHub blocks CI for the month, the agent that leads the work runs the `run:` commands of every job of `.github/workflows/ci.yml` except `required` (that job only combines the other results inside GitHub Actions), with the tool versions that `ci.yml` pins, locally on the head commit, on its own machine, and records the commands and their results in a pull request comment that names the full commit hash. That record stands in for the green check until CI runs again, only for a pull request that changes no product code ([ADR-0021](0021-gates-and-harness-build-order.md) decision 21). The record stands in only on a head commit where GitHub refused every CI run, so no CI job started; a CI run on that head whose jobs started and failed is never overridden, every recorded command must exit 0, and the comment links the run that GitHub refused. A pull request that changes product code waits until CI runs again, because a local run covers one operating system and decision 25 requires Linux and macOS. The review of [ADR-0027](0027-pull-request-review.md) is unchanged. When CI runs again, the agent that leads the work starts a run on the default branch with `gh workflow run ci.yml --ref main` before any other merge, and that run must be green; if that run is red, the next merge is the pull request that makes it green.
+28. **One full CI run uses 7 Linux minutes and 1 macOS minute, about $0.10.** Measured on 2026-12-06 from run [47638152053](https://github.com/quiet-node/bagang/actions/runs/47638152053) on commit `fd7025bc1534cd3f9be7109d7652dafac71be1a8` of ticket #8, a pull request run that restored the caches of clippy, the tests, and coverage from the default branch. The seven Linux jobs took 114 seconds in all: formatting 17, clippy 21, tests 18, cargo-deny 20, coverage 24, harness paths 11, and required 3. The macOS tests took 20 seconds. GitHub rounds the time of each job up to the whole minute, so each job counts as 1 minute. At the rates checked on 2026-12-06 ($0.006 a minute for Linux 2-core and $0.062 a minute for macOS), a run costs $0.042 on Linux and $0.062 on macOS, so the monthly $12 covers about 115 runs. Each merged pull request takes at least two: its own run and the run on the push to the default branch. The package has no dependencies yet, so these figures are a floor: the build and test jobs will take longer once dependencies and product code arrive.
 
 ## Alternatives considered
 
@@ -79,7 +82,7 @@ A property test states a rule that must always hold and checks it against many g
 - **An agent decides which change is delicate.** The agent that writes the change would also decide how strictly it is tested. A fixed list does not depend on that judgment.
 - **Catching a panic and running on.** A panic on the writer thread would leave a server that answers and cannot save.
 - **The live Sandbox in the required check.** It needs keys held as repository secrets on every pull request, and a failure at Plaid would block merges.
-- **A custom check for weakened gates.** Built-in lints cover an `allow` attribute and an ignored test with no code of the project's own.
+- **A custom check for weakened gates.** Built-in lints cover an `allow` attribute and an ignored test with no code of the project's own, and rustdoc's own report covers an ignored documentation test.
 
 ## Consequences
 
@@ -90,4 +93,4 @@ A property test states a rule that must always hold and checks it against many g
 
 ## Open items
 
-- The Linux and macOS minutes of one full CI run. Ticket #8 measures them and records them here (decision 27).
+- None.
