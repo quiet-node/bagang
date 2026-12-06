@@ -1,0 +1,97 @@
+# ADR-0025: Operation contract
+
+- **Status:** Accepted
+- **Date:** 2026-12-06
+
+## Context
+
+Agents reach the engine in two ways that expose the same operations: the command-line tool and MCP ([product requirements](../prd/product-requirements.md), section 5). The owner reaches it through owner commands on a Unix socket ([ADR-0010](0010-process-architecture.md)). The rules on each operation come from several records: the kinds of key ([ADR-0005](0005-agent-keys.md)), undo ([ADR-0003](0003-change-journal-and-undo.md)), classification ([ADR-0004](0004-rule-based-classification.md)), bank text ([ADR-0008](0008-untrusted-bank-text.md)), and approval of category changes ([ADR-0009](0009-owner-approval-for-category-changes.md)).
+
+Without one list, each interface would carry its own copy of those rules, and a rule could be enforced on one path and missed on the other. No list had a page limit, so the first import could fill an agent's context. Preview was promised for every change and was never defined. A client on the MCP revision dated 2026-07-28 sends a request again after a broken stream ([ADR-0012](0012-mcp-library.md)), so every agent write must be safe to repeat.
+
+This record lists every operation once and sets the rules that hold for all of them.
+
+## Decision
+
+### Operations and keys
+
+1. **Ten agent operations, each with the kinds of key that may use it.**
+
+   | Operation | What it does | Read-only key | Sorter key | Full key |
+   |---|---|---|---|---|
+   | Overview | For a period: spending per category, income, transfers (total and count), pending (total and count), and uncategorized (total and count). | Yes | No | Yes |
+   | Find transactions | Search and list transactions. | Yes | No | Yes |
+   | Work queue | Transactions that have no category, are not marked as a duplicate, and have at least one live link ([ADR-0023](0023-data-model-and-money-rules.md) decision 29). | Yes | Yes | Yes |
+   | Categories and rules | Lists categories and rules, explains a transaction's category, and shows the state of category requests. | Yes | Lists only; cannot explain a transaction's category | Yes |
+   | History | The change journal, filterable by time and by agent. | Yes | No | Yes |
+   | Accounts and sync status | Each account with its last successful update and any connection error, whether the first import is still running, and the time of the last backup and whether it failed. | Yes | No | Yes |
+   | Classify | Assigns categories to transactions in the work queue. | No | Spending and income categories only | Yes |
+   | Correct | Changes the category of a transaction that already has one, or the category of a rule. It never changes the category list. | No | No | Yes |
+   | Edit categories | Requests to create, rename, or merge a category, or to change its kind. | No | No | Yes |
+   | Undo | Reverses one batch made by an agent change operation. | No | No | Yes |
+
+2. **No key of any kind approves a category request.** An approval reaches the engine in two ways only: the client's own dialog, where the client supports MCP elicitation, or an owner command ([ADR-0009](0009-owner-approval-for-category-changes.md)).
+3. **Owner commands travel on the Unix socket only and need no key.** They are: status; create, list, and remove keys; connect a bank, repair a connection, and remove a connection; list, create, and close accounts; import a bank file; exclude an import; mark a duplicate; list, approve, and decline category requests; back up; restore; and undo of an owner batch where its record allows it. The HTTP listener does not offer them.
+4. **Totals use the counted set.** Every total counts only transactions that are posted, are not marked as a duplicate, and have at least one live link to a source, as [ADR-0023](0023-data-model-and-money-rules.md) decision 5 defines a live link. The overview's pending line is the one exception: it totals and counts the pending transactions that are not marked as a duplicate and have at least one live link ([ADR-0023](0023-data-model-and-money-rules.md) decision 29). An amount is an `i64` count of cents, and positive means money left the account.
+
+### One function per operation
+
+5. **Each operation is one function in the engine, and the authorization check lives inside it.** The function receives the caller, an agent key of a given kind or the owner, and refuses the call when the table above does not allow it. Nothing outside the function decides whether a caller may run it.
+6. **The command-line route and the MCP tool are thin adapters.** Each one reads the request, calls the function, and writes its answer. Neither holds a rule of its own. An owner command is an adapter of the same kind on the owner router.
+
+### Response envelope
+
+7. **Every answer is a success or an error.** A success carries `"ok": true` and the result in `data`. An error carries `"ok": false` and an `error` with three fields: `code`, `message`, and `hint`.
+8. **The code is stable.** It is a short word, such as `already_undone`, that does not change between versions, so an agent can act on it. The message states what went wrong. The hint states how to correct it.
+9. **Bank text appears only in one labeled field, `bank_text`.** It is the cleaned copy, cut at 200 characters ([ADR-0008](0008-untrusted-bank-text.md)). An error, a message, or a hint never contains bank text and names a transaction by its identifier.
+
+### Limits
+
+10. **Every list returns at most 50 items, with a cursor and a total.** The cursor names the place where the next page starts. The total is the number of items the whole list holds.
+11. **One classify call carries at most 50 transactions.**
+12. **A request is at most 1 MiB.** A larger request is refused before it reaches the operation.
+13. **A category request is waiting, approved, declined, or lapsed.** Decline in the client's dialog ends the request. Cancel, or no answer, leaves it waiting, and the owner can still approve or decline it by command. A request still waiting after 7 days lapses. The categories and rules operation shows the state.
+
+### Preview
+
+14. **Every agent change operation accepts a preview flag.** With the flag, the change runs inside a transaction that is rolled back. The answer shows what would change, in the same form as the real answer. Nothing is saved, no journal entry is written, no category request is held, and the owner is not asked. Owner commands do not take the flag.
+
+### Repeating a write
+
+15. **Every agent write is safe to repeat, each by its own rule.**
+    - **Classify** skips each transaction that already has a category and reports it. A rule asked for with a skipped transaction is skipped with it and reported, not refused.
+    - **Correct** states the category it expects to replace. It is refused when the current one differs.
+    - **Undo** names a batch. A batch that has already been undone is refused, with the identifier of the batch that undid it.
+    - **Edit categories** refuses a second identical request while one is waiting, and returns the identifier of the waiting request.
+16. **The time limit on a request is 30 seconds.** It bounds the engine's handling of one request. Waiting for an answer in a client's dialog is not bounded by it: the held request waits, up to its 7 days. A request whose time limit passes still runs to completion. The error says that the outcome is unknown and that sending the request again is safe.
+
+### Undo
+
+17. **Agent undo accepts only a batch made by an agent change operation:** classify, correct, or an earlier agent undo.
+18. **Undo names one batch by its identifier.** It never means "the last batch".
+19. **A batch made by a provider sync is never undone, by anyone.** Bank facts stay frozen.
+20. **A batch made on the owner channel, or the batch that applies an approved category change, is undone only by an owner command,** and only where the record for that command says it can. An approved category change is an owner batch whichever path approved it, the client's dialog or an owner command, because the approval is the owner's act ([ADR-0009](0009-owner-approval-for-category-changes.md) decision 5). Key creation, key removal, restore, and connecting, repairing, or removing a connection cannot be undone. A key created by mistake is removed by the owner.
+21. **An undo that would change the category list is a category change.** An agent key cannot perform it.
+22. **Undoing a batch that created a rule returns to the work queue every transaction whose current category was set by that rule.** Its cost follows the number of those transactions, not the size of the batch.
+
+### Explaining a category
+
+23. **Only a read-only or full key can ask why a transaction has its category.** A sorter key lists categories and rules and is refused an explanation, so its disclosure stays the work queue and the merchant text in rules ([ADR-0008](0008-untrusted-bank-text.md) decision 7). The explanation carries none of the transaction's own facts. It names the transaction by its identifier and returns its category, the rule that set it with the rule's merchant text in `bank_text` or the batch of the direct change that set it, and who set it and when. It never returns the transaction's bank text, amount, date, or account.
+
+## Alternatives considered
+
+- **A separate implementation for each interface.** Each would be short, but every rule would be written twice, and a rule fixed on one path could stay broken on the other. The command-line tool is the primary interface and MCP the second, so a gap would sit on whichever path was tested less.
+- **A general idempotency key.** The caller would send a key with each write, and the engine would store it with the result and replay the result on a repeat. That is more machinery than the four writes need, since each is already safe to repeat by its own rule.
+- **Cursors that are offsets.** A page that starts at item 51 skips or repeats items when a sync adds transactions between two pages. A cursor that names the last item returned does not.
+
+## Consequences
+
+- An authorization rule lives in one place, and a test can check the whole table ([ADR-0026](0026-test-strategy-and-engineering-standards.md)).
+- Adding an operation means one function, a row in the table, and two adapters.
+- An agent reads a long list in pages and can tell from the total how much remains.
+- A preview takes the write lock for the time of the change, like the change itself ([ADR-0011](0011-database-access.md)).
+- An agent that corrects a transaction must read its current category first.
+
+## Open items
+
+- The filters of the find transactions operation. They are decided in the find ticket.

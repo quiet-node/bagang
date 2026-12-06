@@ -1,0 +1,83 @@
+# ADR-0026: Test strategy and engineering standards
+
+- **Status:** Accepted
+- **Date:** 2026-12-06
+
+## Context
+
+The engine holds a person's financial history, and agents write its code. A defect in money handling, the journal, or authorization can lose data or let an agent do what its key forbids, and review alone does not catch such defects ([ADR-0021](0021-gates-and-harness-build-order.md)). The rules therefore have to be tests that fail and standards that a lint or the required check enforces.
+
+The lifecycle of a change is set in ADR-0021: the change is built first with fast checks, the owner tries it, and tests and coverage are then added to the same pull request. This record sets which tests are required, which areas are written test first, the standards for the code, the CI machines, the coverage level, and when a pull request is done.
+
+## Decision
+
+### Required tests
+
+A property test states a rule that must always hold and checks it against many generated inputs, not a few chosen examples.
+
+1. **Duplicate matching.** A property test applies syncs, imports, removals by the provider, and exclusions of an import from several sources in every order. A transaction that a live source reports is counted exactly once, and two real purchases of the same amount stay two ([ADR-0006](0006-duplicate-removal.md), [ADR-0023](0023-data-model-and-money-rules.md) decision 5).
+2. **Undo.** A property test applies a batch and then undoes it, and the state equals the state before the batch ([ADR-0003](0003-change-journal-and-undo.md)).
+3. **Journal.** A property test checks that every change has its journal entry, written in the same transaction as the change.
+4. **Amount parsing.** A property test checks that decimal text becomes the exact count of cents with no floating point, and that an amount with more than two decimal places is refused ([ADR-0023](0023-data-model-and-money-rules.md)).
+5. **Text cleaning.** A property test checks that no invisible or control character survives cleaning, that text handed to agents is at most 200 characters, and that the stored text is unchanged ([ADR-0008](0008-untrusted-bank-text.md)).
+6. **Authorization table.** One test holds a row for every operation and every kind of key, with the expected answer ([ADR-0025](0025-operation-contract.md)). It fails when an operation has no row.
+7. **Upgrades.** Each release adds a database made by that version, from test data only. A test upgrades the stored database of every released version to the current schema ([ADR-0017](0017-data-folder-backups-and-upgrades.md)).
+8. **Backup and restore.** A round trip backs up, changes the data, restores, and finds the data as it was at the backup.
+9. **SQL.** Every SQL statement runs in a test against the real schema ([ADR-0011](0011-database-access.md)).
+10. **Repeated writes.** A test calls each write twice. The second call changes nothing more and answers as its repeat rule says ([ADR-0025](0025-operation-contract.md)).
+11. **Plaid client.** It is tested on every pull request against recorded responses. Calls to the live Sandbox run in a separate workflow that the owner starts, and they are not part of the required check ([ADR-0013](0013-bank-client-and-connecting-a-bank.md)).
+12. **Tests never touch real data.** They use a temporary data folder and a port of their own.
+
+### Areas always written test first
+
+13. **These areas are written test first:** money; the journal and undo; keys and authorization; upgrades; backup and restore; import and duplicate matching; secrets. A change that touches one of them is written test first because of the list, not because of the agent's judgment. Any other change that is sensitive for security, can lose data, or is hard to reverse is also written test first ([ADR-0021](0021-gates-and-harness-build-order.md), decision 13).
+
+### Standards
+
+14. **SQL uses bound parameters only.** A value is never written into the text of a statement.
+15. **No `unwrap` or `expect` outside tests.** A lint refuses them.
+16. **Money goes through the one cents type.** It offers only checked arithmetic. The release profile keeps overflow checks on. Lints refuse floating-point arithmetic and lossy casts ([ADR-0023](0023-data-model-and-money-rules.md)).
+17. **A panic ends the process** with a non-zero code, and the service manager restarts it ([ADR-0015](0015-packaging-and-running.md)). A server never runs on after a panic.
+18. **Every error carries a stable code** that the response envelope returns ([ADR-0025](0025-operation-contract.md)).
+19. **No log line holds a key, a token, bank text, or a category name written by an agent.** A transaction is named by its identifier.
+20. **An `allow` attribute and an ignored test each need a written reason.** Built-in lints enforce it.
+21. **Dependencies carry a license on the allowed list of [ADR-0020](0020-code-layout-and-rust-tools.md) decision 4.** cargo-deny enforces it from `deny.toml`, a harness path.
+
+### CI machines
+
+22. **The required check runs on Linux and on macOS.** macOS runs the full-flush path that Linux does not have ([ADR-0011](0011-database-access.md)).
+23. **The Linux ARM build runs at release** ([ADR-0022](0022-release-pipeline.md)).
+
+### Coverage
+
+24. **Coverage is at least 85% of lines.** It is measured with cargo-llvm-cov ([ADR-0020](0020-code-layout-and-rust-tools.md)) and enforced by the required check in CI, not during implementation.
+
+### Definition of done for a pull request
+
+25. **A pull request is done when all of these hold:**
+    1. The implementation is complete, and the fast checks and the targeted tests for the new code pass.
+    2. The owner has tried the change from the pull request's branch and confirmed that it works.
+    3. The required tests for the areas it touches, and the coverage, are added to the same pull request.
+    4. The required check passes on Linux and macOS.
+    5. The owner approves after the last push ([ADR-0021](0021-gates-and-harness-build-order.md), decisions 10 to 12).
+26. **A test-first area is the exception.** Its tests are written before its code and are in the pull request when the owner tries the change.
+
+## Alternatives considered
+
+- **Branch coverage.** It needs a nightly compiler, and the compiler is pinned ([ADR-0020](0020-code-layout-and-rust-tools.md)).
+- **Every change written test first.** It spends test work on changes the owner may reject when trying them. Test first is kept for the areas where a defect loses data or breaks authorization.
+- **An agent decides which change is delicate.** The agent that writes the change would also decide how strictly it is tested. A fixed list does not depend on that judgment.
+- **Catching a panic and running on.** A panic on the writer thread would leave a server that answers and cannot save.
+- **The live Sandbox in the required check.** It needs keys held as repository secrets on every pull request, and a failure at Plaid would block merges.
+- **A custom check for weakened gates.** Built-in lints cover an `allow` attribute and an ignored test with no code of the project's own.
+
+## Consequences
+
+- The upgrade test grows by one stored database with each release.
+- Recorded Plaid responses can fall behind Plaid's real answers. The Sandbox workflow is how the owner finds out.
+- A pull request can fail the required check on coverage until its tests are added. That is expected before the owner tries the change.
+- The required check waits for both the Linux and the macOS machine.
+
+## Open items
+
+- None.

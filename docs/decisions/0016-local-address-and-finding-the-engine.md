@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-03
 - **Amended:** 2026-12-05, names of the key variable and the settings file settled ([ADR-0018](0018-product-name.md))
+- **Amended:** 2026-12-06, status needs no key, data folder override, port and sandbox consequences corrected ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 
 ## Context
 
@@ -46,12 +47,16 @@ The following was checked on 2026-12-05, for the names of the key variable and t
 8. **Each key is set in that agent's own settings.** It is not placed in the owner's shell profile, which every program started from a terminal reads.
 9. **The command-line tool has no option that takes a key, and no shared file holds one.**
 10. **A request without a key is refused with a clear error.** The command-line tool never falls back to the owner channel.
-11. **Owner-only commands need no key, and every other command does.** The owner makes a key for their own use, in the same way as for an agent.
+11. **Owner-only commands need no key, and every other command does.** `bagang status` is an owner command, so it needs no key ([ADR-0010](0010-process-architecture.md)). The owner makes a key for their own use, in the same way as for an agent.
 12. **The command-line tool connects to the server directly.** It never uses a proxy for this connection.
 
 ### Versions
 
 13. **The command-line tool and the server must be the same version.** Each request states the tool's version. When the two differ, the request is refused with an error that names both versions and the command that restarts the server. The same holds on the owner channel. Agents that connect through MCP do not use the tool and are not affected.
+
+### Data folder
+
+14. **One variable, `BAGANG_DATA_DIR`, moves the data folder for the server and for the command-line tool.** Both then read the port from `settings.json` in that folder ([ADR-0017](0017-data-folder-backups-and-upgrades.md)).
 
 ## Alternatives considered
 
@@ -66,19 +71,23 @@ The following was checked on 2026-12-05, for the names of the key variable and t
 - **The owner channel as the fallback when no key is given.** Any agent with a terminal would then receive the owner's power by leaving its key out.
 - **A warning when versions differ.** Enough for tools that promise compatibility between versions. The interface between the tool and the server is internal and promises none ([ADR-0010](0010-process-architecture.md)), so a mismatched request could write wrong data, and an agent can ignore a warning.
 - **Negotiating a common version, as Docker does.** It needs a compatibility promise and the code to keep it.
+- **`bagang status` as a command that needs a key.** Status reports the health of the server and its backups, which is owner information, and it must work before the first key is made.
 - **Encrypting the local connection so that the server proves its identity.** A certificate would have to be created, stored, and trusted on each machine, against a program that already runs on the owner's machine.
 
 ## Consequences
 
-- An agent whose commands run in a sandbox may be unable to reach the server until its settings allow the local address. The documentation gives the setting for each supported agent, and each supported agent is tested from start to finish.
+- An agent whose commands run in a sandbox may be unable to reach the server until its settings allow the local address. The documentation gives the setting where one exists, and each supported agent is tested from start to finish.
 - An agent that runs inside a container or a virtual machine cannot reach the server in version 1. Reaching it belongs to the remote interface.
-- The connection is plain HTTP on the loopback address, so nothing proves which program answers on port 12507. If the server is stopped, another program on the machine could take the port and receive a key. Such a program already runs on the owner's machine, which is the limit recorded in ADR-0010, and the server refuses to start while the port is taken.
+- The connection is plain HTTP on the loopback address, so nothing proves which program answers on port 12507. If the server is stopped, another program on the machine could take the port and receive a key sent to it. That program may belong to another user of the same machine, who does not have the owner's power, so this goes beyond the limit recorded in ADR-0010. The server refuses to start while the port is taken.
 - A key in an environment variable can be read by other programs running under the owner's account. That is the same limit.
 - After each upgrade every command fails until the owner restarts the server. The error states the command.
 - The owner holds a key of their own for everyday commands.
 - The settings file allows no comments.
+- A server started by Homebrew does not see `BAGANG_DATA_DIR` set in the owner's shell, so the variable serves a server started from a shell, as in development and tests.
 
 ## Open items
 
-- For each supported agent: whether its sandbox lets a command reach the server, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and one chat application.
+- For each supported agent: whether its sandbox lets a command reach the server, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and one chat application, before the documentation for any agent is written.
+- On Linux, Claude Code's `excludedCommands` setting is the only route for a sandboxed command to reach the server, and it removes the sandbox limits from that command.
 - Which address a sandboxed client must use where a sandbox treats `localhost` and `127.0.0.1` differently.
+- The owner's own key has no safe home beyond an environment variable, which other programs under the owner's account can read.

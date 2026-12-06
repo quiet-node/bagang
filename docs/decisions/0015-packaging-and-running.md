@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-03
 - **Amended:** 2026-12-06, the formula lives in the project's own tap, and the Mac build is for Apple Silicon only ([ADR-0022](0022-release-pipeline.md))
+- **Amended:** 2026-12-06, restart delay and exit codes, lingering on Linux, one job at a time, the bank poll every 4 hours, a failed job retried after 15 minutes ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 
 ## Context
 
@@ -26,10 +27,10 @@ The following was checked on 2026-12-02 and 2026-12-03.
 2. **macOS and Linux are supported.** Windows is not supported in version 1. On a Mac, version 1 is built for Apple Silicon only ([ADR-0022](0022-release-pipeline.md)).
 3. **The engine runs under the owner's own account.**
 4. **Homebrew is the way to install, start, and upgrade.** The owner installs the program with `brew install`, keeps the server running with `brew services start`, and upgrades with `brew upgrade`. The formula is kept in the project's own tap ([ADR-0022](0022-release-pipeline.md)). A plain download from the project's releases is the second way to install.
-5. **The server starts when the owner logs in and stays running.** The service is marked to be kept alive, so it is started again if it stops.
+5. **The server starts when the owner logs in and stays running.** The service is marked to be kept alive, so it is started again if it stops. The formula sets a restart delay of 10 seconds, so a failure that repeats, such as a port that is taken, is retried at spaced intervals. On Linux the service manager applies that delay. On a Mac the setting has no effect, and the system's own default throttle of 10 seconds between starts applies. The engine exits with a non-zero code on every fatal path and exits with zero only when the owner stops it on purpose, so the service manager starts it again after a failure. On Linux the service stops at the last logout unless the owner has run `loginctl enable-linger <user>`; the installation instructions give that step.
 6. **The engine never keeps the machine awake and never wakes it.**
-7. **Scheduled jobs are run by a check against the real clock.** About once a minute the engine compares the time each job was last done with the current time, and runs a job that is due. This covers the bank poll and the daily backup. A job that fell due while the machine slept runs once after it wakes.
-8. **A scheduled job that fails is tried again at the next check.** No separate retry mechanism exists for it.
+7. **Scheduled jobs are run by a check against the real clock.** About once a minute the engine compares the time each job was last done with the current time, and runs a job that is due. One job runs at a time. A last-run time that lies in the future counts as due, so a clock set back does not stop a job. This covers the bank poll, which is due every 4 hours, and the daily backup. A job that fell due while the machine slept runs once after it wakes.
+8. **A scheduled job that fails is tried again after 15 minutes.** It is due again 15 minutes after it failed, not at the next check. No other retry mechanism exists for it.
 
 ## Alternatives considered
 
@@ -39,6 +40,7 @@ The following was checked on 2026-12-02 and 2026-12-03.
 - **A service written by hand for each system.** Homebrew already writes the service definition for both macOS and Linux.
 - **One long timer for each job.** On a Mac it would count only the time the machine is awake, and a daily job would drift by days.
 - **Jobs started by the system's own scheduler.** A second moving part that differs on each system, and a second process that would need the database.
+- **Trying a failed job again at the next check.** The job would run about once a minute while the bank or the disk keeps failing. A wait of 15 minutes replaced it.
 - **Listening for the system's wake notification.** Code specific to each system, for a result the clock check already gives.
 
 ## Consequences
@@ -48,10 +50,13 @@ The following was checked on 2026-12-02 and 2026-12-03.
 - Homebrew does not restart a running service when it upgrades the program. The owner restarts it, and the engine detects the difference until then ([ADR-0016](0016-local-address-and-finding-the-engine.md)).
 - The server is not running until the owner has logged in.
 - A job can start up to a minute after it falls due.
+- On Linux the service stops at the last logout unless lingering is on. An owner who reaches a Linux machine only over SSH needs the step in decision 5.
+- The restart behavior is not the same on the two systems. The formula's restart delay is applied on Linux. A Mac keeps its own throttle.
 - A container image is still needed for the remote interface. It is built with that work.
 
 ## Open items
 
 - Whether macOS shows a warning when the program is installed with Homebrew, and whether the program has to be signed and notarized. To be tested on a real Mac in the first sprint ([ADR-0022](0022-release-pipeline.md)).
 - How the server is kept running after a plain download, without Homebrew.
+- A check on a Linux machine with systemd and a real login session, in the first sprint: occupy port 12507 and confirm that the retries are spaced and that the server recovers when the port is free; then log out and log in and confirm the state of the service.
 - Placed on the roadmap: a container image together with the remote interface, and a setup that runs the engine under a separate account.
