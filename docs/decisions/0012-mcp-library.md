@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-02
 - **Amended:** 2026-12-06, features limited, Origin and Host settings named, request size and time limits, every agent write safe to repeat, conformance check stays non-blocking at first ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, the advisory-failure procedure moved to [ADR-0020](0020-code-layout-and-rust-tools.md) decision 4 as a general rule (build-readiness audit)
 
 ## Context
 
@@ -23,7 +24,7 @@ The following was checked on 2026-12-02.
 ## Decision
 
 1. **The engine uses rmcp to serve MCP.** It uses the library's HTTP server for tools and for asking the user.
-2. **rmcp is pinned to one exact version.** The pin is the current release when the first code is written. An upgrade is a deliberate change, made after reading the release notes and the advisories. When the dependency check fails on an advisory, the owner decides between an upgrade and an ignore entry with a written reason and an end date.
+2. **rmcp is pinned to one exact version.** The pin is the current release when the first code is written. An upgrade is a deliberate change, made after reading the release notes and the advisories. When the dependency check fails on an advisory, the procedure in [ADR-0020](0020-code-layout-and-rust-tools.md) decision 4 applies.
 3. **The engine's own guards run before rmcp sees a request.** They are the key check ([ADR-0005](0005-agent-keys.md)), a limit on request size, and a time limit. The key check comes before rmcp creates any session. The request size limit is 1 MiB, which stays below rmcp's own limit. The time limit is 30 seconds and bounds the engine's handling of one request. It does not bound waiting for an answer in a client's dialog: the held request waits, up to its 7 days ([ADR-0009](0009-owner-approval-for-category-changes.md)). It does not stop a write that has begun: the write runs to completion ([ADR-0011](0011-database-access.md)). When the time limit passes, the error says that the outcome is unknown and that sending the request again is safe (decision 8).
 4. **Origin validation is switched on explicitly.** The engine calls `enforce_origin_validation()` with an empty list of allowed origins, which refuses every request that carries an Origin header. The list of allowed hosts keeps rmcp's default, which is limited to the local machine. Tests send a request with the Origin `http://localhost:3000`, which must be refused with status 403, and a request with a wrong Host, which must be refused. A request with no Origin still passes, so the key check stays mandatory.
 5. **The engine serves clients on older and newer revisions**, through rmcp. Engine tests run the approval flow against a client in the style of 2025-11-25 and against a client in the style of 2026-07-28. A client path that cannot show the question to the owner falls back to the owner command ([ADR-0009](0009-owner-approval-for-category-changes.md)).
