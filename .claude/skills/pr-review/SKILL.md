@@ -27,8 +27,8 @@ If this session wrote, edited, or committed any part of pull request #<n>, it is
 
 ## 2. Pin the head, and refuse a change to the review rules
 
-1. `gh pr view <n> --repo quiet-node/bagang --json headRefOid,baseRefOid`. Write down `headRefOid` as `<head>` and `baseRefOid` as `<base>`, in full. Every later step reads the pull request at `<head>`, never at its live branch.
-2. `git fetch origin main "pull/<n>/head"`, then `git cat-file -t <head>` and `git cat-file -t <base>` must each print `commit`.
+1. `gh pr view <n> --repo quiet-node/bagang --json headRefOid`. Write down `headRefOid` as `<head>`, in full. The steps below read the change at `<head>`; step 9 checks that the pull request's head has not moved.
+2. `git fetch origin main "pull/<n>/head"`, then `git cat-file -t <head>` must print `commit`. Write down `git rev-parse origin/main` as `<base>`, in full. The pull request's `baseRefOid` is not used: GitHub can leave it behind the default branch, and a head that has merged a newer default branch would then show the default branch's own commits as changes.
 3. List the changed paths that touch a skill or the rules, compared without regard to case:
 
    ```sh
