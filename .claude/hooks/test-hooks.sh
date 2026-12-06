@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+# Tries the commit hook and the stop hook against a small throwaway crate, by feeding each hook the JSON input Claude Code sends it. Run: bash .claude/hooks/test-hooks.sh
+
+for tool in jq git cargo; do
+  command -v "$tool" >/dev/null 2>&1 || {
+    echo "The hook tests need $tool." >&2
+    exit 1
+  }
+done
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+crate="$work/crate"
+clean="$work/clean"
+plain="$work/plain"
+hooktmp="$work/hooktmp"
+mkdir -p "$plain" "$hooktmp"
+failures=0
+nl=$'\n'
+tab=$'\t'
+runs_before="runs other text before the commit"
+
+# Writes a crate with modules a and b. Module b's test fails when the first argument is "b-fails".
+make_crate() {
+  rm -rf "$crate"
+  mkdir -p "$crate/src"
+  cd "$crate" || exit 1
+  printf '[package]\nname = "hooktest"\nversion = "0.0.0"\nedition = "2021"\n' >Cargo.toml
+  printf '/target\n' >.gitignore
+  printf 'pub mod a;\npub mod b;\n' >src/lib.rs
+  printf 'pub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one_is_one() {\n        assert_eq!(super::one(), 1);\n    }\n}\n' >src/a.rs
+  if [ "$1" = "b-fails" ]; then expected=2; else expected=1; fi
+  printf 'pub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one_is_one() {\n        assert_eq!(super::one(), %s);\n    }\n}\n' "$expected" >src/b.rs
+  cargo generate-lockfile --quiet --offline 2>/dev/null || cargo generate-lockfile --quiet
+  git init --quiet .
+  git add -A
+  git -c user.name=test -c user.email=test@example.invalid commit --quiet -m base
+  git update-ref refs/remotes/origin/main HEAD
+}
+
+# Runs a hook with the given JSON on stdin and keeps its exit code, stdout, and stderr. TMPDIR points at an empty folder, so a temporary folder the hook leaves behind shows.
+run() {
+  printf '%s' "$2" | TMPDIR="$hooktmp" bash "$here/$1" >"$work/out" 2>"$work/err"
+  code=$?
+  out=$(cat "$work/out")
+  err=$(cat "$work/err")
+}
+
+check_tmp_empty() {
+  [ -z "$(ls -A "$hooktmp")" ] && code=0 || code=1
+  out=
+  err=$(ls -A "$hooktmp")
+  check "$1" 0 stderr ""
+}
+
+# pre <command> [cwd]: the PreToolUse input for a Bash command, run in the crate unless another cwd is given.
+pre() {
+  jq -cn --arg c "$1" --arg d "${2:-$crate}" '{session_id: "test", cwd: $d, permission_mode: "default", hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: {command: $c}, tool_use_id: "toolu_test"}'
+}
+
+stop() {
+  jq -cn --argjson a "$1" --arg d "$crate" '{session_id: "test", cwd: $d, permission_mode: "default", hook_event_name: "Stop", stop_hook_active: $a, last_assistant_message: "done"}'
+}
+
+subagent_stop() {
+  jq -cn --arg d "$crate" '{session_id: "test", transcript_path: "/dev/null", cwd: $d, permission_mode: "default", hook_event_name: "SubagentStop", stop_hook_active: false, agent_id: "def456", agent_type: "general-purpose", agent_transcript_path: "/dev/null", last_assistant_message: "done", background_tasks: [], session_crons: []}'
+}
+
+# check <name> <expected exit code> <stream> <text the stream must contain, or "" for an empty stream>
+check() {
+  if [ "$3" = "stdout" ]; then s=$out; else s=$err; fi
+  if [ "$code" -ne "$2" ]; then
+    ok=0
+  elif [ -z "$4" ]; then
+    [ -z "$s" ] && ok=1 || ok=0
+  else
+    case "$s" in *"$4"*) ok=1 ;; *) ok=0 ;; esac
+  fi
+  if [ "$ok" -eq 1 ]; then
+    echo "pass  $1 (exit $code)"
+  else
+    echo "FAIL  $1 (exit $code, expected $2 with $3 ${4:+containing \"$4\"})"
+    echo "      stdout: $out"
+    echo "      stderr: $err"
+    failures=$((failures + 1))
+  fi
+}
+
+echo "Commit hook (commit-checks.sh)"
+make_crate b-passes
+cp -R "$crate" "$clean"
+run commit-checks.sh "$(pre 'git commit -s -m "Add a"')"
+check "clean crate: git commit passes" 0 stderr ""
+
+printf 'pub fn  one()->u8{1}\n' >>src/a.rs
+git add src/a.rs
+run commit-checks.sh "$(pre 'ls -la')"
+check "unformatted crate: ls is not a commit" 0 stderr ""
+run commit-checks.sh "$(pre 'git status && git log --oneline -3')"
+check "unformatted crate: git status and log are not a commit" 0 stderr ""
+run commit-checks.sh "$(pre 'echo commit')"
+check "unformatted crate: echo commit is not a commit" 0 stderr ""
+run commit-checks.sh "$(pre 'git log --oneline | grep commit')"
+check "unformatted crate: git log | grep commit is not a commit" 0 stderr ""
+run commit-checks.sh "$(pre 'git status; echo commit')"
+check "unformatted crate: git status; echo commit is not a commit" 0 stderr ""
+run commit-checks.sh "$(pre 'git commit -s -m "Add a"')"
+check "unformatted crate: git commit is blocked" 2 stderr "cargo fmt --check"
+check "unformatted crate: the reason says to stage the formatted result" 2 stderr "stage the result with \`git add\`"
+run commit-checks.sh "$(pre 'git -C . commit -m x')"
+check "unformatted crate: git -C . commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre 'git -c user.name=x commit -m x')"
+check "unformatted crate: git -c k=v commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "git -c user.name='a b' commit -m x")"
+check "unformatted crate: git -c k='a b' commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "git \\${nl}  commit -m x")"
+check "unformatted crate: git, backslash-newline, commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "git com\\${nl}mit -m x")"
+check "unformatted crate: git com, backslash-newline, mit is joined into a commit and blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "gi\\${nl}t commit -m x")"
+check "unformatted crate: gi, backslash-newline, t commit is joined into a commit and blocked" 2 stderr "cargo fmt --check"
+odd="$work/odd\\${nl}dir"
+cp -R "$clean" "$odd"
+run commit-checks.sh "$(pre "cd '$odd' && git commit -m x")"
+check "unformatted crate: a backslash-newline inside single quotes stays in the directory, so cd <clean crate> && git commit passes" 0 stderr ""
+run commit-checks.sh "$(pre "git 'commit' -m x")"
+check "unformatted crate: git 'commit' is blocked as a commit it cannot place" 2 stderr "only inside a quoted string"
+run commit-checks.sh "$(pre 'git "commit" -m x')"
+check "unformatted crate: git \"commit\" is blocked as a commit it cannot place" 2 stderr "only inside a quoted string"
+run commit-checks.sh "$(pre "git \"com\\${nl}mit\" -m x")"
+check "unformatted crate: git \"com, backslash-newline, mit\" is blocked as a commit it cannot place" 2 stderr "only inside a quoted string"
+run commit-checks.sh "$(pre "git com\"\\${nl}\"mit -m x")"
+check "unformatted crate: git com\"backslash-newline\"mit is blocked as a commit it cannot place" 2 stderr "only inside a quoted string"
+run commit-checks.sh "$(pre 'env git commit -m x')"
+check "unformatted crate: env git commit is blocked as text before the commit" 2 stderr "$runs_before"
+run commit-checks.sh "$(pre "sh -c 'git commit -m x'")"
+check "unformatted crate: sh -c 'git commit' is blocked as a commit it cannot place" 2 stderr "only inside a quoted string"
+run commit-checks.sh "$(pre 'gh pr comment 54 --body "run git commit"' "$clean")"
+check "clean crate: a quoted mention of git commit is blocked with the file advice" 2 stderr "--body-file"
+run commit-checks.sh "$(pre 'cargo fmt && git commit -m x')"
+check "unformatted crate: cargo fmt && git commit is blocked" 2 stderr "$runs_before"
+check "same command: the reason says to run cargo fmt as its own command first" 2 stderr "Run \`git add\`, \`cargo fmt\`, or anything else as its own command first"
+
+run commit-checks.sh "$(pre "git -C \"$crate\" commit -m x" "$clean")"
+check "cwd in a clean crate: git -C <unformatted crate> commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "git -C \"$crate\" 'commit' -m x" "$clean")"
+check "cwd in a clean crate: git -C <unformatted crate> 'commit' is blocked" 2 stderr "only inside a quoted string"
+run commit-checks.sh "$(pre "cd \"$crate\" && git commit -m x" "$clean")"
+check "cwd in a clean crate: cd <unformatted crate> && git commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "cd \"$crate\" && git commit -m x" "$plain")"
+check "cwd outside a repository: cd <unformatted crate> && git commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "git -C \"$clean\" commit -m x")"
+check "cwd in the unformatted crate: git -C <clean crate> commit passes" 0 stderr ""
+run commit-checks.sh "$(pre "cd \"$clean\" && git commit -m x")"
+check "cwd in the unformatted crate: cd <clean crate> && git commit passes" 0 stderr ""
+run commit-checks.sh "$(pre "cd \"$clean\"; git commit -m \"Add the git commit hook\"")"
+check "cwd in the unformatted crate: cd <clean crate>; git commit with git commit in the message passes" 0 stderr ""
+run commit-checks.sh "$(pre "cd \"$crate\"${nl}git commit -m x" "$clean")"
+check "cwd in a clean crate: cd <unformatted crate>, newline, git commit is blocked" 2 stderr "changes directory in a form the hook does not follow"
+run commit-checks.sh "$(pre "cd \"$crate\" \\${nl}  && git commit -m x" "$clean")"
+check "cwd in a clean crate: cd <unformatted crate>, backslash-newline, && git commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre "cd \"$crate\" || exit 1; git commit -m x" "$clean")"
+check "cwd in a clean crate: cd <unformatted crate> || exit 1; git commit is blocked" 2 stderr "changes directory in a form the hook does not follow"
+run commit-checks.sh "$(pre 'git commit -m x && cd ..' "$clean")"
+check "clean crate: a cd after the commit is blocked" 2 stderr "changes directory in a form the hook does not follow"
+run commit-checks.sh "$(pre "pushd \"$crate\" && git commit -m x" "$clean")"
+check "cwd in a clean crate: pushd <unformatted crate> && git commit is blocked" 2 stderr "which can move the commit"
+run commit-checks.sh "$(pre "cd \"$crate\" && popd && git commit -m x" "$clean")"
+check "cwd in a clean crate: popd && git commit is blocked" 2 stderr "which can move the commit"
+run commit-checks.sh "$(pre "GIT_DIR=\"$crate/.git\" GIT_WORK_TREE=\"$crate\" git commit -m x" "$clean")"
+check "cwd in a clean crate: GIT_DIR=<unformatted crate> git commit is blocked" 2 stderr "which can move the commit"
+run commit-checks.sh "$(pre "git --git-dir=\"$crate/.git\" commit -m x" "$clean")"
+check "cwd in a clean crate: git --git-dir=<unformatted crate> commit is blocked" 2 stderr "which can move the commit"
+run commit-checks.sh "$(pre "git commit -m x && git -C \"$crate\" commit -m y" "$clean")"
+check "cwd in a clean crate: two commits in one command are blocked" 2 stderr "more than one commit"
+run commit-checks.sh "$(pre 'git commit -m x' "$plain")"
+check "cwd outside a repository: git commit is blocked" 2 stderr "is not in a git repository"
+run commit-checks.sh "$(pre "cd \"\$TARGET\" && git commit -m x" "$clean")"
+check "cd to a directory only the shell can expand: git commit is blocked" 2 stderr "cannot be resolved"
+
+run commit-checks.sh "$(pre "( cd \"$clean\" && cargo fmt ) && git commit -m x")"
+check "cwd in the unformatted crate: ( cd <clean crate> ) && git commit is blocked" 2 stderr "opens a subshell"
+run commit-checks.sh "$(pre "( cd \"$clean\" && git commit -m x )")"
+check "cwd in the unformatted crate: a commit inside ( ) is blocked" 2 stderr "opens a subshell"
+run commit-checks.sh "$(pre "v=\$(cd \"$clean\") && git commit -m x")"
+check "cwd in the unformatted crate: \$( cd ) before git commit is blocked" 2 stderr "opens a subshell"
+run commit-checks.sh "$(pre "true | cd \"$clean\" && git commit -m x")"
+check "cwd in the unformatted crate: a cd after | is blocked" 2 stderr "changes directory in a form the hook does not follow"
+run commit-checks.sh "$(pre "false || cd \"$clean\" && git commit -m x")"
+check "cwd in the unformatted crate: a cd after || is blocked" 2 stderr "changes directory in a form the hook does not follow"
+run commit-checks.sh "$(pre "false && cd \"$clean\"; git commit -m x")"
+check "cwd in the unformatted crate: a cd after && that may not run is blocked" 2 stderr "changes directory in a form the hook does not follow"
+run commit-checks.sh "$(pre "cd \"$work\" && cd clean && git commit -m x")"
+check "cwd in the unformatted crate: cd <dir> && cd <subdir> && git commit checks the clean crate" 0 stderr ""
+run commit-checks.sh "$(pre "GIT_INDEX_FILE=/tmp/i git commit -m x" "$clean")"
+check "clean crate: GIT_INDEX_FILE= git commit is blocked" 2 stderr "which can move the commit"
+
+echo "-- nothing runs between the hook and the commit"
+make_crate b-passes
+printf 'pub fn two() -> u8 {\n    "x"\n}\n' >>src/a.rs
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "clean index, broken working tree: git commit passes, since it stores the index" 0 stderr ""
+out=
+err=
+cargo check --all-targets --locked >/dev/null 2>&1 && code=0 || code=1
+check "same state, after the hook passed: cargo check in the working tree still fails" 1 stderr ""
+for c in 'git add -A && git commit -m x' 'git add . ; git commit -m x' "git add -A${nl}git commit -m x" 'cargo fmt && git add -A && git commit -m x' "printf 'broken(' > src/lib.rs && git commit -am x" "cd \"$crate\" && git add -A && git commit -m x" 'true; git commit -m x' 'X=1 git commit -m x'; do
+  run commit-checks.sh "$(pre "$c")"
+  label=${c//$nl/<newline>}
+  check "same state: ${label//$crate/<crate>} is blocked" 2 stderr "$runs_before"
+done
+run commit-checks.sh "$(pre "bash <<'EOF'${nl}git add -A${nl}git commit -m x${nl}EOF")"
+check "same state: a commit inside a here-document that bash runs is blocked" 2 stderr "only inside a quoted string"
+run commit-checks.sh "$(pre "cd \"$crate\";git commit -m x" "$clean")"
+check "cwd in another crate: cd <crate>;git commit passes" 0 stderr ""
+
+echo "-- the tree the commit stores"
+make_crate b-passes
+printf 'pub fn  three()->u8{3}\n' >>src/a.rs
+git add src/a.rs
+cargo fmt
+index=$(git rev-parse --git-path index)
+before_sum=$(cksum <"$index")
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "staged code unformatted, working tree formatted: git commit is blocked" 2 stderr "cargo fmt --check"
+check "same state: the output names the repository, not the temporary folder" 2 stderr "$crate/src/a.rs"
+check_tmp_empty "same state: the temporary folder is removed after a block"
+run commit-checks.sh "$(pre 'git commit -m "fix -a flag"')"
+check "same state: -a inside the message is not -a" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre 'git commit -m "fix; tidy"')"
+check "same state: ; inside the message, no -a: git commit is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre 'git commit -m "fix; tidy" -a')"
+check "same state: ; inside the message does not hide a later -a" 0 stderr ""
+run commit-checks.sh "$(pre 'git commit -am x')"
+check "same state: git commit -am checks the working tree it commits" 0 stderr ""
+run commit-checks.sh "$(pre 'git commit --all -m x')"
+check "same state: git commit --all checks the working tree it commits" 0 stderr ""
+run commit-checks.sh "$(pre 'git commit -sam x')"
+check "same state: git commit -sam checks the working tree it commits" 0 stderr ""
+run commit-checks.sh "$(pre 'git commit -ma')"
+check "same state: in -ma the a is the message, not -a" 2 stderr "cargo fmt --check"
+out=
+err=
+[ "$(cksum <"$index")" = "$before_sum" ] && code=0 || code=1
+check "same state: the real index is byte for byte the same after the hook runs" 0 stderr ""
+[ "$(git diff --cached --name-only)" = "src/a.rs" ] && code=0 || code=1
+check "same state: the staged set is unchanged after -a runs" 0 stderr ""
+git add src/a.rs
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "formatted code staged again: git commit passes" 0 stderr ""
+check_tmp_empty "same state: the temporary folder is removed after a pass"
+
+make_crate b-passes
+printf 'pub fn three() -> u8 {\n    3\n}\n' >>src/a.rs
+git add src/a.rs
+printf 'pub fn  four()->u8{4}\n' >>src/a.rs
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "staged code formatted, working tree unformatted: git commit passes" 0 stderr ""
+run commit-checks.sh "$(pre 'git commit -am x')"
+check "same state: git commit -am is blocked" 2 stderr "cargo fmt --check"
+mkdir -p tests
+printf 'fn broken( {\n' >tests/scratch.rs
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "same state plus an untracked test that does not compile: git commit passes, the file is not stored" 0 stderr ""
+git worktree add --quiet "$work/wt" HEAD
+printf 'pub fn  six()->u8{6}\n' >>"$work/wt/src/a.rs"
+run commit-checks.sh "$(pre 'git commit -am x' "$work/wt")"
+check "linked worktree with an unformatted tracked file: git commit -am is blocked" 2 stderr "cargo fmt --check"
+run commit-checks.sh "$(pre 'git commit -m x' "$work/wt")"
+check "same worktree: git commit stores its index, which is formatted" 0 stderr ""
+
+make_crate b-passes
+printf 'pub mod a;\npub mod b;\npub mod c;\n' >src/lib.rs
+printf 'pub fn three() -> u8 {\n    3\n}\n' >src/c.rs
+git add src/lib.rs
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "module declared in a staged file, src/c.rs untracked: git commit is blocked" 2 stderr "\`cargo fmt --check\` failed"
+check "same state: the output names the missing file in the repository" 2 stderr "$crate/src/c.rs does not exist"
+check "same state: the reason says to stage a file that does not exist" 2 stderr "If the output says a file does not exist"
+run commit-checks.sh "$(pre 'git commit -am x')"
+check "same state: git commit -am is blocked too, since -a adds no untracked file" 2 stderr "$crate/src/c.rs does not exist"
+git add src/c.rs
+printf 'pub fn  wip()->u8{\n' >>src/c.rs
+run commit-checks.sh "$(pre 'git commit -s -m "Add c"')"
+check "src/c.rs staged, then broken in the working tree: the sound partial commit passes" 0 stderr ""
+
+make_crate b-passes
+printf 'pub mod a;\npub mod b;\npub const F: &str = include_str!("f.txt");\n' >src/lib.rs
+printf 'text\n' >src/f.txt
+git add src/lib.rs
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "include_str! file untracked: git commit is blocked" 2 stderr "cargo check --all-targets --locked"
+git add src/f.txt
+rm src/f.txt
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "include_str! file staged, then deleted from the working tree: git commit passes" 0 stderr ""
+run commit-checks.sh "$(pre 'git commit -am x')"
+check "same state: git commit -am stores the deletion and is blocked" 2 stderr "cargo check --all-targets --locked"
+
+make_crate b-passes
+printf 'pub fn two() -> u8 {\n    missing()\n}\n' >>src/a.rs
+git add src/a.rs
+run commit-checks.sh "$(pre 'git commit -m x')"
+check "crate that does not compile: git commit is blocked" 2 stderr "cargo check --all-targets --locked"
+
+echo "-- forms whose stored tree the hook cannot build"
+make_crate b-passes
+for c in 'git commit -m x src/lib.rs' 'git commit -m x -- src/lib.rs' 'git commit -m x "src/lib.rs"' 'git commit -o -m x src/lib.rs' 'git commit --only -m x src/lib.rs' 'git commit -i -m x src/lib.rs' 'git commit --include -m x src/lib.rs' 'git commit -ai -m x' 'git commit -p -m x' 'git commit --patch -m x' 'git commit --interactive' 'git commit --pathspec-from-file=paths -m x' 'git commit --pathspec-from-file paths -m x' 'git commit --al -m x' 'git commit -S key -m x'; do
+  run commit-checks.sh "$(pre "$c")"
+  check "clean crate: $c is blocked" 2 stderr "cannot build the tree the commit stores"
+done
+for c in 'git commit -mx' 'git commit -s -m x' 'git commit --message=x' 'git commit --author "A B <a@example.invalid>" -m x' "git commit --author='A B <a@example.invalid>' -m x" 'git commit -F msg.txt' 'git commit -C HEAD' 'git commit -c HEAD' 'git commit --fixup HEAD' 'git commit --squash=HEAD' 'git commit --amend --no-edit' 'git commit -S -m x' 'git commit -Skey -m x' 'git commit --trailer "Key: v" -m x' 'git commit --date "2026-12-06 10:00" -m x' 'git commit -m x 2>&1 | tail -1' 'git commit -m x >/dev/null' 'git commit -m x > out.txt' 'git commit -m x # note' 'git commit -u -v -m x'; do
+  run commit-checks.sh "$(pre "$c")"
+  check "clean crate: $c passes" 0 stderr ""
+done
+run commit-checks.sh "$(pre "git commit -F - <<'EOF'${nl}Add a${nl}EOF")"
+check "clean crate: git commit -F - with a heredoc passes" 0 stderr ""
+
+echo "-- messages"
+run commit-checks.sh "$(pre "git commit -s -F - <<'EOF'${nl}Fix the cd handling; git commit it with pushd's help${nl}EOF")"
+check "clean crate: a here-document body that mentions cd, git commit, ;, and pushd is not read" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -s -F - <<-\"EOF\"${nl}${tab}Fix the cd handling${nl}${tab}EOF")"
+check "clean crate: <<- with a quoted delimiter and tabs passes" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -s -F - <<\\EOF${nl}Fix the cd handling${nl}EOF")"
+check "clean crate: a delimiter quoted with a backslash passes" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -s -F - <<'EOF'${nl}Fix it${nl}EOF${nl}git commit -m y")"
+check "clean crate: a commit after the here-document is still read" 2 stderr "more than one commit"
+run commit-checks.sh "$(pre "git commit -s -F - <<'EOF'${nl}Fix it${nl}EOF${nl}cd ..")"
+check "clean crate: a cd after the here-document is still read" 2 stderr "changes directory in a form the hook does not follow"
+run commit-checks.sh "$(pre "git commit -s -F - <<'EOF'${nl}Fix it")"
+check "clean crate: a here-document with no end line passes" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -s -F - <<EOF${nl}\$(git add -A)${nl}EOF")"
+check "clean crate: a here-document with an unquoted delimiter is blocked" 2 stderr "delimiter is not quoted"
+run commit-checks.sh "$(pre "git commit -m x && cat <<'EOF'${nl}git commit -m y${nl}EOF")"
+check "clean crate: a here-document read by another command is blocked" 2 stderr "here-document that the commit does not read"
+run commit-checks.sh "$(pre "cat >msg <<'EOF'${nl}x${nl}EOF${nl}git commit -F msg")"
+check "clean crate: a here-document written before the commit is blocked" 2 stderr "$runs_before"
+run commit-checks.sh "$(pre "git commit -s -m 'Don'\\''t break'")"
+check "clean crate: '\\'' inside a single-quoted message passes" 0 stderr ""
+run commit-checks.sh "$(pre 'git commit -s -m "Say \"cd\" here"')"
+check "clean crate: escaped double quotes inside a message pass" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -s -m Fix\\ it")"
+check "clean crate: an escaped space in a message passes" 0 stderr ""
+run commit-checks.sh "$(pre "git commit -m x # don't")"
+check "clean crate: an apostrophe in a comment passes" 0 stderr ""
+
+echo "-- cost"
+TIMEFORMAT=%R
+# timed <name> <command>: the command is not a commit, passes, and takes the hook 2 seconds or less.
+timed() {
+  { time run commit-checks.sh "$(pre "$2")"; } 2>"$work/time"
+  check "clean crate: $1 is not a commit" 0 stderr ""
+  secs=$(cat "$work/time")
+  out=
+  err="took $secs seconds"
+  awk -v s="$secs" 'BEGIN { exit !(s <= 2) }' && code=0 || code=1
+  check "same command: the hook takes 2 seconds or less" 0 stderr "took"
+}
+quoted=$(i=0; while [ "$i" -lt 1000 ]; do printf '  "key%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
+timed "a 30 KB here-document full of double quotes" "cat > fixture.json <<'EOF'${nl}{${nl}${quoted}${nl}}${nl}EOF"
+# The next three are sized so that a reading whose cost grows with the square of the length takes over 4 seconds on a recent Mac.
+unquoted=$(i=0; while [ "$i" -lt 1500 ]; do printf '  "key%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
+timed "a 46 KB here-document with an unquoted delimiter" "cat > fixture.json <<EOF${nl}{${nl}${unquoted}${nl}}${nl}EOF"
+words=$(i=0; while [ "$i" -lt 3000 ]; do printf 'x#y \\< commit '; i=$((i + 1)); done)
+timed "42 KB of plain text with comment marks, escapes, and the word commit" "echo $words"
+keyed=$(i=0; while [ "$i" -lt 1500 ]; do printf '  "commit%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
+timed "a 51 KB unquoted here-document whose keys say commit" "cat > fixture.json <<EOF${nl}{${nl}${keyed}${nl}}${nl}EOF"
+# These two are sized so that a pattern substitution over the whole command for each backslash-newline takes over 4 seconds on a recent Mac.
+continued=$(i=0; while [ "$i" -lt 900 ]; do printf 'run_step_%04d --flag value --other-flag value2 \\\n' "$i"; i=$((i + 1)); done)
+timed "a 44 KB quoted here-document that mentions a commit, with 900 backslash-newlines" "cat > setup.sh <<'EOF'${nl}# release commit${nl}${continued}${nl}EOF"
+continued=$(i=0; while [ "$i" -lt 6000 ]; do printf 'a\\\n'; i=$((i + 1)); done)
+timed "echo commit with 6000 backslash-newlines" "echo commit ${continued}"
+
+run commit-checks.sh 'not json'
+check "input that is not JSON: the hook fails, so onFailure blocks" 1 stderr "parse error"
+
+echo
+echo "Stop hook (stop-checks.sh)"
+make_crate b-fails
+run stop-checks.sh "$(stop false)"
+check "no change against origin/main: nothing runs" 0 stdout ""
+printf 'notes\n' >README.md
+run stop-checks.sh "$(stop false)"
+check "change with no Rust code: nothing runs" 0 stdout ""
+printf '// changed\n' >>src/a.rs
+run stop-checks.sh "$(stop false)"
+check "change to module a: only a's tests run, b's failing test is not run" 0 stdout ""
+printf '// changed\n' >>src/b.rs
+run stop-checks.sh "$(stop false)"
+check "change to modules a and b: b's failing test blocks the stop" 0 stdout '"decision": "block"'
+check "change to modules a and b: the tests are scoped to both" 0 stdout "cargo test --locked -- a:: b::"
+check "change to modules a and b: the reason ends with the reviewer sentence" 0 stdout 'A reviewer or skeptic never changes the branch and reports this failure as a finding instead (ADR-0027 decision 1)."'
+run stop-checks.sh "$(subagent_stop)"
+check "same failure on SubagentStop: the subagent's stop is blocked" 0 stdout '"decision": "block"'
+run stop-checks.sh "$(stop true)"
+check "same failure with stop_hook_active true: stop is allowed" 0 stdout '"systemMessage"'
+case "$out" in *'"decision"'*) echo "FAIL  stop_hook_active true still blocks" && failures=$((failures + 1)) ;; esac
+printf '// changed\n' >>src/lib.rs
+run stop-checks.sh "$(stop false)"
+check "change to lib.rs: every test runs" 0 stdout "\`cargo test --locked\` failed"
+
+make_crate b-fails
+mkdir .cargo
+printf '[build]\n' >.cargo/config.toml
+run stop-checks.sh "$(stop false)"
+check "change under .cargo: every test runs" 0 stdout "\`cargo test --locked\` failed"
+
+make_crate b-fails
+printf '' >.clippy.toml
+run stop-checks.sh "$(stop false)"
+check "change to .clippy.toml: every test runs" 0 stdout "\`cargo test --locked\` failed"
+
+# The file names the toolchain already in use, so rustup installs nothing.
+toolchain=$(rustup show active-toolchain 2>/dev/null)
+make_crate b-fails
+printf '%s\n' "${toolchain%% *}" >rust-toolchain
+run stop-checks.sh "$(stop false)"
+check "change to rust-toolchain: every test runs" 0 stdout "\`cargo test --locked\` failed"
+
+make_crate b-passes
+printf 'pub fn two() -> u8 {\n    let unused = 3;\n    2\n}\n' >>src/a.rs
+run stop-checks.sh "$(stop false)"
+check "clippy warning in module a: the stop is blocked" 0 stdout "cargo clippy --all-targets --locked -- -D warnings"
+
+echo
+if [ "$failures" -eq 0 ]; then
+  echo "All hook cases passed."
+else
+  echo "$failures hook case(s) failed."
+  exit 1
+fi

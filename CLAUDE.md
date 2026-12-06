@@ -13,7 +13,7 @@ The repository is private, so no ruleset enforces these rules on GitHub's side (
 - Every change reaches the default branch through a pull request.
 - Nobody pushes to the default branch directly.
 - A pull request is merged only when the one CI check is green. While GitHub blocks CI for the month because the allowance is spent, the agent that leads the work runs the `run:` commands of every job of `.github/workflows/ci.yml` except `required` (that job only combines the other results inside GitHub Actions), with the tool versions that `ci.yml` pins, locally on the head commit and records the commands and their results in a pull request comment that names the full commit hash; that record stands in for the green check until CI runs again, only for a pull request that changes no product code ([ADR-0026](docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 27). The record stands in only on a head commit where GitHub refused every CI run, so no CI job started; a CI run on that head whose jobs started and failed is never overridden, every recorded command must exit 0, and the comment links the run that GitHub refused. Product code waits until CI runs again, because a local run covers one operating system and CI runs Linux and macOS. When CI runs again, the agent that leads the work runs `gh workflow run ci.yml --ref main` before any other merge, and that run must be green; if that run is red, the next merge is the pull request that makes it green.
-- A pull request that changes a harness path changes nothing else. The harness paths are listed in ADR-0021 decision 15; they include `CLAUDE.md` and the records ADR-0021, ADR-0026 and ADR-0027.
+- A pull request that changes a harness path changes nothing else. The harness paths are listed in ADR-0021 decision 15; they include `CLAUDE.md`, `.claude/`, `.github/`, `.cargo/`, and the four gate records ADR-0020, ADR-0021, ADR-0026 and ADR-0027. Decision 15 lists the rest, including alternate file names.
 - A pull request that changes harness files or documents, and no product code, may be merged by the agent that leads the work once CI is green, or its recorded stand-in ([ADR-0026](docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 27), and a review round that ended clean is recorded.
 - A pull request that changes product code is merged only after the owner has tried the change and confirmed it, and after a review round that ended clean is recorded. The agent asks for the trial in a pull request comment that names the head commit and what to run (a command, or the tests for a change with no command yet). The owner's confirmation is recorded as a comment naming that commit, and the agent that leads the work then merges. Tests and coverage are added to the same pull request before the merge. A fix made after the owner's trial that changes behavior the owner tried waits for a new trial.
 - Before the merge, the branch is current with the default branch. Merge by squash only: `gh pr merge <n> --squash --match-head-commit <hash> --subject "<title> (#<n>)" --body "<sign-off line>"`. The hash is the full head hash named by the clean round, or by the later comment that recorded a push that only brought the branch up to date.
@@ -63,6 +63,17 @@ Every pull request is reviewed as [ADR-0027](docs/decisions/0027-pull-request-re
 ## Always written test first
 
 These areas are written test first ([ADR-0026](docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 13): money; the journal and undo; keys and authorization; upgrades; backup and restore; import and duplicate matching; secrets. Any other change that is sensitive for security, can lose data, or is hard to reverse is also written test first.
+
+## Definition of done
+
+A pull request is done when all of these hold ([ADR-0026](docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 25):
+
+1. The implementation is complete, and the fast checks and the targeted tests for the new code pass.
+2. The owner has tried the change from the pull request's branch and confirmed that it works. Until the repository is public, this applies to a change to product code only.
+3. The required tests for the areas it touches, and the coverage, are added to the same pull request. In a test-first area, the tests are written before the code and are in the pull request when the owner tries the change.
+4. The required check passes on Linux and macOS, or, for a pull request that changes no product code, the recorded stand-in of ADR-0026 decision 27 exists.
+5. The owner approves after the last push. This is deferred until the repository is public; until then, the merge rules above apply.
+6. A review round that ended clean is recorded on the pull request. For product code the review runs after items 2 and 3; for a pull request with no product code it runs once CI is green, or its recorded stand-in exists.
 
 ## Where the design lives
 
