@@ -57,7 +57,7 @@ A decision marked "Deferred until the repository is public" is the design that r
     3. CI with the one required job.
     4. `CLAUDE.md`, the deny rule, and the two hooks, each tried once.
     5. The review skill ([ADR-0027](0027-pull-request-review.md)).
-    6. The two skills written here (ADR-0001).
+    6. The Rust standards skill and the money correctness skill (ADR-0001).
     7. The harness-path check, and a pull request that proves the lints of [ADR-0020](0020-code-layout-and-rust-tools.md) fail the required check. The lints themselves were set with step 2.
     8. The first sprint ([product requirements](../prd/product-requirements.md), section 8), as product code in small pull requests.
 
@@ -102,7 +102,7 @@ A decision marked "Deferred until the repository is public" is the design that r
 - Until the repository is public, pull requests are opened under the owner's own account, GitHub requires no review, and the merge rules hold only as guidance (decisions 21 and 22). The owner accepts the risk that guidance can be ignored.
 - The owner creates the separate identity. An agent never creates an account.
 - The local deny rule blocks the common forms of a push to the default branch only. Once the repository is public, the ruleset and `CODEOWNERS` are what bind.
-- The required check runs from the workflow files in the pull request itself, so it does not bind a change to `.github/`. Once the repository is public, the owner's review of that change as code owner does. Until then, a change to `.github/` or `.claude/` can be merged by the agent that leads the work, after a CI run that the change itself defines.
+- The required check runs from the workflow files in the pull request itself, so it does not bind a change to `.github/`. Once the repository is public, the owner's review of that change as code owner does. Until then, a change to `.github/` or `.claude/` can be merged by the agent that leads the work, after a CI run that the change itself defines and a review round that ended clean ([ADR-0027](0027-pull-request-review.md)).
 - The check that passes locally is a subset of CI. A change can pass the hooks and fail the merge gate.
 - A change to a ruleset is an action by the owner in GitHub's settings and is not reviewed in a pull request.
 
