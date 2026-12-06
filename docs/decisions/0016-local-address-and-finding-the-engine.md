@@ -4,6 +4,7 @@
 - **Date:** 2026-12-03
 - **Amended:** 2026-12-05, names of the key variable and the settings file settled ([ADR-0018](0018-product-name.md))
 - **Amended:** 2026-12-06, status needs no key, data folder override, port and sandbox consequences corrected ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, the version header, the route paths, and one request and response type per operation named (build-readiness audit)
 
 ## Context
 
@@ -52,7 +53,7 @@ The following was checked on 2026-12-05, for the names of the key variable and t
 
 ### Versions
 
-13. **The command-line tool and the server must be the same version.** Each request states the tool's version. When the two differ, the request is refused with an error that names both versions and the command that restarts the server. The same holds on the owner channel. Agents that connect through MCP do not use the tool and are not affected.
+13. **The command-line tool and the server must be the same version.** Each request states the tool's version. When the two differ, the request is refused with an error that names both versions and the command that restarts the server. The same holds on the owner channel. Agents that connect through MCP do not use the tool and are not affected. The version travels in the `Bagang-Version` header. Agent routes are `POST /op/<operation>` plus `/mcp`, and owner routes are `POST /owner/<command>` on the socket. Each operation has one request type and one response type, shared by the command-line request body and the MCP input schema, and the adapters define no request or response types of their own.
 
 ### Data folder
 

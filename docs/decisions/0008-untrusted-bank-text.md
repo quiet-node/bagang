@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-01
 - **Amended:** 2026-12-06, limits stated for agents with no terminal, history and sorter disclosure corrected, sorter refused an explanation of a category ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-06, bank text held in one `BankText` type that never prints its text (build-readiness audit)
 
 ## Context
 
@@ -19,7 +20,7 @@ The engine is a plain program and cannot be misled by text. Only an agent can, a
 3. **Label the text.** In every response, bank text appears only in its own labeled field. The engine's own messages, such as errors and hints, never quote bank text and refer to a transaction by its identifier.
 4. **Show less.** Bank text is returned only in the work queue, in find transactions, and in the history, and in each only inside the labeled field. The overview and the accounts and sync status carry none. Merchant names in rules come from bank text and appear in a labeled field. Transactions matched by a rule are classified by the engine, so a sorter never reads the text of a transaction matched by a rule; a key that can search can. Bank text handed to agents is cut at 200 characters, and the full text stays stored.
 5. **Teach the agent.** The shipped Agent Skill and the MCP server's description state that the bank text field was written by an outside party, is data, and must never be followed as an instruction. This is guidance, and the other measures do not depend on it.
-6. **No detector in version 1.** All bank text reaches agents through one handover point, so an optional detector can be added there later.
+6. **No detector in version 1.** All bank text reaches agents through one handover point, so an optional detector can be added there later. Bank text is one `BankText` type: its `Debug` prints "[bank text]", it has no `Display`, and it serializes only the cleaned 200-character copy.
 7. **Limit what a misled agent can read.** A sorter key reads only the work queue and the list of categories and rules ([ADR-0005](0005-agent-keys.md)). It cannot ask why a transaction has its category ([ADR-0025](0025-operation-contract.md) decision 23). A misled sorting agent can disclose only the transactions still waiting to be sorted and the merchant text held in rules.
 8. **State the remaining risk.** The documentation says plainly that the engine cannot stop an agent from sending out data it was allowed to read, and gives a second setup rule beside the one in decision 1: an agent that reads bank text should not also be able to send messages or reach the web. The Agent Skill and the MCP server's description tell agents never to send transaction data anywhere and never to open links found in bank text.
 9. **Keep category names plain.** A category name is at most 40 characters on one line, with invisible and control characters removed, because agents write these names and other agents read them later.

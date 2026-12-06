@@ -4,6 +4,7 @@
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, the tap's account and install command, tag ruleset, pinned actions, the Linux build runner, a schema change in the second release, the release build marked by the workflow ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
+- **Amended:** 2026-12-06, how the workflow marks a release build named, the Linux test machine named by its C library (build-readiness audit)
 
 ## Context
 
@@ -26,7 +27,7 @@ The following was checked on 2026-12-05.
 2. **A release is a set of prebuilt programs** attached to a GitHub release, one archive for each target.
 3. **Three targets are built:** `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. SQLite is built into each ([ADR-0011](0011-database-access.md)).
 4. **Each archive has a `.sha256` file and a GitHub artifact attestation.** The attestation is deferred until the repository is public: on the Free plan, GitHub offers artifact attestations only for public repositories.
-5. **One workflow, written in the repository, builds a release** when a version tag is pushed. It builds with `--locked` ([ADR-0020](0020-code-layout-and-rust-tools.md)). It marks each build as a release build when it compiles it. Only a build with that mark may use the default data folder and the default port; every other build, including one compiled locally with the release profile, refuses both ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 17).
+5. **One workflow, written in the repository, builds a release** when a version tag is pushed. It builds with `--locked` ([ADR-0020](0020-code-layout-and-rust-tools.md)). It marks each build as a release build when it compiles it: the workflow sets `BAGANG_RELEASE_BUILD=1` at compile time, and the program reads it once in `main` with `option_env!` and passes it down as a bool. Only a build with that mark may use the default data folder and the default port; every other build, including one compiled locally with the release profile, refuses both ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 17).
 6. **The formula declares the service** and marks it to be kept alive, as ADR-0015 requires.
 7. **The formula is updated by hand for each release:** the version and the checksums.
 8. **The first release is made in the first sprint,** before any bank code, so that installation and upgrade are tested on real machines early ([product requirements](../prd/product-requirements.md), section 8). The release `v0.0.2` carries a schema change, so that an upgrade of an installed engine and its database is proven.
@@ -61,7 +62,7 @@ The following was checked on 2026-12-05.
 ## Open items
 
 - Whether a formula in a tap can install a prebuilt archive from a release, and whether macOS then shows a warning. To be tested in the first sprint on a real Mac and on a clean Linux system. This also settles the first open item of ADR-0015.
-- The version of the C library the Linux builds are built against, and whether they run on the systems Homebrew supports. To be confirmed in the first sprint: record the version from the build runner, and test the install on a second Linux machine with an older C library, for example Ubuntu 22.04. The result is recorded here.
+- The version of the C library the Linux builds are built against, and whether they run on the systems Homebrew supports. To be confirmed in the first sprint: record the version from the build runner, and test the install on a second Linux machine whose C library is older than the build runner's, for example Debian 11 with glibc 2.31. Ubuntu 22.04 is not one: it is the oldest Ubuntu runner GitHub lists, with glibc 2.35 (checked on 2026-12-06). The result is recorded here.
 - How the `aarch64` Linux target gets a C toolchain for the built-in SQLite: a native arm64 runner or a cross toolchain. Settled in the first-sprint release ticket.
 - When to add signing and notarization, an Intel Mac build, and an application to Homebrew's main list.
 - How the formula in the tap downloads a release archive from a private repository, which needs a token. To be settled in the install ticket, together with ADR-0015.

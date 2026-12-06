@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-06
+- **Amended:** 2026-12-06, how an error is returned on each channel, where codes are defined, and how they are kept stable (build-readiness audit)
 
 ## Context
 
@@ -41,8 +42,8 @@ This record lists every operation once and sets the rules that hold for all of t
 
 ### Response envelope
 
-7. **Every answer is a success or an error.** A success carries `"ok": true` and the result in `data`. An error carries `"ok": false` and an `error` with three fields: `code`, `message`, and `hint`.
-8. **The code is stable.** It is a short word, such as `already_undone`, that does not change between versions, so an agent can act on it. The message states what went wrong. The hint states how to correct it.
+7. **Every answer is a success or an error.** A success carries `"ok": true` and the result in `data`. An error carries `"ok": false` and an `error` with three fields: `code`, `message`, and `hint`. MCP returns an `ok:false` envelope as a tool result with `isError: true`; JSON-RPC errors are only for protocol failures. HTTP returns 200 for ok and one status per code from a single function. The command-line tool prints the envelope and exits 0 on ok, 1 on an engine error, and 2 when it cannot reach the engine.
+8. **The code is stable.** It is a short word, such as `already_undone`, that does not change between versions, so an agent can act on it. The message states what went wrong. The hint states how to correct it. All codes come from one `code()` match in `ops`, and a released code is never renamed. Codes are lower snake_case strings, and one test asserts the full sorted list of codes so a rename or removal shows in the diff. A storage, IO or Plaid error answers with code `internal` and no source text, and the source is logged, within the limits of [ADR-0007](0007-secret-storage.md) decision 6.
 9. **Bank text appears only in one labeled field, `bank_text`.** It is the cleaned copy, cut at 200 characters ([ADR-0008](0008-untrusted-bank-text.md)). An error, a message, or a hint never contains bank text and names a transaction by its identifier.
 
 ### Limits

@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-06
+- **Amended:** 2026-12-06, how a time and a bank date are stored, and which code reads the clock (build-readiness audit)
 
 ## Context
 
@@ -61,7 +62,7 @@ This record sets the entities and their invariants, the money rules, and the ind
 
 ### Times and dates
 
-30. **Every time is stored in UTC.** This covers batch times, key creation and removal, sync results, and scheduled job runs.
+30. **Every time is stored in UTC.** This covers batch times, key creation and removal, sync results, and scheduled job runs. A time is an INTEGER of milliseconds since the Unix epoch; a bank date is TEXT YYYY-MM-DD. Only the adapters and the scheduler read the clock; they pass the current time into engine functions.
 31. **Bank dates are stored as calendar dates.** A posted date or an authorized date has no time and no time zone, so it never shifts when it is shown in another zone.
 
 ### Indexes
