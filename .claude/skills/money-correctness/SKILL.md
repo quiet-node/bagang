@@ -79,7 +79,7 @@ The rules that keep every amount and total exact and every change recorded, each
 - A sign change on an amount before it is stored, anywhere but the mapping of its source.
 - A `WHERE` clause or filter that restates posted, duplicate, or live-link conditions instead of using the one predicate.
 - `UPDATE`, `DELETE`, `INSERT OR REPLACE`, or `REPLACE INTO` on journal entries (the last two delete the existing row), `DELETE FROM` on any table the journal refers to, or `ON DELETE CASCADE`.
-- A change to an existing bank fact of ADR-0023 decision 4 by anything but the provider (the insert that creates a transaction, from the provider or a file import, is not a change: it writes them from the source as ADR-0023 decision 23 maps them, with the description as received, ADR-0024 decision 10): "the account, the amount, the posted date, Plaid's authorized date when present, and the description as received".
+- A change to an existing bank fact of ADR-0023 decision 4 by anything but the provider: "the account, the amount, the posted date, Plaid's authorized date when present, and the description as received".
 - A `commit()` before the journal entry is written, or a journal write on a second connection.
 - A change with no batch, or ordering by time instead of the identifier.
 
