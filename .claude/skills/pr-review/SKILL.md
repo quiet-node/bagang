@@ -11,7 +11,7 @@ One run of this skill is one round. The loop of [ADR-0027](../../../docs/decisio
 
 Placeholders: `<n>` is `$pr`. `<head>` and `<base>` are the full 40-character hashes pinned in step 2. `<dir>` is the review checkout made in step 5. Every `gh` command takes `--repo quiet-node/bagang`.
 
-A user-level hook can rewrite what `git` and `gh` print (on the owner's machine, `rtk hook claude` does: it can print `ok` for no output, or nothing for a diff against `origin/main`). So every check below that must print nothing, or must pass, tests an exit code or reads `--json` output, and every range names pinned hashes. Run each command exactly as written.
+A user-level hook can rewrite what `git` and `gh` print (on the owner's machine, `rtk hook claude` does: it can print `ok` for no output, or nothing for a diff against `origin/main`, and it makes `git diff --quiet` exit 0 whatever the diff). So every check below that must print nothing, or must pass, tests the exit code of a plumbing command such as `git diff-index`, or reads `--json` output, and every range names pinned hashes. Run each command exactly as written.
 
 Files of this skill, read when a step names them:
 
@@ -45,7 +45,7 @@ When you stop, say: "Pull request #<n> changes a skill, the rules an agent sessi
 Then check that the skills and the rules of this session are the default branch's. The command stops on any tracked file that differs from `origin/main`, and on any untracked or ignored path under `.claude/` or named `CLAUDE.md`, `CLAUDE.local.md`, or `AGENTS.md` at any depth, in any letter case. It skips only `settings.local.json` and the worktree folders inside `.claude/worktrees/`, never a file placed directly in `.claude/worktrees/`. Run this command in the checkout where this session started and, when that checkout is a linked worktree, also in the main working tree: the parent folder of `git rev-parse --path-format=absolute --git-common-dir`. A session in a linked worktree loads settings, hooks, and skills from the main working tree. Each run must print `same`; otherwise stop and run the skill from the main working tree, at `origin/main`. An owner's own `CLAUDE.local.md` stops the skill too: its text would load into every reviewer.
 
 ```sh
-git diff --quiet origin/main && test -z "$(git status --porcelain --ignored --untracked-files=all -- ':(icase).claude/' ':(icase)CLAUDE.md' ':(icase)CLAUDE.local.md' ':(icase)AGENTS.md' ':(glob,icase)**/CLAUDE.md' ':(glob,icase)**/CLAUDE.local.md' ':(glob,icase)**/AGENTS.md' ':(exclude,glob,icase)**/settings.local.json' | grep -i -v -E '^(!!|[?][?]) \.claude/worktrees/[^./][^/]*/')" && echo same
+git update-index -q --refresh; git diff-index --quiet origin/main -- && test -z "$(git status --porcelain --ignored --untracked-files=all -- ':(icase).claude/' ':(icase)CLAUDE.md' ':(icase)CLAUDE.local.md' ':(icase)AGENTS.md' ':(glob,icase)**/CLAUDE.md' ':(glob,icase)**/CLAUDE.local.md' ':(glob,icase)**/AGENTS.md' ':(exclude,glob,icase)**/settings.local.json' | grep -i -v -E '^(!!|[?][?]) \.claude/worktrees/[^./][^/]*/')" && echo same
 ```
 
 `git status --ignored` lists each ignored worktree folder as one line ending in `/`. The `grep` drops only those lines: a folder in `.claude/worktrees/` whose name does not start with a dot. A file there, or a `.claude` folder there, still stops the skill.
