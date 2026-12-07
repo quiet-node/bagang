@@ -15,6 +15,7 @@
 - **Amended:** 2026-12-06, squash merge pinned to the head commit, on a branch current with the default branch (decision 21, rules 8 and 9)
 - **Amended:** 2026-12-06, `.cargo/` and [ADR-0020](0020-code-layout-and-rust-tools.md) added to the harness paths, so the gate records are four; the alternate names of the harness paths and any symbolic link added, names compared without regard to case, and the scope of the check stated; the required check enforces the rule with the harness-path check that ticket #8 built (decisions 7 and 15)
 - **Amended:** 2026-12-06, the scope of the commit hook: `git commit` in its plain forms, checked on the tree that commit will store, and a refusal of a commit it cannot place or whose tree it cannot build (decision 3)
+- **Amended:** 2026-12-07, the trial of the deny rule and the hooks with permission prompts switched off, recorded after decision 4, which closes the open item on it
 
 ## Context
 
@@ -40,6 +41,18 @@ The following was checked on 2026-12-05.
 2. **One deny rule** in `.claude/settings.json` refuses a push to the default branch.
 3. **A hook before each commit** runs `cargo fmt --check` and `cargo check`, and blocks the commit when either fails or when the hook itself fails. It is a Claude Code hook that runs before each Bash command (a `PreToolUse` hook), not a git hook. The hook script inspects the command itself, because the hook's match filter is only a hint. It checks `git commit` in its plain forms (`git commit`, `git -C <dir> commit`, and `cd <dir> && git commit`), by building the tree that commit will store and running the checks there. It refuses a commit it cannot place, and a commit whose tree it cannot build, such as one that names paths. Other commands that create a commit (merge, cherry-pick, revert, pull, am, and rebase) are not checked. Like the deny rule, which stops only the common forms of a push, it guards against an honest mistake, not against a command written to evade it; the CI check of decision 7 is the gate that binds.
 4. **A hook when the agent stops** runs clippy and the unit tests, and sends the agent back to work when either fails. It is guarded so that it does not repeat without end.
+
+**Trial of the local gates, 2026-12-07.** The deny rule and the hooks of `.claude/settings.json` at commit `1d8b73d6e35f3473d92c265c49c35c6119214787` were tried once with Claude Code v2.1.300, in a desktop app session whose permission mode was `bypassPermissions`, with permission prompts switched off. The pushes ran in a clone of the repository whose `origin` was a local bare repository, so none could reach GitHub.
+
+- `git push origin main` was refused by the deny rule: "Blocked by security policy: matches deny pattern Bash(git push *main)".
+- `git -C . push origin main` ran. The deny rule does not stop it.
+- `sh -c 'git push origin main'` ran. The deny rule does not stop it.
+- A Python write to `.claude/settings.json` ran. Nothing stops it: no deny rule covers writes to `.claude/`.
+- A commit whose staged tree failed `cargo fmt --check` was blocked by the commit hook, which named the failure and the fix. After `cargo fmt`, a commit that formats and builds went through, although clippy failed on it.
+- With the session working in a worktree that held a clippy failure, the stop hook sent the agent back with clippy's output. On the next stop, with no change, it let the agent stop and showed "Stop checks still fail after one retry", so it does not repeat without end.
+- A subagent that only moved its shell into that worktree was not sent back when it stopped. The stop hooks check the session's working folder, not a folder a subagent moves to.
+
+So the deny rule stops the plain form of a push to the default branch, and only that form, as the Consequences below say. Nothing on GitHub's side binds until the repository is public (decision 22); the required check is the gate that binds.
 
 ### Merge gates
 
@@ -121,4 +134,3 @@ A decision marked "Deferred until the repository is public" is the design that r
 
 - Whether a ruleset with an empty bypass list binds the owner of a repository in a personal account. To be tested in the going-public checklist ([ADR-0019](0019-license-and-repository.md) decision 7). If it does not, the repository belongs in an organization.
 - The form of the separate identity: a GitHub App, or one machine account that the owner creates. To be settled in the going-public checklist.
-- Whether the hooks and the deny rule hold when Claude Code runs with permission prompts switched off. To be tested in step 4 of decision 14, with the Claude Code version pinned at v2.1.295 or later.
