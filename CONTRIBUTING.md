@@ -1,10 +1,10 @@
 # Contributing
 
-The repository is private until the project is ready to be open sourced ([ADR-0019](docs/decisions/0019-license-and-repository.md)). Only the owner and the AI agents the owner runs work on it.
+The repository is public. Only the owner and the AI agents the owner runs work on it ([ADR-0019](docs/decisions/0019-license-and-repository.md)).
 
 Outside contributions are not accepted yet. The terms under which contributions are taken have not been decided ([ADR-0019](docs/decisions/0019-license-and-repository.md)), and pull requests from outside the project will be closed until they are.
 
-Once the repository is public, ordinary problems and questions are welcome as issues.
+Ordinary problems and questions are welcome as issues.
 
 A security problem is never reported in a public issue. Report it privately, as [SECURITY.md](SECURITY.md) describes.
 

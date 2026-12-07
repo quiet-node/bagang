@@ -1,8 +1,9 @@
-# ADR-0019: License and repository: AGPL-3.0, private until open sourced
+# ADR-0019: License and repository: AGPL-3.0, public since 2026-12-07
 
 - **Status:** Accepted
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, secret scanning and push protection are switched on, the limit of a sign-off for contributions, the repository's account ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-07, the owner decides to make the repository public now; the separate identity moves to the last step of the checklist, so the ruleset first requires the pull request and the check, and the approval follows once the identity exists (decisions 3 and 7)
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then
 
 ## Context
@@ -24,17 +25,17 @@ The following was checked on 2026-12-05 and 2026-12-06. It is a reading of licen
 
 1. **The license is AGPL-3.0.** The `LICENSE` file is part of the first commit.
 2. **The copyright is held by the owner of the project.**
-3. **The repository is private until the project is ready to be open sourced.** It lives under the `quiet-node` account ([ADR-0018](0018-product-name.md)), which stays on GitHub's Free plan. Only the owner and the AI agents the owner runs work on it. Until it is public, the binding merge gate of [ADR-0021](0021-gates-and-harness-build-order.md) is deferred, and the merge rules are guidance in `CLAUDE.md`. The repository is made public by following the checklist in decision 7.
+3. **The repository is public, made so on 2026-12-07 by the owner's decision, by the checklist in decision 7.** It lives under the `quiet-node` account ([ADR-0018](0018-product-name.md)), which stays on GitHub's Free plan. Only the owner and the AI agents the owner runs work on it. Until the checklist is done, the parts of the binding merge gate of [ADR-0021](0021-gates-and-harness-build-order.md) that it has not switched on are deferred, and the merge rules are guidance in `CLAUDE.md`. It was private first, until the project was ready to be open sourced; the owner made it public when the included CI allowance of a private repository ran out in two days ([ADR-0026](0026-test-strategy-and-engineering-standards.md) decision 27).
 4. **No outside contribution is accepted yet.** A contribution from another person would add a second copyright holder. The terms under which contributions are taken are decided first.
 5. **The license of every dependency is checked in CI** against a list of allowed licenses ([ADR-0020](0020-code-layout-and-rust-tools.md)).
 6. **The owner switches on secret scanning, push protection, and private vulnerability reporting** for the repository. `SECURITY.md` says how to report. Deferred until the repository is public: the checklist in decision 7 does it.
 7. **The going-public checklist.** The owner does each step, in this order.
-   1. Before the repository is made public: create the separate identity for agents ([ADR-0021](0021-gates-and-harness-build-order.md) decision 9), proven with one pull request that it opens and the owner approves.
-   2. Before the repository is made public: search the whole history for secrets, and remove any secret that is found.
-   3. Before the repository is made public: confirm that `CONTRIBUTING.md` and `SECURITY.md` are true for a public repository.
-   4. Once the repository is public: switch on the ruleset on the default branch and the ruleset on version tags, with the settings ADR-0021 records (decisions 5 to 8 and 16). Prove them with a pull request that fails the check, with an attempt by the author to approve a pull request, and with the test in ADR-0021's open items of whether an empty bypass list binds the owner.
-   5. Once the repository is public: switch on secret scanning, push protection, and private vulnerability reporting.
-   6. Once the repository is public: add the artifact attestation to the release workflow ([ADR-0022](0022-release-pipeline.md) decision 4).
+   1. Before the repository is made public: search the whole history for secrets, and remove any secret that is found. Done on 2026-12-07: every commit of every branch and pull request, and every issue, pull request, and comment, held no secret and no real financial data.
+   2. Before the repository is made public: confirm that `CONTRIBUTING.md` and `SECURITY.md` are true for a public repository.
+   3. Once the repository is public: switch on the ruleset on the default branch, with the settings of ADR-0021 decisions 5 to 7, and the ruleset on version tags (decision 16). Prove the first with a pull request that fails the check, and with the test in ADR-0021's open items of whether an empty bypass list binds the owner.
+   4. Once the repository is public: switch on secret scanning, push protection, and private vulnerability reporting.
+   5. Once the repository is public: add the artifact attestation to the release workflow ([ADR-0022](0022-release-pipeline.md) decision 4).
+   6. Last: create the separate identity for agents ([ADR-0021](0021-gates-and-harness-build-order.md) decision 9), proven with one pull request that it opens and the owner approves. Then add the approval of ADR-0021 decision 8 to the ruleset, and prove it with an attempt by the author to approve a pull request. The checklist is done.
 
 ## Alternatives considered
 
