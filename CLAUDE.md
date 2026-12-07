@@ -8,7 +8,7 @@ This file is guidance: a model can ignore it. Issue #5 expands it.
 
 ## Merge rules
 
-The repository is private, so no ruleset enforces these rules on GitHub's side ([ADR-0021](docs/decisions/0021-gates-and-harness-build-order.md) decisions 21 and 22).
+Until the going-public checklist of [ADR-0019](docs/decisions/0019-license-and-repository.md) decision 7 is done, GitHub's ruleset enforces only part of these rules, and the rest are guidance ([ADR-0021](docs/decisions/0021-gates-and-harness-build-order.md) decisions 21 and 22). In these rules, "until the repository is public" means until that checklist is done.
 
 - Every change reaches the default branch through a pull request.
 - Nobody pushes to the default branch directly.

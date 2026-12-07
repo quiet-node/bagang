@@ -84,7 +84,7 @@ The following was checked on 2026-12-06.
 
 - Each pull request costs review time and plan usage.
 - The author and the reviewers are the same underlying model and share blind spots. Fresh context, separate lenses, and the tests reduce this but do not remove it.
-- While the repository is private, nothing on GitHub's side enforces the review ([ADR-0021](0021-gates-and-harness-build-order.md) decision 22). The rule is guidance, and the recorded comment is what makes a skipped review visible.
+- Until the going-public checklist of [ADR-0019](0019-license-and-repository.md) decision 7 adds the owner's approval to the ruleset, nothing on GitHub's side enforces the review ([ADR-0021](0021-gates-and-harness-build-order.md) decision 22). The rule is guidance, and the recorded comment is what makes a skipped review visible.
 
 ## Open items
 

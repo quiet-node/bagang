@@ -198,7 +198,7 @@ jobs:
           fi
           python3 "$script" "$base" "$head"
 
-  # The one check the merge rules require. No ruleset requires it on GitHub's side while the repository is private (ADR-0021 decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
+  # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
   required:
     name: required
     if: always()
