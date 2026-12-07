@@ -33,7 +33,7 @@ Every pull request is reviewed as [ADR-0027](docs/decisions/0027-pull-request-re
 - At most 3 rounds, and the count never restarts. Round 1 reviews the whole pull request, and each reviewer reports every finding then. Rounds 2 and 3 review only the commits since the last round; a new finding there counts only if the fix caused it or it is a blocker. After round 3, an open should-fix finding goes to one follow-up issue and the round counts as clean; an open blocker goes to the owner.
 - Each round is one short comment on the pull request, naming the full hash of the commit it reviewed: the reviewers that ran, one line for each confirmed finding, one line for each refuted finding with its reason, and what was fixed. A clean round counts only for the last commit: any push after it needs a new round, except a push that only merges the default branch into the branch, with no conflict to resolve. That push needs a green CI run, or its recorded stand-in ([ADR-0026](docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 27), and no new round, and the agent that leads the work records the new head's full hash in a comment.
 - When it runs. Documents or harness, and no product code: once CI is green, or its recorded stand-in ([ADR-0026](docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 27). Product code: after the owner's trial and after the tests and coverage are added. A fix made after the trial that changes behavior the owner tried is named in the round comment, and the merge waits until the owner has tried that fix and confirmed it.
-- Only Claude Code's own review tools are used: `/code-review`, `/security-review`, and subagents with fresh context. A reviewer never uses the `--fix` or `--comment` mode of `/code-review`. The agent that leads the work posts each round's comment, and runs the review by hand until the review skill exists.
+- Only Claude Code's own review tools are used: `/code-review`, `/security-review`, and subagents with fresh context. A reviewer never uses the `--fix` or `--comment` mode of `/code-review`. The agent that leads the work runs each round with the `pr-review` skill (`/pr-review <n>`) and posts its comment. A pull request that changes a skill, the rules an agent session loads, or a symbolic link is reviewed by hand, with the default branch's copy of the skill's prompts, as that skill says.
 
 ## Git
 
@@ -74,6 +74,16 @@ A pull request is done when all of these hold ([ADR-0026](docs/decisions/0026-te
 4. The required check passes on Linux and macOS, or, for a pull request that changes no product code, the recorded stand-in of ADR-0026 decision 27 exists.
 5. The owner approves after the last push. This is deferred until the repository is public; until then, the merge rules above apply.
 6. A review round that ended clean is recorded on the pull request. For product code the review runs after items 2 and 3; for a pull request with no product code it runs once CI is green, or its recorded stand-in exists.
+
+## Skills
+
+Load the skill before the task it names. A skill quotes the records; when a skill and a record disagree, follow the record.
+
+| Task | Skill |
+|---|---|
+| Writing, changing, or reviewing Rust code or `Cargo.toml` | `rust-standards` |
+| Code that holds, parses, adds, or shows an amount; a total, the overview, the work queue, or the counted set; the journal, undo, or bank facts | `money-correctness`, with `rust-standards` |
+| Running a review round on a pull request | `pr-review`: `/pr-review <n>` |
 
 ## Where the design lives
 
