@@ -11,7 +11,7 @@ One run of this skill is one round. The loop of [ADR-0027](../../../docs/decisio
 
 Placeholders: `<n>` is `$pr`. `<head>` and `<base>` are the full 40-character hashes pinned in step 2. `<dir>` is the review checkout made in step 5. Every `gh` command takes `--repo quiet-node/bagang`.
 
-A user-level hook can rewrite what `git` and `gh` print (on the owner's machine, `rtk hook claude` does: it can print `ok` for no output, or nothing for a diff against `origin/main`, and it makes `git diff --quiet` exit 0 whatever the diff). So every check below that must print nothing, or must pass, tests the exit code of a plumbing command such as `git diff-index`, or reads `--json` output, and every range names pinned hashes. Run each command exactly as written.
+A user-level hook can rewrite what `git` and `gh` print (on the owner's machine, `rtk hook claude` does: it can print `ok` for no output, or nothing for a diff against `origin/main`, and it makes `git diff --quiet` exit 0 whatever the diff). So every check below that must print nothing, or must pass, tests an exit code, of a plumbing command such as `git diff-index` or of `test -z "$(...)"` over output captured inside `$(...)`, which the hook does not rewrite, or reads `--json` output, and every range names pinned hashes. Run each command exactly as written.
 
 Files of this skill, read when a step names them:
 
