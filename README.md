@@ -22,3 +22,5 @@ Outside contributions are not accepted yet. See [CONTRIBUTING.md](CONTRIBUTING.m
 ## License
 
 [AGPL-3.0](LICENSE).
+
+Ruleset proof: this line is never merged.
