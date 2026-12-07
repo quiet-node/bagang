@@ -21,11 +21,11 @@ Files of this skill, read when a step names them:
 - [round-comment.md](round-comment.md): the round comment, and the comment after a stop at the cap.
 - [head-update-comment.md](head-update-comment.md): the comment for a push that only brings the branch up to date.
 
-## 1. Refuse to run as the author
+## 1. Who leads the round
 
 "The author never acts as a reviewer or as the skeptic of its own change." (ADR-0027 decision 8)
 
-If this session wrote, edited, or committed any part of pull request #<n>, it is the author: stop and say "This session wrote pull request #<n>, so it cannot run its review."
+The session that leads the round may be the author: it runs the steps and posts the comment, and it judges no finding. Every reviewer and the skeptic is a new agent with fresh context (steps 7 and 8), never a fork. The lead copies each finding and each verdict as the agent returned it: it drops none, changes no level, and adds no finding of its own.
 
 ## 2. Pin the head, and refuse a change to the review rules
 
