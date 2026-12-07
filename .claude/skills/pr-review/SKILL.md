@@ -61,7 +61,7 @@ Follow ADR-0027 decision 13. Run the harness-path check of [classes.md](classes.
 
 ## 4. Count the round
 
-1. `gh pr view <n> --repo quiet-node/bagang --json comments`. Find every comment whose first line starts with `## Review round` and every one that starts with `## After round`. Every comment is posted from the owner's account, so the author login does not tell a round from an owner's decision: only these headings do.
+1. `gh pr view <n> --repo quiet-node/bagang --json comments`. Find every comment whose first line starts with `## Review round`. Every comment is posted from the owner's account, so the author login does not tell a round apart: only that heading does. After the owner's decision on a blocker (a `## After round` comment), the owner names the next step, and the lead follows it.
 2. This round's number is one more than the highest earlier `## Review round` number, or 1 if there is none.
 3. "At most 3 rounds." "The count never restarts." (ADR-0027 decision 6) If this round's number would be 4 or more, stop: the work waits for the owner.
 4. Round 1 reviews the whole change. For rounds 2 and 3, write down the head named by the latest `## Review round` comment as `<since>`: those rounds review only `<since>..<head>`, and a new finding there counts only if the fix caused it, or if it is a blocker.
@@ -107,7 +107,7 @@ If any check fails, the round is void: post nothing, find out what changed the b
 
 ## 10. Post the round comment
 
-1. Fill [round-comment.md](round-comment.md). The result is clean when it has no confirmed blocker and no confirmed should-fix finding. In round 3, a confirmed should-fix finding with no blocker goes to one follow-up issue (`gh issue create --repo quiet-node/bagang --body-file <file>`, one line per finding), and the round counts as clean; a confirmed blocker gives the stopped result.
+1. Fill [round-comment.md](round-comment.md). The result is clean when it has no confirmed blocker and no confirmed should-fix finding. In round 3, a confirmed should-fix finding with no blocker goes to one follow-up issue (`gh issue create --repo quiet-node/bagang --title "Follow-up from review of #<n>" --body-file <file>`, one line per finding), and the round counts as clean; a confirmed blocker gives the stopped result.
 2. Run `mktemp -d` and note the absolute folder it prints. Write the comment to `round.md` in that folder, outside the repository, and post it with `gh pr comment <n> --repo quiet-node/bagang --body-file <that folder>/round.md`. Never pass the comment as inline text.
 3. Leave `<dir>`: `cd` back to the checkout where this session started, then `git worktree remove <dir>`.
 

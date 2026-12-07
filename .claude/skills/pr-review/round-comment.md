@@ -5,7 +5,7 @@
 The lead fills the template, writes it to a file outside the repository, and posts it with `gh pr comment <n> --repo quiet-node/bagang --body-file <file>`. The first line stays `## Review round <number>`: step 4 of [SKILL.md](SKILL.md) counts rounds by that heading.
 
 - Each line is at most 2 short sentences. No praise, no recap, no em dash or en dash.
-- A finding the skeptic confirmed goes under Confirmed; one it refuted goes under Refuted, with its reason. At most 5 notes.
+- A finding the skeptic confirmed goes under Confirmed; one it refuted goes under Refuted, with its reason. A finding it downgraded because the defect predates the change goes under Notes, with its original level. At most 5 notes.
 - Fixed: for round 1, `Nothing: round 1.` For rounds 2 and 3, each commit of `git rev-list --parents --format='%s' <previous round's head>..<head> ^<base>` with the finding it fixes; a commit with two parents, one on the default branch, is listed as a merge of the default branch. For product code, name each commit that changes behavior the owner tried.
 
 ## Template
