@@ -37,6 +37,7 @@ The rules that keep every amount and total exact and every change recorded, each
 - "One predicate defines what is counted, and every total uses it: posted, not marked as a duplicate, and with at least one live link to a source (decision 5)." "It is written once in the engine." (ADR-0023 decision 29)
 - "A link is live when its source has not removed the transaction and its source is not an excluded import." (ADR-0023 decision 5)
 - "The overview's pending line is the one exception: it totals and counts the pending transactions that are not marked as a duplicate and have at least one live link" ([ADR-0025](../../../docs/decisions/0025-operation-contract.md) decision 4)
+- "The work queue lists a transaction when it has no category, is not marked as a duplicate, and has at least one live link, whether it is pending or posted." (ADR-0023 decision 29) It is the other filter that does not use the counted predicate.
 
 ### The journal
 
@@ -77,7 +78,7 @@ The rules that keep every amount and total exact and every change recorded, each
 - `f32`, `f64`, `parse::<f64>`, `as f64`, `.round()`, or a decimal-number crate near an amount.
 - An amount typed as `i32` or `u64`, or `+`, `-`, `wrapping_`, or `saturating_` on a bare `i64` amount.
 - A sign change on an amount before it is stored, anywhere but the mapping of its source.
-- A `WHERE` clause or filter that restates posted, duplicate, or live-link conditions instead of using the one predicate.
+- A total, or a filter of the counted set, that restates posted, duplicate, or live-link conditions instead of using the one predicate. The pending line and the work queue follow their own rules quoted above.
 - `UPDATE`, `DELETE`, `INSERT OR REPLACE`, or `REPLACE INTO` on journal entries (the last two delete the existing row), `DELETE FROM` on any table the journal refers to, or `ON DELETE CASCADE`.
 - A change to an existing bank fact of ADR-0023 decision 4 by anything but the provider: "the account, the amount, the posted date, Plaid's authorized date when present, and the description as received".
 - A `commit()` before the journal entry is written, or a journal write on a second connection.
