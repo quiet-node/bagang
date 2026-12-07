@@ -16,6 +16,7 @@
 - **Amended:** 2026-12-06, `.cargo/` and [ADR-0020](0020-code-layout-and-rust-tools.md) added to the harness paths, so the gate records are four; the alternate names of the harness paths and any symbolic link added, names compared without regard to case, and the scope of the check stated; the required check enforces the rule with the harness-path check that ticket #8 built (decisions 7 and 15)
 - **Amended:** 2026-12-06, the scope of the commit hook: `git commit` in its plain forms, checked on the tree that commit will store, and a refusal of a commit it cannot place or whose tree it cannot build (decision 3)
 - **Amended:** 2026-12-07, the trial of the deny rule and the hooks with permission prompts switched off, recorded after decision 4; the open item narrowed to Claude Code's own deny check
+- **Amended:** 2026-12-07, the repository is made public before the separate identity exists: the ruleset of decisions 5 to 7 is switched on when it goes public, and decisions 8 to 10 return once the identity exists, the last step of the going-public checklist
 
 ## Context
 
@@ -56,7 +57,7 @@ So the deny rule stops the common forms of a push to the default branch only, as
 
 ### Merge gates
 
-A decision marked "Deferred until the repository is public" is the design that returns when the going-public checklist is done ([ADR-0019](0019-license-and-repository.md) decision 7). Until then, decisions 21 and 22 hold.
+A decision marked "Deferred until the repository is public" is the design that returns when the going-public checklist is done ([ADR-0019](0019-license-and-repository.md) decision 7). In these records, "until the repository is public" means until that checklist is done. The ruleset of decisions 5 to 7 is switched on when the repository is made public; decisions 8 to 10 return when the separate identity exists, the checklist's last step. Until the checklist is done, decisions 21 and 22 hold for every rule the ruleset does not yet enforce.
 
 5. **One ruleset protects the default branch, and its bypass list is empty.** It binds the owner as well. Deferred until the repository is public.
 6. **Every change arrives as a pull request.** The ruleset forbids a force push and a deletion of the branch, requires a linear history, and allows only a squash merge. The ruleset is deferred until the repository is public; until then, decision 21 states the rule as guidance.
@@ -118,7 +119,7 @@ A decision marked "Deferred until the repository is public" is the design that r
 - **Agents working under the owner's own GitHub account.** The owner would be the author of every pull request and could approve none of them.
 - **Deny rules on `--no-verify` and on writes to `.claude/`, `CODEOWNERS`, and `.github/`** (the earlier decision 2). They blocked planned work on the harness files and did not bind: other command forms get past them. `--no-verify` protected nothing, because the commit hook is a Claude Code hook and not a git hook. The owner's review as code owner is what binds.
 - **A check in the required job that rejects a change which weakens a gate, and a lint of the harness files** (the earlier decision 7). Built-in lints that require a written reason replace the first ([ADR-0001](0001-agent-harness.md), decision 6). The second served vendored skills that are no longer added up front.
-- **The ruleset before the separate identity** (the earlier build order). Until the identity existed, no one could approve the owner's own pull requests, so nothing could merge.
+- **The ruleset before the separate identity** (the earlier build order). Until the identity existed, no one could approve the owner's own pull requests, so nothing could merge. This rejects a ruleset that requires the approval before the identity exists; the ruleset without the approval, decisions 5 to 7, comes first since 2026-12-07.
 
 ## Consequences
 
