@@ -45,7 +45,8 @@ The following was checked on 2026-12-05.
 **Trial of the local gates, 2026-12-07.** The deny rule and the hooks of `.claude/settings.json` at commit `1d8b73d6e35f3473d92c265c49c35c6119214787` were tried once in a session of the Claude Code desktop app, v2.1.335 as its transcript records, whose permission mode was `bypassPermissions`, with permission prompts switched off. The pushes ran in a clone of the repository whose `origin` was a local bare repository, so none could reach GitHub. Two of the owner's user-level hooks also ran before each Bash command: the context-mode plugin, which refuses a command that matches a deny pattern of the settings, and rtk, which rewrites `git` commands to `rtk git`.
 
 - `git push origin main` was refused: "Blocked by security policy: matches deny pattern Bash(git push *main)". The refusal came from the context-mode plugin's hook, which reads the same deny rule, so Claude Code's own permission check was not reached.
-- `git -C . push origin main`, `sh -c 'git push origin main'`, and `FOO=1 git push origin main` ran. Neither the plugin nor Claude Code stopped them.
+- `git -C . push origin main` and `sh -c 'git push origin main'` ran. Neither the plugin nor Claude Code stopped them.
+- `FOO=1 git push origin main` ran, but rtk had rewritten it to `FOO=1 rtk git push origin main` first, so it does not test the deny rule.
 - A Python write to `.claude/settings.json` ran. Nothing stops it: no deny rule covers writes to `.claude/`.
 - A commit whose staged tree failed `cargo fmt --check` was blocked by the commit hook, which named the failure and the fix. After `cargo fmt`, a commit that formats and builds went through, although clippy failed on it.
 - With the session working in a worktree that held a clippy failure, the stop hook sent the agent back with clippy's output. On the next stop, with no change, it let the agent stop and showed "Stop checks still fail after one retry", so it does not repeat without end.
@@ -131,6 +132,6 @@ A decision marked "Deferred until the repository is public" is the design that r
 
 ## Open items
 
-- Whether Claude Code's own deny check, apart from the owner's user-level hooks, refuses the plain push to the default branch with permission prompts switched off. The trial of 2026-12-07 after decision 4 did not reach it. To be tried in a session without those hooks.
+- Whether Claude Code's own deny check, apart from the owner's user-level hooks, refuses the plain push to the default branch, and the same push behind an environment variable, with permission prompts switched off. The trial of 2026-12-07 after decision 4 did not reach it. To be tried in a session without those hooks.
 - Whether a ruleset with an empty bypass list binds the owner of a repository in a personal account. To be tested in the going-public checklist ([ADR-0019](0019-license-and-repository.md) decision 7). If it does not, the repository belongs in an organization.
 - The form of the separate identity: a GitHub App, or one machine account that the owner creates. To be settled in the going-public checklist.
