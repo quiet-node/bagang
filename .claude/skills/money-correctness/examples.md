@@ -150,7 +150,7 @@ fn digits(text: &str) -> Result<i64, ParseAmountError> {
 mod tests;
 ```
 
-The tests, with the property test of ADR-0026 decision 4 (proptest, a dev-dependency named in [ADR-0014](../../../docs/decisions/0014-standard-building-blocks.md) decision 12):
+The tests, with the two property tests of ADR-0026 decision 4, exact cents and the refusal of more than two decimal places (proptest, a dev-dependency named in [ADR-0014](../../../docs/decisions/0014-standard-building-blocks.md) decision 12):
 
 ```rust
 use super::{ParseAmountError, parse_cents};
@@ -198,6 +198,14 @@ proptest! {
         let sign = if count < 0 { "-" } else { "" };
         let text = format!("{sign}{}.{:02}", magnitude / 100, magnitude % 100);
         prop_assert_eq!(parse_cents(&text), Ok(Cents::new(count)));
+    }
+
+    #[test]
+    fn more_than_two_decimals_is_refused(count in -i64::MAX..=i64::MAX, extra in "[0-9]{1,4}") {
+        let magnitude = count.unsigned_abs();
+        let sign = if count < 0 { "-" } else { "" };
+        let text = format!("{sign}{}.{:02}{extra}", magnitude / 100, magnitude % 100);
+        prop_assert_eq!(parse_cents(&text), Err(ParseAmountError::TooManyDecimals));
     }
 }
 ```
