@@ -92,6 +92,13 @@ jobs:
             echo "::error::The test output could not be read."
             exit 2
           fi
+      # The hook tests build throwaway crates outside the repository, where rust-toolchain.toml does not apply, so the step points them at the pinned toolchain, which has clippy and rustfmt.
+      - name: Test the local hooks
+        shell: bash
+        run: |
+          RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d ' ' -f 1)"
+          export RUSTUP_TOOLCHAIN
+          bash .claude/hooks/test-hooks.sh
 
   deny:
     name: cargo-deny
