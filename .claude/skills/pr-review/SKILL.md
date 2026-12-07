@@ -63,8 +63,8 @@ Follow ADR-0027 decision 13. Run the harness-path check of [classes.md](classes.
 
 1. `gh pr view <n> --repo quiet-node/bagang --json comments`. Find every comment whose first line starts with `## Review round` and every one that starts with `## After round`. Every comment is posted from the owner's account, so the author login does not tell a round from an owner's decision: only these headings do.
 2. This round's number is one more than the highest earlier `## Review round` number, or 1 if there is none.
-3. Its count toward the cap is the number of `## Review round` comments that did not end clean, after the last `## After round` comment that records the owner choosing more fixes. If this round does not end clean, it adds 1. "After 3 rounds that do not end clean, the work stops and goes to the owner with the open findings. ... After the owner chooses more fixes, the count restarts at 0." (ADR-0027 decision 6)
-4. If the count of step 4.3, before this round, is already 3 or more, stop: the work waits for the owner, whatever result the latest `## Review round` comment states.
+3. "At most 3 rounds." "The count never restarts." (ADR-0027 decision 6) If this round's number would be 4 or more, stop: the work waits for the owner.
+4. Round 1 reviews the whole change. For rounds 2 and 3, write down the head named by the latest `## Review round` comment as `<since>`: those rounds review only `<since>..<head>`, and a new finding there counts only if the fix caused it, or if it is a blocker.
 
 ## 5. Make the review checkout
 
@@ -90,7 +90,7 @@ For each lens, start one agent with the Agent tool, `subagent_type: general-purp
 - Never fork the conversation for a reviewer: a fork inherits this session's history, and a reviewer "starts with fresh context" (ADR-0027 decision 1).
 - Every lens except security runs `/code-review high <n>`. The security lens runs `/security-review`.
 
-Collect the findings. Drop none. Each finding has a file and line, a concrete failure, and one level. A reviewer that answers `Wrong checkout:` or `Empty diff:` voids the round: post nothing, find out why the checkout was wrong, leave the review checkout and remove it as step 10.3 does, with `git worktree remove --force <dir>`, and start the round again.
+Collect the findings. Drop none. Each finding has a file and line, a concrete failure, and one level. A reviewer that answers `Wrong checkout:` or `Empty diff:` does not void the round: find out why, fix the cause, and start a new reviewer for that lens only. Keep every finding the other reviewers returned.
 
 ## 8. Start the skeptic
 
@@ -107,12 +107,12 @@ If any check fails, the round is void: post nothing, find out what changed the b
 
 ## 10. Post the round comment
 
-1. Fill [round-comment.md](round-comment.md). The result is clean when it has no confirmed blocker and no confirmed should-fix finding. If it is not clean and, with this round, the count of step 4.3 is 3 or more, use the stopped result.
+1. Fill [round-comment.md](round-comment.md). The result is clean when it has no confirmed blocker and no confirmed should-fix finding. In round 3, a confirmed should-fix finding with no blocker goes to one follow-up issue (`gh issue create --repo quiet-node/bagang --body-file <file>`, one line per finding), and the round counts as clean; a confirmed blocker gives the stopped result.
 2. Run `mktemp -d` and note the absolute folder it prints. Write the comment to `round.md` in that folder, outside the repository, and post it with `gh pr comment <n> --repo quiet-node/bagang --body-file <that folder>/round.md`. Never pass the comment as inline text.
 3. Leave `<dir>`: `cd` back to the checkout where this session started, then `git worktree remove <dir>`.
 
 ## 11. After the round
 
-- Not clean, below the cap: hand the confirmed blockers and should-fix findings to the author. "The author fixes every confirmed blocker and every confirmed should-fix finding." (ADR-0027 decision 5) Run this skill again on the new head.
-- Stopped at the cap: the work goes to the owner. When the owner decides, post that decision as a comment whose first line is `## After round <number>`, from the second template in [round-comment.md](round-comment.md).
+- Not clean, round 1 or 2: hand the confirmed findings to the author. "The author fixes every confirmed blocker and every confirmed should-fix finding." (ADR-0027 decision 5) Run this skill again on the new head.
+- Stopped: the work goes to the owner. Post the owner's decision from the second template in [round-comment.md](round-comment.md).
 - Clean: the merge pins `<head>` with `--match-head-commit`, as ADR-0021 decision 21 rule 8 sets out. Any later push needs a new round, except a push that only merges the default branch into the branch, with no conflict to resolve: for that push, follow [head-update-comment.md](head-update-comment.md).
