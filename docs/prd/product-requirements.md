@@ -6,6 +6,7 @@
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](../decisions/0019-license-and-repository.md))
 - **Amended:** 2026-12-06, pull request review added ([ADR-0027](../decisions/0027-pull-request-review.md))
 - **Amended:** 2026-12-08, the repository is public: the license line, the gates, and the release step state the public repository (readiness audit, findings DEP-03 and F2)
+- **Amended:** 2026-12-08, the owner's answers to the version 1 questions recorded: file import kept and built last, approval by owner command accepted, the Linux install a ticket of its own, and the detailed boundaries approved ([#21](https://github.com/quiet-node/bagang/issues/21))
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
@@ -41,6 +42,7 @@ Version 1 removes one manual chore: sorting transactions into categories by hand
 - Connect bank and credit card accounts.
 - Import every transaction automatically.
 - Classify each transaction into a category, performed by the agent rather than the owner.
+- Import bank files (OFX, QFX, and CSV), built last in version 1, after the Plaid path (section 6).
 - Show an overview of spending per category. Income, transfers between the owner's own accounts, pending transactions, and uncategorized transactions are each shown on a line of their own, so nothing left out of spending is left out silently.
 
 ### Limits
@@ -63,7 +65,7 @@ Version 1 removes one manual chore: sorting transactions into categories by hand
 
 ### Detailed boundaries
 
-This is a draft that awaits the owner's approval.
+Approved by the owner on 2026-12-08 ([#21](https://github.com/quiet-node/bagang/issues/21)).
 
 - **US dollars only.** A transaction in another currency is not stored. The report of a sync, or of an OFX or QFX import, counts it as skipped. A CSV file in another currency is refused whole.
 - **History.** Every bank connection asks Plaid for 730 days of history. Some banks return less. Older history can come from a bank file import.
@@ -73,6 +75,17 @@ This is a draft that awaits the owner's approval.
 - **No erasing of imported data.** Bank facts are frozen and nothing is deleted. A file imported into the wrong account is excluded instead: each of its transactions that no other live source supplied is kept but no longer counted, and the exclusion is journaled.
 - **Accounts.** An account is created when a bank is connected, or by the owner for an account that has no provider and is fed by bank files. The engine creates no account outside these two steps: a transaction for an account it does not know is skipped and reported. The owner can close an account. An account that belongs to a provider connection cannot be closed while the connection exists, and removing a connection closes its accounts. A closed account keeps its history, stays counted, and accepts no import. The owner can repair a connection and can remove one. A removed connection is kept, marked with the time it was removed, and its transactions stay counted. Connecting, repairing, and removing a connection are not undone. Reconnecting a bank does not double its history: each account records the institution and the last four digits the provider reports, and when a new connection supplies an account that matches a closed one on both, the connect command asks the owner whether it is the same account. On yes, the closed account is reopened and joined to the new connection, and the new connection's transactions link to those already held by the ordinary matching rule. On no, a new account is created.
 - **What the overview counts.** One rule defines what is counted, and every total uses it: a transaction is counted when it is posted, is not marked as a duplicate, and has at least one live link to a source, as [ADR-0023](../decisions/0023-data-model-and-money-rules.md) decision 5 defines it. So a removal by the provider stops counting a transaction only when no other live source still reports it. The overview shows spending per category, income, transfers (total and count), pending (total and count), and uncategorized (total and count). The pending line totals and counts the pending transactions that are not marked as duplicates and have at least one live link. Periods use the date the bank posted the transaction.
+
+### Owner decisions on the scope of version 1
+
+The owner answered these on 2026-12-08 ([#21](https://github.com/quiet-node/bagang/issues/21)).
+
+- **File import stays in version 1, built last.** A CSV file states its currency, which must be US dollars, and a negative number in a debit or credit column refuses the file ([ADR-0024](../decisions/0024-file-import.md) decision 5).
+- **Approval by owner command is accepted.** Where the agent's client has no dialog, the owner approves or declines a category change with an owner command (section 5).
+- **The Linux install is tested once, in a ticket of its own** ([#74](https://github.com/quiet-node/bagang/issues/74)). The first sprint proves the install on a Mac only. The Linux build stays in CI and in the release.
+- **The detailed boundaries above are approved as written.**
+- **Plaid's written answer on its policy gates the public release only** ([#75](https://github.com/quiet-node/bagang/issues/75), section 6).
+- **The chat application tested is the Claude desktop app.** Which clients without a terminal reach the engine is probed first, in [#77](https://github.com/quiet-node/bagang/issues/77) (section 5).
 
 ## 4. Success metrics
 
@@ -156,7 +169,7 @@ See [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md).
 - Which agent platforms can connect to MCP only by starting a local helper program.
 - Which agent platforms beyond the four named above support MCP elicitation.
 - MCP support in each agent platform the project claims to support.
-- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and one chat application.
+- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and the Claude desktop app.
 - For each agent platform, the result of the test of what counts as no terminal, or confined, with the settings it was run under.
 - Which agents are supported. The owner chooses them from the agents whose test result is recorded.
 
@@ -217,7 +230,7 @@ Transaction descriptions are written by third parties, and an agent can mistake 
 
 - The Plaid Trial plan was introduced in April 2026 and can change. Leaving it for a paid plan requires a security questionnaire and OAuth registration.
 - The Trial plan is open only to teams in the United States or Canada created on or after 2026-04-15 with no prior Production access.
-- Plaid's terms neither clearly allow nor forbid personal use with self-hosted open-source software. Plaid's developer policy also has a clause on distributing end-user data, and in this design the owner's bank data reaches the vendor of the owner's AI agent. A written answer from Plaid on both is needed before the public release.
+- Plaid's terms neither clearly allow nor forbid personal use with self-hosted open-source software. Plaid's developer policy also has a clause on distributing end-user data, and in this design the owner's bank data reaches the vendor of the owner's AI agent. A written answer from Plaid on both is needed before the public release ([#75](https://github.com/quiet-node/bagang/issues/75)).
 - Rejected routes: Teller (API reported withdrawn), scraping bank websites (violates bank terms and risks account lockouts), and parsing alert emails (unstable formats, incomplete data).
 
 ## 7. Architecture
@@ -291,7 +304,7 @@ The first sprint builds one thin path through the whole product, including a rel
 5. Verify which agent clients without a terminal reach the local MCP address, before any further MCP work (section 5, "To verify before finalizing").
 6. The scheduler, the daily backup, and restore.
 7. The release: a tag `v0.0.1` produces archives, checksums, and attestations.
-8. The install: the tap and the formula with its service. The engine is installed and started with Homebrew on a real Mac and on a clean Linux system.
+8. The install: the tap and the formula with its service. The engine is installed and started with Homebrew on a real Mac. The Linux install is tested once, in its own ticket ([#74](https://github.com/quiet-node/bagang/issues/74)).
 9. The upgrade: a second release, `v0.0.2`, carries a real schema change and proves `brew upgrade`, the backup before the upgrade, the restart, and the version error until the restart.
 
 ### Rest of version 1
