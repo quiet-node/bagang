@@ -7,10 +7,14 @@ repository = "https://github.com/quiet-node/bagang"
 publish = false
 
 [dependencies]
+anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 thiserror = { version = "2.0.21", default-features = false }
 
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+tempfile = { version = "3.27.0", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"
