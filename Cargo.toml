@@ -6,6 +6,12 @@ description = "A budgeting engine built for AI agents: safe, private, and light.
 repository = "https://github.com/quiet-node/bagang"
 publish = false
 
+[dependencies]
+thiserror = { version = "2.0.21", default-features = false }
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 
