@@ -11,12 +11,13 @@
 - **Amended:** 2026-12-06, CI refuses a documentation test that rustdoc reports as ignored (decision 20, ticket #8)
 - **Amended:** 2026-12-07, decision 28 measured again after the tests of the local hooks joined the tests job: 1 or 2 macOS minutes a run, budgeted at 2, about 72 runs a month
 - **Amended:** 2026-12-08, decisions 27 and 28: the repository is public since 2026-12-07, standard GitHub-hosted runners are free in a public repository, and the ruleset requires the green check, so the allowance and the local record apply only if the repository is private again (ticket #5)
+- **Amended:** 2026-12-08, by the owner's decision in chat, "yes, switch to milestone trials": only the pull request that closes a milestone ticket waits for the owner's trial ([ADR-0021](0021-gates-and-harness-build-order.md) decision 12), in the Context, decision 25 items 2, 5, and 6, decision 26, and the Consequences
 
 ## Context
 
 The engine holds a person's financial history, and agents write its code. A defect in money handling, the journal, or authorization can lose data or let an agent do what its key forbids, and review alone does not catch such defects ([ADR-0021](0021-gates-and-harness-build-order.md)). The rules therefore have to be tests that fail and standards that a lint or the required check enforces.
 
-The lifecycle of a change is set in ADR-0021: the change is built first with fast checks, the owner tries it, and tests and coverage are then added to the same pull request. This record sets which tests are required, which areas are written test first, the standards for the code, the CI machines, the coverage level, and when a pull request is done.
+The lifecycle of a change is set in ADR-0021: the change is built first with fast checks, the owner tries it when it closes a milestone ticket, and tests and coverage are then added to the same pull request. This record sets which tests are required, which areas are written test first, the standards for the code, the CI machines, the coverage level, and when a pull request is done.
 
 ## Decision
 
@@ -65,12 +66,12 @@ A property test states a rule that must always hold and checks it against many g
 
 25. **A pull request is done when all of these hold:**
     1. The implementation is complete, and the fast checks and the targeted tests for the new code pass.
-    2. The owner has tried the change from the pull request's branch and confirmed that it works.
+    2. For a pull request that closes a milestone ticket ([ADR-0021](0021-gates-and-harness-build-order.md) decision 12), the owner has tried the change in a trial worktree at the head commit and confirmed that it works.
     3. The required tests for the areas it touches, and the coverage, are added to the same pull request.
     4. The required check passes on Linux and macOS, or, for a pull request that changes no product code, the recorded stand-in of decision 27 exists.
-    5. The owner approves after the last push ([ADR-0021](0021-gates-and-harness-build-order.md), decisions 10 to 12). Deferred until the repository is public; until then, the merge rules of ADR-0021 decision 21 apply, and item 2 applies to a change to product code only.
-    6. A review round that ended clean is recorded on the pull request ([ADR-0027](0027-pull-request-review.md)). For product code the review runs after items 2 and 3, and for a pull request with no product code it runs once CI is green, or its recorded stand-in (decision 27) exists (ADR-0027 decision 13).
-26. **A test-first area is the exception.** Its tests are written before its code and are in the pull request when the owner tries the change.
+    5. The owner approves after the last push ([ADR-0021](0021-gates-and-harness-build-order.md), decisions 10 to 12). Deferred until the repository is public; until then, the merge rules of ADR-0021 decision 21 apply.
+    6. A review round that ended clean is recorded on the pull request ([ADR-0027](0027-pull-request-review.md)). For product code the review runs after item 3, and also after item 2 for a pull request that closes a milestone ticket; for a pull request with no product code it runs once CI is green, or its recorded stand-in (decision 27) exists (ADR-0027 decision 13).
+26. **A test-first area is the exception.** Its tests are written before its code and are in the pull request before the review runs and, for a milestone ticket, when the owner tries the change.
 
 ### CI allowance
 
@@ -92,7 +93,7 @@ A property test states a rule that must always hold and checks it against many g
 
 - The upgrade test grows by one stored database with each release.
 - Recorded Plaid responses can fall behind Plaid's real answers. The Sandbox workflow is how the owner finds out.
-- A pull request can fail the required check on coverage until its tests are added. That is expected before the owner tries the change.
+- A pull request can fail the required check on coverage until its tests are added. That is expected while the change is built with fast checks.
 - The required check waits for both the Linux and the macOS machine.
 
 ## Open items

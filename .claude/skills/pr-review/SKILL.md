@@ -57,7 +57,8 @@ Also stop if a `CLAUDE.md`, `CLAUDE.local.md`, or `AGENTS.md`, in any letter cas
 Follow ADR-0027 decision 13. Run the harness-path check of [classes.md](classes.md) to tell whether the pull request changes product code.
 
 - No product code: CI is green on `<head>` (`gh pr checks <n> --repo quiet-node/bagang --json name,state --jq '.[] | select(.name == "required") | .state'` prints `SUCCESS`, and `gh pr view <n> --repo quiet-node/bagang --json headRefOid --jq .headRefOid` still prints `<head>`), or a comment on the pull request holds the recorded stand-in of ADR-0026 decision 27 for `<head>`. Otherwise stop: the review waits.
-- Product code: a comment by the owner confirms the trial on a named commit, and the tests and coverage are in the pull request. Otherwise stop. List each commit after the confirmed one that changes behavior the owner tried: the round comment names it, and the merge waits for a new trial.
+- Product code: the tests and coverage are in the pull request. Otherwise stop.
+- Product code that closes a milestone ticket: the body says `Closes #<t>`, and `<t>` is listed in ADR-0021 decision 12 as `origin/main` has it, or `gh issue view <t> --repo quiet-node/bagang --json labels --jq '.labels[].name'` prints `owner-trial`. Then a comment by the owner must also confirm the trial on a named commit. Otherwise stop. List each commit after the confirmed one that changes behavior the owner tried: the round comment names it, and the merge waits for a new trial. A `Part of #<t>` slice, and any other pull request, needs no trial. A pull request with no product code that closes a milestone ticket is reviewed once CI is green, as the first item says; its merge waits for the owner's trial (CLAUDE.md, Merge rules).
 
 ## 4. Count the round
 
