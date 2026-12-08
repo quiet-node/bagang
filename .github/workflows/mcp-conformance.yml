@@ -160,6 +160,7 @@ jobs:
             - input-required-result-missing-input-response:sep-2322-missing-response-rerequests
             - sep-2164-resource-not-found:sep-2164-data-uri
             - sep-2164-resource-not-found:sep-2164-error-code
+            - server-sse-polling:server-sse-disconnect-resume
           BASELINE
 
           wait_for() {
@@ -184,9 +185,9 @@ jobs:
           node relay.mjs &
           wait_for 12600
 
-          # Both runs happen even when the first fails.
+          # Every selection runs even when an earlier one fails. The suite does not hold the scenarios that the 2026-07-28 requirements leave unscored to the baseline; "--suite pending" runs them again and does.
           failed=0
-          for selection in "--suite active" "--requirements 2026-07-28"; do
+          for selection in "--suite active" "--requirements 2026-07-28" "--suite pending"; do
             echo "::group::conformance server $selection"
             # shellcheck disable=SC2086 # the selection is two words on purpose
             node_modules/.bin/conformance server --url http://127.0.0.1:12600/mcp $selection --expected-failures expected-failures.yml || failed=1
