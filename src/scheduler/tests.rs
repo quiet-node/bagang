@@ -1,4 +1,4 @@
-use super::{run, run_due};
+use super::{Runs, run, run_due};
 use crate::storage::{
     Actor, DATABASE_FILE, Database, Job, JobRecord, KeyKind, Mode, NewBatch, Opened, Operation,
     open,
@@ -17,6 +17,8 @@ const DAY: i64 = 24 * 60;
 struct Setup {
     dir: tempfile::TempDir,
     database: Arc<Database>,
+    /// The scheduler's own memory of its runs, kept from one check to the next as the running scheduler keeps it.
+    runs: tokio::sync::Mutex<Runs>,
 }
 
 impl Setup {
@@ -28,6 +30,7 @@ impl Setup {
         Self {
             dir,
             database: Arc::new(database),
+            runs: tokio::sync::Mutex::new(Runs::default()),
         }
     }
 
@@ -54,7 +57,8 @@ impl Setup {
 }
 
 async fn check(setup: &Setup, backups: &Path, minute: i64) {
-    run_due(&setup.database, backups, at(minute)).await;
+    let mut runs = setup.runs.lock().await;
+    run_due(&setup.database, backups, &mut runs, at(minute)).await;
 }
 
 #[tokio::test]
@@ -223,6 +227,33 @@ async fn no_job_runs_while_the_database_is_newer_than_the_engine() {
     let newer = NewerDatabase { found: 2, known: 1 };
     let database = Database::waiting_for_restore(&dir.path().join(DATABASE_FILE), newer);
     let backups = dir.path().join("backups");
-    run_due(&database, &backups, at(0)).await;
+    run_due(&database, &backups, &mut Runs::default(), at(0)).await;
     assert!(!backups.exists());
+}
+
+#[tokio::test]
+async fn a_run_that_could_not_be_recorded_is_not_repeated_before_its_next_try() {
+    use crate::storage::testing;
+    let setup = Setup::new();
+    check(&setup, &setup.backups(), 0).await;
+    // As when the write that records the run fails: the stored state still says the job never ran.
+    testing::forget_jobs(&setup.dir.path().join(DATABASE_FILE));
+    for minute in [1, 2, 15, DAY - 1] {
+        check(&setup, &setup.backups(), minute).await;
+    }
+    assert_eq!(setup.backup_count(), 1);
+    check(&setup, &setup.backups(), DAY).await;
+    assert_eq!(setup.backup_count(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_run_that_could_not_be_recorded_is_tried_again_15_minutes_later() {
+    use crate::storage::testing;
+    let setup = Setup::new();
+    check(&setup, &setup.unreachable(), 0).await;
+    testing::forget_jobs(&setup.dir.path().join(DATABASE_FILE));
+    check(&setup, &setup.backups(), 14).await;
+    assert_eq!(setup.backup_count(), 0);
+    check(&setup, &setup.backups(), 15).await;
+    assert_eq!(setup.backup_count(), 1);
 }

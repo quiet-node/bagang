@@ -53,6 +53,7 @@ pub fn command(home: &Path, data_dir: Option<&Path>, args: &[&str]) -> Command {
         .args(args)
         .env("HOME", home)
         .env_remove("BAGANG_DATA_DIR")
+        .env_remove("BAGANG_API_KEY")
         .stdin(Stdio::null());
     if let Some(dir) = data_dir {
         command.env("BAGANG_DATA_DIR", dir);
@@ -182,6 +183,24 @@ pub fn mode(path: &Path) -> u32 {
 
 pub fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Writes the running server's port to `settings.json`, so the command-line tool finds it. The server read the file once, at its start.
+pub fn point_at(folders: &Folders, server: &Server) {
+    fs::write(
+        folders.data.join("settings.json"),
+        format!(r#"{{"port": {}}}"#, server.port()),
+    )
+    .unwrap();
+}
+
+/// Every log file of the data folder, joined.
+pub fn logs(folders: &Folders) -> String {
+    let mut text = String::new();
+    for entry in fs::read_dir(folders.data.join("logs")).unwrap() {
+        text.push_str(&fs::read_to_string(entry.unwrap().path()).unwrap());
+    }
+    text
 }
 
 /// Creates a key of `kind` named `name` with `bagang key create` against the running server, and returns the key.

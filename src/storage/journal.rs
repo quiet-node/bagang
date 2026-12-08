@@ -1,16 +1,16 @@
 //! The change journal (ADR-0003): every change is written with its journal entry, in one transaction, inside a batch.
 
-use super::{KeyId, StorageError};
+use super::{CategoryRequestId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 /// A batch identifier. It only grows, and is never reused (ADR-0003 decision 4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(transparent)]
 pub(crate) struct BatchId(pub(super) i64);
 
 /// Who made a batch (ADR-0023 decision 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Actor {
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #13"))]
     Agent(KeyId),
     Owner,
     Engine,
@@ -21,6 +21,7 @@ pub(crate) enum Actor {
 pub(crate) enum Operation {
     CreateKey,
     RemoveKey,
+    EditCategories,
     /// The engine's batch in a restore, which carries forward the keys a restore must never make active again (ADR-0017 decision 15).
     Restore,
 }
@@ -31,6 +32,7 @@ impl Operation {
         match self {
             Self::CreateKey => "create_key",
             Self::RemoveKey => "remove_key",
+            Self::EditCategories => "edit_categories",
             Self::Restore => "restore",
         }
     }
@@ -51,10 +53,12 @@ pub(crate) struct NewBatch {
     pub(crate) now: jiff::Timestamp,
 }
 
-/// The record a journal entry names. Each kind of record has its own column, a foreign key.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Record {
+/// The record a journal entry names. Each kind of record has its own column, a foreign key. History shows it as `{"key": 3}` or `{"category_request": 1}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Record {
     Key(KeyId),
+    CategoryRequest(CategoryRequestId),
 }
 
 /// The open batch, handed to a change. Its methods make each change together with its journal entry.
@@ -87,6 +91,11 @@ impl Journal<'_> {
                 "INSERT INTO journal_entries (batch_id, key_id, field, old_value, new_value)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![self.batch.0, key.0, field, old, new],
+            )?,
+            Record::CategoryRequest(request) => self.tx.execute(
+                "INSERT INTO journal_entries (batch_id, category_request_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![self.batch.0, request.0, field, old, new],
             )?,
         };
         self.entries += 1;

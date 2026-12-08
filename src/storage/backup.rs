@@ -277,7 +277,7 @@ fn internal(error: std::io::Error) -> BackupError {
 }
 
 impl Database {
-    /// Makes a daily backup into `folder` and records it as a run of the backup job, whether it succeeds or fails. One backup runs at a time.
+    /// Makes a daily backup into `folder` and records it as a run of the backup job, whether it succeeds or fails. A backup that was made stays made when its run cannot be recorded. One backup runs at a time.
     pub(crate) async fn backup(
         &self,
         folder: &Path,
@@ -289,10 +289,12 @@ impl Database {
         let made = tokio::task::spawn_blocking(move || back_up(&database, &into, Kind::Daily, now))
             .await
             .map_err(|error| StorageError::Internal(Box::new(error)))?;
-        let outcome = made.as_ref().map(drop).map_err(ToString::to_string);
-        self.record_job(Job::Backup, now, outcome)
-            .await
-            .map_err(|error| StorageError::Internal(Box::new(error)))??;
+        self.record_run(
+            Job::Backup,
+            now,
+            made.as_ref().map(drop).map_err(ToString::to_string),
+        )
+        .await;
         made
     }
 }
