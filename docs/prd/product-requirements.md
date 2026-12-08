@@ -9,6 +9,7 @@
 - **Amended:** 2026-12-08, the owner's answers to the version 1 questions recorded: file import kept and built after the Plaid path, approval by owner command accepted, the Linux install a ticket of its own, and the detailed boundaries approved ([#21](https://github.com/quiet-node/bagang/issues/21))
 - **Amended:** 2026-12-08, the test of an agent also covers other agents' keys and the files the owner's account runs or loads, and states what it cannot cover (section 5, ADR-0005 decision 9; readiness audit, finding SEC-3)
 - **Amended:** 2026-12-08, the owner tries each milestone, not each pull request ([ADR-0021](../decisions/0021-gates-and-harness-build-order.md) decision 12, by the owner's decision in chat), and what makes that gate durable state on GitHub (section 7)
+- **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository, and the Linux programs need glibc 2.34 or later (deployment, packaging, release pipeline, first sprint steps 8 and 9; [ADR-0022](../decisions/0022-release-pipeline.md))
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
@@ -32,7 +33,7 @@ These are expected features, not differentiators: a trustworthy record of money 
 ## 2. Users and deployment
 
 - **Users:** anyone with an AI agent, regardless of vendor.
-- **Deployment:** open source under AGPL-3.0 and self-hosted. Each user runs their own engine and database on their own machine, as one program installed with Homebrew on macOS (Apple Silicon) or Linux. See [ADR-0015](../decisions/0015-packaging-and-running.md) and [ADR-0019](../decisions/0019-license-and-repository.md).
+- **Deployment:** open source under AGPL-3.0 and self-hosted. Each user runs their own engine and database on their own machine, as one program installed with an install script on macOS (Apple Silicon) or Linux. See [ADR-0015](../decisions/0015-packaging-and-running.md) and [ADR-0019](../decisions/0019-license-and-repository.md).
 - **Later:** a paid hosted option is on the roadmap and outside version 1.
 
 ## 3. Version 1 scope
@@ -331,7 +332,7 @@ Decided so far:
 
 - **Building blocks:** the established standard Rust packages for the runtime, the HTTP server and client, JSON, the command line, errors, logging, and dates. Money is a whole number of cents with checked arithmetic only. The server builds two routers, and the owner router is mounted on the Unix socket only. Certificates are checked by the operating system, and none is pinned. See [ADR-0014](../decisions/0014-standard-building-blocks.md).
 
-- **Packaging and running:** a plain program, not a container, installed and kept running with Homebrew under the owner's own account. It starts at login, never keeps the machine awake, and runs a scheduled job that fell due during sleep once the machine wakes. One job runs at a time, and a failed job is tried again after 15 minutes. See [ADR-0015](../decisions/0015-packaging-and-running.md).
+- **Packaging and running:** a plain program, not a container, installed with an install script and kept running by the system's service manager under the owner's own account. It starts at login, never keeps the machine awake, and runs a scheduled job that fell due during sleep once the machine wakes. One job runs at a time, and a failed job is tried again after 15 minutes. See [ADR-0015](../decisions/0015-packaging-and-running.md).
 
 - **Local address and keys in use:** the server listens on 127.0.0.1, port 12507, kept in `settings.json`, and stops with an error if the port is taken. A key reaches a client through the environment variable `BAGANG_API_KEY`, set in that agent's own settings, never through a command-line option or a shared file. A request without a key is refused. The command-line tool refuses to talk to a server of a different version. See [ADR-0016](../decisions/0016-local-address-and-finding-the-engine.md).
 
@@ -343,7 +344,7 @@ Decided so far:
 
 - **Gates:** fast local hooks for feedback, and the full test suites in one CI check on every pull request. Since the repository went public on 2026-12-07, one ruleset on the default branch binds every actor, the owner included: every change arrives as a pull request, is merged by squash only, and merges only when the required check is green. The rest of the merge rules are guidance in `CLAUDE.md` until the going-public checklist is done: a review round that ended clean is recorded ([ADR-0027](../decisions/0027-pull-request-review.md)), the branch is current with the default branch, and the pull request that closes a milestone ticket merges only after the owner has tried it and confirmed it in a comment naming the commit; every other pull request that changes product code merges on the green check, its tests and coverage, and the clean review ([ADR-0021](../decisions/0021-gates-and-harness-build-order.md) decision 12). A pull request that changes a harness path changes nothing else. A second ruleset protects version tags; repository admins may bypass it, so until a separate GitHub identity authors the agents' changes, the rule that only the owner creates a tag is guidance for agents. The checklist's last step adds that identity and one approval from the owner after the last push. The review of ADR-0027 stays in force then. See [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
 
-- **Release pipeline:** prebuilt programs for Apple Silicon Macs and for Linux, attached to a GitHub release with checksums and attestations, and a formula in the project's own Homebrew tap. The release workflow refuses a tag whose commit is not on the default branch. See [ADR-0022](../decisions/0022-release-pipeline.md).
+- **Release pipeline:** prebuilt programs for Apple Silicon Macs and for Linux, attached to a GitHub release with checksums and attestations, and an install script in this repository that downloads, checks, and installs them. The Linux programs need glibc 2.34 or later. The release workflow refuses a tag whose commit is not on the default branch. See [ADR-0022](../decisions/0022-release-pipeline.md).
 
 - **Data model and money rules:** the entities, the invariants the schema itself enforces, the actor recorded on each batch (an agent key, the owner, or the engine), key names that are never reused, and the indexes the known queries need. An amount is an `i64` count of cents, positive when money left the account, and one rule defines what every total counts. See [ADR-0023](../decisions/0023-data-model-and-money-rules.md).
 
@@ -374,8 +375,8 @@ The first sprint builds one thin path through the whole product, including a rel
 5. Verify which agent clients without a terminal reach the local MCP address, before any further MCP work (section 5, "To verify before finalizing").
 6. The scheduler, the daily backup, and restore.
 7. The release: a tag `v0.0.1` produces archives, checksums, and attestations.
-8. The install: the tap and the formula with its service. The engine is installed and started with Homebrew on a real Mac ([#11](https://github.com/quiet-node/bagang/issues/11)), and, in step 8b, on a clean Linux system ([#74](https://github.com/quiet-node/bagang/issues/74)). Step 9 waits only for the Mac install.
-9. The upgrade: a second release, `v0.0.2`, carries a real schema change and proves `brew upgrade`, the backup before the upgrade, the restart, and the version error until the restart.
+8. The install: the install script and the service it registers. The engine is installed and started with the install script on a real Mac ([#11](https://github.com/quiet-node/bagang/issues/11)), and, in step 8b, on a clean Linux system ([#74](https://github.com/quiet-node/bagang/issues/74)). Step 9 waits only for the Mac install.
+9. The upgrade: a second release, `v0.0.2`, carries a real schema change and proves the upgrade by running the install script again, the backup before the upgrade, the restart, and the version error until the restart.
 
 ### Rest of version 1
 
