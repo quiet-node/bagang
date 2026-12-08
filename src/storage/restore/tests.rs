@@ -401,3 +401,50 @@ async fn a_database_newer_than_the_engine_waits_for_a_restore_and_is_backed_up_f
         .collect();
     assert_eq!(names, ["first"]);
 }
+
+#[tokio::test]
+async fn a_restore_that_fails_after_the_connections_closed_leaves_the_database_serving_as_it_was() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    // A file that passes the backup check but holds none of the engine's tables.
+    let odd = setup.dir.path().join("odd.db");
+    let conn = Connection::open(&odd).unwrap();
+    conn.execute_batch("CREATE TABLE t (x INTEGER); PRAGMA user_version = 1;")
+        .unwrap();
+    drop(conn);
+    let error = setup.restore(&odd).await.unwrap_err();
+    assert!(matches!(error, RestoreError::Storage(_)), "{error}");
+    let names: Vec<String> = keys(&setup.database)
+        .await
+        .into_iter()
+        .map(|key| key.name)
+        .collect();
+    assert_eq!(names, ["first", "second"]);
+    create_key(&setup.database, "third", 3).await.unwrap();
+    assert!(
+        names_in(setup.dir.path())
+            .iter()
+            .all(|name| !name.contains(".tmp-")),
+        "the temporary copy is removed"
+    );
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    names(folder)
+}
+
+#[tokio::test]
+async fn restoring_the_same_backup_twice_leaves_the_same_keys() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    setup.restore(&setup.backup).await.unwrap();
+    let once = keys(&setup.database).await;
+    setup.restore(&setup.backup).await.unwrap();
+    let twice = keys(&setup.database).await;
+    let state = |keys: &[Key]| -> Vec<(KeyId, String, Option<Timestamp>)> {
+        keys.iter()
+            .map(|key| (key.id, key.name.clone(), key.removed_at))
+            .collect()
+    };
+    assert_eq!(state(&once), state(&twice));
+}

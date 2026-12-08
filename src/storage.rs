@@ -82,6 +82,10 @@ pub(crate) enum Schema {
 }
 
 /// The result of opening a database.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "made once at startup and unpacked at once; a box would only add an allocation"
+)]
 pub(crate) enum Opened {
     /// Upgraded if it needed it, and ready.
     Ready(Database),

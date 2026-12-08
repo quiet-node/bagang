@@ -215,3 +215,14 @@ async fn a_job_due_while_a_restore_runs_runs_only_after_the_restore_has_finished
         "the job ran on the restored database"
     );
 }
+
+#[tokio::test]
+async fn no_job_runs_while_the_database_is_newer_than_the_engine() {
+    use crate::storage::NewerDatabase;
+    let dir = tempfile::tempdir().unwrap();
+    let newer = NewerDatabase { found: 2, known: 1 };
+    let database = Database::waiting_for_restore(&dir.path().join(DATABASE_FILE), newer);
+    let backups = dir.path().join("backups");
+    run_due(&database, &backups, at(0)).await;
+    assert!(!backups.exists());
+}

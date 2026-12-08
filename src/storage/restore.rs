@@ -84,13 +84,17 @@ impl Database {
         check_backup(backup)?;
         let was_ready = self.newer().is_none();
         if was_ready {
-            self.writer.stop()?;
+            // The readers close first and the writer last: the last connection to close checkpoints the write-ahead file, which a read-only connection cannot do.
             self.readers.stop()?;
+            self.writer.stop()?;
         }
         let replaced = self.replace_with(backup, backups, now);
-        if replaced.is_ok() || was_ready {
-            // After a failure the database is the one it was, and serves again; after a success it is the restored one.
-            self.reopen()?;
+        if (replaced.is_ok() || was_ready)
+            && let Err(error) = self.reopen()
+        {
+            // The connections are closed and cannot open again; a server that cannot reach its database must not run on (ADR-0026 decision 17), and the service manager starts it again.
+            tracing::error!(reason = %error, "the database could not be opened after a restore");
+            panic!("the database could not be opened after a restore: {error}");
         }
         replaced.map(|before_restore| Restored { before_restore })
     }

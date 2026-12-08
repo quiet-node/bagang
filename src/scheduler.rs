@@ -28,8 +28,12 @@ pub(crate) async fn run(
     }
 }
 
-/// Runs, in order, each job that is due at `now`, and records its result. A failure is recorded and logged; it never stops the other jobs.
+/// Runs, in order, each job that is due at `now`, and records its result. A failure is recorded and logged; it never stops the other jobs. Nothing runs while the database is newer than this engine.
 pub(crate) async fn run_due(database: &Database, backups: &Path, now: Timestamp) {
+    // A database newer than this engine has no connection open, and no job runs until a restore replaces it.
+    if database.newer().is_some() {
+        return;
+    }
     for job in JOBS {
         let record = match database.read(move |reader| reader.job(job)).await {
             Ok(Ok(record)) => record,
