@@ -2,7 +2,7 @@
 
 use super::{VERSION_HEADER, answer};
 use crate::ops::{self, Caller, OpError, VERSION};
-use crate::storage::{Database, UpgradeBackup};
+use crate::storage::{Database, SafetyBackup};
 use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
@@ -16,7 +16,7 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub(super) struct Facts {
     pub(super) backups: PathBuf,
-    pub(super) upgrade: Option<UpgradeBackup>,
+    pub(super) upgrade: Option<SafetyBackup>,
 }
 
 /// The owner router. The version check wraps every route and the fallback.

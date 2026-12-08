@@ -5,7 +5,7 @@ use super::{
     list_keys, remove_key, status,
 };
 use crate::storage::{
-    self, BackupError, DATABASE_FILE, Database, KeyId, KeyKind, Opened, StorageError, UpgradeBackup,
+    self, BackupError, DATABASE_FILE, Database, KeyId, KeyKind, Opened, SafetyBackup, StorageError,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -185,7 +185,7 @@ async fn status_reports_the_last_backup_the_last_failure_and_the_backup_before_a
     )
     .await
     .unwrap_err();
-    let upgrade = UpgradeBackup {
+    let upgrade = SafetyBackup {
         file: dir.path().join("bagang-before-upgrade-x.db"),
         in_data_folder: true,
     };

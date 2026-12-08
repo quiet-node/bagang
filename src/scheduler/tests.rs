@@ -127,10 +127,14 @@ async fn a_failed_job_is_tried_again_15_minutes_after_it_failed_not_at_the_next_
 #[tokio::test]
 async fn the_scheduler_checks_on_its_own_until_it_is_stopped() {
     let setup = Setup::new();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(run(
         Arc::clone(&setup.database),
         setup.backups(),
         Duration::from_millis(10),
+        async {
+            let _ = stopped.await;
+        },
     ));
     for _ in 0..500 {
         if setup.job(Job::Optimize).await.is_some() {
@@ -138,7 +142,11 @@ async fn the_scheduler_checks_on_its_own_until_it_is_stopped() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    task.abort();
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(setup.job(Job::Backup).await.unwrap().last_ok);
     assert!(setup.job(Job::Optimize).await.unwrap().last_ok);
     assert_eq!(setup.backup_count(), 1);

@@ -7,7 +7,7 @@ use crate::ops::OpError;
 use crate::scheduler;
 use crate::settings::Settings;
 use crate::storage::{
-    self, BackupError, Database, NewerDatabase, Opened, Schema, StorageError, UpgradeBackup,
+    self, BackupError, Database, NewerDatabase, Opened, SafetyBackup, Schema, StorageError,
 };
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -69,7 +69,7 @@ pub(crate) struct Server {
     socket: SocketFile,
     address: SocketAddr,
     backups: PathBuf,
-    upgrade: Option<UpgradeBackup>,
+    upgrade: Option<SafetyBackup>,
     database: Arc<Database>,
 }
 
@@ -147,7 +147,7 @@ impl Server {
         &self.socket.0
     }
 
-    /// Serves both listeners and runs the scheduler until `stop` completes, then lets open requests finish for at most [`STOP_GRACE`] and returns.
+    /// Serves both listeners and runs the scheduler until `stop` completes, then lets open requests finish for at most [`STOP_GRACE`], waits for the scheduler to finish the job it is running, and returns.
     ///
     /// The limit keeps a deliberate stop from waiting on a client that never finishes its request. A change already handed to the database still runs to the end on the writer thread (ADR-0011 decision 4).
     pub(crate) async fn run(
@@ -165,11 +165,12 @@ impl Server {
         )
         .with_graceful_shutdown(wait(stopped.clone()))
         .into_future();
-        let _scheduler = Scheduler(tokio::spawn(scheduler::run(
+        let scheduler = tokio::spawn(scheduler::run(
             Arc::clone(&self.database),
             self.backups.clone(),
             scheduler::CHECK,
-        )));
+            wait(stopped.clone()),
+        ));
         let facts = owner::Facts {
             backups: self.backups.clone(),
             upgrade: self.upgrade.clone(),
@@ -179,29 +180,28 @@ impl Server {
             .into_future();
         let serving = async { tokio::try_join!(http, owner) };
         tokio::pin!(serving);
-        tokio::select! {
-            result = &mut serving => return finished(result),
-            () = stop => {}
-        }
+        let ended = tokio::select! {
+            result = &mut serving => Some(finished(result)),
+            () = stop => None,
+        };
         drop(stopping);
-        match tokio::time::timeout(STOP_GRACE, serving).await {
-            Ok(result) => finished(result),
-            Err(_) => {
-                tracing::warn!(
-                    "open requests did not finish within the grace period after the stop"
-                );
-                Ok(())
-            }
+        let result = match ended {
+            Some(result) => result,
+            None => match tokio::time::timeout(STOP_GRACE, serving).await {
+                Ok(result) => finished(result),
+                Err(_) => {
+                    tracing::warn!(
+                        "open requests did not finish within the grace period after the stop"
+                    );
+                    Ok(())
+                }
+            },
+        };
+        // The scheduler finishes the job it is running, so the database's own connections close last and leave no write-ahead file behind.
+        if let Err(error) = scheduler.await {
+            tracing::error!(reason = %error, "the scheduler ended abnormally");
         }
-    }
-}
-
-/// The scheduler's task. Dropping it stops the scheduler: a job already handed to a database thread still runs to its end.
-struct Scheduler(tokio::task::JoinHandle<()>);
-
-impl Drop for Scheduler {
-    fn drop(&mut self) {
-        self.0.abort();
+        result
     }
 }
 

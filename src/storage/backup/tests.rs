@@ -1,4 +1,4 @@
-use super::{BackupError, Kind, UpgradeBackup, back_up, before_upgrade, remove_temporary};
+use super::{BackupError, Kind, SafetyBackup, back_up, before_upgrade, remove_temporary};
 use crate::storage::jobs::Job;
 use crate::storage::testing;
 use crate::storage::{
@@ -159,7 +159,7 @@ fn a_backup_made_before_an_upgrade_is_named_with_both_versions_and_kept_apart() 
         .join("bagang-before-upgrade-20251206T054640.500Z-v1-to-v2.db");
     assert_eq!(
         made,
-        UpgradeBackup {
+        SafetyBackup {
             file: file.clone(),
             in_data_folder: false
         }

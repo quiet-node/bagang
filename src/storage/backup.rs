@@ -66,9 +66,9 @@ pub(crate) enum BackupError {
     Storage(#[from] StorageError),
 }
 
-/// Where the backup made before an upgrade was written.
+/// Where a backup the engine made before changing the database, an upgrade or a restore, was written.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct UpgradeBackup {
+pub(crate) struct SafetyBackup {
     pub(crate) file: PathBuf,
     /// True when the backups folder could not be reached and the data folder holds it instead.
     pub(crate) in_data_folder: bool,
@@ -112,10 +112,10 @@ pub(crate) fn before_upgrade(
     data: &Path,
     (from, to): (u32, u32),
     now: Timestamp,
-) -> Result<UpgradeBackup, BackupError> {
+) -> Result<SafetyBackup, BackupError> {
     let kind = Kind::BeforeUpgrade { from, to };
     match back_up(database, backups, kind, now) {
-        Ok(file) => Ok(UpgradeBackup {
+        Ok(file) => Ok(SafetyBackup {
             file,
             in_data_folder: false,
         }),
@@ -124,7 +124,7 @@ pub(crate) fn before_upgrade(
             tracing::warn!(
                 "the backups folder cannot be reached, so the backup before the upgrade is in the data folder"
             );
-            Ok(UpgradeBackup {
+            Ok(SafetyBackup {
                 file,
                 in_data_folder: true,
             })

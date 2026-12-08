@@ -9,7 +9,7 @@ pub(crate) use keys::{
     remove_key,
 };
 
-use crate::storage::{BackupError, Database, Job, KeyId, KeyKind, StorageError, UpgradeBackup};
+use crate::storage::{BackupError, Database, Job, KeyId, KeyKind, SafetyBackup, StorageError};
 use std::path::PathBuf;
 
 /// The engine's own version, which the tool states in `Bagang-Version` and the server checks (ADR-0016 decision 13).
@@ -86,7 +86,7 @@ pub(crate) async fn status(
     database: &Database,
     caller: Caller,
     _request: StatusRequest,
-    upgrade: Option<&UpgradeBackup>,
+    upgrade: Option<&SafetyBackup>,
 ) -> Result<Status, OpError> {
     owner_only(&caller)?;
     let record = database

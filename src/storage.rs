@@ -12,7 +12,7 @@ pub(crate) mod testing;
 mod upgrade;
 mod worker;
 
-pub(crate) use backup::{BackupError, UpgradeBackup, before_upgrade, remove_temporary};
+pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
 #[cfg(test)]
 pub(crate) use jobs::JobRecord;
 pub(crate) use jobs::{JOBS, Job, due};

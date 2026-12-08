@@ -9,12 +9,21 @@ use std::time::Duration;
 /// How often the scheduler checks for a due job.
 pub(crate) const CHECK: Duration = Duration::from_secs(60);
 
-/// Checks every `every` until the task is stopped, reading the clock at each check. A check missed while the machine slept is not made up: the next one runs each job that fell due once.
-pub(crate) async fn run(database: Arc<Database>, backups: PathBuf, every: Duration) {
+/// Checks every `every` until `stop` completes, reading the clock at each check. A job that is running when `stop` completes runs to its end first. A check missed while the machine slept is not made up: the next one runs each job that fell due once.
+pub(crate) async fn run(
+    database: Arc<Database>,
+    backups: PathBuf,
+    every: Duration,
+    stop: impl Future<Output = ()>,
+) {
     let mut checks = tokio::time::interval(every);
     checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::pin!(stop);
     loop {
-        checks.tick().await;
+        tokio::select! {
+            _ = checks.tick() => {}
+            () = &mut stop => return,
+        }
         run_due(&database, &backups, Timestamp::now()).await;
     }
 }
