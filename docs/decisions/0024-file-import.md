@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-06
+- **Amended:** 2026-12-08, the CSV command states the currency, which must be US dollars, and a negative number in a debit or credit column makes its row unreadable; both open items closed (readiness audit, finding DEP-01)
 
 ## Context
 
@@ -17,9 +18,9 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 2. **Import is an owner command.** It runs on the owner socket and needs no key. It is never offered to agents, by the command-line tool or by MCP.
 3. **Every import names its account.** The account must exist and must not be closed. It may be an account from a provider connection or one with no provider.
 4. **OFX and QFX are mapped to the money rules at the edge.** The sign of each amount is reversed, because in these files positive means money entered the account. The date is `DTPOSTED`. The bank's identifier for each transaction is stored on its link to the import ([ADR-0023](0023-data-model-and-money-rules.md)).
-5. **The CSV command states the layout, and the engine never guesses.** The command names the date column, the date format, the description column, and the amount in one of two ways: one amount column with its sign rule (positive means money left the account, or positive means money entered it), or separate debit and credit columns. A debit is stored as positive and a credit as negative. When any of these is missing, the command is refused. A row with an amount in both or neither of the debit and credit columns cannot be read.
-6. **A file is one write transaction and one journal batch, all or nothing.** If any row cannot be read, the whole file is refused, nothing is stored, and the report names the rows.
-7. **Amounts follow the money rules of ADR-0023.** Each amount is parsed from its decimal text, exactly. An amount with more than two decimal places makes its row unreadable. A transaction that is not in US dollars is not stored and is counted as skipped.
+5. **The CSV command states the layout, and the engine never guesses.** The command names the currency, the date column, the date format, the description column, and the amount in one of two ways: one amount column with its sign rule (positive means money left the account, or positive means money entered it), or separate debit and credit columns. A debit is stored as positive and a credit as negative. When any of these is missing, the command is refused. A CSV file names no currency, so the stated currency covers every row of the file. It must be `USD`, because only US dollars are stored ([ADR-0023](0023-data-model-and-money-rules.md) decision 25). Any other value refuses the file with the code `currency_not_usd`, and nothing is stored. A row with an amount in both or neither of the debit and credit columns cannot be read. A row with a negative number in a debit or credit column cannot be read either: the column already states the direction, and a minus sign there could mean either one.
+6. **A file is one write transaction and one journal batch, all or nothing.** If any row cannot be read, the whole file is refused with the code `unreadable_rows`, nothing is stored, and the report names the rows.
+7. **Amounts follow the money rules of ADR-0023.** Each amount is parsed from its decimal text, exactly. An amount with more than two decimal places makes its row unreadable. In an OFX or QFX file, a transaction that is not in US dollars is not stored and is counted as skipped. A CSV file is in the currency its command states (decision 5).
 8. **Every transaction from a file is posted.**
 9. **Each file import is its own source, matched as ADR-0006 sets out.** The report states how many transactions were added, how many were linked to transactions already held, and how many were skipped because they were not in US dollars.
 10. **Bank text from a file is treated like bank text from the provider.** It is stored as received, and agents receive the cleaned copy ([ADR-0008](0008-untrusted-bank-text.md)).
@@ -42,6 +43,8 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 - **Guessing the CSV layout.** Banks lay out their files differently. A wrong guess about the sign flips every amount of a file without any error. Stating the layout on the command turns a wrong layout into a refusal or a visible mistake.
 - **Skipping rows that cannot be read and importing the rest.** A transaction would be lost without notice.
 - **Saving a large file in small batches.** An interrupted import would leave part of the file in, and the owner could not tell which part. One transaction per file keeps the result whole. The word "batch" means only a journal batch.
+- **Treating every CSV file as US dollars.** Accounts hold US dollars only, but a file exported in another currency would then be stored as dollars without any error. Stating the currency turns that mistake into a refusal.
+- **Reading a negative number in a debit or credit column by its sign.** Some banks write every debit as a negative number, meaning money left the account; others write a refund as a negative debit, meaning money entered it. Either reading is a guess that can flip an amount without any error.
 - **Reading the account from the file.** A CSV file names none, and one rule for both formats is simpler.
 - **Import as an agent operation.** Imported bank facts are frozen and never erased, so an agent misled into importing a wrong file would add facts the owner can only exclude. Agents cannot reach imports ([ADR-0008](0008-untrusted-bank-text.md) decision 1).
 - **Closing an account that a provider connection still feeds.** The provider would keep sending its transactions. Skipping them would lose them, because a sync covers the whole connection and moves its bookmark past a skipped transaction. Storing them would leave a closed account that still changes. The connection is removed first, and removing it closes its accounts.
@@ -61,5 +64,3 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 - Which OFX parser is used: a maintained package with a permitted license ([ADR-0020](0020-code-layout-and-rust-tools.md) decision 4), or a small parser written in the project. Decided in the file import ticket.
 - Whether the bank's identifier in an OFX file is used to recognize a transaction already imported from an earlier file of the same account. Identifiers are matched within one source today, so a second file is matched by amount and date.
 - The date formats the CSV command accepts.
-- How the currency of a CSV file is known, since the rule that only US dollars are stored applies to every source.
-- How a negative number in a debit or credit column is read.
