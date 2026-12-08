@@ -156,13 +156,15 @@ impl RawKey {
 
 impl Reader<'_> {
     /// At most `limit` keys, removed ones included, in the order they were created, starting at the key `from` when given.
-    pub(crate) fn keys(&self, from: Option<KeyId>, limit: u32) -> Result<Vec<Key>, StorageError> {
+    pub(crate) fn keys(&self, from: Option<KeyId>, limit: usize) -> Result<Vec<Key>, StorageError> {
         let mut statement = self.conn.prepare(
             "SELECT keys.id, keys.name, keys.kind, keys.created_batch_id, batches.created_at, keys.removed_at
              FROM keys JOIN batches ON batches.id = keys.created_batch_id
              WHERE keys.id >= ?1 ORDER BY keys.id LIMIT ?2",
         )?;
         let from = from.map_or(i64::MIN, |key| key.0);
+        let limit =
+            i64::try_from(limit).map_err(|error| StorageError::Internal(Box::new(error)))?;
         let rows = statement.query_map(params![from, limit], key_from_row)?;
         rows.map(|row| row?.into_key()).collect()
     }

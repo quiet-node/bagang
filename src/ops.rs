@@ -27,10 +27,8 @@ pub(crate) enum Caller {
 /// The agent whose key a request carries: the key's identifier, name, and kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Agent {
-    #[cfg_attr(not(test), expect(dead_code, reason = "read from #13"))]
     pub(crate) id: KeyId,
     pub(crate) name: String,
-    #[cfg_attr(not(test), expect(dead_code, reason = "read from #13"))]
     pub(crate) kind: KeyKind,
 }
 

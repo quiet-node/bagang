@@ -10,8 +10,10 @@ pub(crate) struct BatchId(pub(super) i64);
 /// Who made a batch (ADR-0023 decision 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Actor {
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #13"))]
     Agent(KeyId),
     Owner,
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
     Engine,
 }
 
@@ -36,7 +38,6 @@ impl Operation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Save,
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #13"))]
     Preview,
 }
 
