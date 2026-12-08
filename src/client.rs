@@ -21,7 +21,7 @@ const UNREACHABLE: u8 = 3;
 
 /// How to start the server when the tool cannot reach it: by hand, or through the service the install script registers (ADR-0015 decision 4).
 const START: &str = if cfg!(target_os = "macos") {
-    "start it with bagang serve, or with launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.github.quiet-node.bagang.plist"
+    "start it with bagang serve, or with launchctl kickstart gui/$(id -u)/com.github.quiet-node.bagang"
 } else {
     "start it with bagang serve, or with systemctl --user start bagang.service"
 };

@@ -185,7 +185,7 @@ pub const RESTART: &str = if cfg!(target_os = "macos") {
 
 /// The command that starts the service the install script registers on this system.
 pub const START: &str = if cfg!(target_os = "macos") {
-    "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.github.quiet-node.bagang.plist"
+    "launchctl kickstart gui/$(id -u)/com.github.quiet-node.bagang"
 } else {
     "systemctl --user start bagang.service"
 };
