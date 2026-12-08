@@ -1,0 +1,39 @@
+{
+  "item": {
+    "created_at": "2026-12-08T10:05:00Z",
+    "available_products": [
+      "balance"
+    ],
+    "billed_products": [
+      "transactions"
+    ],
+    "products": [
+      "transactions"
+    ],
+    "error": {
+      "error_type": "INSTITUTION_ERROR",
+      "error_code": "INSTITUTION_DOWN",
+      "error_message": "this institution is not currently responding",
+      "display_message": null,
+      "request_id": "request-placeholder-12"
+    },
+    "institution_id": "institution-placeholder-1",
+    "institution_name": "Placeholder Bank",
+    "item_id": "item-placeholder-1",
+    "update_type": "background",
+    "webhook": null,
+    "auth_method": null,
+    "consented_products": [
+      "transactions"
+    ],
+    "consent_expiration_time": null
+  },
+  "status": {
+    "transactions": {
+      "last_successful_update": "2026-12-08T10:06:00Z",
+      "last_failed_update": null
+    },
+    "last_webhook": null
+  },
+  "request_id": "request-placeholder-12"
+}
