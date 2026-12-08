@@ -6,7 +6,7 @@
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](../decisions/0019-license-and-repository.md))
 - **Amended:** 2026-12-06, pull request review added ([ADR-0027](../decisions/0027-pull-request-review.md))
 - **Amended:** 2026-12-08, the repository is public: the license line, the gates, and the release step state the public repository (readiness audit, findings DEP-03 and F2)
-- **Amended:** 2026-12-08, the owner's answers to the version 1 questions recorded: file import kept and built last, approval by owner command accepted, the Linux install a ticket of its own, and the detailed boundaries approved ([#21](https://github.com/quiet-node/bagang/issues/21))
+- **Amended:** 2026-12-08, the owner's answers to the version 1 questions recorded: file import kept and built after the Plaid path, approval by owner command accepted, the Linux install a ticket of its own, and the detailed boundaries approved ([#21](https://github.com/quiet-node/bagang/issues/21))
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
@@ -42,7 +42,7 @@ Version 1 removes one manual chore: sorting transactions into categories by hand
 - Connect bank and credit card accounts.
 - Import every transaction automatically.
 - Classify each transaction into a category, performed by the agent rather than the owner.
-- Import bank files (OFX, QFX, and CSV), built last in version 1, after the Plaid path (section 6).
+- Import bank files (OFX, QFX, and CSV), built after the Plaid path (sections 6 and 8).
 - Show an overview of spending per category. Income, transfers between the owner's own accounts, pending transactions, and uncategorized transactions are each shown on a line of their own, so nothing left out of spending is left out silently.
 
 ### Limits
@@ -80,9 +80,9 @@ Approved by the owner on 2026-12-08 ([#21](https://github.com/quiet-node/bagang/
 
 The owner answered these on 2026-12-08 ([#21](https://github.com/quiet-node/bagang/issues/21)).
 
-- **File import stays in version 1, built last.** A CSV file states its currency, which must be US dollars, and a negative number in a debit or credit column refuses the file ([ADR-0024](../decisions/0024-file-import.md) decision 5).
+- **File import stays in version 1, built after the Plaid path,** in the place section 8 gives it. The CSV import command states the currency, which must be US dollars, and a negative number in a debit or credit column refuses the file ([ADR-0024](../decisions/0024-file-import.md) decision 5).
 - **Approval by owner command is accepted.** Where the agent's client has no dialog, the owner approves or declines a category change with an owner command (section 5).
-- **The Linux install is tested once, in a ticket of its own** ([#74](https://github.com/quiet-node/bagang/issues/74)). The first sprint proves the install on a Mac only. The Linux build stays in CI and in the release.
+- **The Linux install is a ticket of its own,** first sprint step 8b ([#74](https://github.com/quiet-node/bagang/issues/74)). The upgrade step after it waits only for the Mac install ([#11](https://github.com/quiet-node/bagang/issues/11)). The Linux build stays in CI and in the release.
 - **The detailed boundaries above are approved as written.**
 - **Plaid's written answer on its policy gates the public release only** ([#75](https://github.com/quiet-node/bagang/issues/75), section 6).
 - **The chat application tested is the Claude desktop app.** Which clients without a terminal reach the engine is probed first, in [#77](https://github.com/quiet-node/bagang/issues/77) (section 5).
@@ -304,7 +304,7 @@ The first sprint builds one thin path through the whole product, including a rel
 5. Verify which agent clients without a terminal reach the local MCP address, before any further MCP work (section 5, "To verify before finalizing").
 6. The scheduler, the daily backup, and restore.
 7. The release: a tag `v0.0.1` produces archives, checksums, and attestations.
-8. The install: the tap and the formula with its service. The engine is installed and started with Homebrew on a real Mac. The Linux install is tested once, in its own ticket ([#74](https://github.com/quiet-node/bagang/issues/74)).
+8. The install: the tap and the formula with its service. The engine is installed and started with Homebrew on a real Mac ([#11](https://github.com/quiet-node/bagang/issues/11)), and, in step 8b, on a clean Linux system ([#74](https://github.com/quiet-node/bagang/issues/74)). Step 9 waits only for the Mac install.
 9. The upgrade: a second release, `v0.0.2`, carries a real schema change and proves `brew upgrade`, the backup before the upgrade, the restart, and the version error until the restart.
 
 ### Rest of version 1
