@@ -362,3 +362,36 @@ fn a_body_of_1_mib_reaches_rmcp_and_one_byte_more_is_refused_before_it() {
     assert_eq!(answer.status, 413, "{}", answer.body);
     assert!(answer.body.contains("request_too_large"), "{}", answer.body);
 }
+
+#[test]
+fn each_request_in_a_session_runs_as_the_key_it_carries() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let reader = create_key(&folders, "reader", "read-only");
+    let mut client = Client2025::connect(&server, &full);
+    client.key = reader;
+    let create = json!({"change": "create", "name": "Zebracafe", "kind": "spending"});
+    let (refused, is_error) = client.call("edit_categories", create);
+    assert!(is_error, "{refused}");
+    assert_eq!(refused["error"]["code"], "not_allowed");
+    let (history, is_error) = client.call("history", json!({}));
+    assert!(!is_error, "{history}");
+    assert_eq!(
+        history["data"]["total"], 2,
+        "the two keys' creation, and no request"
+    );
+}
+
+#[test]
+fn the_committed_client_config_names_the_key_only_by_its_variable() {
+    let config: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/.mcp.json")).unwrap(),
+    )
+    .unwrap();
+    let bagang = &config["mcpServers"]["bagang"];
+    assert_eq!(bagang["url"], "http://127.0.0.1:12507/mcp");
+    assert_eq!(
+        bagang["headers"],
+        json!({"Authorization": "Bearer ${BAGANG_API_KEY}"})
+    );
+}
