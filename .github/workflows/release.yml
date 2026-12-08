@@ -109,6 +109,14 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # Only the install script is checked out, from the tagged commit, and attached to the release (ADR-0022 decision 1).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: source
+          sparse-checkout: install.sh
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: archive-*
@@ -126,9 +134,13 @@ jobs:
             echo "::error::Expected 3 archives, found $count."
             exit 1
           fi
+      - name: Add the install script
+        run: cp source/install.sh dist/install.sh
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: |
+            dist/*.tar.gz
+            dist/install.sh
       # A version below 1.0.0 is published as a pre-release; 1.0.0 and later as a normal release (ADR-0022). The guard has already checked that the tag is `v` plus the version in Cargo.toml.
       - name: Publish the release
         env:
@@ -139,4 +151,4 @@ jobs:
             v0.*) prerelease=true ;;
             *) prerelease=false ;;
           esac
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease="$prerelease" --title "$TAG" --notes "Prebuilt programs for $TAG. Each archive has a .sha256 file and a GitHub artifact attestation."
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease="$prerelease" --title "$TAG" --notes "Prebuilt programs for $TAG. Each archive has a .sha256 file and a GitHub artifact attestation; install.sh has an attestation too."
