@@ -8,7 +8,11 @@ The name comes from the three-span bag in the Vietnamese folk tale of the starfr
 
 ## Status
 
-The design has been reviewed and corrected ([foundation audit](docs/audit/2026-12-06-foundation-audit.md)). No product code exists yet: the repository holds the design documents, an empty Rust package, and CI. Nothing here can be installed or run. The repository is public so the design can be read; nothing is released yet ([ADR-0019](docs/decisions/0019-license-and-repository.md)).
+Bagang is in early development. The engine is partly built and not usable yet. There is no release and nothing to install ([ADR-0019](docs/decisions/0019-license-and-repository.md)).
+
+**Do not connect a real bank account or use real financial data with this code.**
+
+The design is in the documents below, and progress is tracked in the repository's issues.
 
 ## Documents
 
