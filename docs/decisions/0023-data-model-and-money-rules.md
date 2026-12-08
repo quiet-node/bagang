@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, how a time and a bank date are stored, and which code reads the clock (build-readiness audit)
+- **Amended:** 2026-12-08, a CSV file in another currency is refused whole, as [ADR-0024](0024-file-import.md) decision 5 sets out (readiness audit, finding DEP-01)
 
 ## Context
 
@@ -54,7 +55,7 @@ This record sets the entities and their invariants, the money rules, and the ind
 | CSV file, debit and credit columns | Two columns of amounts | Debit positive, credit negative |
 
 24. **An amount is parsed from its decimal text, exactly.** It never passes through a floating-point number. An amount with more than two decimal places is refused.
-25. **A transaction that is not in US dollars is not stored.** The sync or import report counts it as skipped.
+25. **A transaction that is not in US dollars is not stored.** The report of a sync, or of an OFX or QFX import, counts it as skipped. A CSV file states its currency on the import command, and a file in any other currency is refused whole ([ADR-0024](0024-file-import.md) decision 5).
 26. **One type holds cents and offers only checked arithmetic.** An overflow is an error, never a wrapped value. The release profile keeps overflow checks on. Lints refuse floating-point arithmetic and lossy casts ([ADR-0026](0026-test-strategy-and-engineering-standards.md)).
 27. **The transaction date is the date the bank posted it:** Plaid `date`, OFX `DTPOSTED`, and the CSV column named on the import command. It is a calendar date with no time zone. Plaid's `authorized_date` is stored beside it when present. Overview periods and duplicate matching use the posted date.
 28. **A pending transaction is stored and can be classified.** It is not matched across sources and is not counted in spending. It is linked to its posted version through the provider's own pending identifier, `pending_transaction_id`, inside the same write transaction as the update, after its added, modified, and removed transactions have been applied. When the posted version is linked to a transaction the engine already holds, that transaction keeps its category, and the pending transaction's category fills it only when it has none. When the posted version is added as a new transaction, it takes the pending transaction's category. Rules run only for a posted transaction that still has no category after this step. A category that carries over is journaled on the posted transaction with the batch or rule that first set it, and that journal entry does not count as a later change to it. Undoing that batch or rule therefore also reaches the posted transaction, unless its category was changed again since ([ADR-0003](0003-change-journal-and-undo.md) decision 5).
@@ -94,7 +95,7 @@ This record sets the entities and their invariants, the money rules, and the ind
 - Every amount is converted once, at the edge. A wrong mapping for one source flips every amount from it, so each mapping is covered by tests ([ADR-0026](0026-test-strategy-and-engineering-standards.md)).
 - Spending is positive and income is negative in storage. Code that totals or shows income has to account for the sign.
 - An `i64` count of cents reaches far beyond any household's total. An overflow can come only from a defect, and checked arithmetic turns it into an error.
-- A transaction in another currency is skipped and counted in the report. An owner with such an account does not see it in the engine.
+- A transaction in another currency is skipped and counted in the report, and a CSV file in another currency is refused. An owner with such an account does not see it in the engine.
 - Spending lags until a transaction posts. Pending amounts are shown on their own line and are never lost from view.
 - Nothing is erased, so rows for removed keys, undone rules, merged categories, and excluded imports stay. Their size is small next to the transactions.
 - The schema is fixed before the first write. Every later change pays for an upgrade with a backup.

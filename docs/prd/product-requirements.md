@@ -5,6 +5,8 @@
 - **Amended:** 2026-12-06, trust boundary, operations and owner commands, money rules, detailed boundaries, metric methods, roadmap, work queue, removed connections, reconnecting a bank, restore order and what it keeps connected, and release builds ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](../decisions/0019-license-and-repository.md))
 - **Amended:** 2026-12-06, pull request review added ([ADR-0027](../decisions/0027-pull-request-review.md))
+- **Amended:** 2026-12-08, the repository is public: the license line, the gates, and the release step state the public repository (readiness audit, findings DEP-03 and F2)
+- **Amended:** 2026-12-08, the owner's answers to the version 1 questions recorded: file import kept and built after the Plaid path, approval by owner command accepted, the Linux install a ticket of its own, and the detailed boundaries approved ([#21](https://github.com/quiet-node/bagang/issues/21))
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
@@ -40,6 +42,7 @@ Version 1 removes one manual chore: sorting transactions into categories by hand
 - Connect bank and credit card accounts.
 - Import every transaction automatically.
 - Classify each transaction into a category, performed by the agent rather than the owner.
+- Import bank files (OFX, QFX, and CSV), built after the Plaid path (sections 6 and 8).
 - Show an overview of spending per category. Income, transfers between the owner's own accounts, pending transactions, and uncategorized transactions are each shown on a line of their own, so nothing left out of spending is left out silently.
 
 ### Limits
@@ -62,9 +65,9 @@ Version 1 removes one manual chore: sorting transactions into categories by hand
 
 ### Detailed boundaries
 
-This is a draft that awaits the owner's approval.
+Approved by the owner on 2026-12-08 ([#21](https://github.com/quiet-node/bagang/issues/21)).
 
-- **US dollars only.** A transaction in another currency is not stored. The sync or import report counts it as skipped.
+- **US dollars only.** A transaction in another currency is not stored. The report of a sync, or of an OFX or QFX import, counts it as skipped. A CSV file in another currency is refused whole.
 - **History.** Every bank connection asks Plaid for 730 days of history. Some banks return less. Older history can come from a bank file import.
 - **Pending transactions.** A pending transaction is stored and can be classified. It is not counted in spending and is not matched across sources. It appears on the overview's pending line. When the posted version arrives, the two are linked through the provider's own pending identifier, in the same write transaction as the update. A posted version that is added as a new transaction takes the pending category. When the posted version is linked to a transaction already held, that transaction keeps its category, and the pending category fills it only when it has none. Rules run only for a posted transaction that still has no category. Undoing the change or rule that set the pending category also reaches the posted transaction, unless its category was changed again since.
 - **No split transactions.** A transaction has exactly one category.
@@ -72,6 +75,17 @@ This is a draft that awaits the owner's approval.
 - **No erasing of imported data.** Bank facts are frozen and nothing is deleted. A file imported into the wrong account is excluded instead: each of its transactions that no other live source supplied is kept but no longer counted, and the exclusion is journaled.
 - **Accounts.** An account is created when a bank is connected, or by the owner for an account that has no provider and is fed by bank files. The engine creates no account outside these two steps: a transaction for an account it does not know is skipped and reported. The owner can close an account. An account that belongs to a provider connection cannot be closed while the connection exists, and removing a connection closes its accounts. A closed account keeps its history, stays counted, and accepts no import. The owner can repair a connection and can remove one. A removed connection is kept, marked with the time it was removed, and its transactions stay counted. Connecting, repairing, and removing a connection are not undone. Reconnecting a bank does not double its history: each account records the institution and the last four digits the provider reports, and when a new connection supplies an account that matches a closed one on both, the connect command asks the owner whether it is the same account. On yes, the closed account is reopened and joined to the new connection, and the new connection's transactions link to those already held by the ordinary matching rule. On no, a new account is created.
 - **What the overview counts.** One rule defines what is counted, and every total uses it: a transaction is counted when it is posted, is not marked as a duplicate, and has at least one live link to a source, as [ADR-0023](../decisions/0023-data-model-and-money-rules.md) decision 5 defines it. So a removal by the provider stops counting a transaction only when no other live source still reports it. The overview shows spending per category, income, transfers (total and count), pending (total and count), and uncategorized (total and count). The pending line totals and counts the pending transactions that are not marked as duplicates and have at least one live link. Periods use the date the bank posted the transaction.
+
+### Owner decisions on the scope of version 1
+
+The owner answered these on 2026-12-08 ([#21](https://github.com/quiet-node/bagang/issues/21)).
+
+- **File import stays in version 1, built after the Plaid path,** in the place section 8 gives it. The CSV import command states the currency, which must be US dollars, and a negative number in a debit or credit column refuses the file ([ADR-0024](../decisions/0024-file-import.md) decision 5).
+- **Approval by owner command is accepted.** Where the agent's client has no dialog, the owner approves or declines a category change with an owner command (section 5).
+- **The Linux install is a ticket of its own,** first sprint step 8b ([#74](https://github.com/quiet-node/bagang/issues/74)). The upgrade step after it waits only for the Mac install ([#11](https://github.com/quiet-node/bagang/issues/11)). The Linux build stays in CI and in the release.
+- **The detailed boundaries above are approved as written.**
+- **Plaid's written answer on its policy gates the public release only** ([#75](https://github.com/quiet-node/bagang/issues/75), section 6).
+- **The chat application tested is the Claude desktop app.** Which clients without a terminal reach the engine is probed first, in [#77](https://github.com/quiet-node/bagang/issues/77) (section 5).
 
 ## 4. Success metrics
 
@@ -101,6 +115,7 @@ The command-line tool talks to the server over a local HTTP interface that is in
 ### Trust boundary
 
 - **Where key limits hold.** The engine enforces key limits against an agent that cannot run programs under the owner's account: an agent connected through MCP with no terminal, or an agent whose commands are confined by a sandbox.
+- **What counts as no terminal, or confined.** An agent counts as either only when a test of that agent shows that none of its tools, its shell and its own file tools alike, can read or write a file in the data folder or the backups folder, connect to `owner.sock`, or change `settings.json`. The result is recorded here for each agent. An agent not shown to pass is treated as having the owner's power. A tool's default sandbox is never assumed to pass: it can confine the shell and still let a command, or the agent's own file tools, read the data folder. See [ADR-0005](../decisions/0005-agent-keys.md) decision 9.
 - **Where they do not.** An agent that can run programs under the owner's account has the owner's power. It can reach the owner channel, the database file, and the Plaid key file, and no key limits it. Running the engine under a separate account closes this gap and stays on the roadmap (section 8).
 - **Setup rule.** An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under the owner's account. The command-line tool is for the owner and for agents the owner supervises.
 
@@ -154,7 +169,9 @@ See [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md).
 - Which agent platforms can connect to MCP only by starting a local helper program.
 - Which agent platforms beyond the four named above support MCP elicitation.
 - MCP support in each agent platform the project claims to support.
-- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and one chat application.
+- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and the Claude desktop app.
+- For each agent platform, the result of the test of what counts as no terminal, or confined, with the settings it was run under.
+- Which agents are supported. The owner chooses them from the agents whose test result is recorded.
 
 ## 6. Bank synchronization
 
@@ -173,7 +190,7 @@ The engine reads transactions through a provider layer, so the source can be cha
 
 ### Rules that apply to every provider
 
-- **Money rules.** An amount is a whole number of cents. Positive means money left the account and negative means money entered it, for every kind of account. Each source is mapped to that rule at the edge, and the mapping is written down per source. An amount is read exactly from its decimal text, never through a floating-point number, and an amount with more than two decimal places is refused. A transaction that is not in US dollars is not stored and is counted as skipped. The transaction date is the date the bank posted it. See [ADR-0023](../decisions/0023-data-model-and-money-rules.md).
+- **Money rules.** An amount is a whole number of cents. Positive means money left the account and negative means money entered it, for every kind of account. Each source is mapped to that rule at the edge, and the mapping is written down per source. An amount is read exactly from its decimal text, never through a floating-point number, and an amount with more than two decimal places is refused. A transaction that is not in US dollars is not stored: it is counted as skipped, and a CSV file in another currency is refused whole. The transaction date is the date the bank posted it. See [ADR-0023](../decisions/0023-data-model-and-money-rules.md).
 - **An update is applied whole.** The engine holds every page of one provider update in memory and applies the added, modified, and removed transactions together with the new bookmark in one write transaction, after the last page has arrived. An update that changes nothing writes no journal entry.
 - The engine removes duplicate transactions itself and does not rely on provider identifiers alone. See [ADR-0006](../decisions/0006-duplicate-removal.md). A transaction whose source identifier the engine already holds is updated, not added. Otherwise, when a posted transaction arrives from a source other than the one that supplied the transactions already held for the same account, it is matched against them by amount and by posted date, and both must be equal. Pending transactions are never matched across sources. The candidates are the account's posted transactions that are not marked as duplicates, whatever their links, so a later source can link to a transaction that has no live link, and it is counted again. No date window is used: a window could link a new purchase to an older one of the same amount and lose a transaction silently, while a missed match produces a visible duplicate. The rule is widened only if real data shows that sources report different dates for the same transaction. Each provider connection is one source and each file import is its own source, so two overlapping files from the same bank are matched in the same way. A match adds no new transaction. The engine links the arriving copy to the existing transaction, which keeps its category and stores the identifiers from both sources, so later updates from either source find it. A transaction already linked to a source is never matched to a second copy from that source. Matching is therefore by count, and two real purchases of the same amount stay two. The rule applies in both directions: to a bank file imported after a provider sync, and to a provider sync after a file import. Each import and sync reports how many transactions were added, how many were linked, and how many were skipped.
 - A duplicate the engine did not match can be repaired by the owner. An owner command marks one transaction as a duplicate of another: the row is kept but no longer counted, the two are linked, and the change is journaled and can be undone by an owner command. Agents are offered no such operation, so an agent cannot remove a transaction from the record. A transaction an agent classifies as a transfer still appears in the overview's transfer line.
@@ -213,7 +230,7 @@ Transaction descriptions are written by third parties, and an agent can mistake 
 
 - The Plaid Trial plan was introduced in April 2026 and can change. Leaving it for a paid plan requires a security questionnaire and OAuth registration.
 - The Trial plan is open only to teams in the United States or Canada created on or after 2026-04-15 with no prior Production access.
-- Plaid's terms neither clearly allow nor forbid personal use with self-hosted open-source software. Plaid's developer policy also has a clause on distributing end-user data, and in this design the owner's bank data reaches the vendor of the owner's AI agent. A written answer from Plaid on both is needed before the public release.
+- Plaid's terms neither clearly allow nor forbid personal use with self-hosted open-source software. Plaid's developer policy also has a clause on distributing end-user data, and in this design the owner's bank data reaches the vendor of the owner's AI agent. A written answer from Plaid on both is needed before the public release ([#75](https://github.com/quiet-node/bagang/issues/75)).
 - Rejected routes: Teller (API reported withdrawn), scraping bank websites (violates bank terms and risks account lockouts), and parsing alert emails (unstable formats, incomplete data).
 
 ## 7. Architecture
@@ -250,11 +267,11 @@ Decided so far:
 
 - **Data folder and upgrades:** the data lives in a folder named `bagang` inside the system's standard folder for application data, open only to the owner's account and never in a synced or network folder. `BAGANG_DATA_DIR` moves it. Only a build made and marked by the release workflow may use the default folder and the default port; every other build, including one compiled locally with the release profile, refuses both. Backups are checked before they are kept, and restore is an owner command. The engine upgrades its database itself at startup, in one transaction, after making a backup, and refuses a database newer than it knows. See [ADR-0017](../decisions/0017-data-folder-backups-and-upgrades.md).
 
-- **License and repository:** AGPL-3.0, with the copyright held by the owner of the project, in a repository that is private until the project is ready to be open sourced. A checklist is followed to make it public. No outside contribution is accepted until its terms are decided. See [ADR-0019](../decisions/0019-license-and-repository.md).
+- **License and repository:** AGPL-3.0, with the copyright held by the owner of the project, in a repository that is public since 2026-12-07, made so by a checklist. No outside contribution is accepted until its terms are decided. See [ADR-0019](../decisions/0019-license-and-repository.md).
 
 - **Code layout and tools:** one Rust package with modules. `cargo test`, cargo-llvm-cov, cargo-deny, clippy with warnings as errors, a formatting check, no unsafe code, a pinned compiler, and a committed lock file. An `allow` attribute and an ignored test each need a written reason. See [ADR-0020](../decisions/0020-code-layout-and-rust-tools.md).
 
-- **Gates:** fast local hooks for feedback, and the full test suites in one CI check on every pull request. Until the repository is public, the merge rules are guidance in `CLAUDE.md`: every change arrives as a pull request, a pull request merges only when the check is green (or, for a pull request with no product code, its recorded stand-in, [ADR-0026](../decisions/0026-test-strategy-and-engineering-standards.md) decision 27) and a review round that ended clean is recorded ([ADR-0027](../decisions/0027-pull-request-review.md)), and a change to product code merges only after the owner has tried it and confirmed it. Nothing on GitHub's side enforces these rules until then. A pull request that changes a harness path changes nothing else. Once the repository is public, one ruleset on the default branch becomes the binding gate, with one required check and one approval from the owner after the last push; every change is authored under a separate GitHub identity; and a second ruleset lets only the owner create a version tag. The review of ADR-0027 stays in force then. See [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
+- **Gates:** fast local hooks for feedback, and the full test suites in one CI check on every pull request. Since the repository went public on 2026-12-07, one ruleset on the default branch binds every actor, the owner included: every change arrives as a pull request, is merged by squash only, and merges only when the required check is green. The rest of the merge rules are guidance in `CLAUDE.md` until the going-public checklist is done: a review round that ended clean is recorded ([ADR-0027](../decisions/0027-pull-request-review.md)), the branch is current with the default branch, and a change to product code merges only after the owner has tried it and confirmed it. A pull request that changes a harness path changes nothing else. A second ruleset protects version tags; repository admins may bypass it, so until a separate GitHub identity authors the agents' changes, the rule that only the owner creates a tag is guidance for agents. The checklist's last step adds that identity and one approval from the owner after the last push. The review of ADR-0027 stays in force then. See [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
 
 - **Release pipeline:** prebuilt programs for Apple Silicon Macs and for Linux, attached to a GitHub release with checksums and attestations, and a formula in the project's own Homebrew tap. The release workflow refuses a tag whose commit is not on the default branch. See [ADR-0022](../decisions/0022-release-pipeline.md).
 
@@ -286,8 +303,8 @@ The first sprint builds one thin path through the whole product, including a rel
 4. One write and one read through the journal with a key check, by command line and by MCP, verified with a real MCP client.
 5. Verify which agent clients without a terminal reach the local MCP address, before any further MCP work (section 5, "To verify before finalizing").
 6. The scheduler, the daily backup, and restore.
-7. The release: a tag `v0.0.1` produces archives and checksums. Attestations are added once the repository is public ([ADR-0019](../decisions/0019-license-and-repository.md) decision 7).
-8. The install: the tap and the formula with its service. The engine is installed and started with Homebrew on a real Mac and on a clean Linux system.
+7. The release: a tag `v0.0.1` produces archives, checksums, and attestations.
+8. The install: the tap and the formula with its service. The engine is installed and started with Homebrew on a real Mac ([#11](https://github.com/quiet-node/bagang/issues/11)), and, in step 8b, on a clean Linux system ([#74](https://github.com/quiet-node/bagang/issues/74)). Step 9 waits only for the Mac install.
 9. The upgrade: a second release, `v0.0.2`, carries a real schema change and proves `brew upgrade`, the backup before the upgrade, the restart, and the version error until the restart.
 
 ### Rest of version 1

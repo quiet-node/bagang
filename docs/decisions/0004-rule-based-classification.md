@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-11-30
 - **Amended:** 2026-12-06, rule matching, corrections, undo of a rule, overview lines, and category kinds settled, rules run after a pending category carries over, the work queue defined ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-08, undo of a rule's category after a correction or a merge reaches the transactions the rule classified later (readiness audit, finding U1)
 
 ## Context
 
@@ -20,8 +21,8 @@ Each imported transaction needs a category. The same merchants recur, so asking 
 8. **Every category has a kind.** A category is spending, income, or transfer. The overview shows spending per category and, beside it, four more lines: income, transfers (total and count), pending (total and count), and uncategorized (total and count). Nothing that is left out of spending is left out silently. Money moved between the owner's own accounts, such as a credit card payment, is classified as a transfer, so it appears in the transfer line and not as spending. A refund is a negative amount and reduces its category. A sorter key can classify into spending and income categories only; a category of the transfer kind needs a full key. The engine ships with a starter set of categories covering all three kinds.
 9. **No opaque model inside the engine.** The engine holds knowledge only as visible, editable rules. Inference stays in the agent, which proposes; the engine records and applies.
 10. **A new rule sorts the work queue.** Creating a rule also classifies every matching transaction in the work queue, in the same journal batch, and the response says how many.
-11. **A corrected rule carries its transactions.** Correcting a rule re-points the transactions that rule classified to the new category, in the same journal batch. Transactions classified directly are left alone.
-12. **Kind is set on purpose.** Kind is required when a category is created. Two categories of different kinds cannot be merged. A merge re-points the rules and transactions of the merged category as journaled entries. Changing the kind of a category is a category change and needs the owner's approval, like creating, renaming, and merging ([ADR-0009](0009-owner-approval-for-category-changes.md)).
+11. **A corrected rule carries its transactions.** Correcting a rule re-points the transactions that rule classified to the new category, in the same journal batch. Transactions classified directly are left alone. An undo of the correction that restores the rule's category also moves back every transaction whose current category was set by that rule, including one the rule classified after the correction, and leaves a transaction whose category was changed directly since. When the rule was changed again after the correction, the rule and its transactions are left as they are and reported ([ADR-0003](0003-change-journal-and-undo.md) decision 5).
+12. **Kind is set on purpose.** Kind is required when a category is created. Two categories of different kinds cannot be merged. A merge re-points the rules and transactions of the merged category as journaled entries. Undoing a merge moves back, for each rule whose category the undo restores, every transaction whose current category was set by that rule ([ADR-0003](0003-change-journal-and-undo.md) decision 5). Changing the kind of a category is a category change and needs the owner's approval, like creating, renaming, and merging ([ADR-0009](0009-owner-approval-for-category-changes.md)).
 
 ## Alternatives considered
 
