@@ -1,8 +1,6 @@
 //! Runs `bagang serve` and checks its two listeners: the HTTP port for agents, which refuses a request that does not name the server or that comes from a web page, and the owner socket, the only place the owner commands are served (ADR-0010 decisions 4 and 6, ADR-0016).
 
-mod common;
-
-use common::{Folders, Server, VERSION, http, owner, post};
+use crate::common::{Folders, Server, VERSION, http, owner, post};
 
 /// The Host header that names the server.
 fn host(server: &Server) -> String {

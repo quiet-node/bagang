@@ -1,7 +1,5 @@
 //! Helpers shared by the tests that run the built `bagang` program.
 
-#![allow(dead_code, reason = "each test file uses its own part of the helpers")]
-
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -137,11 +135,10 @@ fn stop(child: &mut Child) -> ExitStatus {
     child.wait().unwrap()
 }
 
-/// An HTTP response: its status code, its headers as raw text, and its body.
+/// An HTTP response: its status code and its body.
 #[derive(Debug)]
 pub struct Response {
     pub status: u16,
-    pub head: String,
     pub body: String,
 }
 
@@ -154,7 +151,6 @@ pub fn exchange(mut stream: impl Read + Write, request: &str) -> Response {
     let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
     Response {
         status,
-        head: head.to_owned(),
         body: body.to_owned(),
     }
 }

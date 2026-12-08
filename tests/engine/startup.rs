@@ -1,8 +1,6 @@
 //! Runs the built `bagang` program, which tests compile without the release mark: its refusals at start (ADR-0017 decisions 2 and 17, ADR-0010 decision 6), its exit codes (ADR-0015 decision 5, ADR-0025 decision 7), and `bagang status` over the owner socket.
 
-mod common;
-
-use common::{Folders, Server, VERSION, command, mode, set_mode, stderr, stdout};
+use crate::common::{Folders, Server, VERSION, command, mode, set_mode, stderr, stdout};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 
@@ -215,4 +213,23 @@ fn the_server_writes_its_log_to_the_logs_folder() {
     );
     let log = fs::read_to_string(logs.join(&files[0])).unwrap();
     assert!(log.contains(&address), "{log}");
+}
+
+#[test]
+fn a_deliberate_stop_does_not_wait_for_a_request_that_never_finishes() {
+    use std::io::Write;
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let mut stream = std::net::TcpStream::connect(&server.address).unwrap();
+    write!(stream, "POST /mcp HTTP/1.1\r\nHost: {}\r\n", server.address).unwrap();
+    let mut owner = std::os::unix::net::UnixStream::connect(folders.socket()).unwrap();
+    write!(owner, "POST /owner/status HTTP/1.1\r\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    assert_eq!(server.stop().code(), Some(0));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
 }
