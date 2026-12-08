@@ -6,6 +6,7 @@
 - **Amended:** 2026-12-02, key format added
 - **Amended:** 2026-12-05, key prefixes settled ([ADR-0018](0018-product-name.md))
 - **Amended:** 2026-12-06, undo limited by channel, trust boundary stated, sorter kept off transfer categories, no key approves a category change, key text form settled, keys managed by owner command, key creation not undoable, sorter refused an explanation of a category ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-08, what counts as an agent with no terminal or a confined agent defined as a test of each agent; an agent not shown to pass it has the owner's power (readiness audit, finding SEC-3)
 
 ## Context
 
@@ -30,7 +31,7 @@ Transaction descriptions are written by third parties and can mislead an agent t
 6. **All full keys are equal.** There is no owner identity among keys. A full key can undo only a batch created by an agent change operation: classify, correct, or an earlier agent undo. It cannot undo a provider sync or an owner command, and it cannot undo a change to the category list ([ADR-0003](0003-change-journal-and-undo.md)). No key of any kind approves a change to the category list: creating, renaming, merging, or changing the kind of a category. An agent can request such a change; the approval comes only from the client's own dialog or from an owner command ([ADR-0009](0009-owner-approval-for-category-changes.md)).
 7. **Existing decisions are protected by how operations are designed, not by identity.** Classification acts only on unclassified transactions, and changing an existing decision is a separate, explicit operation ([ADR-0004](0004-rule-based-classification.md)). Every change is journaled, and an agent's own changes can be undone ([ADR-0003](0003-change-journal-and-undo.md)).
 8. **The engine server enforces all of this.** The check runs on every operation, for every client. A refused request is recorded as a line in the engine's log file, not in the database, with the agent and the reason ([ADR-0003](0003-change-journal-and-undo.md)).
-9. **These limits hold only against an agent that cannot run programs under the owner's account.** That is an agent connected through MCP with no terminal, or an agent whose commands are confined by a sandbox. An agent that can run programs under the owner's account has the owner's power: it can reach the owner channel, the database file, and the Plaid key file, and no key limits it ([ADR-0010](0010-process-architecture.md)). An agent that works unattended, or that reads bank text, is therefore connected through MCP and is given no terminal under the owner's account. The command-line tool is for the owner and for agents the owner supervises.
+9. **These limits hold only against an agent that cannot run programs under the owner's account.** That is an agent connected through MCP with no terminal, or an agent whose commands are confined by a sandbox. An agent counts as having no terminal, or as confined, only when a test of that agent shows all three of these: none of its tools, its shell and its own file tools alike, can read or write a file in the data folder or in the backups folder; none can connect to `owner.sock`; and none can change `settings.json`. The result of each test is recorded for that agent in section 5 of the [product requirements](../prd/product-requirements.md). An agent not shown to meet all three is treated as an agent that can run programs under the owner's account. A tool's default sandbox is never assumed to meet them: a sandbox can limit writes and the network and still let a command read the data folder, and it can confine the shell and not the agent's own file tools. An agent that can run programs under the owner's account has the owner's power: it can reach the owner channel, the database file, and the Plaid key file, and no key limits it ([ADR-0010](0010-process-architecture.md)). An agent that works unattended, or that reads bank text, is therefore connected through MCP and is given no terminal under the owner's account. The command-line tool is for the owner and for agents the owner supervises.
 
 ## Alternatives considered
 
@@ -55,4 +56,4 @@ Transaction descriptions are written by third parties and can mislead an agent t
 
 ## Open items
 
-- None.
+- Which agents are supported, chosen by the owner from the agents whose test under decision 9 is recorded.
