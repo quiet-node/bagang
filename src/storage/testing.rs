@@ -59,3 +59,9 @@ pub(crate) fn journal_mode(path: &Path) -> String {
     conn.pragma_query_value(None, "journal_mode", |row| row.get(0))
         .unwrap()
 }
+
+/// Removes every scheduled job's stored run, as a write that failed to record it leaves the state.
+pub(crate) fn forget_jobs(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute("DELETE FROM scheduled_jobs", []).unwrap();
+}

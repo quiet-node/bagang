@@ -100,6 +100,16 @@ impl Database {
         receiver
     }
 
+    /// Records a run as [`Database::record_job`] does, and logs a failure to record it: the job itself has run either way.
+    pub(crate) async fn record_run(&self, job: Job, at: Timestamp, outcome: Result<(), String>) {
+        let reason = match self.record_job(job, at, outcome).await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => format!("{error:?}"),
+            Err(error) => error.to_string(),
+        };
+        tracing::error!(reason = %reason, op = job.name(), "a scheduled job's run could not be recorded");
+    }
+
     /// Runs `PRAGMA optimize` on the write connection (ADR-0011 decision 6).
     pub(crate) fn optimize(&self) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();

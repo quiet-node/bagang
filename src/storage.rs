@@ -15,7 +15,7 @@ mod worker;
 pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
 #[cfg(test)]
 pub(crate) use jobs::JobRecord;
-pub(crate) use jobs::{JOBS, Job, due};
+pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation};
 pub(crate) use keys::{KeyId, KeyKind};
 pub(crate) use upgrade::SCHEMA_VERSION;
