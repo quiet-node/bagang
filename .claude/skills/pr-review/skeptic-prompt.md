@@ -1,6 +1,6 @@
 # Skeptic prompt
 
-The lead fills every `{...}` and passes the text below the line as the prompt of one agent: Agent tool, `subagent_type: general-purpose`, never a fork. The skeptic is a new agent, never one of the reviewers of the round.
+The lead fills every `{...}` and passes the text below the line as the prompt of one agent: Agent tool, `subagent_type: general-purpose`, `model: opus`, never a fork. The skeptic is a new agent, never one of the reviewers of the round.
 
 - `{n}`, `{head}`, `{base}`, `{dir}`, `{ticket}`, `{scope}`: as in [reviewer-prompt.md](reviewer-prompt.md).
 - `{findings}`: every blocker and every should-fix finding of the round, copied whole as the reviewers wrote them, renumbered `S1`, `S2`, and so on. No note goes in.
