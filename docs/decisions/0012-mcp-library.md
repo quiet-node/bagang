@@ -81,7 +81,7 @@ Recorded 2026-12-08 for issue #30. A relay in front of `/mcp` logged what each c
 
 - **Claude Code 2.1.300: 2026-07-28.** It opens with `server/discover` and sends `MCP-Protocol-Version: 2026-07-28` on each request. It also sends an `initialize` offering 2025-11-25, as a fallback.
 - **OpenAI Codex CLI 0.174.0: 2025-06-18.** It opens with `initialize` offering 2025-06-18, and the engine answers 2025-06-18.
-- **Claude desktop app, Chat:** pending. It connects through the local helper `mcp-remote` 0.18.0, so what reaches the engine is the helper's revision.
+- **Claude desktop app 18.35363.2, Chat: 2025-11-25, as seen through the local helper `mcp-remote` 0.18.0.** The helper sends `initialize` offering 2025-11-25, and names the client "claude-ai (via mcp-remote 0.18.0)". What reaches the engine is the helper's revision, not the app's.
 
 ## Open items
 
