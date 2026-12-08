@@ -1,4 +1,4 @@
-# ADR-0015: Packaging and running: a plain program, installed with Homebrew
+# ADR-0015: Packaging and running: a plain program, installed with an install script
 
 - **Status:** Accepted
 - **Date:** 2026-12-03
@@ -6,6 +6,7 @@
 - **Amended:** 2026-12-06, restart delay and exit codes, lingering on Linux, one job at a time, the bank poll every 4 hours, a failed job retried after 15 minutes ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
 - **Amended:** 2026-12-08, the repository is public: the formula downloads a release archive with no token, so that open item is closed (readiness audit, findings DEP-03 and F2)
+- **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository, which writes the service itself (decisions 4 and 5, Consequences, open items; [ADR-0022](0022-release-pipeline.md) decision 1, #11)
 
 ## Context
 
@@ -28,8 +29,8 @@ The following was checked on 2026-12-02 and 2026-12-03.
 1. **Version 1 is a plain program that runs directly on the owner's machine.** It is not delivered as a container.
 2. **macOS and Linux are supported.** Windows is not supported in version 1. On a Mac, version 1 is built for Apple Silicon only ([ADR-0022](0022-release-pipeline.md)).
 3. **The engine runs under the owner's own account.**
-4. **Homebrew is the way to install, start, and upgrade.** The owner installs the program with `brew install`, keeps the server running with `brew services start`, and upgrades with `brew upgrade`. The formula is kept in the project's own tap ([ADR-0022](0022-release-pipeline.md)). A plain download from the project's releases is the second way to install.
-5. **The server starts when the owner logs in and stays running.** The service is marked to be kept alive, so it is started again if it stops. The formula sets a restart delay of 10 seconds, so a failure that repeats, such as a port that is taken, is retried at spaced intervals. On Linux the service manager applies that delay. On a Mac the setting has no effect, and the system's own default throttle of 10 seconds between starts applies. The engine exits with a non-zero code on every fatal path and exits with zero only when the owner stops it on purpose, so the service manager starts it again after a failure. On Linux the service stops at the last logout unless the owner has run `loginctl enable-linger <user>`; the installation instructions give that step.
+4. **An install script is the way to install, start, and upgrade.** The owner runs one command that downloads `install.sh` from this repository and runs it ([ADR-0022](0022-release-pipeline.md) decisions 1 and 13). The script installs the program in `~/.local/bin` without administrator rights, registers the service, and starts it. Running it again is the upgrade: it replaces the program and leaves a running server alone, printing the command that restarts it ([ADR-0016](0016-local-address-and-finding-the-engine.md) decision 13). The README gives the steps that remove it. A plain download from the project's releases remains possible, without the service.
+5. **The server starts when the owner logs in and stays running.** The service is a launch agent on macOS and a systemd user unit on Linux, each marked to be started again when the engine exits with a non-zero code. On Linux the unit sets a restart delay of 10 seconds, so a failure that repeats, such as a port that is taken, is retried at spaced intervals. On a Mac the system's own default throttle of 10 seconds between starts applies. The engine exits with a non-zero code on every fatal path and exits with zero only when the owner stops it on purpose, so the service manager starts it again after a failure. On Linux the service stops at the last logout unless the owner has run `loginctl enable-linger <user>`; the installation instructions give that step.
 6. **The engine never keeps the machine awake and never wakes it.**
 7. **Scheduled jobs are run by a check against the real clock.** About once a minute the engine compares the time each job was last done with the current time, and runs a job that is due. One job runs at a time. A last-run time that lies in the future counts as due, so a clock set back does not stop a job. This covers the bank poll, which is due every 4 hours, and the daily backup. A job that fell due while the machine slept runs once after it wakes.
 8. **A scheduled job that fails is tried again after 15 minutes.** It is due again 15 minutes after it failed, not at the next check. No other retry mechanism exists for it.
@@ -39,7 +40,7 @@ The following was checked on 2026-12-02 and 2026-12-03.
 - **A container as the only delivery.** The reasons in the context: a second copy of the program, a virtual machine on a Mac, unproven durability through it, and no added separation there.
 - **A container and a plain program together in version 1.** Two ways to install, each to be tested and documented, for a version that serves one machine.
 - **A separate account for the engine in version 1.** It would keep the owner's ordinary programs away from the engine's files. It needs administrator rights to set up and a different installation on each system. It is placed on the roadmap.
-- **A service written by hand for each system.** Homebrew already writes the service definition for both macOS and Linux.
+- **Homebrew, which writes the service definition for both macOS and Linux.** The choice until 2026-12-08. It needs a formula in a tap kept in a second repository, changed by hand for each release; the owner replaced it with the install script ([ADR-0022](0022-release-pipeline.md) decision 1).
 - **One long timer for each job.** On a Mac it would count only the time the machine is awake, and a daily job would drift by days.
 - **Jobs started by the system's own scheduler.** A second moving part that differs on each system, and a second process that would need the database.
 - **Trying a failed job again at the next check.** The job would run about once a minute while the bank or the disk keeps failing. A wait of 15 minutes replaced it.
@@ -49,16 +50,15 @@ The following was checked on 2026-12-02 and 2026-12-03.
 
 - The vision's wording changes from a containerized service to one small program.
 - A program running under the owner's account can reach the engine's files and its owner channel. This is the limit already recorded in [ADR-0010](0010-process-architecture.md).
-- Homebrew does not restart a running service when it upgrades the program. The owner restarts it, and the engine detects the difference until then ([ADR-0016](0016-local-address-and-finding-the-engine.md)).
+- The install script does not restart a running server when it upgrades the program. It prints the restart command; the owner restarts the server, and the engine detects the difference until then ([ADR-0016](0016-local-address-and-finding-the-engine.md)).
 - The server is not running until the owner has logged in.
 - A job can start up to a minute after it falls due.
 - On Linux the service stops at the last logout unless lingering is on. An owner who reaches a Linux machine only over SSH needs the step in decision 5.
-- The restart behavior is not the same on the two systems. The formula's restart delay is applied on Linux. A Mac keeps its own throttle.
+- The restart behavior is not the same on the two systems. The unit's restart delay is applied on Linux. A Mac keeps its own throttle.
 - A container image is still needed for the remote interface. It is built with that work.
 
 ## Open items
 
-- Whether macOS shows a warning when the program is installed with Homebrew, and whether the program has to be signed and notarized. To be tested on a real Mac in the first sprint ([ADR-0022](0022-release-pipeline.md)).
-- How the server is kept running after a plain download, without Homebrew.
+- Whether macOS shows a warning when the program is installed with the install script, and whether the program has to be signed and notarized. To be tested on a real Mac in the first sprint ([ADR-0022](0022-release-pipeline.md)).
 - A check on a Linux machine with systemd and a real login session, in the first sprint: occupy port 12507 and confirm that the retries are spaced and that the server recovers when the port is free; then log out and log in and confirm the state of the service.
 - Placed on the roadmap: a container image together with the remote interface, and a setup that runs the engine under a separate account.
