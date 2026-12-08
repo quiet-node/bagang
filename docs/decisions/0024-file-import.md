@@ -55,6 +55,7 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 
 - The owner states the CSV layout of each bank once per command. A mistake in the layout shows as a refusal or as amounts with the wrong sign, which exclusion repairs.
 - One bad row blocks the whole file until the file is fixed.
+- A bank file whose debit or credit column holds negative numbers is refused, and the owner edits it before importing it.
 - Two files that overlap, or a file and a provider sync, are matched by amount and date. When they report different dates, a visible duplicate results and the owner marks it ([ADR-0006](0006-duplicate-removal.md) decision 9).
 - An excluded import stays in the database. Its size is small next to the transactions.
 - File import is the only reason version 1 matches duplicates across sources.
