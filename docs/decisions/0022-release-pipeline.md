@@ -6,6 +6,7 @@
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
 - **Amended:** 2026-12-08, the repository is public: the attestation is no longer deferred, the tag ruleset is on with an admin bypass, and the formula needs no token (decisions 4, 9, and 10, Consequences, open items) (readiness audit, findings DEP-03 and F2)
 - **Amended:** 2026-12-06, how the workflow marks a release build named, the Linux test machine named by its C library (build-readiness audit)
+- **Amended:** 2026-12-08, the build runners and the `aarch64` Linux toolchain named, and the results of the first release recorded (decision 12, Results, open items) (#10)
 
 ## Context
 
@@ -35,7 +36,7 @@ The following was checked on 2026-12-05.
 9. **A second ruleset protects version tags.** Only the owner creates a tag that starts a release. The ruleset is on since 2026-12-07; repository admins may bypass it, so until the separate identity for agents exists, the rule is guidance in `CLAUDE.md` for agents ([ADR-0021](0021-gates-and-harness-build-order.md) decision 16).
 10. **The release workflow refuses a tag whose commit is not on the default branch.** This check holds in any case.
 11. **Every action in every workflow is pinned to a full commit hash,** and each workflow asks for the least permission it needs.
-12. **The Linux programs are built on the oldest Ubuntu runner that GitHub still lists,** so that they link against an older C library and run on more systems.
+12. **The Linux programs are built on the oldest Ubuntu runner that GitHub still lists,** so that they link against an older C library and run on more systems. On 2026-12-08 that is Ubuntu 22.04: `ubuntu-22.04` builds `x86_64-unknown-linux-gnu`, and `ubuntu-22.04-arm` builds `aarch64-unknown-linux-gnu`. Each target is built natively on a runner of its own architecture, so the built-in SQLite needs no cross toolchain; `aarch64-apple-darwin` is built on `macos-latest`.
 13. **The install command names the tap in full:** `brew install quiet-node/tap/bagang`. The README and the tickets write that form only.
 
 ## Alternatives considered
@@ -60,9 +61,18 @@ The following was checked on 2026-12-05.
 - A second repository, the tap, is maintained, and each release needs a change to it, made by the owner.
 - A release needs the owner, because only the owner creates a version tag. The tag ruleset lets repository admins bypass it, and agents act under the owner's account, so until the separate identity for agents exists, the rule that an agent never creates a tag is guidance in `CLAUDE.md` ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 16 and 21). The release workflow still refuses a tag whose commit is not on the default branch.
 
+## Results
+
+The first release, `v0.0.1`, checked on 2026-12-08.
+
+- **The refusal of a tag outside the default branch.** The owner pushed the tag `v0.0.0-refusal-proof` on a commit outside the default branch, while the workflow held only that check ([#103](https://github.com/quiet-node/bagang/pull/103)). The run failed in that check with "The tag's commit a35cce62138e12afc291380aedfb492d9bf39cc8 is not on the default branch main, so it is not released", and no release was made. The check runs from the workflow file of the tagged commit, so a tag on a commit whose own workflow lacks it is not refused; the tag ruleset is what limits who pushes a tag (decision 9).
+- **The release.** The owner pushed `v0.0.1` on `739a34d61d6658f45723f5a61bd113cf31c30d65`, a commit of the default branch. The release run succeeded and attached three archives, each with a `.sha256` file. Each checksum matches, and `gh attestation verify <archive> --repo quiet-node/bagang --signer-workflow quiet-node/bagang/.github/workflows/release.yml --source-ref refs/tags/v0.0.1` succeeds for each archive.
+- **The C library.** Both Linux runners report `ldd (Ubuntu GLIBC 2.35-0ubuntu3.18) 2.35`. The newest symbol version the two Linux programs need is `GLIBC_2.34` (`llvm-readobj --version-info`), so they need glibc 2.34 or later, and do not run on Debian 11, with glibc 2.31.
+- **The release mark.** On a Mac, with `HOME` set to an empty test folder, the `v0.0.1` program from the release starts with no `BAGANG_DATA_DIR`, with `BAGANG_DATA_DIR` naming the default data folder, and with `settings.json` naming port 12507. The same commit, compiled locally with `cargo build --release --locked` and no mark, refuses all three, each with exit code 1: "a development build needs BAGANG_DATA_DIR", "the default data folder, which only a release build may use", and "only a release build may use port 12507".
+- **The stored database.** The `v0.0.1` program from the release made `tests/upgrades/v0.0.1.sqlite3` from the test data that `tests/upgrades/README.md` lists. The upgrade test copies each stored database to a temporary folder and upgrades the copy ([ADR-0026](0026-test-strategy-and-engineering-standards.md) decision 7).
+
 ## Open items
 
 - Whether a formula in a tap can install a prebuilt archive from a release, and whether macOS then shows a warning. To be tested in the first sprint on a real Mac and on a clean Linux system. This also settles the first open item of ADR-0015.
-- The version of the C library the Linux builds are built against, and whether they run on the systems Homebrew supports. To be confirmed in the first sprint: record the version from the build runner, and test the install on a second Linux machine whose C library is older than the build runner's, for example Debian 11 with glibc 2.31. Ubuntu 22.04 is not one: it is the oldest Ubuntu runner GitHub lists, with glibc 2.35 (checked on 2026-12-06). The result is recorded here.
-- How the `aarch64` Linux target gets a C toolchain for the built-in SQLite: a native arm64 runner or a cross toolchain. Settled in the first-sprint release ticket.
+- Whether the Linux programs run on the systems Homebrew supports. They need glibc 2.34 or later (Results), so they do not run on Debian 11. Whether that is acceptable, or calls for the musl targets of the alternatives, is decided with the install test on a clean Linux system.
 - When to add signing and notarization, an Intel Mac build, and an application to Homebrew's main list.

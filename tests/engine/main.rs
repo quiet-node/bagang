@@ -8,3 +8,4 @@ mod operations;
 mod restore;
 mod server;
 mod startup;
+mod upgrades;
