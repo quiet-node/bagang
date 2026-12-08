@@ -121,6 +121,10 @@ The command-line tool talks to the server over a local HTTP interface that is in
 - **Where they do not.** An agent that can run programs under the owner's account has the owner's power. It can reach the owner channel, the database file, and the Plaid key file, and no key limits it. Running the engine under a separate account closes this gap and stays on the roadmap (section 8).
 - **Setup rule.** An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under the owner's account. The command-line tool is for the owner and for agents the owner supervises.
 
+### Agent clients tested
+
+Results of issue #30. In progress.
+
 ### Design rules for operations
 
 - Operations are shaped around tasks, not database rows. One operation classifies many transactions at once.
