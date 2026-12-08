@@ -80,7 +80,7 @@ pub(crate) enum Schema {
 /// The result of opening a database.
 pub(crate) enum Opened {
     /// Upgraded if it needed it, and ready.
-    Ready(#[cfg_attr(not(test), expect(dead_code, reason = "called from #9"))] Database),
+    Ready(Database),
     /// Newer than this engine knows: left as it was.
     Newer(NewerDatabase),
 }

@@ -1,0 +1,274 @@
+//! The server: the HTTP listener for agents on 127.0.0.1 and the owner socket, each with its own router (ADR-0010 decisions 4 and 6, ADR-0014 decision 2, ADR-0016).
+
+mod agent;
+mod owner;
+
+use crate::ops::OpError;
+use crate::settings::Settings;
+use crate::storage::{self, Database, NewerDatabase, Opened, StorageError};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use std::future::{Future, IntoFuture};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use tokio::net::{TcpListener, UnixListener};
+
+/// The owner socket inside the data folder (ADR-0017 decision 1).
+pub(crate) const OWNER_SOCKET: &str = "owner.sock";
+
+/// macOS holds a socket's path in 104 bytes, so a path of this length or longer is refused (ADR-0010 decision 6).
+const SOCKET_PATH_LIMIT: usize = 104;
+
+/// The header that carries the tool's version (ADR-0016 decision 13).
+pub(crate) const VERSION_HEADER: &str = "bagang-version";
+
+/// Why the server cannot start or stopped. Each message says what to change.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ServerError {
+    #[error(
+        "the owner socket's path {} is {length} bytes, and it must be shorter than 104; move the data folder to a shorter path with BAGANG_DATA_DIR",
+        path.display()
+    )]
+    SocketPathTooLong { path: PathBuf, length: usize },
+    #[error(
+        "port {port} on 127.0.0.1 is taken by another program; stop that program, or name another port in {}",
+        settings.display()
+    )]
+    PortTaken { port: u16, settings: PathBuf },
+    #[error(
+        "another server is using the owner socket {}; stop it first",
+        path.display()
+    )]
+    OwnerSocketInUse { path: PathBuf },
+    #[error("{what} failed")]
+    Io {
+        what: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Newer(#[from] NewerDatabase),
+}
+
+/// A server whose listeners are bound and whose database is open, ready to serve.
+///
+/// Fields drop in order: the listeners and the socket file first, the database last, so its threads finish their queued jobs after the last request.
+pub(crate) struct Server {
+    http: TcpListener,
+    owner: UnixListener,
+    socket: SocketFile,
+    address: SocketAddr,
+    #[expect(dead_code, reason = "held open while the server runs; read from #29")]
+    database: Database,
+}
+
+impl Server {
+    /// Binds the HTTP port on 127.0.0.1, then the owner socket, then opens the database.
+    ///
+    /// The port comes first: a second server for the same data folder stops there, before it touches the socket or the database. A database newer than this engine knows is refused, and the socket is removed again.
+    pub(crate) async fn bind(settings: &Settings) -> Result<Self, ServerError> {
+        let socket_path = settings.data_dir.join(OWNER_SOCKET);
+        let length = socket_path.as_os_str().len();
+        if length >= SOCKET_PATH_LIMIT {
+            return Err(ServerError::SocketPathTooLong {
+                path: socket_path,
+                length,
+            });
+        }
+        let http = TcpListener::bind((Ipv4Addr::LOCALHOST, settings.port))
+            .await
+            .map_err(|source| match source.kind() {
+                std::io::ErrorKind::AddrInUse => ServerError::PortTaken {
+                    port: settings.port,
+                    settings: settings.data_dir.join("settings.json"),
+                },
+                _ => ServerError::Io {
+                    what: "binding the HTTP port",
+                    source,
+                },
+            })?;
+        let address = http.local_addr().map_err(|source| ServerError::Io {
+            what: "reading the bound address",
+            source,
+        })?;
+        let (owner, socket) = bind_owner_socket(socket_path)?;
+        let database = match storage::open(&settings.data_dir.join(storage::DATABASE_FILE))? {
+            Opened::Ready(database) => database,
+            Opened::Newer(newer) => return Err(newer.into()),
+        };
+        Ok(Self {
+            http,
+            owner,
+            socket,
+            address,
+            database,
+        })
+    }
+
+    /// The address the HTTP listener is bound to. With port 0 in `settings.json`, the system chose the port (ADR-0016 decision 3).
+    pub(crate) fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The owner socket's path.
+    pub(crate) fn socket(&self) -> &Path {
+        &self.socket.0
+    }
+
+    /// Serves both listeners until `stop` completes, then lets open requests finish for at most [`STOP_GRACE`] and returns.
+    ///
+    /// The limit keeps a deliberate stop from waiting on a client that never finishes its request. A change already handed to the database still runs to the end on the writer thread (ADR-0011 decision 4).
+    pub(crate) async fn run(
+        self,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ServerError> {
+        let (stopping, stopped) = tokio::sync::watch::channel(());
+        let wait = |mut stopped: tokio::sync::watch::Receiver<()>| async move {
+            // The sender is dropped once `stop` completed: either result means stop.
+            let _ = stopped.changed().await;
+        };
+        let http = axum::serve(self.http, agent::router(self.address))
+            .with_graceful_shutdown(wait(stopped.clone()))
+            .into_future();
+        let owner = axum::serve(self.owner, owner::router())
+            .with_graceful_shutdown(wait(stopped))
+            .into_future();
+        let serving = async { tokio::try_join!(http, owner) };
+        tokio::pin!(serving);
+        tokio::select! {
+            result = &mut serving => return finished(result),
+            () = stop => {}
+        }
+        drop(stopping);
+        match tokio::time::timeout(STOP_GRACE, serving).await {
+            Ok(result) => finished(result),
+            Err(_) => {
+                tracing::warn!(
+                    "open requests did not finish within the grace period after the stop"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+/// How long a deliberate stop waits for open requests to finish.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The result of both listeners once they stopped serving.
+fn finished(result: std::io::Result<((), ())>) -> Result<(), ServerError> {
+    result.map(|_| ()).map_err(|source| ServerError::Io {
+        what: "serving",
+        source,
+    })
+}
+
+/// The owner socket's file. Dropping it removes the file, so a deliberate stop leaves none behind.
+struct SocketFile(PathBuf);
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        // The file may already be gone; nothing else can be done at a stop.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Binds the owner socket at `path`, readable and writable by the owner's account only.
+///
+/// A socket file left by a server that ended without a deliberate stop is removed first. A socket that answers belongs to a running server, and is refused.
+fn bind_owner_socket(path: PathBuf) -> Result<(UnixListener, SocketFile), ServerError> {
+    let io = |what| move |source| ServerError::Io { what, source };
+    if let Ok(metadata) = std::fs::symlink_metadata(&path)
+        && metadata.file_type().is_socket()
+    {
+        if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+            return Err(ServerError::OwnerSocketInUse { path });
+        }
+        std::fs::remove_file(&path).map_err(io("removing a stale owner socket"))?;
+    }
+    let listener = UnixListener::bind(&path).map_err(io("binding the owner socket"))?;
+    let socket = SocketFile(path);
+    std::fs::set_permissions(&socket.0, std::fs::Permissions::from_mode(0o600))
+        .map_err(io("setting the owner socket's mode"))?;
+    Ok((listener, socket))
+}
+
+/// The HTTP status for each error code (ADR-0025 decision 7).
+fn http_status(error: &OpError) -> StatusCode {
+    match error {
+        OpError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        OpError::KeyNameTaken => StatusCode::CONFLICT,
+        OpError::KeyNotFound | OpError::UnknownOperation => StatusCode::NOT_FOUND,
+        OpError::HostRefused | OpError::OriginRefused => StatusCode::FORBIDDEN,
+        OpError::InvalidRequest | OpError::VersionMissing { .. } => StatusCode::BAD_REQUEST,
+        OpError::VersionMismatch { .. } => StatusCode::CONFLICT,
+    }
+}
+
+/// A success: `"ok": true` and the result in `data` (ADR-0025 decision 7).
+#[derive(serde::Serialize)]
+struct Success<T> {
+    ok: bool,
+    data: T,
+}
+
+/// An error: `"ok": false` and the code, message, and hint.
+#[derive(serde::Serialize)]
+struct Failure {
+    ok: bool,
+    error: ErrorBody,
+}
+
+#[derive(serde::Serialize)]
+struct ErrorBody {
+    code: &'static str,
+    message: String,
+    hint: &'static str,
+}
+
+/// Writes an operation's result as the response envelope. An internal error's source is logged and never sent.
+fn answer<T: serde::Serialize>(result: Result<T, OpError>) -> Response {
+    let (status, body) = match result {
+        Ok(data) => (
+            StatusCode::OK,
+            serde_json::to_vec(&Success { ok: true, data }),
+        ),
+        Err(error) => {
+            if let OpError::Internal(source) = &error {
+                tracing::error!(reason = %source, "internal error");
+            }
+            let body = Failure {
+                ok: false,
+                error: ErrorBody {
+                    code: error.code(),
+                    message: error.to_string(),
+                    hint: error.hint(),
+                },
+            };
+            (http_status(&error), serde_json::to_vec(&body))
+        }
+    };
+    match body {
+        Ok(body) => json(status, body),
+        Err(source) => {
+            tracing::error!(reason = %source, "an answer could not be written");
+            json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                INTERNAL_ANSWER.as_bytes().to_vec(),
+            )
+        }
+    }
+}
+
+/// The answer when an answer cannot be written: the `internal` envelope, written by hand.
+const INTERNAL_ANSWER: &str = r#"{"ok":false,"error":{"code":"internal","message":"internal error","hint":"try again; if it fails again, read the engine's log in the logs folder of the data folder"}}"#;
+
+fn json(status: StatusCode, body: Vec<u8>) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+#[cfg(test)]
+mod tests;
