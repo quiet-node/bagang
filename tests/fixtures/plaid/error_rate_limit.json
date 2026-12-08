@@ -1,0 +1,11 @@
+{
+  "error_type": "RATE_LIMIT_EXCEEDED",
+  "error_code": "TRANSACTIONS_SYNC_LIMIT",
+  "error_message": "rate limit exceeded for attempts to access this item",
+  "display_message": null,
+  "request_id": "request-placeholder-14",
+  "causes": [],
+  "status": 400,
+  "documentation_url": "https://plaid.com/docs/errors/",
+  "suggested_action": null
+}
