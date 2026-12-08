@@ -1,6 +1,6 @@
 //! Agent keys (ADR-0005): the owner commands that create, list, and remove them, and the check of the key every agent request carries.
 
-use super::{Agent, Caller, OpError, owner_only};
+use super::{Agent, Caller, OpError, PAGE, gone, owner_only};
 use crate::secret::Secret;
 use crate::storage::{Actor, Database, KeyId, KeyKind, Mode, NewBatch, Operation, StorageError};
 use sha2::{Digest, Sha256};
@@ -176,9 +176,6 @@ pub(crate) async fn authenticate(
     }
 }
 
-/// Most keys in one page of the list (ADR-0025 decision 10).
-const PAGE: usize = 50;
-
 /// The longest key name.
 const NAME_LIMIT: usize = 40;
 
@@ -213,11 +210,6 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 /// The SHA-256 hash of a key, the only form the engine stores.
 fn hash(key: &Secret) -> [u8; 32] {
     Sha256::digest(key.expose().as_bytes()).into()
-}
-
-/// The storage thread dropped the reply: it ended, which only a panic does.
-fn gone(error: tokio::sync::oneshot::error::RecvError) -> OpError {
-    OpError::Internal(Box::new(error))
 }
 
 fn shown_once<S: serde::Serializer>(key: &Secret, serializer: S) -> Result<S::Ok, S::Error> {

@@ -125,7 +125,10 @@ fn opening_a_new_file_creates_the_current_schema() {
     drop(ready(&path));
     let conn = raw(&path);
     assert_eq!(pragma_i64(&conn, "user_version"), i64::from(SCHEMA_VERSION));
-    assert_eq!(tables(&conn), ["batches", "journal_entries", "keys"]);
+    assert_eq!(
+        tables(&conn),
+        ["batches", "category_requests", "journal_entries", "keys"]
+    );
 }
 
 #[test]
@@ -399,7 +402,11 @@ fn every_reference_is_a_foreign_key_and_none_cascades() {
     let expected: BTreeSet<String> = [
         "batches.agent_key_id -> keys.id",
         "batches.undone_by_batch_id -> batches.id",
+        "category_requests.applied_batch_id -> batches.id",
+        "category_requests.created_batch_id -> batches.id",
+        "category_requests.key_id -> keys.id",
         "journal_entries.batch_id -> batches.id",
+        "journal_entries.category_request_id -> category_requests.id",
         "journal_entries.key_id -> keys.id",
         "keys.created_batch_id -> batches.id",
     ]
@@ -539,6 +546,22 @@ fn a_journal_entry_names_exactly_one_record_in_its_batch_with_json_values() {
         &conn,
         "INSERT INTO journal_entries (batch_id, key_id, field, new_value) VALUES (999, 1, 'name', '\"a\"')",
     );
+    conn.execute_batch(
+        "INSERT INTO category_requests (change, name, kind, key_id, state, created_batch_id) VALUES ('create', 'Coffee', 'spending', 1, 'waiting', 1)",
+    )
+    .unwrap();
+    assert_refused(
+        &conn,
+        "INSERT INTO journal_entries (batch_id, key_id, category_request_id, new_value) VALUES (1, 1, 1, '{}')",
+    );
+    assert_refused(
+        &conn,
+        "INSERT INTO journal_entries (batch_id, category_request_id, new_value) VALUES (1, 999, '{}')",
+    );
+    conn.execute_batch(
+        "INSERT INTO journal_entries (batch_id, category_request_id, new_value) VALUES (1, 1, '{}')",
+    )
+    .unwrap();
     assert_refused(
         &conn,
         "INSERT INTO journal_entries (batch_id, key_id, field, new_value) VALUES (1, 999, 'name', '\"a\"')",
@@ -605,4 +628,54 @@ fn batch_identifiers_come_from_a_sequence_that_only_grows() {
         )
         .unwrap();
     assert_eq!(sequence, 1);
+}
+
+#[test]
+fn a_category_request_holds_a_known_change_kind_and_state_and_keeps_its_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    create_key(&ready(&path), "agent", 1).unwrap();
+    let conn = raw(&path);
+    let insert = |values: &str| {
+        format!(
+            "INSERT INTO category_requests (change, name, kind, key_id, state, created_batch_id, answered_by, applied_batch_id) VALUES ({values})"
+        )
+    };
+    for refused in [
+        "'rename', 'Coffee', 'spending', 1, 'waiting', 1, NULL, NULL",
+        "'create', '', 'spending', 1, 'waiting', 1, NULL, NULL",
+        "'create', '12345678901234567890123456789012345678901', 'spending', 1, 'waiting', 1, NULL, NULL",
+        "'create', 'Coffee', 'savings', 1, 'waiting', 1, NULL, NULL",
+        "'create', 'Coffee', NULL, 1, 'waiting', 1, NULL, NULL",
+        "'create', 'Coffee', 'spending', 999, 'waiting', 1, NULL, NULL",
+        "'create', 'Coffee', 'spending', 1, 'waiting', 999, NULL, NULL",
+        "'create', 'Coffee', 'spending', 1, 'held', 1, NULL, NULL",
+        "'create', 'Coffee', 'spending', 1, 'waiting', 1, 'client', NULL",
+        "'create', 'Coffee', 'spending', 1, 'approved', 1, NULL, NULL",
+        "'create', 'Coffee', 'spending', 1, 'lapsed', 1, 'owner_command', NULL",
+        "'create', 'Coffee', 'spending', 1, 'declined', 1, 'robot', NULL",
+        "'create', 'Coffee', 'spending', 1, 'declined', 1, 'client', 1",
+    ] {
+        assert_refused(&conn, &insert(refused));
+    }
+    conn.execute_batch(&insert(
+        "'create', 'Coffee', 'spending', 1, 'waiting', 1, NULL, NULL",
+    ))
+    .unwrap();
+    for refused in [
+        "DELETE FROM category_requests",
+        "UPDATE category_requests SET name = 'Cafes'",
+        "UPDATE category_requests SET kind = 'income'",
+        "UPDATE category_requests SET created_batch_id = 1, name = 'Tea'",
+    ] {
+        assert_refused(&conn, refused);
+    }
+    conn.execute_batch(
+        "UPDATE category_requests SET state = 'approved', answered_by = 'client', applied_batch_id = 1",
+    )
+    .unwrap();
+    assert_refused(
+        &conn,
+        "UPDATE category_requests SET state = 'declined', applied_batch_id = NULL",
+    );
 }

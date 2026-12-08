@@ -1,10 +1,15 @@
-//! The command-line tool's side of the owner channel: it sends an owner command over the owner socket and prints the answer (ADR-0010 decision 6, ADR-0025 decision 7).
+//! The command-line tool's side of both channels: it sends an owner command over the owner socket, or an agent operation over HTTP to 127.0.0.1 with the key from `BAGANG_API_KEY`, and prints the answer (ADR-0010 decisions 5 and 6, ADR-0016 decisions 7 to 12, ADR-0025 decision 7).
 
-use crate::app::{KeyCommand, Kind};
-use crate::ops::{CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, StatusRequest, VERSION};
+use crate::app::{self, CategoryCommand, KeyCommand, Kind};
+use crate::ops::{
+    Change, CreateKeyRequest, EditCategoriesRequest, HistoryRequest, ListKeysRequest,
+    RemoveKeyRequest, StatusRequest, VERSION,
+};
+use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
-use crate::storage::{KeyId, KeyKind};
+use crate::storage::{CategoryKind, EntryId, KeyId, KeyKind};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::process::ExitCode;
 
 /// The exit code for an answer that is an engine error.
@@ -41,6 +46,80 @@ pub(crate) async fn key(settings: &Settings, command: KeyCommand) -> anyhow::Res
     }
 }
 
+/// Runs `bagang category create`, the agent operation `edit_categories`, as [`agent_operation`] does.
+pub(crate) async fn category(
+    settings: &Settings,
+    key: Option<&Secret>,
+    command: CategoryCommand,
+) -> anyhow::Result<ExitCode> {
+    match command {
+        CategoryCommand::Create {
+            name,
+            kind,
+            preview,
+        } => {
+            let kind = match kind {
+                app::CategoryKind::Spending => CategoryKind::Spending,
+                app::CategoryKind::Income => CategoryKind::Income,
+                app::CategoryKind::Transfer => CategoryKind::Transfer,
+            };
+            let request = EditCategoriesRequest {
+                change: Change::Create,
+                name,
+                kind,
+                preview,
+            };
+            agent_operation(settings, key, "edit_categories", &request).await
+        }
+    }
+}
+
+/// Runs `bagang history`, the agent operation `history`, as [`agent_operation`] does.
+pub(crate) async fn history(
+    settings: &Settings,
+    key: Option<&Secret>,
+    agent: Option<String>,
+    cursor: Option<i64>,
+) -> anyhow::Result<ExitCode> {
+    let request = HistoryRequest {
+        agent,
+        cursor: cursor.map(EntryId),
+    };
+    agent_operation(settings, key, "history", &request).await
+}
+
+/// Sends one agent operation to `POST /op/<operation>` on 127.0.0.1 at the port in `settings.json`, directly and never through a proxy, with `key` as its bearer key. Without a key the request goes without one and the engine refuses it; the tool never falls back to the owner channel (ADR-0016 decisions 10 and 12).
+async fn agent_operation(
+    settings: &Settings,
+    key: Option<&Secret>,
+    operation: &str,
+    request: &impl serde::Serialize,
+) -> anyhow::Result<ExitCode> {
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let address = format!("127.0.0.1:{}", settings.port);
+    let mut sending = client
+        .post(format!("http://{address}/op/{operation}"))
+        .header(VERSION_HEADER, VERSION)
+        .header(CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(request)?);
+    if let Some(key) = key {
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", key.expose())).map_err(|_| {
+            anyhow::anyhow!(
+                "BAGANG_API_KEY holds a character no key has; set it to the key that bagang key create printed"
+            )
+        })?;
+        value.set_sensitive(true);
+        sending = sending.header(AUTHORIZATION, value);
+    }
+    let Ok(response) = sending.send().await else {
+        eprintln!(
+            "cannot reach the engine at {address}; start it with bagang serve, or with brew services start bagang"
+        );
+        return Ok(ExitCode::from(UNREACHABLE));
+    };
+    print_answer(response).await
+}
+
 /// Sends one owner command with its request, prints the answer's body, and returns the exit code.
 async fn owner_command(
     settings: &Settings,
@@ -55,20 +134,22 @@ async fn owner_command(
     let sent = client
         .post(format!("http://127.0.0.1/owner/{command}"))
         .header(VERSION_HEADER, VERSION)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(CONTENT_TYPE, "application/json")
         .body(serde_json::to_vec(request)?)
         .send()
         .await;
-    let response = match sent {
-        Ok(response) => response,
-        Err(_) => {
-            eprintln!(
-                "cannot reach the engine on its owner socket {}; start it with bagang serve, or with brew services start bagang",
-                socket.display()
-            );
-            return Ok(ExitCode::from(UNREACHABLE));
-        }
+    let Ok(response) = sent else {
+        eprintln!(
+            "cannot reach the engine on its owner socket {}; start it with bagang serve, or with brew services start bagang",
+            socket.display()
+        );
+        return Ok(ExitCode::from(UNREACHABLE));
     };
+    print_answer(response).await
+}
+
+/// Prints the answer's body and returns 0 on ok and 1 on an engine error.
+async fn print_answer(response: reqwest::Response) -> anyhow::Result<ExitCode> {
     let ok = response.status().is_success();
     println!("{}", response.text().await?);
     Ok(if ok {

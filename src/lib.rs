@@ -5,7 +5,7 @@ mod client;
 mod data_folder;
 mod money;
 mod ops;
-mod secret;
+pub mod secret;
 mod server;
 mod settings;
 mod storage;

@@ -1,0 +1,128 @@
+use super::ActorKind;
+use crate::storage::{
+    Actor, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, EntryId, KeyId, KeyKind, Mode,
+    NewBatch, Opened, Operation, Record, open,
+};
+use serde_json::json;
+
+const NOW: i64 = 1_765_000_000_000;
+
+fn batch(actor: Actor, operation: Operation) -> NewBatch {
+    NewBatch {
+        actor,
+        operation,
+        now: jiff::Timestamp::from_millisecond(NOW).unwrap(),
+    }
+}
+
+fn database() -> (tempfile::TempDir, Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let Opened::Ready(database) = open(&dir.path().join(DATABASE_FILE)).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    (dir, database)
+}
+
+fn create_key(database: &Database, name: &'static str, byte: u8) -> KeyId {
+    database
+        .write(
+            batch(Actor::Owner, Operation::CreateKey),
+            Mode::Save,
+            move |journal| journal.create_key(name, KeyKind::Full, &[byte; 32]),
+        )
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+        .1
+}
+
+fn request(database: &Database, key: KeyId, name: &'static str) -> CategoryRequestId {
+    database
+        .write(
+            batch(Actor::Agent(key), Operation::EditCategories),
+            Mode::Save,
+            move |journal| journal.request_category(key, name, CategoryKind::Spending),
+        )
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+        .1
+}
+
+fn history(
+    database: &Database,
+    agent: Option<&'static str>,
+    from: Option<EntryId>,
+    limit: usize,
+) -> (Vec<super::Entry>, u64) {
+    database
+        .read(move |reader| {
+            (
+                reader.history(agent, from, limit).unwrap(),
+                reader.history_total(agent).unwrap(),
+            )
+        })
+        .blocking_recv()
+        .unwrap()
+}
+
+#[test]
+fn history_lists_entries_newest_first_with_their_batch() {
+    let (_dir, database) = database();
+    let claude = create_key(&database, "claude", 1);
+    let coffee = request(&database, claude, "Coffee");
+    let (entries, total) = history(&database, None, None, 50);
+    assert_eq!(total, 2);
+    let newest = &entries[0];
+    assert_eq!(newest.id, EntryId(2));
+    assert_eq!(newest.batch.0, 2);
+    assert_eq!(newest.at.as_millisecond(), NOW);
+    assert_eq!(newest.actor, ActorKind::Agent);
+    assert_eq!(newest.agent.as_deref(), Some("claude"));
+    assert_eq!(newest.operation, "edit_categories");
+    assert_eq!(newest.record, Record::CategoryRequest(coffee));
+    assert_eq!(newest.field, None);
+    assert_eq!(newest.old, None);
+    assert_eq!(newest.new.as_ref().unwrap()["name"], json!("Coffee"));
+    let oldest = &entries[1];
+    assert_eq!(oldest.actor, ActorKind::Owner);
+    assert_eq!(oldest.agent, None);
+    assert_eq!(oldest.record, Record::Key(claude));
+    let shown = serde_json::to_value(oldest).unwrap();
+    assert_eq!(shown["record"], json!({"key": claude.0}));
+    assert_eq!(shown["actor"], json!("owner"));
+}
+
+#[test]
+fn history_filters_by_the_agent_s_key_name() {
+    let (_dir, database) = database();
+    let claude = create_key(&database, "claude", 1);
+    let codex = create_key(&database, "codex", 2);
+    request(&database, claude, "Coffee");
+    request(&database, codex, "Tea");
+    request(&database, claude, "Rent");
+    let (entries, total) = history(&database, Some("claude"), None, 50);
+    assert_eq!(total, 2);
+    let names: Vec<_> = entries
+        .iter()
+        .map(|e| e.new.as_ref().unwrap()["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("Rent"), json!("Coffee")]);
+    assert_eq!(history(&database, Some("nobody"), None, 50), (vec![], 0));
+}
+
+#[test]
+fn history_starts_a_page_at_the_cursor_entry() {
+    let (_dir, database) = database();
+    let claude = create_key(&database, "claude", 1);
+    for name in ["A1", "A2", "A3", "A4"] {
+        request(&database, claude, name);
+    }
+    let (page, total) = history(&database, None, None, 2);
+    assert_eq!(total, 5);
+    assert_eq!(page.iter().map(|e| e.id.0).collect::<Vec<_>>(), [5, 4]);
+    let (page, _) = history(&database, None, Some(EntryId(3)), 2);
+    assert_eq!(page.iter().map(|e| e.id.0).collect::<Vec<_>>(), [3, 2]);
+    let (page, _) = history(&database, None, Some(EntryId(1)), 2);
+    assert_eq!(page.iter().map(|e| e.id.0).collect::<Vec<_>>(), [1]);
+}
