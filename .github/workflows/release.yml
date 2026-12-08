@@ -1,0 +1,40 @@
+name: Release
+
+# A version tag that the owner pushed starts a release (ADR-0022 decision 5). The tag ruleset limits who creates a tag (ADR-0021 decision 16); this workflow still refuses a tag whose commit is not on the default branch, in any case (ADR-0022 decision 10).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# A release is never cancelled or replaced by another run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Every later job needs this one, so nothing is built or published for a refused tag.
+  guard:
+    name: tag on the default branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Refuse a tag whose commit is not on the default branch
+        env:
+          SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git fetch --no-tags origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          commit="$(git rev-parse "$SHA^{commit}")"
+          if git merge-base --is-ancestor "$commit" "refs/remotes/origin/$DEFAULT_BRANCH"; then
+            echo "The commit $commit is on $DEFAULT_BRANCH."
+          else
+            echo "::error::The tag's commit $commit is not on the default branch $DEFAULT_BRANCH, so it is not released (ADR-0022 decision 10)."
+            exit 1
+          fi
