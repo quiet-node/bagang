@@ -173,6 +173,8 @@ fn the_tool_connects_directly_and_ignores_a_proxy() {
         .env("HTTP_PROXY", "http://127.0.0.1:9")
         .env("http_proxy", "http://127.0.0.1:9")
         .env("ALL_PROXY", "http://127.0.0.1:9")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -316,4 +318,14 @@ fn the_log_holds_reads_and_refusals_and_never_a_key_or_a_category_name() {
     ] {
         assert!(!log.contains(secret), "the log holds {secret}: {log}");
     }
+}
+
+#[test]
+fn an_operation_sent_with_another_method_is_answered_with_the_envelope() {
+    let e = engine();
+    let request = format!(
+        "GET /op/history HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nBagang-Version: {VERSION}\r\nConnection: close\r\n\r\n",
+        e.server.address, e.full
+    );
+    assert_code(&http(&e.server.address, &request), 404, "unknown_operation");
 }

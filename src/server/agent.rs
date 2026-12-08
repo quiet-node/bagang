@@ -40,8 +40,11 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Durati
         limit,
     };
     Router::new()
-        .route("/op/edit_categories", post(edit_categories))
-        .route("/op/history", post(history))
+        .route(
+            "/op/edit_categories",
+            post(edit_categories).fallback(unknown),
+        )
+        .route("/op/history", post(history).fallback(unknown))
         .route_layer(middleware::from_fn(same_version))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(engine)
