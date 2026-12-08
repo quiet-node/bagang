@@ -17,9 +17,11 @@ use axum::response::Response;
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::schemars::{JsonSchema, Schema, SchemaGenerator};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,6 +71,28 @@ async fn time_limit(State(limit): State<Duration>, request: Request, next: Next)
     }
 }
 
+/// An operation's request as a tool's arguments. Its schema is the request's. Arguments that are not the request are answered with `invalid_request` in the envelope, as on the HTTP path, never with rmcp's own text, which quotes them.
+struct Arguments<T>(Result<T, OpError>);
+
+impl<'de, T: serde::de::DeserializeOwned> serde::Deserialize<'de> for Arguments<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self(
+            serde_json::from_value(value).map_err(|_| OpError::InvalidRequest),
+        ))
+    }
+}
+
+impl<T: JsonSchema> JsonSchema for Arguments<T> {
+    fn schema_name() -> Cow<'static, str> {
+        T::schema_name()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        T::json_schema(generator)
+    }
+}
+
 /// The MCP tools: one for each agent operation.
 #[derive(Clone)]
 struct Tools {
@@ -86,12 +110,12 @@ impl Tools {
     async fn edit_categories(
         &self,
         Extension(parts): Extension<axum::http::request::Parts>,
-        Parameters(request): Parameters<EditCategoriesRequest>,
+        Parameters(Arguments(request)): Parameters<Arguments<EditCategoriesRequest>>,
     ) -> Result<CallToolResult, ErrorData> {
         let now = jiff::Timestamp::now();
         let database = Arc::clone(&self.database);
         self.run(&parts, async move |caller| {
-            ops::edit_categories(&database, caller, request, now).await
+            ops::edit_categories(&database, caller, request?, now).await
         })
         .await
     }
@@ -104,11 +128,11 @@ impl Tools {
     async fn history(
         &self,
         Extension(parts): Extension<axum::http::request::Parts>,
-        Parameters(request): Parameters<HistoryRequest>,
+        Parameters(Arguments(request)): Parameters<Arguments<HistoryRequest>>,
     ) -> Result<CallToolResult, ErrorData> {
         let database = Arc::clone(&self.database);
         self.run(&parts, async move |caller| {
-            ops::history(&database, caller, request).await
+            ops::history(&database, caller, request?).await
         })
         .await
     }

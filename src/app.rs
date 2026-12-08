@@ -212,10 +212,17 @@ fn start_logs(settings: &Settings) -> anyhow::Result<()> {
         .max_log_files(15)
         .build(&logs)
         .with_context(|| format!("opening the log in {}", logs.display()))?;
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(appender)
-        .with_ansi(false)
-        .finish();
+    // rmcp's own lines can quote what a request carried, such as a category name an agent wrote or bank text, which no log line may hold (ADR-0003 decision 7), so none is written. The MCP adapter logs each refusal itself.
+    let quiet_rmcp = tracing_subscriber::filter::Targets::new()
+        .with_default(tracing::Level::TRACE)
+        .with_target("rmcp", tracing_subscriber::filter::LevelFilter::OFF);
+    let subscriber = tracing_subscriber::layer::SubscriberExt::with(
+        tracing_subscriber::fmt()
+            .with_writer(appender)
+            .with_ansi(false)
+            .finish(),
+        quiet_rmcp,
+    );
     tracing::subscriber::set_global_default(subscriber).context("starting the log")?;
     Ok(())
 }

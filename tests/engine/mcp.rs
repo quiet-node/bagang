@@ -274,6 +274,15 @@ fn a_refused_tool_call_is_an_error_result_and_a_log_line() {
     let (refused, is_error) = tool_2026(&server, &sorter, "history", json!({}));
     assert!(is_error);
     assert_eq!(refused["error"]["code"], "not_allowed");
+    let invalid = json!({"name": "edit_categories", "arguments": {"change": "create", "name": "Zebracafe", "kind": "Zebrakind"}});
+    let answer = call_2026(&server, &reader, "tools/call", invalid);
+    let (invalid, is_error) = answer.envelope();
+    assert!(is_error);
+    assert_eq!(
+        invalid["error"]["code"], "invalid_request",
+        "{}",
+        answer.body
+    );
     assert!(server.stop().success());
     let log = logs(&folders);
     for (agent, count) in [("reader", 1), ("sorter", 1)] {
@@ -287,7 +296,11 @@ fn a_refused_tool_call_is_an_error_result_and_a_log_line() {
             .count();
         assert_eq!(lines, count, "{log}");
     }
-    for secret in [reader.as_str(), sorter.as_str(), "Zebracafe"] {
+    assert!(
+        !log.contains("rmcp"),
+        "rmcp's own lines are not written: {log}"
+    );
+    for secret in [reader.as_str(), sorter.as_str(), "Zebracafe", "Zebrakind"] {
         assert!(!log.contains(secret), "the log holds {secret}: {log}");
     }
 }
