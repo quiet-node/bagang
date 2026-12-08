@@ -27,7 +27,7 @@ pub(crate) enum ParseAmountError {
 }
 
 impl Cents {
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #19"))]
     pub(crate) const ZERO: Self = Self(0);
 
     #[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
@@ -42,17 +42,17 @@ impl Cents {
 
     #[cfg_attr(not(test), expect(dead_code, reason = "called from #19"))]
     pub(crate) fn checked_add(self, other: Self) -> Result<Self, Overflow> {
-        todo!("{other:?}")
+        self.0.checked_add(other.0).map(Self).ok_or(Overflow)
     }
 
     #[cfg_attr(not(test), expect(dead_code, reason = "called from #19"))]
     pub(crate) fn checked_sub(self, other: Self) -> Result<Self, Overflow> {
-        todo!("{other:?}")
+        self.0.checked_sub(other.0).map(Self).ok_or(Overflow)
     }
 
     #[cfg_attr(not(test), expect(dead_code, reason = "called from #37"))]
     pub(crate) fn checked_neg(self) -> Result<Self, Overflow> {
-        todo!()
+        self.0.checked_neg().map(Self).ok_or(Overflow)
     }
 }
 
@@ -63,7 +63,41 @@ impl FromStr for Cents {
     ///
     /// Accepts an optional leading `-`, one or more ASCII digits, and an optional `.` followed by one or two ASCII digits. Everything else is refused, and more than two decimal places is refused as such.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        todo!("{text}")
+        if text.is_empty() {
+            return Err(ParseAmountError::Empty);
+        }
+        let (negative, unsigned) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let (whole, fraction) = match unsigned.split_once('.') {
+            Some((_, "")) => return Err(ParseAmountError::Malformed),
+            Some(parts) => parts,
+            None => (unsigned, ""),
+        };
+        let is_digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+        if whole.is_empty() || !is_digits(whole) || !is_digits(fraction) {
+            return Err(ParseAmountError::Malformed);
+        }
+        let padding = 2_usize
+            .checked_sub(fraction.len())
+            .ok_or(ParseAmountError::TooManyDecimals)?;
+        // Each digit is added with the amount's own sign, so the whole range of `i64` is reachable, `i64::MIN` included.
+        whole
+            .bytes()
+            .chain(fraction.bytes())
+            .chain(std::iter::repeat_n(b'0', padding))
+            .try_fold(0_i64, |count, byte| {
+                let digit = i64::from(byte - b'0');
+                let shifted = count.checked_mul(10)?;
+                if negative {
+                    shifted.checked_sub(digit)
+                } else {
+                    shifted.checked_add(digit)
+                }
+            })
+            .map(Self)
+            .ok_or(ParseAmountError::OutOfRange)
     }
 }
 
