@@ -270,7 +270,11 @@ fn http_status(error: &OpError) -> StatusCode {
             StatusCode::BAD_REQUEST
         }
         OpError::VersionMismatch { .. } => StatusCode::CONFLICT,
-        OpError::BackupsUnreachable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        OpError::BackupInvalid { .. } => StatusCode::BAD_REQUEST,
+        OpError::BackupNewer { .. } => StatusCode::CONFLICT,
     }
 }
 

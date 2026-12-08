@@ -1,5 +1,8 @@
 use super::{run, run_due};
-use crate::storage::{DATABASE_FILE, Database, Job, JobRecord, Opened, open};
+use crate::storage::{
+    Actor, DATABASE_FILE, Database, Job, JobRecord, KeyKind, Mode, NewBatch, Opened, Operation,
+    open,
+};
 use jiff::{SignedDuration, Timestamp};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -150,4 +153,65 @@ async fn the_scheduler_checks_on_its_own_until_it_is_stopped() {
     assert!(setup.job(Job::Backup).await.unwrap().last_ok);
     assert!(setup.job(Job::Optimize).await.unwrap().last_ok);
     assert_eq!(setup.backup_count(), 1);
+}
+
+#[tokio::test]
+async fn a_job_due_while_a_restore_runs_runs_only_after_the_restore_has_finished() {
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let saved = setup.dir.path().join("saved");
+    let backup = setup.database.backup(&saved, at(0)).await.unwrap();
+    // A key made after the backup, which the restore carries in, so the restore writes a batch.
+    let batch = NewBatch {
+        actor: Actor::Owner,
+        operation: Operation::CreateKey,
+        now: at(0),
+    };
+    setup
+        .database
+        .write(batch, Mode::Save, |journal| {
+            journal.create_key("later", KeyKind::Full, &[1; 32])
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let restoring = tokio::spawn({
+        let database = Arc::clone(&setup.database);
+        let backups = setup.backups();
+        async move { database.restore(&backup, &backups, at(1)).await }
+    });
+    // The restore starts and holds the database until it has finished.
+    tokio::task::yield_now().await;
+    check(&setup, &setup.backups(), DAY).await;
+    assert!(
+        restoring.is_finished(),
+        "the due job waited for the restore"
+    );
+    restoring.await.unwrap().unwrap();
+    let daily: Vec<PathBuf> = std::fs::read_dir(setup.backups())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("bagang-backup-")
+        })
+        .collect();
+    assert_eq!(daily.len(), 1);
+    let operations: Vec<String> = testing::batches(&daily[0])
+        .into_iter()
+        .map(|batch| batch.operation)
+        .collect();
+    assert_eq!(
+        operations,
+        ["restore"],
+        "the job backed up the restored database"
+    );
+    assert_eq!(
+        setup.job(Job::Backup).await.unwrap().last_run_at,
+        at(DAY),
+        "the job ran on the restored database"
+    );
 }

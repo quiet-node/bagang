@@ -3,5 +3,6 @@
 mod backup;
 mod common;
 mod keys;
+mod restore;
 mod server;
 mod startup;
