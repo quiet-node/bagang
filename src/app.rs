@@ -34,6 +34,44 @@ pub enum Command {
     Serve,
     /// Report the running engine's version. An owner command: it needs no key and runs over the owner socket.
     Status,
+    /// Create, list, and remove agent keys. Owner commands: they need no key and run over the owner socket.
+    #[command(subcommand)]
+    Key(KeyCommand),
+}
+
+/// The owner commands for agent keys (ADR-0005 decision 4).
+#[derive(Debug, clap::Subcommand)]
+pub enum KeyCommand {
+    /// Create a key for one agent. The key is printed this once; set it as BAGANG_API_KEY in that agent's own settings.
+    Create {
+        /// The agent's name, never reused: 1 to 40 letters, digits, dots, hyphens, or underscores.
+        name: String,
+        /// What the key may do.
+        #[arg(long, value_enum)]
+        kind: Kind,
+    },
+    /// List the keys, removed ones included, 50 at a time. Never shows a key.
+    List {
+        /// Start at this key identifier, the cursor the previous page gave.
+        #[arg(long)]
+        cursor: Option<i64>,
+    },
+    /// Remove a key, by the identifier the list shows. It cannot be undone; its name stays taken.
+    Remove {
+        /// The key's identifier.
+        id: i64,
+    },
+}
+
+/// What a key may do (ADR-0005 decision 5).
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum Kind {
+    /// Every read operation, no changes.
+    ReadOnly,
+    /// Read the work queue, list categories and rules, and classify into spending and income categories.
+    Sorter,
+    /// Every operation available to agents.
+    Full,
 }
 
 /// Loads the settings and runs `command`. Returns the exit code; an error is a fatal path and exits non-zero.
@@ -45,11 +83,16 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
     )?;
     match command {
         Command::Serve => serve(&settings).map(|()| ExitCode::SUCCESS),
-        Command::Status => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(client::status(&settings)),
+        Command::Status => client_runtime()?.block_on(client::status(&settings)),
+        Command::Key(command) => client_runtime()?.block_on(client::key(&settings, command)),
     }
+}
+
+/// The runtime a client command runs on.
+fn client_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
 /// Runs the server until SIGTERM or SIGINT, a deliberate stop, which returns `Ok`. Every other end is an error.

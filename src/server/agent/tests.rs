@@ -1,4 +1,4 @@
-use super::check;
+use super::{bearer, check};
 use crate::ops::OpError;
 use axum::http::{HeaderMap, HeaderValue, Uri, header};
 
@@ -68,4 +68,50 @@ fn an_absolute_address_that_does_not_name_the_server_is_refused() {
     let absolute: Uri = "http://example.com/mcp".parse().unwrap();
     let map = headers(&[(header::HOST, HOST)]);
     assert_eq!(code(check(&map, &absolute, HOST)), Some("host_refused"));
+}
+
+fn key(pairs: &[(header::HeaderName, &str)]) -> Option<String> {
+    bearer(&headers(pairs)).map(|key| key.expose().to_owned())
+}
+
+#[test]
+fn the_key_is_read_from_a_bearer_authorization_header() {
+    assert_eq!(
+        key(&[(header::AUTHORIZATION, "Bearer bagang_full_00")]).as_deref(),
+        Some("bagang_full_00")
+    );
+    assert_eq!(
+        key(&[(header::AUTHORIZATION, "bearer bagang_full_00")]).as_deref(),
+        Some("bagang_full_00")
+    );
+}
+
+#[test]
+fn no_authorization_header_is_no_key() {
+    assert_eq!(key(&[(header::HOST, HOST)]), None);
+}
+
+#[test]
+fn an_authorization_header_that_is_not_one_bearer_key_gives_an_empty_key() {
+    for value in ["Basic YWdlbnQ6a2V5", "Bearer", "bagang_full_00", ""] {
+        assert_eq!(
+            key(&[(header::AUTHORIZATION, value)]).as_deref(),
+            Some(""),
+            "{value:?}"
+        );
+    }
+    let twice = key(&[
+        (header::AUTHORIZATION, "Bearer bagang_full_00"),
+        (header::AUTHORIZATION, "Bearer bagang_full_00"),
+    ]);
+    assert_eq!(twice.as_deref(), Some(""));
+    let mut map = HeaderMap::new();
+    map.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_bytes(b"Bearer \xff").unwrap(),
+    );
+    assert_eq!(
+        bearer(&map).map(|key| key.expose().to_owned()).as_deref(),
+        Some("")
+    );
 }

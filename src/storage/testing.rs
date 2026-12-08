@@ -1,0 +1,53 @@
+//! What the database holds, read for tests outside this module, which never name rusqlite.
+
+use rusqlite::Connection;
+use std::path::Path;
+
+/// A stored batch: its actor and its operation, in the order written.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StoredBatch {
+    pub(crate) actor: String,
+    pub(crate) operation: String,
+}
+
+/// Every batch in the database at `path`.
+pub(crate) fn batches(path: &Path) -> Vec<StoredBatch> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT actor, operation FROM batches ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok(StoredBatch {
+                actor: row.get(0)?,
+                operation: row.get(1)?,
+            })
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The new value of every journal entry, as stored JSON text or none, in the order written.
+pub(crate) fn entry_values(path: &Path) -> Vec<Option<String>> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT new_value FROM journal_entries ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The stored hash of every key, in the order created.
+pub(crate) fn key_hashes(path: &Path) -> Vec<Vec<u8>> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn.prepare("SELECT hash FROM keys ORDER BY id").unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}

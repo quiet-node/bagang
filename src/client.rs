@@ -1,8 +1,10 @@
 //! The command-line tool's side of the owner channel: it sends an owner command over the owner socket and prints the answer (ADR-0010 decision 6, ADR-0025 decision 7).
 
-use crate::ops::{StatusRequest, VERSION};
+use crate::app::{KeyCommand, Kind};
+use crate::ops::{CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, StatusRequest, VERSION};
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
+use crate::storage::{KeyId, KeyKind};
 use std::process::ExitCode;
 
 /// The exit code for an answer that is an engine error.
@@ -14,6 +16,29 @@ const UNREACHABLE: u8 = 3;
 /// Runs `bagang status`: prints the engine's answer and exits 0 on ok, 1 on an engine error, and 3 when the engine cannot be reached.
 pub(crate) async fn status(settings: &Settings) -> anyhow::Result<ExitCode> {
     owner_command(settings, "status", &StatusRequest {}).await
+}
+
+/// Runs `bagang key create`, `list`, or `remove`, owner commands, as [`status`] does.
+pub(crate) async fn key(settings: &Settings, command: KeyCommand) -> anyhow::Result<ExitCode> {
+    match command {
+        KeyCommand::Create { name, kind } => {
+            let kind = match kind {
+                Kind::ReadOnly => KeyKind::ReadOnly,
+                Kind::Sorter => KeyKind::Sorter,
+                Kind::Full => KeyKind::Full,
+            };
+            owner_command(settings, "create_key", &CreateKeyRequest { name, kind }).await
+        }
+        KeyCommand::List { cursor } => {
+            let request = ListKeysRequest {
+                cursor: cursor.map(KeyId),
+            };
+            owner_command(settings, "list_keys", &request).await
+        }
+        KeyCommand::Remove { id } => {
+            owner_command(settings, "remove_key", &RemoveKeyRequest { id: KeyId(id) }).await
+        }
+    }
 }
 
 /// Sends one owner command with its request, prints the answer's body, and returns the exit code.

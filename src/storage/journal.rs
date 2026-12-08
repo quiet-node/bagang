@@ -9,7 +9,6 @@ pub(crate) struct BatchId(pub(super) i64);
 
 /// Who made a batch (ADR-0023 decision 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
 pub(crate) enum Actor {
     Agent(KeyId),
     Owner,
@@ -18,7 +17,6 @@ pub(crate) enum Actor {
 
 /// The operation that created a batch. Its name is stored, so a name is never changed once released.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
 pub(crate) enum Operation {
     CreateKey,
     RemoveKey,
@@ -37,7 +35,6 @@ impl Operation {
 /// Whether a change is saved, or run and rolled back as a preview (ADR-0025 decision 14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
     Save,
     #[cfg_attr(not(test), expect(dead_code, reason = "called from #13"))]
     Preview,

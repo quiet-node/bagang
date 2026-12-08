@@ -183,3 +183,11 @@ pub fn mode(path: &Path) -> u32 {
 pub fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
+
+/// Creates a key of `kind` named `name` with `bagang key create` against the running server, and returns the key.
+pub fn create_key(folders: &Folders, name: &str, kind: &str) -> String {
+    let output = folders.run(&["key", "create", name, "--kind", kind]);
+    assert!(output.status.success(), "{output:?}");
+    let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    answer["data"]["key"].as_str().unwrap().to_owned()
+}

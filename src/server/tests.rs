@@ -1,4 +1,6 @@
-use super::{INTERNAL_ANSWER, OWNER_SOCKET, Server, ServerError, answer, bind_owner_socket};
+use super::{
+    INTERNAL_ANSWER, OWNER_SOCKET, Refused, Server, ServerError, answer, bind_owner_socket,
+};
 use crate::ops::OpError;
 use crate::settings::Settings;
 use crate::storage::DATABASE_FILE;
@@ -139,6 +141,16 @@ async fn each_code_has_its_status() {
         (OpError::HostRefused, StatusCode::FORBIDDEN),
         (OpError::OriginRefused, StatusCode::FORBIDDEN),
         (OpError::InvalidRequest, StatusCode::BAD_REQUEST),
+        (OpError::KeyNameInvalid, StatusCode::BAD_REQUEST),
+        (OpError::KeyMissing, StatusCode::UNAUTHORIZED),
+        (OpError::KeyUnknown, StatusCode::UNAUTHORIZED),
+        (
+            OpError::KeyRemoved {
+                name: "claude".to_owned(),
+            },
+            StatusCode::UNAUTHORIZED,
+        ),
+        (OpError::NotAllowed, StatusCode::FORBIDDEN),
         (
             OpError::VersionMissing { server: "1" },
             StatusCode::BAD_REQUEST,
@@ -160,4 +172,16 @@ async fn each_code_has_its_status() {
             "{text}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_refusal_carries_its_code_for_the_log_and_a_failure_or_a_success_carries_none() {
+    let refused = answer::<()>(Err(OpError::KeyUnknown));
+    assert!(matches!(
+        refused.extensions().get::<Refused>(),
+        Some(Refused("key_unknown"))
+    ));
+    let failed = answer::<()>(Err(OpError::Internal("disk full".into())));
+    assert!(failed.extensions().get::<Refused>().is_none());
+    assert!(answer(Ok(1)).extensions().get::<Refused>().is_none());
 }

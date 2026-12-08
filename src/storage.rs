@@ -5,15 +5,13 @@
 mod connection;
 mod journal;
 mod keys;
+#[cfg(test)]
+pub(crate) mod testing;
 mod upgrade;
 mod worker;
 
-#[cfg_attr(not(test), expect(unused_imports, reason = "called from #29"))]
-pub(crate) use journal::{Actor, Operation};
-pub(crate) use journal::{BatchId, Journal, Mode, NewBatch};
-pub(crate) use keys::KeyId;
-#[cfg_attr(not(test), expect(unused_imports, reason = "called from #29"))]
-pub(crate) use keys::KeyKind;
+pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation};
+pub(crate) use keys::{KeyId, KeyKind};
 pub(crate) use upgrade::SCHEMA_VERSION;
 
 use connection::Role;
@@ -42,11 +40,9 @@ pub(crate) enum StorageError {
     UpgradeViolation { version: u32 },
     /// A key holds this name, or held it before it was removed (ADR-0023 decision 20).
     #[error("a key with this name exists or existed")]
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
     KeyNameTaken,
     /// No key has this identifier.
     #[error("no key has this identifier")]
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
     KeyNotFound,
 }
 
@@ -138,7 +134,6 @@ impl Database {
     /// Writes one batch: the batch row, then `change`, which records each change and its journal entry through the [`Journal`], all in one immediate transaction on the write connection.
     ///
     /// A change that writes no journal entry, and a preview, are rolled back, and the reply holds `None` for the batch. An error from `change`, its own or a storage error, rolls back everything.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
     pub(crate) fn write<T, E>(
         &self,
         batch: NewBatch,
@@ -158,7 +153,6 @@ impl Database {
     }
 
     /// Runs `query` on one of the read-only connections.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
     pub(crate) fn read<T: Send + 'static>(
         &self,
         query: impl FnOnce(&Reader<'_>) -> T + Send + 'static,
