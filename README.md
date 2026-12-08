@@ -8,11 +8,50 @@ The name comes from the three-span bag in the Vietnamese folk tale of the starfr
 
 ## Status
 
-Bagang is in early development. The engine is partly built and not usable yet. There is no release and nothing to install ([ADR-0019](docs/decisions/0019-license-and-repository.md)).
+Bagang is in early development. The engine is partly built and not usable yet. Early releases, below 1.0.0, are published as pre-releases to test installing and upgrading ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
 
 **Do not connect a real bank account or use real financial data with this code.**
 
 The design is in the documents below, and progress is tracked in the repository's issues.
+
+## Install
+
+Bagang runs on Apple Silicon Macs and on Linux (x86_64 and arm64, glibc 2.34 or later, with systemd). Install it under your own account, with no `sudo`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/quiet-node/bagang/main/install.sh | sh
+```
+
+The script installs the newest release as `~/.local/bin/bagang`, after checking the download against its `.sha256` file, and starts the server as a launch agent on macOS or a systemd user unit on Linux. To install a given version, add it: `sh -s -- v0.0.1`. Check the server with `bagang status`.
+
+On Linux, the server stops at your last logout unless lingering is on:
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+### Upgrade
+
+Run the install command again. It replaces the program and leaves the running server alone, then prints the command that restarts it. Until the restart, every command is refused with a version error.
+
+### Remove
+
+On macOS:
+
+```bash
+launchctl bootout "gui/$(id -u)/com.github.quiet-node.bagang"
+rm ~/Library/LaunchAgents/com.github.quiet-node.bagang.plist ~/.local/bin/bagang
+```
+
+On Linux:
+
+```bash
+systemctl --user disable --now bagang.service
+rm ~/.config/systemd/user/bagang.service ~/.local/bin/bagang
+systemctl --user daemon-reload
+```
+
+This leaves the data folder, which holds the database and its backups, in place ([ADR-0017](docs/decisions/0017-data-folder-backups-and-upgrades.md)).
 
 ## Documents
 

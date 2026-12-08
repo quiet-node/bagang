@@ -1,6 +1,8 @@
 //! Runs the built `bagang` program, which tests compile without the release mark: its refusals at start (ADR-0017 decisions 2 and 17, ADR-0010 decision 6), its exit codes (ADR-0015 decision 5, ADR-0025 decision 7), and `bagang status` over the owner socket.
 
-use crate::common::{Folders, Server, VERSION, command, mode, set_mode, status, stderr, stdout};
+use crate::common::{
+    Folders, START, Server, VERSION, command, mode, set_mode, status, stderr, stdout,
+};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 
@@ -232,4 +234,24 @@ fn a_deliberate_stop_does_not_wait_for_a_request_that_never_finishes() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn an_owner_command_with_no_server_names_the_service_that_starts_it() {
+    let folders = Folders::new();
+    let output = folders.run(&["status"]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(stderr(&output).contains(START), "{}", stderr(&output));
+}
+
+#[test]
+fn an_agent_command_with_no_server_names_the_service_that_starts_it() {
+    let folders = Folders::new();
+    let output = folders
+        .command(&["history"])
+        .env("BAGANG_API_KEY", "bgk_test")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(stderr(&output).contains(START), "{}", stderr(&output));
 }

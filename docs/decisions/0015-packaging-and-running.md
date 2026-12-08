@@ -7,6 +7,7 @@
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](0019-license-and-repository.md))
 - **Amended:** 2026-12-08, the repository is public: the formula downloads a release archive with no token, so that open item is closed (readiness audit, findings DEP-03 and F2)
 - **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository, which writes the service itself (decisions 4 and 5, Consequences, open items; [ADR-0022](0022-release-pipeline.md) decision 1, #11)
+- **Amended:** 2026-12-08, the install on a real Mac showed no warning from macOS, which closes that open item (Consequences, open items; #11)
 
 ## Context
 
@@ -49,6 +50,7 @@ The following was checked on 2026-12-02 and 2026-12-03.
 ## Consequences
 
 - The vision's wording changes from a containerized service to one small program.
+- macOS shows no warning when the install script installs the program, as the owner's install on 2026-12-08 showed ([ADR-0022](0022-release-pipeline.md), Results), so the program needs no signing or notarization for this way of installing.
 - A program running under the owner's account can reach the engine's files and its owner channel. This is the limit already recorded in [ADR-0010](0010-process-architecture.md).
 - The install script does not restart a running server when it upgrades the program. It prints the restart command; the owner restarts the server, and the engine detects the difference until then ([ADR-0016](0016-local-address-and-finding-the-engine.md)).
 - The server is not running until the owner has logged in.
@@ -59,6 +61,5 @@ The following was checked on 2026-12-02 and 2026-12-03.
 
 ## Open items
 
-- Whether macOS shows a warning when the program is installed with the install script, and whether the program has to be signed and notarized. To be tested on a real Mac in the first sprint ([ADR-0022](0022-release-pipeline.md)).
 - A check on a Linux machine with systemd and a real login session, in the first sprint: occupy port 12507 and confirm that the retries are spaced and that the server recovers when the port is free; then log out and log in and confirm the state of the service.
 - Placed on the roadmap: a container image together with the remote interface, and a setup that runs the engine under a separate account.
