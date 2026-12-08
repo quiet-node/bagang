@@ -1,0 +1,5 @@
+//! Tests that run the built `bagang` program: one test crate, so the helpers in `common` are shared without a dead-code allowance.
+
+mod common;
+mod server;
+mod startup;

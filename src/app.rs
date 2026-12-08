@@ -1,8 +1,13 @@
-//! The engine's entry point, called by `main` with what it read from the environment.
+//! The engine's entry point, called by `main` with what it read from the environment and the command line.
 
-use crate::settings;
-use crate::storage::{self, Opened};
+use crate::server::Server;
+use crate::settings::{self, Settings};
+use crate::{client, data_folder};
+use anyhow::Context;
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::ExitCode;
+use tokio::signal::unix::{SignalKind, signal};
 
 /// What `main` reads once at startup: the environment and the release mark (ADR-0017 decision 16, ADR-0022 decision 5).
 pub struct Startup {
@@ -14,25 +19,103 @@ pub struct Startup {
     pub release_build: bool,
 }
 
-/// Loads the settings, opens the database in the data folder, upgrading it if it needs it, and reports where the engine would run.
-pub fn run(startup: &Startup) -> anyhow::Result<()> {
+/// The command line (ADR-0014 decision 6).
+#[derive(Debug, clap::Parser)]
+#[command(name = "bagang", version, about)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// The commands.
+#[derive(Debug, clap::Subcommand)]
+pub enum Command {
+    /// Run the engine: the HTTP port on 127.0.0.1 for agents and the owner socket in the data folder.
+    Serve,
+    /// Report the running engine's version. An owner command: it needs no key and runs over the owner socket.
+    Status,
+}
+
+/// Loads the settings and runs `command`. Returns the exit code; an error is a fatal path and exits non-zero.
+pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
     let settings = settings::load(
         startup.data_dir.as_deref(),
         startup.home.as_deref(),
         startup.release_build,
     )?;
-    let database = settings.data_dir.join(storage::DATABASE_FILE);
-    match storage::open(&database)? {
-        Opened::Ready(_) => {}
-        Opened::Newer(newer) => return Err(newer.into()),
+    match command {
+        Command::Serve => serve(&settings).map(|()| ExitCode::SUCCESS),
+        Command::Status => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(client::status(&settings)),
     }
-    println!(
-        "bagang {}: data folder {}, port {}, database {} at schema version {}",
-        env!("CARGO_PKG_VERSION"),
-        settings.data_dir.display(),
-        settings.port,
-        database.display(),
-        storage::SCHEMA_VERSION
+}
+
+/// Runs the server until SIGTERM or SIGINT, a deliberate stop, which returns `Ok`. Every other end is an error.
+fn serve(settings: &Settings) -> anyhow::Result<()> {
+    data_folder::prepare(&settings.data_dir)?;
+    start_logs(settings)?;
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the runtime")
+        .and_then(|runtime| runtime.block_on(serve_until_stopped(settings)));
+    match &result {
+        Ok(()) => tracing::info!("stopped"),
+        Err(error) => tracing::error!(reason = %format!("{error:#}"), "the server stopped"),
+    }
+    result
+}
+
+async fn serve_until_stopped(settings: &Settings) -> anyhow::Result<()> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let server = Server::bind(settings).await?;
+    tracing::info!(
+        "listening on {}, owner socket {}",
+        server.address(),
+        server.socket().display()
     );
+    // The address goes to standard output for whoever started the server; a closed output must not stop it.
+    let _ = writeln!(
+        std::io::stdout(),
+        "listening on {} owner socket {}",
+        server.address(),
+        server.socket().display()
+    );
+    server
+        .run(async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        })
+        .await?;
+    Ok(())
+}
+
+/// Writes the log to the `logs` folder in the data folder, one file a day, the last 14 kept (ADR-0014 decision 8). The library keeps one file fewer than its maximum at times, so the maximum is 15.
+fn start_logs(settings: &Settings) -> anyhow::Result<()> {
+    let logs = settings.data_dir.join("logs");
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&logs)
+        .or_else(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => Ok(()),
+            _ => Err(error),
+        })
+        .with_context(|| format!("creating {}", logs.display()))?;
+    let appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("bagang")
+        .filename_suffix("log")
+        .max_log_files(15)
+        .build(&logs)
+        .with_context(|| format!("opening the log in {}", logs.display()))?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(appender)
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).context("starting the log")?;
     Ok(())
 }
