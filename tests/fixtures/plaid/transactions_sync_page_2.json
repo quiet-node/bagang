@@ -1,0 +1,87 @@
+{
+  "accounts": [
+    {
+      "account_id": "account-checking-1",
+      "balances": {
+        "available": 110.94,
+        "current": 110.94,
+        "iso_currency_code": "USD",
+        "limit": null,
+        "unofficial_currency_code": null
+      },
+      "mask": "0000",
+      "name": "Checking",
+      "official_name": null,
+      "subtype": "checking",
+      "type": "depository"
+    }
+  ],
+  "added": [
+    {
+      "account_id": "account-checking-1",
+      "account_owner": null,
+      "amount": 0.05,
+      "iso_currency_code": "USD",
+      "unofficial_currency_code": null,
+      "check_number": null,
+      "counterparties": [
+        {
+          "name": "Placeholder Merchant",
+          "type": "merchant",
+          "logo_url": null,
+          "website": null,
+          "entity_id": "entity-placeholder-1",
+          "confidence_level": "VERY_HIGH"
+        }
+      ],
+      "date": "2026-12-03",
+      "datetime": null,
+      "authorized_date": null,
+      "authorized_datetime": null,
+      "location": {
+        "address": null,
+        "city": "Springfield",
+        "region": "IL",
+        "postal_code": null,
+        "country": "US",
+        "lat": 39.78,
+        "lon": -89.65,
+        "store_number": null
+      },
+      "name": "PARKING METER",
+      "merchant_name": "Placeholder Merchant",
+      "merchant_entity_id": null,
+      "merchant_category_code": "5411",
+      "logo_url": null,
+      "website": null,
+      "payment_meta": {
+        "by_order_of": null,
+        "payee": null,
+        "payer": null,
+        "payment_method": null,
+        "payment_processor": null,
+        "ppd_id": null,
+        "reason": null,
+        "reference_number": null
+      },
+      "payment_channel": "in store",
+      "pending": false,
+      "pending_transaction_id": null,
+      "personal_finance_category": {
+        "primary": "GENERAL_MERCHANDISE",
+        "detailed": "GENERAL_MERCHANDISE_SUPERSTORES",
+        "confidence_level": "VERY_HIGH"
+      },
+      "personal_finance_category_icon_url": null,
+      "transaction_id": "transaction-5",
+      "transaction_code": null,
+      "transaction_type": "place"
+    }
+  ],
+  "modified": [],
+  "removed": [],
+  "next_cursor": "cursor-placeholder-3",
+  "has_more": false,
+  "request_id": "request-placeholder-7",
+  "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE"
+}

@@ -1,0 +1,54 @@
+{
+  "accounts": [
+    {
+      "account_id": "account-checking-1",
+      "balances": {
+        "available": 110.94,
+        "current": 110.94,
+        "iso_currency_code": "USD",
+        "limit": null,
+        "unofficial_currency_code": null
+      },
+      "mask": "0000",
+      "name": "Checking",
+      "official_name": null,
+      "subtype": "checking",
+      "type": "depository"
+    },
+    {
+      "account_id": "account-card-1",
+      "balances": {
+        "available": null,
+        "current": 410.5,
+        "iso_currency_code": "USD",
+        "limit": 2000,
+        "unofficial_currency_code": null
+      },
+      "mask": null,
+      "name": "Credit Card",
+      "official_name": null,
+      "subtype": "credit card",
+      "type": "credit"
+    }
+  ],
+  "item": {
+    "available_products": [
+      "balance"
+    ],
+    "billed_products": [
+      "transactions"
+    ],
+    "products": [
+      "transactions"
+    ],
+    "consent_expiration_time": null,
+    "error": null,
+    "institution_id": "institution-placeholder-1",
+    "institution_name": "Placeholder Bank",
+    "item_id": "item-placeholder-1",
+    "update_type": "background",
+    "webhook": null,
+    "auth_method": null
+  },
+  "request_id": "request-placeholder-9"
+}

@@ -1,0 +1,6 @@
+{
+  "link_token": "link-token-placeholder-1",
+  "expiration": "2026-12-08T10:30:00Z",
+  "hosted_link_url": "https://hosted.plaid.example/link/placeholder-1",
+  "request_id": "request-placeholder-1"
+}
