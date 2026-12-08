@@ -96,7 +96,7 @@ fn the_http_port_offers_no_owner_command() {
         "{}Bagang-Version: {VERSION}\r\nAuthorization: Bearer {key}\r\n",
         host(&server)
     );
-    for command in ["status", "create_key", "list_keys", "remove_key"] {
+    for command in ["status", "create_key", "list_keys", "remove_key", "backup"] {
         for path in [format!("/owner/{command}"), format!("/op/{command}")] {
             let response = http(&server.address, &post(&path, &headers));
             assert_eq!(response.status, 404, "{path} {response:?}");
@@ -131,10 +131,9 @@ fn status_over_the_owner_socket_reports_the_server_version() {
         &post("/owner/status", &format!("Bagang-Version: {VERSION}\r\n")),
     );
     assert_eq!(response.status, 200, "{response:?}");
-    assert_eq!(
-        response.body,
-        format!(r#"{{"ok":true,"data":{{"version":"{VERSION}"}}}}"#)
-    );
+    let answer: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(answer["ok"], true, "{response:?}");
+    assert_eq!(answer["data"]["version"], VERSION, "{response:?}");
 }
 
 #[test]

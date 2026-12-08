@@ -94,6 +94,17 @@ BEGIN
     SELECT RAISE(ABORT, 'a key changes only when it is removed, once');
 END;
 
+-- Scheduled jobs (decision 12): one row for each job, written by the scheduler only. A run is the engine's own bookkeeping, not a change to the owner's records, so it writes no batch. The last failure is kept after a later success, so status can report it.
+CREATE TABLE scheduled_jobs (
+    name TEXT PRIMARY KEY,
+    last_run_at INTEGER NOT NULL,
+    last_result TEXT NOT NULL CHECK (last_result IN ('ok', 'failed')),
+    last_ok_at INTEGER,
+    last_failure_at INTEGER,
+    last_failure TEXT,
+    next_try_at INTEGER NOT NULL,
+    CHECK ((last_failure_at IS NULL) = (last_failure IS NULL))
+) STRICT;
 -- A category request (ADR-0023 decision 11, ADR-0009). Its time is the time of the batch that made it. A create request names the category and its kind; the other changes arrive with their own columns in #18.
 CREATE TABLE category_requests (
     id INTEGER PRIMARY KEY,

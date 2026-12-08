@@ -2,8 +2,8 @@
 
 use crate::app::{self, CategoryCommand, KeyCommand, Kind};
 use crate::ops::{
-    Change, CreateKeyRequest, EditCategoriesRequest, HistoryRequest, ListKeysRequest,
-    RemoveKeyRequest, StatusRequest, VERSION,
+    BackupRequest, Change, CreateKeyRequest, EditCategoriesRequest, HistoryRequest,
+    ListKeysRequest, RemoveKeyRequest, StatusRequest, VERSION,
 };
 use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
@@ -21,6 +21,11 @@ const UNREACHABLE: u8 = 3;
 /// Runs `bagang status`: prints the engine's answer and exits 0 on ok, 1 on an engine error, and 3 when the engine cannot be reached.
 pub(crate) async fn status(settings: &Settings) -> anyhow::Result<ExitCode> {
     owner_command(settings, "status", &StatusRequest {}).await
+}
+
+/// Runs `bagang backup`, an owner command, as [`status`] does.
+pub(crate) async fn backup(settings: &Settings) -> anyhow::Result<ExitCode> {
+    owner_command(settings, "backup", &BackupRequest {}).await
 }
 
 /// Runs `bagang key create`, `list`, or `remove`, owner commands, as [`status`] does.

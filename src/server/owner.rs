@@ -2,29 +2,68 @@
 
 use super::{answer, request, same_version};
 use crate::ops::{self, Caller, OpError};
-use crate::storage::Database;
-use axum::Router;
+use crate::storage::{Database, SafetyBackup};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::middleware;
 use axum::response::Response;
 use axum::routing::post;
+use axum::{Extension, Router};
+use std::path::PathBuf;
 use std::sync::Arc;
 
+/// What the owner commands read besides the database: the backups folder, and the backup this server made before it upgraded the database.
+#[derive(Clone, Debug)]
+pub(super) struct Facts {
+    pub(super) backups: PathBuf,
+    pub(super) upgrade: Option<SafetyBackup>,
+}
+
 /// The owner router. The version check wraps every route and the fallback.
-pub(super) fn router(database: Arc<Database>) -> Router {
+pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
     Router::new()
         .route("/owner/status", post(status))
         .route("/owner/create_key", post(create_key))
         .route("/owner/list_keys", post(list_keys))
         .route("/owner/remove_key", post(remove_key))
+        .route("/owner/backup", post(backup))
         .fallback(unknown)
         .layer(middleware::from_fn(same_version))
+        .layer(Extension(Arc::new(facts)))
         .with_state(database)
 }
 
-async fn status(body: Bytes) -> Response {
-    answer(request(&body).and_then(|request| ops::status(Caller::Owner, request)))
+async fn status(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => ops::status(&database, Caller::Owner, request, facts.upgrade.as_ref()).await,
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn backup(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::backup(
+                &database,
+                Caller::Owner,
+                request,
+                &facts.backups,
+                jiff::Timestamp::now(),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
 }
 
 async fn unknown() -> Response {

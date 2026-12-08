@@ -1,14 +1,17 @@
+use super::backup::{BackupMade, NOTICE};
 use super::{
-    Agent, Caller, Change, CreateKeyRequest, EditCategoriesRequest, HistoryRequest,
-    ListKeysRequest, OpError, RemoveKeyRequest, Status, StatusRequest, VERSION, create_key,
-    edit_categories, history, list_keys, remove_key, status,
+    Agent, BackupFailure, BackupRequest, Backups, BeforeUpgrade, Caller, Change, CreateKeyRequest,
+    EditCategoriesRequest, HistoryRequest, ListKeysRequest, OpError, RemoveKeyRequest, Status,
+    StatusRequest, VERSION, backup, create_key, edit_categories, history, list_keys, remove_key,
+    status,
 };
 use crate::storage::{
-    self, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyId, KeyKind, Opened,
-    StorageError,
+    self, BackupError, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyId, KeyKind,
+    Opened, SafetyBackup, StorageError,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::path::PathBuf;
 
 /// Every variant, so that adding one fails to compile here until it is listed.
 fn every_error() -> Vec<OpError> {
@@ -31,6 +34,9 @@ fn every_error() -> Vec<OpError> {
         OpError::VersionMismatch {
             tool: "0.0.2".to_owned(),
             server: "0.0.1",
+        },
+        OpError::BackupsUnreachable {
+            folder: PathBuf::from("/Volumes/backup-disk"),
         },
         OpError::CategoryNameInvalid,
         OpError::CategoryRequestWaiting {
@@ -55,7 +61,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::InvalidRequest
             | OpError::VersionMissing { .. }
             | OpError::VersionMismatch { .. }
-            | OpError::CategoryNameInvalid
+            | OpError::BackupsUnreachable { .. } => {}
+            OpError::CategoryNameInvalid
             | OpError::CategoryRequestWaiting { .. }
             | OpError::RequestTooLarge
             | OpError::TimedOut => {}
@@ -71,6 +78,7 @@ fn codes_are_stable() {
     assert_eq!(
         codes,
         [
+            "backups_unreachable",
             "category_name_invalid",
             "category_request_waiting",
             "host_refused",
@@ -165,13 +173,136 @@ fn a_version_mismatch_names_both_versions_and_the_restart_command() {
     assert!(error.to_string().contains("0.0.1"));
 }
 
-#[test]
-fn status_reports_the_engine_version_to_the_owner() {
+fn ready(dir: &tempfile::TempDir) -> Database {
+    let Opened::Ready(database) = storage::open(&dir.path().join(DATABASE_FILE)).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    database
+}
+
+fn now() -> jiff::Timestamp {
+    jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap()
+}
+
+#[tokio::test]
+async fn status_reports_the_engine_version_and_no_backup_before_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = ready(&dir);
     assert_eq!(
-        status(Caller::Owner, StatusRequest {}).unwrap(),
-        Status { version: VERSION }
+        status(&database, Caller::Owner, StatusRequest {}, None)
+            .await
+            .unwrap(),
+        Status {
+            version: VERSION,
+            backups: Backups::default(),
+        }
     );
     assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+}
+
+#[tokio::test]
+async fn status_reports_the_last_backup_the_last_failure_and_the_backup_before_an_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = ready(&dir);
+    let backups = dir.path().join("backups");
+    backup(&database, Caller::Owner, BackupRequest {}, &backups, now())
+        .await
+        .unwrap();
+    let unreachable = dir.path().join("Volumes/backup-disk/bagang");
+    let later = now() + jiff::SignedDuration::from_hours(1);
+    backup(
+        &database,
+        Caller::Owner,
+        BackupRequest {},
+        &unreachable,
+        later,
+    )
+    .await
+    .unwrap_err();
+    let upgrade = SafetyBackup {
+        file: dir.path().join("bagang-before-upgrade-x.db"),
+        in_data_folder: true,
+    };
+    let reported = status(&database, Caller::Owner, StatusRequest {}, Some(&upgrade))
+        .await
+        .unwrap();
+    assert_eq!(
+        reported.backups,
+        Backups {
+            last_backup_at: Some(now()),
+            last_failure: Some(BackupFailure {
+                at: later,
+                reason: format!(
+                    "the backups folder {} cannot be reached",
+                    unreachable.display()
+                ),
+            }),
+            before_upgrade: Some(BeforeUpgrade {
+                file: upgrade.file.clone(),
+                in_data_folder: true,
+            }),
+        }
+    );
+}
+
+#[tokio::test]
+async fn the_backup_command_names_the_file_and_states_what_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = ready(&dir);
+    let backups = dir.path().join("backups");
+    let made = backup(&database, Caller::Owner, BackupRequest {}, &backups, now())
+        .await
+        .unwrap();
+    assert_eq!(
+        made,
+        BackupMade {
+            file: backups.join("bagang-backup-20251206T054640.000Z.db"),
+            notice: NOTICE,
+        }
+    );
+    assert!(made.file.exists());
+    assert!(NOTICE.contains("full transaction history") && NOTICE.contains("encrypted storage"));
+}
+
+#[tokio::test]
+async fn a_backup_to_a_folder_that_cannot_be_reached_is_refused_with_its_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = ready(&dir);
+    let unreachable = dir.path().join("Volumes/backup-disk/bagang");
+    let error = backup(
+        &database,
+        Caller::Owner,
+        BackupRequest {},
+        &unreachable,
+        now(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "backups_unreachable");
+    assert!(error.to_string().contains("Volumes/backup-disk/bagang"));
+}
+
+#[test]
+fn a_backup_error_maps_to_its_code() {
+    let code = |error: BackupError| OpError::from(error).code();
+    assert_eq!(
+        code(BackupError::Unreachable {
+            folder: PathBuf::from("/x"),
+            source: std::io::ErrorKind::NotFound.into(),
+        }),
+        "backups_unreachable"
+    );
+    assert_eq!(code(BackupError::CheckFailed), "internal");
+    assert_eq!(
+        code(BackupError::Storage(StorageError::Internal("disk".into()))),
+        "internal"
+    );
+}
+
+#[test]
+fn the_backup_request_refuses_an_unknown_field() {
+    assert!(serde_json::from_str::<BackupRequest>("{}").is_ok());
+    assert!(serde_json::from_str::<BackupRequest>(r#"{"folder": "/tmp"}"#).is_err());
 }
 
 #[test]
@@ -203,15 +334,26 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("create_key", [false, false, false, true]),
     ("list_keys", [false, false, false, true]),
     ("remove_key", [false, false, false, true]),
+    ("backup", [false, false, false, true]),
     ("edit_categories", [false, false, true, false]),
     ("history", [true, false, true, false]),
 ];
 
 /// Runs the operation named `name` as `caller` with a valid request.
-async fn run(name: &str, database: &Database, caller: Caller) -> Result<(), OpError> {
-    let now = jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap();
+async fn run(
+    name: &str,
+    database: &Database,
+    caller: Caller,
+    backups: &std::path::Path,
+) -> Result<(), OpError> {
+    let now = now();
     match name {
-        "status" => status(caller, StatusRequest {}).map(drop),
+        "status" => status(database, caller, StatusRequest {}, None)
+            .await
+            .map(drop),
+        "backup" => backup(database, caller, BackupRequest {}, backups, now)
+            .await
+            .map(drop),
         "create_key" => {
             let request = CreateKeyRequest {
                 name: format!("made-by-{}", caller_name(&caller)),
@@ -312,23 +454,21 @@ fn operations_are_found_by_their_caller_parameter() {
 #[tokio::test]
 async fn each_caller_may_run_exactly_what_the_authorization_table_allows() {
     let dir = tempfile::tempdir().unwrap();
-    let Opened::Ready(database) = storage::open(&dir.path().join(DATABASE_FILE)).unwrap() else {
-        panic!("a new database is never newer");
-    };
+    let database = ready(&dir);
+    let backups = dir.path().join("backups");
     // The agent callers carry key 1, so it must exist: an agent's batch names its key.
     let agent = CreateKeyRequest {
         name: "agent".to_owned(),
         kind: KeyKind::Full,
     };
-    let now = jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap();
-    let key = create_key(&database, Caller::Owner, agent, now)
+    let key = create_key(&database, Caller::Owner, agent, now())
         .await
         .unwrap();
     assert_eq!(key.id, KeyId(1));
     for (name, allowed) in TABLE {
         for (caller, allowed) in callers().into_iter().zip(allowed) {
             let label = format!("{name} as {caller:?}");
-            match run(name, &database, caller).await {
+            match run(name, &database, caller, &backups).await {
                 Ok(()) => assert!(allowed, "{label} ran"),
                 Err(OpError::NotAllowed) => assert!(!allowed, "{label} was refused"),
                 Err(error) => panic!("{label}: {error}"),

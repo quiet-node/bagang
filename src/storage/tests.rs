@@ -127,7 +127,13 @@ fn opening_a_new_file_creates_the_current_schema() {
     assert_eq!(pragma_i64(&conn, "user_version"), i64::from(SCHEMA_VERSION));
     assert_eq!(
         tables(&conn),
-        ["batches", "category_requests", "journal_entries", "keys"]
+        [
+            "batches",
+            "category_requests",
+            "journal_entries",
+            "keys",
+            "scheduled_jobs"
+        ]
     );
 }
 

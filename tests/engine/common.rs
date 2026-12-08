@@ -210,3 +210,22 @@ pub fn create_key(folders: &Folders, name: &str, kind: &str) -> String {
     let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
     answer["data"]["key"].as_str().unwrap().to_owned()
 }
+
+/// Checks `ready` every 20 ms for up to 10 seconds, and returns whether it became true.
+pub fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
+    for _ in 0..500 {
+        if ready() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+/// Runs `bagang status` against the running server and returns the answer's `data`.
+pub fn status(folders: &Folders) -> serde_json::Value {
+    let output = folders.run(&["status"]);
+    assert!(output.status.success(), "{output:?}");
+    let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    answer["data"].clone()
+}

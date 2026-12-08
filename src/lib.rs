@@ -7,6 +7,7 @@ mod data_folder;
 mod money;
 mod ops;
 mod plaid;
+mod scheduler;
 pub mod secret;
 mod server;
 mod settings;
