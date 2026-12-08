@@ -1,6 +1,6 @@
 //! Runs `bagang serve` and checks its two listeners: the HTTP port for agents, which refuses a request that does not name the server or that comes from a web page, and the owner socket, the only place the owner commands are served (ADR-0010 decisions 4 and 6, ADR-0016).
 
-use crate::common::{Folders, Server, VERSION, http, owner, post};
+use crate::common::{Folders, Server, VERSION, create_key, http, owner, post};
 
 /// The Host header that names the server.
 fn host(server: &Server) -> String {
@@ -18,7 +18,8 @@ fn the_server_binds_127_0_0_1_on_the_port_the_os_gives_for_port_0() {
     );
     assert_ne!(server.port(), 0);
     let response = http(&server.address, &post("/mcp", &host(&server)));
-    assert_eq!(response.status, 404, "{response:?}");
+    assert_eq!(response.status, 401, "{response:?}");
+    assert!(response.body.contains("key_missing"), "{response:?}");
 }
 
 #[test]
@@ -90,8 +91,12 @@ fn the_http_port_refuses_any_request_that_carries_an_origin() {
 fn the_http_port_offers_no_owner_command() {
     let folders = Folders::new();
     let server = Server::start(&folders);
-    let headers = format!("{}Bagang-Version: {VERSION}\r\n", host(&server));
-    for command in ["status"] {
+    let key = create_key(&folders, "full-agent", "full");
+    let headers = format!(
+        "{}Bagang-Version: {VERSION}\r\nAuthorization: Bearer {key}\r\n",
+        host(&server)
+    );
+    for command in ["status", "create_key", "list_keys", "remove_key"] {
         for path in [format!("/owner/{command}"), format!("/op/{command}")] {
             let response = http(&server.address, &post(&path, &headers));
             assert_eq!(response.status, 404, "{path} {response:?}");
@@ -107,6 +112,14 @@ fn the_http_port_offers_no_owner_command() {
         &post("/owner/status", &format!("Bagang-Version: {VERSION}\r\n")),
     );
     assert_eq!(over_socket.status, 200, "{over_socket:?}");
+    let listed = owner(
+        &folders.socket(),
+        &post(
+            "/owner/list_keys",
+            &format!("Bagang-Version: {VERSION}\r\n"),
+        ),
+    );
+    assert!(listed.body.contains(r#""total":1"#), "{listed:?}");
 }
 
 #[test]

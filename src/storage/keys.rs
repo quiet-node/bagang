@@ -7,7 +7,6 @@ use serde_json::json;
 
 impl KeyKind {
     /// The name stored in the database.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
     fn name(self) -> &'static str {
         match self {
             Self::ReadOnly => "read_only",
@@ -27,11 +26,15 @@ impl KeyKind {
 }
 
 /// A key's identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct KeyId(pub(super) i64);
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub(crate) struct KeyId(pub(crate) i64);
 
-/// What a key may do (ADR-0005 decision 5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a key may do (ADR-0005 decision 5). Requests and answers name a kind as it is stored: `read_only`, `sorter`, or `full`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum KeyKind {
     ReadOnly,
     Sorter,
@@ -45,12 +48,13 @@ pub(crate) struct Key {
     pub(crate) name: String,
     pub(crate) kind: KeyKind,
     pub(crate) created_by: BatchId,
+    /// The time of the batch that created it.
+    pub(crate) created_at: jiff::Timestamp,
     pub(crate) removed_at: Option<jiff::Timestamp>,
 }
 
 impl Journal<'_> {
     /// Stores a new key with the SHA-256 `hash` of the key, and journals the new row, every column but the hash. A name that any key holds or held is refused.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
     pub(crate) fn create_key(
         &mut self,
         name: &str,
@@ -84,7 +88,6 @@ impl Journal<'_> {
     }
 
     /// Marks a key removed at the batch's time, and journals it. The row is kept. Removing a removed key changes nothing and returns false.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
     pub(crate) fn remove_key(&mut self, key: KeyId) -> Result<bool, StorageError> {
         let removed_at: Option<i64> = self
             .tx
@@ -112,35 +115,80 @@ impl Journal<'_> {
     }
 }
 
-impl Reader<'_> {
-    /// Every key, removed ones included, in the order they were created.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
-    pub(crate) fn keys(&self) -> Result<Vec<Key>, StorageError> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT id, name, kind, created_batch_id, removed_at FROM keys ORDER BY id")?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (id, name, kind, created_by, removed_at) = row?;
-            Ok(Key {
-                id: KeyId(id),
-                name,
-                kind: KeyKind::from_name(&kind)?,
-                created_by: BatchId(created_by),
-                removed_at: removed_at
-                    .map(jiff::Timestamp::from_millisecond)
-                    .transpose()
-                    .map_err(|error| StorageError::Internal(Box::new(error)))?,
-            })
+/// Reads a key's row selected as `keys.id, keys.name, keys.kind, keys.created_batch_id, batches.created_at, keys.removed_at`, its batch joined for the time it was created.
+fn key_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawKey> {
+    Ok(RawKey {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+        created_by: row.get(3)?,
+        created_at: row.get(4)?,
+        removed_at: row.get(5)?,
+    })
+}
+
+/// A key's row before its kind and times are checked.
+struct RawKey {
+    id: i64,
+    name: String,
+    kind: String,
+    created_by: i64,
+    created_at: i64,
+    removed_at: Option<i64>,
+}
+
+impl RawKey {
+    fn into_key(self) -> Result<Key, StorageError> {
+        let time = |millis| {
+            jiff::Timestamp::from_millisecond(millis)
+                .map_err(|error| StorageError::Internal(Box::new(error)))
+        };
+        Ok(Key {
+            id: KeyId(self.id),
+            name: self.name,
+            kind: KeyKind::from_name(&self.kind)?,
+            created_by: BatchId(self.created_by),
+            created_at: time(self.created_at)?,
+            removed_at: self.removed_at.map(time).transpose()?,
         })
-        .collect()
+    }
+}
+
+impl Reader<'_> {
+    /// At most `limit` keys, removed ones included, in the order they were created, starting at the key `from` when given.
+    pub(crate) fn keys(&self, from: Option<KeyId>, limit: usize) -> Result<Vec<Key>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT keys.id, keys.name, keys.kind, keys.created_batch_id, batches.created_at, keys.removed_at
+             FROM keys JOIN batches ON batches.id = keys.created_batch_id
+             WHERE keys.id >= ?1 ORDER BY keys.id LIMIT ?2",
+        )?;
+        let from = from.map_or(i64::MIN, |key| key.0);
+        let limit =
+            i64::try_from(limit).map_err(|error| StorageError::Internal(Box::new(error)))?;
+        let rows = statement.query_map(params![from, limit], key_from_row)?;
+        rows.map(|row| row?.into_key()).collect()
+    }
+
+    /// How many keys exist, removed ones included.
+    pub(crate) fn key_count(&self) -> Result<u64, StorageError> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM keys", [], |row| row.get(0))?;
+        u64::try_from(count).map_err(|error| StorageError::Internal(Box::new(error)))
+    }
+
+    /// The key whose SHA-256 hash is `hash`, removed or not (ADR-0005 decision 3).
+    pub(crate) fn key_by_hash(&self, hash: &[u8; 32]) -> Result<Option<Key>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT keys.id, keys.name, keys.kind, keys.created_batch_id, batches.created_at, keys.removed_at
+                 FROM keys JOIN batches ON batches.id = keys.created_batch_id
+                 WHERE keys.hash = ?1",
+                params![hash.as_slice()],
+                key_from_row,
+            )
+            .optional()?
+            .map(RawKey::into_key)
+            .transpose()
     }
 }

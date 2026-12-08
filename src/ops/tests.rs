@@ -1,5 +1,10 @@
-use super::{Caller, OpError, Status, StatusRequest, VERSION, status};
-use crate::storage::StorageError;
+use super::{
+    Agent, Caller, CreateKeyRequest, ListKeysRequest, OpError, RemoveKeyRequest, Status,
+    StatusRequest, VERSION, create_key, list_keys, remove_key, status,
+};
+use crate::storage::{self, DATABASE_FILE, Database, KeyId, KeyKind, Opened, StorageError};
+use std::collections::BTreeSet;
+use std::path::Path;
 
 /// Every variant, so that adding one fails to compile here until it is listed.
 fn every_error() -> Vec<OpError> {
@@ -7,6 +12,13 @@ fn every_error() -> Vec<OpError> {
         OpError::Internal("disk full".into()),
         OpError::KeyNameTaken,
         OpError::KeyNotFound,
+        OpError::KeyNameInvalid,
+        OpError::KeyMissing,
+        OpError::KeyUnknown,
+        OpError::KeyRemoved {
+            name: "claude".to_owned(),
+        },
+        OpError::NotAllowed,
         OpError::HostRefused,
         OpError::OriginRefused,
         OpError::UnknownOperation,
@@ -22,6 +34,11 @@ fn every_error() -> Vec<OpError> {
             OpError::Internal(_)
             | OpError::KeyNameTaken
             | OpError::KeyNotFound
+            | OpError::KeyNameInvalid
+            | OpError::KeyMissing
+            | OpError::KeyUnknown
+            | OpError::KeyRemoved { .. }
+            | OpError::NotAllowed
             | OpError::HostRefused
             | OpError::OriginRefused
             | OpError::UnknownOperation
@@ -43,8 +60,13 @@ fn codes_are_stable() {
             "host_refused",
             "internal",
             "invalid_request",
+            "key_missing",
+            "key_name_invalid",
             "key_name_taken",
             "key_not_found",
+            "key_removed",
+            "key_unknown",
+            "not_allowed",
             "origin_refused",
             "unknown_operation",
             "version_mismatch",
@@ -120,4 +142,135 @@ fn status_reports_the_engine_version_to_the_owner() {
 fn the_status_request_refuses_an_unknown_field() {
     assert!(serde_json::from_str::<StatusRequest>("{}").is_ok());
     assert!(serde_json::from_str::<StatusRequest>(r#"{"extra": 1}"#).is_err());
+}
+
+/// The callers of the authorization table, in the order of its columns.
+fn callers() -> [Caller; 4] {
+    let agent = |kind| {
+        Caller::Agent(Agent {
+            id: KeyId(1),
+            name: "agent".to_owned(),
+            kind,
+        })
+    };
+    [
+        agent(KeyKind::ReadOnly),
+        agent(KeyKind::Sorter),
+        agent(KeyKind::Full),
+        Caller::Owner,
+    ]
+}
+
+/// The authorization table (ADR-0026 decision 6, ADR-0025 decisions 1 and 3): every operation, and whether a read-only key, a sorter key, a full key, and the owner may run it.
+const TABLE: &[(&str, [bool; 4])] = &[
+    ("status", [false, false, false, true]),
+    ("create_key", [false, false, false, true]),
+    ("list_keys", [false, false, false, true]),
+    ("remove_key", [false, false, false, true]),
+];
+
+/// Runs the operation named `name` as `caller` with a valid request.
+async fn run(name: &str, database: &Database, caller: Caller) -> Result<(), OpError> {
+    let now = jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap();
+    match name {
+        "status" => status(caller, StatusRequest {}).map(drop),
+        "create_key" => {
+            let request = CreateKeyRequest {
+                name: format!("made-by-{}", caller_name(&caller)),
+                kind: KeyKind::Full,
+            };
+            create_key(database, caller, request, now).await.map(drop)
+        }
+        "list_keys" => list_keys(database, caller, ListKeysRequest::default())
+            .await
+            .map(drop),
+        "remove_key" => {
+            let request = CreateKeyRequest {
+                name: format!("removed-by-{}", caller_name(&caller)),
+                kind: KeyKind::Full,
+            };
+            let key = create_key(database, Caller::Owner, request, now)
+                .await
+                .unwrap();
+            remove_key(database, caller, RemoveKeyRequest { id: key.id }, now)
+                .await
+                .map(drop)
+        }
+        _ => panic!("the authorization table has a row for {name} but no call"),
+    }
+}
+
+fn caller_name(caller: &Caller) -> String {
+    match caller {
+        Caller::Owner => "owner".to_owned(),
+        Caller::Agent(agent) => format!("{:?}", agent.kind).to_lowercase(),
+    }
+}
+
+/// The name of every function in `source` that takes a `caller: Caller`: every operation.
+fn operations_in(source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for (at, _) in source.match_indices("caller: Caller") {
+        let head = &source[..at];
+        let start = head.rfind("fn ").unwrap() + 3;
+        let name: String = head[start..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        names.push(name);
+    }
+    names
+}
+
+/// Every operation in the `ops` module and its submodules, test files left out.
+fn every_operation() -> BTreeSet<String> {
+    let mut files = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ops.rs")];
+    let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ops")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && path.file_name().is_some_and(|name| name != "tests.rs")
+            {
+                files.push(path);
+            }
+        }
+    }
+    files
+        .iter()
+        .flat_map(|file| operations_in(&std::fs::read_to_string(file).unwrap()))
+        .collect()
+}
+
+#[test]
+fn the_authorization_table_has_a_row_for_every_operation() {
+    let rows: BTreeSet<String> = TABLE.iter().map(|(name, _)| (*name).to_owned()).collect();
+    assert_eq!(rows.len(), TABLE.len(), "a row is listed twice");
+    assert_eq!(rows, every_operation());
+}
+
+#[test]
+fn operations_are_found_by_their_caller_parameter() {
+    let source = "pub(crate) async fn classify(\n    database: &Database,\n    caller: Caller,\n) {}\nfn owner_only(caller: &Caller) {}\npub(crate) fn status(caller: Caller, _request: StatusRequest) {}";
+    assert_eq!(operations_in(source), ["classify", "status"]);
+}
+
+#[tokio::test]
+async fn each_caller_may_run_exactly_what_the_authorization_table_allows() {
+    let dir = tempfile::tempdir().unwrap();
+    let Opened::Ready(database) = storage::open(&dir.path().join(DATABASE_FILE)).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    for (name, allowed) in TABLE {
+        for (caller, allowed) in callers().into_iter().zip(allowed) {
+            let label = format!("{name} as {caller:?}");
+            match run(name, &database, caller).await {
+                Ok(()) => assert!(allowed, "{label} ran"),
+                Err(OpError::NotAllowed) => assert!(!allowed, "{label} was refused"),
+                Err(error) => panic!("{label}: {error}"),
+            }
+        }
+    }
 }

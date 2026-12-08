@@ -1,6 +1,13 @@
 //! The engine's operations (ADR-0025). Every error an operation returns has one stable code, given by the one `code()` match below.
 
-use crate::storage::StorageError;
+mod keys;
+
+pub(crate) use keys::{
+    CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
+    remove_key,
+};
+
+use crate::storage::{KeyId, KeyKind, StorageError};
 
 /// The engine's own version, which the tool states in `Bagang-Version` and the server checks (ADR-0016 decision 13).
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -9,10 +16,28 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RESTART: &str = "restart the server so it runs the same version as the tool: brew services restart bagang, or stop bagang serve and start it again";
 
 /// Who calls an operation. Each operation decides inside itself whether the caller may run it (ADR-0025 decision 5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Caller {
     /// The owner, on the owner socket.
     Owner,
+    /// An agent, by the key its request carries (ADR-0005).
+    Agent(Agent),
+}
+
+/// The agent whose key a request carries: the key's identifier, name, and kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Agent {
+    pub(crate) id: KeyId,
+    pub(crate) name: String,
+    pub(crate) kind: KeyKind,
+}
+
+/// Refuses every caller but the owner: owner commands (ADR-0025 decision 3).
+fn owner_only(caller: &Caller) -> Result<(), OpError> {
+    match caller {
+        Caller::Owner => Ok(()),
+        Caller::Agent(_) => Err(OpError::NotAllowed),
+    }
 }
 
 /// The request of `status`. It takes no fields; an unknown field is refused.
@@ -29,9 +54,8 @@ pub(crate) struct Status {
 
 /// Reports the server's health. An owner command (ADR-0025 decision 3).
 pub(crate) fn status(caller: Caller, _request: StatusRequest) -> Result<Status, OpError> {
-    match caller {
-        Caller::Owner => Ok(Status { version: VERSION }),
-    }
+    owner_only(&caller)?;
+    Ok(Status { version: VERSION })
 }
 
 /// An operation's error. Its code is returned in the response envelope, and a released code is never renamed (ADR-0025 decision 8).
@@ -44,6 +68,20 @@ pub(crate) enum OpError {
     KeyNameTaken,
     #[error("no key has this identifier")]
     KeyNotFound,
+    #[error("a key name is 1 to 40 letters, digits, dots, hyphens, or underscores")]
+    KeyNameInvalid,
+    /// The agent request carries no key (ADR-0016 decision 10).
+    #[error("the request carries no key")]
+    KeyMissing,
+    /// The agent request's key is not a key of this engine.
+    #[error("the request's key is not a key of this engine")]
+    KeyUnknown,
+    /// The agent request's key was removed by the owner.
+    #[error("the key {name} was removed")]
+    KeyRemoved { name: String },
+    /// The caller's key, or the channel it came on, does not allow the operation (ADR-0025 decisions 1 and 3).
+    #[error("this caller may not run this operation")]
+    NotAllowed,
     /// The HTTP request's Host, or its absolute address, does not name the address and port the server is bound to.
     #[error("the request does not name this server's address")]
     HostRefused,
@@ -71,6 +109,11 @@ impl OpError {
             Self::Internal(_) => "internal",
             Self::KeyNameTaken => "key_name_taken",
             Self::KeyNotFound => "key_not_found",
+            Self::KeyNameInvalid => "key_name_invalid",
+            Self::KeyMissing => "key_missing",
+            Self::KeyUnknown => "key_unknown",
+            Self::KeyRemoved { .. } => "key_removed",
+            Self::NotAllowed => "not_allowed",
             Self::HostRefused => "host_refused",
             Self::OriginRefused => "origin_refused",
             Self::UnknownOperation => "unknown_operation",
@@ -88,6 +131,17 @@ impl OpError {
             }
             Self::KeyNameTaken => "choose a name no key has used",
             Self::KeyNotFound => "list the keys to find the identifier",
+            Self::KeyNameInvalid => "choose a name such as claude-code or sorter.laptop",
+            Self::KeyMissing => {
+                "send the key from BAGANG_API_KEY in the Authorization header as Bearer <key>"
+            }
+            Self::KeyUnknown => {
+                "check BAGANG_API_KEY; the owner lists keys with bagang key list and creates one with bagang key create"
+            }
+            Self::KeyRemoved { .. } => "ask the owner for a new key: bagang key create",
+            Self::NotAllowed => {
+                "use a key whose kind allows this operation; owner commands run only on the owner socket"
+            }
             Self::HostRefused => {
                 "send the request to 127.0.0.1 and the port in settings.json, directly and not through a proxy"
             }

@@ -12,6 +12,7 @@ use std::future::{Future, IntoFuture};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::net::{TcpListener, UnixListener};
 
 /// The owner socket inside the data folder (ADR-0017 decision 1).
@@ -61,8 +62,7 @@ pub(crate) struct Server {
     owner: UnixListener,
     socket: SocketFile,
     address: SocketAddr,
-    #[expect(dead_code, reason = "held open while the server runs; read from #29")]
-    database: Database,
+    database: Arc<Database>,
 }
 
 impl Server {
@@ -104,7 +104,7 @@ impl Server {
             owner,
             socket,
             address,
-            database,
+            database: Arc::new(database),
         })
     }
 
@@ -130,10 +130,13 @@ impl Server {
             // The sender is dropped once `stop` completed: either result means stop.
             let _ = stopped.changed().await;
         };
-        let http = axum::serve(self.http, agent::router(self.address))
-            .with_graceful_shutdown(wait(stopped.clone()))
-            .into_future();
-        let owner = axum::serve(self.owner, owner::router())
+        let http = axum::serve(
+            self.http,
+            agent::router(self.address, Arc::clone(&self.database)),
+        )
+        .with_graceful_shutdown(wait(stopped.clone()))
+        .into_future();
+        let owner = axum::serve(self.owner, owner::router(Arc::clone(&self.database)))
             .with_graceful_shutdown(wait(stopped))
             .into_future();
         let serving = async { tokio::try_join!(http, owner) };
@@ -202,8 +205,15 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         OpError::KeyNameTaken => StatusCode::CONFLICT,
         OpError::KeyNotFound | OpError::UnknownOperation => StatusCode::NOT_FOUND,
-        OpError::HostRefused | OpError::OriginRefused => StatusCode::FORBIDDEN,
-        OpError::InvalidRequest | OpError::VersionMissing { .. } => StatusCode::BAD_REQUEST,
+        OpError::KeyMissing | OpError::KeyUnknown | OpError::KeyRemoved { .. } => {
+            StatusCode::UNAUTHORIZED
+        }
+        OpError::HostRefused | OpError::OriginRefused | OpError::NotAllowed => {
+            StatusCode::FORBIDDEN
+        }
+        OpError::InvalidRequest | OpError::KeyNameInvalid | OpError::VersionMissing { .. } => {
+            StatusCode::BAD_REQUEST
+        }
         OpError::VersionMismatch { .. } => StatusCode::CONFLICT,
     }
 }
@@ -229,16 +239,22 @@ struct ErrorBody {
     hint: &'static str,
 }
 
-/// Writes an operation's result as the response envelope. An internal error's source is logged and never sent.
+/// The code of a refused request, kept on its response for the agent router's refusal log. An internal error is a failure, not a refusal, and carries none.
+#[derive(Clone, Copy, Debug)]
+struct Refused(&'static str);
+
+/// Writes an operation's result as the response envelope. An internal error's source is logged and never sent. A refusal's response carries [`Refused`].
 fn answer<T: serde::Serialize>(result: Result<T, OpError>) -> Response {
+    let mut refused = None;
     let (status, body) = match result {
         Ok(data) => (
             StatusCode::OK,
             serde_json::to_vec(&Success { ok: true, data }),
         ),
         Err(error) => {
-            if let OpError::Internal(source) = &error {
-                tracing::error!(reason = %source, "internal error");
+            match &error {
+                OpError::Internal(source) => tracing::error!(reason = %source, "internal error"),
+                _ => refused = Some(Refused(error.code())),
             }
             let body = Failure {
                 ok: false,
@@ -252,7 +268,13 @@ fn answer<T: serde::Serialize>(result: Result<T, OpError>) -> Response {
         }
     };
     match body {
-        Ok(body) => json(status, body),
+        Ok(body) => {
+            let mut response = json(status, body);
+            if let Some(refused) = refused {
+                response.extensions_mut().insert(refused);
+            }
+            response
+        }
         Err(source) => {
             tracing::error!(reason = %source, "an answer could not be written");
             json(

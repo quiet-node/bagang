@@ -138,7 +138,7 @@ fn reopening_a_current_database_changes_nothing() {
     let before = schema_objects(&raw(&path));
     let database = ready(&path);
     let keys = database
-        .read(|reader| reader.keys())
+        .read(|reader| reader.keys(None, 50))
         .blocking_recv()
         .unwrap()
         .unwrap();
@@ -271,7 +271,7 @@ fn a_dropped_reply_never_cancels_its_job() {
     busy.blocking_recv().unwrap().unwrap();
     create_key(&database, "second", 2).unwrap();
     let names: Vec<String> = database
-        .read(|reader| reader.keys())
+        .read(|reader| reader.keys(None, 50))
         .blocking_recv()
         .unwrap()
         .unwrap()
