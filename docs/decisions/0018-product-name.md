@@ -3,10 +3,11 @@
 - **Status:** Accepted
 - **Date:** 2026-12-05
 - **Amended:** 2026-12-06, the repository stays under `quiet-node` and the tap follows it, a crates.io reservation, two claims marked as not confirmed ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository ([ADR-0022](0022-release-pipeline.md) decision 1, #11) (decisions 2 and 5)
 
 ## Context
 
-The product needs one name. It becomes the program and its command, the Homebrew formula ([ADR-0015](0015-packaging-and-running.md)), the data folder ([ADR-0017](0017-data-folder-backups-and-upgrades.md)), the environment variable that carries a key ([ADR-0016](0016-local-address-and-finding-the-engine.md)), and the prefix of every agent key ([ADR-0005](0005-agent-keys.md)). A name that is built into each owner's setup is costly to change later.
+The product needs one name. It becomes the program and its command, the service that keeps it running ([ADR-0015](0015-packaging-and-running.md)), the data folder ([ADR-0017](0017-data-folder-backups-and-upgrades.md)), the environment variable that carries a key ([ADR-0016](0016-local-address-and-finding-the-engine.md)), and the prefix of every agent key ([ADR-0005](0005-agent-keys.md)). A name that is built into each owner's setup is costly to change later.
 
 The name comes from the Vietnamese folk tale "Cây khế" (the starfruit tree). A bird eats the fruit and tells the younger brother: "Ăn một quả, trả cục vàng, may túi ba gang, mang đi mà đựng" (eat one fruit, pay one piece of gold, sew a three-span bag and bring it to carry the gold). "Ba gang" means three hand spans. In one recorded version the elder brother loads too much and drowns at sea. The bag is a limit set before the gold is touched, which is what the engine does for money and for agents.
 
@@ -22,10 +23,10 @@ The following was checked on 2026-12-05. It is a search, not a lawyer's opinion.
 ## Decision
 
 1. **The product is named Bagang.** The program and its command are `bagang`.
-2. **The Homebrew formula is named `bagang`.**
+2. **The install script installs the program as `bagang`.** There is no Homebrew formula ([ADR-0022](0022-release-pipeline.md) decision 1).
 3. **The clash in Vietnam and Singapore is accepted.** The name is held there by others for finance software. Version 1 serves the United States only ([product requirements](../prd/product-requirements.md)), where no live mark was found. If the owner of a mark objects, or the product enters those markets, the question is handled then.
 4. **The names that depend on it are recorded where they are used.** The key variable `BAGANG_API_KEY` and the file `settings.json` are in ADR-0016, the data folder `bagang` in ADR-0017, and the key prefixes in ADR-0005.
-5. **The repository stays under the `quiet-node` account in version 1, and the Homebrew tap follows it** ([ADR-0022](0022-release-pipeline.md)).
+5. **The repository stays under the `quiet-node` account in version 1, and the install script is served from it** until the domain `bagang.dev` exists ([ADR-0022](0022-release-pipeline.md) decision 13).
 
 ## Alternatives considered
 
@@ -35,7 +36,7 @@ The following was checked on 2026-12-05. It is a search, not a lawyer's opinion.
 
 ## Consequences
 
-- A later rename would change the command, the formula, the data folder, the environment variable, and the key prefix, and would break each owner's agent settings.
+- A later rename would change the command, the service, the data folder, the environment variable, and the key prefix, and would break each owner's agent settings.
 - The name may not be usable for the product in Singapore, and possibly not in Vietnam.
 - People in Vietnam may connect the name with a loan application or with 3Gang.
 - The GitHub account and the `.com` address of the same name are not available, so the project lives under the `quiet-node` account and the web address needs another form of the name.

@@ -1,4 +1,4 @@
-# ADR-0022: Release pipeline: the project's own Homebrew tap and prebuilt programs
+# ADR-0022: Release pipeline: prebuilt programs and an install script
 
 - **Status:** Accepted
 - **Date:** 2026-12-06
@@ -7,10 +7,11 @@
 - **Amended:** 2026-12-08, the repository is public: the attestation is no longer deferred, the tag ruleset is on with an admin bypass, and the formula needs no token (decisions 4, 9, and 10, Consequences, open items) (readiness audit, findings DEP-03 and F2)
 - **Amended:** 2026-12-06, how the workflow marks a release build named, the Linux test machine named by its C library (build-readiness audit)
 - **Amended:** 2026-12-08, a release below 1.0.0 is a pre-release, the build runners and the `aarch64` Linux toolchain named, and the results of the first release recorded (decisions 2 and 12, Results, open items) (#10)
+- **Amended:** 2026-12-08, the owner replaces the Homebrew tap with an install script in this repository, and the Linux programs need glibc 2.34 or later (decisions 1, 6, 7, and 13, Consequences, open items) (#11)
 
 ## Context
 
-The owner installs, starts, and upgrades the engine with Homebrew, and a plain download is the second way to install ([ADR-0015](0015-packaging-and-running.md)). This record settles where the Homebrew formula lives, what a release contains, how it is built, and which machines it is built for.
+The owner installs, starts, and upgrades the engine with an install script ([ADR-0015](0015-packaging-and-running.md)). This record settles where the script lives, what a release contains, how it is built, and which machines it is built for. Until 2026-12-08 it settled a Homebrew formula in a tap of the project's own; the facts checked for that choice are kept below.
 
 The following was checked on 2026-12-05.
 
@@ -23,42 +24,48 @@ The following was checked on 2026-12-05.
 - **Signing.** An Apple Developer ID costs 99 US dollars a year. GitHub's artifact attestations record which workflow built a file and reach SLSA Build Level 2.
 - **zoxide publishes prebuilt programs** from a workflow written by hand in its repository.
 
+The following was checked on 2026-12-08, for the install script.
+
+- **GitHub's latest release skips pre-releases.** `gh api repos/quiet-node/bagang/releases/latest` answers "Not Found" while `v0.0.1`, a pre-release, is the only release; the list of releases names it.
+- **A file that `curl` downloads is not quarantined.** A file downloaded with `curl -fsSL` on the development Mac carries no `com.apple.quarantine` mark.
+
 ## Decision
 
-1. **The formula lives in the project's own tap,** a repository named `homebrew-tap` under `quiet-node`, the account that owns the project's repository ([ADR-0018](0018-product-name.md)). Only the owner pushes to the tap.
+1. **The install script, `install.sh`, lives in this repository,** and each release attaches it. There is no Homebrew formula, no tap, and no second repository. The owner decided this on 2026-12-08: "Can't we just do regular curl and install.sh script so and lateron when we have our domain we can just do curl then our domain with the install script? It will be simpler as well and industyr standard right? like curl https://bagang.dev/install.sh rather than the whole weird ass lengthy command if we have brew tap inside the repo, and I also am not a big fan of diverging repos." The script finds the newest release, or the version given to it, downloads the archive for the machine and its `.sha256` file, refuses to install when the checksum does not match, installs the program under the owner's home folder without administrator rights, and registers the service. Running it again is the upgrade.
 2. **A release is a set of prebuilt programs** attached to a GitHub release, one archive for each target. A release whose tag starts with `v0.` is published as a GitHub pre-release; every other tag, `v1.0.0` and later, is a normal release. The workflow sets this from the tag (the owner's decision of 2026-12-08).
 3. **Three targets are built:** `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`. SQLite is built into each ([ADR-0011](0011-database-access.md)).
 4. **Each archive has a `.sha256` file and a GitHub artifact attestation.** On the Free plan, GitHub offers artifact attestations only for public repositories; the repository is public since 2026-12-07 ([ADR-0019](0019-license-and-repository.md) decision 3).
 5. **One workflow, written in the repository, builds a release** when a version tag is pushed. It builds with `--locked` ([ADR-0020](0020-code-layout-and-rust-tools.md)). It marks each build as a release build when it compiles it: the workflow sets `BAGANG_RELEASE_BUILD=1` at compile time, and the program reads it once in `main` with `option_env!` and passes it down as a bool. The build is a release build only when the value is exactly `1` (`option_env!("BAGANG_RELEASE_BUILD") == Some("1")`); any other value, or none, makes a development build. Only a build with that mark may use the default data folder and the default port; every other build, including one compiled locally with the release profile, refuses both ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 17).
-6. **The formula declares the service** and marks it to be kept alive, as ADR-0015 requires.
-7. **The formula is updated by hand for each release:** the version and the checksums.
+6. **The install script registers the service** and marks it to be kept alive, as ADR-0015 requires: a launch agent on macOS and a systemd user unit on Linux.
+7. **Nothing is updated by hand for a release.** The script finds the newest release through GitHub's list of releases, because GitHub's "latest release" skips pre-releases and every `v0.` release is one (decision 2); it reads the checksum from the release itself.
 8. **The first release is made in the first sprint,** before any bank code, so that installation and upgrade are tested on real machines early ([product requirements](../prd/product-requirements.md), section 8). The release `v0.0.2` carries a schema change, so that an upgrade of an installed engine and its database is proven.
 9. **A second ruleset protects version tags.** Only the owner creates a tag that starts a release. The ruleset is on since 2026-12-07; repository admins may bypass it, so until the separate identity for agents exists, the rule is guidance in `CLAUDE.md` for agents ([ADR-0021](0021-gates-and-harness-build-order.md) decision 16).
 10. **The release workflow refuses a tag whose commit is not on the default branch.** This check holds in any case.
 11. **Every action in every workflow is pinned to a full commit hash,** and each workflow asks for the least permission it needs.
-12. **The Linux programs are built on the oldest Ubuntu runner that GitHub still lists,** so that they link against an older C library and run on more systems. On 2026-12-08 that is Ubuntu 22.04: `ubuntu-22.04` builds `x86_64-unknown-linux-gnu`, and `ubuntu-22.04-arm` builds `aarch64-unknown-linux-gnu`. Each target is built natively on a runner of its own architecture, so the built-in SQLite needs no cross toolchain; `aarch64-apple-darwin` is built on `macos-latest`.
-13. **The install command names the tap in full:** `brew install quiet-node/tap/bagang`. The README and the tickets write that form only.
+12. **The Linux programs are built on the oldest Ubuntu runner that GitHub still lists,** so that they link against an older C library and run on more systems. On 2026-12-08 that is Ubuntu 22.04: `ubuntu-22.04` builds `x86_64-unknown-linux-gnu`, and `ubuntu-22.04-arm` builds `aarch64-unknown-linux-gnu`. Each target is built natively on a runner of its own architecture, so the built-in SQLite needs no cross toolchain; `aarch64-apple-darwin` is built on `macos-latest`. The Linux programs need glibc 2.34 or later (Results); that floor is accepted, and no musl target is built. Debian 11 is past its support, and Ubuntu 22.04 and later meet it (the CTO's decision of 2026-12-08).
+13. **The install command downloads the script and runs it:** `curl -fsSL https://raw.githubusercontent.com/quiet-node/bagang/main/install.sh | sh`. Once the domain of [#26](https://github.com/quiet-node/bagang/issues/26) exists it becomes `curl -fsSL https://bagang.dev/install.sh | sh`. The README and the tickets write these forms only.
 
 ## Alternatives considered
 
+- **A Homebrew formula in a tap of the project's own,** the choice until 2026-12-08. It needs a second repository changed by hand for each release, and a long install command that names the tap; the owner replaced it with the install script (decision 1).
 - **Homebrew's main list.** The project does not meet its conditions today. It is reconsidered when it does.
 - **dist, or GoReleaser.** Each generates the workflow and the formula. dist's formula lacks the service block the engine needs, so the formula would be written by hand in any case, and the generator would remain as a tool to pin and to understand.
 - **A formula in the tap that builds from source.** Every install and upgrade would compile the engine and would need the Rust compiler on the owner's machine.
 - **A Homebrew cask.** A cask is quarantined by macOS, and it cannot declare the service.
 - **An Intel Mac build in version 1.** A fourth target to build and to test, on a system Homebrew supports least.
 - **Building the Linux programs on the newest runner.** The programs would need a newer C library than older systems have.
-- **Statically linked Linux builds (musl).** They run on any Linux system. They are a further pair of targets, and no need for them has appeared.
-- **Signing and notarizing with an Apple Developer ID.** A yearly cost and an added step, for a warning that may not appear for a formula. It is decided by the test in the open items.
+- **Statically linked Linux builds (musl).** They run on any Linux system, including those older than glibc 2.34. They are a further pair of targets, and the systems they would add are past their support (decision 12).
+- **Signing and notarizing with an Apple Developer ID.** A yearly cost and an added step, for a warning that may not appear for a program that `curl` downloads. It is decided by the test in the open items.
 - **A tool that opens release pull requests automatically.** The version changes rarely enough to be done by hand.
 
 ## Consequences
 
-- The owner installs with the tap's name in front of the formula's name: `brew install quiet-node/tap/bagang`. The tap's name follows the account that owns the repository.
-- Homebrew 6.0.0 and later asks the owner to trust a tap. The short-name path, a `brew tap` followed by `brew install bagang`, fails until the tap is trusted with `brew trust`. The first-sprint runs on a clean machine try that path once and record the error message.
-- An owner with an Intel Mac cannot install version 1 with Homebrew or from a release.
+- The owner installs with one command that downloads the script from this repository and runs it (decision 13). Running the same command again upgrades.
+- The script is run by the owner's shell as it is downloaded, so it is as trusted as this repository's default branch. The script itself never runs downloaded content: it checks each archive against its `.sha256` file before installing it.
+- An owner with an Intel Mac cannot install version 1.
+- A Linux system with a C library older than glibc 2.34, such as Debian 11, cannot run the Linux programs.
 - The programs are not signed by Apple. A plain download through a browser is quarantined by macOS and may be refused until the owner allows it.
 - An owner can verify a download with its checksum and its attestation.
-- A second repository, the tap, is maintained, and each release needs a change to it, made by the owner.
 - A release needs the owner, because only the owner creates a version tag. The tag ruleset lets repository admins bypass it, and agents act under the owner's account, so until the separate identity for agents exists, the rule that an agent never creates a tag is guidance in `CLAUDE.md` ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 16 and 21). The release workflow still refuses a tag whose commit is not on the default branch.
 
 ## Results
@@ -73,6 +80,5 @@ The first release, `v0.0.1`, checked on 2026-12-08.
 
 ## Open items
 
-- Whether a formula in a tap can install a prebuilt archive from a release, and whether macOS then shows a warning. To be tested in the first sprint on a real Mac and on a clean Linux system. This also settles the first open item of ADR-0015.
-- Whether the Linux programs run on the systems Homebrew supports. They need glibc 2.34 or later (Results), so they do not run on Debian 11. Whether that is acceptable, or calls for the musl targets of the alternatives, is decided with the install test on a clean Linux system.
-- When to add signing and notarization, an Intel Mac build, and an application to Homebrew's main list.
+- Whether macOS shows a warning when the install script installs the program. To be tested in the first sprint on a real Mac ([#11](https://github.com/quiet-node/bagang/issues/11)). This also settles the first open item of ADR-0015.
+- When to add signing and notarization, and an Intel Mac build.

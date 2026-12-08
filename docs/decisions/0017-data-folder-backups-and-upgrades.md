@@ -6,6 +6,7 @@
 - **Amended:** 2026-12-06, backup method, restore, pre-upgrade backups, file checks, moving the data folder, its contents, and the port of a development build, a release build marked by the release workflow, no reuse of a backup before an upgrade and its name with the time, restore stops serving before its backup, restore refused during a sign-in, what a restore keeps connected ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the environment and the settings file read once in `main`, how a test gets its folder and its port (build-readiness audit)
 - **Amended:** 2026-12-08, a finished backup is kept where no agent's tools reach (decision 4; readiness audit, finding SEC-3)
+- **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository ([ADR-0022](0022-release-pipeline.md) decision 1, #11) (Alternatives, Consequences)
 
 ## Context
 
@@ -76,7 +77,7 @@ The following was checked on 2026-12-05, for the folder's name.
 - **A new backup at every start that needs an upgrade, kept among the daily ones.** This was the first design. An upgrade that fails under a service manager that restarts the server would make a new backup at every restart, fill the disk, and push the daily backups out. Keeping these backups apart from the daily ones, and only the last 3 of them, removes that.
 - **Reusing a checked backup made before an earlier attempt at the same upgrade.** This was an earlier choice, so that a server that fails and restarts would not make a new backup each time. A reused backup could be older than the data it was meant to protect. Keeping only the last 3 already bounds the disk.
 - **Writing the backup before an upgrade only to the backups folder.** This was the first design. A backups folder on a disk that is not attached would block every start after an upgrade.
-- **Honoring `XDG_DATA_HOME` on Linux.** The specification lets that variable move the data folder, but a server started by Homebrew does not see a variable set in the owner's shell ([ADR-0016](0016-local-address-and-finding-the-engine.md)), so the tool and the server could disagree about the folder. One variable of the engine's own, read the same way on both systems, is simpler.
+- **Honoring `XDG_DATA_HOME` on Linux.** The specification lets that variable move the data folder, but a server started by the service manager does not see a variable set in the owner's shell ([ADR-0016](0016-local-address-and-finding-the-engine.md)), so the tool and the server could disagree about the folder. One variable of the engine's own, read the same way on both systems, is simpler.
 - **Leaving foreign key checks on during an upgrade.** They conflict with an upgrade made in one transaction. Checking once before the commit keeps the guarantee without the conflict.
 
 ## Consequences
@@ -88,7 +89,7 @@ The following was checked on 2026-12-05, for the folder's name.
 - A restore brings back every key that was removed after the backup was made. The owner removes those keys again from the list the server shows.
 - A copy of the whole data folder, including a backup of the whole machine made by the operating system, holds both the Plaid keys and the bank tokens, as recorded in ADR-0007.
 - A finished backup stored in a synced folder gives that folder's provider the full transaction history and the bank tokens, unencrypted.
-- A server started by Homebrew does not see `BAGANG_DATA_DIR` set in the owner's shell, so the installed service keeps the default data folder. The variable serves development, tests, and a server started by hand.
+- A server started by the service manager does not see `BAGANG_DATA_DIR` set in the owner's shell, so the installed service keeps the default data folder. The variable serves development, tests, and a server started by hand.
 - A development build, including one compiled locally with the release profile, needs `BAGANG_DATA_DIR` before it starts, and a `settings.json` in that folder that names a port other than 12507.
 
 ## Open items
