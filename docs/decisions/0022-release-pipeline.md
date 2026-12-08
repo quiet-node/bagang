@@ -8,6 +8,7 @@
 - **Amended:** 2026-12-06, how the workflow marks a release build named, the Linux test machine named by its C library (build-readiness audit)
 - **Amended:** 2026-12-08, a release below 1.0.0 is a pre-release, the build runners and the `aarch64` Linux toolchain named, and the results of the first release recorded (decisions 2 and 12, Results, open items) (#10)
 - **Amended:** 2026-12-08, the owner replaces the Homebrew tap with an install script in this repository, and the Linux programs need glibc 2.34 or later (decisions 1, 6, 7, and 13, Consequences, open items) (#11)
+- **Amended:** 2026-12-08, the install on a real Mac recorded: macOS shows no warning (Results, open items) (#11)
 
 ## Context
 
@@ -77,8 +78,8 @@ The first release, `v0.0.1`, checked on 2026-12-08.
 - **The C library.** Both Linux runners report `ldd (Ubuntu GLIBC 2.35-0ubuntu3.18) 2.35`. The newest symbol version the two Linux programs need is `GLIBC_2.34` (`llvm-readobj --version-info`), so they need glibc 2.34 or later, and do not run on Debian 11, with glibc 2.31.
 - **The release mark.** On a Mac, with `HOME` set to an empty test folder, the `v0.0.1` program from the release starts with no `BAGANG_DATA_DIR`, with `BAGANG_DATA_DIR` naming the default data folder, and with `settings.json` naming port 12507. The same commit, compiled locally with `cargo build --release --locked` and no mark, refuses all three, each with exit code 1: "a development build needs BAGANG_DATA_DIR", "the default data folder, which only a release build may use", and "only a release build may use port 12507".
 - **The stored database.** The `v0.0.1` program from the release made `tests/upgrades/v0.0.1.sqlite3` from the test data that `tests/upgrades/README.md` lists. The upgrade test copies each stored database to a temporary folder and upgrades the copy ([ADR-0026](0026-test-strategy-and-engineering-standards.md) decision 7).
+- **The install on a real Mac.** On 2026-12-08 the owner installed `v0.0.1` with the install script on an Apple Silicon Mac ([#110](https://github.com/quiet-node/bagang/pull/110)): the program ran as a launch agent and `bagang status` answered, and macOS showed no warning ("no warning from macOS", the owner). The script downloads with `curl`, which sets no quarantine mark, so no signing or notarization is needed for this way of installing.
 
 ## Open items
 
-- Whether macOS shows a warning when the install script installs the program. To be tested in the first sprint on a real Mac ([#11](https://github.com/quiet-node/bagang/issues/11)). This also settles the first open item of ADR-0015.
 - When to add signing and notarization, and an Intel Mac build.

@@ -1,6 +1,6 @@
 //! Runs `bagang serve` and checks its two listeners: the HTTP port for agents, which refuses a request that does not name the server or that comes from a web page, and the owner socket, the only place the owner commands are served (ADR-0010 decisions 4 and 6, ADR-0016).
 
-use crate::common::{Folders, Server, VERSION, create_key, http, owner, post};
+use crate::common::{Folders, RESTART, Server, VERSION, create_key, http, owner, post};
 
 /// The Host header that names the server.
 fn host(server: &Server) -> String {
@@ -158,10 +158,7 @@ fn the_owner_socket_refuses_a_tool_of_another_version_and_names_both_and_the_res
     );
     assert!(response.body.contains("9.9.9"), "{response:?}");
     assert!(response.body.contains(VERSION), "{response:?}");
-    assert!(
-        response.body.contains("brew services restart bagang"),
-        "{response:?}"
-    );
+    assert!(response.body.contains(RESTART), "{response:?}");
 
     let response = owner(&folders.socket(), &post("/owner/status", ""));
     assert_eq!(response.status, 400, "{response:?}");
