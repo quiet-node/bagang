@@ -129,8 +129,14 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
+      # A version below 1.0.0 is published as a pre-release; 1.0.0 and later as a normal release (ADR-0022). The guard has already checked that the tag is `v` plus the version in Cargo.toml.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "Prebuilt programs for $TAG. Each archive has a .sha256 file and a GitHub artifact attestation."
+        run: |
+          case "$TAG" in
+            v0.*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease="$prerelease" --title "$TAG" --notes "Prebuilt programs for $TAG. Each archive has a .sha256 file and a GitHub artifact attestation."
