@@ -4,8 +4,11 @@ mod agent;
 mod owner;
 
 use crate::ops::OpError;
+use crate::scheduler;
 use crate::settings::Settings;
-use crate::storage::{self, Database, NewerDatabase, Opened, StorageError};
+use crate::storage::{
+    self, BackupError, Database, NewerDatabase, Opened, Schema, StorageError, UpgradeBackup,
+};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use std::future::{Future, IntoFuture};
@@ -52,6 +55,9 @@ pub(crate) enum ServerError {
     Storage(#[from] StorageError),
     #[error(transparent)]
     Newer(#[from] NewerDatabase),
+    /// The backup before an upgrade failed, so the database was left as it was (ADR-0017 decision 9).
+    #[error("the backup before upgrading the database failed, so nothing was changed: {0}")]
+    UpgradeBackup(#[source] BackupError),
 }
 
 /// A server whose listeners are bound and whose database is open, ready to serve.
@@ -62,13 +68,15 @@ pub(crate) struct Server {
     owner: UnixListener,
     socket: SocketFile,
     address: SocketAddr,
+    backups: PathBuf,
+    upgrade: Option<UpgradeBackup>,
     database: Arc<Database>,
 }
 
 impl Server {
     /// Binds the HTTP port on 127.0.0.1, then the owner socket, then opens the database.
     ///
-    /// The port comes first: a second server for the same data folder stops there, before it touches the socket or the database. A database newer than this engine knows is refused, and the socket is removed again.
+    /// The port comes first: a second server for the same data folder stops there, before it touches the socket or the database. Temporary backup files left by an earlier run are removed. A database that needs an upgrade is backed up first, and a failed backup stops the start with the database unchanged. A database newer than this engine knows is refused, and the socket is removed again.
     pub(crate) async fn bind(settings: &Settings) -> Result<Self, ServerError> {
         let socket_path = settings.data_dir.join(OWNER_SOCKET);
         let length = socket_path.as_os_str().len();
@@ -95,7 +103,23 @@ impl Server {
             source,
         })?;
         let (owner, socket) = bind_owner_socket(socket_path)?;
-        let database = match storage::open(&settings.data_dir.join(storage::DATABASE_FILE))? {
+        storage::remove_temporary(&settings.data_dir)?;
+        storage::remove_temporary(&settings.backups_dir)?;
+        let file = settings.data_dir.join(storage::DATABASE_FILE);
+        let upgrade = match upgrade_from(&storage::inspect(&file)?) {
+            Some(versions) => Some(
+                storage::before_upgrade(
+                    &file,
+                    &settings.backups_dir,
+                    &settings.data_dir,
+                    versions,
+                    jiff::Timestamp::now(),
+                )
+                .map_err(ServerError::UpgradeBackup)?,
+            ),
+            None => None,
+        };
+        let database = match storage::open(&file)? {
             Opened::Ready(database) => database,
             Opened::Newer(newer) => return Err(newer.into()),
         };
@@ -104,6 +128,8 @@ impl Server {
             owner,
             socket,
             address,
+            backups: settings.backups_dir.clone(),
+            upgrade,
             database: Arc::new(database),
         })
     }
@@ -118,7 +144,7 @@ impl Server {
         &self.socket.0
     }
 
-    /// Serves both listeners until `stop` completes, then lets open requests finish for at most [`STOP_GRACE`] and returns.
+    /// Serves both listeners and runs the scheduler until `stop` completes, then lets open requests finish for at most [`STOP_GRACE`] and returns.
     ///
     /// The limit keeps a deliberate stop from waiting on a client that never finishes its request. A change already handed to the database still runs to the end on the writer thread (ADR-0011 decision 4).
     pub(crate) async fn run(
@@ -136,7 +162,16 @@ impl Server {
         )
         .with_graceful_shutdown(wait(stopped.clone()))
         .into_future();
-        let owner = axum::serve(self.owner, owner::router(Arc::clone(&self.database)))
+        let _scheduler = Scheduler(tokio::spawn(scheduler::run(
+            Arc::clone(&self.database),
+            self.backups.clone(),
+            scheduler::CHECK,
+        )));
+        let facts = owner::Facts {
+            backups: self.backups.clone(),
+            upgrade: self.upgrade.clone(),
+        };
+        let owner = axum::serve(self.owner, owner::router(Arc::clone(&self.database), facts))
             .with_graceful_shutdown(wait(stopped))
             .into_future();
         let serving = async { tokio::try_join!(http, owner) };
@@ -156,6 +191,21 @@ impl Server {
             }
         }
     }
+}
+
+/// The scheduler's task. Dropping it stops the scheduler: a job already handed to a database thread still runs to its end.
+struct Scheduler(tokio::task::JoinHandle<()>);
+
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The schema versions of an upgrade that needs a backup first: a database that holds a schema and is behind. A new file, at version 0, holds nothing to back up.
+fn upgrade_from(schema: &Schema) -> Option<(u32, u32)> {
+    let _ = schema;
+    todo!()
 }
 
 /// How long a deliberate stop waits for open requests to finish.
@@ -215,6 +265,7 @@ fn http_status(error: &OpError) -> StatusCode {
             StatusCode::BAD_REQUEST
         }
         OpError::VersionMismatch { .. } => StatusCode::CONFLICT,
+        OpError::BackupsUnreachable { .. } => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 

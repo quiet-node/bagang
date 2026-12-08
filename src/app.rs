@@ -37,6 +37,8 @@ pub enum Command {
     /// Create, list, and remove agent keys. Owner commands: they need no key and run over the owner socket.
     #[command(subcommand)]
     Key(KeyCommand),
+    /// Back up the database into the backups folder now. An owner command. The file holds your full transaction history and the bank tokens: keep it in encrypted storage.
+    Backup,
 }
 
 /// The owner commands for agent keys (ADR-0005 decision 4).
@@ -85,6 +87,7 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
         Command::Serve => serve(&settings).map(|()| ExitCode::SUCCESS),
         Command::Status => client_runtime()?.block_on(client::status(&settings)),
         Command::Key(command) => client_runtime()?.block_on(client::key(&settings, command)),
+        Command::Backup => client_runtime()?.block_on(client::backup(&settings)),
     }
 }
 

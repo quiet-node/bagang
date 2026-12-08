@@ -1,13 +1,16 @@
 //! The engine's operations (ADR-0025). Every error an operation returns has one stable code, given by the one `code()` match below.
 
+mod backup;
 mod keys;
 
+pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
 };
 
-use crate::storage::{KeyId, KeyKind, StorageError};
+use crate::storage::{BackupError, Database, KeyId, KeyKind, StorageError, UpgradeBackup};
+use std::path::PathBuf;
 
 /// The engine's own version, which the tool states in `Bagang-Version` and the server checks (ADR-0016 decision 13).
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -50,12 +53,43 @@ pub(crate) struct StatusRequest {}
 pub(crate) struct Status {
     /// The server's version.
     pub(crate) version: &'static str,
+    pub(crate) backups: Backups,
 }
 
-/// Reports the server's health. An owner command (ADR-0025 decision 3).
-pub(crate) fn status(caller: Caller, _request: StatusRequest) -> Result<Status, OpError> {
-    owner_only(&caller)?;
-    Ok(Status { version: VERSION })
+/// What `status` reports about backups (ADR-0017 decisions 9 and 14).
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Backups {
+    /// The time of the last backup that passed its check.
+    pub(crate) last_backup_at: Option<jiff::Timestamp>,
+    /// The last backup that failed, and why.
+    pub(crate) last_failure: Option<BackupFailure>,
+    /// The backup this server made before it upgraded the database, if it did.
+    pub(crate) before_upgrade: Option<BeforeUpgrade>,
+}
+
+/// A backup that failed: when, and why.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct BackupFailure {
+    pub(crate) at: jiff::Timestamp,
+    pub(crate) reason: String,
+}
+
+/// Where the backup made before the upgrade was written. `in_data_folder` is true when the backups folder could not be reached.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct BeforeUpgrade {
+    pub(crate) file: PathBuf,
+    pub(crate) in_data_folder: bool,
+}
+
+/// Reports the server's health: its version, and the state of the backups, with the backup made before an upgrade at this start when there was one. An owner command (ADR-0025 decision 3).
+pub(crate) async fn status(
+    database: &Database,
+    caller: Caller,
+    _request: StatusRequest,
+    upgrade: Option<&UpgradeBackup>,
+) -> Result<Status, OpError> {
+    let _ = (database, caller, upgrade);
+    todo!()
 }
 
 /// An operation's error. Its code is returned in the response envelope, and a released code is never renamed (ADR-0025 decision 8).
@@ -100,6 +134,9 @@ pub(crate) enum OpError {
     /// The tool and the server are different versions (ADR-0016 decision 13).
     #[error("the command-line tool is version {tool} and the server is version {server}")]
     VersionMismatch { tool: String, server: &'static str },
+    /// The backups folder cannot be reached, so no backup was made (ADR-0017 decision 14).
+    #[error("the backups folder {} cannot be reached", folder.display())]
+    BackupsUnreachable { folder: PathBuf },
 }
 
 impl OpError {
@@ -120,6 +157,7 @@ impl OpError {
             Self::InvalidRequest => "invalid_request",
             Self::VersionMissing { .. } => "version_missing",
             Self::VersionMismatch { .. } => "version_mismatch",
+            Self::BackupsUnreachable { .. } => "backups_unreachable",
         }
     }
 
@@ -154,6 +192,9 @@ impl OpError {
                 "send the request with the bagang command-line tool of the server's version"
             }
             Self::VersionMismatch { .. } => RESTART,
+            Self::BackupsUnreachable { .. } => {
+                "attach the disk that holds the backups folder, or name another folder as backups_folder in settings.json"
+            }
         }
     }
 }
@@ -165,6 +206,16 @@ impl From<StorageError> for OpError {
             StorageError::UpgradeViolation { .. } => Self::Internal(Box::new(error)),
             StorageError::KeyNameTaken => Self::KeyNameTaken,
             StorageError::KeyNotFound => Self::KeyNotFound,
+        }
+    }
+}
+
+impl From<BackupError> for OpError {
+    fn from(error: BackupError) -> Self {
+        match error {
+            BackupError::Unreachable { folder, .. } => Self::BackupsUnreachable { folder },
+            BackupError::Storage(error) => error.into(),
+            BackupError::CheckFailed => Self::Internal(Box::new(error)),
         }
     }
 }

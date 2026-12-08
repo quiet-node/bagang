@@ -2,7 +2,9 @@
 //!
 //! One thread owns the write connection and `READ_CONNECTIONS` threads own the read-only connections. Work reaches them as jobs over a channel, and each job replies on a oneshot channel. No rusqlite type appears outside this module.
 
+mod backup;
 mod connection;
+mod jobs;
 mod journal;
 mod keys;
 #[cfg(test)]
@@ -10,6 +12,10 @@ pub(crate) mod testing;
 mod upgrade;
 mod worker;
 
+pub(crate) use backup::{
+    BackupError, Kind as BackupKind, UpgradeBackup, before_upgrade, remove_temporary,
+};
+pub(crate) use jobs::{Failure, JOBS, Job, JobRecord, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation};
 pub(crate) use keys::{KeyId, KeyKind};
 pub(crate) use upgrade::SCHEMA_VERSION;

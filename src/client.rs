@@ -1,7 +1,9 @@
 //! The command-line tool's side of the owner channel: it sends an owner command over the owner socket and prints the answer (ADR-0010 decision 6, ADR-0025 decision 7).
 
 use crate::app::{KeyCommand, Kind};
-use crate::ops::{CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, StatusRequest, VERSION};
+use crate::ops::{
+    BackupRequest, CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, StatusRequest, VERSION,
+};
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
 use crate::storage::{KeyId, KeyKind};
@@ -16,6 +18,11 @@ const UNREACHABLE: u8 = 3;
 /// Runs `bagang status`: prints the engine's answer and exits 0 on ok, 1 on an engine error, and 3 when the engine cannot be reached.
 pub(crate) async fn status(settings: &Settings) -> anyhow::Result<ExitCode> {
     owner_command(settings, "status", &StatusRequest {}).await
+}
+
+/// Runs `bagang backup`, an owner command, as [`status`] does.
+pub(crate) async fn backup(settings: &Settings) -> anyhow::Result<ExitCode> {
+    owner_command(settings, "backup", &BackupRequest {}).await
 }
 
 /// Runs `bagang key create`, `list`, or `remove`, owner commands, as [`status`] does.

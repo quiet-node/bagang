@@ -51,3 +51,11 @@ pub(crate) fn key_hashes(path: &Path) -> Vec<Vec<u8>> {
         .collect::<Result<_, _>>()
         .unwrap()
 }
+
+/// The journal mode stored in the database file at `path`, read without changing it.
+pub(crate) fn journal_mode(path: &Path) -> String {
+    let conn =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap()
+}

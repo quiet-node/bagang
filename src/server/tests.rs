@@ -1,5 +1,6 @@
 use super::{
     INTERNAL_ANSWER, OWNER_SOCKET, Refused, Server, ServerError, answer, bind_owner_socket,
+    upgrade_from,
 };
 use crate::ops::OpError;
 use crate::settings::Settings;
@@ -162,6 +163,12 @@ async fn each_code_has_its_status() {
             },
             StatusCode::CONFLICT,
         ),
+        (
+            OpError::BackupsUnreachable {
+                folder: "/Volumes/backup-disk".into(),
+            },
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
     ];
     for (error, expected) in cases {
         let code = error.code();
@@ -184,4 +191,37 @@ async fn a_refusal_carries_its_code_for_the_log_and_a_failure_or_a_success_carri
     let failed = answer::<()>(Err(OpError::Internal("disk full".into())));
     assert!(failed.extensions().get::<Refused>().is_none());
     assert!(answer(Ok(1)).extensions().get::<Refused>().is_none());
+}
+
+#[test]
+fn a_backup_is_made_before_an_upgrade_only_of_a_database_that_holds_a_schema() {
+    use crate::storage::{NewerDatabase, Schema};
+    assert_eq!(upgrade_from(&Schema::Behind { found: 0, known: 1 }), None);
+    assert_eq!(
+        upgrade_from(&Schema::Behind { found: 1, known: 3 }),
+        Some((1, 3))
+    );
+    assert_eq!(upgrade_from(&Schema::Current), None);
+    assert_eq!(
+        upgrade_from(&Schema::Newer(NewerDatabase { found: 2, known: 1 })),
+        None
+    );
+}
+
+#[tokio::test]
+async fn temporary_backup_files_are_removed_from_both_folders_at_start() {
+    let data = tempfile::tempdir().unwrap();
+    let backups = data.path().join("backups");
+    std::fs::create_dir(&backups).unwrap();
+    let left = [
+        backups.join("bagang-backup-20251206T054640.000Z.db.tmp-0123456789abcdef"),
+        data.path().join("bagang.db.tmp-0123456789abcdef"),
+    ];
+    for file in &left {
+        std::fs::write(file, b"partial").unwrap();
+    }
+    let _server = Server::bind(&settings(data.path(), 0)).await.unwrap();
+    for file in &left {
+        assert!(!file.exists(), "{file:?}");
+    }
 }
