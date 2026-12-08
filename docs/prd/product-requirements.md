@@ -101,6 +101,7 @@ The command-line tool talks to the server over a local HTTP interface that is in
 ### Trust boundary
 
 - **Where key limits hold.** The engine enforces key limits against an agent that cannot run programs under the owner's account: an agent connected through MCP with no terminal, or an agent whose commands are confined by a sandbox.
+- **What counts as no terminal, or confined.** An agent counts as either only when a test of that agent shows that none of its tools, its shell and its own file tools alike, can read or write a file in the data folder or the backups folder, connect to `owner.sock`, or change `settings.json`. The result is recorded here for each agent. An agent not shown to pass is treated as having the owner's power. A tool's default sandbox is never assumed to pass: it can confine the shell and still let a command, or the agent's own file tools, read the data folder. See [ADR-0005](../decisions/0005-agent-keys.md) decision 9.
 - **Where they do not.** An agent that can run programs under the owner's account has the owner's power. It can reach the owner channel, the database file, and the Plaid key file, and no key limits it. Running the engine under a separate account closes this gap and stays on the roadmap (section 8).
 - **Setup rule.** An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under the owner's account. The command-line tool is for the owner and for agents the owner supervises.
 
@@ -155,6 +156,8 @@ See [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md).
 - Which agent platforms beyond the four named above support MCP elicitation.
 - MCP support in each agent platform the project claims to support.
 - For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and one chat application.
+- For each agent platform, the result of the test of what counts as no terminal, or confined, with the settings it was run under.
+- Which agents are supported. The owner chooses them from the agents whose test result is recorded.
 
 ## 6. Bank synchronization
 
