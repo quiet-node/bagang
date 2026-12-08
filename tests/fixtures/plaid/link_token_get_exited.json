@@ -1,0 +1,47 @@
+{
+  "created_at": "2026-12-08T10:00:00Z",
+  "expiration": "2026-12-08T10:30:00Z",
+  "link_token": "link-token-placeholder-1",
+  "metadata": {
+    "client_name": "Bagang",
+    "country_codes": [
+      "US"
+    ],
+    "initial_products": [
+      "transactions"
+    ],
+    "language": "en",
+    "redirect_uri": null,
+    "webhook": null
+  },
+  "request_id": "request-placeholder-3",
+  "link_sessions": [
+    {
+      "link_session_id": "session-placeholder-1",
+      "started_at": "2026-12-08T10:01:00Z",
+      "events": [
+        {
+          "event_id": "event-placeholder-1",
+          "event_metadata": {
+            "request_id": "request-placeholder-2"
+          },
+          "event_name": "TRANSITION_VIEW",
+          "timestamp": "2026-12-08T10:01:00Z"
+        }
+      ],
+      "finished_at": "2026-12-08T10:05:00Z",
+      "exit": {
+        "error": null,
+        "metadata": {
+          "institution": {
+            "institution_id": "institution-placeholder-1",
+            "name": "Placeholder Bank"
+          },
+          "status": "institution_not_found",
+          "link_session_id": "session-placeholder-1",
+          "request_id": "request-placeholder-4"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+use super::ConnectionState;
+use crate::plaid::PlaidCode;
+use crate::plaid::tests::{ACCESS_TOKEN, Reply, access_token, fixture, serve};
+
+#[tokio::test]
+async fn accounts_carry_the_institution_and_the_last_digits_as_plaid_reports_them() {
+    let fake = serve(vec![Reply::ok(fixture("accounts_get.json"))]).await;
+    let accounts = fake.client().accounts(&access_token()).await.unwrap();
+    assert_eq!(accounts.item_id, "item-placeholder-1");
+    assert_eq!(
+        accounts.institution_id.as_deref(),
+        Some("institution-placeholder-1")
+    );
+    assert_eq!(accounts.institution_name.as_deref(), Some("Placeholder Bank"));
+    let found: Vec<(&str, &str, Option<&str>)> = accounts
+        .accounts
+        .iter()
+        .map(|account| {
+            (
+                account.account_id.as_str(),
+                account.name.as_str(),
+                account.mask.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("account-checking-1", "Checking", Some("0000")),
+            ("account-card-1", "Credit Card", None),
+        ]
+    );
+    let requests = fake.requests();
+    assert_eq!(requests[0].path, "/accounts/get");
+    assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
+}
+
+#[tokio::test]
+async fn accounts_with_no_institution_are_read() {
+    let mut body: serde_json::Value = serde_json::from_str(&fixture("accounts_get.json")).unwrap();
+    body["item"]["institution_id"] = serde_json::Value::Null;
+    body["item"]
+        .as_object_mut()
+        .unwrap()
+        .remove("institution_name");
+    let fake = serve(vec![Reply::ok(body.to_string())]).await;
+    let accounts = fake.client().accounts(&access_token()).await.unwrap();
+    assert_eq!(accounts.institution_id, None);
+    assert_eq!(accounts.institution_name, None);
+}
+
+async fn state_of(name: &str) -> ConnectionState {
+    let fake = serve(vec![Reply::ok(fixture(name))]).await;
+    let state = fake.client().connection_state(&access_token()).await.unwrap();
+    let requests = fake.requests();
+    assert_eq!(requests[0].path, "/item/get");
+    assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
+    state
+}
+
+#[tokio::test]
+async fn the_state_of_a_connection_is_read() {
+    assert_eq!(state_of("item_get_healthy.json").await, ConnectionState::Healthy);
+    assert_eq!(
+        state_of("item_get_login_required.json").await,
+        ConnectionState::NeedsRepair
+    );
+    assert_eq!(
+        state_of("item_get_other_error.json").await,
+        ConnectionState::Failing {
+            code: PlaidCode::parse("INSTITUTION_DOWN")
+        }
+    );
+}
+
+#[tokio::test]
+async fn removing_a_connection_sends_its_token() {
+    let fake = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
+    fake.client().remove(&access_token()).await.unwrap();
+    let requests = fake.requests();
+    assert_eq!(requests[0].path, "/item/remove");
+    assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
+}

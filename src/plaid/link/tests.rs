@@ -1,0 +1,166 @@
+use super::{SessionKind, SessionResult};
+use crate::plaid::tests::{
+    ACCESS_TOKEN, Reply, access_token, assert_no_secret, everything_printed, fixture, serve,
+};
+use crate::secret::Secret;
+
+#[tokio::test]
+async fn a_connect_session_is_hosted_and_asks_for_730_days_of_transactions() {
+    let fake = serve(vec![Reply::ok(fixture("link_token_create.json"))]).await;
+    let session = fake
+        .client()
+        .create_session(SessionKind::Connect)
+        .await
+        .unwrap();
+    assert_eq!(session.link_token.expose(), "link-token-placeholder-1");
+    assert_eq!(
+        session.url.expose(),
+        "https://hosted.plaid.example/link/placeholder-1"
+    );
+    assert_eq!(
+        session.expires_at,
+        "2026-12-08T10:30:00Z".parse::<jiff::Timestamp>().unwrap()
+    );
+    assert_no_secret(&format!("{session:?}"));
+    assert!(!format!("{session:?}").contains("placeholder"));
+
+    let requests = fake.requests();
+    let request = &requests[0];
+    assert_eq!(request.path, "/link/token/create");
+    let body = &request.body;
+    assert_eq!(body["products"], serde_json::json!(["transactions"]));
+    assert_eq!(body["transactions"]["days_requested"], 730);
+    assert_eq!(body["hosted_link"], serde_json::json!({}));
+    assert_eq!(body["country_codes"], serde_json::json!(["US"]));
+    assert_eq!(body["language"], "en");
+    assert_eq!(body["client_name"], "Bagang");
+    assert!(body["user"]["client_user_id"].is_string());
+    assert!(body.get("access_token").is_none());
+}
+
+#[tokio::test]
+async fn a_repair_session_opens_the_existing_connection_in_update_mode() {
+    let fake = serve(vec![Reply::ok(fixture("link_token_create.json"))]).await;
+    let token = access_token();
+    fake.client()
+        .create_session(SessionKind::Repair {
+            access_token: &token,
+        })
+        .await
+        .unwrap();
+    let requests = fake.requests();
+    let body = &requests[0].body;
+    assert_eq!(body["access_token"], ACCESS_TOKEN);
+    assert_eq!(body["hosted_link"], serde_json::json!({}));
+    assert!(body.get("products").is_none());
+    assert!(body.get("transactions").is_none());
+}
+
+#[tokio::test]
+async fn a_session_with_no_hosted_address_cannot_be_read() {
+    let fake = serve(vec![Reply::ok(
+        r#"{"link_token": "sentinel-link", "expiration": "2026-12-08T10:30:00Z", "request_id": "r"}"#,
+    )])
+    .await;
+    let error = fake
+        .client()
+        .create_session(SessionKind::Connect)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, crate::plaid::PlaidError::Unreadable), "{error:?}");
+    assert_no_secret(&everything_printed(&error));
+}
+
+async fn result_of(name: &str) -> SessionResult {
+    let fake = serve(vec![Reply::ok(fixture(name))]).await;
+    let link_token = Secret::new("link-token-placeholder-1".to_owned());
+    let result = fake.client().session_result(&link_token).await.unwrap();
+    let requests = fake.requests();
+    assert_eq!(requests[0].path, "/link/token/get");
+    assert_eq!(requests[0].body["link_token"], "link-token-placeholder-1");
+    result
+}
+
+#[tokio::test]
+async fn a_session_not_started_or_not_finished_is_waiting() {
+    for name in [
+        "link_token_get_no_session.json",
+        "link_token_get_waiting.json",
+    ] {
+        assert!(
+            matches!(result_of(name).await, SessionResult::Waiting),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_finished_connect_session_gives_its_public_token() {
+    for (name, token) in [
+        ("link_token_get_connected.json", "public-token-placeholder-1"),
+        ("link_token_get_legacy.json", "public-token-placeholder-2"),
+    ] {
+        let result = result_of(name).await;
+        assert!(!format!("{result:?}").contains("placeholder"), "{name}");
+        match result {
+            SessionResult::Finished {
+                public_token: Some(public_token),
+            } => assert_eq!(public_token.expose(), token, "{name}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_finished_repair_session_has_no_public_token() {
+    assert!(matches!(
+        result_of("link_token_get_repaired.json").await,
+        SessionResult::Finished { public_token: None }
+    ));
+}
+
+#[tokio::test]
+async fn a_session_the_owner_left_is_exited() {
+    assert!(matches!(
+        result_of("link_token_get_exited.json").await,
+        SessionResult::Exited
+    ));
+}
+
+#[tokio::test]
+async fn a_success_in_any_session_wins_over_an_exit_in_another() {
+    let exited = fixture("link_token_get_exited.json");
+    let connected = fixture("link_token_get_connected.json");
+    let mut both: serde_json::Value = serde_json::from_str(&exited).unwrap();
+    let success: serde_json::Value = serde_json::from_str(&connected).unwrap();
+    both["link_sessions"]
+        .as_array_mut()
+        .unwrap()
+        .push(success["link_sessions"][0].clone());
+    let fake = serve(vec![Reply::ok(both.to_string())]).await;
+    let result = fake
+        .client()
+        .session_result(&Secret::new("link-token-placeholder-1".to_owned()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, SessionResult::Finished { public_token: Some(_) }),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_exchange_gives_the_access_token_and_the_connection() {
+    let fake = serve(vec![Reply::ok(fixture("item_public_token_exchange.json"))]).await;
+    let connection = fake
+        .client()
+        .exchange(&Secret::new("public-token-placeholder-1".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(connection.access_token.expose(), "access-token-placeholder-1");
+    assert_eq!(connection.item_id, "item-placeholder-1");
+    assert!(!format!("{connection:?}").contains("access-token-placeholder"));
+    let requests = fake.requests();
+    assert_eq!(requests[0].path, "/item/public_token/exchange");
+    assert_eq!(requests[0].body["public_token"], "public-token-placeholder-1");
+}

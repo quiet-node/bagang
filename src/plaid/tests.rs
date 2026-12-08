@@ -1,0 +1,364 @@
+//! A local stand-in for Plaid that answers with the responses in `tests/fixtures/plaid/`, and the tests of the client's plumbing: hosts, headers, errors, and secrets.
+
+use super::{Environment, PlaidClient, PlaidCode, PlaidError};
+use crate::secret::Secret;
+use std::error::Error as _;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+pub(super) const CLIENT_ID: &str = "sentinel-client-id";
+pub(super) const SECRET: &str = "sentinel-plaid-secret";
+pub(super) const ACCESS_TOKEN: &str = "sentinel-access-token";
+
+/// Reads a response file of `tests/fixtures/plaid/`.
+pub(super) fn fixture(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/plaid/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+/// One answer of the stand-in.
+pub(super) struct Reply {
+    status: u16,
+    body: String,
+    location: Option<String>,
+}
+
+impl Reply {
+    pub(super) fn ok(body: impl Into<String>) -> Self {
+        Self::status(200, body)
+    }
+
+    pub(super) fn status(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+            location: None,
+        }
+    }
+
+    fn redirect(location: String) -> Self {
+        Self {
+            status: 302,
+            body: String::new(),
+            location: Some(location),
+        }
+    }
+}
+
+/// One request the stand-in received.
+#[derive(Debug)]
+pub(super) struct Request {
+    pub(super) method: String,
+    pub(super) path: String,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) raw_body: String,
+    pub(super) body: serde_json::Value,
+}
+
+impl Request {
+    pub(super) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A stand-in for Plaid on 127.0.0.1 that answers each connection with the next reply, in order.
+pub(super) struct Fake {
+    base: String,
+    received: Arc<Mutex<Vec<Request>>>,
+    task: JoinHandle<()>,
+}
+
+pub(super) async fn serve(replies: Vec<Reply>) -> Fake {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&received);
+    let task = tokio::spawn(async move {
+        for reply in replies {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            log.lock().unwrap().push(request);
+            let mut head = format!(
+                "HTTP/1.1 {} Reply\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+                reply.status,
+                reply.body.len()
+            );
+            if let Some(location) = &reply.location {
+                head.push_str(&format!("location: {location}\r\n"));
+            }
+            head.push_str("\r\n");
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(reply.body.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    Fake {
+        base,
+        received,
+        task,
+    }
+}
+
+async fn read_request(stream: &mut tokio::net::TcpStream) -> Request {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let head_end = loop {
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "the client closed the connection mid-request");
+        bytes.extend_from_slice(&chunk[..read]);
+        if let Some(at) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break at;
+        }
+    };
+    let head = String::from_utf8(bytes[..head_end].to_vec()).unwrap();
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next().unwrap().split(' ');
+    let method = request_line.next().unwrap().to_owned();
+    let path = request_line.next().unwrap().to_owned();
+    let headers: Vec<(String, String)> = lines
+        .map(|line| {
+            let (key, value) = line.split_once(':').unwrap();
+            (key.trim().to_owned(), value.trim().to_owned())
+        })
+        .collect();
+    let length: usize = headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, value)| value.parse().unwrap());
+    let body_start = head_end + 4;
+    while bytes.len() < body_start + length {
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "the client closed the connection mid-body");
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    let raw_body = String::from_utf8(bytes[body_start..body_start + length].to_vec()).unwrap();
+    let body = if raw_body.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&raw_body).unwrap()
+    };
+    Request {
+        method,
+        path,
+        headers,
+        raw_body,
+        body,
+    }
+}
+
+impl Fake {
+    pub(super) fn client(&self) -> PlaidClient {
+        PlaidClient::at(
+            self.base.clone(),
+            Secret::new(CLIENT_ID.to_owned()),
+            Secret::new(SECRET.to_owned()),
+        )
+        .unwrap()
+    }
+
+    /// The requests received so far. Every request a finished call made is here, because the stand-in records a request before it answers.
+    pub(super) fn requests(self) -> Vec<Request> {
+        self.task.abort();
+        std::mem::take(&mut *self.received.lock().unwrap())
+    }
+}
+
+pub(super) fn access_token() -> Secret {
+    Secret::new(ACCESS_TOKEN.to_owned())
+}
+
+/// Everything an error can print: its message, its `Debug`, and every source in its chain.
+pub(super) fn everything_printed(error: &PlaidError) -> String {
+    let mut printed = format!("{error} {error:?}");
+    let mut source = error.source();
+    while let Some(cause) = source {
+        printed.push_str(&format!(" {cause} {cause:?}"));
+        source = cause.source();
+    }
+    printed
+}
+
+pub(super) fn assert_no_secret(printed: &str) {
+    for secret in [CLIENT_ID, SECRET, ACCESS_TOKEN, "sentinel"] {
+        assert!(!printed.contains(secret), "{secret} printed in: {printed}");
+    }
+}
+
+#[test]
+fn each_environment_calls_its_own_host() {
+    assert_eq!(Environment::Sandbox.host(), "https://sandbox.plaid.com");
+    assert_eq!(Environment::Production.host(), "https://production.plaid.com");
+}
+
+#[tokio::test]
+async fn a_client_for_an_environment_is_built_without_a_call() {
+    let client = PlaidClient::new(
+        Environment::Sandbox,
+        Secret::new(CLIENT_ID.to_owned()),
+        Secret::new(SECRET.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(client.base, "https://sandbox.plaid.com");
+    assert_no_secret(&format!("{client:?}"));
+}
+
+#[test]
+fn keys_that_a_header_cannot_carry_are_refused_without_printing_them() {
+    let error = PlaidClient::new(
+        Environment::Production,
+        Secret::new("sentinel\nid".to_owned()),
+        Secret::new(SECRET.to_owned()),
+    )
+    .unwrap_err();
+    assert!(matches!(error, PlaidError::InvalidKeys), "{error:?}");
+    assert_no_secret(&everything_printed(&error));
+}
+
+#[tokio::test]
+async fn the_keys_travel_in_headers_and_never_in_the_body_or_the_address() {
+    let fake = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
+    fake.client().remove(&access_token()).await.unwrap();
+    let requests = fake.requests();
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/item/remove");
+    assert_eq!(request.header("plaid-client-id"), Some(CLIENT_ID));
+    assert_eq!(request.header("plaid-secret"), Some(SECRET));
+    assert_eq!(request.header("plaid-version"), Some("2020-09-14"));
+    assert_eq!(request.header("content-type"), Some("application/json"));
+    assert!(!request.raw_body.contains(CLIENT_ID));
+    assert!(!request.raw_body.contains(SECRET));
+    assert!(!request.path.contains("sentinel"));
+    assert_eq!(request.body["access_token"], ACCESS_TOKEN);
+}
+
+#[tokio::test]
+async fn a_login_error_asks_for_a_repair() {
+    let fake = serve(vec![Reply::status(
+        400,
+        fixture("error_item_login_required.json"),
+    )])
+    .await;
+    let error = fake.client().remove(&access_token()).await.unwrap_err();
+    assert!(matches!(error, PlaidError::LoginRequired), "{error:?}");
+}
+
+#[tokio::test]
+async fn an_unknown_connection_is_reported_as_gone() {
+    let fake = serve(vec![Reply::status(400, fixture("error_item_not_found.json"))]).await;
+    let error = fake.client().remove(&access_token()).await.unwrap_err();
+    assert!(matches!(error, PlaidError::ConnectionGone), "{error:?}");
+}
+
+#[tokio::test]
+async fn another_error_keeps_its_status_and_code_and_no_message() {
+    let fake = serve(vec![Reply::status(429, fixture("error_rate_limit.json"))]).await;
+    let error = fake.client().remove(&access_token()).await.unwrap_err();
+    match &error {
+        PlaidError::Refused { status, code } => {
+            assert_eq!(*status, 429);
+            assert_eq!(
+                code.as_ref().map(PlaidCode::as_str),
+                Some("TRANSACTIONS_SYNC_LIMIT")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let printed = everything_printed(&error);
+    assert!(printed.contains("TRANSACTIONS_SYNC_LIMIT"), "{printed}");
+    assert!(!printed.contains("rate limit exceeded"), "{printed}");
+}
+
+#[tokio::test]
+async fn an_error_with_no_readable_code_is_refused_with_none() {
+    let fake = serve(vec![
+        Reply::status(500, "<html>sentinel-plaid-secret</html>"),
+        Reply::status(400, r#"{"error_code": "sentinel-access-token"}"#),
+        Reply::status(400, r#"{"error_code": 12}"#),
+    ])
+    .await;
+    let client = fake.client();
+    for status in [500, 400, 400] {
+        let error = client.remove(&access_token()).await.unwrap_err();
+        match &error {
+            PlaidError::Refused { status: got, code } => {
+                assert_eq!(*got, status);
+                assert!(code.is_none(), "{code:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_no_secret(&everything_printed(&error));
+    }
+}
+
+#[tokio::test]
+async fn a_success_that_cannot_be_read_prints_none_of_it() {
+    let fake = serve(vec![
+        Reply::ok("not json sentinel-access-token"),
+        Reply::ok(r#"{"access_token": ["sentinel-access-token"], "item_id": "sentinel-plaid-secret"}"#),
+    ])
+    .await;
+    let client = fake.client();
+    let error = client.connection_state(&access_token()).await.unwrap_err();
+    assert!(matches!(error, PlaidError::Unreadable), "{error:?}");
+    assert_no_secret(&everything_printed(&error));
+    let error = client
+        .exchange(&Secret::new("sentinel-public-token".to_owned()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PlaidError::Unreadable), "{error:?}");
+    assert_no_secret(&everything_printed(&error));
+}
+
+#[tokio::test]
+async fn a_host_that_cannot_be_reached_is_a_transport_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let client = PlaidClient::at(
+        base,
+        Secret::new(CLIENT_ID.to_owned()),
+        Secret::new(SECRET.to_owned()),
+    )
+    .unwrap();
+    let error = client.remove(&access_token()).await.unwrap_err();
+    assert!(matches!(error, PlaidError::Transport(_)), "{error:?}");
+    assert_no_secret(&everything_printed(&error));
+}
+
+#[tokio::test]
+async fn a_redirect_is_never_followed() {
+    let elsewhere = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
+    let fake = serve(vec![Reply::redirect(format!("{}/item/remove", elsewhere.base))]).await;
+    let error = fake.client().remove(&access_token()).await.unwrap_err();
+    assert!(
+        matches!(error, PlaidError::Refused { status: 302, .. }),
+        "{error:?}"
+    );
+    assert!(elsewhere.requests().is_empty());
+}
+
+#[test]
+fn a_code_is_kept_only_when_it_looks_like_a_plaid_code() {
+    for code in ["ITEM_LOGIN_REQUIRED", "INTERNAL_SERVER_ERROR", "A1"] {
+        assert_eq!(PlaidCode::parse(code).map(|c| c.to_string()), Some(code.to_owned()));
+    }
+    for code in [
+        "",
+        "item_login_required",
+        "ITEM LOGIN",
+        "ITEM-LOGIN",
+        "ÉCHEC",
+        &"A".repeat(65),
+    ] {
+        assert!(PlaidCode::parse(code).is_none(), "{code}");
+    }
+}
