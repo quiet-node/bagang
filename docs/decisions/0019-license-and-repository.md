@@ -5,6 +5,7 @@
 - **Amended:** 2026-12-06, secret scanning and push protection are switched on, the limit of a sign-off for contributions, the repository's account ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-07, the owner decides to make the repository public now; the separate identity moves to the last step of the checklist, so the ruleset first requires the pull request and the check, and the approval follows once the identity exists (decisions 3 and 7)
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then
+- **Amended:** 2026-12-08, the repository is public: secret scanning, push protection, and private vulnerability reporting are on, and the ruleset binds the merge gate (decision 6 and Consequences) (readiness audit, findings DEP-03 and F2)
 
 ## Context
 
@@ -28,7 +29,7 @@ The following was checked on 2026-12-05 and 2026-12-06. It is a reading of licen
 3. **The repository is public, made so on 2026-12-07 by the owner's decision, by the checklist in decision 7.** It lives under the `quiet-node` account ([ADR-0018](0018-product-name.md)), which stays on GitHub's Free plan. Only the owner and the AI agents the owner runs work on it. Until the checklist is done, the parts of the binding merge gate of [ADR-0021](0021-gates-and-harness-build-order.md) that it has not switched on are deferred, and the merge rules are guidance in `CLAUDE.md`. It was private first, until the project was ready to be open sourced; the owner made it public when the included CI allowance of a private repository ran out in two days ([ADR-0026](0026-test-strategy-and-engineering-standards.md) decision 27).
 4. **No outside contribution is accepted yet.** A contribution from another person would add a second copyright holder. The terms under which contributions are taken are decided first.
 5. **The license of every dependency is checked in CI** against a list of allowed licenses ([ADR-0020](0020-code-layout-and-rust-tools.md)).
-6. **The owner switches on secret scanning, push protection, and private vulnerability reporting** for the repository. `SECURITY.md` says how to report. Deferred until the repository is public: the checklist in decision 7 does it.
+6. **The owner switches on secret scanning, push protection, and private vulnerability reporting** for the repository. `SECURITY.md` says how to report. All three are on since the repository went public, by step 4 of the checklist in decision 7 (checked on 2026-12-08).
 7. **The going-public checklist.** The owner does each step, in this order.
    1. Before the repository is made public: search the whole history for secrets, and remove any secret that is found. Done on 2026-12-07: every commit of every branch and pull request, and every issue, pull request, and comment, held no secret and no real financial data.
    2. Before the repository is made public: confirm that `CONTRIBUTING.md` and `SECURITY.md` are true for a public repository.
@@ -50,8 +51,8 @@ The following was checked on 2026-12-05 and 2026-12-06. It is a reading of licen
 - An owner who runs the engine for themselves, changed or unchanged, has no obligation under the license.
 - A company that offers a changed engine as a service must publish its changes.
 - Some companies forbid AGPL software. They will not adopt the engine.
-- Every commit becomes public when the repository does, including early and unfinished work. Secrets and the owner's data never enter the repository. Until the repository is public, no scan on GitHub's side checks for them; the history search in decision 7 is the check before it is published, and secret scanning and push protection are a second check after.
-- Until the repository is public, the merge rules are guidance. The local gates bind only an agent running under this project's settings, and the CI check runs and reports on every pull request. Nothing on GitHub's side blocks a direct push to the default branch or a merge while the check is red ([ADR-0021](0021-gates-and-harness-build-order.md) decision 22).
+- Every commit becomes public when the repository does, including early and unfinished work. Secrets and the owner's data never enter the repository. The history search in decision 7 was the check before the repository was published, and secret scanning and push protection check every push since.
+- Since 2026-12-07 the ruleset requires a pull request and the green check for every change to the default branch, and binds the owner as well. Until the checklist is done, the approval, the review round, and the owner's trial are guidance, and the local gates bind only an agent running under this project's settings ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 21 and 22).
 - The owner can offer the hosted option and can license the code on other terms, as long as the owner holds all of the copyright, or holds the rights to license it through an agreement with each contributor.
 
 ## Open items
