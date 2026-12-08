@@ -1,4 +1,4 @@
-use super::{envelope, time_limit};
+use super::{OUTER_GRACE, Tools, envelope, time_limit};
 use crate::ops::OpError;
 use axum::Router;
 use axum::middleware;
@@ -59,4 +59,48 @@ async fn tower_call(app: Router) -> (u16, String) {
         .unwrap();
     let status = response.status().as_u16();
     (status, response.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn a_tool_past_the_limit_answers_a_timed_out_tool_result_and_its_op_runs_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let crate::storage::Opened::Ready(database) =
+        crate::storage::open(&dir.path().join(crate::storage::DATABASE_FILE)).unwrap()
+    else {
+        panic!("a new database is never newer");
+    };
+    let tools = Tools {
+        database: std::sync::Arc::new(database),
+        limit: Duration::from_millis(10),
+    };
+    let caller = crate::ops::Caller::Agent(crate::ops::Agent {
+        id: crate::storage::KeyId(1),
+        name: "claude".to_owned(),
+        kind: crate::storage::KeyKind::Full,
+    });
+    let (parts, ()) = axum::http::Request::builder()
+        .extension(caller)
+        .body(())
+        .unwrap()
+        .into_parts();
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let result = tools
+        .run(&parts, |_| async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = done.send(());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(text(&result)["error"]["code"], "timed_out");
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .expect("the operation ran on after the answer")
+        .unwrap();
+}
+
+#[test]
+fn the_outer_layer_waits_longer_than_a_tool_so_the_tool_answers_its_own_timeout() {
+    assert!(OUTER_GRACE >= Duration::from_secs(1));
 }

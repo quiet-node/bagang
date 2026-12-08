@@ -41,7 +41,10 @@ pub(super) fn router(database: Arc<Database>, limit: Duration) -> Router {
     );
     Router::new()
         .route_service("/mcp", service)
-        .layer(middleware::from_fn_with_state(limit, time_limit))
+        .layer(middleware::from_fn_with_state(
+            limit.saturating_add(OUTER_GRACE),
+            time_limit,
+        ))
         .layer(middleware::from_fn(body_limit))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
 }
@@ -63,7 +66,10 @@ async fn body_limit(request: Request, next: Next) -> Response {
     }
 }
 
-/// Answers `timed_out` when rmcp has not answered within `limit`. Each tool runs its operation on its own task, so the operation runs on to completion (ADR-0025 decision 16).
+/// How much longer than a tool's own time limit the outer layer waits. A tool answers its own timeout as a `timed_out` tool result (ADR-0025 decision 7); a client of the 2026-07-28 revision gets no HTTP answer before the tool's, so the outer layer must not fire first. It still bounds every request that never reaches a tool.
+const OUTER_GRACE: Duration = Duration::from_secs(2);
+
+/// Answers `timed_out` when rmcp has not answered within `limit`, the time limit plus [`OUTER_GRACE`]. Each tool runs its operation on its own task, so the operation runs on to completion (ADR-0025 decision 16).
 async fn time_limit(State(limit): State<Duration>, request: Request, next: Next) -> Response {
     match tokio::time::timeout(limit, next.run(request)).await {
         Ok(response) => response,
