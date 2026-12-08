@@ -67,3 +67,43 @@ fn an_unmarked_build_runs_with_its_own_folder_and_port() {
         "{stdout}"
     );
 }
+
+/// Where SQLite keeps the schema version in the database file's header: 4 bytes, big-endian, at offset 60.
+const USER_VERSION_OFFSET: usize = 60;
+
+#[test]
+fn a_run_creates_the_database_at_the_current_schema_version() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    fs::write(data.path().join("settings.json"), r#"{"port": 0}"#).unwrap();
+    for _ in 0..2 {
+        let output = run(home.path(), Some(data.path()));
+        assert!(output.status.success(), "{}", stderr(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("schema version 1"), "{stdout}");
+    }
+    let header = fs::read(data.path().join("bagang.db")).unwrap();
+    assert_eq!(
+        header[USER_VERSION_OFFSET..USER_VERSION_OFFSET + 4],
+        [0, 0, 0, 1]
+    );
+}
+
+#[test]
+fn a_run_refuses_a_newer_database_and_leaves_it_as_it_was() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    fs::write(data.path().join("settings.json"), r#"{"port": 0}"#).unwrap();
+    assert!(run(home.path(), Some(data.path())).status.success());
+    let path = data.path().join("bagang.db");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[USER_VERSION_OFFSET..USER_VERSION_OFFSET + 4].copy_from_slice(&99_u32.to_be_bytes());
+    fs::write(&path, &bytes).unwrap();
+
+    let output = run(home.path(), Some(data.path()));
+    assert!(!output.status.success());
+    let message = stderr(&output);
+    assert!(message.contains("schema version 99"), "{message}");
+    assert!(message.contains("version 1"), "{message}");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}

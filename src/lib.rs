@@ -2,7 +2,9 @@
 
 pub mod app;
 mod money;
+mod ops;
 mod settings;
+mod storage;
 
 #[cfg(test)]
 mod tests {
