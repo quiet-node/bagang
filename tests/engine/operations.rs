@@ -1,0 +1,331 @@
+//! Runs the first agent operations against `bagang serve`: `bagang category create` and `bagang history` with the key from `BAGANG_API_KEY`, and `POST /op/<operation>` with its version check, size limit, and refusal log (ADR-0025, ADR-0016 decisions 7 to 13).
+
+use crate::common::{Folders, Response, Server, VERSION, create_key, http, logs, point_at, stdout};
+use serde_json::Value;
+use std::process::Output;
+
+/// Runs `bagang` with `key` in `BAGANG_API_KEY`.
+fn agent(folders: &Folders, key: &str, args: &[&str]) -> Output {
+    folders
+        .command(args)
+        .env("BAGANG_API_KEY", key)
+        .output()
+        .unwrap()
+}
+
+fn printed(output: &Output) -> Value {
+    serde_json::from_str(&stdout(output)).unwrap()
+}
+
+fn refused(output: &Output, code: &str) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(printed(output)["error"]["code"], code, "{output:?}");
+}
+
+/// A running server that the tool finds, with a full, a read-only, and a sorter key.
+struct Engine {
+    folders: Folders,
+    server: Server,
+    full: String,
+    read_only: String,
+    sorter: String,
+}
+
+fn engine() -> Engine {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    point_at(&folders, &server);
+    let full = create_key(&folders, "claude", "full");
+    let read_only = create_key(&folders, "reader", "read-only");
+    let sorter = create_key(&folders, "sorter", "sorter");
+    Engine {
+        folders,
+        server,
+        full,
+        read_only,
+        sorter,
+    }
+}
+
+#[test]
+fn a_full_key_requests_a_category_and_reads_it_back_in_history() {
+    let e = engine();
+    let created = agent(
+        &e.folders,
+        &e.full,
+        &["category", "create", "Zebracafe", "--kind", "spending"],
+    );
+    assert!(created.status.success(), "{created:?}");
+    let created = printed(&created);
+    assert_eq!(created["ok"], true);
+    assert_eq!(created["data"]["name"], "Zebracafe");
+    assert_eq!(created["data"]["kind"], "spending");
+    assert_eq!(created["data"]["state"], "waiting");
+    assert_eq!(created["data"]["preview"], false);
+    assert!(created["data"]["batch"].is_u64(), "{created}");
+    let id = created["data"]["id"].clone();
+
+    let history = agent(&e.folders, &e.read_only, &["history", "--agent", "claude"]);
+    assert!(history.status.success(), "{history:?}");
+    let history = printed(&history);
+    assert_eq!(history["data"]["total"], 1);
+    let entry = &history["data"]["entries"][0];
+    assert_eq!(entry["actor"], "agent");
+    assert_eq!(entry["agent"], "claude");
+    assert_eq!(entry["operation"], "edit_categories");
+    assert_eq!(entry["record"]["category_request"], id);
+    assert_eq!(entry["batch"], created["data"]["batch"]);
+    assert_eq!(entry["new"]["name"], "Zebracafe");
+    assert_eq!(entry["new"]["state"], "waiting");
+}
+
+#[test]
+fn sent_twice_the_second_request_changes_nothing_and_names_the_waiting_one() {
+    let e = engine();
+    let args = ["category", "create", "Zebracafe", "--kind", "spending"];
+    let first = printed(&agent(&e.folders, &e.full, &args));
+    let second = agent(&e.folders, &e.full, &args);
+    refused(&second, "category_request_waiting");
+    let message = printed(&second)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        message.contains(&format!(", {},", first["data"]["id"])),
+        "{message}"
+    );
+    let history = printed(&agent(
+        &e.folders,
+        &e.full,
+        &["history", "--agent", "claude"],
+    ));
+    assert_eq!(history["data"]["total"], 1);
+}
+
+#[test]
+fn a_preview_answers_like_the_request_and_holds_and_journals_nothing() {
+    let e = engine();
+    let preview = agent(
+        &e.folders,
+        &e.full,
+        &[
+            "category",
+            "create",
+            "Zebracafe",
+            "--kind",
+            "income",
+            "--preview",
+        ],
+    );
+    assert!(preview.status.success(), "{preview:?}");
+    let preview = printed(&preview);
+    assert_eq!(preview["data"]["preview"], true);
+    assert_eq!(preview["data"]["batch"], Value::Null);
+    assert_eq!(preview["data"]["state"], "waiting");
+    let history = printed(&agent(
+        &e.folders,
+        &e.full,
+        &["history", "--agent", "claude"],
+    ));
+    assert_eq!(history["data"]["total"], 0);
+    let saved = agent(
+        &e.folders,
+        &e.full,
+        &["category", "create", "Zebracafe", "--kind", "income"],
+    );
+    assert!(saved.status.success(), "{saved:?}");
+}
+
+#[test]
+fn each_key_kind_runs_only_what_its_row_allows() {
+    let e = engine();
+    let create = ["category", "create", "Zebracafe", "--kind", "spending"];
+    refused(&agent(&e.folders, &e.read_only, &create), "not_allowed");
+    refused(&agent(&e.folders, &e.sorter, &create), "not_allowed");
+    refused(&agent(&e.folders, &e.sorter, &["history"]), "not_allowed");
+    assert!(
+        agent(&e.folders, &e.read_only, &["history"])
+            .status
+            .success()
+    );
+    assert!(agent(&e.folders, &e.full, &["history"]).status.success());
+}
+
+#[test]
+fn without_a_key_the_engine_refuses_and_the_tool_never_uses_the_owner_socket() {
+    let e = engine();
+    let output = e.folders.run(&["history"]);
+    refused(&output, "key_missing");
+    let output = e
+        .folders
+        .run(&["category", "create", "Zebracafe", "--kind", "spending"]);
+    refused(&output, "key_missing");
+    refused(&agent(&e.folders, "not-a-key", &["history"]), "key_unknown");
+}
+
+#[test]
+fn the_tool_connects_directly_and_ignores_a_proxy() {
+    let e = engine();
+    let output = e
+        .folders
+        .command(&["history"])
+        .env("BAGANG_API_KEY", &e.full)
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("http_proxy", "http://127.0.0.1:9")
+        .env("ALL_PROXY", "http://127.0.0.1:9")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn an_agent_command_without_a_running_engine_exits_3() {
+    let folders = Folders::with_port(9);
+    let output = folders
+        .command(&["history"])
+        .env("BAGANG_API_KEY", "bagang_full_00")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn a_category_command_with_an_unknown_kind_is_a_usage_error() {
+    let folders = Folders::new();
+    let output = folders.run(&["category", "create", "Rent", "--kind", "savings"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(stdout(&output).is_empty());
+}
+
+/// A raw `POST` to `path` with `body`, the server's Host, and the given extra header lines.
+fn raw(server: &Server, path: &str, headers: &str, body: &str) -> Response {
+    http(
+        &server.address,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            server.address,
+            body.len()
+        ),
+    )
+}
+
+fn assert_code(response: &Response, status: u16, code: &str) {
+    assert_eq!(response.status, status, "{response:?}");
+    let body: Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(body["ok"], false, "{response:?}");
+    assert_eq!(body["error"]["code"], code, "{response:?}");
+}
+
+#[test]
+fn an_operation_checks_the_key_then_the_tool_s_version() {
+    let e = engine();
+    let bearer = format!("Authorization: Bearer {}\r\n", e.full);
+    assert_code(&raw(&e.server, "/op/history", "", "{}"), 401, "key_missing");
+    assert_code(
+        &raw(&e.server, "/op/history", &bearer, "{}"),
+        400,
+        "version_missing",
+    );
+    let other = format!("{bearer}Bagang-Version: 99.0.0\r\n");
+    assert_code(
+        &raw(&e.server, "/op/history", &other, "{}"),
+        409,
+        "version_mismatch",
+    );
+    let current = format!("{bearer}Bagang-Version: {VERSION}\r\n");
+    let answered = raw(&e.server, "/op/history", &current, "{}");
+    assert_eq!(answered.status, 200, "{answered:?}");
+    assert_code(
+        &raw(&e.server, "/op/history", &current, r#"{"since":1}"#),
+        400,
+        "invalid_request",
+    );
+}
+
+#[test]
+fn a_request_of_1_mib_is_read_and_one_byte_more_is_refused() {
+    let e = engine();
+    let headers = format!(
+        "Authorization: Bearer {}\r\nBagang-Version: {VERSION}\r\n",
+        e.full
+    );
+    let fill = |size: usize| {
+        let head = "{}";
+        format!("{head}{}", " ".repeat(size - head.len()))
+    };
+    let limit = 1024 * 1024;
+    let answered = raw(&e.server, "/op/history", &headers, &fill(limit));
+    assert_eq!(answered.status, 200, "{}", answered.status);
+    assert_code(
+        &raw(&e.server, "/op/history", &headers, &fill(limit + 1)),
+        413,
+        "request_too_large",
+    );
+}
+
+#[test]
+fn the_log_holds_reads_and_refusals_and_never_a_key_or_a_category_name() {
+    let e = engine();
+    let create = ["category", "create", "Zebracafe", "--kind", "spending"];
+    assert!(agent(&e.folders, &e.full, &create).status.success());
+    refused(
+        &agent(&e.folders, &e.full, &create),
+        "category_request_waiting",
+    );
+    refused(&agent(&e.folders, &e.read_only, &create), "not_allowed");
+    assert!(
+        agent(&e.folders, &e.read_only, &["history"])
+            .status
+            .success()
+    );
+    let Engine {
+        folders,
+        server,
+        full,
+        read_only,
+        sorter,
+    } = e;
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    let lines = |words: &[&str]| {
+        log.lines()
+            .filter(|line| words.iter().all(|word| line.contains(word)))
+            .count()
+    };
+    assert_eq!(
+        lines(&["refused", "agent=claude", "category_request_waiting"]),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        lines(&["refused", "agent=reader", "not_allowed"]),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        lines(&["read", "agent=reader", "op=\"history\"", "count=4"]),
+        1,
+        "{log}"
+    );
+    for secret in [
+        full.as_str(),
+        read_only.as_str(),
+        sorter.as_str(),
+        "Zebracafe",
+    ] {
+        assert!(!log.contains(secret), "the log holds {secret}: {log}");
+    }
+}
+
+#[test]
+fn an_operation_sent_with_another_method_is_answered_with_the_envelope() {
+    let e = engine();
+    let request = format!(
+        "GET /op/history HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nBagang-Version: {VERSION}\r\nConnection: close\r\n\r\n",
+        e.server.address, e.full
+    );
+    assert_code(&http(&e.server.address, &request), 404, "unknown_operation");
+}

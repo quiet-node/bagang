@@ -1,0 +1,141 @@
+//! The change journal as read for History (ADR-0025 decision 1): each entry with its batch's time, actor, and operation, newest first.
+
+use super::{BatchId, CategoryRequestId, KeyId, Reader, Record, StorageError};
+use rusqlite::params;
+
+/// A journal entry's identifier. It only grows.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub(crate) struct EntryId(pub(crate) i64);
+
+/// Who made a batch, as History shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ActorKind {
+    Agent,
+    Owner,
+    Engine,
+}
+
+/// One journal entry with its batch's facts. `agent` is the key's name when an agent made the batch. A value is JSON, and `None` is no value.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct Entry {
+    pub(crate) id: EntryId,
+    pub(crate) batch: BatchId,
+    pub(crate) at: jiff::Timestamp,
+    pub(crate) actor: ActorKind,
+    pub(crate) agent: Option<String>,
+    pub(crate) operation: String,
+    pub(crate) record: Record,
+    pub(crate) field: Option<String>,
+    pub(crate) old: Option<serde_json::Value>,
+    pub(crate) new: Option<serde_json::Value>,
+}
+
+impl Reader<'_> {
+    /// At most `limit` entries, newest first, starting at the entry `from` when given, of batches made by the key named `agent` when given.
+    pub(crate) fn history(
+        &self,
+        agent: Option<&str>,
+        from: Option<EntryId>,
+        limit: usize,
+    ) -> Result<Vec<Entry>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT journal_entries.id, batch_id, batches.created_at, batches.actor, keys.name, batches.operation,
+                    journal_entries.key_id, category_request_id, field, old_value, new_value
+             FROM journal_entries
+             JOIN batches ON batches.id = journal_entries.batch_id
+             LEFT JOIN keys ON keys.id = batches.agent_key_id
+             WHERE (?1 IS NULL OR keys.name = ?1) AND journal_entries.id <= ?2
+             ORDER BY journal_entries.id DESC LIMIT ?3",
+        )?;
+        let from = from.map_or(i64::MAX, |entry| entry.0);
+        let limit =
+            i64::try_from(limit).map_err(|error| StorageError::Internal(Box::new(error)))?;
+        let rows = statement.query_map(params![agent, from, limit], |row| {
+            Ok(RawEntry {
+                id: row.get(0)?,
+                batch: row.get(1)?,
+                at: row.get(2)?,
+                actor: row.get(3)?,
+                agent: row.get(4)?,
+                operation: row.get(5)?,
+                key: row.get(6)?,
+                category_request: row.get(7)?,
+                field: row.get(8)?,
+                old: row.get(9)?,
+                new: row.get(10)?,
+            })
+        })?;
+        rows.map(|row| row?.into_entry()).collect()
+    }
+
+    /// How many entries [`Reader::history`] lists for `agent` in all.
+    pub(crate) fn history_total(&self, agent: Option<&str>) -> Result<u64, StorageError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*)
+             FROM journal_entries
+             JOIN batches ON batches.id = journal_entries.batch_id
+             LEFT JOIN keys ON keys.id = batches.agent_key_id
+             WHERE (?1 IS NULL OR keys.name = ?1)",
+            params![agent],
+            |row| row.get(0),
+        )?;
+        u64::try_from(count).map_err(|error| StorageError::Internal(Box::new(error)))
+    }
+}
+
+/// An entry's row before its actor, record, time, and values are checked.
+struct RawEntry {
+    id: i64,
+    batch: i64,
+    at: i64,
+    actor: String,
+    agent: Option<String>,
+    operation: String,
+    key: Option<i64>,
+    category_request: Option<i64>,
+    field: Option<String>,
+    old: Option<String>,
+    new: Option<String>,
+}
+
+impl RawEntry {
+    fn into_entry(self) -> Result<Entry, StorageError> {
+        let internal = |error: &'static str| StorageError::Internal(error.into());
+        let actor = match self.actor.as_str() {
+            "agent" => ActorKind::Agent,
+            "owner" => ActorKind::Owner,
+            "engine" => ActorKind::Engine,
+            _ => return Err(internal("a batch has an unknown actor")),
+        };
+        let record = match (self.key, self.category_request) {
+            (Some(key), None) => Record::Key(KeyId(key)),
+            (None, Some(request)) => Record::CategoryRequest(CategoryRequestId(request)),
+            _ => return Err(internal("a journal entry names no single record")),
+        };
+        let value = |text: Option<String>| {
+            text.map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map_err(|error| StorageError::Internal(Box::new(error)))
+        };
+        Ok(Entry {
+            id: EntryId(self.id),
+            batch: BatchId(self.batch),
+            at: jiff::Timestamp::from_millisecond(self.at)
+                .map_err(|error| StorageError::Internal(Box::new(error)))?,
+            actor,
+            agent: self.agent,
+            operation: self.operation,
+            record,
+            field: self.field,
+            old: value(self.old)?,
+            new: value(self.new)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

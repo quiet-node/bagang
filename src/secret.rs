@@ -4,10 +4,10 @@ use std::fmt;
 
 /// A secret value. Only [`Secret::expose`] gives its text.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Secret(String);
+pub struct Secret(String);
 
 impl Secret {
-    pub(crate) fn new(text: String) -> Self {
+    pub fn new(text: String) -> Self {
         Self(text)
     }
 

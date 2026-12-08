@@ -1,6 +1,6 @@
 //! Runs `bagang key` against `bagang serve`: the owner commands that create, list, and remove keys over the owner socket, the key check on every agent request, and the log line of every refusal (ADR-0005, ADR-0016 decisions 7 to 11).
 
-use crate::common::{Folders, Response, Server, create_key, http, post, stdout};
+use crate::common::{Folders, Response, Server, create_key, http, logs, post, stdout};
 use serde_json::Value;
 
 /// The answer printed by a `bagang` command.
@@ -23,15 +23,6 @@ fn assert_refused(response: &Response, status: u16, code: &str) {
         response.body.contains(&format!(r#""code":"{code}""#)),
         "{response:?}"
     );
-}
-
-/// Every log file of the data folder, joined.
-fn logs(folders: &Folders) -> String {
-    let mut text = String::new();
-    for entry in std::fs::read_dir(folders.data.join("logs")).unwrap() {
-        text.push_str(&std::fs::read_to_string(entry.unwrap().path()).unwrap());
-    }
-    text
 }
 
 #[test]

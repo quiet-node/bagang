@@ -1,4 +1,4 @@
--- Step 1: the first schema, the tables of ADR-0023 decisions 8 to 10. It may change until v0.0.1 is tagged; after the tag, every change is a new step.
+-- Step 1: the first schema, the tables of ADR-0023 decisions 8 to 11. It may change until v0.0.1 is tagged; after the tag, every change is a new step.
 -- A time is INTEGER milliseconds since the Unix epoch, in UTC (decision 30). Nothing is ever deleted, and no reference cascades (decision 16).
 
 CREATE TABLE keys (
@@ -26,6 +26,7 @@ CREATE TABLE journal_entries (
     id INTEGER PRIMARY KEY,
     batch_id INTEGER NOT NULL REFERENCES batches (id),
     key_id INTEGER REFERENCES keys (id),
+    category_request_id INTEGER REFERENCES category_requests (id),
     field TEXT,
     old_value TEXT CHECK (old_value IS NULL OR json_valid(old_value)),
     new_value TEXT CHECK (new_value IS NULL OR json_valid(new_value))
@@ -36,7 +37,7 @@ CREATE INDEX journal_entries_by_batch ON journal_entries (batch_id);
 -- A trigger, not a CHECK, so that a later step adds the column of a new kind of record and replaces this trigger without rebuilding the table.
 CREATE TRIGGER journal_entries_name_one_record
 BEFORE INSERT ON journal_entries
-WHEN (NEW.key_id IS NOT NULL) <> 1
+WHEN (NEW.key_id IS NOT NULL) + (NEW.category_request_id IS NOT NULL) <> 1
 BEGIN
     SELECT RAISE(ABORT, 'a journal entry names exactly one record');
 END;
@@ -91,4 +92,39 @@ WHEN NEW.id IS NOT OLD.id
     OR NEW.removed_at IS NULL
 BEGIN
     SELECT RAISE(ABORT, 'a key changes only when it is removed, once');
+END;
+
+-- A category request (ADR-0023 decision 11, ADR-0009). Its time is the time of the batch that made it. A create request names the category and its kind; the other changes arrive with their own columns in #18.
+CREATE TABLE category_requests (
+    id INTEGER PRIMARY KEY,
+    change TEXT NOT NULL CHECK (change IN ('create')),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 40),
+    kind TEXT NOT NULL CHECK (kind IN ('spending', 'income', 'transfer')),
+    key_id INTEGER NOT NULL REFERENCES keys (id),
+    state TEXT NOT NULL CHECK (state IN ('waiting', 'approved', 'declined', 'lapsed')),
+    created_batch_id INTEGER NOT NULL REFERENCES batches (id),
+    answered_by TEXT CHECK (answered_by IN ('client', 'owner_command')),
+    applied_batch_id INTEGER REFERENCES batches (id),
+    CHECK ((state IN ('approved', 'declined')) = (answered_by IS NOT NULL)),
+    CHECK (applied_batch_id IS NULL OR state = 'approved')
+) STRICT;
+
+CREATE TRIGGER category_requests_are_never_deleted
+BEFORE DELETE ON category_requests
+BEGIN
+    SELECT RAISE(ABORT, 'category requests are never deleted');
+END;
+
+-- A request keeps what was asked, by whom, and when. Only a waiting request is answered or lapses, once.
+CREATE TRIGGER category_requests_keep_their_facts
+BEFORE UPDATE ON category_requests
+WHEN NEW.id IS NOT OLD.id
+    OR NEW.change IS NOT OLD.change
+    OR NEW.name IS NOT OLD.name
+    OR NEW.kind IS NOT OLD.kind
+    OR NEW.key_id IS NOT OLD.key_id
+    OR NEW.created_batch_id IS NOT OLD.created_batch_id
+    OR OLD.state <> 'waiting'
+BEGIN
+    SELECT RAISE(ABORT, 'a category request keeps its facts, and only a waiting request is answered or lapses, once');
 END;

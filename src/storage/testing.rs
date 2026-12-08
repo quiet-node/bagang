@@ -51,3 +51,16 @@ pub(crate) fn key_hashes(path: &Path) -> Vec<Vec<u8>> {
         .collect::<Result<_, _>>()
         .unwrap()
 }
+
+/// Every category request's identifier and state, in the order made.
+pub(crate) fn category_requests(path: &Path) -> Vec<(i64, String)> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT id, state FROM category_requests ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
