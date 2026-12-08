@@ -448,3 +448,51 @@ async fn restoring_the_same_backup_twice_leaves_the_same_keys() {
     };
     assert_eq!(state(&once), state(&twice));
 }
+
+#[tokio::test]
+async fn the_oldest_backup_made_by_a_restore_can_itself_be_restored() {
+    let setup = Setup::new().await;
+    for minute in 1..=3 {
+        setup
+            .database
+            .restore(&setup.backup, &setup.backups(), at(minute))
+            .await
+            .unwrap();
+    }
+    let made: Vec<String> = names(&setup.backups());
+    assert_eq!(made.len(), 3, "{made:?}");
+    let oldest = setup.backups().join(&made[0]);
+    setup
+        .database
+        .restore(&oldest, &setup.backups(), at(4))
+        .await
+        .unwrap();
+    assert_eq!(names(&setup.backups()).len(), 3);
+    let active: Vec<String> = keys(&setup.database)
+        .await
+        .into_iter()
+        .filter(|key| key.removed_at.is_none())
+        .map(|key| key.name)
+        .collect();
+    assert_eq!(active, ["first"]);
+}
+
+#[tokio::test]
+async fn a_restore_that_fails_removes_no_backup_made_before_an_earlier_restore() {
+    let setup = Setup::new().await;
+    for minute in 1..=3 {
+        setup
+            .database
+            .restore(&setup.backup, &setup.backups(), at(minute))
+            .await
+            .unwrap();
+    }
+    let before = names(&setup.backups());
+    let odd = setup.dir.path().join("odd.db");
+    let conn = Connection::open(&odd).unwrap();
+    conn.execute_batch("CREATE TABLE t (x INTEGER); PRAGMA user_version = 1;")
+        .unwrap();
+    drop(conn);
+    setup.restore(&odd).await.unwrap_err();
+    assert_eq!(names(&setup.backups()), before);
+}

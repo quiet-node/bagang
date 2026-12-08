@@ -1,6 +1,6 @@
 //! Restore (ADR-0017 decision 15, ADR-0007 decision 10): replace the database with a checked backup made by the engine, safely.
 //!
-//! The steps, in order: check the backup; stop every connection thread after the jobs already queued, so no change reported as saved is lost; back up the current database; copy the backup to a temporary file in the data folder, upgrade it, and carry forward what a restore must never undo (removed keys, used key names, batch identifiers); remove the old write-ahead files; rename the temporary file over the database and sync the folder; open the write connection before the readers. Jobs submitted meanwhile wait in the queues and run on the restored database.
+//! The steps, in order: check the backup; stop every connection thread after the jobs already queued, so no change reported as saved is lost; copy the backup to a temporary file in the data folder, upgrade it, and carry forward what a restore must never undo (removed keys, used key names, batch identifiers); back up the current database; remove the old write-ahead files; rename the temporary file over the database and sync the folder; open the write connection before the readers. Jobs submitted meanwhile wait in the queues and run on the restored database.
 
 use super::backup::{BackupError, Kind, Temporary, passes_quick_check, safety_backup, sync_folder};
 use super::connection::{self, Role};
@@ -99,7 +99,7 @@ impl Database {
         replaced.map(|before_restore| Restored { before_restore })
     }
 
-    /// Backs up the current database, prepares the restored file beside it, and puts it in place. Until the rename, a failure leaves the current database as it was.
+    /// Prepares the restored file beside the database, backs up the current database, and puts the restored file in place. Until the rename, a failure leaves the current database as it was, and a failure before the backup removes no earlier backup.
     fn replace_with(
         &self,
         backup: &Path,
@@ -110,7 +110,6 @@ impl Database {
             .path
             .parent()
             .ok_or_else(|| StorageError::Internal("the database file has no folder".into()))?;
-        let before_restore = safety_backup(&self.path, backups, data, Kind::BeforeRestore, now)?;
         let carried = carried(&self.path)?;
         let prepared = Temporary::create(&self.path).map_err(internal)?;
         let mut from = fs::File::open(backup).map_err(internal)?;
@@ -125,6 +124,8 @@ impl Database {
         fs::File::open(&prepared.0)
             .and_then(|file| file.sync_all())
             .map_err(internal)?;
+        // Last before the rename: the backup's own prune may remove the oldest earlier backup, which can be the file just restored, already copied.
+        let before_restore = safety_backup(&self.path, backups, data, Kind::BeforeRestore, now)?;
         replace(&self.path, &prepared.0)?;
         Ok(before_restore)
     }
