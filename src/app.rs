@@ -39,6 +39,11 @@ pub enum Command {
     Key(KeyCommand),
     /// Back up the database into the backups folder now. An owner command. The file holds your full transaction history and the bank tokens: keep it in encrypted storage.
     Backup,
+    /// Replace the database with a backup the engine made. An owner command. It cannot be undone: the database as it is now is backed up first, and the command lists every key that is active afterward.
+    Restore {
+        /// The backup file.
+        file: PathBuf,
+    },
 }
 
 /// The owner commands for agent keys (ADR-0005 decision 4).
@@ -89,6 +94,7 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
         Command::Status => client_runtime()?.block_on(client::status(&settings)),
         Command::Key(command) => client_runtime()?.block_on(client::key(&settings, command)),
         Command::Backup => client_runtime()?.block_on(client::backup(&settings)),
+        Command::Restore { file } => client_runtime()?.block_on(client::restore(&settings, &file)),
     }
 }
 

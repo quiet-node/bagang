@@ -104,6 +104,24 @@ pub(crate) async fn status(
     upgrade: Option<&SafetyBackup>,
 ) -> Result<Status, OpError> {
     owner_only(&caller)?;
+    let before_upgrade = upgrade.map(|upgrade| BeforeChange {
+        file: upgrade.file.clone(),
+        in_data_folder: upgrade.in_data_folder,
+    });
+    if let Some(newer) = database.newer() {
+        return Ok(Status {
+            version: VERSION,
+            database_newer: Some(NewerReport {
+                found: newer.found,
+                known: newer.known,
+                message: newer.to_string(),
+            }),
+            backups: Backups {
+                before_upgrade,
+                ..Backups::default()
+            },
+        });
+    }
     let record = database
         .read(|reader| reader.job(Job::Backup))
         .await
@@ -121,10 +139,7 @@ pub(crate) async fn status(
         backups: Backups {
             last_backup_at,
             last_failure,
-            before_upgrade: upgrade.map(|upgrade| BeforeChange {
-                file: upgrade.file.clone(),
-                in_data_folder: upgrade.in_data_folder,
-            }),
+            before_upgrade,
         },
     })
 }

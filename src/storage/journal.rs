@@ -13,7 +13,6 @@ pub(crate) enum Actor {
     #[cfg_attr(not(test), expect(dead_code, reason = "called from #13"))]
     Agent(KeyId),
     Owner,
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
     Engine,
 }
 
@@ -22,6 +21,8 @@ pub(crate) enum Actor {
 pub(crate) enum Operation {
     CreateKey,
     RemoveKey,
+    /// The engine's batch in a restore, which carries forward the keys a restore must never make active again (ADR-0017 decision 15).
+    Restore,
 }
 
 impl Operation {
@@ -30,6 +31,7 @@ impl Operation {
         match self {
             Self::CreateKey => "create_key",
             Self::RemoveKey => "remove_key",
+            Self::Restore => "restore",
         }
     }
 }

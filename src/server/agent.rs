@@ -4,7 +4,7 @@
 //!
 //! Inside it, every request, the fallback's included, carries a key that is checked before anything else runs (ADR-0005 decision 1). Outside both, every refused request is written to the log with the agent's key name, when known, and the reason, and never the key (ADR-0003 decisions 6 and 7).
 
-use super::{Refused, answer};
+use super::{Refused, answer, refuse_while_newer};
 use crate::ops::{self, Caller, OpError};
 use crate::secret::Secret;
 use crate::storage::Database;
@@ -21,7 +21,11 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>) -> Router {
     let host: Arc<str> = address.to_string().into();
     Router::new()
         .fallback(unknown)
-        .layer(middleware::from_fn_with_state(database, authenticate))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&database),
+            authenticate,
+        ))
+        .layer(middleware::from_fn_with_state(database, refuse_while_newer))
         .layer(middleware::from_fn_with_state(host, guard))
         .layer(middleware::from_fn(log_refusal))
 }

@@ -1,7 +1,7 @@
 //! The owner's restore command (ADR-0025 decisions 3 and 20, ADR-0017 decision 15, ADR-0007 decision 10).
 
 use super::keys::KeyEntry;
-use super::{BeforeChange, Caller, OpError};
+use super::{BeforeChange, Caller, OpError, gone, owner_only};
 use crate::storage::Database;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +34,18 @@ pub(crate) async fn restore(
     backups: &Path,
     now: jiff::Timestamp,
 ) -> Result<RestoreDone, OpError> {
-    let _ = (database, caller, request, backups, now);
-    todo!()
+    owner_only(&caller)?;
+    let restored = database.restore(&request.file, backups, now).await?;
+    let keys = database
+        .read(|reader| reader.active_keys())
+        .await
+        .map_err(gone)??;
+    Ok(RestoreDone {
+        before_restore: BeforeChange {
+            file: restored.before_restore.file,
+            in_data_folder: restored.before_restore.in_data_folder,
+        },
+        active_keys: keys.into_iter().map(KeyEntry::from).collect(),
+        notice: NOTICE,
+    })
 }

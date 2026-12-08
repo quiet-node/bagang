@@ -2,11 +2,13 @@
 
 use crate::app::{KeyCommand, Kind};
 use crate::ops::{
-    BackupRequest, CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, StatusRequest, VERSION,
+    BackupRequest, CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, RestoreRequest,
+    StatusRequest, VERSION,
 };
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
 use crate::storage::{KeyId, KeyKind};
+use std::path::Path;
 use std::process::ExitCode;
 
 /// The exit code for an answer that is an engine error.
@@ -23,6 +25,12 @@ pub(crate) async fn status(settings: &Settings) -> anyhow::Result<ExitCode> {
 /// Runs `bagang backup`, an owner command, as [`status`] does.
 pub(crate) async fn backup(settings: &Settings) -> anyhow::Result<ExitCode> {
     owner_command(settings, "backup", &BackupRequest {}).await
+}
+
+/// Runs `bagang restore`, an owner command, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
+pub(crate) async fn restore(settings: &Settings, file: &Path) -> anyhow::Result<ExitCode> {
+    let file = std::path::absolute(file)?;
+    owner_command(settings, "restore", &RestoreRequest { file }).await
 }
 
 /// Runs `bagang key create`, `list`, or `remove`, owner commands, as [`status`] does.

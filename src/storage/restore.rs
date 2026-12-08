@@ -2,11 +2,17 @@
 //!
 //! The steps, in order: check the backup; stop every connection thread after the jobs already queued, so no change reported as saved is lost; back up the current database; copy the backup to a temporary file in the data folder, upgrade it, and carry forward what a restore must never undo (removed keys, used key names, batch identifiers); remove the old write-ahead files; rename the temporary file over the database and sync the folder; open the write connection before the readers. Jobs submitted meanwhile wait in the queues and run on the restored database.
 
-use super::backup::BackupError;
-use super::{Database, NewerDatabase, SafetyBackup, StorageError};
+use super::backup::{BackupError, Kind, Temporary, passes_quick_check, safety_backup, sync_folder};
+use super::connection::{self, Role};
+use super::journal::{self, Actor, Mode, NewBatch, Operation};
+use super::keys::CarriedKey;
+use super::{Database, NewerDatabase, SCHEMA_VERSION, SafetyBackup, StorageError, upgrade, worker};
 use jiff::Timestamp;
-use std::path::Path;
-use std::sync::Arc;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
 
 /// Why a restore was refused or failed. The message names a file, never a secret.
 #[derive(Debug, thiserror::Error)]
@@ -39,13 +45,18 @@ pub(crate) struct Restored {
 impl Database {
     /// A database newer than this engine knows, left as it was, with no connection open: it waits for a restore (ADR-0017 decision 10). Every job submitted to it is dropped, so its caller sees the reply channel close.
     pub(crate) fn waiting_for_restore(path: &Path, newer: NewerDatabase) -> Self {
-        let _ = (path, newer);
-        todo!()
+        Self {
+            readers: worker::Worker::closed("bagang-reader"),
+            writer: worker::Worker::closed("bagang-writer"),
+            path: path.to_path_buf(),
+            maintenance: tokio::sync::Mutex::new(()),
+            newer: std::sync::Mutex::new(Some(newer)),
+        }
     }
 
     /// The newer database this one waits to replace, if it is one.
     pub(crate) fn newer(&self) -> Option<NewerDatabase> {
-        todo!()
+        *self.newer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Restores the backup at `backup`, made by this engine. The backup of the current database goes to `backups`, or to the data folder when `backups` cannot be reached. One restore or backup runs at a time. A restore cannot be undone.
@@ -55,15 +66,204 @@ impl Database {
         backups: &Path,
         now: Timestamp,
     ) -> Result<Restored, RestoreError> {
-        let _ = (backup, backups, now);
-        todo!()
+        let _one_at_a_time = self.maintenance.lock().await;
+        let database = Arc::clone(self);
+        let (backup, backups) = (backup.to_path_buf(), backups.to_path_buf());
+        tokio::task::spawn_blocking(move || database.restore_now(&backup, &backups, now))
+            .await
+            .map_err(|error| StorageError::Internal(Box::new(error)))?
     }
+
+    /// The restore's steps, on a thread that may block.
+    fn restore_now(
+        &self,
+        backup: &Path,
+        backups: &Path,
+        now: Timestamp,
+    ) -> Result<Restored, RestoreError> {
+        check_backup(backup)?;
+        let was_ready = self.newer().is_none();
+        if was_ready {
+            self.writer.stop()?;
+            self.readers.stop()?;
+        }
+        let replaced = self.replace_with(backup, backups, now);
+        if replaced.is_ok() || was_ready {
+            // After a failure the database is the one it was, and serves again; after a success it is the restored one.
+            self.reopen()?;
+        }
+        replaced.map(|before_restore| Restored { before_restore })
+    }
+
+    /// Backs up the current database, prepares the restored file beside it, and puts it in place. Until the rename, a failure leaves the current database as it was.
+    fn replace_with(
+        &self,
+        backup: &Path,
+        backups: &Path,
+        now: Timestamp,
+    ) -> Result<SafetyBackup, RestoreError> {
+        let data = self
+            .path
+            .parent()
+            .ok_or_else(|| StorageError::Internal("the database file has no folder".into()))?;
+        let before_restore = safety_backup(&self.path, backups, data, Kind::BeforeRestore, now)?;
+        let carried = carried(&self.path)?;
+        let prepared = Temporary::create(&self.path).map_err(internal)?;
+        let mut from = fs::File::open(backup).map_err(internal)?;
+        let mut into = fs::OpenOptions::new()
+            .write(true)
+            .open(&prepared.0)
+            .map_err(internal)?;
+        std::io::copy(&mut from, &mut into).map_err(internal)?;
+        into.sync_all().map_err(internal)?;
+        drop(into);
+        prepare(&prepared.0, &carried, now)?;
+        fs::File::open(&prepared.0)
+            .and_then(|file| file.sync_all())
+            .map_err(internal)?;
+        replace(&self.path, &prepared.0)?;
+        Ok(before_restore)
+    }
+
+    /// Opens the write connection, then the readers, on the database file, and serves again.
+    fn reopen(&self) -> Result<(), StorageError> {
+        let (writer, readers) = super::connect(&self.path)?.map_err(|newer| {
+            StorageError::Internal(format!("the restored database is newer: {newer}").into())
+        })?;
+        self.writer.resume(vec![writer])?;
+        self.readers.resume(readers)?;
+        *self.newer.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        Ok(())
+    }
+}
+
+/// Refuses a file that is not a backup this engine made: one named by a relative path, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by a newer engine, and one that fails its check.
+fn check_backup(file: &Path) -> Result<(), RestoreError> {
+    let refuse = |reason| RestoreError::NotABackup {
+        file: file.to_path_buf(),
+        reason,
+    };
+    if !file.is_absolute() {
+        return Err(refuse("name it by its full path"));
+    }
+    let conn = Connection::open_with_flags(
+        file,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| refuse("it cannot be read"))?;
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(|_| refuse("it is not a database"))?;
+    if mode == "wal" {
+        return Err(refuse("it is a live database, not a backup"));
+    }
+    let found = upgrade::user_version(&conn).map_err(|_| refuse("it is not a database"))?;
+    if found == 0 {
+        return Err(refuse("it holds no schema of this engine"));
+    }
+    if found > SCHEMA_VERSION {
+        return Err(RestoreError::Newer {
+            found,
+            known: SCHEMA_VERSION,
+        });
+    }
+    if !passes_quick_check(&conn).map_err(|_| refuse("it failed its check"))? {
+        return Err(refuse("it failed its check"));
+    }
+    Ok(())
+}
+
+/// What the database being replaced holds that a restore carries forward.
+struct Carried {
+    keys: Vec<CarriedKey>,
+    /// The highest batch identifier it ever gave.
+    last_batch: i64,
+}
+
+/// Reads the keys and the highest batch identifier of the database at `path`, on a read-only connection.
+fn carried(path: &Path) -> Result<Carried, StorageError> {
+    let conn = connection::open(path, Role::Reader)?;
+    let mut statement =
+        conn.prepare("SELECT id, name, kind, hash, removed_at FROM keys ORDER BY id")?;
+    let keys = statement
+        .query_map([], |row| {
+            Ok(CarriedKey {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                hash: row.get(3)?,
+                removed_at: row.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let last_batch = conn.query_row(
+        "SELECT max(
+             coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'batches'), 0),
+             coalesce((SELECT max(id) FROM batches), 0))",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(Carried { keys, last_batch })
+}
+
+/// Upgrades the restored copy at `file` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it.
+fn prepare(file: &Path, carried: &Carried, now: Timestamp) -> Result<(), StorageError> {
+    let mut conn = connection::open(file, Role::Writer)?;
+    if let upgrade::Outcome::Newer(newer) = upgrade::run(&mut conn, upgrade::STEPS)? {
+        return Err(StorageError::Internal(
+            format!("the backup is newer: {newer}").into(),
+        ));
+    }
+    // A batch identifier is never given twice (ADR-0003 decision 4, readiness finding S3).
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'batches' AND seq < ?1",
+        params![carried.last_batch],
+    )?;
+    tx.execute(
+        "INSERT INTO sqlite_sequence (name, seq) SELECT 'batches', ?1
+         WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'batches')",
+        params![carried.last_batch],
+    )?;
+    tx.commit()?;
+    let batch = NewBatch {
+        actor: Actor::Engine,
+        operation: Operation::Restore,
+        now,
+    };
+    journal::write_batch(&mut conn, &batch, Mode::Save, |journal| {
+        carried
+            .keys
+            .iter()
+            .try_for_each(|key| journal.carry_key(key))
+    })?;
+    conn.pragma_update(None, "journal_mode", "DELETE")?;
+    Ok(())
 }
 
 /// Puts the prepared file `prepared` in place of the database at `database`: removes the database's write-ahead files first, so the new file is never paired with them, renames, and syncs the folder.
 pub(super) fn replace(database: &Path, prepared: &Path) -> Result<(), StorageError> {
-    let _ = (database, prepared);
-    todo!()
+    for suffix in ["-wal", "-shm"] {
+        let mut name = database.as_os_str().to_owned();
+        name.push(suffix);
+        match fs::remove_file(PathBuf::from(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(StorageError::Internal(Box::new(error))),
+        }
+    }
+    fs::rename(prepared, database).map_err(|error| StorageError::Internal(Box::new(error)))?;
+    let folder = database
+        .parent()
+        .ok_or_else(|| StorageError::Internal("the database file has no folder".into()))?;
+    sync_folder(folder).map_err(|error| match error {
+        BackupError::Storage(error) => error,
+        other => StorageError::Internal(Box::new(other)),
+    })
+}
+
+fn internal(error: std::io::Error) -> RestoreError {
+    RestoreError::Storage(StorageError::Internal(Box::new(error)))
 }
 
 #[cfg(test)]
