@@ -14,10 +14,7 @@ pub(super) const ACCESS_TOKEN: &str = "sentinel-access-token";
 
 /// Reads a response file of `tests/fixtures/plaid/`.
 pub(super) fn fixture(name: &str) -> String {
-    let path = format!(
-        "{}/tests/fixtures/plaid/{name}",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = format!("{}/tests/fixtures/plaid/{name}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
 }
 
@@ -195,7 +192,10 @@ pub(super) fn assert_no_secret(printed: &str) {
 #[test]
 fn each_environment_calls_its_own_host() {
     assert_eq!(Environment::Sandbox.host(), "https://sandbox.plaid.com");
-    assert_eq!(Environment::Production.host(), "https://production.plaid.com");
+    assert_eq!(
+        Environment::Production.host(),
+        "https://production.plaid.com"
+    );
 }
 
 #[tokio::test]
@@ -253,7 +253,11 @@ async fn a_login_error_asks_for_a_repair() {
 
 #[tokio::test]
 async fn an_unknown_connection_is_reported_as_gone() {
-    let fake = serve(vec![Reply::status(400, fixture("error_item_not_found.json"))]).await;
+    let fake = serve(vec![Reply::status(
+        400,
+        fixture("error_item_not_found.json"),
+    )])
+    .await;
     let error = fake.client().remove(&access_token()).await.unwrap_err();
     assert!(matches!(error, PlaidError::ConnectionGone), "{error:?}");
 }
@@ -303,7 +307,9 @@ async fn an_error_with_no_readable_code_is_refused_with_none() {
 async fn a_success_that_cannot_be_read_prints_none_of_it() {
     let fake = serve(vec![
         Reply::ok("not json sentinel-access-token"),
-        Reply::ok(r#"{"access_token": ["sentinel-access-token"], "item_id": "sentinel-plaid-secret"}"#),
+        Reply::ok(
+            r#"{"access_token": ["sentinel-access-token"], "item_id": "sentinel-plaid-secret"}"#,
+        ),
     ])
     .await;
     let client = fake.client();
@@ -337,7 +343,11 @@ async fn a_host_that_cannot_be_reached_is_a_transport_error() {
 #[tokio::test]
 async fn a_redirect_is_never_followed() {
     let elsewhere = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
-    let fake = serve(vec![Reply::redirect(format!("{}/item/remove", elsewhere.base))]).await;
+    let fake = serve(vec![Reply::redirect(format!(
+        "{}/item/remove",
+        elsewhere.base
+    ))])
+    .await;
     let error = fake.client().remove(&access_token()).await.unwrap_err();
     assert!(
         matches!(error, PlaidError::Refused { status: 302, .. }),
@@ -349,7 +359,10 @@ async fn a_redirect_is_never_followed() {
 #[test]
 fn a_code_is_kept_only_when_it_looks_like_a_plaid_code() {
     for code in ["ITEM_LOGIN_REQUIRED", "INTERNAL_SERVER_ERROR", "A1"] {
-        assert_eq!(PlaidCode::parse(code).map(|c| c.to_string()), Some(code.to_owned()));
+        assert_eq!(
+            PlaidCode::parse(code).map(|c| c.to_string()),
+            Some(code.to_owned())
+        );
     }
     for code in [
         "",

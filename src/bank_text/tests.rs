@@ -10,5 +10,8 @@ fn debug_never_prints_the_text() {
 #[test]
 fn keeps_the_text_exactly_as_received() {
     let received = "  CAF\u{c9} \u{200b}#12\t";
-    assert_eq!(BankText::new(String::from(received)).as_received(), received);
+    assert_eq!(
+        BankText::new(String::from(received)).as_received(),
+        received
+    );
 }

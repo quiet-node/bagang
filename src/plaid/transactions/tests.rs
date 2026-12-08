@@ -24,6 +24,18 @@ fn read_amount(amount: &str) -> Result<Cents, Skipped> {
     }
 }
 
+/// The fields of a transaction the engine uses, in order.
+type Row<'a> = (
+    &'a str,
+    &'a str,
+    i64,
+    jiff::civil::Date,
+    Option<jiff::civil::Date>,
+    bool,
+    Option<&'a str>,
+    &'a str,
+);
+
 /// Writes a count of cents as decimal text with two decimal places, in integer steps only.
 fn two_places(count: i64) -> String {
     let magnitude = count.unsigned_abs();
@@ -34,7 +46,7 @@ fn two_places(count: i64) -> String {
 #[test]
 fn a_page_is_read_with_amounts_exact_and_the_sign_as_plaid_sends_it() {
     let page = read_page(fixture("transactions_sync_page_1.json").as_bytes()).unwrap();
-    let added: Vec<(&str, &str, i64, _, _, bool, Option<&str>, &str)> = page
+    let added: Vec<Row<'_>> = page
         .added
         .iter()
         .map(|t| {
@@ -180,7 +192,10 @@ fn a_page_without_its_bookmark_or_removals_cannot_be_read() {
         let mut body: serde_json::Value = serde_json::from_str(&page).unwrap();
         body.as_object_mut().unwrap().remove(field);
         let error = read_page(body.to_string().as_bytes()).unwrap_err();
-        assert!(matches!(error, PlaidError::Unreadable), "{field}: {error:?}");
+        assert!(
+            matches!(error, PlaidError::Unreadable),
+            "{field}: {error:?}"
+        );
     }
 }
 
@@ -195,7 +210,11 @@ fn the_history_is_complete_only_when_plaid_says_so() {
         ("null", History::Loading),
     ] {
         let body = page_with("1", r#""USD""#).replace("\"HISTORICAL_UPDATE_COMPLETE\"", status);
-        assert_eq!(read_page(body.as_bytes()).unwrap().history, history, "{status}");
+        assert_eq!(
+            read_page(body.as_bytes()).unwrap().history,
+            history,
+            "{status}"
+        );
     }
 }
 
@@ -225,7 +244,12 @@ async fn every_page_of_an_update_is_fetched_and_held_together() {
         .collect();
     assert_eq!(
         added,
-        ["transaction-1", "transaction-2", "transaction-3", "transaction-5"]
+        [
+            "transaction-1",
+            "transaction-2",
+            "transaction-3",
+            "transaction-5"
+        ]
     );
     assert_eq!(changes.modified.len(), 1);
     assert_eq!(changes.removed.len(), 1);
@@ -253,7 +277,11 @@ async fn every_page_of_an_update_is_fetched_and_held_together() {
             ),
         ]
     );
-    assert!(requests.iter().all(|r| r.body["access_token"] == ACCESS_TOKEN));
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.body["access_token"] == ACCESS_TOKEN)
+    );
 }
 
 #[tokio::test]

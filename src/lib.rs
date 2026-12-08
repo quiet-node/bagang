@@ -1,8 +1,11 @@
 //! Bagang: a budgeting engine built for AI agents.
 
 pub mod app;
+mod bank_text;
 mod money;
 mod ops;
+mod plaid;
+mod secret;
 mod settings;
 mod storage;
 

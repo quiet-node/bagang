@@ -11,7 +11,10 @@ async fn accounts_carry_the_institution_and_the_last_digits_as_plaid_reports_the
         accounts.institution_id.as_deref(),
         Some("institution-placeholder-1")
     );
-    assert_eq!(accounts.institution_name.as_deref(), Some("Placeholder Bank"));
+    assert_eq!(
+        accounts.institution_name.as_deref(),
+        Some("Placeholder Bank")
+    );
     let found: Vec<(&str, &str, Option<&str>)> = accounts
         .accounts
         .iter()
@@ -51,7 +54,11 @@ async fn accounts_with_no_institution_are_read() {
 
 async fn state_of(name: &str) -> ConnectionState {
     let fake = serve(vec![Reply::ok(fixture(name))]).await;
-    let state = fake.client().connection_state(&access_token()).await.unwrap();
+    let state = fake
+        .client()
+        .connection_state(&access_token())
+        .await
+        .unwrap();
     let requests = fake.requests();
     assert_eq!(requests[0].path, "/item/get");
     assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
@@ -60,7 +67,10 @@ async fn state_of(name: &str) -> ConnectionState {
 
 #[tokio::test]
 async fn the_state_of_a_connection_is_read() {
-    assert_eq!(state_of("item_get_healthy.json").await, ConnectionState::Healthy);
+    assert_eq!(
+        state_of("item_get_healthy.json").await,
+        ConnectionState::Healthy
+    );
     assert_eq!(
         state_of("item_get_login_required.json").await,
         ConnectionState::NeedsRepair

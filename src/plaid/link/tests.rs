@@ -67,7 +67,10 @@ async fn a_session_with_no_hosted_address_cannot_be_read() {
         .create_session(SessionKind::Connect)
         .await
         .unwrap_err();
-    assert!(matches!(error, crate::plaid::PlaidError::Unreadable), "{error:?}");
+    assert!(
+        matches!(error, crate::plaid::PlaidError::Unreadable),
+        "{error:?}"
+    );
     assert_no_secret(&everything_printed(&error));
 }
 
@@ -97,7 +100,10 @@ async fn a_session_not_started_or_not_finished_is_waiting() {
 #[tokio::test]
 async fn a_finished_connect_session_gives_its_public_token() {
     for (name, token) in [
-        ("link_token_get_connected.json", "public-token-placeholder-1"),
+        (
+            "link_token_get_connected.json",
+            "public-token-placeholder-1",
+        ),
         ("link_token_get_legacy.json", "public-token-placeholder-2"),
     ] {
         let result = result_of(name).await;
@@ -144,7 +150,12 @@ async fn a_success_in_any_session_wins_over_an_exit_in_another() {
         .await
         .unwrap();
     assert!(
-        matches!(result, SessionResult::Finished { public_token: Some(_) }),
+        matches!(
+            result,
+            SessionResult::Finished {
+                public_token: Some(_)
+            }
+        ),
         "{result:?}"
     );
 }
@@ -157,10 +168,16 @@ async fn the_exchange_gives_the_access_token_and_the_connection() {
         .exchange(&Secret::new("public-token-placeholder-1".to_owned()))
         .await
         .unwrap();
-    assert_eq!(connection.access_token.expose(), "access-token-placeholder-1");
+    assert_eq!(
+        connection.access_token.expose(),
+        "access-token-placeholder-1"
+    );
     assert_eq!(connection.item_id, "item-placeholder-1");
     assert!(!format!("{connection:?}").contains("access-token-placeholder"));
     let requests = fake.requests();
     assert_eq!(requests[0].path, "/item/public_token/exchange");
-    assert_eq!(requests[0].body["public_token"], "public-token-placeholder-1");
+    assert_eq!(
+        requests[0].body["public_token"],
+        "public-token-placeholder-1"
+    );
 }
