@@ -18,4 +18,4 @@ Every stored database holds the same test data, made with the released program a
 
 Then stop the engine with SIGTERM, so it closes the database and leaves no `-wal` file, and copy `bagang.db` to `tests/upgrades/v<version>.sqlite3`. The keys are stored only as hashes, and the keys printed in steps 1 to 4 are thrown away.
 
-Every stored database holds exactly this data, so one test checks them all. A release that needs more test data changes this list and the test together.
+Every stored database begins with exactly this data, so one test checks them all: the first four keys and the first seven journal entries. A later release that needs more test data adds steps after these, and its own checks to the test, without changing what older databases must hold.

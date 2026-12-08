@@ -61,6 +61,14 @@ fn the_stored_database_of_every_release_upgrades_to_the_current_schema() {
         let server = Server::start(&folders);
         point_at(&folders, &server);
         let engine = status(&folders);
+        assert!(
+            engine.as_object().unwrap().contains_key("database_newer")
+                && engine["backups"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("before_upgrade"),
+            "{engine}"
+        );
         assert_eq!(engine["database_newer"], Value::Null, "{engine}");
         // The engine backs up the database before it upgrades it, and only then.
         assert_eq!(
@@ -83,7 +91,7 @@ fn the_stored_database_of_every_release_upgrades_to_the_current_schema() {
             })
             .collect();
         assert_eq!(
-            names,
+            names[..4],
             [
                 ("sorter-agent", "sorter", true),
                 ("reader-agent", "read_only", false),
@@ -101,6 +109,23 @@ fn the_stored_database_of_every_release_upgrades_to_the_current_schema() {
                 .env("BAGANG_API_KEY", key)
                 .output()
                 .unwrap(),
+        );
+        // The test data wrote 7 journal entries, oldest first: 4 keys created, 2 category requests, and the removal of key 2. The key made above wrote one more.
+        let entries = history["data"]["entries"].as_array().unwrap();
+        let oldest: Vec<&Value> = entries.iter().rev().take(7).map(|e| &e["record"]).collect();
+        assert_eq!(
+            oldest,
+            [
+                &serde_json::json!({"key": 1}),
+                &serde_json::json!({"key": 2}),
+                &serde_json::json!({"key": 3}),
+                &serde_json::json!({"key": 4}),
+                &serde_json::json!({"category_request": 1}),
+                &serde_json::json!({"category_request": 2}),
+                &serde_json::json!({"key": 2}),
+            ],
+            "{}: {history}",
+            original.display()
         );
         let text = history.to_string();
         for name in ["Coffee shops", "Side gigs"] {
