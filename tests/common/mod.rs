@@ -1,0 +1,189 @@
+//! Helpers shared by the tests that run the built `bagang` program.
+
+#![allow(dead_code, reason = "each test file uses its own part of the helpers")]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
+
+/// A home folder and a data folder of their own, with `settings.json` naming `port`.
+pub struct Folders {
+    pub home: tempfile::TempDir,
+    pub data: PathBuf,
+    _data_root: tempfile::TempDir,
+}
+
+impl Folders {
+    /// A data folder that only the owner's account can open, with port 0 in `settings.json`.
+    pub fn new() -> Self {
+        Self::with_port(0)
+    }
+
+    pub fn with_port(port: u16) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
+        fs::write(data.join("settings.json"), format!(r#"{{"port": {port}}}"#)).unwrap();
+        Self {
+            home: tempfile::tempdir().unwrap(),
+            data,
+            _data_root: root,
+        }
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.data.join("owner.sock")
+    }
+
+    /// The `bagang` program with this home folder and data folder, and nothing else from the environment that names them.
+    pub fn command(&self, args: &[&str]) -> Command {
+        command(self.home.path(), Some(&self.data), args)
+    }
+
+    pub fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+}
+
+/// The `bagang` program with only the given home folder and `BAGANG_DATA_DIR`.
+pub fn command(home: &Path, data_dir: Option<&Path>, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bagang"));
+    command
+        .args(args)
+        .env("HOME", home)
+        .env_remove("BAGANG_DATA_DIR")
+        .stdin(Stdio::null());
+    if let Some(dir) = data_dir {
+        command.env("BAGANG_DATA_DIR", dir);
+    }
+    command
+}
+
+pub fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+pub fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// A running `bagang serve`. Dropping it stops the server with SIGTERM and waits for it.
+pub struct Server {
+    child: Option<Child>,
+    _stdout: BufReader<ChildStdout>,
+    /// The address the server reports it bound, such as `127.0.0.1:53211`.
+    pub address: String,
+}
+
+impl Server {
+    /// Starts `bagang serve` and waits for the line that reports the address it bound.
+    pub fn start(folders: &Folders) -> Self {
+        let mut child = folders
+            .command(&["serve"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let Some(address) = line
+            .trim_end()
+            .strip_prefix("listening on ")
+            .and_then(|rest| rest.split_whitespace().next())
+        else {
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "the server did not report its address: {line:?} {}",
+                stderr(&output)
+            );
+        };
+        Self {
+            address: address.to_owned(),
+            child: Some(child),
+            _stdout: stdout,
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.address.rsplit(':').next().unwrap().parse().unwrap()
+    }
+
+    /// Stops the server with SIGTERM, a deliberate stop, and returns how it exited.
+    pub fn stop(mut self) -> ExitStatus {
+        stop(self.child.as_mut().unwrap())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child
+            && child.try_wait().ok().flatten().is_none()
+        {
+            stop(child);
+        }
+    }
+}
+
+fn stop(child: &mut Child) -> ExitStatus {
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    child.wait().unwrap()
+}
+
+/// An HTTP response: its status code, its headers as raw text, and its body.
+#[derive(Debug)]
+pub struct Response {
+    pub status: u16,
+    pub head: String,
+    pub body: String,
+}
+
+/// Sends `request`, raw bytes ending the head with an empty line, and reads the whole response. The request should carry `Connection: close`.
+pub fn exchange(mut stream: impl Read + Write, request: &str) -> Response {
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    Response {
+        status,
+        head: head.to_owned(),
+        body: body.to_owned(),
+    }
+}
+
+/// Sends `request` to the HTTP port at `address`.
+pub fn http(address: &str, request: &str) -> Response {
+    exchange(std::net::TcpStream::connect(address).unwrap(), request)
+}
+
+/// Sends `request` over the owner socket.
+pub fn owner(socket: &Path, request: &str) -> Response {
+    exchange(UnixStream::connect(socket).unwrap(), request)
+}
+
+/// A `POST` with a JSON body of `{}` and the given extra header lines, each ending in `\r\n`.
+pub fn post(path: &str, headers: &str) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\n{headers}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    )
+}
+
+/// The program's own version, which the tool states in `Bagang-Version`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The permission bits of `path`.
+pub fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+pub fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
