@@ -15,20 +15,13 @@ pub(super) enum Role {
 pub(super) fn open(path: &Path, role: Role) -> Result<Connection, StorageError> {
     let conn = match role {
         Role::Writer => Connection::open(path)?,
-        Role::Reader => Connection::open_with_flags(path, read_only())?,
+        Role::Reader => Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?,
     };
     configure(&conn, role)?;
     Ok(conn)
-}
-
-/// Opens `path` read-only with no setup, to read its schema version without writing to it.
-pub(super) fn open_probe(path: &Path) -> Result<Connection, StorageError> {
-    Ok(Connection::open_with_flags(path, read_only())?)
-}
-
-/// Flags for a connection that SQLite opens read-only and that never creates the file.
-fn read_only() -> OpenFlags {
-    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
 }
 
 /// Configures a connection: foreign key checks on, FULL durability, and on macOS both full-flush settings; on the writer also write-ahead mode.

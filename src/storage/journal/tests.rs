@@ -34,10 +34,10 @@ fn count(conn: &Connection, table: &str) -> i64 {
     conn.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
-/// Every key row, written the way a journal entry writes a whole key.
+/// Every key row under its column names, the hash left out as a journal entry leaves it out.
 fn keys_as_json(conn: &Connection) -> BTreeMap<i64, Value> {
     let mut statement = conn
-        .prepare("SELECT id, name, kind, lower(hex(hash)), created_batch_id, removed_at FROM keys")
+        .prepare("SELECT id, name, kind, created_batch_id, removed_at FROM keys")
         .unwrap();
     statement
         .query_map([], |row| {
@@ -46,9 +46,8 @@ fn keys_as_json(conn: &Connection) -> BTreeMap<i64, Value> {
                 json!({
                     "name": row.get::<_, String>(1)?,
                     "kind": row.get::<_, String>(2)?,
-                    "hash": row.get::<_, String>(3)?,
-                    "created_by": row.get::<_, i64>(4)?,
-                    "removed_at": row.get::<_, Option<i64>>(5)?,
+                    "created_batch_id": row.get::<_, i64>(3)?,
+                    "removed_at": row.get::<_, Option<i64>>(4)?,
                 }),
             ))
         })
@@ -137,8 +136,7 @@ fn a_change_and_its_entry_are_written_in_one_batch() {
         json!({
             "name": "agent",
             "kind": "sorter",
-            "hash": "ab".repeat(32),
-            "created_by": batch_id.0,
+            "created_batch_id": batch_id.0,
             "removed_at": null,
         })
     );

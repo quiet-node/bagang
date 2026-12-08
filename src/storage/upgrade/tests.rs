@@ -179,3 +179,62 @@ fn a_newer_database_is_found_inside_the_transaction_and_left_as_it_was() {
     assert!(!table_exists(&conn, "keys"));
     assert_eq!(foreign_keys(&conn), 1);
 }
+
+#[test]
+fn a_later_step_adds_a_kind_of_record_to_the_journal_without_rebuilding_it() {
+    let later = Step {
+        version: SCHEMA_VERSION + 1,
+        sql: "CREATE TABLE things (id INTEGER PRIMARY KEY) STRICT;
+              ALTER TABLE journal_entries ADD COLUMN thing_id INTEGER REFERENCES things (id);
+              DROP TRIGGER journal_entries_name_one_record;
+              CREATE TRIGGER journal_entries_name_one_record
+              BEFORE INSERT ON journal_entries
+              WHEN (NEW.key_id IS NOT NULL) + (NEW.thing_id IS NOT NULL) <> 1
+              BEGIN
+                  SELECT RAISE(ABORT, 'a journal entry names exactly one record');
+              END;",
+    };
+    let (_dir, mut conn) = database();
+    run(&mut conn, STEPS).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (1, 'owner', 'create_key');
+         INSERT INTO keys (name, kind, hash, created_batch_id) VALUES ('agent', 'full', zeroblob(32), 1);
+         INSERT INTO journal_entries (batch_id, key_id, new_value) VALUES (1, 1, '{}');",
+    )
+    .unwrap();
+    let steps: Vec<Step> = STEPS
+        .iter()
+        .map(|step| Step {
+            version: step.version,
+            sql: step.sql,
+        })
+        .chain([later])
+        .collect();
+    assert_eq!(
+        run(&mut conn, &steps).unwrap(),
+        Outcome::Upgraded {
+            from: SCHEMA_VERSION,
+            to: SCHEMA_VERSION + 1
+        }
+    );
+    let kept: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM journal_entries WHERE key_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 1);
+    conn.execute_batch(
+        "INSERT INTO things (id) VALUES (1);
+         INSERT INTO journal_entries (batch_id, thing_id, new_value) VALUES (1, 1, '{}');",
+    )
+    .unwrap();
+    for refused in [
+        "INSERT INTO journal_entries (batch_id, key_id, thing_id, new_value) VALUES (1, 1, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, new_value) VALUES (1, '{}')",
+        "INSERT INTO journal_entries (batch_id, thing_id, new_value) VALUES (1, 2, '{}')",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
+    }
+}

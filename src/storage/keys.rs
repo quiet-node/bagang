@@ -49,7 +49,7 @@ pub(crate) struct Key {
 }
 
 impl Journal<'_> {
-    /// Stores a new key with the SHA-256 `hash` of the key, and journals the whole row. A name that any key holds or held is refused.
+    /// Stores a new key with the SHA-256 `hash` of the key, and journals the new row, every column but the hash. A name that any key holds or held is refused.
     #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
     pub(crate) fn create_key(
         &mut self,
@@ -72,12 +72,11 @@ impl Journal<'_> {
             params![name, kind.name(), hash.as_slice(), self.batch.0],
         )?;
         let key = KeyId(self.tx.last_insert_rowid());
-        let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        // The entry holds the row under its column names, without the hash: history is shown to agents, and the hash is no part of what changed for them.
         let row = json!({
             "name": name,
             "kind": kind.name(),
-            "hash": hex,
-            "created_by": self.batch.0,
+            "created_batch_id": self.batch.0,
             "removed_at": null,
         });
         self.record(Record::Key(key), None, None, Some(&row))?;

@@ -240,9 +240,8 @@ fn inspect_reads_the_version_without_writing() {
     drop(ready(&path));
     assert_eq!(inspect(&path).unwrap(), Schema::Current);
 
-    let newer = database_path(&tempfile::tempdir().unwrap());
-    let newer_dir = newer.parent().unwrap().to_path_buf();
-    fs::create_dir_all(&newer_dir).unwrap();
+    let newer_dir = tempfile::tempdir().unwrap();
+    let newer = database_path(&newer_dir);
     create_newer_database(&newer, SCHEMA_VERSION + 1, true);
     assert_eq!(
         inspect(&newer).unwrap(),

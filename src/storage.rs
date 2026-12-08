@@ -101,7 +101,7 @@ pub(crate) struct Reader<'c> {
 /// Reads the schema version of the database at `path` on a read-only connection, without writing to it. A missing file is version 0.
 pub(crate) fn inspect(path: &Path) -> Result<Schema, StorageError> {
     let found = if path.exists() {
-        upgrade::user_version(&connection::open_probe(path)?)?
+        upgrade::user_version(&connection::open(path, Role::Reader)?)?
     } else {
         0
     };
