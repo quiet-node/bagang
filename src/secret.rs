@@ -1,21 +1,17 @@
-//! The one wrapper for a secret value: a Plaid key, an access token, or an agent key (ADR-0007 decision 6, issue #7).
+//! The one wrapper for secret values: agent keys, Plaid keys, and access tokens (ADR-0007 decision 6). Its `Debug` and `Display` print `[redacted]`, so a secret never reaches a log line or an error message by formatting.
 
 use std::fmt;
 
-/// A secret value. `Debug` and `Display` print `[redacted]`, and it derives nothing that could print or copy the value.
-///
-/// It can be read from JSON, so a token in a response never sits in a plain `String`.
-#[derive(serde::Deserialize)]
-#[serde(transparent)]
+/// A secret value. Only [`Secret::expose`] gives its text.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Secret(String);
 
 impl Secret {
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
-    pub(crate) fn new(value: String) -> Self {
-        Self(value)
+    pub(crate) fn new(text: String) -> Self {
+        Self(text)
     }
 
-    /// Reads the value. Call it only where the value is sent or stored, never to log or format it.
+    /// The secret's text. A caller uses it only where the secret must leave the engine: hashing it, or showing a new key once.
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }

@@ -1,6 +1,6 @@
 //! Sign-in sessions on Plaid's hosted page: create one, read its result, and exchange the result for an access token (ADR-0013 decisions 5 and 6).
 
-use super::{PlaidClient, PlaidError};
+use super::{PlaidClient, PlaidError, read_optional_secret, read_secret};
 use crate::secret::Secret;
 use serde::Serialize;
 use serde::de::IgnoredAny;
@@ -84,8 +84,10 @@ struct TransactionsOptions {
 
 #[derive(serde::Deserialize)]
 struct CreateResponse {
+    #[serde(deserialize_with = "read_secret")]
     link_token: Secret,
     expiration: String,
+    #[serde(default, deserialize_with = "read_optional_secret")]
     hosted_link_url: Option<Secret>,
 }
 
@@ -114,6 +116,7 @@ struct WireResults {
 
 #[derive(serde::Deserialize)]
 struct WireSuccess {
+    #[serde(deserialize_with = "read_secret")]
     public_token: Secret,
 }
 
@@ -135,6 +138,7 @@ struct ExchangeRequest<'a> {
 
 #[derive(serde::Deserialize)]
 struct ExchangeResponse {
+    #[serde(deserialize_with = "read_secret")]
     access_token: Secret,
     item_id: String,
 }

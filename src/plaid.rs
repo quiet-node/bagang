@@ -200,6 +200,19 @@ fn sensitive(key: &Secret) -> Result<HeaderValue, PlaidError> {
     Ok(value)
 }
 
+/// Reads a secret from a JSON string, so a token in a response never sits in a plain `String`.
+fn read_secret<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Secret, D::Error> {
+    <String as serde::Deserialize>::deserialize(deserializer).map(Secret::new)
+}
+
+/// Reads a secret that may be null.
+fn read_optional_secret<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Secret>, D::Error> {
+    <Option<String> as serde::Deserialize>::deserialize(deserializer)
+        .map(|text| text.map(Secret::new))
+}
+
 /// The body of a call that names a connection by its access token only.
 #[derive(Serialize)]
 struct ForConnection<'a> {
