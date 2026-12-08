@@ -1,0 +1,136 @@
+name: Release
+
+# A version tag that the owner pushed starts a release (ADR-0022 decision 5). The tag ruleset limits who creates a tag (ADR-0021 decision 16); this workflow still refuses a tag whose commit is not on the default branch, in any case (ADR-0022 decision 10).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# A release is never cancelled or replaced by another run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Every later job needs this one, so nothing is built or published for a refused tag.
+  guard:
+    name: tag on the default branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Refuse a tag whose commit is not on the default branch
+        env:
+          SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git fetch --no-tags origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          commit="$(git rev-parse "$SHA^{commit}")"
+          if git merge-base --is-ancestor "$commit" "refs/remotes/origin/$DEFAULT_BRANCH"; then
+            echo "The commit $commit is on $DEFAULT_BRANCH."
+          else
+            echo "::error::The tag's commit $commit is not on the default branch $DEFAULT_BRANCH, so it is not released (ADR-0022 decision 10)."
+            exit 1
+          fi
+      - name: Refuse a tag that does not name the version in Cargo.toml
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [ "$TAG" = "v$version" ]; then
+            echo "The tag $TAG names the version $version."
+          else
+            echo "::error::The tag $TAG does not name the version $version in Cargo.toml, so it is not released."
+            exit 1
+          fi
+
+  # Each target is built natively on its own runner, so no cross toolchain is needed for the built-in SQLite. The Linux programs are built on the oldest Ubuntu runner GitHub lists, so they link against an older C library (ADR-0022 decision 12). No cache is used: a release is built from a clean state.
+  build:
+    name: build (${{ matrix.target }})
+    needs: guard
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install the pinned compiler
+        run: rustup toolchain install
+      - name: Record the C library the program links against
+        if: runner.os == 'Linux'
+        run: ldd --version | head -n 1
+      # The release mark is set only here: only a build with it may use the default data folder and the default port (ADR-0022 decision 5, ADR-0017 decision 17).
+      - name: Build the release program
+        env:
+          BAGANG_RELEASE_BUILD: "1"
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Pack the archive
+        env:
+          COPYFILE_DISABLE: "1"
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="bagang-$TAG-$TARGET"
+          mkdir "$name"
+          cp "target/$TARGET/release/bagang" LICENSE README.md "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  # The only job that writes: it signs the attestations and publishes the release (ADR-0022 decisions 2 and 4).
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: Write a checksum file for each archive
+        working-directory: dist
+        run: |
+          count=0
+          for archive in *.tar.gz; do
+            sha256sum "$archive" > "$archive.sha256"
+            count=$((count + 1))
+          done
+          if [ "$count" -ne 3 ]; then
+            echo "::error::Expected 3 archives, found $count."
+            exit 1
+          fi
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "Prebuilt programs for $TAG. Each archive has a .sha256 file and a GitHub artifact attestation."
