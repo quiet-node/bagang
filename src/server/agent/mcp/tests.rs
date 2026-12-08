@@ -1,4 +1,4 @@
-use super::{OUTER_GRACE, Tools, envelope, time_limit};
+use super::{Tools, envelope, router, time_limit};
 use crate::ops::OpError;
 use axum::Router;
 use axum::middleware;
@@ -100,7 +100,74 @@ async fn a_tool_past_the_limit_answers_a_timed_out_tool_result_and_its_op_runs_o
         .unwrap();
 }
 
-#[test]
-fn the_outer_layer_waits_longer_than_a_tool_so_the_tool_answers_its_own_timeout() {
-    assert!(OUTER_GRACE >= Duration::from_secs(1));
+#[tokio::test]
+async fn through_the_mcp_router_a_slow_tool_answers_a_timed_out_tool_result_not_a_bare_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let crate::storage::Opened::Ready(database) =
+        crate::storage::open(&dir.path().join(crate::storage::DATABASE_FILE)).unwrap()
+    else {
+        panic!("a new database is never newer");
+    };
+    let database = std::sync::Arc::new(database);
+    // A change that holds the writer makes the tool's write wait past the limit.
+    let batch = crate::storage::NewBatch {
+        actor: crate::storage::Actor::Owner,
+        operation: crate::storage::Operation::CreateKey,
+        now: jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap(),
+    };
+    let _held = database.write(batch, crate::storage::Mode::Save, |_| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok::<_, crate::storage::StorageError>(())
+    });
+    let caller = crate::ops::Caller::Agent(crate::ops::Agent {
+        id: crate::storage::KeyId(1),
+        name: "claude".to_owned(),
+        kind: crate::storage::KeyKind::Full,
+    });
+    let app = router(database, Duration::from_millis(50)).layer(axum::Extension(caller));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "edit_categories",
+            "arguments": {"change": "create", "name": "Coffee", "kind": "spending"},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "c", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{address}/mcp"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/call")
+        .header("Mcp-Name", "edit_categories")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let text = response.text().await.unwrap();
+    let message: serde_json::Value = serde_json::from_str(&text)
+        .ok()
+        .or_else(|| {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .filter_map(|data| serde_json::from_str(data.trim()).ok())
+                .find(|value: &serde_json::Value| value.get("id").is_some())
+        })
+        .unwrap_or_else(|| panic!("no message in {text}"));
+    let result = &message["result"];
+    assert_eq!(result["isError"], true, "{message}");
+    let envelope: serde_json::Value =
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["error"]["code"], "timed_out");
 }
