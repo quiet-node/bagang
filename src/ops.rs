@@ -1,15 +1,21 @@
 //! The engine's operations (ADR-0025). Every error an operation returns has one stable code, given by the one `code()` match below.
 
 mod backup;
+mod categories;
+mod history;
 mod keys;
 
 pub(crate) use backup::{BackupRequest, backup};
+pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
+pub(crate) use history::{HistoryRequest, history};
 pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
 };
 
-use crate::storage::{BackupError, Database, Job, KeyId, KeyKind, SafetyBackup, StorageError};
+use crate::storage::{
+    BackupError, CategoryRequestId, Database, Job, KeyId, KeyKind, SafetyBackup, StorageError,
+};
 use std::path::PathBuf;
 
 /// The engine's own version, which the tool states in `Bagang-Version` and the server checks (ADR-0016 decision 13).
@@ -33,6 +39,14 @@ pub(crate) struct Agent {
     pub(crate) id: KeyId,
     pub(crate) name: String,
     pub(crate) kind: KeyKind,
+}
+
+/// Most items in one page of a list (ADR-0025 decision 10).
+const PAGE: usize = 50;
+
+/// The storage thread dropped the reply: it ended, which only a panic does.
+fn gone(error: tokio::sync::oneshot::error::RecvError) -> OpError {
+    OpError::Internal(Box::new(error))
 }
 
 /// Refuses every caller but the owner: owner commands (ADR-0025 decision 3).
@@ -113,11 +127,6 @@ pub(crate) async fn status(
     })
 }
 
-/// The storage thread dropped the reply: it ended, which only a panic does.
-fn gone(error: tokio::sync::oneshot::error::RecvError) -> OpError {
-    OpError::Internal(Box::new(error))
-}
-
 /// An operation's error. Its code is returned in the response envelope, and a released code is never renamed (ADR-0025 decision 8).
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OpError {
@@ -163,6 +172,18 @@ pub(crate) enum OpError {
     /// The backups folder cannot be reached, so no backup was made (ADR-0017 decision 14).
     #[error("the backups folder {} cannot be reached", folder.display())]
     BackupsUnreachable { folder: PathBuf },
+    /// The category name is empty or too long once cleaned (ADR-0008 decision 9).
+    #[error("a category name is 1 to 40 visible characters on one line")]
+    CategoryNameInvalid,
+    /// An identical category request is waiting for the owner (ADR-0025 decision 15).
+    #[error("an identical category request, {}, is already waiting for the owner", id.0)]
+    CategoryRequestWaiting { id: CategoryRequestId },
+    /// The request is larger than 1 MiB (ADR-0025 decision 12).
+    #[error("the request is larger than 1 MiB")]
+    RequestTooLarge,
+    /// The request ran past its time limit and runs on to completion (ADR-0025 decision 16).
+    #[error("the request ran longer than 30 seconds, and its outcome is unknown")]
+    TimedOut,
 }
 
 impl OpError {
@@ -184,6 +205,10 @@ impl OpError {
             Self::VersionMissing { .. } => "version_missing",
             Self::VersionMismatch { .. } => "version_mismatch",
             Self::BackupsUnreachable { .. } => "backups_unreachable",
+            Self::CategoryNameInvalid => "category_name_invalid",
+            Self::CategoryRequestWaiting { .. } => "category_request_waiting",
+            Self::RequestTooLarge => "request_too_large",
+            Self::TimedOut => "timed_out",
         }
     }
 
@@ -221,6 +246,14 @@ impl OpError {
             Self::BackupsUnreachable { .. } => {
                 "attach the disk that holds the backups folder, or name another folder as backups_folder in settings.json"
             }
+            Self::CategoryNameInvalid => "choose a short plain name, such as Coffee",
+            Self::CategoryRequestWaiting { .. } => {
+                "wait for the owner to approve or decline the waiting request; sending it again changes nothing"
+            }
+            Self::RequestTooLarge => "send a request of at most 1 MiB",
+            Self::TimedOut => {
+                "send the same request again: it is safe, and a change already made is not made twice"
+            }
         }
     }
 }
@@ -232,6 +265,7 @@ impl From<StorageError> for OpError {
             StorageError::UpgradeViolation { .. } => Self::Internal(Box::new(error)),
             StorageError::KeyNameTaken => Self::KeyNameTaken,
             StorageError::KeyNotFound => Self::KeyNotFound,
+            StorageError::CategoryRequestWaiting(id) => Self::CategoryRequestWaiting { id },
         }
     }
 }

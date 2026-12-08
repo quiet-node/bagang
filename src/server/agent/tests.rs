@@ -115,3 +115,39 @@ fn an_authorization_header_that_is_not_one_bearer_key_gives_an_empty_key() {
         Some("")
     );
 }
+
+#[tokio::test]
+async fn an_operation_within_its_limit_answers_with_its_own_result() {
+    let answered = super::within(std::time::Duration::from_secs(5), async { Ok(7) }).await;
+    assert_eq!(answered.unwrap(), 7);
+    let refused = super::within::<()>(std::time::Duration::from_secs(5), async {
+        Err(OpError::NotAllowed)
+    })
+    .await;
+    assert_eq!(code(refused), Some("not_allowed"));
+}
+
+#[tokio::test]
+async fn an_operation_past_its_limit_is_answered_timed_out_and_still_runs_to_completion() {
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let answered = super::within::<()>(std::time::Duration::from_millis(10), async move {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let _ = done.send(());
+        Ok(())
+    })
+    .await;
+    assert_eq!(code(answered), Some("timed_out"));
+    tokio::time::timeout(std::time::Duration::from_secs(5), finished)
+        .await
+        .expect("the operation ran on after the answer")
+        .unwrap();
+}
+
+#[test]
+fn the_engine_handles_an_agent_request_for_30_seconds() {
+    assert_eq!(
+        crate::server::TIME_LIMIT,
+        std::time::Duration::from_secs(30)
+    );
+    assert_eq!(super::REQUEST_LIMIT, 1_048_576);
+}

@@ -3,13 +3,15 @@
 mod agent;
 mod owner;
 
-use crate::ops::OpError;
+use crate::ops::{OpError, VERSION};
 use crate::scheduler;
 use crate::settings::Settings;
 use crate::storage::{
     self, BackupError, Database, NewerDatabase, Opened, SafetyBackup, Schema, StorageError,
 };
+use axum::extract::Request;
 use axum::http::{StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::future::{Future, IntoFuture};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -161,7 +163,7 @@ impl Server {
         };
         let http = axum::serve(
             self.http,
-            agent::router(self.address, Arc::clone(&self.database)),
+            agent::router(self.address, Arc::clone(&self.database), TIME_LIMIT),
         )
         .with_graceful_shutdown(wait(stopped.clone()))
         .into_future();
@@ -212,6 +214,9 @@ fn upgrade_from(schema: &Schema) -> Option<(u32, u32)> {
         _ => None,
     }
 }
+
+/// How long the engine handles one agent request before it answers that the outcome is unknown (ADR-0025 decision 16).
+const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a deliberate stop waits for open requests to finish.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -269,8 +274,12 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::InvalidRequest | OpError::KeyNameInvalid | OpError::VersionMissing { .. } => {
             StatusCode::BAD_REQUEST
         }
-        OpError::VersionMismatch { .. } => StatusCode::CONFLICT,
-        OpError::BackupsUnreachable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        OpError::VersionMismatch { .. } | OpError::CategoryRequestWaiting { .. } => {
+            StatusCode::CONFLICT
+        }
+        OpError::CategoryNameInvalid => StatusCode::BAD_REQUEST,
+        OpError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        OpError::TimedOut | OpError::BackupsUnreachable { .. } => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -338,6 +347,23 @@ fn answer<T: serde::Serialize>(result: Result<T, OpError>) -> Response {
                 INTERNAL_ANSWER.as_bytes().to_vec(),
             )
         }
+    }
+}
+
+/// Reads a request from the body. The message names no part of the body.
+fn request<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, OpError> {
+    serde_json::from_slice(body).map_err(|_| OpError::InvalidRequest)
+}
+
+/// Refuses a request whose `Bagang-Version` is missing or is not the server's version (ADR-0016 decision 13).
+async fn same_version(request: Request, next: Next) -> Response {
+    match request.headers().get(VERSION_HEADER) {
+        None => answer::<()>(Err(OpError::VersionMissing { server: VERSION })),
+        Some(tool) if tool.as_bytes() == VERSION.as_bytes() => next.run(request).await,
+        Some(tool) => answer::<()>(Err(OpError::VersionMismatch {
+            tool: String::from_utf8_lossy(tool.as_bytes()).into_owned(),
+            server: VERSION,
+        })),
     }
 }
 

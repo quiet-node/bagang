@@ -1,11 +1,13 @@
 use super::backup::{BackupMade, NOTICE};
 use super::{
-    Agent, BackupFailure, BackupRequest, Backups, BeforeUpgrade, Caller, CreateKeyRequest,
-    ListKeysRequest, OpError, RemoveKeyRequest, Status, StatusRequest, VERSION, backup, create_key,
-    list_keys, remove_key, status,
+    Agent, BackupFailure, BackupRequest, Backups, BeforeUpgrade, Caller, Change, CreateKeyRequest,
+    EditCategoriesRequest, HistoryRequest, ListKeysRequest, OpError, RemoveKeyRequest, Status,
+    StatusRequest, VERSION, backup, create_key, edit_categories, history, list_keys, remove_key,
+    status,
 };
 use crate::storage::{
-    self, BackupError, DATABASE_FILE, Database, KeyId, KeyKind, Opened, SafetyBackup, StorageError,
+    self, BackupError, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyId, KeyKind,
+    Opened, SafetyBackup, StorageError,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -36,6 +38,12 @@ fn every_error() -> Vec<OpError> {
         OpError::BackupsUnreachable {
             folder: PathBuf::from("/Volumes/backup-disk"),
         },
+        OpError::CategoryNameInvalid,
+        OpError::CategoryRequestWaiting {
+            id: CategoryRequestId(3),
+        },
+        OpError::RequestTooLarge,
+        OpError::TimedOut,
     ];
     for error in &all {
         match error {
@@ -54,6 +62,10 @@ fn every_error() -> Vec<OpError> {
             | OpError::VersionMissing { .. }
             | OpError::VersionMismatch { .. }
             | OpError::BackupsUnreachable { .. } => {}
+            OpError::CategoryNameInvalid
+            | OpError::CategoryRequestWaiting { .. }
+            | OpError::RequestTooLarge
+            | OpError::TimedOut => {}
         }
     }
     all
@@ -67,6 +79,8 @@ fn codes_are_stable() {
         codes,
         [
             "backups_unreachable",
+            "category_name_invalid",
+            "category_request_waiting",
             "host_refused",
             "internal",
             "invalid_request",
@@ -78,6 +92,8 @@ fn codes_are_stable() {
             "key_unknown",
             "not_allowed",
             "origin_refused",
+            "request_too_large",
+            "timed_out",
             "unknown_operation",
             "version_mismatch",
             "version_missing",
@@ -106,6 +122,24 @@ fn a_storage_error_maps_to_its_code() {
     );
     assert_eq!(code(StorageError::KeyNameTaken), "key_name_taken");
     assert_eq!(code(StorageError::KeyNotFound), "key_not_found");
+    assert_eq!(
+        code(StorageError::CategoryRequestWaiting(CategoryRequestId(3))),
+        "category_request_waiting"
+    );
+}
+
+#[test]
+fn a_waiting_request_s_refusal_names_its_identifier() {
+    let error = OpError::CategoryRequestWaiting {
+        id: CategoryRequestId(3),
+    };
+    assert!(error.to_string().contains(", 3,"), "{error}");
+}
+
+#[test]
+fn a_timeout_says_the_outcome_is_unknown_and_a_repeat_is_safe() {
+    assert!(OpError::TimedOut.to_string().contains("outcome is unknown"));
+    assert!(OpError::TimedOut.hint().contains("again: it is safe"));
 }
 
 #[test]
@@ -301,6 +335,8 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("list_keys", [false, false, false, true]),
     ("remove_key", [false, false, false, true]),
     ("backup", [false, false, false, true]),
+    ("edit_categories", [false, false, true, false]),
+    ("history", [true, false, true, false]),
 ];
 
 /// Runs the operation named `name` as `caller` with a valid request.
@@ -340,6 +376,20 @@ async fn run(
                 .await
                 .map(drop)
         }
+        "edit_categories" => {
+            let request = EditCategoriesRequest {
+                change: Change::Create,
+                name: format!("Made by {}", caller_name(&caller)),
+                kind: CategoryKind::Spending,
+                preview: false,
+            };
+            edit_categories(database, caller, request, now)
+                .await
+                .map(drop)
+        }
+        "history" => history(database, caller, HistoryRequest::default())
+            .await
+            .map(drop),
         _ => panic!("the authorization table has a row for {name} but no call"),
     }
 }
@@ -406,6 +456,15 @@ async fn each_caller_may_run_exactly_what_the_authorization_table_allows() {
     let dir = tempfile::tempdir().unwrap();
     let database = ready(&dir);
     let backups = dir.path().join("backups");
+    // The agent callers carry key 1, so it must exist: an agent's batch names its key.
+    let agent = CreateKeyRequest {
+        name: "agent".to_owned(),
+        kind: KeyKind::Full,
+    };
+    let key = create_key(&database, Caller::Owner, agent, now())
+        .await
+        .unwrap();
+    assert_eq!(key.id, KeyId(1));
     for (name, allowed) in TABLE {
         for (caller, allowed) in callers().into_iter().zip(allowed) {
             let label = format!("{name} as {caller:?}");

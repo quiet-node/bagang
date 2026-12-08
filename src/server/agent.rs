@@ -3,23 +3,51 @@
 //! One layer wraps every route and the fallback, ahead of any key check: it refuses a request that carries an `Origin` header, which a web page's request does, and a request whose Host does not name the address the server is bound to (ADR-0010 decision 4, readiness finding SEC-8).
 //!
 //! Inside it, every request, the fallback's included, carries a key that is checked before anything else runs (ADR-0005 decision 1). Outside both, every refused request is written to the log with the agent's key name, when known, and the reason, and never the key (ADR-0003 decisions 6 and 7).
+//!
+//! The operations are `POST /op/<operation>` (ADR-0016 decision 13). After the key check, each states the tool's version, its body is at most 1 MiB, and the engine handles it for at most the time limit (ADR-0025 decisions 12 and 16).
 
-use super::{Refused, answer};
+use super::{Refused, answer, request, same_version};
 use crate::ops::{self, Caller, OpError};
 use crate::secret::Secret;
 use crate::storage::Database;
-use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody};
+use axum::extract::{DefaultBodyLimit, Extension, Request, State};
 use axum::http::{HeaderMap, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
+use axum::routing::post;
+use axum::{Router, body::Bytes};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-/// The agent router for a server bound to `address`. Agent operations arrive with #13; until then every path is unknown.
-pub(super) fn router(address: SocketAddr, database: Arc<Database>) -> Router {
+/// The largest request body (ADR-0025 decision 12).
+const REQUEST_LIMIT: usize = 1024 * 1024;
+
+/// What an operation's handler needs: the database, and how long the engine handles one request.
+#[derive(Clone)]
+struct Engine {
+    database: Arc<Database>,
+    limit: Duration,
+}
+
+/// The agent router for a server bound to `address`, handling each operation for at most `limit`.
+pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Duration) -> Router {
     let host: Arc<str> = address.to_string().into();
+    let engine = Engine {
+        database: Arc::clone(&database),
+        limit,
+    };
     Router::new()
+        .route(
+            "/op/edit_categories",
+            post(edit_categories).fallback(unknown),
+        )
+        .route("/op/history", post(history).fallback(unknown))
+        .route_layer(middleware::from_fn(same_version))
+        .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
+        .with_state(engine)
         .fallback(unknown)
         .layer(middleware::from_fn_with_state(database, authenticate))
         .layer(middleware::from_fn_with_state(host, guard))
@@ -28,6 +56,65 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>) -> Router {
 
 async fn unknown() -> Response {
     answer::<()>(Err(OpError::UnknownOperation))
+}
+
+async fn edit_categories(
+    State(engine): State<Engine>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let now = jiff::Timestamp::now();
+    run(engine, body, move |database, request| async move {
+        ops::edit_categories(&database, caller, request, now).await
+    })
+    .await
+}
+
+async fn history(
+    State(engine): State<Engine>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    run(engine, body, move |database, request| async move {
+        ops::history(&database, caller, request).await
+    })
+    .await
+}
+
+/// Reads the operation's request from `body`, runs `op` within the time limit, and writes its answer.
+async fn run<R, T, F>(
+    engine: Engine,
+    body: Result<Bytes, BytesRejection>,
+    op: impl FnOnce(Arc<Database>, R) -> F,
+) -> Response
+where
+    R: serde::de::DeserializeOwned,
+    T: serde::Serialize + Send + 'static,
+    F: Future<Output = Result<T, OpError>> + Send + 'static,
+{
+    let result = match body {
+        Ok(body) => match request(&body) {
+            Ok(request) => within(engine.limit, op(engine.database, request)).await,
+            Err(error) => Err(error),
+        },
+        Err(BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_))) => {
+            Err(OpError::RequestTooLarge)
+        }
+        Err(_) => Err(OpError::InvalidRequest),
+    };
+    answer(result)
+}
+
+/// Runs `op` on its own task and waits for it at most `limit`. A request whose limit passes is answered with [`OpError::TimedOut`], and its task runs on to completion (ADR-0025 decision 16).
+async fn within<T: Send + 'static>(
+    limit: Duration,
+    op: impl Future<Output = Result<T, OpError>> + Send + 'static,
+) -> Result<T, OpError> {
+    match tokio::time::timeout(limit, tokio::spawn(op)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(OpError::Internal(Box::new(error))),
+        Err(_) => Err(OpError::TimedOut),
+    }
 }
 
 /// Refuses the request unless [`check`] passes.

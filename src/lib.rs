@@ -8,7 +8,7 @@ mod money;
 mod ops;
 mod plaid;
 mod scheduler;
-mod secret;
+pub mod secret;
 mod server;
 mod settings;
 mod storage;

@@ -1,6 +1,6 @@
 //! Agent keys (ADR-0005): the owner commands that create, list, and remove them, and the check of the key every agent request carries.
 
-use super::{Agent, Caller, OpError, gone, owner_only};
+use super::{Agent, Caller, OpError, PAGE, gone, owner_only};
 use crate::secret::Secret;
 use crate::storage::{Actor, Database, KeyId, KeyKind, Mode, NewBatch, Operation, StorageError};
 use sha2::{Digest, Sha256};
@@ -175,9 +175,6 @@ pub(crate) async fn authenticate(
         }),
     }
 }
-
-/// Most keys in one page of the list (ADR-0025 decision 10).
-const PAGE: usize = 50;
 
 /// The longest key name.
 const NAME_LIMIT: usize = 40;

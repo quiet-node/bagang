@@ -3,7 +3,9 @@
 //! One thread owns the write connection and `READ_CONNECTIONS` threads own the read-only connections. Work reaches them as jobs over a channel, and each job replies on a oneshot channel. No rusqlite type appears outside this module.
 
 mod backup;
+mod category_requests;
 mod connection;
+mod history;
 mod jobs;
 mod journal;
 mod keys;
@@ -13,10 +15,12 @@ mod upgrade;
 mod worker;
 
 pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
+pub(crate) use category_requests::{CategoryKind, CategoryRequestId};
+pub(crate) use history::{Entry, EntryId};
 #[cfg(test)]
 pub(crate) use jobs::JobRecord;
 pub(crate) use jobs::{JOBS, Job, RETRY, due};
-pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation};
+pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
 pub(crate) use keys::{KeyId, KeyKind};
 pub(crate) use upgrade::SCHEMA_VERSION;
 
@@ -50,6 +54,9 @@ pub(crate) enum StorageError {
     /// No key has this identifier.
     #[error("no key has this identifier")]
     KeyNotFound,
+    /// An identical category request is waiting (ADR-0009 decision 7).
+    #[error("an identical category request is waiting")]
+    CategoryRequestWaiting(CategoryRequestId),
 }
 
 impl From<rusqlite::Error> for StorageError {

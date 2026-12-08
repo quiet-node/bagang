@@ -1,5 +1,6 @@
 //! The engine's entry point, called by `main` with what it read from the environment and the command line.
 
+use crate::secret::Secret;
 use crate::server::Server;
 use crate::settings::{self, Settings};
 use crate::{client, data_folder};
@@ -17,6 +18,8 @@ pub struct Startup {
     pub home: Option<PathBuf>,
     /// True only when the release workflow marked this build.
     pub release_build: bool,
+    /// The agent key from `BAGANG_API_KEY`, if set (ADR-0016 decision 7).
+    pub api_key: Option<Secret>,
 }
 
 /// The command line (ADR-0014 decision 6).
@@ -39,6 +42,45 @@ pub enum Command {
     Key(KeyCommand),
     /// Back up the database into the backups folder now. An owner command. The file holds your full transaction history and the bank tokens: keep it in encrypted storage.
     Backup,
+    /// Ask the owner for a change to the category list. Needs a full key in BAGANG_API_KEY.
+    #[command(subcommand)]
+    Category(CategoryCommand),
+    /// Show the change journal, newest first, 50 entries at a time. Needs a read-only or full key in BAGANG_API_KEY.
+    History {
+        /// Only the changes made by the agent with this key name.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Start at this entry identifier, the cursor the previous page gave.
+        #[arg(long)]
+        cursor: Option<i64>,
+    },
+}
+
+/// Requests to change the category list (ADR-0009). Each request waits for the owner's approval.
+#[derive(Debug, clap::Subcommand)]
+pub enum CategoryCommand {
+    /// Ask the owner to create a category. The request waits for the owner's approval.
+    Create {
+        /// The category's name: at most 40 characters on one line.
+        name: String,
+        /// The category's kind.
+        #[arg(long, value_enum)]
+        kind: CategoryKind,
+        /// Show what the request would be, and hold nothing.
+        #[arg(long)]
+        preview: bool,
+    },
+}
+
+/// A category's kind (ADR-0023 decision 6).
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum CategoryKind {
+    /// Money spent.
+    Spending,
+    /// Money earned.
+    Income,
+    /// Money moved between the owner's own accounts.
+    Transfer,
 }
 
 /// The owner commands for agent keys (ADR-0005 decision 4).
@@ -89,6 +131,17 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
         Command::Status => client_runtime()?.block_on(client::status(&settings)),
         Command::Key(command) => client_runtime()?.block_on(client::key(&settings, command)),
         Command::Backup => client_runtime()?.block_on(client::backup(&settings)),
+        Command::Category(command) => client_runtime()?.block_on(client::category(
+            &settings,
+            startup.api_key.as_ref(),
+            command,
+        )),
+        Command::History { agent, cursor } => client_runtime()?.block_on(client::history(
+            &settings,
+            startup.api_key.as_ref(),
+            agent,
+            cursor,
+        )),
     }
 }
 
