@@ -126,3 +126,38 @@ fn history_starts_a_page_at_the_cursor_entry() {
     let (page, _) = history(&database, None, Some(EntryId(1)), 2);
     assert_eq!(page.iter().map(|e| e.id.0).collect::<Vec<_>>(), [1]);
 }
+
+fn raw(actor: &str, key: Option<i64>, request: Option<i64>, new: Option<&str>) -> super::RawEntry {
+    super::RawEntry {
+        id: 1,
+        batch: 1,
+        at: NOW,
+        actor: actor.to_owned(),
+        agent: None,
+        operation: "sync".to_owned(),
+        key,
+        category_request: request,
+        field: None,
+        old: None,
+        new: new.map(str::to_owned),
+    }
+}
+
+#[test]
+fn an_entry_row_is_checked_before_it_is_shown() {
+    let entry = raw("engine", Some(1), None, Some("{}"))
+        .into_entry()
+        .unwrap();
+    assert_eq!(entry.actor, ActorKind::Engine);
+    for bad in [
+        raw("robot", Some(1), None, None),
+        raw("owner", None, None, None),
+        raw("owner", Some(1), Some(1), None),
+        raw("owner", Some(1), None, Some("not json")),
+    ] {
+        assert!(matches!(
+            bad.into_entry(),
+            Err(crate::storage::StorageError::Internal(_))
+        ));
+    }
+}
