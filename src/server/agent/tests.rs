@@ -1,0 +1,71 @@
+use super::check;
+use crate::ops::OpError;
+use axum::http::{HeaderMap, HeaderValue, Uri, header};
+
+const HOST: &str = "127.0.0.1:12508";
+
+fn headers(pairs: &[(header::HeaderName, &str)]) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (name, value) in pairs {
+        map.append(name, HeaderValue::from_str(value).unwrap());
+    }
+    map
+}
+
+fn code(result: Result<(), OpError>) -> Option<&'static str> {
+    result.err().map(|error| error.code())
+}
+
+#[test]
+fn a_request_that_names_the_server_and_has_no_origin_passes() {
+    let path: Uri = "/op/status".parse().unwrap();
+    assert!(check(&headers(&[(header::HOST, HOST)]), &path, HOST).is_ok());
+    let absolute: Uri = format!("http://{HOST}/mcp").parse().unwrap();
+    assert!(check(&headers(&[(header::HOST, HOST)]), &absolute, HOST).is_ok());
+}
+
+#[test]
+fn any_origin_is_refused_even_with_the_right_host() {
+    let path: Uri = "/mcp".parse().unwrap();
+    for origin in ["null", "http://127.0.0.1:12508", "https://example.com", ""] {
+        let map = headers(&[(header::HOST, HOST), (header::ORIGIN, origin)]);
+        assert_eq!(
+            code(check(&map, &path, HOST)),
+            Some("origin_refused"),
+            "{origin:?}"
+        );
+    }
+}
+
+#[test]
+fn a_host_that_does_not_name_the_bound_address_is_refused() {
+    let path: Uri = "/mcp".parse().unwrap();
+    for host in [
+        "localhost:12508",
+        "127.0.0.1",
+        "127.0.0.1:12507",
+        "127.0.0.1:12508.",
+        "[::1]:12508",
+        "example.com",
+    ] {
+        let map = headers(&[(header::HOST, host)]);
+        assert_eq!(
+            code(check(&map, &path, HOST)),
+            Some("host_refused"),
+            "{host}"
+        );
+    }
+    assert_eq!(
+        code(check(&HeaderMap::new(), &path, HOST)),
+        Some("host_refused")
+    );
+    let twice = headers(&[(header::HOST, HOST), (header::HOST, HOST)]);
+    assert_eq!(code(check(&twice, &path, HOST)), Some("host_refused"));
+}
+
+#[test]
+fn an_absolute_address_that_does_not_name_the_server_is_refused() {
+    let absolute: Uri = "http://example.com/mcp".parse().unwrap();
+    let map = headers(&[(header::HOST, HOST)]);
+    assert_eq!(code(check(&map, &absolute, HOST)), Some("host_refused"));
+}

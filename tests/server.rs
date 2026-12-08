@@ -159,15 +159,19 @@ fn the_owner_socket_refuses_a_tool_of_another_version_and_names_both_and_the_res
 fn the_owner_socket_refuses_a_body_that_is_not_the_command_s_request() {
     let folders = Folders::new();
     let _server = Server::start(&folders);
-    let request = format!(
-        "POST /owner/status HTTP/1.1\r\nBagang-Version: {VERSION}\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{{\"extra\": 1}} "
-    );
-    let response = owner(&folders.socket(), &request);
-    assert_eq!(response.status, 400, "{response:?}");
-    assert!(
-        response.body.contains(r#""code":"invalid_request""#),
-        "{response:?}"
-    );
+    for body in [r#"{"extra": 1}"#, "not json", ""] {
+        let request = format!(
+            "POST /owner/status HTTP/1.1\r\nBagang-Version: {VERSION}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let response = owner(&folders.socket(), &request);
+        assert_eq!(response.status, 400, "{body:?} {response:?}");
+        assert!(
+            response.body.contains(r#""code":"invalid_request""#),
+            "{response:?}"
+        );
+        assert!(!response.body.contains("extra"), "{response:?}");
+    }
     let response = owner(
         &folders.socket(),
         &post("/owner/unknown", &format!("Bagang-Version: {VERSION}\r\n")),

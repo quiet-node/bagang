@@ -1,0 +1,163 @@
+use super::{INTERNAL_ANSWER, OWNER_SOCKET, Server, ServerError, answer, bind_owner_socket};
+use crate::ops::OpError;
+use crate::settings::Settings;
+use crate::storage::DATABASE_FILE;
+use axum::http::StatusCode;
+use std::path::Path;
+
+fn settings(data_dir: &Path, port: u16) -> Settings {
+    Settings {
+        data_dir: data_dir.to_path_buf(),
+        port,
+        backups_dir: data_dir.join("backups"),
+    }
+}
+
+async fn body(response: axum::response::Response) -> (StatusCode, String) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn a_server_binds_port_0_serves_until_stopped_and_removes_its_socket() {
+    let data = tempfile::tempdir().unwrap();
+    let server = Server::bind(&settings(data.path(), 0)).await.unwrap();
+    let address = server.address();
+    assert!(address.ip().is_loopback());
+    assert_ne!(address.port(), 0);
+    let socket = data.path().join(OWNER_SOCKET);
+    assert_eq!(server.socket(), socket);
+    assert!(data.path().join(DATABASE_FILE).exists());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(server.run(async move {
+        let _ = stopped.await;
+    }));
+    assert!(tokio::net::TcpStream::connect(address).await.is_ok());
+    stop.send(()).unwrap();
+    running.await.unwrap().unwrap();
+    assert!(!socket.exists());
+}
+
+#[tokio::test]
+async fn a_socket_path_of_104_bytes_is_refused_before_anything_is_bound() {
+    let root = tempfile::tempdir().unwrap();
+    let name = "d".repeat(104 - root.path().as_os_str().len() - 12);
+    let data = root.path().join(name);
+    std::fs::create_dir(&data).unwrap();
+    let error = Server::bind(&settings(&data, 0)).await.err().unwrap();
+    assert!(
+        matches!(error, ServerError::SocketPathTooLong { length: 104, .. }),
+        "{error}"
+    );
+    assert!(!data.join(DATABASE_FILE).exists());
+}
+
+#[tokio::test]
+async fn a_taken_port_is_refused_and_names_the_port_and_the_settings_file() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let data = tempfile::tempdir().unwrap();
+    let error = Server::bind(&settings(data.path(), port))
+        .await
+        .err()
+        .unwrap();
+    let message = error.to_string();
+    assert!(matches!(error, ServerError::PortTaken { .. }), "{message}");
+    assert!(message.contains(&format!("port {port}")), "{message}");
+    assert!(message.contains("settings.json"), "{message}");
+    assert!(!data.path().join(OWNER_SOCKET).exists());
+}
+
+#[tokio::test]
+async fn a_newer_database_is_refused_and_the_socket_is_removed() {
+    let data = tempfile::tempdir().unwrap();
+    drop(Server::bind(&settings(data.path(), 0)).await.unwrap());
+    let path = data.path().join(DATABASE_FILE);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[60..64].copy_from_slice(&99_u32.to_be_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    let error = Server::bind(&settings(data.path(), 0)).await.err().unwrap();
+    assert!(matches!(error, ServerError::Newer(_)), "{error}");
+    assert!(!data.path().join(OWNER_SOCKET).exists());
+}
+
+#[tokio::test]
+async fn a_stale_socket_file_is_replaced_and_the_new_one_is_for_the_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join(OWNER_SOCKET);
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    assert!(path.exists());
+    let (_listener, _socket) = bind_owner_socket(path.clone()).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[tokio::test]
+async fn a_socket_that_answers_belongs_to_a_running_server_and_is_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join(OWNER_SOCKET);
+    let _running = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let error = bind_owner_socket(path.clone()).err().unwrap();
+    assert!(
+        matches!(error, ServerError::OwnerSocketInUse { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains(&path.display().to_string()));
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_a_socket_is_left_alone() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join(OWNER_SOCKET);
+    std::fs::write(&path, "kept").unwrap();
+    let error = bind_owner_socket(path.clone()).err().unwrap();
+    assert!(matches!(error, ServerError::Io { .. }), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+}
+
+#[tokio::test]
+async fn an_internal_error_answers_without_its_source_text() {
+    let (status, text) = body(answer::<()>(Err(OpError::Internal(
+        "disk full at /secret/path".into(),
+    ))))
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(text, INTERNAL_ANSWER);
+    assert!(!text.contains("/secret/path"));
+}
+
+#[tokio::test]
+async fn each_code_has_its_status() {
+    let cases = [
+        (OpError::KeyNameTaken, StatusCode::CONFLICT),
+        (OpError::KeyNotFound, StatusCode::NOT_FOUND),
+        (OpError::UnknownOperation, StatusCode::NOT_FOUND),
+        (OpError::HostRefused, StatusCode::FORBIDDEN),
+        (OpError::OriginRefused, StatusCode::FORBIDDEN),
+        (OpError::InvalidRequest, StatusCode::BAD_REQUEST),
+        (
+            OpError::VersionMissing { server: "1" },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            OpError::VersionMismatch {
+                tool: "2".to_owned(),
+                server: "1",
+            },
+            StatusCode::CONFLICT,
+        ),
+    ];
+    for (error, expected) in cases {
+        let code = error.code();
+        let (status, text) = body(answer::<()>(Err(error))).await;
+        assert_eq!(status, expected, "{code}");
+        assert!(
+            text.starts_with(&format!(r#"{{"ok":false,"error":{{"code":"{code}""#)),
+            "{text}"
+        );
+    }
+}
