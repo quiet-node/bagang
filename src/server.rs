@@ -118,7 +118,9 @@ impl Server {
         &self.socket.0
     }
 
-    /// Serves both listeners until `stop` completes, then lets open requests finish and returns.
+    /// Serves both listeners until `stop` completes, then lets open requests finish for at most [`STOP_GRACE`] and returns.
+    ///
+    /// The limit keeps a deliberate stop from waiting on a client that never finishes its request. A change already handed to the database still runs to the end on the writer thread (ADR-0011 decision 4).
     pub(crate) async fn run(
         self,
         stop: impl Future<Output = ()> + Send + 'static,
@@ -134,17 +136,34 @@ impl Server {
         let owner = axum::serve(self.owner, owner::router())
             .with_graceful_shutdown(wait(stopped))
             .into_future();
-        let signal = async move {
-            stop.await;
-            drop(stopping);
-            Ok(())
-        };
-        tokio::try_join!(signal, http, owner).map_err(|source| ServerError::Io {
-            what: "serving",
-            source,
-        })?;
-        Ok(())
+        let serving = async { tokio::try_join!(http, owner) };
+        tokio::pin!(serving);
+        tokio::select! {
+            result = &mut serving => return finished(result),
+            () = stop => {}
+        }
+        drop(stopping);
+        match tokio::time::timeout(STOP_GRACE, serving).await {
+            Ok(result) => finished(result),
+            Err(_) => {
+                tracing::warn!(
+                    "open requests did not finish within the grace period after the stop"
+                );
+                Ok(())
+            }
+        }
     }
+}
+
+/// How long a deliberate stop waits for open requests to finish.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The result of both listeners once they stopped serving.
+fn finished(result: std::io::Result<((), ())>) -> Result<(), ServerError> {
+    result.map(|_| ()).map_err(|source| ServerError::Io {
+        what: "serving",
+        source,
+    })
 }
 
 /// The owner socket's file. Dropping it removes the file, so a deliberate stop leaves none behind.
