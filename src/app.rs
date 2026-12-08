@@ -4,6 +4,7 @@ use crate::server::Server;
 use crate::settings::{self, Settings};
 use crate::{client, data_folder};
 use anyhow::Context;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};
@@ -76,7 +77,9 @@ async fn serve_until_stopped(settings: &Settings) -> anyhow::Result<()> {
         server.address(),
         server.socket().display()
     );
-    println!(
+    // The address goes to standard output for whoever started the server; a closed output must not stop it.
+    let _ = writeln!(
+        std::io::stdout(),
         "listening on {} owner socket {}",
         server.address(),
         server.socket().display()
