@@ -1,0 +1,175 @@
+//! Storage: the SQLite database, and the only user of rusqlite (ADR-0020 decision 1, ADR-0011).
+//!
+//! One thread owns the write connection and `READ_CONNECTIONS` threads own the read-only connections. Work reaches them as jobs over a channel, and each job replies on a oneshot channel. No rusqlite type appears outside this module.
+
+mod connection;
+mod journal;
+mod keys;
+mod upgrade;
+mod worker;
+
+#[cfg_attr(not(test), expect(unused_imports, reason = "called from #29"))]
+pub(crate) use journal::{Actor, Operation};
+pub(crate) use journal::{BatchId, Journal, Mode, NewBatch};
+pub(crate) use keys::KeyId;
+#[cfg_attr(not(test), expect(unused_imports, reason = "called from #29"))]
+pub(crate) use keys::KeyKind;
+pub(crate) use upgrade::SCHEMA_VERSION;
+
+use connection::Role;
+use rusqlite::Connection;
+use std::path::Path;
+
+/// The database file inside the data folder.
+pub(crate) const DATABASE_FILE: &str = "bagang.db";
+
+/// How many read-only connections serve reads (ADR-0011 decision 3).
+pub(crate) const READ_CONNECTIONS: usize = 4;
+
+/// The reply to one job. A synchronous caller waits with `blocking_recv`, an asynchronous one awaits it. Dropping it never cancels the job.
+pub(crate) type Reply<T> = tokio::sync::oneshot::Receiver<T>;
+
+/// Why a storage call failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StorageError {
+    /// An unexpected database or file failure. The source is kept for the log and never shown.
+    #[error("the database failed")]
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// A step of the upgrade left a reference to a row that does not exist, so the upgrade was cancelled.
+    #[error(
+        "the upgrade to schema version {version} failed its foreign key check and was cancelled"
+    )]
+    UpgradeViolation { version: u32 },
+    /// A key holds this name, or held it before it was removed (ADR-0023 decision 20).
+    #[error("a key with this name exists or existed")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
+    KeyNameTaken,
+    /// No key has this identifier.
+    #[error("no key has this identifier")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
+    KeyNotFound,
+}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+/// A database whose schema version is above the newest this engine knows. It is never opened for writing and never upgraded (ADR-0017 decision 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the database is at schema version {found}, newer than version {known}, the newest this engine knows; install the newer engine, or restore the backup made before the upgrade"
+)]
+pub(crate) struct NewerDatabase {
+    pub(crate) found: u32,
+    pub(crate) known: u32,
+}
+
+/// The schema version of a database file, read without writing to it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Schema {
+    /// At the newest version this engine knows.
+    Current,
+    /// Older than this engine knows, or a file that does not exist yet (version 0): opening it upgrades it.
+    Behind { found: u32, known: u32 },
+    /// Newer than this engine knows.
+    Newer(NewerDatabase),
+}
+
+/// The result of opening a database.
+pub(crate) enum Opened {
+    /// Upgraded if it needed it, and ready.
+    Ready(#[cfg_attr(not(test), expect(dead_code, reason = "called from #9"))] Database),
+    /// Newer than this engine knows: left as it was.
+    Newer(NewerDatabase),
+}
+
+/// An open database: the reader threads and the writer thread.
+///
+/// Fields drop in order, so the readers close first and the writer closes last. The last connection to close checkpoints the write-ahead file into the database and removes it, which a read-only connection cannot do.
+pub(crate) struct Database {
+    readers: worker::Worker,
+    writer: worker::Worker,
+}
+
+/// Read access on a read-only connection.
+pub(crate) struct Reader<'c> {
+    conn: &'c Connection,
+}
+
+/// Reads the schema version of the database at `path` on a read-only connection, without writing to it. A missing file is version 0.
+pub(crate) fn inspect(path: &Path) -> Result<Schema, StorageError> {
+    let found = if path.exists() {
+        upgrade::user_version(&connection::open(path, Role::Reader)?)?
+    } else {
+        0
+    };
+    let known = SCHEMA_VERSION;
+    Ok(match found.cmp(&known) {
+        std::cmp::Ordering::Equal => Schema::Current,
+        std::cmp::Ordering::Less => Schema::Behind { found, known },
+        std::cmp::Ordering::Greater => Schema::Newer(NewerDatabase { found, known }),
+    })
+}
+
+/// Opens the database at `path`, creating it when it does not exist.
+///
+/// A database newer than this engine knows is reported as [`Opened::Newer`] after a read-only look, before any connection opens it for writing. Otherwise every pending upgrade step runs, the write connection runs `PRAGMA optimize=0x10002`, and the read connections open.
+pub(crate) fn open(path: &Path) -> Result<Opened, StorageError> {
+    if let Schema::Newer(newer) = inspect(path)? {
+        return Ok(Opened::Newer(newer));
+    }
+    let mut writer = connection::open(path, Role::Writer)?;
+    if let upgrade::Outcome::Newer(newer) = upgrade::run(&mut writer, upgrade::STEPS)? {
+        return Ok(Opened::Newer(newer));
+    }
+    writer.pragma_update(None, "optimize", 0x10002)?;
+    let readers = (0..READ_CONNECTIONS)
+        .map(|_| connection::open(path, Role::Reader))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Opened::Ready(Database {
+        readers: worker::Worker::start("bagang-reader", readers)?,
+        writer: worker::Worker::start("bagang-writer", vec![writer])?,
+    }))
+}
+
+impl Database {
+    /// Writes one batch: the batch row, then `change`, which records each change and its journal entry through the [`Journal`], all in one immediate transaction on the write connection.
+    ///
+    /// A change that writes no journal entry, and a preview, are rolled back, and the reply holds `None` for the batch. An error from `change`, its own or a storage error, rolls back everything.
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
+    pub(crate) fn write<T, E>(
+        &self,
+        batch: NewBatch,
+        mode: Mode,
+        change: impl FnOnce(&mut Journal<'_>) -> Result<T, E> + Send + 'static,
+    ) -> Reply<Result<(Option<BatchId>, T), E>>
+    where
+        T: Send + 'static,
+        E: From<StorageError> + Send + 'static,
+    {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            // The receiver may be gone; the job has run and committed either way.
+            let _ = reply.send(journal::write_batch(conn, &batch, mode, change));
+        }));
+        receiver
+    }
+
+    /// Runs `query` on one of the read-only connections.
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
+    pub(crate) fn read<T: Send + 'static>(
+        &self,
+        query: impl FnOnce(&Reader<'_>) -> T + Send + 'static,
+    ) -> Reply<T> {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.readers.submit(Box::new(move |conn| {
+            let _ = reply.send(query(&Reader { conn }));
+        }));
+        receiver
+    }
+}
+
+#[cfg(test)]
+mod tests;
