@@ -50,9 +50,7 @@ struct WireAccount {
 #[derive(serde::Deserialize)]
 struct WireItem {
     item_id: String,
-    #[serde(default)]
     institution_id: Option<String>,
-    #[serde(default)]
     institution_name: Option<String>,
 }
 

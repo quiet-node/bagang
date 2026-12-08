@@ -96,7 +96,6 @@ struct GetRequest<'a> {
 
 #[derive(serde::Deserialize)]
 struct GetResponse {
-    #[serde(default)]
     link_sessions: Option<Vec<WireSession>>,
 }
 
@@ -110,7 +109,6 @@ struct WireSession {
 
 #[derive(serde::Deserialize)]
 struct WireResults {
-    #[serde(default)]
     item_add_results: Option<Vec<WireSuccess>>,
 }
 

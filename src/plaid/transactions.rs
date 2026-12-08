@@ -96,7 +96,6 @@ struct WirePage<'a> {
     removed: Vec<WireRemoved>,
     next_cursor: String,
     has_more: bool,
-    #[serde(default)]
     transactions_update_status: Option<String>,
 }
 
