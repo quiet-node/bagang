@@ -82,11 +82,18 @@ Then run `cd <dir> && git rev-parse HEAD` as a command of its own, so that the s
 
 ## 6. Decide the class and the lenses
 
-Follow [classes.md](classes.md). Write down the classes, the reason for each, and the list of lenses. Every lens of each class is on the panel; the correctness lens appears once.
+Follow [classes.md](classes.md). Write down the classes, the reason for each, the list of lenses, and the model of each lens from the table in step 7. Every lens of each class is on the panel; the correctness lens appears once.
 
 ## 7. Start the reviewers
 
-For each lens, start one agent with the Agent tool, `subagent_type: general-purpose`, filled from [reviewer-prompt.md](reviewer-prompt.md). Start them in one message so they run in parallel, and wait for every result.
+For each lens, start one agent with the Agent tool, `subagent_type: general-purpose`, and the `model` of its lens from the table below, filled from [reviewer-prompt.md](reviewer-prompt.md). Start them in one message so they run in parallel, and wait for every result.
+
+**Skill's own rule** (CLAUDE.md, Models): every reviewer and the skeptic is started with an explicit `model`. Never omit it: an omitted `model` can be inherited from the lead's session. A replacement agent gets the same model.
+
+| `model` | Agent |
+| --- | --- |
+| `opus` | security, data and money integrity, gate weakening, the skeptic, and correctness when the pull request is in the test-first or harness class |
+| `sonnet` | tests and simplicity, records, and correctness when the pull request is a standard code change in neither of those classes |
 
 - Never fork the conversation for a reviewer: a fork inherits this session's history, and a reviewer "starts with fresh context" (ADR-0027 decision 1).
 - Every lens except security runs `/code-review high <n>`. The security lens runs `/security-review`.
@@ -95,7 +102,7 @@ Collect the findings. Drop none. Each finding has a file and line, a concrete fa
 
 ## 8. Start the skeptic
 
-If there is at least one blocker or should-fix finding, start one more agent the same way, filled from [skeptic-prompt.md](skeptic-prompt.md), with every blocker and every should-fix finding, numbered. It is never one of the reviewers. Notes do not go to the skeptic.
+If there is at least one blocker or should-fix finding, start one more agent the same way, with `model: opus`, filled from [skeptic-prompt.md](skeptic-prompt.md), with every blocker and every should-fix finding, numbered. It is never one of the reviewers. Notes do not go to the skeptic.
 
 A finding the skeptic confirms counts. A finding it refutes is listed with its reason, never dropped. A finding it downgrades to a note is listed with its original level and the skeptic's reason; a downgrade whose reason is not that the defect predates the change and the change does not make it worse (ADR-0027 decision 3) counts as confirmed at its original level. A skeptic that answers `Empty diff:`, or gives no verdict for a finding, does not void the round: find out why, then start a new skeptic the same way with every blocker and should-fix finding that has no verdict. No finding a reviewer returned is dropped.
 

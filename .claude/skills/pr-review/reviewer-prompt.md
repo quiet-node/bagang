@@ -1,6 +1,6 @@
 # Reviewer prompt
 
-The lead fills every `{...}` and passes the text below the line as the prompt of one agent: Agent tool, `subagent_type: general-purpose`, never a fork. One agent per lens.
+The lead fills every `{...}` and passes the text below the line as the prompt of one agent: Agent tool, `subagent_type: general-purpose`, `model` as the table in step 7 of [SKILL.md](SKILL.md) gives for the lens, never a fork. One agent per lens.
 
 - `{n}`: the pull request number.
 - `{head}`: the full head hash pinned for this round.
