@@ -19,7 +19,7 @@
 - **Amended:** 2026-12-07, the repository is made public before the separate identity exists: the ruleset of decisions 5 to 7 is switched on when it goes public, and decisions 8 to 10 return once the identity exists, the last step of the going-public checklist
 - **Amended:** 2026-12-07, the repository went public and the ruleset of decisions 5 to 7 is on: a pull request with a red required check was refused, also with `gh pr merge --admin` (#71), so an empty bypass list binds the owner of a personal account, which closes that open item; the tag ruleset is on with an admin bypass (decision 16)
 - **Amended:** 2026-12-08, decisions 5 to 7, 19, 21, and 22, the note after the trial, and the Consequences state what GitHub enforces since 2026-12-07 and what stays guidance until the separate identity exists; the local record of [ADR-0026](0026-test-strategy-and-engineering-standards.md) decision 27 applies only if the repository is private again (ticket #5)
-- **Amended:** 2026-12-08, by the owner's decision in chat, "yes, switch to milestone trials": the owner tries only the pull request that closes a milestone ticket, and the milestone tickets are listed; every other pull request that changes product code merges on the green check, its tests and coverage, and a review round that ended clean (decisions 10 and 12, decision 21 rule 4)
+- **Amended:** 2026-12-08, by the owner's decision in chat, "yes, switch to milestone trials": the owner tries only the pull request that closes a milestone ticket, and the milestone tickets are listed; every other pull request that changes product code merges on the green check, its tests and coverage, and a review round that ended clean (decisions 10 and 12, decision 21 rules 3 and 4)
 
 ## Context
 
