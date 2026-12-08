@@ -175,10 +175,9 @@ fn status_reports_the_server_version_over_the_owner_socket() {
     let _server = Server::start(&folders);
     let output = folders.run(&["status"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(
-        stdout(&output).trim_end(),
-        format!(r#"{{"ok":true,"data":{{"version":"{VERSION}"}}}}"#)
-    );
+    let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["data"]["version"], VERSION, "{answer}");
 }
 
 #[test]

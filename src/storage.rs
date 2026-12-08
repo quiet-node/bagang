@@ -12,17 +12,17 @@ pub(crate) mod testing;
 mod upgrade;
 mod worker;
 
-pub(crate) use backup::{
-    BackupError, Kind as BackupKind, UpgradeBackup, before_upgrade, remove_temporary,
-};
-pub(crate) use jobs::{Failure, JOBS, Job, JobRecord, RETRY, due};
+pub(crate) use backup::{BackupError, UpgradeBackup, before_upgrade, remove_temporary};
+#[cfg(test)]
+pub(crate) use jobs::JobRecord;
+pub(crate) use jobs::{JOBS, Job, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation};
 pub(crate) use keys::{KeyId, KeyKind};
 pub(crate) use upgrade::SCHEMA_VERSION;
 
 use connection::Role;
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The database file inside the data folder.
 pub(crate) const DATABASE_FILE: &str = "bagang.db";
@@ -93,6 +93,10 @@ pub(crate) enum Opened {
 pub(crate) struct Database {
     readers: worker::Worker,
     writer: worker::Worker,
+    /// The database file.
+    path: PathBuf,
+    /// Held while a backup runs, so one runs at a time.
+    maintenance: tokio::sync::Mutex<()>,
 }
 
 /// Read access on a read-only connection.
@@ -133,6 +137,8 @@ pub(crate) fn open(path: &Path) -> Result<Opened, StorageError> {
     Ok(Opened::Ready(Database {
         readers: worker::Worker::start("bagang-reader", readers)?,
         writer: worker::Worker::start("bagang-writer", vec![writer])?,
+        path: path.to_path_buf(),
+        maintenance: tokio::sync::Mutex::new(()),
     }))
 }
 

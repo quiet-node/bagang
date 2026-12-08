@@ -125,7 +125,10 @@ fn opening_a_new_file_creates_the_current_schema() {
     drop(ready(&path));
     let conn = raw(&path);
     assert_eq!(pragma_i64(&conn, "user_version"), i64::from(SCHEMA_VERSION));
-    assert_eq!(tables(&conn), ["batches", "journal_entries", "keys"]);
+    assert_eq!(
+        tables(&conn),
+        ["batches", "journal_entries", "keys", "scheduled_jobs"]
+    );
 }
 
 #[test]

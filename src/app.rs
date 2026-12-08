@@ -76,8 +76,9 @@ pub enum Kind {
     Full,
 }
 
-/// Loads the settings and runs `command`. Returns the exit code; an error is a fatal path and exits non-zero.
+/// Sets the file creation mask so every file and folder the engine creates is for the owner's account only, then loads the settings and runs `command`. Returns the exit code; an error is a fatal path and exits non-zero.
 pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let settings = settings::load(
         startup.data_dir.as_deref(),
         startup.home.as_deref(),

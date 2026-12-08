@@ -1,6 +1,6 @@
 //! The owner's backup command (ADR-0025 decision 3, ADR-0007 decision 8, ADR-0017 decision 13).
 
-use super::{Caller, OpError};
+use super::{Caller, OpError, owner_only};
 use crate::storage::Database;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +27,10 @@ pub(crate) async fn backup(
     backups: &Path,
     now: jiff::Timestamp,
 ) -> Result<BackupMade, OpError> {
-    let _ = (database, caller, backups, now);
-    todo!()
+    owner_only(&caller)?;
+    let file = database.backup(backups, now).await?;
+    Ok(BackupMade {
+        file,
+        notice: NOTICE,
+    })
 }

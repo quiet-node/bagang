@@ -4,6 +4,7 @@
 
 use super::{Database, Reader, Reply, StorageError};
 use jiff::{SignedDuration, Timestamp};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// A job the scheduler runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,15 +57,31 @@ pub(crate) struct JobRecord {
 
 /// Whether a job is due at `now`: one that never ran, one whose next try has come, and one whose last run lies in the future, because the clock was set back (ADR-0015 decision 7).
 pub(crate) fn due(record: Option<&JobRecord>, now: Timestamp) -> bool {
-    let _ = (record, now);
-    todo!()
+    record.is_none_or(|record| record.last_run_at > now || now >= record.next_try_at)
 }
 
 impl Reader<'_> {
     /// The stored state of `job`, or `None` when it never ran.
     pub(crate) fn job(&self, job: Job) -> Result<Option<JobRecord>, StorageError> {
-        let _ = job;
-        todo!()
+        let row = self
+            .conn
+            .query_row(
+                "SELECT last_run_at, last_result, last_ok_at, last_failure_at, last_failure, next_try_at
+                 FROM scheduled_jobs WHERE name = ?1",
+                params![job.name()],
+                |row| {
+                    Ok(RawJob {
+                        last_run_at: row.get(0)?,
+                        last_result: row.get(1)?,
+                        last_ok_at: row.get(2)?,
+                        last_failure_at: row.get(3)?,
+                        last_failure: row.get(4)?,
+                        next_try_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        row.map(RawJob::into_record).transpose()
     }
 }
 
@@ -76,14 +93,100 @@ impl Database {
         at: Timestamp,
         outcome: Result<(), String>,
     ) -> Reply<Result<(), StorageError>> {
-        let _ = (job, at, outcome);
-        todo!()
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let _ = reply.send(record(conn, job, at, outcome));
+        }));
+        receiver
     }
 
     /// Runs `PRAGMA optimize` on the write connection (ADR-0011 decision 6).
     pub(crate) fn optimize(&self) -> Reply<Result<(), StorageError>> {
-        todo!()
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let _ = reply.send(
+                conn.execute_batch("PRAGMA optimize")
+                    .map_err(StorageError::from),
+            );
+        }));
+        receiver
     }
+}
+
+/// A job's row before its times are checked.
+struct RawJob {
+    last_run_at: i64,
+    last_result: String,
+    last_ok_at: Option<i64>,
+    last_failure_at: Option<i64>,
+    last_failure: Option<String>,
+    next_try_at: i64,
+}
+
+impl RawJob {
+    fn into_record(self) -> Result<JobRecord, StorageError> {
+        let failure = match (self.last_failure_at, self.last_failure) {
+            (Some(at), Some(reason)) => Some(Failure {
+                at: time(at)?,
+                reason,
+            }),
+            _ => None,
+        };
+        Ok(JobRecord {
+            last_run_at: time(self.last_run_at)?,
+            last_ok: self.last_result == "ok",
+            last_ok_at: self.last_ok_at.map(time).transpose()?,
+            last_failure: failure,
+            next_try_at: time(self.next_try_at)?,
+        })
+    }
+}
+
+fn time(millis: i64) -> Result<Timestamp, StorageError> {
+    Timestamp::from_millisecond(millis).map_err(|error| StorageError::Internal(Box::new(error)))
+}
+
+/// Writes a run of `job` in one immediate transaction on the write connection.
+fn record(
+    conn: &mut Connection,
+    job: Job,
+    at: Timestamp,
+    outcome: Result<(), String>,
+) -> Result<(), StorageError> {
+    let (result, wait, failure) = match outcome {
+        Ok(()) => ("ok", job.every(), None),
+        Err(reason) => ("failed", RETRY, Some(reason)),
+    };
+    let next = at
+        .checked_add(wait)
+        .map_err(|error| StorageError::Internal(Box::new(error)))?;
+    let run = at.as_millisecond();
+    let ok_at = failure.is_none().then_some(run);
+    let failure_at = failure.is_some().then_some(run);
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO scheduled_jobs
+             (name, last_run_at, last_result, last_ok_at, last_failure_at, last_failure, next_try_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (name) DO UPDATE SET
+             last_run_at = excluded.last_run_at,
+             last_result = excluded.last_result,
+             last_ok_at = coalesce(excluded.last_ok_at, last_ok_at),
+             last_failure_at = coalesce(excluded.last_failure_at, last_failure_at),
+             last_failure = coalesce(excluded.last_failure, last_failure),
+             next_try_at = excluded.next_try_at",
+        params![
+            job.name(),
+            run,
+            result,
+            ok_at,
+            failure_at,
+            failure,
+            next.as_millisecond()
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]

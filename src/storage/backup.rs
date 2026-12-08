@@ -1,7 +1,13 @@
 //! Backups (ADR-0017 decisions 9 and 13): a copy made with `VACUUM INTO` on a connection of its own (ADR-0011 decision 3), checked with `PRAGMA quick_check`, then renamed. Only then is the oldest backup of its kind removed.
 
+use super::connection::{self, Role};
+use super::jobs::Job;
 use super::{Database, StorageError};
 use jiff::Timestamp;
+use rusqlite::{Connection, OpenFlags};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// What a backup is made for. Each kind has its own name and its own count of files kept.
@@ -12,6 +18,38 @@ pub(crate) enum Kind {
     /// The backup made before an upgrade from schema version `from` to `to`: the last 3 are kept, apart from the daily ones.
     BeforeUpgrade { from: u32, to: u32 },
 }
+
+impl Kind {
+    /// The start of the name of each backup of this kind. The time follows it, so names of one kind sort by time.
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Daily => "bagang-backup-",
+            Self::BeforeUpgrade { .. } => "bagang-before-upgrade-",
+        }
+    }
+
+    /// How many backups of this kind are kept.
+    fn kept(self) -> usize {
+        match self {
+            Self::Daily => 14,
+            Self::BeforeUpgrade { .. } => 3,
+        }
+    }
+
+    /// The file name of a backup of this kind made at `now`, with the time in UTC to the millisecond.
+    fn file_name(self, now: Timestamp) -> String {
+        let time = now.strftime("%Y%m%dT%H%M%S%.3fZ");
+        match self {
+            Self::Daily => format!("{}{time}.db", self.prefix()),
+            Self::BeforeUpgrade { from, to } => {
+                format!("{}{time}-v{from}-to-v{to}.db", self.prefix())
+            }
+        }
+    }
+}
+
+/// What every temporary backup name holds after the final name, before its random part. A restore's temporary copy of the database uses it too.
+pub(super) const TEMPORARY: &str = ".tmp-";
 
 /// Why a backup was not made. The message names a folder or file, never a secret.
 #[derive(Debug, thiserror::Error)]
@@ -45,8 +83,26 @@ pub(crate) fn back_up(
     kind: Kind,
     now: Timestamp,
 ) -> Result<PathBuf, BackupError> {
-    let _ = (database, folder, kind, now);
-    todo!()
+    let unreachable = |source| BackupError::Unreachable {
+        folder: folder.to_path_buf(),
+        source,
+    };
+    match fs::DirBuilder::new().mode(0o700).create(folder) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(unreachable(error)),
+    }
+    let file = folder.join(kind.file_name(now));
+    let temporary = Temporary::create(&file).map_err(unreachable)?;
+    copy(database, &temporary.0)?;
+    check(&temporary.0)?;
+    fs::File::open(&temporary.0)
+        .and_then(|copy| copy.sync_all())
+        .map_err(internal)?;
+    fs::rename(&temporary.0, &file).map_err(internal)?;
+    sync_folder(folder)?;
+    prune(folder, kind);
+    Ok(file)
 }
 
 /// Makes the backup before an upgrade from `from` to `to`: in the backups folder, or in the data folder when the backups folder cannot be reached.
@@ -57,14 +113,147 @@ pub(crate) fn before_upgrade(
     (from, to): (u32, u32),
     now: Timestamp,
 ) -> Result<UpgradeBackup, BackupError> {
-    let _ = (database, backups, data, from, to, now);
-    todo!()
+    let kind = Kind::BeforeUpgrade { from, to };
+    match back_up(database, backups, kind, now) {
+        Ok(file) => Ok(UpgradeBackup {
+            file,
+            in_data_folder: false,
+        }),
+        Err(BackupError::Unreachable { .. }) => {
+            let file = back_up(database, data, kind, now)?;
+            tracing::warn!(
+                "the backups folder cannot be reached, so the backup before the upgrade is in the data folder"
+            );
+            Ok(UpgradeBackup {
+                file,
+                in_data_folder: true,
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Removes every temporary backup file left in `folder` by a backup or a restore that did not finish. A missing folder has none.
 pub(crate) fn remove_temporary(folder: &Path) -> Result<(), StorageError> {
-    let _ = folder;
-    todo!()
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(StorageError::Internal(Box::new(error))),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| StorageError::Internal(Box::new(error)))?;
+        let name = entry.file_name();
+        let temporary = name.to_str().is_some_and(|name| {
+            name.starts_with("bagang") && name.contains(&format!(".db{TEMPORARY}"))
+        });
+        if temporary {
+            fs::remove_file(entry.path())
+                .map_err(|error| StorageError::Internal(Box::new(error)))?;
+        }
+    }
+    Ok(())
+}
+
+/// A temporary file, removed when dropped unless it was renamed away first.
+struct Temporary(PathBuf);
+
+impl Temporary {
+    /// Creates an empty file beside `file`, with a random part in its name, readable and writable by the owner's account only. `VACUUM INTO` writes into an empty file.
+    fn create(file: &Path) -> std::io::Result<Self> {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(std::io::Error::other)?;
+        let mut name = file.as_os_str().to_owned();
+        name.push(TEMPORARY);
+        for byte in random {
+            name.push(format!("{byte:02x}"));
+        }
+        let path = PathBuf::from(name);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        // After the rename the file is gone, and there is nothing to remove.
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Copies the database into the empty file `into` on a read-only connection of its own. The copy holds every change committed when it began.
+fn copy(database: &Path, into: &Path) -> Result<(), BackupError> {
+    let into = into
+        .to_str()
+        .ok_or_else(|| StorageError::Internal("a backup path is not UTF-8".into()))?;
+    let source = connection::open(database, Role::Reader)?;
+    source
+        .execute("VACUUM INTO ?1", [into])
+        .map_err(StorageError::from)?;
+    Ok(())
+}
+
+/// Checks the copy with `PRAGMA quick_check`, on a read-only connection.
+fn check(copy: &Path) -> Result<(), BackupError> {
+    let conn = Connection::open_with_flags(
+        copy,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(StorageError::from)?;
+    let mut statement = conn
+        .prepare("PRAGMA quick_check")
+        .map_err(StorageError::from)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(StorageError::from)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StorageError::from)?;
+    if rows == ["ok"] {
+        Ok(())
+    } else {
+        Err(BackupError::CheckFailed)
+    }
+}
+
+/// Syncs `folder`, so a rename in it is on disk.
+pub(super) fn sync_folder(folder: &Path) -> Result<(), BackupError> {
+    fs::File::open(folder)
+        .and_then(|folder| folder.sync_all())
+        .map_err(internal)
+}
+
+/// Removes the oldest backups of `kind` in `folder` beyond the number kept. A failure is logged: the new backup is made either way.
+fn prune(folder: &Path, kind: Kind) {
+    let names = fs::read_dir(folder).and_then(|entries| {
+        entries
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<Vec<_>, _>>()
+    });
+    let mut names: Vec<String> = match names {
+        Ok(names) => names
+            .into_iter()
+            .filter_map(|name| name.into_string().ok())
+            .filter(|name| name.starts_with(kind.prefix()) && name.ends_with(".db"))
+            .collect(),
+        Err(error) => {
+            tracing::warn!(reason = %error, "old backups could not be listed");
+            return;
+        }
+    };
+    names.sort_unstable();
+    let extra = names.len().saturating_sub(kind.kept());
+    for name in &names[..extra] {
+        if let Err(error) = fs::remove_file(folder.join(name)) {
+            tracing::warn!(reason = %error, "an old backup could not be removed");
+        }
+    }
+}
+
+fn internal(error: std::io::Error) -> BackupError {
+    BackupError::Storage(StorageError::Internal(Box::new(error)))
 }
 
 impl Database {
@@ -74,8 +263,17 @@ impl Database {
         folder: &Path,
         now: Timestamp,
     ) -> Result<PathBuf, BackupError> {
-        let _ = (folder, now);
-        todo!()
+        let _one_at_a_time = self.maintenance.lock().await;
+        let database = self.path.clone();
+        let into = folder.to_path_buf();
+        let made = tokio::task::spawn_blocking(move || back_up(&database, &into, Kind::Daily, now))
+            .await
+            .map_err(|error| StorageError::Internal(Box::new(error)))?;
+        let outcome = made.as_ref().map(drop).map_err(ToString::to_string);
+        self.record_job(Job::Backup, now, outcome)
+            .await
+            .map_err(|error| StorageError::Internal(Box::new(error)))??;
+        made
     }
 }
 

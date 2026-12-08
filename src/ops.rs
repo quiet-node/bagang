@@ -9,7 +9,7 @@ pub(crate) use keys::{
     remove_key,
 };
 
-use crate::storage::{BackupError, Database, KeyId, KeyKind, StorageError, UpgradeBackup};
+use crate::storage::{BackupError, Database, Job, KeyId, KeyKind, StorageError, UpgradeBackup};
 use std::path::PathBuf;
 
 /// The engine's own version, which the tool states in `Bagang-Version` and the server checks (ADR-0016 decision 13).
@@ -88,8 +88,34 @@ pub(crate) async fn status(
     _request: StatusRequest,
     upgrade: Option<&UpgradeBackup>,
 ) -> Result<Status, OpError> {
-    let _ = (database, caller, upgrade);
-    todo!()
+    owner_only(&caller)?;
+    let record = database
+        .read(|reader| reader.job(Job::Backup))
+        .await
+        .map_err(gone)??;
+    let (last_backup_at, last_failure) = record.map_or((None, None), |record| {
+        let failure = record.last_failure.map(|failure| BackupFailure {
+            at: failure.at,
+            reason: failure.reason,
+        });
+        (record.last_ok_at, failure)
+    });
+    Ok(Status {
+        version: VERSION,
+        backups: Backups {
+            last_backup_at,
+            last_failure,
+            before_upgrade: upgrade.map(|upgrade| BeforeUpgrade {
+                file: upgrade.file.clone(),
+                in_data_folder: upgrade.in_data_folder,
+            }),
+        },
+    })
+}
+
+/// The storage thread dropped the reply: it ended, which only a panic does.
+fn gone(error: tokio::sync::oneshot::error::RecvError) -> OpError {
+    OpError::Internal(Box::new(error))
 }
 
 /// An operation's error. Its code is returned in the response envelope, and a released code is never renamed (ADR-0025 decision 8).

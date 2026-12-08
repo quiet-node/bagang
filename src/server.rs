@@ -104,7 +104,10 @@ impl Server {
         })?;
         let (owner, socket) = bind_owner_socket(socket_path)?;
         storage::remove_temporary(&settings.data_dir)?;
-        storage::remove_temporary(&settings.backups_dir)?;
+        // The backups folder may be on a disk that is not attached; the daily backup reports that.
+        if let Err(error) = storage::remove_temporary(&settings.backups_dir) {
+            tracing::warn!(reason = %error, "temporary backup files in the backups folder could not be removed");
+        }
         let file = settings.data_dir.join(storage::DATABASE_FILE);
         let upgrade = match upgrade_from(&storage::inspect(&file)?) {
             Some(versions) => Some(
@@ -204,8 +207,10 @@ impl Drop for Scheduler {
 
 /// The schema versions of an upgrade that needs a backup first: a database that holds a schema and is behind. A new file, at version 0, holds nothing to back up.
 fn upgrade_from(schema: &Schema) -> Option<(u32, u32)> {
-    let _ = schema;
-    todo!()
+    match *schema {
+        Schema::Behind { found, known } if found > 0 => Some((found, known)),
+        _ => None,
+    }
 }
 
 /// How long a deliberate stop waits for open requests to finish.
