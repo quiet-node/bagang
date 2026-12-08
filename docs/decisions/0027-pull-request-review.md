@@ -15,6 +15,7 @@
 - **Amended:** 2026-12-06, the open item on review in CI points to the CI allowance decision of ADR-0026, which closed the open item it named, and a documents or harness review runs once CI is green or its recorded stand-in exists (decision 13)
 - **Amended:** 2026-12-06, [ADR-0020](0020-code-layout-and-rust-tools.md) named among the harness paths, as ADR-0021 decision 15 now lists it (decision 2)
 - **Amended:** 2026-12-07, at the owner's direction after one pull request took 10 rounds: a bar of real, reachable failures with exclusions (decision 3), a reviewer that reports what a strong team would hold a merge for (decision 1), at most 3 rounds with rounds 2 and 3 on the fix only and no restart (decisions 5 and 6), and a short round comment (decision 7)
+- **Amended:** 2026-12-08, the open item on review in CI: while the repository is public, standard GitHub-hosted runners draw nothing from the CI allowance ([ADR-0026](0026-test-strategy-and-engineering-standards.md) decision 27)
 
 ## Context
 
@@ -89,4 +90,4 @@ The following was checked on 2026-12-06.
 ## Open items
 
 - After the first 20 pull requests, measure how many confirmed findings were real and how many defects reached the owner's trial, and adjust the panel sizes.
-- Whether to run the review inside CI with Claude Code's GitHub Action, which would draw on the monthly CI allowance ([ADR-0026](0026-test-strategy-and-engineering-standards.md) decision 27).
+- Whether to run the review inside CI with Claude Code's GitHub Action. While the repository is public, its runs on standard GitHub-hosted runners draw nothing from the monthly CI allowance ([ADR-0026](0026-test-strategy-and-engineering-standards.md) decision 27).
