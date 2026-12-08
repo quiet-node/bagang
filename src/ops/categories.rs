@@ -6,14 +6,25 @@ use crate::storage::{
 };
 
 /// The change a request asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Change {
     Create,
 }
 
 /// The request of `edit_categories`. With `preview`, the change runs and is rolled back (ADR-0025 decision 14).
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EditCategoriesRequest {
     pub(crate) change: Change,

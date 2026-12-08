@@ -3,6 +3,7 @@
 mod backup;
 mod common;
 mod keys;
+mod mcp;
 mod operations;
 mod server;
 mod startup;

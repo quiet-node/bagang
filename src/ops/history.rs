@@ -4,7 +4,8 @@ use super::{Caller, OpError, PAGE, gone};
 use crate::storage::{Database, Entry, EntryId, KeyKind, StorageError};
 
 /// The request of `history`. `agent` names a key; without it every entry is listed. Without a cursor the list starts at the newest entry.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HistoryRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
