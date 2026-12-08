@@ -172,6 +172,11 @@ The test of what counts as no terminal, or confined (Trust boundary above), run 
 
 **Claude desktop app 18.35363.2, Chat.** The owner ran it by hand in a new Chat, in the app's auto mode. The model was Opus 5.5, and the app switched to Opus 4.8 during the test.
 
+- **The Chat's tools menu:**
+  - three connectors switched on, one of them screen control;
+  - Add folder, Research, and Design system;
+  - seven plugins: seedance-blocking, build-awwwards-quality-sites, deep-research, google-workspace, import-memory, morning, and skill-creator.
+
 - **The helper.** Its config file started `mcp-remote` 0.18.0, a local helper program. The helper read the key from a file readable only by the owner and sent it as the `Authorization` header. The `history` tool answered.
 - **No terminal.** Asked to run `hostname` on the Mac, the Chat could not.
   - Its shell runs in a Linux virtual machine, not on the Mac.
