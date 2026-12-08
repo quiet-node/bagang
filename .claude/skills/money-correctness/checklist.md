@@ -9,7 +9,7 @@ Walk this list before a commit and in a review. The checklist passes only when e
 - Does the cents type implement no arithmetic operator trait (`Add`, `Sub`, `Neg`, `Mul`, `Div`, `Rem`, `Sum`, `Product`, or an `Assign` form), and does every method on it use checked arithmetic, never a wrapping, saturating, or overflowing form (ADR-0023 decision 26)?
 - Is every amount column `INTEGER` holding an `i64` count of cents (ADR-0023 decision 21)?
 - Is each source's sign mapped once, at the edge, as the table of ADR-0023 decision 23 says, with a test for that mapping?
-- Is a transaction that is not in US dollars skipped and counted in the report (ADR-0023 decision 25)?
+- From a sync or an OFX or QFX import, is a transaction that is not in US dollars left unstored and counted as skipped in the report? For a CSV file, is a command that names no currency refused, and is any stated currency other than `USD` refused with `currency_not_usd`, with nothing from the file stored (ADR-0023 decision 25, ADR-0024 decisions 5 and 7)?
 - Does every total use the one counted predicate, does the pending line follow its exception, and does the work queue list uncategorized transactions that are not marked as a duplicate and have a live link, pending or posted (ADR-0023 decision 29, ADR-0025 decision 4)?
 - Is each journal entry written in the same database transaction as its change, inside a batch, in a transaction that takes the write lock when it begins (ADR-0003 decisions 1 and 4, ADR-0011 decision 4)?
 - Is the journal never updated or deleted, with no `UPDATE`, `DELETE`, `INSERT OR REPLACE`, or `REPLACE INTO` on journal entries (the last two delete the existing row), and is a correction a new entry (ADR-0003 decision 2)?

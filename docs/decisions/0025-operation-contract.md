@@ -4,6 +4,7 @@
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-06, how an error is returned on each channel, where codes are defined, how they are kept stable, and what an error logs (build-readiness audit)
 - **Amended:** 2026-12-08, undo of a rule's category after a correction or a merge reaches the transactions the rule classified later (readiness audit, finding U1)
+- **Amended:** 2026-12-08, an undo that would restore a category merged away since is refused with `category_merged` (readiness audit, finding U1)
 
 ## Context
 
@@ -74,7 +75,7 @@ This record lists every operation once and sets the rules that hold for all of t
 19. **A batch made by a provider sync is never undone, by anyone.** Bank facts stay frozen.
 20. **A batch made on the owner channel, or the batch that applies an approved category change, is undone only by an owner command,** and only where the record for that command says it can. An approved category change is an owner batch whichever path approved it, the client's dialog or an owner command, because the approval is the owner's act ([ADR-0009](0009-owner-approval-for-category-changes.md) decision 5). Key creation, key removal, restore, and connecting, repairing, or removing a connection cannot be undone. A key created by mistake is removed by the owner.
 21. **An undo that would change the category list is a category change.** An agent key cannot perform it.
-22. **Undoing a batch that created a rule returns to the work queue every transaction whose current category was set by that rule.** Its cost follows the number of those transactions, not the size of the batch. An undo that restores the category of a rule, after a correction or a merge, gives every transaction whose current category was set by that rule the restored category, in the undo batch, including one the rule classified after the batch. A transaction whose category was changed directly since is left as it is ([ADR-0003](0003-change-journal-and-undo.md) decision 5).
+22. **Undoing a batch that created a rule returns to the work queue every transaction whose current category was set by that rule.** Its cost follows the number of those transactions, not the size of the batch. An undo that restores the category of a rule, after a correction or a merge, gives every transaction whose current category was set by that rule the restored category, in the undo batch, including one the rule classified after the batch. A transaction whose category was changed directly since is left as it is. An undo that would restore a category merged into another since is refused with `category_merged`, naming the batch of that merge ([ADR-0003](0003-change-journal-and-undo.md) decision 5).
 
 ### Explaining a category
 
