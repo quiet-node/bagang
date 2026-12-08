@@ -1,0 +1,11 @@
+{
+  "error_type": "ITEM_ERROR",
+  "error_code": "ITEM_LOGIN_REQUIRED",
+  "error_message": "the login details of this item have changed",
+  "display_message": null,
+  "request_id": "request-placeholder-14",
+  "causes": [],
+  "status": 400,
+  "documentation_url": "https://plaid.com/docs/errors/",
+  "suggested_action": null
+}

@@ -1,0 +1,11 @@
+{
+  "error_type": "ITEM_ERROR",
+  "error_code": "ITEM_NOT_FOUND",
+  "error_message": "The Item you requested cannot be found.",
+  "display_message": null,
+  "request_id": "request-placeholder-14",
+  "causes": [],
+  "status": 400,
+  "documentation_url": "https://plaid.com/docs/errors/",
+  "suggested_action": null
+}
