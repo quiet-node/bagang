@@ -1,7 +1,7 @@
 //! The change journal (ADR-0003): every change is written with its journal entry, in one transaction, inside a batch.
 
 use super::{KeyId, StorageError};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 /// A batch identifier. It only grows, and is never reused (ADR-0003 decision 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -9,6 +9,7 @@ pub(crate) struct BatchId(pub(super) i64);
 
 /// Who made a batch (ADR-0023 decision 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
 pub(crate) enum Actor {
     Agent(KeyId),
     Owner,
@@ -17,6 +18,7 @@ pub(crate) enum Actor {
 
 /// The operation that created a batch. Its name is stored, so a name is never changed once released.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
 pub(crate) enum Operation {
     CreateKey,
     RemoveKey,
@@ -25,13 +27,17 @@ pub(crate) enum Operation {
 impl Operation {
     /// The name stored in the batch.
     pub(crate) fn name(self) -> &'static str {
-        todo!("{self:?}")
+        match self {
+            Self::CreateKey => "create_key",
+            Self::RemoveKey => "remove_key",
+        }
     }
 }
 
 /// Whether a change is saved, or run and rolled back as a preview (ADR-0025 decision 14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
     Save,
     #[cfg_attr(not(test), expect(dead_code, reason = "called from #13"))]
     Preview,
@@ -61,7 +67,7 @@ pub(crate) struct Journal<'t> {
 
 impl Journal<'_> {
     /// The batch being written.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #29"))]
+    #[expect(dead_code, reason = "called from #13")]
     pub(crate) fn batch(&self) -> BatchId {
         self.batch
     }
@@ -74,8 +80,17 @@ impl Journal<'_> {
         old: Option<&serde_json::Value>,
         new: Option<&serde_json::Value>,
     ) -> Result<(), StorageError> {
-        let _ = (record, field, old, new, &mut self.entries);
-        todo!()
+        let old = old.map(serde_json::Value::to_string);
+        let new = new.map(serde_json::Value::to_string);
+        match record {
+            Record::Key(key) => self.tx.execute(
+                "INSERT INTO journal_entries (batch_id, key_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![self.batch.0, key.0, field, old, new],
+            )?,
+        };
+        self.entries += 1;
+        Ok(())
     }
 }
 
@@ -86,8 +101,34 @@ pub(super) fn write_batch<T, E: From<StorageError>>(
     mode: Mode,
     change: impl FnOnce(&mut Journal<'_>) -> Result<T, E>,
 ) -> Result<(Option<BatchId>, T), E> {
-    let _ = (conn, batch, mode, change);
-    todo!()
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StorageError::from)?;
+    let (actor, agent_key) = match batch.actor {
+        Actor::Agent(key) => ("agent", Some(key.0)),
+        Actor::Owner => ("owner", None),
+        Actor::Engine => ("engine", None),
+    };
+    let now = batch.now.as_millisecond();
+    tx.execute(
+        "INSERT INTO batches (created_at, actor, agent_key_id, operation) VALUES (?1, ?2, ?3, ?4)",
+        params![now, actor, agent_key, batch.operation.name()],
+    )
+    .map_err(StorageError::from)?;
+    let id = BatchId(tx.last_insert_rowid());
+    let mut journal = Journal {
+        tx: &tx,
+        batch: id,
+        now,
+        entries: 0,
+    };
+    let value = change(&mut journal)?;
+    if journal.entries == 0 || mode == Mode::Preview {
+        // Dropping the transaction rolls it back.
+        return Ok((None, value));
+    }
+    tx.commit().map_err(StorageError::from)?;
+    Ok((Some(id), value))
 }
 
 #[cfg(test)]

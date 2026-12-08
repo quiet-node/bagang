@@ -1,7 +1,7 @@
 //! The upgrade runner (ADR-0017 decisions 7, 8, 10 and 12). Each step is one SQL file, `upgrade/<n>.sql`, listed in `STEPS`.
 
 use super::{NewerDatabase, StorageError};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 /// One upgrade step: the schema version it reaches, and its SQL.
 pub(super) struct Step {
@@ -37,14 +37,49 @@ pub(super) enum Outcome {
 ///
 /// Foreign key checks are switched off before the transaction and back on after it, whether it commits or not. `PRAGMA foreign_key_check` runs before the commit, and a violation cancels the upgrade. The version is read again inside the transaction, and a newer database is left as it was.
 pub(super) fn run(conn: &mut Connection, steps: &[Step]) -> Result<Outcome, StorageError> {
-    let _ = (conn, steps);
-    todo!()
+    // PRAGMA foreign_keys does nothing inside a transaction, so it is switched outside it.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let outcome = apply(conn, steps);
+    let restored = conn.pragma_update(None, "foreign_keys", true);
+    let outcome = outcome?;
+    restored?;
+    Ok(outcome)
+}
+
+/// Runs the pending steps in one immediate transaction, with foreign key checks already off.
+fn apply(conn: &mut Connection, steps: &[Step]) -> Result<Outcome, StorageError> {
+    let known = steps.last().map_or(0, |step| step.version);
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found = user_version(&tx)?;
+    if found > known {
+        return Ok(Outcome::Newer(NewerDatabase { found, known }));
+    }
+    if found == known {
+        return Ok(Outcome::Current);
+    }
+    for step in steps.iter().filter(|step| step.version > found) {
+        tx.execute_batch(step.sql)?;
+    }
+    tx.pragma_update(None, "user_version", known)?;
+    let violation = tx
+        .prepare("PRAGMA foreign_key_check")?
+        .query([])?
+        .next()?
+        .is_some();
+    if violation {
+        return Err(StorageError::UpgradeViolation { version: known });
+    }
+    tx.commit()?;
+    Ok(Outcome::Upgraded {
+        from: found,
+        to: known,
+    })
 }
 
 /// Reads SQLite's built-in version number, where the schema version is kept.
 pub(super) fn user_version(conn: &Connection) -> Result<u32, StorageError> {
-    let _ = conn;
-    todo!()
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    u32::try_from(version).map_err(|error| StorageError::Internal(Box::new(error)))
 }
 
 #[cfg(test)]

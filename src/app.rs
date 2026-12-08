@@ -1,6 +1,7 @@
 //! The engine's entry point, called by `main` with what it read from the environment.
 
 use crate::settings;
+use crate::storage::{self, Opened};
 use std::path::PathBuf;
 
 /// What `main` reads once at startup: the environment and the release mark (ADR-0017 decision 16, ADR-0022 decision 5).
@@ -13,18 +14,25 @@ pub struct Startup {
     pub release_build: bool,
 }
 
-/// Loads the settings and reports where the engine would run.
+/// Loads the settings, opens the database in the data folder, upgrading it if it needs it, and reports where the engine would run.
 pub fn run(startup: &Startup) -> anyhow::Result<()> {
     let settings = settings::load(
         startup.data_dir.as_deref(),
         startup.home.as_deref(),
         startup.release_build,
     )?;
+    let database = settings.data_dir.join(storage::DATABASE_FILE);
+    match storage::open(&database)? {
+        Opened::Ready(_) => {}
+        Opened::Newer(newer) => return Err(newer.into()),
+    }
     println!(
-        "bagang {}: data folder {}, port {}",
+        "bagang {}: data folder {}, port {}, database {} at schema version {}",
         env!("CARGO_PKG_VERSION"),
         settings.data_dir.display(),
-        settings.port
+        settings.port,
+        database.display(),
+        storage::SCHEMA_VERSION
     );
     Ok(())
 }

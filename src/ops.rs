@@ -19,14 +19,22 @@ impl OpError {
     /// The stable code: lower snake_case.
     #[cfg_attr(not(test), expect(dead_code, reason = "called from #9"))]
     pub(crate) fn code(&self) -> &'static str {
-        todo!("{self:?}")
+        match self {
+            Self::Internal(_) => "internal",
+            Self::KeyNameTaken => "key_name_taken",
+            Self::KeyNotFound => "key_not_found",
+        }
     }
 }
 
 impl From<StorageError> for OpError {
     fn from(error: StorageError) -> Self {
-        let _ = error;
-        todo!()
+        match error {
+            StorageError::Internal(source) => Self::Internal(source),
+            StorageError::UpgradeViolation { .. } => Self::Internal(Box::new(error)),
+            StorageError::KeyNameTaken => Self::KeyNameTaken,
+            StorageError::KeyNotFound => Self::KeyNotFound,
+        }
     }
 }
 

@@ -135,7 +135,7 @@ fn reopening_a_current_database_changes_nothing() {
     let database = ready(&path);
     create_key(&database, "agent", 1).unwrap();
     drop(database);
-    let cookie = pragma_i64(&raw(&path), "schema_version");
+    let before = schema_objects(&raw(&path));
     let database = ready(&path);
     let keys = database
         .read(|reader| reader.keys())
@@ -144,7 +144,37 @@ fn reopening_a_current_database_changes_nothing() {
         .unwrap();
     assert_eq!(keys.len(), 1);
     drop(database);
-    assert_eq!(pragma_i64(&raw(&path), "schema_version"), cookie);
+    let conn = raw(&path);
+    assert_eq!(schema_objects(&conn), before);
+    assert_eq!(pragma_i64(&conn, "user_version"), i64::from(SCHEMA_VERSION));
+}
+
+/// The schema's own tables, indexes, and triggers, without the statistics tables that SQLite's optimize command adds.
+fn schema_objects(conn: &Connection) -> Vec<(String, String)> {
+    let mut statement = conn
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn opening_runs_the_optimize_command_on_the_write_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    create_key(&ready(&path), "agent", 1).unwrap();
+    drop(ready(&path));
+    let analyzed: i64 = raw(&path)
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'sqlite_stat1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(analyzed, 1, "PRAGMA optimize=0x10002 analyzed no table");
 }
 
 #[test]
@@ -169,8 +199,9 @@ fn a_newer_database_is_reported_with_both_versions_and_left_as_it_was() {
         assert!(message.contains(&found.to_string()), "{message}");
         assert!(message.contains(&SCHEMA_VERSION.to_string()), "{message}");
         assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(!dir.path().join(format!("{DATABASE_FILE}-wal")).exists());
-        assert!(!dir.path().join(format!("{DATABASE_FILE}-shm")).exists());
+        // A read-only connection may leave SQLite's empty side files, but never a written frame.
+        let wal = dir.path().join(format!("{DATABASE_FILE}-wal"));
+        assert!(!wal.exists() || fs::metadata(&wal).unwrap().len() == 0);
         assert_eq!(pragma_i64(&raw(&path), "user_version"), i64::from(found));
     }
 }
@@ -178,11 +209,13 @@ fn a_newer_database_is_reported_with_both_versions_and_left_as_it_was() {
 #[test]
 fn a_newer_database_is_never_opened_for_writing() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let path = database_path(&dir);
-    create_newer_database(&path, SCHEMA_VERSION + 3, false);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-    assert!(matches!(open(&path).unwrap(), Opened::Newer(_)));
+    for write_ahead in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database_path(&dir);
+        create_newer_database(&path, SCHEMA_VERSION + 3, write_ahead);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(matches!(open(&path).unwrap(), Opened::Newer(_)));
+    }
 }
 
 #[test]
