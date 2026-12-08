@@ -1,17 +1,18 @@
 use super::backup::{BackupMade, NOTICE};
 use super::{
-    Agent, BackupFailure, BackupRequest, Backups, BeforeUpgrade, Caller, Change, CreateKeyRequest,
-    EditCategoriesRequest, HistoryRequest, ListKeysRequest, OpError, RemoveKeyRequest, Status,
-    StatusRequest, VERSION, backup, create_key, edit_categories, history, list_keys, remove_key,
-    status,
+    Agent, BackupFailure, BackupRequest, Backups, BeforeChange, Caller, Change, CreateKeyRequest,
+    EditCategoriesRequest, HistoryRequest, ListKeysRequest, NewerReport, OpError, RemoveKeyRequest,
+    RestoreRequest, Status, StatusRequest, VERSION, backup, create_key, edit_categories, history,
+    list_keys, remove_key, restore, status,
 };
 use crate::storage::{
     self, BackupError, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyId, KeyKind,
-    Opened, SafetyBackup, StorageError,
+    NewerDatabase, Opened, RestoreError, SafetyBackup, StorageError,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Every variant, so that adding one fails to compile here until it is listed.
 fn every_error() -> Vec<OpError> {
@@ -38,6 +39,12 @@ fn every_error() -> Vec<OpError> {
         OpError::BackupsUnreachable {
             folder: PathBuf::from("/Volumes/backup-disk"),
         },
+        OpError::BackupInvalid {
+            file: PathBuf::from("/tmp/notes.txt"),
+            reason: "it is not a database",
+        },
+        OpError::BackupNewer { found: 2, known: 1 },
+        OpError::DatabaseNewer { found: 2, known: 1 },
         OpError::CategoryNameInvalid,
         OpError::CategoryRequestWaiting {
             id: CategoryRequestId(3),
@@ -61,7 +68,10 @@ fn every_error() -> Vec<OpError> {
             | OpError::InvalidRequest
             | OpError::VersionMissing { .. }
             | OpError::VersionMismatch { .. }
-            | OpError::BackupsUnreachable { .. } => {}
+            | OpError::BackupsUnreachable { .. }
+            | OpError::BackupInvalid { .. }
+            | OpError::BackupNewer { .. }
+            | OpError::DatabaseNewer { .. } => {}
             OpError::CategoryNameInvalid
             | OpError::CategoryRequestWaiting { .. }
             | OpError::RequestTooLarge
@@ -78,9 +88,12 @@ fn codes_are_stable() {
     assert_eq!(
         codes,
         [
+            "backup_invalid",
+            "backup_newer",
             "backups_unreachable",
             "category_name_invalid",
             "category_request_waiting",
+            "database_newer",
             "host_refused",
             "internal",
             "invalid_request",
@@ -194,6 +207,7 @@ async fn status_reports_the_engine_version_and_no_backup_before_the_first() {
             .unwrap(),
         Status {
             version: VERSION,
+            database_newer: None,
             backups: Backups::default(),
         }
     );
@@ -237,7 +251,7 @@ async fn status_reports_the_last_backup_the_last_failure_and_the_backup_before_a
                     unreachable.display()
                 ),
             }),
-            before_upgrade: Some(BeforeUpgrade {
+            before_upgrade: Some(BeforeChange {
                 file: upgrade.file.clone(),
                 in_data_folder: true,
             }),
@@ -299,6 +313,131 @@ fn a_backup_error_maps_to_its_code() {
     );
 }
 
+#[tokio::test]
+async fn status_reports_a_database_newer_than_the_engine_with_both_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let newer = NewerDatabase { found: 9, known: 1 };
+    let database = Database::waiting_for_restore(&dir.path().join(DATABASE_FILE), newer);
+    let reported = status(&database, Caller::Owner, StatusRequest {}, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        reported.database_newer,
+        Some(NewerReport {
+            found: 9,
+            known: 1,
+            message: newer.to_string(),
+        })
+    );
+    assert_eq!(reported.backups, Backups::default());
+}
+
+#[tokio::test]
+async fn the_restore_command_names_the_backup_it_made_and_lists_every_active_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(ready(&dir));
+    let backups = dir.path().join("backups");
+    let kept = |name: &str| CreateKeyRequest {
+        name: name.to_owned(),
+        kind: KeyKind::Sorter,
+    };
+    create_key(&database, Caller::Owner, kept("kept"), now())
+        .await
+        .unwrap();
+    let removed = create_key(&database, Caller::Owner, kept("removed"), now())
+        .await
+        .unwrap();
+    let made = backup(&database, Caller::Owner, BackupRequest {}, &backups, now())
+        .await
+        .unwrap();
+    remove_key(
+        &database,
+        Caller::Owner,
+        RemoveKeyRequest { id: removed.id },
+        now(),
+    )
+    .await
+    .unwrap();
+    create_key(&database, Caller::Owner, kept("later"), now())
+        .await
+        .unwrap();
+    let later = now() + jiff::SignedDuration::from_mins(1);
+    let done = restore(
+        &database,
+        Caller::Owner,
+        RestoreRequest { file: made.file },
+        &backups,
+        later,
+    )
+    .await
+    .unwrap();
+    let active: Vec<&str> = done
+        .active_keys
+        .iter()
+        .map(|key| key.name.as_str())
+        .collect();
+    assert_eq!(active, ["kept"]);
+    assert!(done.active_keys.iter().all(|key| key.removed_at.is_none()));
+    assert!(!done.before_restore.in_data_folder);
+    assert!(done.before_restore.file.starts_with(&backups));
+    assert!(done.notice.contains("cannot be undone"));
+}
+
+#[tokio::test]
+async fn a_restore_of_a_file_that_is_not_a_backup_is_refused_with_its_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(ready(&dir));
+    let backups = dir.path().join("backups");
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "text").unwrap();
+    let error = restore(
+        &database,
+        Caller::Owner,
+        RestoreRequest { file: notes },
+        &backups,
+        now(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "backup_invalid");
+    assert!(error.to_string().contains("notes.txt"), "{error}");
+}
+
+#[test]
+fn a_restore_error_maps_to_its_code() {
+    let code = |error: RestoreError| OpError::from(error).code();
+    assert_eq!(
+        code(RestoreError::NotABackup {
+            file: PathBuf::from("/x"),
+            reason: "it is not a database",
+        }),
+        "backup_invalid"
+    );
+    assert_eq!(
+        code(RestoreError::Newer { found: 2, known: 1 }),
+        "backup_newer"
+    );
+    assert_eq!(
+        code(RestoreError::Backup(BackupError::CheckFailed)),
+        "internal"
+    );
+    assert_eq!(
+        code(RestoreError::Storage(StorageError::Internal("disk".into()))),
+        "internal"
+    );
+    assert_eq!(
+        OpError::from(NewerDatabase { found: 3, known: 1 }).code(),
+        "database_newer"
+    );
+}
+
+#[test]
+fn the_restore_request_names_one_file_and_refuses_an_unknown_field() {
+    assert!(serde_json::from_str::<RestoreRequest>(r#"{"file": "/b.db"}"#).is_ok());
+    assert!(serde_json::from_str::<RestoreRequest>("{}").is_err());
+    assert!(serde_json::from_str::<RestoreRequest>(r#"{"file": "/b.db", "x": 1}"#).is_err());
+}
+
 #[test]
 fn the_backup_request_refuses_an_unknown_field() {
     assert!(serde_json::from_str::<BackupRequest>("{}").is_ok());
@@ -335,6 +474,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("list_keys", [false, false, false, true]),
     ("remove_key", [false, false, false, true]),
     ("backup", [false, false, false, true]),
+    ("restore", [false, false, false, true]),
     ("edit_categories", [false, false, true, false]),
     ("history", [true, false, true, false]),
 ];
@@ -342,7 +482,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
 /// Runs the operation named `name` as `caller` with a valid request.
 async fn run(
     name: &str,
-    database: &Database,
+    database: &Arc<Database>,
     caller: Caller,
     backups: &std::path::Path,
 ) -> Result<(), OpError> {
@@ -354,6 +494,20 @@ async fn run(
         "backup" => backup(database, caller, BackupRequest {}, backups, now)
             .await
             .map(drop),
+        "restore" => {
+            let made = backup(database, Caller::Owner, BackupRequest {}, backups, now)
+                .await
+                .unwrap();
+            restore(
+                database,
+                caller,
+                RestoreRequest { file: made.file },
+                backups,
+                now,
+            )
+            .await
+            .map(drop)
+        }
         "create_key" => {
             let request = CreateKeyRequest {
                 name: format!("made-by-{}", caller_name(&caller)),
@@ -454,7 +608,7 @@ fn operations_are_found_by_their_caller_parameter() {
 #[tokio::test]
 async fn each_caller_may_run_exactly_what_the_authorization_table_allows() {
     let dir = tempfile::tempdir().unwrap();
-    let database = ready(&dir);
+    let database = Arc::new(ready(&dir));
     let backups = dir.path().join("backups");
     // The agent callers carry key 1, so it must exist: an agent's batch names its key.
     let agent = CreateKeyRequest {

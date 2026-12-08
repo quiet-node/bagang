@@ -60,11 +60,23 @@ pub(crate) fn journal_mode(path: &Path) -> String {
         .unwrap()
 }
 
+/// The identifier of every batch in the database at `path`, in order.
+pub(crate) fn batch_ids(path: &Path) -> Vec<i64> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn.prepare("SELECT id FROM batches ORDER BY id").unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 /// Removes every scheduled job's stored run, as a write that failed to record it leaves the state.
 pub(crate) fn forget_jobs(path: &Path) {
     let conn = Connection::open(path).unwrap();
     conn.execute("DELETE FROM scheduled_jobs", []).unwrap();
 }
+
 /// Every category request's identifier and state, in the order made.
 pub(crate) fn category_requests(path: &Path) -> Vec<(i64, String)> {
     let conn = Connection::open(path).unwrap();
@@ -75,5 +87,19 @@ pub(crate) fn category_requests(path: &Path) -> Vec<(i64, String)> {
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
         .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Sets the schema version of the database at `path`, as a newer or older engine would leave it.
+pub(crate) fn set_user_version(path: &Path, version: u32) {
+    let conn = Connection::open(path).unwrap();
+    conn.pragma_update(None, "user_version", version).unwrap();
+}
+
+/// The schema version of the database at `path`.
+pub(crate) fn user_version(path: &Path) -> u32 {
+    let conn =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap()
 }

@@ -53,6 +53,16 @@ pub(crate) struct Key {
     pub(crate) removed_at: Option<jiff::Timestamp>,
 }
 
+/// A key as the database a restore replaces holds it, read so the restore can carry it forward.
+#[derive(Debug)]
+pub(super) struct CarriedKey {
+    pub(super) id: i64,
+    pub(super) name: String,
+    pub(super) kind: String,
+    pub(super) hash: Vec<u8>,
+    pub(super) removed_at: Option<i64>,
+}
+
 impl Journal<'_> {
     /// Stores a new key with the SHA-256 `hash` of the key, and journals the new row, every column but the hash. A name that any key holds or held is refused.
     pub(crate) fn create_key(
@@ -113,6 +123,67 @@ impl Journal<'_> {
         )?;
         Ok(true)
     }
+
+    /// Carries one key of the replaced database into the restored one, so a restore never makes a removed key active again and never frees a used name (readiness finding SEC-4).
+    ///
+    /// A key the restored database holds active, and the replaced one held removed, is removed again at the time it was removed. A key the restored database lacks is added as removed, under its identifier when that is free, at the time it was removed or, for a key still active, at the restore. A key whose name another key holds in the restored database cannot be added, and stays unknown.
+    pub(super) fn carry_key(&mut self, key: &CarriedKey) -> Result<(), StorageError> {
+        let current: Option<(i64, Option<i64>)> = self
+            .tx
+            .query_row(
+                "SELECT id, removed_at FROM keys WHERE hash = ?1",
+                params![key.hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match current {
+            Some((id, None)) => {
+                if let Some(removed_at) = key.removed_at {
+                    self.tx.execute(
+                        "UPDATE keys SET removed_at = ?1 WHERE id = ?2",
+                        params![removed_at, id],
+                    )?;
+                    self.record(
+                        Record::Key(KeyId(id)),
+                        Some("removed_at"),
+                        None,
+                        Some(&json!(removed_at)),
+                    )?;
+                }
+            }
+            Some((_, Some(_))) => {}
+            None => self.add_removed(key)?,
+        }
+        Ok(())
+    }
+
+    /// Adds a key the restored database lacks, as removed.
+    fn add_removed(&mut self, key: &CarriedKey) -> Result<(), StorageError> {
+        let taken = |sql: &str, value: &dyn rusqlite::ToSql| {
+            self.tx
+                .query_row(sql, params![value], |_| Ok(()))
+                .optional()
+                .map(|found| found.is_some())
+        };
+        if taken("SELECT 1 FROM keys WHERE name = ?1", &key.name)? {
+            return Ok(());
+        }
+        let id = (!taken("SELECT 1 FROM keys WHERE id = ?1", &key.id)?).then_some(key.id);
+        let removed_at = key.removed_at.unwrap_or(self.now);
+        self.tx.execute(
+            "INSERT INTO keys (id, name, kind, hash, created_batch_id, removed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, key.name, key.kind, key.hash, self.batch.0, removed_at],
+        )?;
+        let added = KeyId(self.tx.last_insert_rowid());
+        let row = json!({
+            "name": key.name,
+            "kind": key.kind,
+            "created_batch_id": self.batch.0,
+            "removed_at": removed_at,
+        });
+        self.record(Record::Key(added), None, None, Some(&row))
+    }
 }
 
 /// Reads a key's row selected as `keys.id, keys.name, keys.kind, keys.created_batch_id, batches.created_at, keys.removed_at`, its batch joined for the time it was created.
@@ -166,6 +237,17 @@ impl Reader<'_> {
         let limit =
             i64::try_from(limit).map_err(|error| StorageError::Internal(Box::new(error)))?;
         let rows = statement.query_map(params![from, limit], key_from_row)?;
+        rows.map(|row| row?.into_key()).collect()
+    }
+
+    /// Every key that is not removed, in the order they were created.
+    pub(crate) fn active_keys(&self) -> Result<Vec<Key>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT keys.id, keys.name, keys.kind, keys.created_batch_id, batches.created_at, keys.removed_at
+             FROM keys JOIN batches ON batches.id = keys.created_batch_id
+             WHERE keys.removed_at IS NULL ORDER BY keys.id",
+        )?;
+        let rows = statement.query_map([], key_from_row)?;
         rows.map(|row| row?.into_key()).collect()
     }
 

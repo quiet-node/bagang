@@ -1,0 +1,137 @@
+//! Restore over the owner socket, and the mode of a database newer than the engine.
+
+use crate::common::{
+    Folders, Server, VERSION, create_key, http, owner, post, status, stdout, wait_until,
+};
+use std::fs;
+use std::path::PathBuf;
+
+/// Where SQLite keeps the schema version in the database file's header: 4 bytes, big-endian, at offset 60.
+const USER_VERSION_OFFSET: usize = 60;
+
+/// Runs `bagang backup` and returns the file it made.
+fn backup(folders: &Folders) -> PathBuf {
+    let output = folders.run(&["backup"]);
+    assert!(output.status.success(), "{output:?}");
+    let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    PathBuf::from(answer["data"]["file"].as_str().unwrap())
+}
+
+/// An agent request with `key` to a path no operation has: it passes the key check only with an active key.
+fn agent_request(server: &Server, key: &str) -> crate::common::Response {
+    let headers = format!(
+        "Host: {}\r\nBagang-Version: {VERSION}\r\nAuthorization: Bearer {key}\r\n",
+        server.address
+    );
+    http(&server.address, &post("/op/nothing", &headers))
+}
+
+#[test]
+fn a_restore_by_a_relative_path_brings_back_the_backup_and_lists_the_active_keys() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let kept = create_key(&folders, "kept", "full");
+    let file = backup(&folders);
+    let later = create_key(&folders, "later", "full");
+
+    let output = folders
+        .command(&["restore", file.file_name().unwrap().to_str().unwrap()])
+        .current_dir(file.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let active: Vec<&str> = answer["data"]["active_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|key| key["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(active, ["kept"]);
+    assert!(
+        answer["data"]["notice"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be undone")
+    );
+    let before = PathBuf::from(answer["data"]["before_restore"]["file"].as_str().unwrap());
+    assert!(before.exists(), "{before:?}");
+
+    assert_eq!(agent_request(&server, &kept).status, 404);
+    let refused = agent_request(&server, &later);
+    assert_eq!(refused.status, 401, "{refused:?}");
+    assert!(
+        refused.body.contains(r#""code":"key_removed""#),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_newer_database_serves_only_status_and_restore_until_a_backup_is_restored() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let key = create_key(&folders, "kept", "full");
+    let file = backup(&folders);
+    assert_eq!(server.stop().code(), Some(0));
+    let path = folders.data.join("bagang.db");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[USER_VERSION_OFFSET..USER_VERSION_OFFSET + 4].copy_from_slice(&2_u32.to_be_bytes());
+    fs::write(&path, &bytes).unwrap();
+
+    let server = Server::start(&folders);
+    let reported = status(&folders);
+    assert_eq!(reported["database_newer"]["found"], 2, "{reported}");
+    for args in [
+        &["key", "list"][..],
+        &["key", "create", "another", "--kind", "full"],
+        &["key", "remove", "1"],
+        &["backup"],
+    ] {
+        let output = folders.run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?} {output:?}");
+        assert!(
+            stdout(&output).contains(r#""code":"database_newer""#),
+            "{args:?} {output:?}"
+        );
+    }
+    let unknown = owner(
+        &folders.socket(),
+        &post("/owner/nothing", &format!("Bagang-Version: {VERSION}\r\n")),
+    );
+    assert!(
+        unknown.body.contains(r#""code":"unknown_operation""#),
+        "{unknown:?}"
+    );
+    let refused = agent_request(&server, &key);
+    assert_eq!(refused.status, 503, "{refused:?}");
+    assert!(
+        refused.body.contains(r#""code":"database_newer""#),
+        "{refused:?}"
+    );
+
+    let output = folders.run(&["restore", file.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(status(&folders)["database_newer"].is_null());
+    assert!(folders.run(&["key", "list"]).status.success());
+    assert_eq!(agent_request(&server, &key).status, 404);
+    assert!(wait_until(
+        || status(&folders)["backups"]["last_backup_at"].is_string()
+    ));
+}
+
+#[test]
+fn a_restore_of_a_file_that_is_not_a_backup_changes_nothing() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    create_key(&folders, "kept", "full");
+    let notes = folders.home.path().join("notes.txt");
+    fs::write(&notes, "text").unwrap();
+    let output = folders.run(&["restore", notes.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        stdout(&output).contains(r#""code":"backup_invalid""#),
+        "{output:?}"
+    );
+    let listed = folders.run(&["key", "list"]);
+    assert!(stdout(&listed).contains(r#""total":1"#), "{listed:?}");
+}

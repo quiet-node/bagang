@@ -96,7 +96,14 @@ fn the_http_port_offers_no_owner_command() {
         "{}Bagang-Version: {VERSION}\r\nAuthorization: Bearer {key}\r\n",
         host(&server)
     );
-    for command in ["status", "create_key", "list_keys", "remove_key", "backup"] {
+    for command in [
+        "status",
+        "create_key",
+        "list_keys",
+        "remove_key",
+        "backup",
+        "restore",
+    ] {
         for path in [format!("/owner/{command}"), format!("/op/{command}")] {
             let response = http(&server.address, &post(&path, &headers));
             assert_eq!(response.status, 404, "{path} {response:?}");

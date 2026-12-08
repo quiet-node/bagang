@@ -4,6 +4,7 @@ mod backup;
 mod categories;
 mod history;
 mod keys;
+mod restore;
 
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
@@ -12,9 +13,11 @@ pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
 };
+pub(crate) use restore::{RestoreRequest, restore};
 
 use crate::storage::{
-    BackupError, CategoryRequestId, Database, Job, KeyId, KeyKind, SafetyBackup, StorageError,
+    BackupError, CategoryRequestId, Database, Job, KeyId, KeyKind, NewerDatabase, RestoreError,
+    SafetyBackup, StorageError,
 };
 use std::path::PathBuf;
 
@@ -67,7 +70,17 @@ pub(crate) struct StatusRequest {}
 pub(crate) struct Status {
     /// The server's version.
     pub(crate) version: &'static str,
+    /// Set when the database is newer than this engine knows: only status and restore run until a backup made by this version is restored (ADR-0017 decision 10).
+    pub(crate) database_newer: Option<NewerReport>,
     pub(crate) backups: Backups,
+}
+
+/// A database newer than this engine knows: both schema versions, and the error in words.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct NewerReport {
+    pub(crate) found: u32,
+    pub(crate) known: u32,
+    pub(crate) message: String,
 }
 
 /// What `status` reports about backups (ADR-0017 decisions 9 and 14).
@@ -78,7 +91,7 @@ pub(crate) struct Backups {
     /// The last backup that failed, and why.
     pub(crate) last_failure: Option<BackupFailure>,
     /// The backup this server made before it upgraded the database, if it did.
-    pub(crate) before_upgrade: Option<BeforeUpgrade>,
+    pub(crate) before_upgrade: Option<BeforeChange>,
 }
 
 /// A backup that failed: when, and why.
@@ -88,14 +101,14 @@ pub(crate) struct BackupFailure {
     pub(crate) reason: String,
 }
 
-/// Where the backup made before the upgrade was written. `in_data_folder` is true when the backups folder could not be reached.
+/// Where a backup made before an upgrade or a restore was written. `in_data_folder` is true when the backups folder could not be reached.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct BeforeUpgrade {
+pub(crate) struct BeforeChange {
     pub(crate) file: PathBuf,
     pub(crate) in_data_folder: bool,
 }
 
-/// Reports the server's health: its version, and the state of the backups, with the backup made before an upgrade at this start when there was one. An owner command (ADR-0025 decision 3).
+/// Reports the server's health: its version, a database newer than this engine knows, and the state of the backups, with the backup made before an upgrade at this start when there was one. An owner command (ADR-0025 decision 3).
 pub(crate) async fn status(
     database: &Database,
     caller: Caller,
@@ -103,6 +116,24 @@ pub(crate) async fn status(
     upgrade: Option<&SafetyBackup>,
 ) -> Result<Status, OpError> {
     owner_only(&caller)?;
+    let before_upgrade = upgrade.map(|upgrade| BeforeChange {
+        file: upgrade.file.clone(),
+        in_data_folder: upgrade.in_data_folder,
+    });
+    if let Some(newer) = database.newer() {
+        return Ok(Status {
+            version: VERSION,
+            database_newer: Some(NewerReport {
+                found: newer.found,
+                known: newer.known,
+                message: newer.to_string(),
+            }),
+            backups: Backups {
+                before_upgrade,
+                ..Backups::default()
+            },
+        });
+    }
     let record = database
         .read(|reader| reader.job(Job::Backup))
         .await
@@ -116,13 +147,11 @@ pub(crate) async fn status(
     });
     Ok(Status {
         version: VERSION,
+        database_newer: None,
         backups: Backups {
             last_backup_at,
             last_failure,
-            before_upgrade: upgrade.map(|upgrade| BeforeUpgrade {
-                file: upgrade.file.clone(),
-                in_data_folder: upgrade.in_data_folder,
-            }),
+            before_upgrade,
         },
     })
 }
@@ -172,6 +201,19 @@ pub(crate) enum OpError {
     /// The backups folder cannot be reached, so no backup was made (ADR-0017 decision 14).
     #[error("the backups folder {} cannot be reached", folder.display())]
     BackupsUnreachable { folder: PathBuf },
+    /// The file named for a restore is not a backup made by this engine (ADR-0017 decision 5).
+    #[error("{} is not a backup made by this engine: {reason}", file.display())]
+    BackupInvalid { file: PathBuf, reason: &'static str },
+    /// The backup named for a restore was made by a newer engine (ADR-0017 decision 15).
+    #[error(
+        "the backup is at schema version {found}, newer than version {known}, the newest this engine knows"
+    )]
+    BackupNewer { found: u32, known: u32 },
+    /// The database is newer than this engine knows, so only status and restore run (ADR-0017 decision 10).
+    #[error(
+        "the database is at schema version {found}, newer than version {known}, the newest this engine knows; only status and restore run"
+    )]
+    DatabaseNewer { found: u32, known: u32 },
     /// The category name is empty or too long once cleaned (ADR-0008 decision 9).
     #[error("a category name is 1 to 40 visible characters on one line")]
     CategoryNameInvalid,
@@ -205,6 +247,9 @@ impl OpError {
             Self::VersionMissing { .. } => "version_missing",
             Self::VersionMismatch { .. } => "version_mismatch",
             Self::BackupsUnreachable { .. } => "backups_unreachable",
+            Self::BackupInvalid { .. } => "backup_invalid",
+            Self::BackupNewer { .. } => "backup_newer",
+            Self::DatabaseNewer { .. } => "database_newer",
             Self::CategoryNameInvalid => "category_name_invalid",
             Self::CategoryRequestWaiting { .. } => "category_request_waiting",
             Self::RequestTooLarge => "request_too_large",
@@ -246,6 +291,13 @@ impl OpError {
             Self::BackupsUnreachable { .. } => {
                 "attach the disk that holds the backups folder, or name another folder as backups_folder in settings.json"
             }
+            Self::BackupInvalid { .. } => {
+                "name a backup file the engine made, by its full path: one in the backups folder"
+            }
+            Self::BackupNewer { .. } => "install the engine that made the backup to restore it",
+            Self::DatabaseNewer { .. } => {
+                "install the newer engine, or restore the backup made before the upgrade: bagang restore <file>"
+            }
             Self::CategoryNameInvalid => "choose a short plain name, such as Coffee",
             Self::CategoryRequestWaiting { .. } => {
                 "wait for the owner to approve or decline the waiting request; sending it again changes nothing"
@@ -276,6 +328,26 @@ impl From<BackupError> for OpError {
             BackupError::Unreachable { folder, .. } => Self::BackupsUnreachable { folder },
             BackupError::Storage(error) => error.into(),
             BackupError::CheckFailed => Self::Internal(Box::new(error)),
+        }
+    }
+}
+
+impl From<RestoreError> for OpError {
+    fn from(error: RestoreError) -> Self {
+        match error {
+            RestoreError::NotABackup { file, reason } => Self::BackupInvalid { file, reason },
+            RestoreError::Newer { found, known } => Self::BackupNewer { found, known },
+            RestoreError::Backup(error) => error.into(),
+            RestoreError::Storage(error) => error.into(),
+        }
+    }
+}
+
+impl From<NewerDatabase> for OpError {
+    fn from(newer: NewerDatabase) -> Self {
+        Self::DatabaseNewer {
+            found: newer.found,
+            known: newer.known,
         }
     }
 }

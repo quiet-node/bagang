@@ -9,6 +9,7 @@ mod history;
 mod jobs;
 mod journal;
 mod keys;
+mod restore;
 #[cfg(test)]
 pub(crate) mod testing;
 mod upgrade;
@@ -21,7 +22,8 @@ pub(crate) use history::{Entry, EntryId};
 pub(crate) use jobs::JobRecord;
 pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
-pub(crate) use keys::{KeyId, KeyKind};
+pub(crate) use keys::{Key, KeyId, KeyKind};
+pub(crate) use restore::RestoreError;
 pub(crate) use upgrade::SCHEMA_VERSION;
 
 use connection::Role;
@@ -87,6 +89,10 @@ pub(crate) enum Schema {
 }
 
 /// The result of opening a database.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "made once at startup and unpacked at once; a box would only add an allocation"
+)]
 pub(crate) enum Opened {
     /// Upgraded if it needed it, and ready.
     Ready(Database),
@@ -94,7 +100,7 @@ pub(crate) enum Opened {
     Newer(NewerDatabase),
 }
 
-/// An open database: the reader threads and the writer thread.
+/// An open database: the reader threads and the writer thread, or a database newer than this engine that waits for a restore.
 ///
 /// Fields drop in order, so the readers close first and the writer closes last. The last connection to close checkpoints the write-ahead file into the database and removes it, which a read-only connection cannot do.
 pub(crate) struct Database {
@@ -102,8 +108,10 @@ pub(crate) struct Database {
     writer: worker::Worker,
     /// The database file.
     path: PathBuf,
-    /// Held while a backup runs, so one runs at a time.
+    /// Held while a backup or a restore runs, so one runs at a time.
     maintenance: tokio::sync::Mutex<()>,
+    /// Set while the database is newer than this engine knows and no connection is open.
+    newer: std::sync::Mutex<Option<NewerDatabase>>,
 }
 
 /// Read access on a read-only connection.
@@ -133,20 +141,32 @@ pub(crate) fn open(path: &Path) -> Result<Opened, StorageError> {
     if let Schema::Newer(newer) = inspect(path)? {
         return Ok(Opened::Newer(newer));
     }
-    let mut writer = connection::open(path, Role::Writer)?;
-    if let upgrade::Outcome::Newer(newer) = upgrade::run(&mut writer, upgrade::STEPS)? {
-        return Ok(Opened::Newer(newer));
-    }
-    writer.pragma_update(None, "optimize", 0x10002)?;
-    let readers = (0..READ_CONNECTIONS)
-        .map(|_| connection::open(path, Role::Reader))
-        .collect::<Result<Vec<_>, _>>()?;
+    let (writer, readers) = match connect(path)? {
+        Ok(connections) => connections,
+        Err(newer) => return Ok(Opened::Newer(newer)),
+    };
     Ok(Opened::Ready(Database {
         readers: worker::Worker::start("bagang-reader", readers)?,
         writer: worker::Worker::start("bagang-writer", vec![writer])?,
         path: path.to_path_buf(),
         maintenance: tokio::sync::Mutex::new(()),
+        newer: std::sync::Mutex::new(None),
     }))
+}
+
+/// Opens the write connection, runs every pending upgrade step and `PRAGMA optimize=0x10002` on it, then opens the read connections. A database found newer inside the upgrade's transaction is left as it was.
+fn connect(
+    path: &Path,
+) -> Result<Result<(Connection, Vec<Connection>), NewerDatabase>, StorageError> {
+    let mut writer = connection::open(path, Role::Writer)?;
+    if let upgrade::Outcome::Newer(newer) = upgrade::run(&mut writer, upgrade::STEPS)? {
+        return Ok(Err(newer));
+    }
+    writer.pragma_update(None, "optimize", 0x10002)?;
+    let readers = (0..READ_CONNECTIONS)
+        .map(|_| connection::open(path, Role::Reader))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Ok((writer, readers)))
 }
 
 impl Database {
