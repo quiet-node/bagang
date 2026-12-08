@@ -92,6 +92,17 @@ xml_escape() {
     printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
 }
 
+# Waits up to 10 seconds for a newly started server to answer `bagang status`; fails with where its log is.
+wait_for_server() {
+    tries=0
+    until "$1" status >/dev/null 2>&1; do
+        tries=$((tries + 1))
+        [ "$tries" -le 10 ] || fail "the server did not answer within 10 seconds. Its log: $2"
+        sleep 1
+    done
+    say "the server is started and starts again at each login."
+}
+
 register_mac() {
     bin="$1"
     uid="$(id -u)"
@@ -127,15 +138,16 @@ register_mac() {
 EOF
     mv -f "$plist.tmp" "$plist"
     if launchctl print "gui/$uid/$LABEL" >/dev/null 2>&1; then
-        say "the server is running the previous version. Restart it to use the new one:"
+        say "the server was already running, and keeps the program it started with. Restart it to use the new one:"
         say "  launchctl kickstart -k gui/$uid/$LABEL"
     else
         launchctl bootstrap "gui/$uid" "$plist" || fail "launchctl could not start the service from $plist."
-        say "the server is started and starts again at each login."
+        wait_for_server "$bin" "$HOME/Library/Logs/bagang.log"
     fi
 }
 
 register_linux() {
+    bin="$1"
     command -v systemctl >/dev/null 2>&1 || fail "systemctl is not installed: the program is in place, but no service could be registered."
     units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     unit="$units/bagang.service"
@@ -155,11 +167,11 @@ EOF
     mv -f "$unit.tmp" "$unit"
     systemctl --user daemon-reload || fail "systemctl --user is not available: the program is in place, but no service could be registered."
     if systemctl --user is-active --quiet bagang.service; then
-        say "the server is running the previous version. Restart it to use the new one:"
+        say "the server was already running, and keeps the program it started with. Restart it to use the new one:"
         say "  systemctl --user restart bagang.service"
     else
         systemctl --user enable --now bagang.service || fail "systemctl could not start bagang.service."
-        say "the server is started and starts again at each login."
+        wait_for_server "$bin" "journalctl --user -u bagang.service"
     fi
     say "to keep it running after you log out: loginctl enable-linger \"\$USER\""
 }
@@ -209,7 +221,7 @@ main() {
 
     case "$target" in
         *-apple-darwin) register_mac "$bindir/bagang" ;;
-        *) register_linux ;;
+        *) register_linux "$bindir/bagang" ;;
     esac
 
     case ":${PATH:-}:" in

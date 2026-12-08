@@ -102,6 +102,7 @@ impl Machine {
         );
         self.stub("loginctl", "exit 0");
         self.stub("sudo", "exit 1");
+        self.stub("sleep", "exit 0");
     }
 
     /// Puts an archive for every target and its checksum file into the fixture release of `version`.
@@ -117,7 +118,14 @@ impl Machine {
             let staging = self.root.path().join("staging").join(&name);
             fs::create_dir_all(&staging).unwrap();
             let program = staging.join("bagang");
-            fs::write(&program, format!("#!/bin/sh\necho 'bagang {version}'\n")).unwrap();
+            // `status` fails while `$HOME/status-fails` holds a count above 0, one fewer each time, as a server that is still starting does.
+            fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = status ]; then n=$(cat \"$HOME/status-fails\" 2>/dev/null || echo 0); if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > \"$HOME/status-fails\"; exit 3; fi; fi\necho 'bagang {version}'\n"
+                ),
+            )
+            .unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
             let archive = dir.join(format!("{name}.tar.gz"));
             let status = Command::new("tar")
@@ -451,5 +459,41 @@ fn no_data_folder_is_created() {
         assert!(m.run(&[]).status.success());
         assert!(!m.home().join("Library/Application Support/bagang").exists());
         assert!(!m.home().join(".local/share/bagang").exists());
+    }
+}
+
+#[test]
+fn a_new_server_is_waited_for_until_it_answers() {
+    for (os, arch) in [("Darwin", "arm64"), ("Linux", "x86_64")] {
+        let m = Machine::new(os, arch);
+        fs::write(m.home().join("status-fails"), "3").unwrap();
+        let out = m.run(&[]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(m.calls().matches("sleep 1").count(), 3, "{}", m.calls());
+        assert!(
+            text(&out).contains("the server is started"),
+            "{}",
+            text(&out)
+        );
+    }
+}
+
+#[test]
+fn a_new_server_that_never_answers_fails_and_names_its_log() {
+    for (os, arch, log) in [
+        ("Darwin", "arm64", "Library/Logs/bagang.log"),
+        ("Linux", "x86_64", "journalctl --user -u bagang.service"),
+    ] {
+        let m = Machine::new(os, arch);
+        fs::write(m.home().join("status-fails"), "100").unwrap();
+        let out = m.run(&[]);
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains(log), "{}", text(&out));
+        assert!(
+            !text(&out).contains("the server is started"),
+            "{}",
+            text(&out)
+        );
+        assert_eq!(m.calls().matches("sleep 1").count(), 10, "{}", m.calls());
     }
 }
