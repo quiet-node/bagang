@@ -5,5 +5,6 @@ mod common;
 mod keys;
 mod mcp;
 mod operations;
+mod restore;
 mod server;
 mod startup;

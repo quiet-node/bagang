@@ -36,6 +36,14 @@ Every pull request is reviewed as [ADR-0027](docs/decisions/0027-pull-request-re
 - When it runs. Documents or harness, and no product code: once CI is green, or its recorded stand-in ([ADR-0026](docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 27). Product code: after the tests and coverage are added and, for a pull request that closes a milestone ticket, after the owner's trial. A fix made after a trial that changes behavior the owner tried is named in the round comment, and the merge waits until the owner has tried that fix and confirmed it.
 - Only Claude Code's own review tools are used: `/code-review`, `/security-review`, and subagents with fresh context. A reviewer never uses the `--fix` or `--comment` mode of `/code-review`. The agent that leads the work runs each round with the `pr-review` skill (`/pr-review <n>`) and posts its comment. A pull request that changes a skill, the rules an agent session loads, or a symbolic link is reviewed by hand, with the default branch's copy of the skill's prompts, as that skill says.
 
+## Models
+
+- Opus: a session or agent that writes code covered by "Always written test first" below, or that is otherwise security-sensitive.
+- Sonnet: any other code, documents, harness wording, the release workflow, and ticket edits.
+- Haiku: mechanical lookups and searches.
+- A session that starts another session or a subagent names the model in that call. It never omits it, so no expensive model is inherited by default.
+- Review rounds pick a model per lens, as the `pr-review` skill sets out.
+
 ## Git
 
 - An agent never pushes to the default branch and never uses a force push.

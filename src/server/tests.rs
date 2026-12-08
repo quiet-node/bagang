@@ -75,16 +75,22 @@ async fn a_taken_port_is_refused_and_names_the_port_and_the_settings_file() {
 }
 
 #[tokio::test]
-async fn a_newer_database_is_refused_and_the_socket_is_removed() {
+async fn a_newer_database_starts_the_server_waiting_for_a_restore_and_leaves_the_file_as_it_was() {
     let data = tempfile::tempdir().unwrap();
     drop(Server::bind(&settings(data.path(), 0)).await.unwrap());
     let path = data.path().join(DATABASE_FILE);
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[60..64].copy_from_slice(&99_u32.to_be_bytes());
     std::fs::write(&path, &bytes).unwrap();
-    let error = Server::bind(&settings(data.path(), 0)).await.err().unwrap();
-    assert!(matches!(error, ServerError::Newer(_)), "{error}");
-    assert!(!data.path().join(OWNER_SOCKET).exists());
+    let server = Server::bind(&settings(data.path(), 0)).await.unwrap();
+    let newer = server.database.newer().unwrap();
+    assert_eq!(
+        (newer.found, newer.known),
+        (99, crate::storage::SCHEMA_VERSION)
+    );
+    assert!(server.upgrade.is_none());
+    drop(server);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
 #[tokio::test]
@@ -167,6 +173,21 @@ async fn each_code_has_its_status() {
             OpError::BackupsUnreachable {
                 folder: "/Volumes/backup-disk".into(),
             },
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            OpError::BackupInvalid {
+                file: "/tmp/notes.txt".into(),
+                reason: "it is not a database",
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            OpError::BackupNewer { found: 2, known: 1 },
+            StatusCode::CONFLICT,
+        ),
+        (
+            OpError::DatabaseNewer { found: 2, known: 1 },
             StatusCode::SERVICE_UNAVAILABLE,
         ),
     ];

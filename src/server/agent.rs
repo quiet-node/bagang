@@ -8,7 +8,7 @@
 
 mod mcp;
 
-use super::{Refused, answer, request, same_version};
+use super::{Refused, answer, refuse_while_newer, request, same_version};
 use crate::ops::{self, Caller, OpError};
 use crate::secret::Secret;
 use crate::storage::Database;
@@ -52,7 +52,11 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Durati
         .with_state(engine)
         .merge(mcp::router(Arc::clone(&database), limit))
         .fallback(unknown)
-        .layer(middleware::from_fn_with_state(database, authenticate))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&database),
+            authenticate,
+        ))
+        .layer(middleware::from_fn_with_state(database, refuse_while_newer))
         .layer(middleware::from_fn_with_state(host, guard))
         .layer(middleware::from_fn(log_refusal))
 }

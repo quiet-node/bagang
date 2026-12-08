@@ -346,30 +346,51 @@ check "clean crate: an apostrophe in a comment passes" 0 stderr ""
 
 echo "-- cost"
 TIMEFORMAT=%R
-# timed <name> <command>: the command is not a commit, passes, and takes the hook 2 seconds or less.
-timed() {
-  { time run commit-checks.sh "$(pre "$2")"; } 2>"$work/time"
-  check "clean crate: $1 is not a commit" 0 stderr ""
-  secs=$(cat "$work/time")
-  out=
-  err="took $secs seconds"
-  awk -v s="$secs" 'BEGIN { exit !(s <= 2) }' && code=0 || code=1
-  check "same command: the hook takes 2 seconds or less" 0 stderr "took"
+# fastest <command>: the shortest of three runs of the hook on the command, in seconds, in $fastest. The shortest run is the one least slowed by other work on a shared machine.
+fastest() {
+  fastest=
+  for _ in 1 2 3; do
+    { time run commit-checks.sh "$(pre "$1")"; } 2>"$work/time"
+    fastest=$(awk -v a="$fastest" -v b="$(cat "$work/time")" 'BEGIN { print (a == "" || b + 0 < a + 0) ? b : a }')
+  done
 }
-quoted=$(i=0; while [ "$i" -lt 1000 ]; do printf '  "key%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
-timed "a 30 KB here-document full of double quotes" "cat > fixture.json <<'EOF'${nl}{${nl}${quoted}${nl}}${nl}EOF"
-# The next three are sized so that a reading whose cost grows with the square of the length takes over 4 seconds on a recent Mac.
-unquoted=$(i=0; while [ "$i" -lt 1500 ]; do printf '  "key%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
-timed "a 46 KB here-document with an unquoted delimiter" "cat > fixture.json <<EOF${nl}{${nl}${unquoted}${nl}}${nl}EOF"
-words=$(i=0; while [ "$i" -lt 3000 ]; do printf 'x#y \\< commit '; i=$((i + 1)); done)
-timed "42 KB of plain text with comment marks, escapes, and the word commit" "echo $words"
-keyed=$(i=0; while [ "$i" -lt 1500 ]; do printf '  "commit%d": "value", "k": "v",\n' "$i"; i=$((i + 1)); done)
-timed "a 51 KB unquoted here-document whose keys say commit" "cat > fixture.json <<EOF${nl}{${nl}${keyed}${nl}}${nl}EOF"
-# These two are sized so that a pattern substitution over the whole command for each backslash-newline takes over 4 seconds on a recent Mac.
-continued=$(i=0; while [ "$i" -lt 900 ]; do printf 'run_step_%04d --flag value --other-flag value2 \\\n' "$i"; i=$((i + 1)); done)
-timed "a 44 KB quoted here-document that mentions a commit, with 900 backslash-newlines" "cat > setup.sh <<'EOF'${nl}# release commit${nl}${continued}${nl}EOF"
-continued=$(i=0; while [ "$i" -lt 6000 ]; do printf 'a\\\n'; i=$((i + 1)); done)
-timed "echo commit with 6000 backslash-newlines" "echo commit ${continued}"
+# timed <name> <n> <make>: "<make> n" prints a command that is not a commit. The hook passes it, and its cost is compared with its cost at a quarter of the length, both timed on the same machine, so the check does not depend on how fast the machine is.
+# Cost that grows with the length gives at most 4 times; cost that grows with the square of the length gives about 16 times, so the limit is 8 times, plus 0.1 seconds so that jitter in a run of a few milliseconds is not read as growth.
+# The hook must also end within 10 seconds, about 15 times its slowest run on a recent Mac and 3 times the slowest seen on a GitHub macOS runner, so a large slowdown that grows with the length still fails. A hook that never ends is stopped by the job's timeout.
+timed() {
+  fastest "$($3 $(($2 / 4)))"
+  small=$fastest
+  fastest "$($3 "$2")"
+  big=$fastest
+  check "clean crate: $1 is not a commit" 0 stderr ""
+  out=
+  err="took $big seconds, and $small seconds at a quarter of the length"
+  awk -v b="$big" -v s="$small" 'BEGIN { exit !(b <= 10 && b <= 8 * s + 0.1) }' && code=0 || code=1
+  check "same command: the hook ends within 10 seconds, and 4 times the length costs less than 8 times as much ($err)" 0 stderr "took"
+}
+# json_lines <key> <n>: n lines of JSON whose keys start with the key.
+json_lines() {
+  i=0
+  while [ "$i" -lt "$2" ]; do
+    printf '  "%s%d": "value", "k": "v",\n' "$1" "$i"
+    i=$((i + 1))
+  done
+}
+quoted_doc() { printf "cat > fixture.json <<'EOF'\n{\n%s\n}\nEOF" "$(json_lines key "$1")"; }
+unquoted_doc() { printf 'cat > fixture.json <<EOF\n{\n%s\n}\nEOF' "$(json_lines "$2" "$1")"; }
+plain_keys() { unquoted_doc "$1" key; }
+commit_keys() { unquoted_doc "$1" commit; }
+marked_words() { printf 'echo '; i=0; while [ "$i" -lt "$1" ]; do printf 'x#y \\< commit '; i=$((i + 1)); done; }
+script_doc() { printf "cat > setup.sh <<'EOF'\n# release commit\n%s\nEOF" "$(i=0; while [ "$i" -lt "$1" ]; do printf 'run_step_%04d --flag value --other-flag value2 \\\n' "$i"; i=$((i + 1)); done)"; }
+echo_continued() { printf 'echo commit %s' "$(i=0; while [ "$i" -lt "$1" ]; do printf 'a\\\n'; i=$((i + 1)); done)"; }
+timed "a 30 KB here-document full of double quotes" 1000 quoted_doc
+# The next three are sized so that a reading whose cost grows with the square of the length takes over 4 seconds on a recent Mac, far past the limit.
+timed "a 46 KB here-document with an unquoted delimiter" 1500 plain_keys
+timed "42 KB of plain text with comment marks, escapes, and the word commit" 3000 marked_words
+timed "a 51 KB unquoted here-document whose keys say commit" 1500 commit_keys
+# These two are sized so that a pattern substitution over the whole command for each backslash-newline takes over 4 seconds on a recent Mac, far past the limit.
+timed "a 44 KB quoted here-document that mentions a commit, with 900 backslash-newlines" 900 script_doc
+timed "echo commit with 6000 backslash-newlines" 6000 echo_continued
 
 run commit-checks.sh 'not json'
 check "input that is not JSON: the hook fails, so onFailure blocks" 1 stderr "parse error"

@@ -1,6 +1,6 @@
 //! The owner router, mounted on the owner socket only (ADR-0010 decision 6). Its routes are `POST /owner/<command>`, and every request states the tool's version (ADR-0016 decision 13).
 
-use super::{answer, request, same_version};
+use super::{answer, refuse_while_newer, request, same_version};
 use crate::ops::{self, Caller, OpError};
 use crate::storage::{Database, SafetyBackup};
 use axum::body::Bytes;
@@ -22,11 +22,17 @@ pub(super) struct Facts {
 /// The owner router. The version check wraps every route and the fallback.
 pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
     Router::new()
-        .route("/owner/status", post(status))
         .route("/owner/create_key", post(create_key))
         .route("/owner/list_keys", post(list_keys))
         .route("/owner/remove_key", post(remove_key))
         .route("/owner/backup", post(backup))
+        // Every command above is refused while the database is newer than this engine; the two below still run (ADR-0017 decision 10).
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&database),
+            refuse_while_newer,
+        ))
+        .route("/owner/status", post(status))
+        .route("/owner/restore", post(restore))
         .fallback(unknown)
         .layer(middleware::from_fn(same_version))
         .layer(Extension(Arc::new(facts)))
@@ -92,6 +98,27 @@ async fn remove_key(State(database): State<Arc<Database>>, body: Bytes) -> Respo
     let result = match request(&body) {
         Ok(request) => {
             ops::remove_key(&database, Caller::Owner, request, jiff::Timestamp::now()).await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn restore(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::restore(
+                &database,
+                Caller::Owner,
+                request,
+                &facts.backups,
+                jiff::Timestamp::now(),
+            )
+            .await
         }
         Err(error) => Err(error),
     };
