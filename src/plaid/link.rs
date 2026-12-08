@@ -1,0 +1,234 @@
+//! Sign-in sessions on Plaid's hosted page: create one, read its result, and exchange the result for an access token (ADR-0013 decisions 5 and 6).
+
+use super::{PlaidClient, PlaidError, read_optional_secret, read_secret};
+use crate::secret::Secret;
+use serde::Serialize;
+use serde::de::IgnoredAny;
+
+/// The days of transaction history every connect session asks for (ADR-0013 decision 5).
+const HISTORY_DAYS: u32 = 730;
+
+/// The name Plaid's page shows the owner.
+const CLIENT_NAME: &str = "Bagang";
+
+/// Plaid's identifier for the engine's one user. Plaid requires one and the engine serves one owner.
+const CLIENT_USER_ID: &str = "owner";
+
+/// What a sign-in session is for.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
+pub(crate) enum SessionKind<'a> {
+    /// Connect a new bank.
+    Connect,
+    /// Repair an existing connection in Plaid's update mode. No new connection is made and the access token is kept (ADR-0013 decision 6).
+    Repair { access_token: &'a Secret },
+}
+
+/// A sign-in session that Plaid hosts. The address is shown to the owner only; it and the link token are secrets.
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
+pub(crate) struct Session {
+    pub(crate) link_token: Secret,
+    pub(crate) url: Secret,
+    pub(crate) expires_at: jiff::Timestamp,
+}
+
+/// Where a sign-in session stands.
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
+pub(crate) enum SessionResult {
+    /// No session has finished yet.
+    Waiting,
+    /// A session finished with no success: the owner left it, or it failed. The address may still be open until it expires.
+    Exited,
+    /// A session finished with success. A connect session gives a public token to exchange; a repair session gives none.
+    Finished { public_token: Option<Secret> },
+}
+
+/// A new connection: its access token and Plaid's identifier for it.
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
+pub(crate) struct Connection {
+    pub(crate) access_token: Secret,
+    pub(crate) item_id: String,
+}
+
+#[derive(Serialize)]
+struct CreateRequest<'a> {
+    client_name: &'static str,
+    language: &'static str,
+    country_codes: [&'static str; 1],
+    user: User,
+    hosted_link: HostedLink,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    products: Option<[&'static str; 1]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transactions: Option<TransactionsOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_token: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct User {
+    client_user_id: &'static str,
+}
+
+/// Asks for Plaid's hosted page with its default settings.
+#[derive(Serialize)]
+struct HostedLink {}
+
+#[derive(Serialize)]
+struct TransactionsOptions {
+    days_requested: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct CreateResponse {
+    #[serde(deserialize_with = "read_secret")]
+    link_token: Secret,
+    expiration: String,
+    #[serde(default, deserialize_with = "read_optional_secret")]
+    hosted_link_url: Option<Secret>,
+}
+
+#[derive(Serialize)]
+struct GetRequest<'a> {
+    link_token: &'a str,
+}
+
+#[derive(serde::Deserialize)]
+struct GetResponse {
+    link_sessions: Option<Vec<WireSession>>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireSession {
+    finished_at: Option<String>,
+    results: Option<WireResults>,
+    on_success: Option<WireSuccess>,
+    exit: Option<IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireResults {
+    item_add_results: Option<Vec<WireSuccess>>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireSuccess {
+    #[serde(deserialize_with = "read_secret")]
+    public_token: Secret,
+}
+
+impl WireSession {
+    /// The public token of the session's first added connection. `results` is read before the older `on_success`.
+    fn public_token(self) -> Option<Secret> {
+        self.results
+            .and_then(|results| results.item_add_results)
+            .and_then(|added| added.into_iter().next())
+            .or(self.on_success)
+            .map(|success| success.public_token)
+    }
+}
+
+#[derive(Serialize)]
+struct ExchangeRequest<'a> {
+    public_token: &'a str,
+}
+
+#[derive(serde::Deserialize)]
+struct ExchangeResponse {
+    #[serde(deserialize_with = "read_secret")]
+    access_token: Secret,
+    item_id: String,
+}
+
+impl PlaidClient {
+    /// Creates a sign-in session on Plaid's hosted page.
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
+    pub(crate) async fn create_session(
+        &self,
+        kind: SessionKind<'_>,
+    ) -> Result<Session, PlaidError> {
+        let (products, transactions, access_token) = match kind {
+            SessionKind::Connect => (
+                Some(["transactions"]),
+                Some(TransactionsOptions {
+                    days_requested: HISTORY_DAYS,
+                }),
+                None,
+            ),
+            SessionKind::Repair { access_token } => (None, None, Some(access_token.expose())),
+        };
+        let request = CreateRequest {
+            client_name: CLIENT_NAME,
+            language: "en",
+            country_codes: ["US"],
+            user: User {
+                client_user_id: CLIENT_USER_ID,
+            },
+            hosted_link: HostedLink {},
+            products,
+            transactions,
+            access_token,
+        };
+        let response: CreateResponse = self.call("/link/token/create", &request).await?;
+        Ok(Session {
+            link_token: response.link_token,
+            url: response.hosted_link_url.ok_or(PlaidError::Unreadable)?,
+            expires_at: response
+                .expiration
+                .parse()
+                .map_err(|_| PlaidError::Unreadable)?,
+        })
+    }
+
+    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in another.
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
+    pub(crate) async fn session_result(
+        &self,
+        link_token: &Secret,
+    ) -> Result<SessionResult, PlaidError> {
+        let request = GetRequest {
+            link_token: link_token.expose(),
+        };
+        let response: GetResponse = self.call("/link/token/get", &request).await?;
+        let mut result = SessionResult::Waiting;
+        for session in response.link_sessions.unwrap_or_default() {
+            if session.finished_at.is_none() {
+                continue;
+            }
+            if session.exit.is_some() {
+                if matches!(result, SessionResult::Waiting) {
+                    result = SessionResult::Exited;
+                }
+                continue;
+            }
+            match session.public_token() {
+                Some(public_token) => {
+                    return Ok(SessionResult::Finished {
+                        public_token: Some(public_token),
+                    });
+                }
+                None => result = SessionResult::Finished { public_token: None },
+            }
+        }
+        Ok(result)
+    }
+
+    /// Exchanges a finished session's public token for the connection's access token.
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
+    pub(crate) async fn exchange(&self, public_token: &Secret) -> Result<Connection, PlaidError> {
+        let request = ExchangeRequest {
+            public_token: public_token.expose(),
+        };
+        let response: ExchangeResponse = self.call("/item/public_token/exchange", &request).await?;
+        Ok(Connection {
+            access_token: response.access_token,
+            item_id: response.item_id,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
