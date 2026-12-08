@@ -8,35 +8,55 @@ use std::path::{Path, PathBuf};
 pub(crate) const DEFAULT_PORT: u16 = 12507;
 
 /// The settings every part of the engine reads, loaded once at startup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
     pub(crate) data_dir: PathBuf,
     pub(crate) port: u16,
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #14"))]
     pub(crate) backups_dir: PathBuf,
 }
+
+/// The line a development build's `settings.json` needs, printed when it is missing or names the default port.
+const LINE_TO_ADD: &str = r#"{"port": 12508}"#;
 
 /// Why the settings cannot be loaded. Each message says what to change.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SettingsError {
-    #[error("todo")]
+    #[error(
+        "a development build needs BAGANG_DATA_DIR, naming a data folder of its own, such as BAGANG_DATA_DIR=/tmp/bagang-dev; only a release build uses the default data folder"
+    )]
     DataDirRequired,
-    #[error("todo")]
+    #[error(
+        "BAGANG_DATA_DIR names {}, the default data folder, which only a release build may use; name another folder", data_dir.display()
+    )]
     DefaultDataDirRefused { data_dir: PathBuf },
-    #[error("todo")]
+    #[error(
+        "a development build needs {}, naming a port other than 12507; create it with this line: {LINE_TO_ADD}", path.display()
+    )]
     SettingsMissing { path: PathBuf },
-    #[error("todo")]
+    #[error(
+        "{} names port 12507 or no port, and only a release build may use port 12507; name another port, as in this line: {LINE_TO_ADD}", path.display()
+    )]
     DefaultPortRefused { path: PathBuf },
-    #[error("todo")]
+    #[error("{} is not valid: {reason}", path.display())]
     Invalid { path: PathBuf, reason: String },
-    #[error("todo")]
+    #[error("{} cannot be read", path.display())]
     Unreadable {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("todo")]
+    #[error(
+        "the home folder is unknown, so the default data folder cannot be found; set HOME or BAGANG_DATA_DIR"
+    )]
     NoHome,
+}
+
+/// The contents of `settings.json`. It never holds a key, and an unknown field is refused.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsFile {
+    port: Option<u16>,
+    backups_folder: Option<PathBuf>,
 }
 
 /// Loads the settings.
@@ -47,12 +67,66 @@ pub(crate) fn load(
     home: Option<&Path>,
     release_build: bool,
 ) -> Result<Settings, SettingsError> {
-    todo!("{data_dir:?} {home:?} {release_build}")
+    let data_dir = data_dir.filter(|dir| !dir.as_os_str().is_empty());
+    let default_dir = home.map(default_data_dir);
+    let data_dir = match (data_dir, default_dir) {
+        (Some(dir), Some(default)) if !release_build && same_folder(dir, &default) => {
+            return Err(SettingsError::DefaultDataDirRefused {
+                data_dir: dir.to_path_buf(),
+            });
+        }
+        (Some(dir), _) => dir.to_path_buf(),
+        (None, _) if !release_build => return Err(SettingsError::DataDirRequired),
+        (None, Some(default)) => default,
+        (None, None) => return Err(SettingsError::NoHome),
+    };
+    let path = data_dir.join("settings.json");
+    let file = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<SettingsFile>(&bytes).map_err(|error| {
+            SettingsError::Invalid {
+                path: path.clone(),
+                reason: error.to_string(),
+            }
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && release_build => {
+            SettingsFile::default()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SettingsError::SettingsMissing { path });
+        }
+        Err(source) => return Err(SettingsError::Unreadable { path, source }),
+    };
+    let port = file.port.unwrap_or(DEFAULT_PORT);
+    if port == DEFAULT_PORT && !release_build {
+        return Err(SettingsError::DefaultPortRefused { path });
+    }
+    let backups_dir = data_dir.join(
+        file.backups_folder
+            .as_deref()
+            .unwrap_or(Path::new("backups")),
+    );
+    Ok(Settings {
+        data_dir,
+        port,
+        backups_dir,
+    })
 }
 
 /// The system's standard folder for application data, named `bagang` (ADR-0017 decision 1).
 pub(crate) fn default_data_dir(home: &Path) -> PathBuf {
-    todo!("{home:?}")
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/bagang")
+    } else {
+        home.join(".local/share/bagang")
+    }
+}
+
+/// Whether two paths name the same folder: the same after resolving links when both exist, and the same components otherwise.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 #[cfg(test)]
