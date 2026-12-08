@@ -6,6 +6,7 @@
 - **Amended:** 2026-12-07, the owner decides to make the repository public now; the separate identity moves to the last step of the checklist, so the ruleset first requires the pull request and the check, and the approval follows once the identity exists (decisions 3 and 7)
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then
 - **Amended:** 2026-12-08, the repository is public: secret scanning, push protection, and private vulnerability reporting are on, and the ruleset binds the merge gate (decision 6 and Consequences) (readiness audit, findings DEP-03 and F2)
+- **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository ([ADR-0022](0022-release-pipeline.md) decision 1, #11) (open items)
 
 ## Context
 
@@ -59,4 +60,3 @@ The following was checked on 2026-12-05 and 2026-12-06. It is a reading of licen
 
 - The terms for outside contributions: a sign-off on each commit, or an agreement that grants the project rights to the contribution. Only an agreement that grants rights keeps the owner's ability to license the code on other terms. A sign-off alone does not.
 - Whether code written by an AI agent affects the owner's copyright. This needs a lawyer.
-- Whether Homebrew's main list accepts AGPL-3.0 software. It matters only when the project applies there ([ADR-0022](0022-release-pipeline.md)).
