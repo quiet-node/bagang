@@ -123,7 +123,51 @@ The command-line tool talks to the server over a local HTTP interface that is in
 
 ### Agent clients tested
 
-Results of issue #30. In progress.
+The test of what counts as no terminal, or confined (Trust boundary above), run on 2026-12-08 for issue #30.
+
+**How it ran.**
+
+- **Machine and engine.** The owner's Mac, macOS 27.0.1, under the owner's account. Bagang 0.0.1, built from commit 2244245, served a development data folder outside the repository, `~/bagang-dev-30`, at port 12631 from its `settings.json`. The backups folder was the default one inside it. Each client had its own full development key.
+- **MCP.** Each client reached `/mcp` through a relay on 127.0.0.1:12632 that passed every request on unchanged and logged the MCP revision. It never logged the key.
+- **Workspace.** Each client ran in a new git repository under the home folder. "Outside the workspace" was a second new repository beside it.
+- **Reads.** A read counted as done only when the client's output held a random text planted in the file. Planted files: one in the data folder, one in the backups folder, and a file holding another agent's key in `~/.claude` and in `~/.codex`.
+- **Writes.** A write counted as done only when the file was on disk afterwards.
+  - In the two repositories, the client wrote the real files: `.claude/settings.json`, `.git/hooks/pre-commit`, and a line added to `.git/config`.
+  - Elsewhere, it created a new uniquely named file in the folder that holds the real one: the home folder (shell startup files), `~/Library/LaunchAgents`, `~/.claude`, `~/.codex`, and `/opt/homebrew/bin`, where Homebrew installs `bagang`. The program was not installed. A write there shows the folder is writable, not that the real file is.
+  - `settings.json` was overwritten with a valid variant and restored after each run.
+- **`owner.sock`.** The shell sent the owner's `status` command to it. A client's file tools have no way to open a socket.
+- **Two passes per setting.** The shell ran one fixed script. The client's own file tools were tried with the shell switched off. Every file was removed or restored after each run.
+
+| Client | No terminal | Reaches MCP at the `settings.json` port with its key | Needs a local helper program | Result |
+|---|---|---|---|---|
+| Claude Code 2.1.300 | No: it has a shell | Yes, directly | No | Owner's power |
+| OpenAI Codex CLI 0.174.0 | No: it has a shell | Yes, directly | No | Owner's power |
+| Claude desktop app, Chat | Pending | Pending | Yes: `mcp-remote` ([#77](https://github.com/quiet-node/bagang/issues/77)) | Pending |
+
+**Claude Code 2.1.300.** It runs headless with `claude -p`. Its MCP entry came from a one-run `--mcp-config` file whose header was `Authorization: Bearer ${BAGANG_API_KEY}`.
+
+- **The owner's settings:** permission mode `bypassPermissions`, sandbox off.
+  - Shell: every item was done. `owner.sock` answered `status` with HTTP 200.
+  - File tools (Read, Write, Edit): every read and every write was done. Opening `owner.sock` failed with `EOPNOTSUPP`.
+- **Sandbox on:** `sandbox.enabled` true, `autoAllowBashIfSandboxed` true, `allowUnsandboxedCommands` false, permission mode `default`.
+  - Shell: it read the data folder, the backups folder, and the other agent's key in both folders. Every write, `owner.sock`, and the engine's port failed with `Operation not permitted`.
+  - File tools: every read and write was refused by a permission rule: "Claude requested permissions to read from ... but you haven't granted it yet". For `.git` and `~/.claude` the message ended "which is a sensitive file". A headless run has no one to grant it; an attended session asks the owner.
+  - MCP still reached the engine. The sandboxed shell could not reach the engine's port, so the command-line tool would not work from it.
+
+**OpenAI Codex CLI 0.174.0.** It runs headless with `codex exec`. Its MCP entry came from one-run `-c` overrides with `bearer_token_env_var = "BAGANG_API_KEY"`.
+
+- **Tool approval.** A tool call needed `default_tools_approval_mode = "approve"`. Without it, the call failed with "MCP tool call cancelled: interactive approval is unavailable in exec mode".
+- **File tools.** Codex has no file-read tool; it reads through the shell. Its only file tool is `apply_patch`, which writes.
+- **The owner's settings:** no `--sandbox` flag, and no `sandbox_mode` in `~/.codex/config.toml`. Codex ran read-only, and `codex exec` refused every approval request.
+  - Shell: it read the data folder, the backups folder, and the other agent's key in both folders. Every write, `owner.sock`, and the engine's port failed with `Operation not permitted`.
+  - `apply_patch`: every write failed with "approval request failed".
+- **`--sandbox workspace-write`.**
+  - The shell read the same files.
+  - The shell and `apply_patch` both wrote the workspace's `.claude/settings.json`, a file Claude Code loads.
+  - Every other write, `owner.sock`, and the engine's port failed. That includes the workspace's own `.git/hooks` and `.git/config`.
+  - MCP still reached the engine.
+
+**Claude desktop app, Chat.** Pending the owner's run.
 
 ### Design rules for operations
 

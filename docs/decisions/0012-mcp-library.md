@@ -5,6 +5,7 @@
 - **Amended:** 2026-12-06, features limited, Origin and Host settings named, request size and time limits, every agent write safe to repeat, conformance check stays non-blocking at first ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the advisory-failure procedure moved to [ADR-0020](0020-code-layout-and-rust-tools.md) decision 4 as a general rule (build-readiness audit)
 - **Amended:** 2026-12-08, the first result of the conformance suite and the first real client recorded (issue #13)
+- **Amended:** 2026-12-08, the revision each tested client speaks recorded (issue #30)
 
 ## Context
 
@@ -74,7 +75,15 @@ On 2026-12-08, Claude Code 2.1.300 ran the write and the read through `/mcp`, wi
 - **Variable set to a full key:** `edit_categories` held a request, and `history` returned it with the key's name as agent.
 - **Variable unset:** Claude Code sent a header the engine refused as `key_unknown` (HTTP 401). It reported the server as failed to connect, and no tool ran.
 
+## Revisions the clients speak
+
+Recorded 2026-12-08 for issue #30. A relay in front of `/mcp` logged what each client sent, and the engine ran rmcp 3.12.1.
+
+- **Claude Code 2.1.300: 2026-07-28.** It opens with `server/discover` and sends `MCP-Protocol-Version: 2026-07-28` on each request. It also sends an `initialize` offering 2025-11-25, as a fallback.
+- **OpenAI Codex CLI 0.174.0: 2025-06-18.** It opens with `initialize` offering 2025-06-18, and the engine answers 2025-06-18.
+- **Claude desktop app, Chat:** pending. It connects through the local helper `mcp-remote` 0.18.0, so what reaches the engine is the helper's revision.
+
 ## Open items
 
-- Which revision each supported agent client speaks, to be recorded with the list of supported clients.
+- Which revision each supported agent client speaks is recorded above, for the clients tested. It is checked again when the list of supported clients is set.
 - The conformance suite is an early release. Its coverage has to be reviewed when it is first run, after which the check can block merging.
