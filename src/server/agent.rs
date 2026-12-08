@@ -6,7 +6,7 @@
 //!
 //! The operations are `POST /op/<operation>` (ADR-0016 decision 13). After the key check, each states the tool's version, its body is at most 1 MiB, and the engine handles it for at most the time limit (ADR-0025 decisions 12 and 16).
 
-use super::{Refused, answer, request, same_version};
+use super::{Refused, answer, refuse_while_newer, request, same_version};
 use crate::ops::{self, Caller, OpError};
 use crate::secret::Secret;
 use crate::storage::Database;
@@ -49,7 +49,11 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Durati
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(engine)
         .fallback(unknown)
-        .layer(middleware::from_fn_with_state(database, authenticate))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&database),
+            authenticate,
+        ))
+        .layer(middleware::from_fn_with_state(database, refuse_while_newer))
         .layer(middleware::from_fn_with_state(host, guard))
         .layer(middleware::from_fn(log_refusal))
 }

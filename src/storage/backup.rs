@@ -17,6 +17,8 @@ pub(crate) enum Kind {
     Daily,
     /// The backup made before an upgrade from schema version `from` to `to`: the last 3 are kept, apart from the daily ones.
     BeforeUpgrade { from: u32, to: u32 },
+    /// The backup a restore makes of the database it replaces: the last 3 are kept, apart from the others.
+    BeforeRestore,
 }
 
 impl Kind {
@@ -25,6 +27,7 @@ impl Kind {
         match self {
             Self::Daily => "bagang-backup-",
             Self::BeforeUpgrade { .. } => "bagang-before-upgrade-",
+            Self::BeforeRestore => "bagang-before-restore-",
         }
     }
 
@@ -32,7 +35,7 @@ impl Kind {
     fn kept(self) -> usize {
         match self {
             Self::Daily => 14,
-            Self::BeforeUpgrade { .. } => 3,
+            Self::BeforeUpgrade { .. } | Self::BeforeRestore => 3,
         }
     }
 
@@ -40,7 +43,7 @@ impl Kind {
     fn file_name(self, now: Timestamp) -> String {
         let time = now.strftime("%Y%m%dT%H%M%S%.3fZ");
         match self {
-            Self::Daily => format!("{}{time}.db", self.prefix()),
+            Self::Daily | Self::BeforeRestore => format!("{}{time}.db", self.prefix()),
             Self::BeforeUpgrade { from, to } => {
                 format!("{}{time}-v{from}-to-v{to}.db", self.prefix())
             }
@@ -113,7 +116,23 @@ pub(crate) fn before_upgrade(
     (from, to): (u32, u32),
     now: Timestamp,
 ) -> Result<SafetyBackup, BackupError> {
-    let kind = Kind::BeforeUpgrade { from, to };
+    safety_backup(
+        database,
+        backups,
+        data,
+        Kind::BeforeUpgrade { from, to },
+        now,
+    )
+}
+
+/// Makes a backup of `kind` before the database changes: in the backups folder, or in the data folder when the backups folder cannot be reached (ADR-0017 decision 9).
+pub(super) fn safety_backup(
+    database: &Path,
+    backups: &Path,
+    data: &Path,
+    kind: Kind,
+    now: Timestamp,
+) -> Result<SafetyBackup, BackupError> {
     match back_up(database, backups, kind, now) {
         Ok(file) => Ok(SafetyBackup {
             file,
@@ -122,7 +141,7 @@ pub(crate) fn before_upgrade(
         Err(BackupError::Unreachable { .. }) => {
             let file = back_up(database, data, kind, now)?;
             tracing::warn!(
-                "the backups folder cannot be reached, so the backup before the upgrade is in the data folder"
+                "the backups folder cannot be reached, so the backup before the change is in the data folder"
             );
             Ok(SafetyBackup {
                 file,
@@ -155,11 +174,11 @@ pub(crate) fn remove_temporary(folder: &Path) -> Result<(), StorageError> {
 }
 
 /// A temporary file, removed when dropped unless it was renamed away first.
-struct Temporary(PathBuf);
+pub(super) struct Temporary(pub(super) PathBuf);
 
 impl Temporary {
     /// Creates an empty file beside `file`, with a random part in its name, readable and writable by the owner's account only. `VACUUM INTO` writes into an empty file.
-    fn create(file: &Path) -> std::io::Result<Self> {
+    pub(super) fn create(file: &Path) -> std::io::Result<Self> {
         let mut random = [0u8; 8];
         getrandom::fill(&mut random).map_err(std::io::Error::other)?;
         let mut name = file.as_os_str().to_owned();
@@ -203,19 +222,20 @@ fn check(copy: &Path) -> Result<(), BackupError> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(StorageError::from)?;
-    let mut statement = conn
-        .prepare("PRAGMA quick_check")
-        .map_err(StorageError::from)?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(StorageError::from)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(StorageError::from)?;
-    if rows == ["ok"] {
+    if passes_quick_check(&conn)? {
         Ok(())
     } else {
         Err(BackupError::CheckFailed)
     }
+}
+
+/// Whether `PRAGMA quick_check` finds the database on `conn` sound.
+pub(super) fn passes_quick_check(conn: &Connection) -> Result<bool, StorageError> {
+    let mut statement = conn.prepare("PRAGMA quick_check")?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows == ["ok"])
 }
 
 /// Syncs `folder`, so a rename in it is on disk.

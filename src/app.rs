@@ -42,6 +42,11 @@ pub enum Command {
     Key(KeyCommand),
     /// Back up the database into the backups folder now. An owner command. The file holds your full transaction history and the bank tokens: keep it in encrypted storage.
     Backup,
+    /// Replace the database with a backup the engine made. An owner command. It cannot be undone: the database as it is now is backed up first, and the command lists every key that is active afterward.
+    Restore {
+        /// The backup file.
+        file: PathBuf,
+    },
     /// Ask the owner for a change to the category list. Needs a full key in BAGANG_API_KEY.
     #[command(subcommand)]
     Category(CategoryCommand),
@@ -131,6 +136,7 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
         Command::Status => client_runtime()?.block_on(client::status(&settings)),
         Command::Key(command) => client_runtime()?.block_on(client::key(&settings, command)),
         Command::Backup => client_runtime()?.block_on(client::backup(&settings)),
+        Command::Restore { file } => client_runtime()?.block_on(client::restore(&settings, &file)),
         Command::Category(command) => client_runtime()?.block_on(client::category(
             &settings,
             startup.api_key.as_ref(),

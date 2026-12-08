@@ -2,7 +2,9 @@
 
 use super::{Agent, Caller, OpError, PAGE, gone, owner_only};
 use crate::secret::Secret;
-use crate::storage::{Actor, Database, KeyId, KeyKind, Mode, NewBatch, Operation, StorageError};
+use crate::storage::{
+    Actor, Database, Key, KeyId, KeyKind, Mode, NewBatch, Operation, StorageError,
+};
 use sha2::{Digest, Sha256};
 
 /// The request of `create_key`.
@@ -47,6 +49,18 @@ pub(crate) struct KeyEntry {
     pub(crate) kind: KeyKind,
     pub(crate) created_at: jiff::Timestamp,
     pub(crate) removed_at: Option<jiff::Timestamp>,
+}
+
+impl From<Key> for KeyEntry {
+    fn from(key: Key) -> Self {
+        Self {
+            id: key.id,
+            name: key.name,
+            kind: key.kind,
+            created_at: key.created_at,
+            removed_at: key.removed_at,
+        }
+    }
 }
 
 /// The request of `remove_key`.
@@ -116,16 +130,7 @@ pub(crate) async fn list_keys(
     } else {
         None
     };
-    let keys = keys
-        .into_iter()
-        .map(|key| KeyEntry {
-            id: key.id,
-            name: key.name,
-            kind: key.kind,
-            created_at: key.created_at,
-            removed_at: key.removed_at,
-        })
-        .collect();
+    let keys = keys.into_iter().map(KeyEntry::from).collect();
     Ok(KeyList {
         keys,
         cursor,

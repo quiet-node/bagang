@@ -1,0 +1,498 @@
+use super::{RestoreError, replace};
+use crate::storage::backup::{Kind, back_up};
+use crate::storage::keys::Key;
+use crate::storage::testing;
+use crate::storage::{
+    Actor, DATABASE_FILE, Database, KeyId, KeyKind, Mode, NewBatch, NewerDatabase, Opened,
+    Operation, SCHEMA_VERSION, StorageError, open,
+};
+use jiff::{SignedDuration, Timestamp};
+use rusqlite::Connection;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+fn at(minutes: i64) -> Timestamp {
+    Timestamp::from_millisecond(1_765_000_000_000).unwrap() + SignedDuration::from_mins(minutes)
+}
+
+fn batch(operation: Operation, minute: i64) -> NewBatch {
+    NewBatch {
+        actor: Actor::Owner,
+        operation,
+        now: at(minute),
+    }
+}
+
+async fn create_key(
+    database: &Database,
+    name: &'static str,
+    byte: u8,
+) -> Result<KeyId, StorageError> {
+    database
+        .write(batch(Operation::CreateKey, 0), Mode::Save, move |journal| {
+            journal.create_key(name, KeyKind::Full, &[byte; 32])
+        })
+        .await
+        .unwrap()
+        .map(|(_, id)| id)
+}
+
+async fn remove_key(database: &Database, key: KeyId, minute: i64) {
+    database
+        .write(
+            batch(Operation::RemoveKey, minute),
+            Mode::Save,
+            move |journal| journal.remove_key(key),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn keys(database: &Database) -> Vec<Key> {
+    database
+        .read(|reader| reader.keys(None, 100))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A data folder with a database that holds the key `first`, and a checked backup of it made at minute 0 in a folder of its own.
+struct Setup {
+    dir: tempfile::TempDir,
+    database: Arc<Database>,
+    first: KeyId,
+    backup: PathBuf,
+}
+
+impl Setup {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let Opened::Ready(database) = open(&dir.path().join(DATABASE_FILE)).unwrap() else {
+            panic!("a new database is never newer");
+        };
+        let first = create_key(&database, "first", 1).await.unwrap();
+        let backup = back_up(
+            &dir.path().join(DATABASE_FILE),
+            &dir.path().join("saved"),
+            Kind::Daily,
+            at(0),
+        )
+        .unwrap();
+        Self {
+            dir,
+            database: Arc::new(database),
+            first,
+            backup,
+        }
+    }
+
+    fn file(&self) -> PathBuf {
+        self.dir.path().join(DATABASE_FILE)
+    }
+
+    fn backups(&self) -> PathBuf {
+        self.dir.path().join("backups")
+    }
+
+    async fn restore(&self, backup: &Path) -> Result<super::Restored, RestoreError> {
+        self.database.restore(backup, &self.backups(), at(60)).await
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn names(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_round_trip_finds_the_data_as_it_was_at_the_backup() {
+    let setup = Setup::new().await;
+    let second = create_key(&setup.database, "second", 2).await.unwrap();
+    let restored = setup.restore(&setup.backup).await.unwrap();
+    assert!(!restored.before_restore.in_data_folder);
+    let keys = keys(&setup.database).await;
+    assert_eq!(keys.len(), 2);
+    assert_eq!((keys[0].id, keys[0].name.as_str()), (setup.first, "first"));
+    assert_eq!(keys[0].removed_at, None, "a key of the backup stays active");
+    assert_eq!((keys[1].id, keys[1].name.as_str()), (second, "second"));
+    assert_eq!(
+        keys[1].removed_at,
+        Some(at(60)),
+        "a key made after the backup is carried in as removed"
+    );
+    let operations: Vec<(String, String)> = testing::batches(&setup.file())
+        .into_iter()
+        .map(|batch| (batch.actor, batch.operation))
+        .collect();
+    assert_eq!(
+        operations,
+        [
+            ("owner".to_owned(), "create_key".to_owned()),
+            ("engine".to_owned(), "restore".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_restore_over_a_write_ahead_file_with_changes_not_yet_checkpointed_finds_exactly_the_backup()
+ {
+    let setup = Setup::new().await;
+    for (name, byte) in [("second", 2), ("third", 3)] {
+        create_key(&setup.database, name, byte).await.unwrap();
+    }
+    assert!(
+        fs::metadata(setup.dir.path().join("bagang.db-wal"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    setup.restore(&setup.backup).await.unwrap();
+    let active: Vec<String> = keys(&setup.database)
+        .await
+        .into_iter()
+        .filter(|key| key.removed_at.is_none())
+        .map(|key| key.name)
+        .collect();
+    assert_eq!(active, ["first"]);
+    assert_eq!(testing::batch_ids(&setup.file()).len(), 2);
+}
+
+#[test]
+fn the_new_file_is_never_paired_with_the_old_write_ahead_files() {
+    let dir = tempfile::tempdir().unwrap();
+    // A database whose last changes are only in its write-ahead file, as a crash leaves it.
+    let live = dir.path().join("live");
+    fs::create_dir(&live).unwrap();
+    let conn = Connection::open(live.join(DATABASE_FILE)).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1), (2), (3);",
+    )
+    .unwrap();
+    let folder = dir.path().join("data");
+    fs::create_dir(&folder).unwrap();
+    for name in ["bagang.db", "bagang.db-wal", "bagang.db-shm"] {
+        fs::copy(live.join(name), folder.join(name)).unwrap();
+    }
+    drop(conn);
+    assert!(fs::metadata(folder.join("bagang.db-wal")).unwrap().len() > 0);
+    // The backup: the same table holding one other value.
+    let saved = dir.path().join("saved.db");
+    Connection::open(&saved)
+        .unwrap()
+        .execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (42);")
+        .unwrap();
+    let prepared = folder.join("bagang.db.tmp-0123456789abcdef");
+    fs::copy(&saved, &prepared).unwrap();
+
+    replace(&folder.join(DATABASE_FILE), &prepared).unwrap();
+
+    assert_eq!(names(&folder), ["bagang.db"]);
+    let conn = Connection::open(folder.join(DATABASE_FILE)).unwrap();
+    let values: Vec<i64> = conn
+        .prepare("SELECT x FROM t ORDER BY x")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(values, [42]);
+}
+
+#[tokio::test]
+async fn the_backup_made_by_the_restore_holds_a_change_saved_just_before_it() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    let restored = setup.restore(&setup.backup).await.unwrap();
+    let file = restored.before_restore.file;
+    assert_eq!(file.parent().unwrap(), setup.backups());
+    let name = file.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("bagang-before-restore-"), "{name}");
+    assert_eq!(mode(&file), 0o600);
+    assert_eq!(testing::key_hashes(&file), [vec![1; 32], vec![2; 32]]);
+}
+
+#[tokio::test]
+async fn the_backup_made_by_the_restore_goes_to_the_data_folder_when_the_backups_folder_cannot_be_reached()
+ {
+    let setup = Setup::new().await;
+    let unreachable = setup.dir.path().join("Volumes/backup-disk/bagang");
+    let restored = setup
+        .database
+        .restore(&setup.backup, &unreachable, at(60))
+        .await
+        .unwrap();
+    assert!(restored.before_restore.in_data_folder);
+    assert_eq!(
+        restored.before_restore.file.parent().unwrap(),
+        setup.dir.path()
+    );
+}
+
+#[tokio::test]
+async fn a_key_removed_after_the_backup_stays_removed() {
+    let setup = Setup::new().await;
+    remove_key(&setup.database, setup.first, 30).await;
+    setup.restore(&setup.backup).await.unwrap();
+    let keys = keys(&setup.database).await;
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].removed_at, Some(at(30)));
+    let found = setup
+        .database
+        .read(|reader| reader.key_by_hash(&[1; 32]))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(found.removed_at.is_some());
+}
+
+#[tokio::test]
+async fn a_key_name_used_before_the_restore_is_never_given_again() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    setup.restore(&setup.backup).await.unwrap();
+    let again = create_key(&setup.database, "second", 9).await;
+    assert!(
+        matches!(again, Err(StorageError::KeyNameTaken)),
+        "{again:?}"
+    );
+    let carried = setup
+        .database
+        .read(|reader| reader.key_by_hash(&[2; 32]))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        carried.removed_at.is_some(),
+        "the carried key is refused as removed"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_identifier_is_never_given_twice_after_a_restore() {
+    let setup = Setup::new().await;
+    for (name, byte) in [("second", 2), ("third", 3)] {
+        create_key(&setup.database, name, byte).await.unwrap();
+    }
+    let before = *testing::batch_ids(&setup.file()).last().unwrap();
+    setup.restore(&setup.backup).await.unwrap();
+    create_key(&setup.database, "fourth", 4).await.unwrap();
+    let ids = testing::batch_ids(&setup.file());
+    assert_eq!(ids[0], 1);
+    assert!(
+        ids[1..].iter().all(|id| *id > before),
+        "{ids:?} after {before}"
+    );
+}
+
+#[tokio::test]
+async fn the_restored_database_is_for_the_owner_only_and_serves_reads_and_writes() {
+    let setup = Setup::new().await;
+    setup.restore(&setup.backup).await.unwrap();
+    assert_eq!(mode(&setup.file()), 0o600);
+    assert!(
+        names(setup.dir.path())
+            .iter()
+            .all(|name| !name.contains(".tmp-")),
+        "{:?}",
+        names(setup.dir.path())
+    );
+    create_key(&setup.database, "after", 7).await.unwrap();
+    let names: Vec<String> = keys(&setup.database)
+        .await
+        .into_iter()
+        .map(|key| key.name)
+        .collect();
+    assert_eq!(names, ["first", "after"]);
+    assert_eq!(testing::user_version(&setup.file()), SCHEMA_VERSION);
+}
+
+#[tokio::test]
+async fn a_backup_made_by_a_newer_engine_is_refused_and_nothing_changes() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    testing::set_user_version(&setup.backup, SCHEMA_VERSION + 1);
+    let error = setup.restore(&setup.backup).await.unwrap_err();
+    assert!(
+        matches!(error, RestoreError::Newer { found, known } if found == SCHEMA_VERSION + 1 && known == SCHEMA_VERSION),
+        "{error}"
+    );
+    assert_eq!(keys(&setup.database).await.len(), 2);
+    assert!(
+        !setup.backups().exists(),
+        "no backup is made before a refusal"
+    );
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_a_backup_made_by_the_engine_is_refused() {
+    let setup = Setup::new().await;
+    let text = setup.dir.path().join("notes.txt");
+    fs::write(&text, "not a database").unwrap();
+    let empty = setup.dir.path().join("empty.db");
+    Connection::open(&empty)
+        .unwrap()
+        .execute_batch("CREATE TABLE t (x INTEGER);")
+        .unwrap();
+    let live_copy = setup.dir.path().join("copy.db");
+    fs::copy(setup.file(), &live_copy).unwrap();
+    for file in [
+        setup.dir.path().join("missing.db"),
+        text,
+        empty,
+        live_copy,
+        PathBuf::from("saved/relative.db"),
+    ] {
+        let error = setup.restore(&file).await.unwrap_err();
+        assert!(
+            matches!(&error, RestoreError::NotABackup { file: named, .. } if *named == file),
+            "{file:?}: {error}"
+        );
+    }
+    assert_eq!(keys(&setup.database).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_database_newer_than_the_engine_waits_for_a_restore_and_is_backed_up_first() {
+    let setup = Setup::new().await;
+    let path = setup.file();
+    let Setup {
+        dir,
+        database,
+        backup,
+        ..
+    } = setup;
+    drop(Arc::into_inner(database).unwrap());
+    testing::set_user_version(&path, 99);
+    let newer = NewerDatabase {
+        found: 99,
+        known: SCHEMA_VERSION,
+    };
+    let database = Arc::new(Database::waiting_for_restore(&path, newer));
+    assert_eq!(database.newer(), Some(newer));
+    let refused = database.read(|_| ()).await;
+    assert!(
+        refused.is_err(),
+        "a job is dropped while the database waits"
+    );
+    let restored = database
+        .restore(&backup, &dir.path().join("backups"), at(60))
+        .await
+        .unwrap();
+    assert_eq!(database.newer(), None);
+    assert_eq!(testing::user_version(&restored.before_restore.file), 99);
+    let names: Vec<String> = keys(&database)
+        .await
+        .into_iter()
+        .map(|key| key.name)
+        .collect();
+    assert_eq!(names, ["first"]);
+}
+
+#[tokio::test]
+async fn a_restore_that_fails_after_the_connections_closed_leaves_the_database_serving_as_it_was() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    // A file that passes the backup check but holds none of the engine's tables.
+    let odd = setup.dir.path().join("odd.db");
+    let conn = Connection::open(&odd).unwrap();
+    conn.execute_batch("CREATE TABLE t (x INTEGER); PRAGMA user_version = 1;")
+        .unwrap();
+    drop(conn);
+    let error = setup.restore(&odd).await.unwrap_err();
+    assert!(matches!(error, RestoreError::Storage(_)), "{error}");
+    let names: Vec<String> = keys(&setup.database)
+        .await
+        .into_iter()
+        .map(|key| key.name)
+        .collect();
+    assert_eq!(names, ["first", "second"]);
+    create_key(&setup.database, "third", 3).await.unwrap();
+    assert!(
+        names_in(setup.dir.path())
+            .iter()
+            .all(|name| !name.contains(".tmp-")),
+        "the temporary copy is removed"
+    );
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    names(folder)
+}
+
+#[tokio::test]
+async fn restoring_the_same_backup_twice_leaves_the_same_keys() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    setup.restore(&setup.backup).await.unwrap();
+    let once = keys(&setup.database).await;
+    setup.restore(&setup.backup).await.unwrap();
+    let twice = keys(&setup.database).await;
+    let state = |keys: &[Key]| -> Vec<(KeyId, String, Option<Timestamp>)> {
+        keys.iter()
+            .map(|key| (key.id, key.name.clone(), key.removed_at))
+            .collect()
+    };
+    assert_eq!(state(&once), state(&twice));
+}
+
+#[tokio::test]
+async fn the_oldest_backup_made_by_a_restore_can_itself_be_restored() {
+    let setup = Setup::new().await;
+    for minute in 1..=3 {
+        setup
+            .database
+            .restore(&setup.backup, &setup.backups(), at(minute))
+            .await
+            .unwrap();
+    }
+    let made: Vec<String> = names(&setup.backups());
+    assert_eq!(made.len(), 3, "{made:?}");
+    let oldest = setup.backups().join(&made[0]);
+    setup
+        .database
+        .restore(&oldest, &setup.backups(), at(4))
+        .await
+        .unwrap();
+    assert_eq!(names(&setup.backups()).len(), 3);
+    let active: Vec<String> = keys(&setup.database)
+        .await
+        .into_iter()
+        .filter(|key| key.removed_at.is_none())
+        .map(|key| key.name)
+        .collect();
+    assert_eq!(active, ["first"]);
+}
+
+#[tokio::test]
+async fn a_restore_that_fails_removes_no_backup_made_before_an_earlier_restore() {
+    let setup = Setup::new().await;
+    for minute in 1..=3 {
+        setup
+            .database
+            .restore(&setup.backup, &setup.backups(), at(minute))
+            .await
+            .unwrap();
+    }
+    let before = names(&setup.backups());
+    let odd = setup.dir.path().join("odd.db");
+    let conn = Connection::open(&odd).unwrap();
+    conn.execute_batch("CREATE TABLE t (x INTEGER); PRAGMA user_version = 1;")
+        .unwrap();
+    drop(conn);
+    setup.restore(&odd).await.unwrap_err();
+    assert_eq!(names(&setup.backups()), before);
+}

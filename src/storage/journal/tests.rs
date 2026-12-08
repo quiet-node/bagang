@@ -301,15 +301,22 @@ fn removing_a_key_journals_the_time_once() {
 #[test]
 fn operation_names_are_stable() {
     let names = |operation: Operation| match operation {
-        Operation::CreateKey | Operation::RemoveKey | Operation::EditCategories => operation.name(),
+        Operation::CreateKey
+        | Operation::RemoveKey
+        | Operation::EditCategories
+        | Operation::Restore => operation.name(),
     };
     let mut listed = [
         names(Operation::CreateKey),
         names(Operation::RemoveKey),
         names(Operation::EditCategories),
+        names(Operation::Restore),
     ];
     listed.sort_unstable();
-    assert_eq!(listed, ["create_key", "edit_categories", "remove_key"]);
+    assert_eq!(
+        listed,
+        ["create_key", "edit_categories", "remove_key", "restore"]
+    );
 }
 
 /// One step of a generated batch.

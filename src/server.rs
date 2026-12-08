@@ -6,9 +6,7 @@ mod owner;
 use crate::ops::{OpError, VERSION};
 use crate::scheduler;
 use crate::settings::Settings;
-use crate::storage::{
-    self, BackupError, Database, NewerDatabase, Opened, SafetyBackup, Schema, StorageError,
-};
+use crate::storage::{self, BackupError, Database, Opened, SafetyBackup, Schema, StorageError};
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
@@ -55,8 +53,6 @@ pub(crate) enum ServerError {
     },
     #[error(transparent)]
     Storage(#[from] StorageError),
-    #[error(transparent)]
-    Newer(#[from] NewerDatabase),
     /// The backup before an upgrade failed, so the database was left as it was (ADR-0017 decision 9).
     #[error("the backup before upgrading the database failed, so nothing was changed: {0}")]
     UpgradeBackup(#[source] BackupError),
@@ -78,7 +74,7 @@ pub(crate) struct Server {
 impl Server {
     /// Binds the HTTP port on 127.0.0.1, then the owner socket, then opens the database.
     ///
-    /// The port comes first: a second server for the same data folder stops there, before it touches the socket or the database. Temporary backup files left by an earlier run are removed. A database that needs an upgrade is backed up first, and a failed backup stops the start with the database unchanged. A database newer than this engine knows is refused, and the socket is removed again.
+    /// The port comes first: a second server for the same data folder stops there, before it touches the socket or the database. Temporary backup files left by an earlier run are removed. A database that needs an upgrade is backed up first, and a failed backup stops the start with the database unchanged. A database newer than this engine knows is left as it was, and the server serves only status and restore until a restore replaces it.
     pub(crate) async fn bind(settings: &Settings) -> Result<Self, ServerError> {
         let socket_path = settings.data_dir.join(OWNER_SOCKET);
         let length = socket_path.as_os_str().len();
@@ -126,7 +122,11 @@ impl Server {
         };
         let database = match storage::open(&file)? {
             Opened::Ready(database) => database,
-            Opened::Newer(newer) => return Err(newer.into()),
+            Opened::Newer(newer) => {
+                // Only status and restore run until a backup this engine knows is restored (ADR-0017 decision 10).
+                tracing::error!(reason = %newer, "the database is newer than this engine");
+                Database::waiting_for_restore(&file, newer)
+            }
         };
         Ok(Self {
             http,
@@ -259,6 +259,18 @@ fn bind_owner_socket(path: PathBuf) -> Result<(UnixListener, SocketFile), Server
     Ok((listener, socket))
 }
 
+/// Refuses the request while the database is newer than this engine knows, with its stable code (ADR-0017 decision 10).
+async fn refuse_while_newer(
+    axum::extract::State(database): axum::extract::State<Arc<Database>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match database.newer() {
+        Some(newer) => answer::<()>(Err(newer.into())),
+        None => next.run(request).await,
+    }
+}
+
 /// The HTTP status for each error code (ADR-0025 decision 7).
 fn http_status(error: &OpError) -> StatusCode {
     match error {
@@ -274,12 +286,14 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::InvalidRequest | OpError::KeyNameInvalid | OpError::VersionMissing { .. } => {
             StatusCode::BAD_REQUEST
         }
-        OpError::VersionMismatch { .. } | OpError::CategoryRequestWaiting { .. } => {
-            StatusCode::CONFLICT
-        }
-        OpError::CategoryNameInvalid => StatusCode::BAD_REQUEST,
+        OpError::VersionMismatch { .. }
+        | OpError::CategoryRequestWaiting { .. }
+        | OpError::BackupNewer { .. } => StatusCode::CONFLICT,
+        OpError::CategoryNameInvalid | OpError::BackupInvalid { .. } => StatusCode::BAD_REQUEST,
         OpError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        OpError::TimedOut | OpError::BackupsUnreachable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        OpError::TimedOut | OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     }
 }
 
