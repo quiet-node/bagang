@@ -5,6 +5,7 @@
 - **Amended:** 2026-12-05, name of the data folder settled ([ADR-0018](0018-product-name.md))
 - **Amended:** 2026-12-06, backup method, restore, pre-upgrade backups, file checks, moving the data folder, its contents, and the port of a development build, a release build marked by the release workflow, no reuse of a backup before an upgrade and its name with the time, restore stops serving before its backup, restore refused during a sign-in, what a restore keeps connected ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the environment and the settings file read once in `main`, how a test gets its folder and its port (build-readiness audit)
+- **Amended:** 2026-12-08, a finished backup is kept where no agent's tools reach (decision 4; readiness audit, finding SEC-3)
 
 ## Context
 
@@ -39,7 +40,7 @@ The following was checked on 2026-12-05, for the folder's name.
    - The `logs` folder, which holds the engine's log files, one file a day, the last 14 kept ([ADR-0003](0003-change-journal-and-undo.md)).
 2. **Only the owner's account can open the data folder.** At every start the engine refuses to run if the data folder, the database, or the key file can be opened by another account.
 3. **The data folder is never placed in a synced folder or on a network drive.**
-4. **The backups folder sits inside the data folder by default.** The owner can point it at another disk through the settings file. A finished backup file may be stored anywhere, including a synced folder, because nothing writes to it any more.
+4. **The backups folder sits inside the data folder by default.** The owner can point it at another disk through the settings file. A finished backup file may be stored anywhere that no agent's tools reach, including a synced folder, because nothing writes to it any more and it holds the whole database ([ADR-0005](0005-agent-keys.md) decision 9).
 5. **A restore uses a backup file made by the engine.** A copy of the live database file is never used.
 6. **On macOS the engine switches on both of SQLite's full-flush settings, `fullfsync` and `checkpoint_fullfsync`.** The first covers each save and the second covers the step that moves saved changes from the write-ahead file into the database. This completes the rule that a change is reported as saved only once it is on disk ([ADR-0011](0011-database-access.md)).
 
