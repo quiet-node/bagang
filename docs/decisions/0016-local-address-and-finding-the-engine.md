@@ -5,10 +5,11 @@
 - **Amended:** 2026-12-05, names of the key variable and the settings file settled ([ADR-0018](0018-product-name.md))
 - **Amended:** 2026-12-06, status needs no key, data folder override, port and sandbox consequences corrected ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the version header, the route paths, and one request and response type per operation named, a port of 0 for tests (build-readiness audit)
+- **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository ([ADR-0022](0022-release-pipeline.md) decision 1, #11) (Alternatives, Consequences)
 
 ## Context
 
-Agents reach the server over HTTP on the loopback address, and every request carries a key ([ADR-0010](0010-process-architecture.md), [ADR-0005](0005-agent-keys.md)). The engine is a plain program kept running by Homebrew ([ADR-0015](0015-packaging-and-running.md)). This record settles the address and port, how a client learns them, how a key reaches a client, and what happens when the command-line tool and the running server are different versions.
+Agents reach the server over HTTP on the loopback address, and every request carries a key ([ADR-0010](0010-process-architecture.md), [ADR-0005](0005-agent-keys.md)). The engine is a plain program kept running by the system's service manager ([ADR-0015](0015-packaging-and-running.md)). This record settles the address and port, how a client learns them, how a key reaches a client, and what happens when the command-line tool and the running server are different versions.
 
 The following was checked on 2026-12-03.
 
@@ -64,7 +65,7 @@ The following was checked on 2026-12-05, for the names of the key variable and t
 - **A setting for the listening address.** Its only use in version 1 would be to expose the server to the network, which the remote interface will do with its own protections.
 - **A port chosen at each start, or the next free port.** The address stored in each agent's settings would stop working without explanation.
 - **A port from the range systems hand out.** Another program could be given it by chance before the server starts.
-- **The port setting in an environment variable.** A variable set in the owner's shell does not reach a server started by Homebrew. Homebrew's own file for a service's variables reaches the server but not the command-line tool, and it does not exist after a plain download.
+- **The port setting in an environment variable.** A variable set in the owner's shell does not reach a server started by the service manager. A variable written into the service definition reaches the server but not the command-line tool, and it does not exist after a plain download.
 - **`BAGANG_KEY` or `BAGANG_TOKEN` as the variable's name.** Both are shorter. The `_API_KEY` form is the one that the tools agents already use have in common, and these records call the secret a key.
 - **A TOML settings file.** It is common among tools written in Rust and allows comments. It would add a parser package to hold one number.
 - **A key as a command-line option.** It would be saved in the shell's history and shown in the list of running programs.
@@ -84,7 +85,7 @@ The following was checked on 2026-12-05, for the names of the key variable and t
 - After each upgrade every command fails until the owner restarts the server. The error states the command.
 - The owner holds a key of their own for everyday commands.
 - The settings file allows no comments.
-- A server started by Homebrew does not see `BAGANG_DATA_DIR` set in the owner's shell, so the variable serves a server started from a shell, as in development and tests.
+- A server started by the service manager does not see `BAGANG_DATA_DIR` set in the owner's shell, so the variable serves a server started from a shell, as in development and tests.
 
 ## Open items
 
