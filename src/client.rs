@@ -19,6 +19,13 @@ const ENGINE_ERROR: u8 = 1;
 /// The exit code when the engine cannot be reached.
 const UNREACHABLE: u8 = 3;
 
+/// How to start the server when the tool cannot reach it: by hand, or through the service the install script registers (ADR-0015 decision 4).
+const START: &str = if cfg!(target_os = "macos") {
+    "start it with bagang serve, or with launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.github.quiet-node.bagang.plist"
+} else {
+    "start it with bagang serve, or with systemctl --user start bagang.service"
+};
+
 /// Runs `bagang status`: prints the engine's answer and exits 0 on ok, 1 on an engine error, and 3 when the engine cannot be reached.
 pub(crate) async fn status(settings: &Settings) -> anyhow::Result<ExitCode> {
     owner_command(settings, "status", &StatusRequest {}).await
@@ -124,9 +131,7 @@ async fn agent_operation(
         sending = sending.header(AUTHORIZATION, value);
     }
     let Ok(response) = sending.send().await else {
-        eprintln!(
-            "cannot reach the engine at {address}; start it with bagang serve, or with brew services start bagang"
-        );
+        eprintln!("cannot reach the engine at {address}; {START}");
         return Ok(ExitCode::from(UNREACHABLE));
     };
     print_answer(response).await
@@ -152,7 +157,7 @@ async fn owner_command(
         .await;
     let Ok(response) = sent else {
         eprintln!(
-            "cannot reach the engine on its owner socket {}; start it with bagang serve, or with brew services start bagang",
+            "cannot reach the engine on its owner socket {}; {START}",
             socket.display()
         );
         return Ok(ExitCode::from(UNREACHABLE));

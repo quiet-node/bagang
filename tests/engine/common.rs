@@ -176,6 +176,20 @@ pub fn post(path: &str, headers: &str) -> String {
 /// The program's own version, which the tool states in `Bagang-Version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The command that restarts the service the install script registers on this system.
+pub const RESTART: &str = if cfg!(target_os = "macos") {
+    "launchctl kickstart -k gui/$(id -u)/com.github.quiet-node.bagang"
+} else {
+    "systemctl --user restart bagang.service"
+};
+
+/// The command that starts the service the install script registers on this system.
+pub const START: &str = if cfg!(target_os = "macos") {
+    "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.github.quiet-node.bagang.plist"
+} else {
+    "systemctl --user start bagang.service"
+};
+
 /// The permission bits of `path`.
 pub fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777

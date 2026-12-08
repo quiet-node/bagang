@@ -24,8 +24,12 @@ use std::path::PathBuf;
 /// The engine's own version, which the tool states in `Bagang-Version` and the server checks (ADR-0016 decision 13).
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The command that restarts the server, named when the tool and the server are different versions.
-const RESTART: &str = "restart the server so it runs the same version as the tool: brew services restart bagang, or stop bagang serve and start it again";
+/// The command that restarts the server, named when the tool and the server are different versions: the service the install script registers (ADR-0015 decision 4).
+const RESTART: &str = if cfg!(target_os = "macos") {
+    "restart the server so it runs the same version as the tool: launchctl kickstart -k gui/$(id -u)/com.github.quiet-node.bagang, or stop bagang serve and start it again"
+} else {
+    "restart the server so it runs the same version as the tool: systemctl --user restart bagang.service, or stop bagang serve and start it again"
+};
 
 /// Who calls an operation. Each operation decides inside itself whether the caller may run it (ADR-0025 decision 5).
 #[derive(Debug, Clone, PartialEq, Eq)]

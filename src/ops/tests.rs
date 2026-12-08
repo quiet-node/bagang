@@ -181,7 +181,12 @@ fn a_version_mismatch_names_both_versions_and_the_restart_command() {
         message.contains("0.0.2") && message.contains("0.0.1"),
         "{message}"
     );
-    assert!(error.hint().contains("brew services restart bagang"));
+    let restart = if cfg!(target_os = "macos") {
+        "launchctl kickstart -k gui/$(id -u)/com.github.quiet-node.bagang"
+    } else {
+        "systemctl --user restart bagang.service"
+    };
+    assert!(error.hint().contains(restart), "{}", error.hint());
     let error = OpError::VersionMissing { server: "0.0.1" };
     assert!(error.to_string().contains("0.0.1"));
 }
