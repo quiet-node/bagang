@@ -1,3 +1,11 @@
+# cargo-deny checks the crates of every platform unless told which ones, so this lists the release targets; it must match ADR-0022 decision 3.
+[graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+
 [advisories]
 unmaintained = "all"
 yanked = "deny"
