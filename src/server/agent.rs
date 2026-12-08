@@ -4,7 +4,9 @@
 //!
 //! Inside it, every request, the fallback's included, carries a key that is checked before anything else runs (ADR-0005 decision 1). Outside both, every refused request is written to the log with the agent's key name, when known, and the reason, and never the key (ADR-0003 decisions 6 and 7).
 //!
-//! The operations are `POST /op/<operation>` (ADR-0016 decision 13). After the key check, each states the tool's version, its body is at most 1 MiB, and the engine handles it for at most the time limit (ADR-0025 decisions 12 and 16).
+//! The operations are `POST /op/<operation>` (ADR-0016 decision 13), and the MCP path is `/mcp` (module `mcp`). After the key check, each states the tool's version, its body is at most 1 MiB, and the engine handles it for at most the time limit (ADR-0025 decisions 12 and 16).
+
+mod mcp;
 
 use super::{Refused, answer, refuse_while_newer, request, same_version};
 use crate::ops::{self, Caller, OpError};
@@ -48,6 +50,7 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Durati
         .route_layer(middleware::from_fn(same_version))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(engine)
+        .merge(mcp::router(Arc::clone(&database), limit))
         .fallback(unknown)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&database),

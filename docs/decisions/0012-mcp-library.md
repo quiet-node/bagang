@@ -4,6 +4,7 @@
 - **Date:** 2026-12-02
 - **Amended:** 2026-12-06, features limited, Origin and Host settings named, request size and time limits, every agent write safe to repeat, conformance check stays non-blocking at first ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the advisory-failure procedure moved to [ADR-0020](0020-code-layout-and-rust-tools.md) decision 4 as a general rule (build-readiness audit)
+- **Amended:** 2026-12-08, the first result of the conformance suite and the first real client recorded (issue #13)
 
 ## Context
 
@@ -47,6 +48,31 @@ The following was checked on 2026-12-02.
 - The same question to the owner is written for both ways of asking, the older one and the newer one. rmcp provides both.
 - A write whose time limit passed still completes. The caller learns the result by sending it again.
 - A feature of rmcp that the engine later needs has to be switched on deliberately.
+
+## First conformance run
+
+Recorded 2026-12-08, for decision 6, when the MCP path was first built (issue #13). The engine ran rmcp 3.12.1, the current release on that day; the RustSec advisories for rmcp were all fixed in earlier releases (RUSTSEC-2026-0189, -0457, -0461, -0462). The suite was `@modelcontextprotocol/conformance` 0.2.0-alpha.12. The release marked latest, 0.1.16 from March 2026, predates the 2026-07-28 revision.
+
+The suite sends no key, so it ran through a relay on 127.0.0.1 that added a full key's `Authorization` header and passed each request on to `/mcp`.
+
+- **Default suite:** 39 checks passed, 26 failed. **`--requirements 2026-07-28`:** 96 passed, 71 failed.
+- **Every failure is a feature the engine does not offer, or a check that relies on one.**
+  - The suite's fixture tools (`test_simple_text` and others), prompts, resources, completion, logging, sampling, tasks, and the `input-required` scenarios. The engine offers only its own tools.
+  - Checks marked "not testable" because those tools are missing.
+  - Caching hints for prompts and resources, which the engine does not list.
+- **The DNS-rebinding scenario, run directly without the relay:**
+  - A request naming another host was refused.
+  - A request with a localhost Origin was refused with 403. This is by design: decision 4 refuses every request that carries an Origin.
+- **Passing scenarios:** initialize, session lifecycle, ping, `tools/list`, multiple SSE streams, the 2026-07-28 stateless checks the engine can serve, resource-not-found, and HTTP header validation.
+
+The suite's coverage has to be reviewed before its check can block merging (Open items).
+
+## First real client
+
+On 2026-12-08, Claude Code 2.1.300 ran the write and the read through `/mcp`, with `claude -p` and a one-run `--mcp-config` file. The file's header was `Authorization: Bearer ${BAGANG_API_KEY}`.
+
+- **Variable set to a full key:** `edit_categories` held a request, and `history` returned it with the key's name as agent.
+- **Variable unset:** Claude Code sent a header the engine refused as `key_unknown` (HTTP 401). It reported the server as failed to connect, and no tool ran.
 
 ## Open items
 

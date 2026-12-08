@@ -1,0 +1,225 @@
+//! The MCP path, `/mcp` on the agent router, served by rmcp (ADR-0012). Each tool is a thin adapter over one operation (ADR-0025 decision 6).
+//!
+//! The agent router's Host and Origin guard and key check run first. Then this module's layers bound the body to 1 MiB and the engine's handling to the time limit, before rmcp reads the request (ADR-0012 decision 3). rmcp's own Origin validation is switched on with an empty list, and its allowed hosts keep their default, the local machine (ADR-0012 decision 4).
+//!
+//! A tool answers with the response envelope as its result: an `ok:false` envelope is a tool result with `isError: true` (ADR-0025 decision 7). Each refusal is a line in the log, as on the HTTP path.
+
+use super::{REQUEST_LIMIT, within};
+use crate::ops::{self, Caller, EditCategoriesRequest, HistoryRequest, OpError};
+use crate::server::{ErrorBody, Failure, INTERNAL_ANSWER, Success, answer};
+use crate::storage::Database;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use rmcp::handler::server::tool::Extension;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::schemars::{JsonSchema, Schema, SchemaGenerator};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
+use std::borrow::Cow;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The router of the MCP path: the body limit, then the time limit, then rmcp.
+pub(super) fn router(database: Arc<Database>, limit: Duration) -> Router {
+    let config = StreamableHttpServerConfig::default().enforce_origin_validation();
+    let service = StreamableHttpService::new(
+        move || {
+            Ok(Tools {
+                database: Arc::clone(&database),
+                limit,
+            })
+        },
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
+    Router::new()
+        .route_service("/mcp", service)
+        .layer(middleware::from_fn_with_state(
+            limit.saturating_add(OUTER_GRACE),
+            time_limit,
+        ))
+        .layer(middleware::from_fn(body_limit))
+        .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
+}
+
+/// Reads the whole body, at most 1 MiB as the outer `DefaultBodyLimit` sets, before rmcp sees the request. A larger body is refused with `request_too_large`.
+async fn body_limit(request: Request, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    let limited = Request::from_parts(parts.clone(), body);
+    let bytes: Result<Bytes, BytesRejection> = Bytes::from_request(limited, &()).await;
+    match bytes {
+        Ok(bytes) => {
+            next.run(Request::from_parts(parts, Body::from(bytes)))
+                .await
+        }
+        Err(BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_))) => {
+            answer::<()>(Err(OpError::RequestTooLarge))
+        }
+        Err(_) => answer::<()>(Err(OpError::InvalidRequest)),
+    }
+}
+
+/// How much longer than a tool's own time limit the outer layer waits. A tool answers its own timeout as a `timed_out` tool result (ADR-0025 decision 7); a client of the 2026-07-28 revision gets no HTTP answer before the tool's, so the outer layer must not fire first. It still bounds every request that never reaches a tool.
+const OUTER_GRACE: Duration = Duration::from_secs(2);
+
+/// Answers `timed_out` when rmcp has not answered within `limit`, the time limit plus [`OUTER_GRACE`]. Each tool runs its operation on its own task, so the operation runs on to completion (ADR-0025 decision 16).
+async fn time_limit(State(limit): State<Duration>, request: Request, next: Next) -> Response {
+    match tokio::time::timeout(limit, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => answer::<()>(Err(OpError::TimedOut)),
+    }
+}
+
+/// An operation's request as a tool's arguments. Its schema is the request's. Arguments that are not the request are answered with `invalid_request` in the envelope, as on the HTTP path, never with rmcp's own text, which quotes them.
+struct Arguments<T>(Result<T, OpError>);
+
+impl<'de, T: serde::de::DeserializeOwned> serde::Deserialize<'de> for Arguments<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self(
+            serde_json::from_value(value).map_err(|_| OpError::InvalidRequest),
+        ))
+    }
+}
+
+impl<T: JsonSchema> JsonSchema for Arguments<T> {
+    fn schema_name() -> Cow<'static, str> {
+        T::schema_name()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        T::json_schema(generator)
+    }
+}
+
+/// The MCP tools: one for each agent operation.
+#[derive(Clone)]
+struct Tools {
+    database: Arc<Database>,
+    limit: Duration,
+}
+
+#[tool_router]
+impl Tools {
+    /// Edit categories (ADR-0025 decision 1).
+    #[tool(
+        name = "edit_categories",
+        description = "Ask the owner to create a category. The request waits for the owner's approval; no key approves it. Needs a full key. With preview, nothing is held."
+    )]
+    async fn edit_categories(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(Arguments(request)): Parameters<Arguments<EditCategoriesRequest>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let now = jiff::Timestamp::now();
+        let database = Arc::clone(&self.database);
+        self.run(&parts, async move |caller| {
+            ops::edit_categories(&database, caller, request?, now).await
+        })
+        .await
+    }
+
+    /// History (ADR-0025 decision 1).
+    #[tool(
+        name = "history",
+        description = "List the change journal, newest first, 50 entries a page, optionally only the changes of one agent's key. Needs a read-only or full key."
+    )]
+    async fn history(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(Arguments(request)): Parameters<Arguments<HistoryRequest>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let database = Arc::clone(&self.database);
+        self.run(&parts, async move |caller| {
+            ops::history(&database, caller, request?).await
+        })
+        .await
+    }
+}
+
+impl Tools {
+    /// Runs `op` as the request's caller within the time limit, and writes its result as the envelope.
+    async fn run<T, F>(
+        &self,
+        parts: &axum::http::request::Parts,
+        op: impl FnOnce(Caller) -> F,
+    ) -> Result<CallToolResult, ErrorData>
+    where
+        T: serde::Serialize + Send + 'static,
+        F: Future<Output = Result<T, OpError>> + Send + 'static,
+    {
+        // The key check put the caller on every request that reaches rmcp.
+        let caller = parts
+            .extensions
+            .get::<Caller>()
+            .cloned()
+            .ok_or_else(|| ErrorData::internal_error("internal error", None))?;
+        let agent = match &caller {
+            Caller::Agent(agent) => Some(agent.name.clone()),
+            Caller::Owner => None,
+        };
+        let result = within(self.limit, op(caller)).await;
+        Ok(envelope(result, agent.as_deref()))
+    }
+}
+
+/// The response envelope as a tool result. An error is `isError: true`, its internal source logged and never sent, and a refusal is a line in the log with the key's name and the code (ADR-0003 decision 6).
+fn envelope<T: serde::Serialize>(
+    result: Result<T, OpError>,
+    agent: Option<&str>,
+) -> CallToolResult {
+    let (text, is_error) = match result {
+        Ok(data) => (serde_json::to_string(&Success { ok: true, data }), false),
+        Err(error) => {
+            match (&error, agent) {
+                (OpError::Internal(source), _) => {
+                    tracing::error!(reason = %source, "internal error");
+                }
+                (_, Some(agent)) => {
+                    tracing::warn!(agent = %agent, reason = error.code(), "refused")
+                }
+                (_, None) => tracing::warn!(reason = error.code(), "refused"),
+            }
+            let body = Failure {
+                ok: false,
+                error: ErrorBody {
+                    code: error.code(),
+                    message: error.to_string(),
+                    hint: error.hint(),
+                },
+            };
+            (serde_json::to_string(&body), true)
+        }
+    };
+    let (text, is_error) = match text {
+        Ok(text) => (text, is_error),
+        Err(source) => {
+            tracing::error!(reason = %source, "an answer could not be written");
+            (INTERNAL_ANSWER.to_owned(), true)
+        }
+    };
+    let content = vec![ContentBlock::text(text)];
+    if is_error {
+        CallToolResult::error(content)
+    } else {
+        CallToolResult::success(content)
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for Tools {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("bagang", crate::ops::VERSION))
+    }
+}
+
+#[cfg(test)]
+mod tests;

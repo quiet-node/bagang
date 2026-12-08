@@ -5,8 +5,19 @@ use rusqlite::params;
 
 /// A journal entry's identifier. It only grows.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    rmcp::schemars::JsonSchema,
 )]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(transparent)]
 pub(crate) struct EntryId(pub(crate) i64);
 

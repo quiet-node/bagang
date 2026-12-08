@@ -13,7 +13,17 @@ use serde_json::json;
 pub(crate) struct CategoryRequestId(pub(crate) i64);
 
 /// A category's kind (ADR-0023 decision 6). Requests and answers name it as it is stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CategoryKind {
     Spending,
