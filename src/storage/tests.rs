@@ -134,7 +134,10 @@ fn opening_a_new_file_creates_the_current_schema() {
             "category_requests",
             "journal_entries",
             "keys",
-            "scheduled_jobs"
+            "provider_connections",
+            "scheduled_jobs",
+            "transaction_links",
+            "transactions"
         ]
     );
 }
@@ -351,7 +354,7 @@ fn a_read_connection_refuses_a_write() {
 
 fn tables(conn: &Connection) -> Vec<String> {
     let mut statement = conn
-        .prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name")
+        .prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name")
         .unwrap();
     statement
         .query_map([], |row| row.get(0))
@@ -373,7 +376,7 @@ fn every_table_is_strict() {
     let (_dir, conn) = fresh_schema();
     let loose: i64 = conn
         .query_row(
-            "SELECT count(*) FROM pragma_table_list WHERE schema = 'main' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND strict = 0",
+            "SELECT count(*) FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND strict = 0",
             [],
             |row| row.get(0),
         )
@@ -419,6 +422,18 @@ fn every_reference_is_a_foreign_key_and_none_cascades() {
         "journal_entries.category_request_id -> category_requests.id",
         "journal_entries.key_id -> keys.id",
         "keys.created_batch_id -> batches.id",
+        "accounts.provider_connection_id -> provider_connections.id",
+        "journal_entries.provider_connection_id -> provider_connections.id",
+        "journal_entries.transaction_id -> transactions.id",
+        "journal_entries.transaction_link_id -> transaction_links.id",
+        "provider_connections.created_batch_id -> batches.id",
+        "transaction_links.provider_connection_id -> provider_connections.id",
+        "transaction_links.transaction_id -> transactions.id",
+        "transactions.account_id -> accounts.id",
+        "transactions.category_id -> categories.id",
+        "transactions.category_set_by_batch_id -> batches.id",
+        "transactions.duplicate_of_id -> transactions.id",
+        "transactions.replaced_pending_id -> transactions.id",
     ]
     .into_iter()
     .map(String::from)

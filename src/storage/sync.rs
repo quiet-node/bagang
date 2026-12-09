@@ -1,0 +1,593 @@
+//! Provider connections, transactions, and their links as stored, and one provider update applied whole (ADR-0013 decisions 3, 10, 11 and 13, ADR-0023 decisions 2, 4, 5 and 28).
+
+use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
+use super::{AccountId, BatchId, Database, Reader, Reply, StorageError};
+use crate::plaid::{Changes, History};
+use crate::secret::Secret;
+use jiff::Timestamp;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::json;
+
+/// A provider connection's identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct ConnectionId(pub(crate) i64);
+
+/// A transaction's identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct TransactionId(pub(crate) i64);
+
+/// A link's identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct LinkId(pub(crate) i64);
+
+/// A connection the poll fetches: one that is not removed. Its `Debug` prints the token as `[redacted]`.
+#[derive(Debug)]
+pub(crate) struct PolledConnection {
+    pub(crate) id: ConnectionId,
+    pub(crate) access_token: Secret,
+    /// The stored bookmark, empty before the first fetch.
+    pub(crate) cursor: String,
+}
+
+/// What applying one update changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Applied {
+    /// The batch of the update, or `None` when it changed nothing.
+    pub(crate) batch: Option<BatchId>,
+    /// Transactions stored for the first time.
+    pub(crate) added: usize,
+    /// Transactions held from this connection whose bank facts changed, or that the connection reported again after removing them.
+    pub(crate) updated: usize,
+    /// Links this connection ended.
+    pub(crate) removed: usize,
+    /// Posted transactions linked to the pending transaction they replaced.
+    pub(crate) replaced_pending: usize,
+    /// Transactions not stored because their account is not one of this connection's accounts.
+    pub(crate) unknown_account: usize,
+}
+
+impl Reader<'_> {
+    /// Every connection that is not removed, oldest first.
+    pub(crate) fn connections_to_poll(&self) -> Result<Vec<PolledConnection>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, access_token, cursor FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(PolledConnection {
+                id: ConnectionId(row.get(0)?),
+                access_token: Secret::new(row.get(1)?),
+                cursor: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+impl Database {
+    /// Applies one whole update from `connection` in one write transaction: the added, modified and removed transactions, then the links from posted to pending transactions, then the new bookmark and the history status (ADR-0013 decision 3). An update that changes nothing writes no batch, but its bookmark is still saved. Any failure saves nothing, the bookmark included.
+    ///
+    /// `from` is the bookmark the fetch began from. When the stored bookmark is no longer `from`, such as after a restore replaced the database while the update was fetched, nothing is saved, so no change between the two bookmarks is skipped; the next poll fetches again from the stored one.
+    pub(crate) fn apply_changes(
+        &self,
+        connection: ConnectionId,
+        from: String,
+        changes: Changes,
+        now: Timestamp,
+    ) -> Reply<Result<Applied, StorageError>> {
+        let batch = NewBatch {
+            actor: Actor::Engine,
+            operation: Operation::ProviderSync,
+            now,
+        };
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let written = journal::write_batch_keeping(
+                conn,
+                &batch,
+                |journal| journal.apply(connection, &changes),
+                |tx| keep(tx, connection, &from, &changes, now),
+            );
+            let _ = reply.send(written.map(|(batch, applied)| Applied { batch, ..applied }));
+        }));
+        receiver
+    }
+
+    /// Records `reason` as the connection's current error. It is the engine's own bookkeeping and writes no batch.
+    pub(crate) fn record_sync_error(
+        &self,
+        connection: ConnectionId,
+        reason: String,
+    ) -> Reply<Result<(), StorageError>> {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let recorded = (|| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let changed = tx.execute(
+                    "UPDATE provider_connections SET last_error = ?1 WHERE id = ?2",
+                    params![reason, connection.0],
+                )?;
+                one_row(changed)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            let _ = reply.send(recorded);
+        }));
+        receiver
+    }
+
+    /// Marks a connection the provider no longer knows as removed and closes its accounts, in one batch with the engine as actor. Its links stay live (ADR-0013 decision 13). A connection already removed changes nothing.
+    pub(crate) fn remove_gone_connection(
+        &self,
+        connection: ConnectionId,
+        now: Timestamp,
+    ) -> Reply<Result<Option<BatchId>, StorageError>> {
+        let batch = NewBatch {
+            actor: Actor::Engine,
+            operation: Operation::ProviderSync,
+            now,
+        };
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let written = journal::write_batch(conn, &batch, Mode::Save, |journal| {
+                journal.remove_connection(connection)
+            });
+            let _ = reply.send(written.map(|(batch, ())| batch));
+        }));
+        receiver
+    }
+}
+
+/// Saves the bookmark, the history status and the time of this successful update, and clears the connection's error (ADR-0023 decision 2), only while the stored bookmark is still `from`. Once the history is complete it stays complete.
+fn keep(
+    tx: &Transaction<'_>,
+    connection: ConnectionId,
+    from: &str,
+    changes: &Changes,
+    now: Timestamp,
+) -> Result<(), StorageError> {
+    let changed = tx.execute(
+        "UPDATE provider_connections
+         SET cursor = ?1, history_complete = max(history_complete, ?2), last_ok_at = ?3, last_error = NULL
+         WHERE id = ?4 AND cursor = ?5",
+        params![
+            changes.cursor,
+            changes.history == History::Complete,
+            now.as_millisecond(),
+            connection.0,
+            from
+        ],
+    )?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StorageError::Internal(
+            "the connection's bookmark changed while its update was fetched".into(),
+        ))
+    }
+}
+
+/// Fails unless a statement changed exactly one row.
+fn one_row(changed: usize) -> Result<(), StorageError> {
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StorageError::Internal(
+            "no provider connection has this identifier".into(),
+        ))
+    }
+}
+
+/// A transaction's bank facts, as stored and as journaled.
+#[derive(Debug, PartialEq, Eq)]
+struct Facts {
+    account: i64,
+    amount: i64,
+    posted_date: String,
+    authorized_date: Option<String>,
+    description: String,
+    state: &'static str,
+}
+
+impl Facts {
+    fn reported(account: AccountId, transaction: &crate::plaid::Transaction) -> Self {
+        Self {
+            account: account.0,
+            amount: transaction.amount.count(),
+            posted_date: transaction.date.to_string(),
+            authorized_date: transaction.authorized_date.map(|date| date.to_string()),
+            description: transaction.description.as_received().to_owned(),
+            state: if transaction.pending {
+                "pending"
+            } else {
+                "posted"
+            },
+        }
+    }
+
+    /// The whole row, as the journal entry of a new transaction holds it.
+    fn row(&self) -> serde_json::Value {
+        json!({
+            "account": self.account,
+            "amount": self.amount,
+            "posted_date": self.posted_date,
+            "authorized_date": self.authorized_date,
+            "description": self.description,
+            "state": self.state,
+        })
+    }
+
+    /// Each fact that differs from `new`, by its journal field, with its old and new value.
+    fn differences(&self, new: &Self) -> Vec<(&'static str, serde_json::Value, serde_json::Value)> {
+        let mut differences = Vec::new();
+        let mut compare = |field, old: serde_json::Value, new: serde_json::Value| {
+            if old != new {
+                differences.push((field, old, new));
+            }
+        };
+        compare("account", json!(self.account), json!(new.account));
+        compare("amount", json!(self.amount), json!(new.amount));
+        compare(
+            "posted_date",
+            json!(self.posted_date),
+            json!(new.posted_date),
+        );
+        compare(
+            "authorized_date",
+            json!(self.authorized_date),
+            json!(new.authorized_date),
+        );
+        compare(
+            "description",
+            json!(self.description),
+            json!(new.description),
+        );
+        compare("state", json!(self.state), json!(new.state));
+        differences
+    }
+}
+
+/// A transaction this connection already supplied: its link and its stored facts.
+struct Held {
+    link: LinkId,
+    transaction: TransactionId,
+    removed_at: Option<i64>,
+    facts: Facts,
+}
+
+/// A stored state name, checked.
+fn state(name: &str) -> rusqlite::Result<&'static str> {
+    match name {
+        "pending" => Ok("pending"),
+        "posted" => Ok("posted"),
+        _ => Err(rusqlite::Error::InvalidColumnType(
+            0,
+            "state".to_owned(),
+            rusqlite::types::Type::Text,
+        )),
+    }
+}
+
+/// A journal value for an absent value: `None` when JSON null.
+fn value(value: serde_json::Value) -> Option<serde_json::Value> {
+    (!value.is_null()).then_some(value)
+}
+
+impl Journal<'_> {
+    /// Applies the added, modified and removed transactions of one update, in that order, then links each posted transaction to the pending one it replaced (ADR-0023 decision 28).
+    fn apply(
+        &mut self,
+        connection: ConnectionId,
+        changes: &Changes,
+    ) -> Result<Applied, StorageError> {
+        let mut applied = Applied::default();
+        let mut replacing = Vec::new();
+        for transaction in changes.added.iter().chain(&changes.modified) {
+            let Some(account) = self.account_of(connection, &transaction.account_id)? else {
+                applied.unknown_account += 1;
+                continue;
+            };
+            let reported = Facts::reported(account, transaction);
+            let id = match self.held(connection, &transaction.transaction_id)? {
+                None => {
+                    applied.added += 1;
+                    self.add(connection, &transaction.transaction_id, &reported)?
+                }
+                Some(held) => {
+                    if self.update(&held, &reported)? {
+                        applied.updated += 1;
+                    }
+                    held.transaction
+                }
+            };
+            let pending_id = transaction
+                .pending_transaction_id
+                .as_deref()
+                .filter(|id| !id.is_empty());
+            if let (false, Some(pending_id)) = (transaction.pending, pending_id) {
+                replacing.push((id, pending_id));
+            }
+        }
+        for removed in &changes.removed {
+            if self.end_link(connection, &removed.transaction_id)? {
+                applied.removed += 1;
+            }
+        }
+        for (posted, pending_id) in replacing {
+            if self.replace_pending(connection, posted, pending_id)? {
+                applied.replaced_pending += 1;
+            }
+        }
+        Ok(applied)
+    }
+
+    /// The engine's account for the provider's account identifier, among this connection's accounts.
+    fn account_of(
+        &self,
+        connection: ConnectionId,
+        provider_account: &str,
+    ) -> Result<Option<AccountId>, StorageError> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT id FROM accounts WHERE provider_connection_id = ?1 AND provider_account = ?2",
+                params![connection.0, provider_account],
+                |row| row.get(0).map(AccountId),
+            )
+            .optional()?)
+    }
+
+    /// The transaction this connection supplied under `identifier`, whatever the state of its link.
+    fn held(
+        &self,
+        connection: ConnectionId,
+        identifier: &str,
+    ) -> Result<Option<Held>, StorageError> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT transaction_links.id, transaction_id, removed_at, account_id, amount, posted_date, authorized_date,
+                        description, state
+                 FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
+                 WHERE provider_connection_id = ?1 AND source_identifier = ?2",
+                params![connection.0, identifier],
+                |row| {
+                    Ok(Held {
+                        link: LinkId(row.get(0)?),
+                        transaction: TransactionId(row.get(1)?),
+                        removed_at: row.get(2)?,
+                        facts: Facts {
+                            account: row.get(3)?,
+                            amount: row.get(4)?,
+                            posted_date: row.get(5)?,
+                            authorized_date: row.get(6)?,
+                            description: row.get(7)?,
+                            state: state(&row.get::<_, String>(8)?)?,
+                        },
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Stores a new transaction and its link to this connection, each with its journal entry.
+    fn add(
+        &mut self,
+        connection: ConnectionId,
+        identifier: &str,
+        facts: &Facts,
+    ) -> Result<TransactionId, StorageError> {
+        self.tx.execute(
+            "INSERT INTO transactions (account_id, amount, posted_date, authorized_date, description, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                facts.account,
+                facts.amount,
+                facts.posted_date,
+                facts.authorized_date,
+                facts.description,
+                facts.state
+            ],
+        )?;
+        let transaction = TransactionId(self.tx.last_insert_rowid());
+        self.record(
+            Record::Transaction(transaction),
+            None,
+            None,
+            Some(&facts.row()),
+        )?;
+        self.tx.execute(
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (?1, ?2, ?3)",
+            params![transaction.0, connection.0, identifier],
+        )?;
+        let link = LinkId(self.tx.last_insert_rowid());
+        let row = json!({"transaction": transaction.0, "provider_connection": connection.0, "source_identifier": identifier});
+        self.record(Record::TransactionLink(link), None, None, Some(&row))?;
+        Ok(transaction)
+    }
+
+    /// Applies the provider's facts to a transaction it already supplied, journaling each fact that changed, and makes a link the connection had removed live again. Returns whether anything changed.
+    fn update(&mut self, held: &Held, reported: &Facts) -> Result<bool, StorageError> {
+        let differences = held.facts.differences(reported);
+        let changed = !differences.is_empty();
+        if changed {
+            self.tx.execute(
+                "UPDATE transactions
+                 SET account_id = ?1, amount = ?2, posted_date = ?3, authorized_date = ?4, description = ?5, state = ?6
+                 WHERE id = ?7",
+                params![
+                    reported.account,
+                    reported.amount,
+                    reported.posted_date,
+                    reported.authorized_date,
+                    reported.description,
+                    reported.state,
+                    held.transaction.0
+                ],
+            )?;
+            for (field, old, new) in differences {
+                self.record(
+                    Record::Transaction(held.transaction),
+                    Some(field),
+                    value(old).as_ref(),
+                    value(new).as_ref(),
+                )?;
+            }
+        }
+        let revived = held.removed_at.is_some();
+        if let Some(removed_at) = held.removed_at {
+            self.tx.execute(
+                "UPDATE transaction_links SET removed_at = NULL WHERE id = ?1",
+                params![held.link.0],
+            )?;
+            self.record(
+                Record::TransactionLink(held.link),
+                Some("removed_at"),
+                Some(&json!(removed_at)),
+                None,
+            )?;
+        }
+        Ok(changed || revived)
+    }
+
+    /// Ends this connection's link to the transaction it removed (ADR-0006 decision 11). Returns whether a live link ended.
+    fn end_link(
+        &mut self,
+        connection: ConnectionId,
+        identifier: &str,
+    ) -> Result<bool, StorageError> {
+        let link = self
+            .tx
+            .query_row(
+                "SELECT id FROM transaction_links
+                 WHERE provider_connection_id = ?1 AND source_identifier = ?2 AND removed_at IS NULL",
+                params![connection.0, identifier],
+                |row| row.get(0).map(LinkId),
+            )
+            .optional()?;
+        let Some(link) = link else {
+            return Ok(false);
+        };
+        self.tx.execute(
+            "UPDATE transaction_links SET removed_at = ?1 WHERE id = ?2",
+            params![self.now, link.0],
+        )?;
+        self.record(
+            Record::TransactionLink(link),
+            Some("removed_at"),
+            None,
+            Some(&json!(self.now)),
+        )?;
+        Ok(true)
+    }
+
+    /// Links the posted transaction `posted` to the pending one this connection supplied under `pending_id`, whatever the state of that link, and carries the pending category to it when it has none (ADR-0023 decision 28). A pending transaction the engine does not hold, or one already replaced, links nothing. Returns whether a link was made.
+    fn replace_pending(
+        &mut self,
+        connection: ConnectionId,
+        posted: TransactionId,
+        pending_id: &str,
+    ) -> Result<bool, StorageError> {
+        let pending = self
+            .tx
+            .query_row(
+                "SELECT transactions.id, category_id, category_set_by_batch_id
+                 FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
+                 WHERE provider_connection_id = ?1 AND source_identifier = ?2 AND state = 'pending'
+                     AND transactions.id <> ?3
+                     AND NOT EXISTS (SELECT 1 FROM transactions AS replacing WHERE replacing.replaced_pending_id = transactions.id)",
+                params![connection.0, pending_id, posted.0],
+                |row| {
+                    Ok((
+                        TransactionId(row.get(0)?),
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((pending, category, set_by)) = pending else {
+            return Ok(false);
+        };
+        let (replaced, held_category): (Option<i64>, Option<i64>) = self.tx.query_row(
+            "SELECT replaced_pending_id, category_id FROM transactions WHERE id = ?1",
+            params![posted.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if replaced.is_some() {
+            return Ok(false);
+        }
+        self.tx.execute(
+            "UPDATE transactions SET replaced_pending_id = ?1 WHERE id = ?2",
+            params![pending.0, posted.0],
+        )?;
+        self.record(
+            Record::Transaction(posted),
+            Some("replaced_pending"),
+            None,
+            Some(&json!(pending.0)),
+        )?;
+        if let (None, Some(category), Some(set_by)) = (held_category, category, set_by) {
+            self.tx.execute(
+                "UPDATE transactions SET category_id = ?1, category_set_by_batch_id = ?2 WHERE id = ?3",
+                params![category, set_by, posted.0],
+            )?;
+            let carried = json!({"category": category, "set_by": {"batch": set_by}, "carried_from": pending.0});
+            self.record(
+                Record::Transaction(posted),
+                Some("category"),
+                None,
+                Some(&carried),
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Marks the connection removed and closes its open accounts, each with its journal entry. A connection already removed changes nothing.
+    fn remove_connection(&mut self, connection: ConnectionId) -> Result<(), StorageError> {
+        let removed_at: Option<i64> = self.tx.query_row(
+            "SELECT removed_at FROM provider_connections WHERE id = ?1",
+            params![connection.0],
+            |row| row.get(0),
+        )?;
+        if removed_at.is_some() {
+            return Ok(());
+        }
+        self.tx.execute(
+            "UPDATE provider_connections SET removed_at = ?1 WHERE id = ?2",
+            params![self.now, connection.0],
+        )?;
+        self.record(
+            Record::ProviderConnection(connection),
+            Some("removed_at"),
+            None,
+            Some(&json!(self.now)),
+        )?;
+        let accounts = {
+            let mut statement = self.tx.prepare(
+                "SELECT id FROM accounts WHERE provider_connection_id = ?1 AND closed = 0 ORDER BY id",
+            )?;
+            let rows =
+                statement.query_map(params![connection.0], |row| row.get(0).map(AccountId))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for account in accounts {
+            self.tx.execute(
+                "UPDATE accounts SET closed = 1 WHERE id = ?1",
+                params![account.0],
+            )?;
+            self.record(
+                Record::Account(account),
+                Some("closed"),
+                Some(&json!(false)),
+                Some(&json!(true)),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

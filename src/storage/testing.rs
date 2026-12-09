@@ -149,3 +149,255 @@ pub(crate) fn folded_names(path: &Path) -> Vec<(String, String, Option<i64>)> {
         .collect::<Result<_, _>>()
         .unwrap()
 }
+
+// Connections, accounts and transactions, made and read for tests until the connect command of #31 exists.
+
+/// Adds a provider connection in the Sandbox, made by an owner batch of its own, and returns its identifier.
+pub(crate) fn add_connection(
+    path: &Path,
+    provider_item: &str,
+    access_token: &str,
+) -> super::ConnectionId {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (1, 'owner', 'connect_bank')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id)
+         VALUES ('sandbox', ?1, ?2, last_insert_rowid())",
+        rusqlite::params![provider_item, access_token],
+    )
+    .unwrap();
+    super::ConnectionId(conn.last_insert_rowid())
+}
+
+/// Adds an account of `connection` whose provider identifier is `provider_account`.
+pub(crate) fn add_account(
+    path: &Path,
+    connection: super::ConnectionId,
+    provider_account: &str,
+) -> super::AccountId {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO accounts (name, provider_account, provider_connection_id) VALUES ('Checking', ?1, ?2)",
+        rusqlite::params![provider_account, connection.0],
+    )
+    .unwrap();
+    super::AccountId(conn.last_insert_rowid())
+}
+
+/// Adds a spending category and returns its identifier.
+pub(crate) fn add_spending_category(path: &Path, name: &str) -> i64 {
+    add_category(path, name, "spending");
+    let conn = Connection::open(path).unwrap();
+    conn.query_row("SELECT id FROM categories WHERE name = ?1", [name], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+/// Gives the transaction `transaction` the category `category` in a batch of its own, as a classify by an agent would, and returns that batch.
+pub(crate) fn classify(
+    path: &Path,
+    transaction: super::TransactionId,
+    category: i64,
+) -> super::BatchId {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (2, 'owner', 'classify')",
+        [],
+    )
+    .unwrap();
+    let batch = conn.last_insert_rowid();
+    conn.execute(
+        "UPDATE transactions SET category_id = ?1, category_set_by_batch_id = ?2 WHERE id = ?3",
+        rusqlite::params![category, batch, transaction.0],
+    )
+    .unwrap();
+    super::BatchId(batch)
+}
+
+/// A stored transaction, with the provider identifiers of its links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredTransaction {
+    pub(crate) id: super::TransactionId,
+    pub(crate) account: super::AccountId,
+    pub(crate) amount: i64,
+    pub(crate) posted_date: String,
+    pub(crate) authorized_date: Option<String>,
+    pub(crate) description: String,
+    pub(crate) state: String,
+    pub(crate) replaced_pending: Option<super::TransactionId>,
+    pub(crate) category: Option<i64>,
+    pub(crate) category_set_by: Option<super::BatchId>,
+    pub(crate) counted: bool,
+}
+
+/// Every transaction, in the order stored.
+pub(crate) fn transactions(path: &Path) -> Vec<StoredTransaction> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT id, account_id, amount, posted_date, authorized_date, description, state, replaced_pending_id,
+                    category_id, category_set_by_batch_id,
+                    EXISTS (SELECT 1 FROM counted_transactions WHERE counted_transactions.id = transactions.id)
+             FROM transactions ORDER BY id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok(StoredTransaction {
+                id: super::TransactionId(row.get(0)?),
+                account: super::AccountId(row.get(1)?),
+                amount: row.get(2)?,
+                posted_date: row.get(3)?,
+                authorized_date: row.get(4)?,
+                description: row.get(5)?,
+                state: row.get(6)?,
+                replaced_pending: row.get::<_, Option<i64>>(7)?.map(super::TransactionId),
+                category: row.get(8)?,
+                category_set_by: row.get::<_, Option<i64>>(9)?.map(super::BatchId),
+                counted: row.get(10)?,
+            })
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A stored link: the transaction, the provider identifier, and whether its source removed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredLink {
+    pub(crate) transaction: super::TransactionId,
+    pub(crate) connection: super::ConnectionId,
+    pub(crate) identifier: String,
+    pub(crate) removed: bool,
+}
+
+/// Every link, in the order stored.
+pub(crate) fn links(path: &Path) -> Vec<StoredLink> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT transaction_id, provider_connection_id, source_identifier, removed_at IS NOT NULL
+             FROM transaction_links ORDER BY id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok(StoredLink {
+                transaction: super::TransactionId(row.get(0)?),
+                connection: super::ConnectionId(row.get(1)?),
+                identifier: row.get(2)?,
+                removed: row.get(3)?,
+            })
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A stored connection's bookkeeping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredConnection {
+    pub(crate) cursor: String,
+    pub(crate) history_complete: bool,
+    pub(crate) last_ok_at: Option<i64>,
+    pub(crate) last_error: Option<String>,
+    pub(crate) removed_at: Option<i64>,
+}
+
+pub(crate) fn connection(path: &Path, id: super::ConnectionId) -> StoredConnection {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT cursor, history_complete, last_ok_at, last_error, removed_at FROM provider_connections WHERE id = ?1",
+        [id.0],
+        |row| {
+            Ok(StoredConnection {
+                cursor: row.get(0)?,
+                history_complete: row.get(1)?,
+                last_ok_at: row.get(2)?,
+                last_error: row.get(3)?,
+                removed_at: row.get(4)?,
+            })
+        },
+    )
+    .unwrap()
+}
+
+/// Whether the account `id` is closed.
+pub(crate) fn account_closed(path: &Path, id: super::AccountId) -> bool {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row("SELECT closed FROM accounts WHERE id = ?1", [id.0], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+/// A stored journal entry: its batch, the column that names its record and the record, its field, and its values as JSON text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredEntry {
+    pub(crate) batch: i64,
+    pub(crate) record: (&'static str, i64),
+    pub(crate) field: Option<String>,
+    pub(crate) old: Option<String>,
+    pub(crate) new: Option<String>,
+}
+
+/// Every journal entry, in the order written.
+pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT batch_id, key_id, category_request_id, account_id, provider_connection_id, transaction_id,
+                    transaction_link_id, field, old_value, new_value
+             FROM journal_entries ORDER BY id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            let columns = [
+                "key_id",
+                "category_request_id",
+                "account_id",
+                "provider_connection_id",
+                "transaction_id",
+                "transaction_link_id",
+            ];
+            let mut record = None;
+            for (index, column) in columns.into_iter().enumerate() {
+                if let Some(id) = row.get::<_, Option<i64>>(index + 1)? {
+                    record = Some((column, id));
+                }
+            }
+            Ok(StoredEntry {
+                batch: row.get(0)?,
+                record: record.unwrap(),
+                field: row.get(7)?,
+                old: row.get(8)?,
+                new: row.get(9)?,
+            })
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Makes every later attempt to link a transaction whose provider identifier is `identifier` fail, as a write that fails partway through an update would.
+pub(crate) fn fail_links_to(path: &Path, identifier: &str) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER test_fail_link BEFORE INSERT ON transaction_links
+         WHEN NEW.source_identifier = '{identifier}'
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+    ))
+    .unwrap();
+}
+
+/// Removes the failure [`fail_links_to`] made.
+pub(crate) fn stop_failing_links(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("DROP TRIGGER test_fail_link").unwrap();
+}

@@ -1,0 +1,395 @@
+//! Syncs on the hand-written responses in `tests/fixtures/plaid/sync/`, through a local stand-in for Plaid: a first sync, a pending transaction that posts, a correction, a removal, a failure partway, and a connection the provider no longer knows (#32).
+
+use super::{Outcome, poll, sync};
+use crate::plaid::tests::{Fake, Reply, fixture, serve};
+use crate::plaid::{History, Skipped};
+use crate::storage::testing::{
+    account_closed, add_account, add_connection, add_spending_category, batches, classify,
+    connection, entries, links, transactions,
+};
+use crate::storage::{AccountId, ConnectionId, DATABASE_FILE, Database, Opened, open};
+use jiff::Timestamp;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const TOKEN: &str = "sentinel-access-token";
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    database: Database,
+    connection: ConnectionId,
+    account: AccountId,
+}
+
+fn setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let connection = add_connection(&path, "item-1", TOKEN);
+    let account = add_account(&path, connection, "account-checking-1");
+    Setup {
+        _dir: dir,
+        path,
+        database,
+        connection,
+        account,
+    }
+}
+
+fn at(minute: i64) -> Timestamp {
+    Timestamp::from_millisecond(1_765_000_000_000 + minute * 60_000).unwrap()
+}
+
+fn page(name: &str) -> Reply {
+    Reply::ok(fixture(&format!("sync/{name}")))
+}
+
+impl Setup {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Syncs the setup's connection once against a stand-in that answers with `replies`, and returns the report and the stand-in.
+    async fn sync(&self, replies: Vec<Reply>, minute: i64) -> (super::Report, Fake) {
+        let fake = serve(replies).await;
+        let mut polled = self
+            .database
+            .read(|reader| reader.connections_to_poll())
+            .await
+            .unwrap()
+            .unwrap();
+        let connection = polled.remove(0);
+        assert_eq!(connection.id, self.connection);
+        let report = sync(&self.database, &fake.client(), connection, at(minute)).await;
+        (report, fake)
+    }
+}
+
+/// The cursor each request to the stand-in sent, none for a first fetch.
+fn cursors(fake: Fake) -> Vec<Option<String>> {
+    fake.requests()
+        .into_iter()
+        .map(|request| {
+            assert_eq!(request.path, "/transactions/sync");
+            request.body["cursor"].as_str().map(str::to_owned)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_first_sync_reports_the_initial_import_running_until_the_history_is_complete() {
+    let setup = setup();
+    let (report, fake) = setup.sync(vec![page("first_loading.json")], 0).await;
+    let Outcome::Synced {
+        applied, history, ..
+    } = &report.outcome
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!(*history, History::Loading);
+    assert_eq!(applied.added, 1);
+    assert_eq!(report.summary(), "initial import still running");
+    assert_eq!(cursors(fake), [None]);
+
+    let (report, fake) = setup.sync(vec![page("history_complete.json")], 1).await;
+    let Outcome::Synced {
+        applied,
+        skipped,
+        history,
+    } = &report.outcome
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!(*history, History::Complete);
+    assert_eq!((applied.added, applied.unknown_account), (2, 1));
+    assert_eq!(
+        *skipped,
+        Skipped {
+            not_usd: 1,
+            unreadable: 0
+        }
+    );
+    assert_eq!(
+        report.summary(),
+        "added 2, updated 0, removed 0, pending replaced 0; skipped 1 not in US dollars, 1 for an unknown account, 0 unreadable"
+    );
+    assert_eq!(cursors(fake), [Some("cursor-1".to_owned())]);
+
+    let stored = transactions(setup.path());
+    let amounts: Vec<_> = stored
+        .iter()
+        .map(|row| (row.amount, row.state.as_str(), row.counted))
+        .collect();
+    assert_eq!(
+        amounts,
+        [
+            (7210, "posted", true),
+            (-150_000, "posted", true),
+            (2834, "pending", false)
+        ]
+    );
+    assert!(stored.iter().all(|row| row.account == setup.account));
+    let connection = connection(setup.path(), setup.connection);
+    assert_eq!(connection.cursor, "cursor-2");
+    assert!(connection.history_complete);
+}
+
+#[tokio::test]
+async fn a_pending_transaction_that_posts_is_linked_and_takes_its_category() {
+    let setup = setup();
+    setup.sync(vec![page("first_loading.json")], 0).await;
+    setup.sync(vec![page("history_complete.json")], 1).await;
+    let pending = transactions(setup.path())[2].id;
+    let coffee = add_spending_category(setup.path(), "Test coffee");
+    let classified = classify(setup.path(), pending, coffee);
+
+    let (report, _) = setup.sync(vec![page("pending_posts.json")], 2).await;
+    let Outcome::Synced { applied, .. } = report.outcome else {
+        panic!("{report:?}");
+    };
+    assert_eq!(
+        (applied.added, applied.removed, applied.replaced_pending),
+        (1, 1, 1)
+    );
+    let stored = transactions(setup.path());
+    let posted = stored.last().unwrap();
+    assert_eq!(posted.state, "posted");
+    assert_eq!(posted.amount, 2834);
+    assert_eq!(posted.authorized_date.as_deref(), Some("2026-12-02"));
+    assert_eq!(posted.replaced_pending, Some(pending));
+    assert_eq!(
+        (posted.category, posted.category_set_by),
+        (Some(coffee), Some(classified))
+    );
+    assert!(posted.counted);
+    assert!(
+        !stored[2].counted,
+        "the pending transaction is never counted"
+    );
+}
+
+#[tokio::test]
+async fn a_correction_updates_the_transaction_and_a_removal_ends_its_link() {
+    let setup = setup();
+    setup.sync(vec![page("first_loading.json")], 0).await;
+    setup.sync(vec![page("history_complete.json")], 1).await;
+
+    let (report, _) = setup.sync(vec![page("correction.json")], 2).await;
+    let Outcome::Synced { applied, .. } = report.outcome else {
+        panic!("{report:?}");
+    };
+    assert_eq!((applied.added, applied.updated), (0, 1));
+    assert_eq!(transactions(setup.path())[0].amount, 7212);
+
+    let (report, _) = setup.sync(vec![page("removal.json")], 3).await;
+    let Outcome::Synced { applied, .. } = report.outcome else {
+        panic!("{report:?}");
+    };
+    assert_eq!(applied.removed, 1);
+    let stored = transactions(setup.path());
+    assert_eq!(stored.len(), 3, "the row is kept");
+    assert!(!stored[1].counted);
+    assert!(links(setup.path())[1].removed);
+}
+
+#[tokio::test]
+async fn a_failure_partway_applies_nothing_and_the_next_sync_starts_from_the_stored_bookmark() {
+    let setup = setup();
+    setup.sync(vec![page("first_loading.json")], 0).await;
+    let rows = transactions(setup.path());
+    let batches_before = batches(setup.path()).len();
+
+    let (report, fake) = setup
+        .sync(vec![page("two_pages_1.json"), Reply::status(500, "{}")], 1)
+        .await;
+    assert!(report.failed(), "{report:?}");
+    assert_eq!(
+        cursors(fake),
+        [Some("cursor-1".to_owned()), Some("cursor-6a".to_owned())]
+    );
+    assert_eq!(
+        transactions(setup.path()),
+        rows,
+        "the first page is dropped"
+    );
+    assert_eq!(batches(setup.path()).len(), batches_before);
+    let stored = connection(setup.path(), setup.connection);
+    assert_eq!(stored.cursor, "cursor-1");
+    assert_eq!(
+        stored.last_error.as_deref(),
+        Some("Plaid refused the call with HTTP status 500 and error code none")
+    );
+
+    let (report, fake) = setup
+        .sync(vec![page("two_pages_1.json"), page("two_pages_2.json")], 2)
+        .await;
+    assert!(!report.failed(), "{report:?}");
+    assert_eq!(
+        cursors(fake),
+        [Some("cursor-1".to_owned()), Some("cursor-6a".to_owned())],
+        "the update starts again from the stored bookmark"
+    );
+    let stored = transactions(setup.path());
+    assert_eq!(stored.len(), 3);
+    assert!(
+        !stored[0].counted,
+        "the removal on the second page is applied"
+    );
+    let stored = connection(setup.path(), setup.connection);
+    assert_eq!(
+        (stored.cursor.as_str(), stored.last_error),
+        ("cursor-6b", None)
+    );
+}
+
+#[tokio::test]
+async fn a_connection_the_provider_no_longer_knows_is_marked_removed_and_named_in_the_report() {
+    let setup = setup();
+    setup.sync(vec![page("first_loading.json")], 0).await;
+    let (report, _) = setup
+        .sync(
+            vec![Reply::status(400, fixture("error_item_not_found.json"))],
+            1,
+        )
+        .await;
+    assert_eq!(report.outcome, Outcome::Removed);
+    assert!(!report.failed());
+    assert_eq!(
+        report.summary(),
+        format!(
+            "the provider no longer knows bank connection {}; it is marked removed",
+            setup.connection.0
+        )
+    );
+    assert_eq!(
+        connection(setup.path(), setup.connection).removed_at,
+        Some(at(1).as_millisecond())
+    );
+    assert!(account_closed(setup.path(), setup.account));
+    assert!(transactions(setup.path())[0].counted, "its links stay live");
+}
+
+#[tokio::test]
+async fn a_poll_syncs_every_connection_and_one_failure_never_stops_the_others() {
+    let setup = setup();
+    let second = add_connection(setup.path(), "item-2", "sentinel-second-token");
+    add_account(setup.path(), second, "account-checking-1");
+    let fake = serve(vec![
+        Reply::status(400, fixture("error_item_login_required.json")),
+        page("first_loading.json"),
+    ])
+    .await;
+    let reports = poll(&setup.database, &fake.client(), at(0)).await.unwrap();
+    let outcomes: Vec<_> = reports
+        .iter()
+        .map(|report| (report.connection, report.failed()))
+        .collect();
+    assert_eq!(outcomes, [(setup.connection, true), (second, false)]);
+    assert_eq!(
+        connection(setup.path(), setup.connection)
+            .last_error
+            .as_deref(),
+        Some("the bank connection needs the owner to sign in again")
+    );
+    assert_eq!(transactions(setup.path()).len(), 1);
+    let tokens: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .map(|request| request.body["access_token"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(tokens, [TOKEN, "sentinel-second-token"]);
+}
+
+/// A log writer that keeps every line in memory.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_line() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let setup = setup();
+    let fake = serve(vec![
+        page("first_loading.json"),
+        page("two_pages_1.json"),
+        Reply::status(500, "{}"),
+        Reply::status(400, fixture("error_item_login_required.json")),
+        Reply::status(400, fixture("error_item_not_found.json")),
+    ])
+    .await;
+    let client = fake.client();
+    let mut outside = String::new();
+    for minute in 0..4 {
+        for report in poll(&setup.database, &client, at(minute)).await.unwrap() {
+            outside.push_str(&format!("{report:?} {}\n", report.summary()));
+        }
+    }
+    outside.push_str(&format!(
+        "{:?}\n",
+        connection(setup.path(), setup.connection)
+    ));
+    outside.push_str(&String::from_utf8(captured.0.lock().unwrap().clone()).unwrap());
+    assert!(
+        outside.contains("bank_sync"),
+        "the poll logs each sync: {outside}"
+    );
+    // The journal holds bank text as received (ADR-0008 decision 6), and never a secret.
+    let journal: String = entries(setup.path())
+        .iter()
+        .map(|entry| format!("{entry:?}\n"))
+        .collect();
+    assert!(journal.contains("GROCERY"));
+    for (printed, secrets) in [
+        (&outside, ["sentinel", "GROCERY"].as_slice()),
+        (&journal, ["sentinel"].as_slice()),
+    ] {
+        for secret in secrets {
+            assert!(!printed.contains(secret), "{secret} printed in: {printed}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_database_failure_while_applying_saves_nothing_and_is_recorded_on_the_connection() {
+    let setup = setup();
+    crate::storage::testing::fail_links_to(setup.path(), "transaction-1");
+    let (report, _) = setup.sync(vec![page("first_loading.json")], 0).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::Failed {
+            reason: "the database failed".to_owned()
+        }
+    );
+    assert_eq!(
+        report.summary(),
+        format!(
+            "bank connection {} failed to sync: the database failed",
+            setup.connection.0
+        )
+    );
+    assert!(transactions(setup.path()).is_empty());
+    let stored = connection(setup.path(), setup.connection);
+    assert_eq!(stored.cursor, "");
+    assert_eq!(stored.last_error.as_deref(), Some("the database failed"));
+}

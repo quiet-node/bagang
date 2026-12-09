@@ -239,36 +239,26 @@ fn a_later_step_adds_a_kind_of_record_to_the_journal_without_rebuilding_it() {
     }
 }
 
-/// The later step that joins an account to its provider connection (ADR-0023 decision 1) adds nullable columns with `ALTER TABLE`, so the accounts table of step 2 is never rebuilt and an account with no provider keeps its row.
+/// Step 4 joins an account to its provider connection (ADR-0023 decision 1) with nullable columns added by `ALTER TABLE`, so the accounts table of step 2 is never rebuilt and an account with no provider keeps its row.
 #[test]
-fn a_later_step_joins_accounts_to_provider_connections_without_rebuilding_the_table() {
-    let later = Step {
-        version: SCHEMA_VERSION + 1,
-        sql: "CREATE TABLE provider_connections (id INTEGER PRIMARY KEY) STRICT;
-              ALTER TABLE accounts ADD COLUMN provider_connection_id INTEGER REFERENCES provider_connections (id);
-              ALTER TABLE accounts ADD COLUMN provider_account TEXT
-                  CHECK ((provider_connection_id IS NULL) = (provider_account IS NULL));
-              CREATE UNIQUE INDEX accounts_by_provider_account
-                  ON accounts (provider_connection_id, provider_account)
-                  WHERE provider_connection_id IS NOT NULL;",
-    };
-    let (_dir, mut conn) = database();
-    run(&mut conn, STEPS).unwrap();
-    conn.execute_batch("INSERT INTO accounts (name) VALUES ('Imported')")
-        .unwrap();
-    let steps: Vec<Step> = STEPS
+fn step_4_joins_accounts_to_provider_connections_without_rebuilding_the_table() {
+    let before: Vec<Step> = STEPS
         .iter()
+        .filter(|step| step.version < 4)
         .map(|step| Step {
             version: step.version,
             sql: step.sql,
         })
-        .chain([later])
         .collect();
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before).unwrap();
+    conn.execute_batch("INSERT INTO accounts (name) VALUES ('Imported')")
+        .unwrap();
     assert_eq!(
-        run(&mut conn, &steps).unwrap(),
+        run(&mut conn, STEPS).unwrap(),
         Outcome::Upgraded {
-            from: SCHEMA_VERSION,
-            to: SCHEMA_VERSION + 1
+            from: 3,
+            to: SCHEMA_VERSION
         }
     );
     let (name, connection): (String, Option<i64>) = conn
@@ -280,7 +270,9 @@ fn a_later_step_joins_accounts_to_provider_connections_without_rebuilding_the_ta
         .unwrap();
     assert_eq!((name.as_str(), connection), ("Imported", None));
     conn.execute_batch(
-        "INSERT INTO provider_connections (id) VALUES (1);
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1);
          INSERT INTO accounts (name, provider_connection_id, provider_account) VALUES ('Checking', 1, 'acc-1');",
     )
     .unwrap();

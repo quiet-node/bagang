@@ -167,9 +167,11 @@ impl Server {
         )
         .with_graceful_shutdown(wait(stopped.clone()))
         .into_future();
+        // No Plaid client until the Plaid keys are read from the key file (#15), so the bank poll waits.
         let scheduler = tokio::spawn(scheduler::run(
             Arc::clone(&self.database),
             self.backups.clone(),
+            None,
             scheduler::CHECK,
             wait(stopped.clone()),
         ));

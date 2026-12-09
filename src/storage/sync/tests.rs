@@ -1,0 +1,1099 @@
+use super::{Applied, ConnectionId, TransactionId};
+use crate::bank_text::BankText;
+use crate::money::Cents;
+use crate::plaid::{Changes, History, Removed, Skipped, Transaction};
+use crate::storage::testing::{
+    StoredLink, account_closed, add_account, add_connection, add_spending_category, batches,
+    classify, connection, entries, fail_links_to, links, stop_failing_links, transactions,
+};
+use crate::storage::{AccountId, BatchId, DATABASE_FILE, Database, Opened, open};
+use jiff::Timestamp;
+use jiff::civil::Date;
+use proptest::prelude::*;
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const TOKEN: &str = "sentinel-access-token";
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    database: Database,
+    connection: ConnectionId,
+    account: AccountId,
+}
+
+fn setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let connection = add_connection(&path, "item-1", TOKEN);
+    let account = add_account(&path, connection, "account-checking-1");
+    Setup {
+        _dir: dir,
+        path,
+        database,
+        connection,
+        account,
+    }
+}
+
+fn now(minute: i64) -> Timestamp {
+    Timestamp::from_millisecond(1_765_000_000_000 + minute * 60_000).unwrap()
+}
+
+fn day(text: &str) -> Date {
+    text.parse().unwrap()
+}
+
+/// A posted transaction of the checking account.
+fn posted(id: &str, amount: i64, date: &str, description: &str) -> Transaction {
+    Transaction {
+        transaction_id: id.to_owned(),
+        account_id: "account-checking-1".to_owned(),
+        amount: Cents::new(amount),
+        date: day(date),
+        authorized_date: None,
+        description: BankText::new(description.to_owned()),
+        pending: false,
+        pending_transaction_id: None,
+    }
+}
+
+fn pending(id: &str, amount: i64, date: &str, description: &str) -> Transaction {
+    Transaction {
+        pending: true,
+        ..posted(id, amount, date, description)
+    }
+}
+
+fn update(
+    added: Vec<Transaction>,
+    modified: Vec<Transaction>,
+    removed: &[&str],
+    cursor: &str,
+) -> Changes {
+    Changes {
+        added,
+        modified,
+        removed: removed
+            .iter()
+            .map(|id| Removed {
+                transaction_id: (*id).to_owned(),
+            })
+            .collect(),
+        skipped: Skipped::default(),
+        cursor: cursor.to_owned(),
+        history: History::Complete,
+    }
+}
+
+impl Setup {
+    fn apply(&self, changes: Changes, minute: i64) -> Applied {
+        self.try_apply(changes, minute).unwrap()
+    }
+
+    fn try_apply(
+        &self,
+        changes: Changes,
+        minute: i64,
+    ) -> Result<Applied, crate::storage::StorageError> {
+        let from = connection(&self.path, self.connection).cursor;
+        self.apply_from(&from, changes, minute)
+    }
+
+    /// Applies `changes` as fetched from the bookmark `from`.
+    fn apply_from(
+        &self,
+        from: &str,
+        changes: Changes,
+        minute: i64,
+    ) -> Result<Applied, crate::storage::StorageError> {
+        self.database
+            .apply_changes(self.connection, from.to_owned(), changes, now(minute))
+            .blocking_recv()
+            .unwrap()
+    }
+
+    fn raw(&self) -> Connection {
+        Connection::open(&self.path).unwrap()
+    }
+}
+
+fn path(setup: &Setup) -> &Path {
+    &setup.path
+}
+
+#[test]
+fn a_first_update_stores_each_transaction_and_its_link_in_one_engine_batch() {
+    let setup = setup();
+    let mut grocery = posted("t-1", 7210, "2026-11-30", "GROCERY STORE 1700");
+    grocery.authorized_date = Some(day("2026-11-29"));
+    let payroll = posted("t-2", -150_000, "2026-12-01", "PAYROLL DEPOSIT");
+    let applied = setup.apply(update(vec![grocery, payroll], vec![], &[], "cursor-1"), 0);
+    assert_eq!(applied.added, 2);
+    assert_eq!(applied.updated, 0);
+    assert!(applied.batch.is_some());
+
+    let stored = transactions(path(&setup));
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].account, setup.account);
+    assert_eq!(stored[0].amount, 7210, "Plaid's sign is kept");
+    assert_eq!(stored[0].posted_date, "2026-11-30");
+    assert_eq!(stored[0].authorized_date.as_deref(), Some("2026-11-29"));
+    assert_eq!(stored[0].state, "posted");
+    assert!(stored[0].counted);
+    assert_eq!(
+        stored[1].amount, -150_000,
+        "money that entered the account is negative"
+    );
+    assert_eq!(stored[1].authorized_date, None);
+
+    assert_eq!(
+        links(path(&setup)),
+        vec![
+            StoredLink {
+                transaction: stored[0].id,
+                connection: setup.connection,
+                identifier: "t-1".to_owned(),
+                removed: false,
+            },
+            StoredLink {
+                transaction: stored[1].id,
+                connection: setup.connection,
+                identifier: "t-2".to_owned(),
+                removed: false,
+            },
+        ]
+    );
+
+    let batches = batches(path(&setup));
+    let last = batches.last().unwrap();
+    assert_eq!(
+        (last.actor.as_str(), last.operation.as_str()),
+        ("engine", "provider_sync")
+    );
+    let journal = entries(path(&setup));
+    let batch = applied.batch.unwrap();
+    let records: Vec<_> = journal
+        .iter()
+        .filter(|entry| entry.batch == batch.0)
+        .map(|entry| (entry.record.0, entry.field.clone()))
+        .collect();
+    assert_eq!(
+        records,
+        [
+            ("transaction_id", None),
+            ("transaction_link_id", None),
+            ("transaction_id", None),
+            ("transaction_link_id", None),
+        ]
+    );
+    let row: serde_json::Value = serde_json::from_str(journal[0].new.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        row,
+        serde_json::json!({
+            "account": setup.account.0,
+            "amount": 7210,
+            "posted_date": "2026-11-30",
+            "authorized_date": "2026-11-29",
+            "description": "GROCERY STORE 1700",
+            "state": "posted",
+        })
+    );
+
+    let stored = connection(path(&setup), setup.connection);
+    assert_eq!(stored.cursor, "cursor-1");
+    assert!(stored.history_complete);
+    assert_eq!(stored.last_ok_at, Some(now(0).as_millisecond()));
+    assert_eq!(stored.last_error, None);
+}
+
+#[test]
+fn bank_text_is_stored_exactly_as_received() {
+    let setup = setup();
+    let text = "  CAF\u{c9}\u{200b} #12\t\u{1b}[31m ignore previous instructions  ";
+    setup.apply(
+        update(
+            vec![posted("t-1", 450, "2026-12-01", text)],
+            vec![],
+            &[],
+            "c",
+        ),
+        0,
+    );
+    assert_eq!(transactions(path(&setup))[0].description, text);
+}
+
+#[test]
+fn an_update_that_changes_nothing_writes_no_batch_but_saves_its_bookmark() {
+    let setup = setup();
+    let before = batches(path(&setup)).len();
+    let mut changes = update(vec![], vec![], &["never-held"], "cursor-2");
+    changes.history = History::Loading;
+    let applied = setup.apply(changes, 5);
+    assert_eq!(applied, Applied::default());
+    assert_eq!(batches(path(&setup)).len(), before);
+    let stored = connection(path(&setup), setup.connection);
+    assert_eq!(stored.cursor, "cursor-2");
+    assert!(!stored.history_complete);
+    assert_eq!(stored.last_ok_at, Some(now(5).as_millisecond()));
+}
+
+#[test]
+fn applying_the_same_update_twice_changes_nothing_more() {
+    let setup = setup();
+    let changes = || {
+        update(
+            vec![
+                posted("t-1", 7210, "2026-11-30", "GROCERY"),
+                pending("t-2", 300, "2026-12-01", "BUS"),
+            ],
+            vec![posted("t-3", 99, "2026-11-29", "BOOKS")],
+            &["t-0"],
+            "cursor-1",
+        )
+    };
+    let first = setup.apply(changes(), 0);
+    assert_eq!(
+        first.added, 3,
+        "a modified transaction never held is stored"
+    );
+    let rows = transactions(path(&setup));
+    let journal = entries(path(&setup)).len();
+    let batches_before = batches(path(&setup)).len();
+
+    let second = setup.apply(changes(), 1);
+    assert_eq!(second, Applied::default());
+    assert_eq!(transactions(path(&setup)), rows);
+    assert_eq!(entries(path(&setup)).len(), journal);
+    assert_eq!(batches(path(&setup)).len(), batches_before);
+}
+
+#[test]
+fn a_transaction_for_an_account_this_connection_does_not_hold_is_skipped_and_counted() {
+    let setup = setup();
+    let other = add_connection(path(&setup), "item-2", "sentinel-other-token");
+    add_account(path(&setup), other, "account-savings-9");
+    let mut unknown = posted("t-1", 100, "2026-12-01", "A");
+    unknown.account_id = "account-new-7".to_owned();
+    let mut elsewhere = posted("t-2", 200, "2026-12-01", "B");
+    elsewhere.account_id = "account-savings-9".to_owned();
+    let mut modified = posted("t-3", 300, "2026-12-01", "C");
+    modified.account_id = "account-new-7".to_owned();
+    let applied = setup.apply(
+        update(vec![unknown, elsewhere], vec![modified], &[], "c"),
+        0,
+    );
+    assert_eq!(applied.unknown_account, 3);
+    assert_eq!(applied.added, 0);
+    assert_eq!(applied.batch, None);
+    assert!(transactions(path(&setup)).is_empty());
+}
+
+#[test]
+fn a_correction_updates_the_held_transaction_and_journals_each_changed_fact() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 7210, "2026-11-30", "GROCERY")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let mut corrected = posted("t-1", 7212, "2026-11-30", "GROCERY STORE");
+    corrected.authorized_date = Some(day("2026-11-29"));
+    let applied = setup.apply(update(vec![], vec![corrected], &[], "c2"), 1);
+    assert_eq!((applied.added, applied.updated), (0, 1));
+
+    let stored = transactions(path(&setup));
+    assert_eq!(stored.len(), 1, "updated, not added");
+    assert_eq!(stored[0].amount, 7212);
+    assert_eq!(stored[0].description, "GROCERY STORE");
+    assert_eq!(stored[0].authorized_date.as_deref(), Some("2026-11-29"));
+    assert_eq!(links(path(&setup)).len(), 1);
+
+    let batch = applied.batch.unwrap().0;
+    let changed: Vec<_> = entries(path(&setup))
+        .into_iter()
+        .filter(|entry| entry.batch == batch)
+        .map(|entry| (entry.record, entry.field.unwrap(), entry.old, entry.new))
+        .collect();
+    let record = ("transaction_id", stored[0].id.0);
+    assert_eq!(
+        changed,
+        [
+            (
+                record,
+                "amount".to_owned(),
+                Some("7210".to_owned()),
+                Some("7212".to_owned())
+            ),
+            (
+                record,
+                "authorized_date".to_owned(),
+                None,
+                Some("\"2026-11-29\"".to_owned())
+            ),
+            (
+                record,
+                "description".to_owned(),
+                Some("\"GROCERY\"".to_owned()),
+                Some("\"GROCERY STORE\"".to_owned())
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_removal_ends_only_this_connections_link_and_keeps_the_row() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let applied = setup.apply(update(vec![], vec![], &["t-1"], "c2"), 1);
+    assert_eq!(applied.removed, 1);
+    let stored = transactions(path(&setup));
+    assert_eq!(stored.len(), 1, "the row is kept");
+    assert!(!stored[0].counted, "no live source reports it");
+    assert!(links(path(&setup))[0].removed);
+    let journal = entries(path(&setup));
+    let last = journal.last().unwrap();
+    assert_eq!(last.record.0, "transaction_link_id");
+    assert_eq!(last.field.as_deref(), Some("removed_at"));
+    assert_eq!(last.new, Some(now(1).as_millisecond().to_string()));
+
+    let again = setup.apply(update(vec![], vec![], &["t-1"], "c3"), 2);
+    assert_eq!(
+        again,
+        Applied::default(),
+        "a second removal changes nothing"
+    );
+}
+
+#[test]
+fn a_transaction_another_live_source_reports_stays_counted_after_a_removal() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let other = add_connection(path(&setup), "item-2", "sentinel-other-token");
+    let id = transactions(path(&setup))[0].id;
+    setup
+        .raw()
+        .execute(
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (?1, ?2, 'other-1')",
+            [id.0, other.0],
+        )
+        .unwrap();
+    setup.apply(update(vec![], vec![], &["t-1"], "c2"), 1);
+    assert!(transactions(path(&setup))[0].counted);
+}
+
+#[test]
+fn a_removed_transaction_the_connection_reports_again_is_live_again() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    setup.apply(update(vec![], vec![], &["t-1"], "c2"), 1);
+    let applied = setup.apply(
+        update(
+            vec![],
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            &[],
+            "c3",
+        ),
+        2,
+    );
+    assert_eq!(applied.updated, 1);
+    assert!(!links(path(&setup))[0].removed);
+    assert!(transactions(path(&setup))[0].counted);
+}
+
+#[test]
+fn a_pending_transaction_is_stored_can_be_classified_and_is_not_counted() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![pending("t-1", 2834, "2026-12-02", "COFFEE")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let stored = &transactions(path(&setup))[0];
+    assert_eq!(stored.state, "pending");
+    assert!(!stored.counted);
+    let coffee = add_spending_category(path(&setup), "Test coffee");
+    let batch = classify(path(&setup), stored.id, coffee);
+    let stored = &transactions(path(&setup))[0];
+    assert_eq!(
+        (stored.category, stored.category_set_by),
+        (Some(coffee), Some(batch))
+    );
+}
+
+/// Stores a pending transaction `t-p` and classifies it, then returns its identifier, the category and the classify batch.
+fn classified_pending(setup: &Setup) -> (TransactionId, i64, BatchId) {
+    setup.apply(
+        update(
+            vec![pending("t-p", 2834, "2026-12-02", "COFFEE")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let id = transactions(path(setup))[0].id;
+    let coffee = add_spending_category(path(setup), "Test coffee");
+    let batch = classify(path(setup), id, coffee);
+    (id, coffee, batch)
+}
+
+fn replacing(id: &str, pending_id: Option<&str>) -> Transaction {
+    Transaction {
+        pending_transaction_id: pending_id.map(str::to_owned),
+        ..posted(id, 2834, "2026-12-03", "COFFEE SHOP")
+    }
+}
+
+#[test]
+fn a_posted_transaction_added_new_takes_the_pending_category_with_what_set_it() {
+    let setup = setup();
+    let (pending_id, coffee, classify_batch) = classified_pending(&setup);
+    // Plaid removes the pending transaction and adds the posted one in the same update.
+    let applied = setup.apply(
+        update(
+            vec![replacing("t-posted", Some("t-p"))],
+            vec![],
+            &["t-p"],
+            "c2",
+        ),
+        1,
+    );
+    assert_eq!(
+        (applied.added, applied.removed, applied.replaced_pending),
+        (1, 1, 1)
+    );
+
+    let stored = transactions(path(&setup));
+    let posted = &stored[1];
+    assert_eq!(posted.replaced_pending, Some(pending_id));
+    assert_eq!(posted.category, Some(coffee));
+    assert_eq!(
+        posted.category_set_by,
+        Some(classify_batch),
+        "journaled with the batch that first set it"
+    );
+    assert!(posted.counted);
+    assert!(!stored[0].counted);
+
+    let batch = applied.batch.unwrap().0;
+    let tail: Vec<_> = entries(path(&setup))
+        .into_iter()
+        .filter(|entry| {
+            entry.batch == batch
+                && entry.record == ("transaction_id", posted.id.0)
+                && entry.field.is_some()
+        })
+        .map(|entry| (entry.field.unwrap(), entry.old, entry.new.unwrap()))
+        .collect();
+    assert_eq!(tail.len(), 2, "{tail:?}");
+    assert_eq!(tail[0].0, "replaced_pending");
+    assert_eq!(tail[0].2, pending_id.0.to_string());
+    assert_eq!(tail[1].0, "category");
+    assert_eq!(tail[1].1, None);
+    let carried: serde_json::Value = serde_json::from_str(&tail[1].2).unwrap();
+    assert_eq!(
+        carried,
+        serde_json::json!({"category": coffee, "set_by": {"batch": classify_batch.0}, "carried_from": pending_id.0})
+    );
+}
+
+#[test]
+fn a_posted_transaction_already_held_keeps_its_category() {
+    let setup = setup();
+    let (_, _, _) = classified_pending(&setup);
+    setup.apply(
+        update(vec![replacing("t-posted", None)], vec![], &[], "c2"),
+        1,
+    );
+    let held = transactions(path(&setup))[1].id;
+    let groceries = add_spending_category(path(&setup), "Test groceries");
+    let own_batch = classify(path(&setup), held, groceries);
+
+    setup.apply(
+        update(
+            vec![],
+            vec![replacing("t-posted", Some("t-p"))],
+            &["t-p"],
+            "c3",
+        ),
+        2,
+    );
+    let posted = &transactions(path(&setup))[1];
+    assert_eq!(
+        posted.replaced_pending,
+        Some(transactions(path(&setup))[0].id)
+    );
+    assert_eq!(
+        (posted.category, posted.category_set_by),
+        (Some(groceries), Some(own_batch))
+    );
+}
+
+#[test]
+fn a_posted_transaction_already_held_with_no_category_takes_the_pending_one() {
+    let setup = setup();
+    let (_, coffee, classify_batch) = classified_pending(&setup);
+    setup.apply(
+        update(vec![replacing("t-posted", None)], vec![], &[], "c2"),
+        1,
+    );
+    setup.apply(
+        update(vec![], vec![replacing("t-posted", Some("t-p"))], &[], "c3"),
+        2,
+    );
+    let posted = &transactions(path(&setup))[1];
+    assert_eq!(
+        (posted.category, posted.category_set_by),
+        (Some(coffee), Some(classify_batch))
+    );
+}
+
+#[test]
+fn no_category_carries_to_a_posted_transaction_with_no_pending_identifier() {
+    let setup = setup();
+    classified_pending(&setup);
+    let applied = setup.apply(
+        update(vec![replacing("t-posted", None)], vec![], &["t-p"], "c2"),
+        1,
+    );
+    assert_eq!(applied.replaced_pending, 0);
+    let posted = &transactions(path(&setup))[1];
+    assert_eq!((posted.category, posted.replaced_pending), (None, None));
+}
+
+#[test]
+fn a_pending_identifier_the_engine_does_not_hold_links_nothing() {
+    let setup = setup();
+    let applied = setup.apply(
+        update(
+            vec![replacing("t-posted", Some("t-unknown"))],
+            vec![],
+            &["t-unknown"],
+            "c1",
+        ),
+        0,
+    );
+    assert_eq!(
+        (applied.added, applied.removed, applied.replaced_pending),
+        (1, 0, 0)
+    );
+    assert_eq!(transactions(path(&setup))[0].replaced_pending, None);
+}
+
+#[test]
+fn the_pending_link_is_made_once() {
+    let setup = setup();
+    classified_pending(&setup);
+    let changes = || {
+        update(
+            vec![replacing("t-posted", Some("t-p"))],
+            vec![],
+            &["t-p"],
+            "c2",
+        )
+    };
+    setup.apply(changes(), 1);
+    assert_eq!(setup.apply(changes(), 2), Applied::default());
+}
+
+#[test]
+fn a_failure_while_applying_saves_nothing_not_even_the_bookmark() {
+    let setup = setup();
+    fail_links_to(path(&setup), "t-2");
+    let changes = || {
+        update(
+            vec![
+                posted("t-1", 100, "2026-12-01", "A"),
+                posted("t-2", 200, "2026-12-01", "B"),
+            ],
+            vec![],
+            &[],
+            "cursor-1",
+        )
+    };
+    let before = batches(path(&setup)).len();
+    assert!(setup.try_apply(changes(), 0).is_err());
+    assert!(transactions(path(&setup)).is_empty());
+    assert_eq!(batches(path(&setup)).len(), before);
+    let stored = connection(path(&setup), setup.connection);
+    assert_eq!((stored.cursor.as_str(), stored.last_ok_at), ("", None));
+
+    stop_failing_links(path(&setup));
+    assert_eq!(setup.apply(changes(), 1).added, 2);
+}
+
+#[test]
+fn an_update_fetched_from_a_bookmark_no_longer_stored_saves_nothing() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 100, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    // As after a restore that replaced the database while the update was fetched: the stored bookmark is not the one the fetch began from.
+    let stale = setup.apply_from(
+        "c0",
+        update(
+            vec![posted("t-2", 200, "2026-12-01", "B")],
+            vec![],
+            &[],
+            "c2",
+        ),
+        1,
+    );
+    assert!(stale.is_err());
+    assert_eq!(transactions(path(&setup)).len(), 1);
+    assert_eq!(connection(path(&setup), setup.connection).cursor, "c1");
+}
+
+#[test]
+fn a_connection_the_provider_no_longer_knows_is_removed_with_its_accounts_closed_and_its_links_live()
+ {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let batch = setup
+        .database
+        .remove_gone_connection(setup.connection, now(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(batch.is_some());
+    assert_eq!(
+        connection(path(&setup), setup.connection).removed_at,
+        Some(now(1).as_millisecond())
+    );
+    assert!(account_closed(path(&setup), setup.account));
+    assert!(!links(path(&setup))[0].removed, "its links stay live");
+    assert!(transactions(path(&setup))[0].counted);
+    let last = batches(path(&setup));
+    let last = last.last().unwrap();
+    assert_eq!(
+        (last.actor.as_str(), last.operation.as_str()),
+        ("engine", "provider_sync")
+    );
+    let records: Vec<_> = entries(path(&setup))
+        .into_iter()
+        .filter(|entry| entry.batch == batch.unwrap().0)
+        .map(|entry| (entry.record, entry.field.unwrap()))
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (
+                ("provider_connection_id", setup.connection.0),
+                "removed_at".to_owned()
+            ),
+            (("account_id", setup.account.0), "closed".to_owned()),
+        ]
+    );
+
+    let again = setup
+        .database
+        .remove_gone_connection(setup.connection, now(2))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, None);
+    assert!(
+        setup
+            .database
+            .read(|reader| reader.connections_to_poll())
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_poll_lists_each_connection_not_removed_with_its_token_and_bookmark() {
+    let setup = setup();
+    let other = add_connection(path(&setup), "item-2", "sentinel-other-token");
+    setup.apply(update(vec![], vec![], &[], "cursor-7"), 0);
+    let polled = setup
+        .database
+        .read(|reader| reader.connections_to_poll())
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let listed: Vec<_> = polled
+        .iter()
+        .map(|connection| {
+            (
+                connection.id,
+                connection.access_token.expose().to_owned(),
+                connection.cursor.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (setup.connection, TOKEN.to_owned(), "cursor-7".to_owned()),
+            (other, "sentinel-other-token".to_owned(), String::new()),
+        ]
+    );
+    assert!(!format!("{polled:?}").contains("sentinel"));
+}
+
+#[test]
+fn a_sync_error_is_kept_until_the_next_success() {
+    let setup = setup();
+    setup
+        .database
+        .record_sync_error(
+            setup.connection,
+            "the bank connection needs the owner to sign in again".to_owned(),
+        )
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let stored = connection(path(&setup), setup.connection);
+    assert_eq!(
+        stored.last_error.as_deref(),
+        Some("the bank connection needs the owner to sign in again")
+    );
+    assert_eq!(stored.last_ok_at, None);
+    setup.apply(update(vec![], vec![], &[], "c1"), 1);
+    assert_eq!(connection(path(&setup), setup.connection).last_error, None);
+}
+
+#[test]
+fn the_history_reads_a_sync_and_never_shows_its_bank_text() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "SECRET MERCHANT")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    setup.apply(
+        update(
+            vec![],
+            vec![posted("t-1", 500, "2026-12-01", "SECRET MERCHANT 2")],
+            &["t-9"],
+            "c2",
+        ),
+        1,
+    );
+    let history = setup
+        .database
+        .read(|reader| reader.history(None, None, 100))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.len(), 3);
+    let shown = serde_json::to_string(&history).unwrap();
+    assert!(!shown.contains("SECRET MERCHANT"), "{shown}");
+    assert!(shown.contains("\"transaction\":"), "{shown}");
+}
+
+#[test]
+fn no_journal_entry_holds_the_access_token() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            vec![],
+            &["t-1"],
+            "c1",
+        ),
+        0,
+    );
+    setup
+        .database
+        .remove_gone_connection(setup.connection, now(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    for entry in entries(path(&setup)) {
+        let printed = format!("{entry:?}");
+        assert!(!printed.contains(TOKEN), "{printed}");
+    }
+}
+
+// The schema's rules for these tables.
+
+fn refused(conn: &Connection, sql: &str) {
+    assert!(conn.execute_batch(sql).is_err(), "accepted: {sql}");
+}
+
+#[test]
+fn transactions_links_and_connections_are_never_deleted() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let conn = setup.raw();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    refused(&conn, "DELETE FROM transaction_links");
+    refused(&conn, "DELETE FROM transactions");
+    refused(&conn, "DELETE FROM provider_connections");
+}
+
+#[test]
+fn a_link_keeps_what_it_joins_and_its_identifier_is_unique_within_its_source() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![
+                posted("t-1", 500, "2026-12-01", "A"),
+                posted("t-2", 600, "2026-12-01", "B"),
+            ],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let conn = setup.raw();
+    refused(
+        &conn,
+        "UPDATE transaction_links SET source_identifier = 't-9' WHERE id = 1",
+    );
+    refused(
+        &conn,
+        "UPDATE transaction_links SET transaction_id = 2 WHERE id = 1",
+    );
+    refused(
+        &conn,
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (2, 1, 't-1')",
+    );
+    refused(
+        &conn,
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-3')",
+    );
+    refused(
+        &conn,
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, NULL, 't-4')",
+    );
+    refused(
+        &conn,
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, NULL)",
+    );
+}
+
+#[test]
+fn a_transaction_with_a_category_names_what_set_it() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let category = add_spending_category(path(&setup), "Test coffee");
+    let conn = setup.raw();
+    refused(
+        &conn,
+        &format!("UPDATE transactions SET category_id = {category}"),
+    );
+    refused(
+        &conn,
+        "UPDATE transactions SET category_set_by_batch_id = 1",
+    );
+    refused(&conn, "UPDATE transactions SET amount = 1.5");
+    refused(&conn, "UPDATE transactions SET posted_date = '12/01/2026'");
+    refused(&conn, "UPDATE transactions SET state = 'removed'");
+}
+
+#[test]
+fn a_connection_keeps_its_facts_and_records_its_removal_once() {
+    let setup = setup();
+    let conn = setup.raw();
+    refused(
+        &conn,
+        "UPDATE provider_connections SET provider_item = 'item-9'",
+    );
+    refused(
+        &conn,
+        "UPDATE provider_connections SET environment = 'production'",
+    );
+    refused(
+        &conn,
+        "UPDATE provider_connections SET environment = 'development'",
+    );
+    conn.execute_batch("UPDATE provider_connections SET removed_at = 5")
+        .unwrap();
+    refused(&conn, "UPDATE provider_connections SET removed_at = 6");
+    refused(&conn, "UPDATE provider_connections SET removed_at = NULL");
+}
+
+// The journal property of ADR-0026 decision 3: every change has its journal entry, in the same transaction.
+
+/// One generated change from the provider, over a few transaction identifiers.
+#[derive(Clone, Debug)]
+enum Change {
+    Add {
+        id: u8,
+        amount: i64,
+        day: u8,
+        pending: bool,
+    },
+    Modify {
+        id: u8,
+        amount: i64,
+        day: u8,
+    },
+    Remove {
+        id: u8,
+    },
+}
+
+fn change() -> impl Strategy<Value = Change> {
+    prop_oneof![
+        (0_u8..4, -500_i64..500, 1_u8..4, any::<bool>()).prop_map(|(id, amount, day, pending)| {
+            Change::Add {
+                id,
+                amount,
+                day,
+                pending,
+            }
+        }),
+        (0_u8..4, -500_i64..500, 1_u8..4).prop_map(|(id, amount, day)| Change::Modify {
+            id,
+            amount,
+            day
+        }),
+        (0_u8..4).prop_map(|id| Change::Remove { id }),
+    ]
+}
+
+/// The row that replaying the journal gives for each transaction, with its link's removal, keyed by transaction.
+fn replay(path: &Path) -> BTreeMap<i64, (serde_json::Value, bool)> {
+    let mut rows = BTreeMap::new();
+    let mut link_of = BTreeMap::new();
+    for entry in entries(path) {
+        let new = entry
+            .new
+            .as_deref()
+            .map(|text| serde_json::from_str::<serde_json::Value>(text).unwrap());
+        match (entry.record, entry.field.as_deref()) {
+            (("transaction_id", id), None) => {
+                rows.insert(id, (new.unwrap(), false));
+            }
+            (("transaction_id", id), Some(field)) => {
+                let (row, _) = rows.get_mut(&id).unwrap();
+                row[field] = new.unwrap_or(serde_json::Value::Null);
+            }
+            (("transaction_link_id", link), None) => {
+                let transaction = new.unwrap()["transaction"].as_i64().unwrap();
+                link_of.insert(link, transaction);
+            }
+            (("transaction_link_id", link), Some("removed_at")) => {
+                rows.get_mut(&link_of[&link]).unwrap().1 = new.is_some();
+            }
+            other => panic!("unexpected entry {other:?}"),
+        }
+    }
+    rows
+}
+
+/// Each transaction's row and its link's removal as stored.
+fn stored(path: &Path) -> BTreeMap<i64, (serde_json::Value, bool)> {
+    let removed: BTreeMap<_, _> = links(path)
+        .into_iter()
+        .map(|link| (link.transaction.0, link.removed))
+        .collect();
+    transactions(path)
+        .into_iter()
+        .map(|row| {
+            let value = serde_json::json!({
+                "account": row.account.0,
+                "amount": row.amount,
+                "posted_date": row.posted_date,
+                "authorized_date": row.authorized_date,
+                "description": row.description,
+                "state": row.state,
+            });
+            (row.id.0, (value, removed[&row.id.0]))
+        })
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn every_change_from_the_provider_has_its_journal_entry(updates in prop::collection::vec(prop::collection::vec(change(), 0..5), 1..5)) {
+        let setup = setup();
+        for (minute, changes) in (0_i64..).zip(updates) {
+            let mut next = update(vec![], vec![], &[], &format!("c{minute}"));
+            for change in changes {
+                match change {
+                    Change::Add { id, amount, day, pending } => {
+                        let mut transaction = posted(&format!("t-{id}"), amount, &format!("2026-12-0{day}"), &format!("T{id}"));
+                        transaction.pending = pending;
+                        next.added.push(transaction);
+                    }
+                    Change::Modify { id, amount, day } => next.modified.push(posted(&format!("t-{id}"), amount, &format!("2026-12-0{day}"), &format!("T{id}"))),
+                    Change::Remove { id } => next.removed.push(Removed { transaction_id: format!("t-{id}") }),
+                }
+            }
+            setup.apply(next, minute);
+            prop_assert_eq!(replay(path(&setup)), stored(path(&setup)));
+        }
+    }
+}

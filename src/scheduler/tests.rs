@@ -58,7 +58,7 @@ impl Setup {
 
 async fn check(setup: &Setup, backups: &Path, minute: i64) {
     let mut runs = setup.runs.lock().await;
-    run_due(&setup.database, backups, &mut runs, at(minute)).await;
+    run_due(&setup.database, backups, None, &mut runs, at(minute)).await;
 }
 
 #[tokio::test]
@@ -138,6 +138,7 @@ async fn the_scheduler_checks_on_its_own_until_it_is_stopped() {
     let task = tokio::spawn(run(
         Arc::clone(&setup.database),
         setup.backups(),
+        None,
         Duration::from_millis(10),
         async {
             let _ = stopped.await;
@@ -227,7 +228,7 @@ async fn no_job_runs_while_the_database_is_newer_than_the_engine() {
     let newer = NewerDatabase { found: 2, known: 1 };
     let database = Database::waiting_for_restore(&dir.path().join(DATABASE_FILE), newer);
     let backups = dir.path().join("backups");
-    run_due(&database, &backups, &mut Runs::default(), at(0)).await;
+    run_due(&database, &backups, None, &mut Runs::default(), at(0)).await;
     assert!(!backups.exists());
 }
 
@@ -256,4 +257,83 @@ async fn a_failed_run_that_could_not_be_recorded_is_tried_again_15_minutes_later
     assert_eq!(setup.backup_count(), 0);
     check(&setup, &setup.backups(), 15).await;
     assert_eq!(setup.backup_count(), 1);
+}
+
+// The bank poll (ADR-0013 decision 8, ADR-0023 decision 12).
+
+/// Checks once at `minute` with a Plaid client pointed at a stand-in that answers with `replies`.
+async fn check_with_bank(setup: &Setup, replies: Vec<crate::plaid::tests::Reply>, minute: i64) {
+    let fake = crate::plaid::tests::serve(replies).await;
+    let client = fake.client();
+    let mut runs = setup.runs.lock().await;
+    run_due(
+        &setup.database,
+        &setup.backups(),
+        Some(&client),
+        &mut runs,
+        at(minute),
+    )
+    .await;
+}
+
+fn sync_page() -> crate::plaid::tests::Reply {
+    crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture("sync/first_loading.json"))
+}
+
+#[tokio::test]
+async fn the_bank_poll_runs_every_4_hours_and_a_failed_poll_again_after_15_minutes() {
+    use crate::plaid::tests::Reply;
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
+    testing::add_account(&path, connection, "account-checking-1");
+
+    check_with_bank(&setup, vec![Reply::status(500, "{}")], 0).await;
+    let record = setup.job(Job::BankPoll).await.unwrap();
+    assert!(!record.last_ok);
+    assert_eq!(record.next_try_at, at(15));
+    assert!(record.last_failure.unwrap().reason.contains("1 of 1"));
+
+    check_with_bank(&setup, vec![], 14).await;
+    assert!(
+        testing::transactions(&path).is_empty(),
+        "not tried before 15 minutes"
+    );
+
+    check_with_bank(&setup, vec![sync_page()], 15).await;
+    assert_eq!(testing::transactions(&path).len(), 1);
+    let record = setup.job(Job::BankPoll).await.unwrap();
+    assert!(record.last_ok);
+    assert_eq!(record.next_try_at, at(15 + 4 * 60));
+
+    check_with_bank(&setup, vec![], 15 + 4 * 60 - 1).await;
+    assert_eq!(setup.job(Job::BankPoll).await.unwrap().last_run_at, at(15));
+    check_with_bank(
+        &setup,
+        vec![Reply::ok(crate::plaid::tests::fixture(
+            "sync/history_complete.json",
+        ))],
+        15 + 4 * 60,
+    )
+    .await;
+    assert_eq!(
+        setup.job(Job::BankPoll).await.unwrap().last_run_at,
+        at(15 + 4 * 60)
+    );
+    assert_eq!(testing::transactions(&path).len(), 3);
+}
+
+#[tokio::test]
+async fn without_a_plaid_client_the_bank_poll_never_runs() {
+    let setup = Setup::new();
+    check(&setup, &setup.backups(), 0).await;
+    assert_eq!(setup.job(Job::BankPoll).await, None);
+}
+
+#[tokio::test]
+async fn a_poll_with_no_connection_succeeds() {
+    let setup = Setup::new();
+    check_with_bank(&setup, vec![], 0).await;
+    assert!(setup.job(Job::BankPoll).await.unwrap().last_ok);
 }

@@ -12,6 +12,7 @@ mod jobs;
 mod journal;
 mod keys;
 mod restore;
+mod sync;
 #[cfg(test)]
 pub(crate) mod testing;
 mod upgrade;
@@ -28,6 +29,7 @@ pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
 pub(crate) use keys::{Key, KeyId, KeyKind};
 pub(crate) use restore::RestoreError;
+pub(crate) use sync::{Applied, ConnectionId, LinkId, PolledConnection, TransactionId};
 pub(crate) use upgrade::SCHEMA_VERSION;
 
 use connection::Role;

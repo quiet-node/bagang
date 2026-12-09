@@ -14,7 +14,6 @@ impl BankText {
     }
 
     /// The text exactly as received, for the `storage` module to write.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
     pub(crate) fn as_received(&self) -> &str {
         &self.0
     }

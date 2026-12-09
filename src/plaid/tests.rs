@@ -8,29 +8,29 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-pub(super) const CLIENT_ID: &str = "sentinel-client-id";
-pub(super) const SECRET: &str = "sentinel-plaid-secret";
-pub(super) const ACCESS_TOKEN: &str = "sentinel-access-token";
+pub(crate) const CLIENT_ID: &str = "sentinel-client-id";
+pub(crate) const SECRET: &str = "sentinel-plaid-secret";
+pub(crate) const ACCESS_TOKEN: &str = "sentinel-access-token";
 
 /// Reads a response file of `tests/fixtures/plaid/`.
-pub(super) fn fixture(name: &str) -> String {
+pub(crate) fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/plaid/{name}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
 }
 
 /// One answer of the stand-in.
-pub(super) struct Reply {
+pub(crate) struct Reply {
     status: u16,
     body: String,
     location: Option<String>,
 }
 
 impl Reply {
-    pub(super) fn ok(body: impl Into<String>) -> Self {
+    pub(crate) fn ok(body: impl Into<String>) -> Self {
         Self::status(200, body)
     }
 
-    pub(super) fn status(status: u16, body: impl Into<String>) -> Self {
+    pub(crate) fn status(status: u16, body: impl Into<String>) -> Self {
         Self {
             status,
             body: body.into(),
@@ -49,16 +49,16 @@ impl Reply {
 
 /// One request the stand-in received.
 #[derive(Debug)]
-pub(super) struct Request {
-    pub(super) method: String,
-    pub(super) path: String,
-    pub(super) headers: Vec<(String, String)>,
-    pub(super) raw_body: String,
-    pub(super) body: serde_json::Value,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) raw_body: String,
+    pub(crate) body: serde_json::Value,
 }
 
 impl Request {
-    pub(super) fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -67,13 +67,13 @@ impl Request {
 }
 
 /// A stand-in for Plaid on 127.0.0.1 that answers each connection with the next reply, in order.
-pub(super) struct Fake {
+pub(crate) struct Fake {
     base: String,
     received: Arc<Mutex<Vec<Request>>>,
     task: JoinHandle<()>,
 }
 
-pub(super) async fn serve(replies: Vec<Reply>) -> Fake {
+pub(crate) async fn serve(replies: Vec<Reply>) -> Fake {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let received = Arc::new(Mutex::new(Vec::new()));
@@ -152,7 +152,7 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Request {
 }
 
 impl Fake {
-    pub(super) fn client(&self) -> PlaidClient {
+    pub(crate) fn client(&self) -> PlaidClient {
         PlaidClient::at(
             self.base.clone(),
             Secret::new(CLIENT_ID.to_owned()),
@@ -162,18 +162,18 @@ impl Fake {
     }
 
     /// The requests received so far. Every request a finished call made is here, because the stand-in records a request before it answers.
-    pub(super) fn requests(self) -> Vec<Request> {
+    pub(crate) fn requests(self) -> Vec<Request> {
         self.task.abort();
         std::mem::take(&mut *self.received.lock().unwrap())
     }
 }
 
-pub(super) fn access_token() -> Secret {
+pub(crate) fn access_token() -> Secret {
     Secret::new(ACCESS_TOKEN.to_owned())
 }
 
 /// Everything an error can print: its message, its `Debug`, and every source in its chain.
-pub(super) fn everything_printed(error: &PlaidError) -> String {
+pub(crate) fn everything_printed(error: &PlaidError) -> String {
     let mut printed = format!("{error} {error:?}");
     let mut source = error.source();
     while let Some(cause) = source {
@@ -183,7 +183,7 @@ pub(super) fn everything_printed(error: &PlaidError) -> String {
     printed
 }
 
-pub(super) fn assert_no_secret(printed: &str) {
+pub(crate) fn assert_no_secret(printed: &str) {
     for secret in [CLIENT_ID, SECRET, ACCESS_TOKEN, "sentinel"] {
         assert!(!printed.contains(secret), "{secret} printed in: {printed}");
     }

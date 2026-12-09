@@ -13,10 +13,12 @@ pub(crate) enum Job {
     Backup,
     /// `PRAGMA optimize` on the write connection, once a day (ADR-0011 decision 6).
     Optimize,
+    /// The bank poll: a sync of every bank connection, every 4 hours (ADR-0013 decision 8).
+    BankPoll,
 }
 
 /// Every job, in the order a check runs them.
-pub(crate) const JOBS: [Job; 2] = [Job::Backup, Job::Optimize];
+pub(crate) const JOBS: [Job; 3] = [Job::Backup, Job::Optimize, Job::BankPoll];
 
 /// A job that failed is due again this long after it failed (ADR-0015 decision 8).
 pub(crate) const RETRY: SignedDuration = SignedDuration::from_mins(15);
@@ -27,6 +29,7 @@ impl Job {
         match self {
             Self::Backup => "backup",
             Self::Optimize => "optimize",
+            Self::BankPoll => "bank_poll",
         }
     }
 
@@ -34,6 +37,7 @@ impl Job {
     pub(crate) fn every(self) -> SignedDuration {
         match self {
             Self::Backup | Self::Optimize => SignedDuration::from_hours(24),
+            Self::BankPoll => SignedDuration::from_hours(4),
         }
     }
 }

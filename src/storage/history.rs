@@ -1,6 +1,9 @@
 //! The change journal as read for History (ADR-0025 decision 1): each entry with its batch's time, actor, and operation, newest first.
 
-use super::{AccountId, BatchId, CategoryRequestId, KeyId, Reader, Record, StorageError};
+use super::{
+    AccountId, BatchId, CategoryRequestId, ConnectionId, KeyId, LinkId, Reader, Record,
+    StorageError, TransactionId,
+};
 use rusqlite::params;
 
 /// A journal entry's identifier. It only grows.
@@ -56,6 +59,7 @@ impl Reader<'_> {
         let mut statement = self.conn.prepare(
             "SELECT journal_entries.id, batch_id, batches.created_at, batches.actor, keys.name, batches.operation,
                     journal_entries.key_id, category_request_id, journal_entries.account_id,
+                    journal_entries.provider_connection_id, journal_entries.transaction_id, transaction_link_id,
                     field, old_value, new_value
              FROM journal_entries
              JOIN batches ON batches.id = journal_entries.batch_id
@@ -74,12 +78,17 @@ impl Reader<'_> {
                 actor: row.get(3)?,
                 agent: row.get(4)?,
                 operation: row.get(5)?,
-                key: row.get(6)?,
-                category_request: row.get(7)?,
-                account: row.get(8)?,
-                field: row.get(9)?,
-                old: row.get(10)?,
-                new: row.get(11)?,
+                records: [
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                ],
+                field: row.get(12)?,
+                old: row.get(13)?,
+                new: row.get(14)?,
             })
         })?;
         rows.map(|row| row?.into_entry()).collect()
@@ -108,9 +117,8 @@ struct RawEntry {
     actor: String,
     agent: Option<String>,
     operation: String,
-    key: Option<i64>,
-    category_request: Option<i64>,
-    account: Option<i64>,
+    /// The record columns, in the order of [`Record`]'s variants; exactly one is set.
+    records: [Option<i64>; 6],
     field: Option<String>,
     old: Option<String>,
     new: Option<String>,
@@ -125,10 +133,17 @@ impl RawEntry {
             "engine" => ActorKind::Engine,
             _ => return Err(internal("a batch has an unknown actor")),
         };
-        let record = match (self.key, self.category_request, self.account) {
-            (Some(key), None, None) => Record::Key(KeyId(key)),
-            (None, Some(request), None) => Record::CategoryRequest(CategoryRequestId(request)),
-            (None, None, Some(account)) => Record::Account(AccountId(account)),
+        let record = match self.records {
+            [Some(id), None, None, None, None, None] => Record::Key(KeyId(id)),
+            [None, Some(id), None, None, None, None] => {
+                Record::CategoryRequest(CategoryRequestId(id))
+            }
+            [None, None, Some(id), None, None, None] => Record::Account(AccountId(id)),
+            [None, None, None, Some(id), None, None] => {
+                Record::ProviderConnection(ConnectionId(id))
+            }
+            [None, None, None, None, Some(id), None] => Record::Transaction(TransactionId(id)),
+            [None, None, None, None, None, Some(id)] => Record::TransactionLink(LinkId(id)),
             _ => return Err(internal("a journal entry names no single record")),
         };
         let value = |text: Option<String>| {
@@ -136,6 +151,12 @@ impl RawEntry {
                 .transpose()
                 .map_err(|error| StorageError::Internal(Box::new(error)))
         };
+        let mut old = value(self.old)?;
+        let mut new = value(self.new)?;
+        if matches!(record, Record::Transaction(_)) {
+            hide_bank_text(self.field.as_deref(), &mut old);
+            hide_bank_text(self.field.as_deref(), &mut new);
+        }
         Ok(Entry {
             id: EntryId(self.id),
             batch: BatchId(self.batch),
@@ -146,9 +167,28 @@ impl RawEntry {
             operation: self.operation,
             record,
             field: self.field,
-            old: value(self.old)?,
-            new: value(self.new)?,
+            old,
+            new,
         })
+    }
+}
+
+/// What History shows in place of a transaction's description until the cleaned copy for agents exists (ADR-0008 decisions 3, 4 and 6). The journal keeps the text as received.
+const HIDDEN_BANK_TEXT: &str = "[bank text]";
+
+/// Hides the description in the value of a transaction entry: the value of its `description` field, or the `description` of the whole row.
+fn hide_bank_text(field: Option<&str>, value: &mut Option<serde_json::Value>) {
+    let Some(value) = value else {
+        return;
+    };
+    match field {
+        Some("description") => *value = serde_json::Value::from(HIDDEN_BANK_TEXT),
+        None => {
+            if let Some(description) = value.get_mut("description") {
+                *description = serde_json::Value::from(HIDDEN_BANK_TEXT);
+            }
+        }
+        Some(_) => {}
     }
 }
 
