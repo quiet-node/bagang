@@ -1,7 +1,7 @@
 use super::ActorKind;
 use crate::storage::{
-    Actor, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, EntryId, KeyId, KeyKind, Mode,
-    NewBatch, Opened, Operation, Record, open,
+    AccountId, Actor, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, EntryId, KeyId,
+    KeyKind, Mode, NewBatch, Opened, Operation, Record, open,
 };
 use serde_json::json;
 
@@ -94,6 +94,45 @@ fn history_lists_entries_newest_first_with_their_batch() {
 }
 
 #[test]
+fn history_shows_the_owner_s_account_entries() {
+    let (_dir, database) = database();
+    let created = database
+        .write(
+            batch(Actor::Owner, Operation::CreateAccount),
+            Mode::Save,
+            |journal| journal.create_account("Savings"),
+        )
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+        .1;
+    database
+        .write(
+            batch(Actor::Owner, Operation::CloseAccount),
+            Mode::Save,
+            move |journal| journal.close_account(created),
+        )
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let (entries, total) = history(&database, None, None, 50);
+    assert_eq!(total, 2);
+    let closed = &entries[0];
+    assert_eq!(closed.record, Record::Account(AccountId(1)));
+    assert_eq!(closed.actor, ActorKind::Owner);
+    assert_eq!(closed.operation, "close_account");
+    assert_eq!(closed.field.as_deref(), Some("closed"));
+    assert_eq!(closed.old, Some(json!(false)));
+    assert_eq!(closed.new, Some(json!(true)));
+    let made = &entries[1];
+    assert_eq!(made.record, Record::Account(created));
+    assert_eq!(made.operation, "create_account");
+    assert_eq!(made.new.as_ref().unwrap()["name"], json!("Savings"));
+    let shown = serde_json::to_value(made).unwrap();
+    assert_eq!(shown["record"], json!({"account": 1}));
+}
+
+#[test]
 fn history_filters_by_the_agent_s_key_name() {
     let (_dir, database) = database();
     let claude = create_key(&database, "claude", 1);
@@ -152,6 +191,10 @@ fn an_entry_row_is_checked_before_it_is_shown() {
         raw("robot", Some(1), None, None),
         raw("owner", None, None, None),
         raw("owner", Some(1), Some(1), None),
+        super::RawEntry {
+            records: [Some(1), None, Some(1), None, None, None],
+            ..raw("owner", Some(1), None, None)
+        },
         raw("owner", Some(1), None, Some("not json")),
     ] {
         assert!(matches!(

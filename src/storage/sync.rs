@@ -1,17 +1,12 @@
 //! Provider connections, transactions, and their links as stored, and one provider update applied whole (ADR-0013 decisions 3, 10, 11 and 13, ADR-0023 decisions 2, 4, 5 and 28).
 
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
-use super::{BatchId, Database, Reader, Reply, StorageError};
+use super::{AccountId, BatchId, Database, Reader, Reply, StorageError};
 use crate::plaid::{Changes, History};
 use crate::secret::Secret;
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
-
-/// An account's identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
-#[serde(transparent)]
-pub(crate) struct AccountId(pub(crate) i64);
 
 /// A provider connection's identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]

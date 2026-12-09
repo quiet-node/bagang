@@ -1,7 +1,7 @@
 //! The change journal (ADR-0003): every change is written with its journal entry, in one transaction, inside a batch.
 
-use super::sync::{AccountId, ConnectionId, LinkId, TransactionId};
-use super::{CategoryRequestId, KeyId, StorageError};
+use super::sync::{ConnectionId, LinkId, TransactionId};
+use super::{AccountId, CategoryRequestId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 /// A batch identifier. It only grows, and is never reused (ADR-0003 decision 4).
@@ -25,6 +25,8 @@ pub(crate) enum Operation {
     EditCategories,
     /// The engine's batch in a restore, which carries forward the keys a restore must never make active again (ADR-0017 decision 15).
     Restore,
+    CreateAccount,
+    CloseAccount,
     /// The engine's batch that applies one update from the provider (ADR-0013 decision 3). It is never undone (ADR-0003 decision 8).
     ProviderSync,
 }
@@ -37,6 +39,8 @@ impl Operation {
             Self::RemoveKey => "remove_key",
             Self::EditCategories => "edit_categories",
             Self::Restore => "restore",
+            Self::CreateAccount => "create_account",
+            Self::CloseAccount => "close_account",
             Self::ProviderSync => "provider_sync",
         }
     }
@@ -57,7 +61,7 @@ pub(crate) struct NewBatch {
     pub(crate) now: jiff::Timestamp,
 }
 
-/// The record a journal entry names. Each kind of record has its own column, a foreign key. History shows it as `{"key": 3}` or `{"category_request": 1}`.
+/// The record a journal entry names. Each kind of record has its own column, a foreign key. History shows it as `{"key": 3}`, `{"category_request": 1}`, or `{"account": 2}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Record {
