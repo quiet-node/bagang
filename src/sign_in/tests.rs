@@ -1,0 +1,373 @@
+use super::SignIns;
+use crate::ops::{Caller, ConnectBankRequest, connect_bank};
+use crate::plaid::Bank;
+use crate::plaid::tests::{Fake, Reply, fixture, serve};
+use crate::secret::Secret;
+use crate::storage::testing::{
+    StoredBatch, add_closed_account, batches, entries, fail_sign_in_answers, sign_ins,
+    stop_failing_sign_in_answers,
+};
+use crate::storage::{self, DATABASE_FILE, Database, NewSignIn, Opened, SignIn, SignInKind};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const LINK_TOKEN: &str = "sentinel-link-token";
+const PUBLIC_TOKEN: &str = "sentinel-public-token";
+const ACCESS_TOKEN: &str = "sentinel-access-token";
+
+/// How often the tasks of these tests ask the stand-in.
+const EVERY: Duration = Duration::from_millis(10);
+
+/// A time far ahead, when no sign-in of these tests expires.
+const LATER: &str = "2099-01-01T00:00:00Z";
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    database: Arc<Database>,
+}
+
+fn setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    Setup {
+        _dir: dir,
+        path,
+        database: Arc::new(database),
+    }
+}
+
+fn created() -> Reply {
+    Reply::ok(
+        fixture("link_token_create.json")
+            .replace("link-token-placeholder-1", LINK_TOKEN)
+            .replace("2026-12-08T10:30:00Z", LATER),
+    )
+}
+
+fn waiting() -> Reply {
+    Reply::ok(fixture("link_token_get_waiting.json"))
+}
+
+fn connected() -> Reply {
+    Reply::ok(
+        fixture("link_token_get_connected.json")
+            .replace("public-token-placeholder-1", PUBLIC_TOKEN),
+    )
+}
+
+fn exchanged() -> Reply {
+    Reply::ok(
+        fixture("item_public_token_exchange.json")
+            .replace("access-token-placeholder-1", ACCESS_TOKEN),
+    )
+}
+
+fn accounts() -> Reply {
+    Reply::ok(fixture("accounts_get.json"))
+}
+
+impl Setup {
+    fn watcher(&self, fake: &Fake) -> SignIns {
+        SignIns::new(
+            Arc::clone(&self.database),
+            Arc::new(Bank::new(Some(fake.client()))),
+            EVERY,
+        )
+    }
+
+    /// Stores a waiting connect sign-in that expires at `expires_at`, as a server that stopped left it.
+    async fn stored(&self, expires_at: &str) -> SignIn {
+        let new = NewSignIn {
+            kind: SignInKind::Connect,
+            link_token: Secret::new(LINK_TOKEN.to_owned()),
+            url: Secret::new("https://hosted.plaid.example/link/placeholder-1".to_owned()),
+            expires_at: expires_at.parse().unwrap(),
+            now: jiff::Timestamp::now(),
+        };
+        self.database.start_sign_in(new).await.unwrap().unwrap().0
+    }
+
+    /// Waits until the sign-ins stored are `expected`, for at most 10 seconds.
+    async fn until(&self, expected: &[(&str, bool)]) {
+        let expected: Vec<(String, bool)> = expected
+            .iter()
+            .map(|(state, held)| ((*state).to_owned(), *held))
+            .collect();
+        for _ in 0..1000 {
+            if sign_ins(&self.path) == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sign_ins(&self.path), expected);
+    }
+}
+
+/// A log writer that keeps every line in memory.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The paths of the requests the stand-in received.
+fn paths(fake: Fake) -> Vec<String> {
+    fake.requests()
+        .into_iter()
+        .map(|request| request.path)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_sign_in_finishes_on_the_server_with_no_command_attached() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let setup = setup();
+    let fake = serve(vec![
+        created(),
+        waiting(),
+        connected(),
+        exchanged(),
+        accounts(),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    let bank = Bank::new(Some(fake.client()));
+    let started = connect_bank(
+        &setup.database,
+        Caller::Owner,
+        ConnectBankRequest {},
+        &bank,
+        &watcher,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    // The command ends here; the server carries the sign-in on.
+    let shown = format!("{started:?}");
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    assert_eq!(
+        batches(&setup.path),
+        [StoredBatch {
+            actor: "owner".to_owned(),
+            operation: "connect_bank".to_owned()
+        }]
+    );
+    assert_eq!(
+        entries(&setup.path).len(),
+        3,
+        "the connection and its two accounts"
+    );
+    let requests = fake.requests();
+    let called: Vec<&str> = requests
+        .iter()
+        .map(|request| request.path.as_str())
+        .collect();
+    assert_eq!(
+        called,
+        [
+            "/link/token/create",
+            "/link/token/get",
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/accounts/get"
+        ]
+    );
+    assert_eq!(requests[1].body["link_token"], LINK_TOKEN);
+    assert_eq!(requests[3].body["public_token"], PUBLIC_TOKEN);
+    assert_eq!(requests[4].body["access_token"], ACCESS_TOKEN);
+    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let journal = format!("{:?}", entries(&setup.path));
+    for printed in [shown, logged, journal] {
+        assert!(!printed.contains("sentinel"), "{printed}");
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_whose_accounts_match_closed_ones_waits_for_the_owner_s_answers() {
+    let setup = setup();
+    add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "0000");
+    let fake = serve(vec![connected(), exchanged(), accounts()]).await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(LATER).await;
+    watcher.resume().await;
+    setup.until(&[("answering", true)]).await;
+    watcher.stop().await;
+    assert!(batches(&setup.path).is_empty());
+    assert_eq!(
+        paths(fake),
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/accounts/get"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_starts_again_resumes_an_answering_sign_in_and_finishes_it() {
+    let setup = setup();
+    let session = setup.stored(LATER).await;
+    let held = storage::HeldConnection {
+        access_token: Secret::new(ACCESS_TOKEN.to_owned()),
+        provider_item: "item-placeholder-1".to_owned(),
+    };
+    assert!(
+        setup
+            .database
+            .sign_in_answered(session.id, held)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let fake = serve(vec![Reply::status(500, "{}"), accounts()]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake), ["/accounts/get", "/accounts/get"]);
+}
+
+#[tokio::test]
+async fn a_stored_connection_is_never_exchanged_twice_when_storing_it_fails() {
+    let setup = setup();
+    add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "0000");
+    fail_sign_in_answers(&setup.path);
+    let fake = serve(vec![connected(), exchanged(), accounts()]).await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(LATER).await;
+    watcher.resume().await;
+    // Let a few steps fail to store the exchanged connection.
+    tokio::time::sleep(EVERY * 10).await;
+    assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+    stop_failing_sign_in_answers(&setup.path);
+    setup.until(&[("answering", true)]).await;
+    watcher.stop().await;
+    assert_eq!(
+        paths(fake),
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/accounts/get"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_sign_in_whose_address_expired_ends_with_no_call_to_plaid() {
+    let setup = setup();
+    let fake = serve(vec![]).await;
+    let watcher = setup.watcher(&fake);
+    setup.stored("2020-01-01T00:00:00Z").await;
+    watcher.resume().await;
+    setup.until(&[("expired", false)]).await;
+    watcher.stop().await;
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_sign_in_the_owner_left_or_that_plaid_cannot_answer_keeps_waiting() {
+    let setup = setup();
+    let fake = serve(vec![
+        waiting(),
+        Reply::ok(fixture("link_token_get_exited.json")),
+        Reply::status(500, "{}"),
+        Reply::status(400, fixture("error_invalid_api_keys.json")),
+        connected(),
+        Reply::status(500, "{}"),
+        connected(),
+        exchanged(),
+        accounts(),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(LATER).await;
+    watcher.resume().await;
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    let called = paths(fake);
+    assert_eq!(called.len(), 9);
+    assert_eq!(
+        called[5..],
+        [
+            "/item/public_token/exchange",
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/accounts/get"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_sign_in_is_no_longer_watched() {
+    let setup = setup();
+    let fake = serve(vec![waiting()]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(LATER).await;
+    watcher.watch(session.clone());
+    setup
+        .database
+        .end_sign_in(
+            session.id,
+            storage::Ending::Cancelled,
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(EVERY * 10).await;
+    // The task ended by itself: stop has nothing to wait for.
+    tokio::time::timeout(Duration::from_secs(1), watcher.stop())
+        .await
+        .unwrap();
+    assert!(fake.requests().len() <= 1);
+    assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+}
+
+#[tokio::test]
+async fn a_watched_sign_in_with_no_plaid_keys_waits_and_stops_with_the_server() {
+    let setup = setup();
+    let watcher = SignIns::new(
+        Arc::clone(&setup.database),
+        Arc::new(Bank::default()),
+        EVERY,
+    );
+    setup.stored("2020-01-01T00:00:00Z").await;
+    watcher.resume().await;
+    tokio::time::sleep(EVERY * 5).await;
+    tokio::time::timeout(Duration::from_secs(1), watcher.stop())
+        .await
+        .unwrap();
+    assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+}
+
+#[tokio::test]
+async fn a_server_with_no_open_sign_in_watches_nothing() {
+    let setup = setup();
+    let fake = serve(vec![]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    watcher.stop().await;
+    assert!(fake.requests().is_empty());
+}

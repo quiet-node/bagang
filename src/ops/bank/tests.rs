@@ -1,0 +1,605 @@
+use super::{
+    AnswerSignInRequest, ConnectBankRequest, SignInAnswer, SignInRequest, account_name,
+    answer_sign_in, cancel_sign_in, connect_bank, sign_in,
+};
+use crate::ops::{Caller, OpError};
+use crate::plaid::Bank;
+use crate::plaid::tests::{Fake, Reply, fixture, serve};
+use crate::secret::Secret;
+use crate::sign_in::SignIns;
+use crate::storage::testing::{
+    StoredBatch, account_rows, add_closed_account, add_connection, batches, entries, sign_ins,
+};
+use crate::storage::{
+    self, AccountId, DATABASE_FILE, Database, HeldConnection, NewSignIn, Opened, SignInId,
+    SignInKind, SignInState,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The link token and the access token of these tests: every scan for a secret looks for `sentinel`.
+const LINK_TOKEN: &str = "sentinel-link-token";
+const ACCESS_TOKEN: &str = "sentinel-access-token";
+/// The address of the session the stand-in creates; it is shown to the owner, so it is no sentinel.
+const URL: &str = "https://hosted.plaid.example/link/placeholder-1";
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    database: Arc<Database>,
+    /// Watches sign-ins with no Plaid client, so no task calls the stand-in.
+    sign_ins: SignIns,
+}
+
+fn setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let database = Arc::new(database);
+    let sign_ins = SignIns::new(
+        Arc::clone(&database),
+        Arc::new(Bank::default()),
+        Duration::from_secs(60),
+    );
+    Setup {
+        _dir: dir,
+        path,
+        database,
+        sign_ins,
+    }
+}
+
+fn now() -> jiff::Timestamp {
+    jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap()
+}
+
+fn agent() -> Caller {
+    Caller::Agent(crate::ops::Agent {
+        id: storage::KeyId(1),
+        name: "agent".to_owned(),
+        kind: storage::KeyKind::Full,
+    })
+}
+
+/// The session Plaid creates, with the link token of these tests.
+fn created() -> Reply {
+    Reply::ok(fixture("link_token_create.json").replace("link-token-placeholder-1", LINK_TOKEN))
+}
+
+/// The accounts of the held connection, as Plaid reports them.
+fn accounts() -> Reply {
+    Reply::ok(fixture("accounts_get.json"))
+}
+
+fn bank_of(fake: &Fake) -> Bank {
+    Bank::new(Some(fake.client()))
+}
+
+impl Setup {
+    async fn connect(&self, bank: &Bank) -> Result<super::SignInStarted, OpError> {
+        connect_bank(
+            &self.database,
+            Caller::Owner,
+            ConnectBankRequest {},
+            bank,
+            &self.sign_ins,
+            now(),
+        )
+        .await
+    }
+
+    /// A connect sign-in that finished at Plaid, holding the connection of `accounts_get.json`.
+    async fn answering(&self) -> SignInId {
+        let new = NewSignIn {
+            kind: SignInKind::Connect,
+            link_token: Secret::new(LINK_TOKEN.to_owned()),
+            url: Secret::new(URL.to_owned()),
+            expires_at: now(),
+            now: now(),
+        };
+        let (session, _) = self.database.start_sign_in(new).await.unwrap().unwrap();
+        let held = HeldConnection {
+            access_token: Secret::new(ACCESS_TOKEN.to_owned()),
+            provider_item: "item-placeholder-1".to_owned(),
+        };
+        assert!(
+            self.database
+                .sign_in_answered(session.id, held)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        session.id
+    }
+
+    async fn view(&self, bank: &Bank, id: SignInId) -> Result<super::SignInView, OpError> {
+        sign_in(
+            &self.database,
+            Caller::Owner,
+            SignInRequest { id },
+            bank,
+            now(),
+        )
+        .await
+    }
+
+    async fn answer(
+        &self,
+        bank: &Bank,
+        id: SignInId,
+        answers: Vec<SignInAnswer>,
+    ) -> Result<storage::Connected, OpError> {
+        let request = AnswerSignInRequest { id, answers };
+        answer_sign_in(&self.database, Caller::Owner, request, bank, now()).await
+    }
+
+    async fn cancel(&self, id: SignInId) -> Result<super::SignInCancelled, OpError> {
+        cancel_sign_in(&self.database, Caller::Owner, SignInRequest { id }, now()).await
+    }
+
+    /// Everything the database holds that could carry a secret by mistake: every journal entry.
+    fn journal_text(&self) -> String {
+        format!("{:?}", entries(&self.path))
+    }
+}
+
+fn answer(provider_account: &str, same_as: Option<AccountId>) -> SignInAnswer {
+    SignInAnswer {
+        provider_account: provider_account.to_owned(),
+        same_as,
+    }
+}
+
+#[tokio::test]
+async fn connect_asks_plaid_for_730_days_of_history_on_its_hosted_page() {
+    let setup = setup();
+    let fake = serve(vec![created()]).await;
+    let bank = bank_of(&fake);
+    let started = setup.connect(&bank).await.unwrap();
+    assert_eq!(started.state, SignInState::Waiting);
+    assert_eq!(started.url.expose(), URL);
+    assert_eq!(
+        started.expires_at,
+        "2026-12-08T10:30:00Z".parse::<jiff::Timestamp>().unwrap()
+    );
+    let shown = serde_json::to_value(&started).unwrap();
+    assert_eq!(shown["url"], URL, "the owner is shown the address");
+    assert!(!shown.to_string().contains("sentinel"), "{shown}");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/link/token/create");
+    assert_eq!(requests[0].body["transactions"]["days_requested"], 730);
+    assert_eq!(
+        requests[0].body["products"],
+        serde_json::json!(["transactions"])
+    );
+    assert!(requests[0].body["hosted_link"].is_object());
+    assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+    assert!(batches(&setup.path).is_empty(), "a sign-in writes no batch");
+    setup.sign_ins.stop().await;
+}
+
+#[tokio::test]
+async fn connect_run_again_resumes_the_open_sign_in_with_no_call_to_plaid() {
+    let setup = setup();
+    let fake = serve(vec![created()]).await;
+    let bank = bank_of(&fake);
+    let first = setup.connect(&bank).await.unwrap();
+    let again = setup.connect(&bank).await.unwrap();
+    assert_eq!(again, first);
+    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(sign_ins(&setup.path).len(), 1);
+    setup.sign_ins.stop().await;
+}
+
+#[tokio::test]
+async fn connect_without_plaid_keys_is_refused_and_stores_nothing() {
+    let setup = setup();
+    let error = setup.connect(&Bank::default()).await.unwrap_err();
+    assert!(matches!(error, OpError::PlaidKeysMissing), "{error}");
+    assert!(sign_ins(&setup.path).is_empty());
+}
+
+#[tokio::test]
+async fn connect_while_a_repair_is_open_is_refused() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", "sentinel-old-token");
+    let new = NewSignIn {
+        kind: SignInKind::Repair(connection),
+        link_token: Secret::new(LINK_TOKEN.to_owned()),
+        url: Secret::new(URL.to_owned()),
+        expires_at: now(),
+        now: now(),
+    };
+    let (repair, _) = setup.database.start_sign_in(new).await.unwrap().unwrap();
+    let fake = serve(vec![]).await;
+    let error = setup.connect(&bank_of(&fake)).await.unwrap_err();
+    assert!(
+        matches!(error, OpError::SignInWaiting { id } if id == repair.id),
+        "{error}"
+    );
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn connect_when_plaid_cannot_be_reached_stores_nothing() {
+    let setup = setup();
+    for reply in [
+        None,
+        Some(Reply::status(500, "{}")),
+        Some(Reply::ok("not json")),
+    ] {
+        let fake = match reply {
+            None => Fake::unreachable().await,
+            Some(reply) => serve(vec![reply]).await,
+        };
+        let error = setup.connect(&bank_of(&fake)).await.unwrap_err();
+        assert!(matches!(error, OpError::PlaidUnreachable), "{error}");
+    }
+    let fake = serve(vec![Reply::status(
+        400,
+        fixture("error_invalid_api_keys.json"),
+    )])
+    .await;
+    let error = setup.connect(&bank_of(&fake)).await.unwrap_err();
+    assert_eq!(error.code(), "internal");
+    assert!(sign_ins(&setup.path).is_empty());
+}
+
+#[tokio::test]
+async fn an_answering_sign_in_asks_about_each_new_account_with_its_closed_matches() {
+    let setup = setup();
+    let closed = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "0000");
+    add_closed_account(&setup.path, "Other bank", "Other Bank", "0000");
+    let id = setup.answering().await;
+    let fake = serve(vec![accounts()]).await;
+    let view = setup.view(&bank_of(&fake), id).await.unwrap();
+    assert_eq!(view.state, SignInState::Answering);
+    let asked: Vec<(&str, &str, Option<&str>, Vec<AccountId>)> = view
+        .questions
+        .iter()
+        .map(|question| {
+            (
+                question.provider_account.as_str(),
+                question.name.as_str(),
+                question.last_four.as_deref(),
+                question.matches.iter().map(|account| account.id).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("account-checking-1", "Checking", Some("0000"), vec![closed]),
+            ("account-card-1", "Credit Card", None, vec![]),
+        ]
+    );
+    let requests = fake.requests();
+    assert_eq!(requests[0].path, "/accounts/get");
+    assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
+    let shown = serde_json::to_string(&view).unwrap();
+    assert!(!shown.contains("sentinel"), "{shown}");
+}
+
+#[tokio::test]
+async fn yes_reopens_the_closed_account_and_joins_it_to_the_new_connection() {
+    let setup = setup();
+    let closed = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "0000");
+    let id = setup.answering().await;
+    let fake = serve(vec![accounts()]).await;
+    let connected = setup
+        .answer(
+            &bank_of(&fake),
+            id,
+            vec![answer("account-checking-1", Some(closed))],
+        )
+        .await
+        .unwrap();
+    assert_eq!(connected.accounts[0], closed);
+    let connection = Some(connected.connection.0);
+    let s = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        account_rows(&setup.path),
+        [
+            (
+                "Old checking".to_owned(),
+                s("Placeholder Bank"),
+                s("0000"),
+                false,
+                connection,
+                s("account-checking-1")
+            ),
+            (
+                "Credit Card".to_owned(),
+                s("Placeholder Bank"),
+                None,
+                false,
+                connection,
+                s("account-card-1")
+            ),
+        ]
+    );
+    assert_eq!(
+        batches(&setup.path),
+        [StoredBatch {
+            actor: "owner".to_owned(),
+            operation: "connect_bank".to_owned()
+        }]
+    );
+    assert_eq!(sign_ins(&setup.path), [("finished".to_owned(), false)]);
+    let journal = setup.journal_text();
+    assert!(!journal.contains("sentinel"), "{journal}");
+}
+
+#[tokio::test]
+async fn no_creates_a_new_account_and_leaves_the_closed_one_closed() {
+    let setup = setup();
+    let closed = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "0000");
+    let id = setup.answering().await;
+    let fake = serve(vec![accounts()]).await;
+    let connected = setup
+        .answer(
+            &bank_of(&fake),
+            id,
+            vec![answer("account-checking-1", None)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(connected.accounts.len(), 2);
+    assert!(!connected.accounts.contains(&closed));
+    let rows = account_rows(&setup.path);
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].3, "the closed account stays closed");
+    assert_eq!(rows[0].4, None);
+    assert_eq!(rows[1].0, "Checking");
+    assert_eq!(rows[1].4, Some(connected.connection.0));
+    assert_eq!(batches(&setup.path).len(), 1);
+}
+
+#[tokio::test]
+async fn answers_that_do_not_fit_the_questions_are_refused_and_nothing_is_saved() {
+    let setup = setup();
+    let closed = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "0000");
+    let other = add_closed_account(&setup.path, "Other", "Other Bank", "0000");
+    let id = setup.answering().await;
+    let refused = [
+        vec![],
+        vec![answer("account-checking-1", Some(other))],
+        vec![answer("account-card-1", Some(closed))],
+        vec![
+            answer("account-checking-1", None),
+            answer("account-checking-1", None),
+        ],
+        vec![
+            answer("account-checking-1", None),
+            answer("account-unknown", None),
+        ],
+    ];
+    let fake = serve(refused.iter().map(|_| accounts()).collect()).await;
+    let bank = bank_of(&fake);
+    for answers in refused {
+        let label = format!("{answers:?}");
+        let error = setup.answer(&bank, id, answers).await.unwrap_err();
+        assert!(matches!(error, OpError::SignInAnswersInvalid), "{label}");
+    }
+    assert!(batches(&setup.path).is_empty());
+    assert_eq!(sign_ins(&setup.path), [("answering".to_owned(), true)]);
+}
+
+#[tokio::test]
+async fn a_second_answer_changes_nothing_and_says_the_sign_in_finished() {
+    let setup = setup();
+    let id = setup.answering().await;
+    let fake = serve(vec![accounts()]).await;
+    let bank = bank_of(&fake);
+    setup.answer(&bank, id, vec![]).await.unwrap();
+    let error = setup.answer(&bank, id, vec![]).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            OpError::SignInNotWaiting {
+                state: SignInState::Finished,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert_eq!(batches(&setup.path).len(), 1);
+    let view = setup.view(&bank, id).await.unwrap();
+    assert_eq!(view.state, SignInState::Finished);
+    assert!(view.connection.is_some());
+    assert!(view.questions.is_empty());
+}
+
+#[tokio::test]
+async fn a_connection_plaid_no_longer_knows_ends_the_sign_in_and_drops_its_token() {
+    for answering in [false, true] {
+        let setup = setup();
+        let id = setup.answering().await;
+        let fake = serve(vec![Reply::status(
+            400,
+            fixture("error_item_not_found.json"),
+        )])
+        .await;
+        let bank = bank_of(&fake);
+        if answering {
+            let error = setup.answer(&bank, id, vec![]).await.unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    OpError::SignInNotWaiting {
+                        state: SignInState::Expired,
+                        ..
+                    }
+                ),
+                "{error}"
+            );
+        } else {
+            let view = setup.view(&bank, id).await.unwrap();
+            assert_eq!(view.state, SignInState::Expired);
+            assert!(view.questions.is_empty());
+        }
+        assert_eq!(sign_ins(&setup.path), [("expired".to_owned(), false)]);
+        assert!(batches(&setup.path).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn questions_need_the_plaid_keys_and_plaid() {
+    let setup = setup();
+    let id = setup.answering().await;
+    let error = setup.view(&Bank::default(), id).await.unwrap_err();
+    assert!(matches!(error, OpError::PlaidKeysMissing), "{error}");
+    let fake = Fake::unreachable().await;
+    let error = setup.view(&bank_of(&fake), id).await.unwrap_err();
+    assert!(matches!(error, OpError::PlaidUnreachable), "{error}");
+    let mut other: serde_json::Value = serde_json::from_str(&fixture("accounts_get.json")).unwrap();
+    other["item"]["item_id"] = "item-other".into();
+    let fake = serve(vec![Reply::ok(other.to_string())]).await;
+    let error = setup.view(&bank_of(&fake), id).await.unwrap_err();
+    assert_eq!(error.code(), "internal");
+    assert_eq!(sign_ins(&setup.path), [("answering".to_owned(), true)]);
+}
+
+#[tokio::test]
+async fn a_sign_in_that_does_not_exist_is_not_found() {
+    let setup = setup();
+    let fake = serve(vec![]).await;
+    let bank = bank_of(&fake);
+    let missing = SignInId(42);
+    for error in [
+        setup.view(&bank, missing).await.unwrap_err(),
+        setup.answer(&bank, missing, vec![]).await.unwrap_err(),
+        setup.cancel(missing).await.unwrap_err(),
+    ] {
+        assert!(matches!(error, OpError::SignInNotFound), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_sign_in_is_cancelled_once_and_an_answering_one_is_answered_instead() {
+    let setup = setup();
+    let fake = serve(vec![created()]).await;
+    let started = setup.connect(&bank_of(&fake)).await.unwrap();
+    for _ in 0..2 {
+        let cancelled = setup.cancel(started.id).await.unwrap();
+        assert_eq!(cancelled.state, SignInState::Cancelled);
+    }
+    assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+    let fake = serve(vec![]).await;
+    let error = setup
+        .answer(&bank_of(&fake), started.id, vec![])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            OpError::SignInNotWaiting {
+                state: SignInState::Cancelled,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    let id = setup.answering().await;
+    let error = setup.cancel(id).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            OpError::SignInNotWaiting {
+                state: SignInState::Answering,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert_eq!(sign_ins(&setup.path)[1], ("answering".to_owned(), true));
+    setup.sign_ins.stop().await;
+}
+
+#[tokio::test]
+async fn agents_may_run_none_of_the_connect_commands() {
+    let setup = setup();
+    let fake = serve(vec![]).await;
+    let bank = bank_of(&fake);
+    let id = SignInId(1);
+    let errors = [
+        connect_bank(
+            &setup.database,
+            agent(),
+            ConnectBankRequest {},
+            &bank,
+            &setup.sign_ins,
+            now(),
+        )
+        .await
+        .map(drop),
+        sign_in(&setup.database, agent(), SignInRequest { id }, &bank, now())
+            .await
+            .map(drop),
+        answer_sign_in(
+            &setup.database,
+            agent(),
+            AnswerSignInRequest {
+                id,
+                answers: vec![],
+            },
+            &bank,
+            now(),
+        )
+        .await
+        .map(drop),
+        cancel_sign_in(&setup.database, agent(), SignInRequest { id }, now())
+            .await
+            .map(drop),
+    ];
+    for error in errors {
+        assert!(matches!(error, Err(OpError::NotAllowed)), "{error:?}");
+    }
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn an_account_name_from_plaid_is_cleaned_and_cut_like_an_owner_s() {
+    assert_eq!(account_name("Checking"), "Checking");
+    assert_eq!(
+        account_name("  Plaid\u{200b} Saving\u{7}s \n"),
+        "Plaid Savings"
+    );
+    let long = "A".repeat(39) + " BCD";
+    assert_eq!(account_name(&long), "A".repeat(39));
+    assert_eq!(account_name(&"é".repeat(50)).chars().count(), 40);
+    for empty in ["", "   ", "\u{200b}\u{7}"] {
+        assert_eq!(account_name(empty), "Bank account");
+    }
+}
+
+#[test]
+fn the_requests_refuse_unknown_fields() {
+    for (body, valid) in [(r#"{}"#, true), (r#"{"x": 1}"#, false)] {
+        assert_eq!(
+            serde_json::from_str::<ConnectBankRequest>(body).is_ok(),
+            valid,
+            "{body}"
+        );
+    }
+    assert!(serde_json::from_str::<SignInRequest>(r#"{"id": 1}"#).is_ok());
+    assert!(serde_json::from_str::<SignInRequest>(r#"{"id": 1, "x": 1}"#).is_err());
+    let answered: AnswerSignInRequest = serde_json::from_str(
+        r#"{"id": 1, "answers": [{"provider_account": "a"}, {"provider_account": "b", "same_as": 3}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        answered.answers,
+        [answer("a", None), answer("b", Some(AccountId(3)))]
+    );
+    assert!(
+        serde_json::from_str::<AnswerSignInRequest>(
+            r#"{"id": 1, "answers": [{"provider_account": "a", "x": 1}]}"#
+        )
+        .is_err()
+    );
+}

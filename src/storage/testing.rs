@@ -188,6 +188,89 @@ pub(crate) fn add_account(
     super::AccountId(conn.last_insert_rowid())
 }
 
+/// Adds a closed account named `name` of `institution` ending in `last_four`, with no connection, as a removed connection or an owner's close leaves one.
+pub(crate) fn add_closed_account(
+    path: &Path,
+    name: &str,
+    institution: &str,
+    last_four: &str,
+) -> super::AccountId {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO accounts (name, institution, last_four, closed) VALUES (?1, ?2, ?3, 1)",
+        rusqlite::params![name, institution, last_four],
+    )
+    .unwrap();
+    super::AccountId(conn.last_insert_rowid())
+}
+
+/// Every sign-in session's state, and whether it holds an access token, in the order made.
+pub(crate) fn sign_ins(path: &Path) -> Vec<(String, bool)> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT state, access_token IS NOT NULL FROM sign_in_sessions ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// An account's name, institution, last four digits, whether it is closed, and its connection and provider identifier.
+pub(crate) type AccountRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<i64>,
+    Option<String>,
+);
+
+/// Every account's row, in the order made.
+pub(crate) fn account_rows(path: &Path) -> Vec<AccountRow> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT name, institution, last_four, closed, provider_connection_id, provider_account FROM accounts ORDER BY id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Makes every later attempt to hold a sign-in's connection fail, as a write that fails would.
+pub(crate) fn fail_sign_in_answers(path: &Path) {
+    Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER test_fail_answer BEFORE UPDATE OF state ON sign_in_sessions
+             WHEN NEW.state = 'answering'
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+}
+
+/// Removes the failure [`fail_sign_in_answers`] made.
+pub(crate) fn stop_failing_sign_in_answers(path: &Path) {
+    Connection::open(path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER test_fail_answer")
+        .unwrap();
+}
+
 /// Adds a spending category and returns its identifier.
 pub(crate) fn add_spending_category(path: &Path, name: &str) -> i64 {
     add_category(path, name, "spending");

@@ -67,3 +67,55 @@ fn the_http_port_does_not_offer_the_plaid_keys_command() {
     }
     assert!(!folders.data.join("plaid-keys.json").exists());
 }
+
+#[test]
+fn the_http_port_does_not_offer_the_connect_commands() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let key = create_key(&folders, "claude", "full");
+    let headers = format!(
+        "Host: {}\r\nAuthorization: Bearer {key}\r\n",
+        server.address
+    );
+    for command in [
+        "connect_bank",
+        "sign_in",
+        "answer_sign_in",
+        "cancel_sign_in",
+    ] {
+        for path in [format!("/op/{command}"), format!("/owner/{command}")] {
+            let response = http(&server.address, &post(&path, &headers));
+            assert_eq!(response.status, 404, "{path}: {response:?}");
+        }
+    }
+}
+
+#[test]
+fn connect_with_no_plaid_keys_asks_for_them_first() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    let mut child = folders
+        .command(&["bank", "connect"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = stderr(&output);
+    assert!(error.contains("Enter the two Plaid keys"), "{error}");
+    assert!(error.contains("nothing was stored"), "{error}");
+    assert!(!folders.data.join("plaid-keys.json").exists());
+}
+
+#[test]
+fn cancelling_a_sign_in_that_does_not_exist_is_refused_with_its_code() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    let output = folders.command(&["bank", "cancel", "5"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(answer["error"]["code"], "sign_in_not_found");
+}

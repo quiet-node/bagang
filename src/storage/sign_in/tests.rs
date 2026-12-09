@@ -12,6 +12,9 @@ use jiff::Timestamp;
 use rusqlite::Connection;
 use std::path::PathBuf;
 
+/// A journaled field change: the record, the field, and the old and new values.
+type FieldChange = (i64, Option<String>, Option<String>, Option<String>);
+
 const ACCESS_TOKEN: &str = "sentinel-access-token";
 const LINK_TOKEN: &str = "sentinel-link-token";
 const URL: &str = "https://hosted.plaid.example/link/sentinel-url";
@@ -453,8 +456,7 @@ fn a_closed_account_the_owner_names_is_reopened_and_joined_to_the_new_connection
             Some("account-checking-1".to_owned())
         )
     );
-    let changes: Vec<(i64, Option<String>, Option<String>, Option<String>)> = entries(&setup.path)
-        [before + 1..]
+    let changes: Vec<FieldChange> = entries(&setup.path)[before + 1..]
         .iter()
         .map(|entry| {
             (

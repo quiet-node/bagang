@@ -13,6 +13,7 @@ mod scheduler;
 pub mod secret;
 mod server;
 mod settings;
+mod sign_in;
 mod storage;
 mod sync;
 

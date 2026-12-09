@@ -9,6 +9,7 @@ use crate::ops::{OpError, VERSION};
 use crate::plaid::{Bank, PlaidClient};
 use crate::scheduler;
 use crate::settings::Settings;
+use crate::sign_in::{self, SignIns};
 use crate::storage::{self, BackupError, Database, Opened, SafetyBackup, Schema, StorageError};
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
@@ -77,6 +78,8 @@ pub(crate) struct Server {
     upgrade: Option<SafetyBackup>,
     /// The client of the stored Plaid keys, if any.
     bank: Arc<Bank>,
+    /// The tasks that watch the open bank sign-ins.
+    sign_ins: Arc<SignIns>,
     database: Arc<Database>,
 }
 
@@ -147,6 +150,12 @@ impl Server {
                 Database::waiting_for_restore(&file, newer)
             }
         };
+        let (bank, database) = (Arc::new(bank), Arc::new(database));
+        let sign_ins = Arc::new(SignIns::new(
+            Arc::clone(&database),
+            Arc::clone(&bank),
+            sign_in::EVERY,
+        ));
         Ok(Self {
             http,
             owner,
@@ -155,8 +164,9 @@ impl Server {
             data_dir: settings.data_dir.clone(),
             backups: settings.backups_dir.clone(),
             upgrade,
-            bank: Arc::new(bank),
-            database: Arc::new(database),
+            bank,
+            sign_ins,
+            database,
         })
     }
 
@@ -170,7 +180,7 @@ impl Server {
         &self.socket.0
     }
 
-    /// Serves both listeners and runs the scheduler until `stop` completes, then lets open requests finish for at most [`STOP_GRACE`], waits for the scheduler to finish the job it is running, and returns.
+    /// Serves both listeners, runs the scheduler, and watches the open bank sign-in until `stop` completes, then lets open requests finish for at most [`STOP_GRACE`], waits for the scheduler to finish the job it is running and for each sign-in task to finish its step, and returns.
     ///
     /// The limit keeps a deliberate stop from waiting on a client that never finishes its request. A change already handed to the database still runs to the end on the writer thread (ADR-0011 decision 4).
     pub(crate) async fn run(
@@ -195,11 +205,13 @@ impl Server {
             scheduler::CHECK,
             wait(stopped.clone()),
         ));
+        self.sign_ins.resume().await;
         let facts = owner::Facts {
             data_dir: self.data_dir.clone(),
             backups: self.backups.clone(),
             upgrade: self.upgrade.clone(),
             bank: Arc::clone(&self.bank),
+            sign_ins: Arc::clone(&self.sign_ins),
         };
         let owner = axum::serve(self.owner, owner::router(Arc::clone(&self.database), facts))
             .with_graceful_shutdown(wait(stopped))
@@ -227,6 +239,8 @@ impl Server {
         if let Err(error) = scheduler.await {
             tracing::error!(reason = %error, "the scheduler ended abnormally");
         }
+        // A sign-in task finishes its step, so an exchanged connection is stored before the database closes.
+        self.sign_ins.stop().await;
         result
     }
 }

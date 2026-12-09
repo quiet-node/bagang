@@ -596,19 +596,6 @@ async fn answered(database: &Database, id: crate::storage::SignInId) {
     assert!(database.sign_in_answered(id, held).await.unwrap().unwrap());
 }
 
-/// Each sign-in session's state, and whether it holds an access token, in the database at `path`.
-fn sessions(path: &Path) -> Vec<(String, bool)> {
-    let conn = Connection::open(path).unwrap();
-    let mut statement = conn
-        .prepare("SELECT state, access_token IS NOT NULL FROM sign_in_sessions ORDER BY id")
-        .unwrap();
-    statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
-}
-
 #[tokio::test]
 async fn a_restore_is_refused_while_a_sign_in_waits_or_is_answered_and_the_database_serves_on() {
     for answering in [false, true] {
@@ -635,7 +622,7 @@ async fn a_restore_is_refused_while_a_sign_in_waits_or_is_answered_and_the_datab
             if answering { "answering" } else { "waiting" }.to_owned(),
             answering,
         )];
-        assert_eq!(sessions(&setup.file()), expected);
+        assert_eq!(testing::sign_ins(&setup.file()), expected);
     }
 }
 
@@ -675,7 +662,10 @@ async fn a_sign_in_open_in_the_backup_is_cancelled_in_the_restored_database() {
             .unwrap()
             .unwrap();
         setup.restore(&backup).await.unwrap();
-        assert_eq!(sessions(&setup.file()), [("cancelled".to_owned(), false)]);
+        assert_eq!(
+            testing::sign_ins(&setup.file()),
+            [("cancelled".to_owned(), false)]
+        );
         let open = setup
             .database
             .read(|reader| reader.open_sign_in())

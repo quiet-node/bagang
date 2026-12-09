@@ -602,7 +602,53 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("close_account", [false, false, false, true]),
     ("set_plaid_keys", [false, false, false, true]),
     ("import_ofx", [false, false, false, true]),
+    ("connect_bank", [false, false, false, true]),
+    ("sign_in", [false, false, false, true]),
+    ("answer_sign_in", [false, false, false, true]),
+    ("cancel_sign_in", [false, false, false, true]),
 ];
+
+/// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
+async fn open_sign_in(database: &Database, answering: bool) -> SignInId {
+    let new = storage::NewSignIn {
+        kind: storage::SignInKind::Connect,
+        link_token: crate::secret::Secret::new("sentinel-link-token".to_owned()),
+        url: crate::secret::Secret::new("https://hosted.plaid.example/link/1".to_owned()),
+        expires_at: now(),
+        now: now(),
+    };
+    let (session, _) = database.start_sign_in(new).await.unwrap().unwrap();
+    if answering {
+        let held = storage::HeldConnection {
+            access_token: crate::secret::Secret::new("sentinel-access-token".to_owned()),
+            provider_item: "item-placeholder-1".to_owned(),
+        };
+        assert!(
+            database
+                .sign_in_answered(session.id, held)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+    session.id
+}
+
+/// Ends the open sign-in, if any, so the next row can open one.
+async fn end_open_sign_in(database: &Database) {
+    if let Some(open) = database
+        .read(|reader| reader.open_sign_in())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        database
+            .end_sign_in(open.id, storage::Ending::Expired, now())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
 
 /// Runs the operation named `name` as `caller` with a valid request.
 async fn run(
@@ -736,6 +782,77 @@ async fn run(
                 account: account.id,
             };
             import_ofx(database, caller, request, now).await.map(drop)
+        }
+        "connect_bank" => {
+            let fake = crate::plaid::tests::serve(vec![crate::plaid::tests::Reply::ok(
+                crate::plaid::tests::fixture("link_token_create.json"),
+            )])
+            .await;
+            let bank = crate::plaid::Bank::new(Some(fake.client()));
+            let watcher = crate::sign_in::SignIns::new(
+                Arc::clone(database),
+                Arc::new(crate::plaid::Bank::default()),
+                std::time::Duration::from_secs(60),
+            );
+            let result = super::connect_bank(
+                database,
+                caller,
+                super::ConnectBankRequest {},
+                &bank,
+                &watcher,
+                now,
+            )
+            .await
+            .map(drop);
+            watcher.stop().await;
+            end_open_sign_in(database).await;
+            result
+        }
+        "sign_in" => {
+            let id = open_sign_in(database, false).await;
+            let request = super::SignInRequest { id };
+            let result = super::sign_in(
+                database,
+                caller,
+                request,
+                &crate::plaid::Bank::default(),
+                now,
+            )
+            .await
+            .map(drop);
+            end_open_sign_in(database).await;
+            result
+        }
+        "answer_sign_in" => {
+            let id = open_sign_in(database, true).await;
+            let fake = crate::plaid::tests::serve(vec![crate::plaid::tests::Reply::ok(
+                crate::plaid::tests::fixture("accounts_get.json"),
+            )])
+            .await;
+            let request = super::AnswerSignInRequest {
+                id,
+                answers: vec![],
+            };
+            let result = super::answer_sign_in(
+                database,
+                caller,
+                request,
+                &crate::plaid::Bank::new(Some(fake.client())),
+                now,
+            )
+            .await
+            .map(drop);
+            end_open_sign_in(database).await;
+            result
+        }
+        "cancel_sign_in" => {
+            let id = open_sign_in(database, false).await;
+            let request = super::SignInRequest { id };
+            let result = super::cancel_sign_in(database, caller, request, now)
+                .await
+                .map(drop);
+            end_open_sign_in(database).await;
+            result
         }
         _ => panic!("the authorization table has a row for {name} but no call"),
     }

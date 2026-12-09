@@ -2,6 +2,7 @@
 
 mod accounts;
 mod backup;
+mod bank;
 mod categories;
 mod categories_and_rules;
 mod history;
@@ -15,6 +16,10 @@ pub(crate) use accounts::{
     list_accounts,
 };
 pub(crate) use backup::{BackupRequest, backup};
+pub(crate) use bank::{
+    AnswerSignInRequest, ConnectBankRequest, Settled, SignInAnswer, SignInRequest, answer_sign_in,
+    cancel_sign_in, connect_bank, settle, sign_in,
+};
 pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
 pub(crate) use history::{HistoryRequest, history};

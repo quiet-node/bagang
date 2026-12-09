@@ -86,7 +86,7 @@ pub(crate) struct NewSignIn {
 }
 
 /// The connection a connect session holds while the owner answers: its access token and Plaid's identifier for it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct HeldConnection {
     pub(crate) access_token: Secret,
     pub(crate) provider_item: String,
