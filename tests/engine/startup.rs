@@ -1,7 +1,8 @@
 //! Runs the built `bagang` program, which tests compile without the release mark: its refusals at start (ADR-0017 decisions 2 and 17, ADR-0010 decision 6), its exit codes (ADR-0015 decision 5, ADR-0025 decision 7), and `bagang status` over the owner socket.
 
 use crate::common::{
-    Folders, START, Server, VERSION, command, mode, set_mode, status, stderr, stdout,
+    Folders, START, Server, VERSION, command, mode, newest_schema_version, set_mode, status,
+    stderr, stdout,
 };
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -75,7 +76,7 @@ fn the_server_creates_the_database_for_the_owner_only_and_starts_again() {
     let header = fs::read(folders.data.join("bagang.db")).unwrap();
     assert_eq!(
         header[USER_VERSION_OFFSET..USER_VERSION_OFFSET + 4],
-        [0, 0, 0, 1]
+        newest_schema_version().to_be_bytes()
     );
 }
 
@@ -91,7 +92,11 @@ fn a_newer_database_is_left_as_it_was_and_status_names_both_versions() {
     let server = Server::start(&folders);
     let reported = status(&folders);
     assert_eq!(reported["database_newer"]["found"], 99, "{reported}");
-    assert_eq!(reported["database_newer"]["known"], 1, "{reported}");
+    assert_eq!(
+        reported["database_newer"]["known"],
+        newest_schema_version(),
+        "{reported}"
+    );
     let message = reported["database_newer"]["message"].as_str().unwrap();
     assert!(message.contains("schema version 99"), "{message}");
     assert_eq!(server.stop().code(), Some(0));

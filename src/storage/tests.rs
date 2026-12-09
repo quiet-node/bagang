@@ -128,6 +128,7 @@ fn opening_a_new_file_creates_the_current_schema() {
     assert_eq!(
         tables(&conn),
         [
+            "accounts",
             "batches",
             "category_requests",
             "journal_entries",
@@ -411,6 +412,7 @@ fn every_reference_is_a_foreign_key_and_none_cascades() {
         "category_requests.applied_batch_id -> batches.id",
         "category_requests.created_batch_id -> batches.id",
         "category_requests.key_id -> keys.id",
+        "journal_entries.account_id -> accounts.id",
         "journal_entries.batch_id -> batches.id",
         "journal_entries.category_request_id -> category_requests.id",
         "journal_entries.key_id -> keys.id",
@@ -584,6 +586,60 @@ fn a_journal_entry_names_exactly_one_record_in_its_batch_with_json_values() {
         "INSERT INTO journal_entries (batch_id, key_id, field, new_value) VALUES (1, 1, 'name', '\"a\"')",
     )
     .unwrap();
+
+    conn.execute_batch("INSERT INTO accounts (name) VALUES ('Checking')")
+        .unwrap();
+    for refused in [
+        "INSERT INTO journal_entries (batch_id, key_id, account_id, new_value) VALUES (1, 1, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, category_request_id, account_id, new_value) VALUES (1, 1, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, account_id, new_value) VALUES (1, 999, '{}')",
+    ] {
+        assert_refused(&conn, refused);
+    }
+    conn.execute_batch(
+        "INSERT INTO journal_entries (batch_id, account_id, field, old_value, new_value) VALUES (1, 1, 'closed', 'false', 'true')",
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_account_holds_a_name_and_whether_it_is_closed_and_is_never_deleted() {
+    let (_dir, conn) = fresh_schema();
+    for refused in [
+        "INSERT INTO accounts (name) VALUES (NULL)",
+        "INSERT INTO accounts (name, closed) VALUES ('Checking', 2)",
+        "INSERT INTO accounts (name, closed) VALUES ('Checking', NULL)",
+    ] {
+        assert_refused(&conn, refused);
+    }
+    conn.execute_batch(
+        "INSERT INTO accounts (name) VALUES ('Savings');
+         INSERT INTO accounts (name, institution, last_four) VALUES ('Card', 'First Bank', '0042');
+         UPDATE accounts SET closed = 1 WHERE id = 2;",
+    )
+    .unwrap();
+    let accounts: Vec<(String, Option<String>, Option<String>, i64)> = conn
+        .prepare("SELECT name, institution, last_four, closed FROM accounts ORDER BY id")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        accounts,
+        [
+            ("Savings".to_owned(), None, None, 0),
+            (
+                "Card".to_owned(),
+                Some("First Bank".to_owned()),
+                Some("0042".to_owned()),
+                1
+            ),
+        ]
+    );
+    assert_refused(&conn, "DELETE FROM accounts");
 }
 
 #[test]

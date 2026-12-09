@@ -1,10 +1,10 @@
 use super::{RestoreError, replace};
-use crate::storage::backup::{Kind, back_up};
+use crate::storage::backup::{Kind, back_up, before_upgrade};
 use crate::storage::keys::Key;
 use crate::storage::testing;
 use crate::storage::{
     Actor, DATABASE_FILE, Database, KeyId, KeyKind, Mode, NewBatch, NewerDatabase, Opened,
-    Operation, SCHEMA_VERSION, StorageError, open,
+    Operation, SCHEMA_VERSION, StorageError, open, open_with, upgrade,
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
@@ -495,4 +495,83 @@ async fn a_restore_that_fails_removes_no_backup_made_before_an_earlier_restore()
     drop(conn);
     setup.restore(&odd).await.unwrap_err();
     assert_eq!(names(&setup.backups()), before);
+}
+
+/// A downgrade (ADR-0017 decision 11). This engine backs up the stored database of `v0.0.1` and upgrades it, and a change is saved after the upgrade. An engine that knows only the schema of `v0.0.1` refuses the upgraded database with both versions, restores the backup made before the upgrade, and finds every change written under `v0.0.1`.
+#[tokio::test]
+async fn a_downgrade_restores_the_backup_made_before_the_upgrade_with_every_change_of_the_older_release()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    // Read from a copy, so the stored database is never opened for writing.
+    let stored = dir.path().join("v0.0.1.sqlite3");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/upgrades/v0.0.1.sqlite3"),
+        &stored,
+    )
+    .unwrap();
+    let older_steps = &upgrade::STEPS[..1];
+    let older = upgrade::newest(older_steps);
+    assert_eq!(testing::user_version(&stored), older);
+    assert!(older < SCHEMA_VERSION);
+
+    let file = dir.path().join(DATABASE_FILE);
+    let backups = dir.path().join("backups");
+    fs::copy(&stored, &file).unwrap();
+    let before =
+        before_upgrade(&file, &backups, dir.path(), (older, SCHEMA_VERSION), at(0)).unwrap();
+    let Opened::Ready(upgraded) = open(&file).unwrap() else {
+        panic!("this engine knows the stored database");
+    };
+    create_key(&upgraded, "after-upgrade", 9).await.unwrap();
+    drop(upgraded);
+    assert_eq!(testing::user_version(&file), SCHEMA_VERSION);
+
+    let upgraded_bytes = fs::read(&file).unwrap();
+    let Opened::Newer(newer) = open_with(&file, older_steps).unwrap() else {
+        panic!("the older engine opened the upgraded database");
+    };
+    assert_eq!(
+        newer,
+        NewerDatabase {
+            found: SCHEMA_VERSION,
+            known: older
+        }
+    );
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        upgraded_bytes,
+        "the older engine changed the upgraded database"
+    );
+
+    let database = Arc::new(Database::waiting(&file, newer, older_steps));
+    database
+        .restore(&before.file, &backups, at(60))
+        .await
+        .unwrap();
+    assert_eq!(database.newer(), None);
+    let restored: Vec<(String, bool)> = keys(&database)
+        .await
+        .into_iter()
+        .map(|key| (key.name, key.removed_at.is_some()))
+        .collect();
+    assert_eq!(
+        restored,
+        [
+            ("sorter-agent".to_owned(), false),
+            ("reader-agent".to_owned(), true),
+            ("full-agent".to_owned(), false),
+            ("category-agent".to_owned(), false),
+            ("after-upgrade".to_owned(), true),
+        ]
+    );
+    drop(database);
+    assert_eq!(testing::user_version(&file), older);
+    assert_eq!(
+        testing::category_requests(&file),
+        testing::category_requests(&stored)
+    );
+    let entries = testing::entry_values(&file);
+    let written = testing::entry_values(&stored);
+    assert_eq!(written.len(), 7);
+    assert_eq!(entries[..written.len()], written[..]);
 }

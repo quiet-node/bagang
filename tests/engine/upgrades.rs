@@ -1,6 +1,8 @@
 //! Upgrades the stored database of every released version to the current schema (ADR-0026 decision 7, ADR-0017). Each stored database is copied to a temporary data folder, and the copy is upgraded.
 
-use crate::common::{Folders, Server, create_key, point_at, set_mode, status, stdout};
+use crate::common::{
+    Folders, Server, create_key, newest_schema_version, point_at, set_mode, status, stdout,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,23 +17,6 @@ fn stored_databases() -> Vec<PathBuf> {
         .collect();
     files.sort();
     files
-}
-
-/// The newest schema version: the upgrade steps are `src/storage/upgrade/1.sql` to `<n>.sql`, with no gap.
-fn newest_schema_version() -> u32 {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/storage/upgrade");
-    let steps = fs::read_dir(folder)
-        .unwrap()
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|ext| ext == "sql")
-        })
-        .count();
-    u32::try_from(steps).unwrap()
 }
 
 /// The schema version, which the engine keeps in SQLite's user version: bytes 60 to 63 of the database header, big-endian. Read after the engine has stopped, when the file holds every change.
@@ -77,6 +62,24 @@ fn the_stored_database_of_every_release_upgrades_to_the_current_schema() {
             "{}: {engine}",
             original.display()
         );
+        if stored_version < newest_schema_version() {
+            // Named with both versions and the time, and checked before the upgrade ran.
+            let backup = Path::new(
+                engine["backups"]["before_upgrade"]["file"]
+                    .as_str()
+                    .unwrap(),
+            );
+            let name = backup.file_name().unwrap().to_str().unwrap();
+            assert!(
+                name.starts_with("bagang-before-upgrade-")
+                    && name.ends_with(&format!(
+                        "-v{stored_version}-to-v{}.db",
+                        newest_schema_version()
+                    )),
+                "{name}"
+            );
+            assert_eq!(user_version(backup), stored_version, "{name}");
+        }
         let keys = printed(&folders.run(&["key", "list"]));
         let names: Vec<(&str, &str, bool)> = keys["data"]["keys"]
             .as_array()
