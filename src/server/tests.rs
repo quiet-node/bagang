@@ -4,7 +4,7 @@ use super::{
 };
 use crate::ops::OpError;
 use crate::settings::Settings;
-use crate::storage::DATABASE_FILE;
+use crate::storage::{CategoryId, DATABASE_FILE, RuleId, TransactionId};
 use axum::http::StatusCode;
 use std::path::Path;
 
@@ -190,6 +190,42 @@ async fn each_code_has_its_status() {
         (
             OpError::DatabaseNewer { found: 2, known: 1 },
             StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (OpError::TooManyTransactions, StatusCode::BAD_REQUEST),
+        (
+            OpError::TransactionNotInQueue {
+                transaction: TransactionId(4),
+            },
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            OpError::TransactionNotFound {
+                transaction: TransactionId(4),
+            },
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            OpError::CategoryNotFound {
+                category: CategoryId(9),
+            },
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            OpError::TransferNeedsFullKey {
+                category: CategoryId(20),
+            },
+            StatusCode::FORBIDDEN,
+        ),
+        (OpError::RuleTextTooShort, StatusCode::BAD_REQUEST),
+        (
+            OpError::RuleTextDoesNotMatch {
+                transaction: TransactionId(4),
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            OpError::RuleExists { rule: RuleId(2) },
+            StatusCode::CONFLICT,
         ),
     ];
     for (error, expected) in cases {
