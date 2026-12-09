@@ -72,14 +72,14 @@ pub(crate) enum CsvError {
     #[error("the stated currency is not USD")]
     CurrencyNotUsd,
     /// One or more rows cannot be read, so the whole file is refused (ADR-0024 decision 6). The rows are in file order.
-    #[error("{} rows of the file cannot be read", .0.len())]
+    #[error("rows of the file cannot be read: {}", .0.len())]
     UnreadableRows(Vec<Unreadable>),
 }
 
 /// A row that cannot be read: its number and the first problem found in it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Unreadable {
-    /// The line of the file on which the row starts, counted from 1; the header is line 1.
+    /// The line of the file on which the row starts, counted from 1. A header problem names the header's line, or line 1 when there is no header.
     pub(crate) row: u64,
     pub(crate) problem: Problem,
 }
@@ -89,6 +89,8 @@ pub(crate) struct Unreadable {
 pub(crate) enum Problem {
     /// The file has no header line.
     NoHeader,
+    /// The reader could not split the row into fields.
+    NotCsv,
     /// The header has no column with a name the command states.
     ColumnMissing,
     /// The header has more than one column with a name the command states.
@@ -114,6 +116,7 @@ impl Problem {
     pub(crate) fn reason(&self) -> &'static str {
         match self {
             Self::NoHeader => "the file has no header line",
+            Self::NotCsv => "the row cannot be split into fields",
             Self::ColumnMissing => "the header has no column with a name the command states",
             Self::ColumnRepeated => "the header names a column the command states more than once",
             Self::FieldCount => "the row has a different number of fields from the header",
@@ -137,9 +140,239 @@ impl Problem {
 }
 
 /// Reads a CSV file by its stated layout. Either every row is read, or the file is refused.
+///
+/// The currency is checked first. The first line that is not blank is the header, and each stated column is found by its exact name there. Every other line that is not blank is a row with as many fields as the header. Fields follow RFC 4180 quoting, and a UTF-8 byte order mark before the header is skipped.
 pub(crate) fn parse(bytes: &[u8], layout: &Layout) -> Result<Vec<Row>, CsvError> {
-    let _ = (bytes, layout);
-    unimplemented!()
+    if layout.currency != "USD" {
+        return Err(CsvError::CurrencyNotUsd);
+    }
+    let refuse = |row, problem| CsvError::UnreadableRows(vec![Unreadable { row, problem }]);
+    let mut reader = ::csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(bytes);
+    let mut lines = Lines::new(bytes);
+    let mut header = ::csv::ByteRecord::new();
+    if !matches!(reader.read_byte_record(&mut header), Ok(true)) {
+        return Err(refuse(1, Problem::NoHeader));
+    }
+    let columns = Columns::find(&header, layout)
+        .map_err(|problem| refuse(lines.start_of(&header), problem))?;
+
+    let mut rows = Vec::new();
+    let mut unreadable = Vec::new();
+    let mut record = ::csv::ByteRecord::new();
+    loop {
+        let more = reader.read_byte_record(&mut record);
+        let row = lines.start_of(&record);
+        match more {
+            Ok(false) => break,
+            Ok(true) => match columns.read(&record, header.len(), layout.date_format) {
+                Ok(read) => rows.push(read),
+                Err(problem) => unreadable.push(Unreadable { row, problem }),
+            },
+            // A reader over bytes in memory, with records of any length allowed, reports no error; a refusal keeps it from ending the file early.
+            Err(_) => {
+                unreadable.push(Unreadable {
+                    row,
+                    problem: Problem::NotCsv,
+                });
+                break;
+            }
+        }
+    }
+    if unreadable.is_empty() {
+        Ok(rows)
+    } else {
+        Err(CsvError::UnreadableRows(unreadable))
+    }
+}
+
+/// The positions of the stated columns in the header.
+struct Columns {
+    date: usize,
+    description: usize,
+    amount: AmountAt,
+}
+
+enum AmountAt {
+    Signed(usize, SignRule),
+    DebitCredit { debit: usize, credit: usize },
+}
+
+impl Columns {
+    fn find(header: &::csv::ByteRecord, layout: &Layout) -> Result<Self, Problem> {
+        let at = |name: &str| {
+            let mut found = header
+                .iter()
+                .enumerate()
+                .filter(|(_, field)| *field == name.as_bytes())
+                .map(|(index, _)| index);
+            match (found.next(), found.next()) {
+                (Some(index), None) => Ok(index),
+                (None, _) => Err(Problem::ColumnMissing),
+                (Some(_), Some(_)) => Err(Problem::ColumnRepeated),
+            }
+        };
+        Ok(Self {
+            date: at(&layout.date_column)?,
+            description: at(&layout.description_column)?,
+            amount: match &layout.amount {
+                AmountColumns::Signed { column, sign } => AmountAt::Signed(at(column)?, *sign),
+                AmountColumns::DebitCredit { debit, credit } => AmountAt::DebitCredit {
+                    debit: at(debit)?,
+                    credit: at(credit)?,
+                },
+            },
+        })
+    }
+
+    /// Reads one row, or names the first problem in it: its width, then the date, the description, and the amount.
+    fn read(
+        &self,
+        record: &::csv::ByteRecord,
+        width: usize,
+        format: DateFormat,
+    ) -> Result<Row, Problem> {
+        if record.len() != width {
+            return Err(Problem::FieldCount);
+        }
+        let field = |index| record.get(index).unwrap_or_default();
+        let date = read_date(field(self.date), format).ok_or(Problem::Date)?;
+        let description = String::from_utf8(field(self.description).to_vec())
+            .map(BankText::new)
+            .map_err(|_| Problem::DescriptionNotText)?;
+        let amount = match self.amount {
+            AmountAt::Signed(index, SignRule::PositiveLeft) => read_cents(field(index))?,
+            AmountAt::Signed(index, SignRule::PositiveEntered) => {
+                reversed(read_cents(field(index))?)?
+            }
+            AmountAt::DebitCredit { debit, credit } => match (field(debit), field(credit)) {
+                ([], []) => return Err(Problem::NoAmount),
+                (debit, []) => unsigned(debit)?,
+                ([], credit) => reversed(unsigned(credit)?)?,
+                _ => return Err(Problem::BothAmounts),
+            },
+        };
+        Ok(Row {
+            date,
+            description,
+            amount,
+        })
+    }
+}
+
+/// Parses an amount exactly into cents (ADR-0023 decision 24).
+fn read_cents(field: &[u8]) -> Result<Cents, Problem> {
+    std::str::from_utf8(field)
+        .map_err(|_| Problem::Amount(ParseAmountError::Malformed))?
+        .parse()
+        .map_err(Problem::Amount)
+}
+
+/// Parses the amount of a debit or credit column, which states the direction, so a minus sign makes the row unreadable (ADR-0024 decision 5).
+fn unsigned(field: &[u8]) -> Result<Cents, Problem> {
+    if field.starts_with(b"-") {
+        return Err(Problem::NegativeInColumn);
+    }
+    read_cents(field)
+}
+
+fn reversed(amount: Cents) -> Result<Cents, Problem> {
+    amount
+        .checked_neg()
+        .map_err(|_| Problem::Amount(ParseAmountError::OutOfRange))
+}
+
+/// Parses a date in the stated format: digits only, a four-digit year, and a date that exists.
+fn read_date(field: &[u8], format: DateFormat) -> Option<Date> {
+    let text = std::str::from_utf8(field).ok()?;
+    let (year, month, day) = match format {
+        DateFormat::YearMonthDay => {
+            let [year, month, day] = split_three(text, '-')?;
+            (
+                number(year, 4, 4)?,
+                number(month, 2, 2)?,
+                number(day, 2, 2)?,
+            )
+        }
+        DateFormat::MonthDayYear => {
+            let [month, day, year] = split_three(text, '/')?;
+            (
+                number(year, 4, 4)?,
+                number(month, 1, 2)?,
+                number(day, 1, 2)?,
+            )
+        }
+        DateFormat::DayMonthYear => {
+            let [day, month, year] = split_three(text, '/')?;
+            (
+                number(year, 4, 4)?,
+                number(month, 1, 2)?,
+                number(day, 1, 2)?,
+            )
+        }
+    };
+    Date::new(
+        i16::try_from(year).ok()?,
+        i8::try_from(month).ok()?,
+        i8::try_from(day).ok()?,
+    )
+    .ok()
+}
+
+fn split_three(text: &str, separator: char) -> Option<[&str; 3]> {
+    let mut parts = text.split(separator);
+    let three = [parts.next()?, parts.next()?, parts.next()?];
+    parts.next().is_none().then_some(three)
+}
+
+/// Reads `fewest` to `most` ASCII digits as a number.
+fn number(text: &str, fewest: usize, most: usize) -> Option<u16> {
+    let digits =
+        (fewest..=most).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit());
+    digits.then(|| text.parse().ok()).flatten()
+}
+
+/// Counts the lines of the file up to each record, in one pass. A line ends at `\n`, `\r\n`, or a lone `\r`, as records do.
+struct Lines<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+    line: u64,
+}
+
+impl<'a> Lines<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            offset: 0,
+            line: 1,
+        }
+    }
+
+    /// The line on which the record starts: the reader places a record where the last one ended, before any blank lines and line ends it skipped.
+    fn start_of(&mut self, record: &::csv::ByteRecord) -> u64 {
+        let ended = record
+            .position()
+            .and_then(|position| usize::try_from(position.byte()).ok())
+            .unwrap_or(self.offset);
+        let mut start = ended.max(self.offset);
+        while let Some(b'\r' | b'\n') = self.bytes.get(start) {
+            start += 1;
+        }
+        while self.offset < start {
+            let ends_line = match self.bytes.get(self.offset) {
+                Some(b'\n') => true,
+                Some(b'\r') => self.bytes.get(self.offset + 1) != Some(&b'\n'),
+                _ => false,
+            };
+            if ends_line {
+                self.line += 1;
+            }
+            self.offset += 1;
+        }
+        self.line
+    }
 }
 
 #[cfg(test)]

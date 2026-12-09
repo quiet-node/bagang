@@ -354,6 +354,27 @@ fn names_a_row_by_the_line_it_starts_on() {
 }
 
 #[test]
+fn counts_lines_ended_by_crlf_or_a_lone_cr() {
+    let crlf = b"Date,Description,Amount\r\n2026-12-01,A,1.00\r\n\r\n2026-12-02,B,1.001\r\n";
+    let cr = b"Date,Description,Amount\r2026-12-01,A,1.00\r\r2026-12-02,B,1.001\r";
+    for file in [&crlf[..], cr] {
+        assert_eq!(
+            parse(file, &signed(SignRule::PositiveLeft)),
+            unreadable([(4, Problem::Amount(ParseAmountError::TooManyDecimals))])
+        );
+    }
+}
+
+#[test]
+fn names_the_line_of_a_header_after_blank_lines() {
+    let file = b"\n\r\nPosted,Description,Amount\n2026-12-01,Coffee,4.50\n";
+    assert_eq!(
+        parse(file, &signed(SignRule::PositiveLeft)),
+        unreadable([(3, Problem::ColumnMissing)])
+    );
+}
+
+#[test]
 fn keeps_the_description_exactly_as_received() {
     let file = "Date,Description,Amount\n2026-12-01,  Café  <b>x</b>\t,4.50\n2026-12-02,,1.00\n";
     assert_eq!(
@@ -595,6 +616,7 @@ fn a_reason_never_repeats_text_from_the_file() {
 fn every_problem_has_its_own_reason() {
     let problems = [
         Problem::NoHeader,
+        Problem::NotCsv,
         Problem::ColumnMissing,
         Problem::ColumnRepeated,
         Problem::FieldCount,
