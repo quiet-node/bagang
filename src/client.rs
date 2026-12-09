@@ -1,19 +1,26 @@
 //! The command-line tool's side of both channels: it sends an owner command over the owner socket, or an agent operation over HTTP to 127.0.0.1 with the key from `BAGANG_API_KEY`, and prints the answer (ADR-0010 decisions 5 and 6, ADR-0016 decisions 7 to 12, ADR-0025 decision 7).
 
 use crate::app::{
-    self, AccountCommand, BankCommand, CategoryCommand, ImportCommand, KeyCommand, Kind,
+    self, AccountCommand, BankCommand, CategoryCommand, FindArgs, ImportCommand, KeyCommand, Kind,
+    Sign,
 };
+use crate::import::csv::{AmountColumns, DateFormat, Layout, SignRule};
+use crate::money::Cents;
 use crate::ops::{
     AnswerSignInRequest, BackupRequest, CategoriesRequest, Change, CloseAccountRequest,
     ConnectBankRequest, CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest,
-    HistoryRequest, ImportOfxRequest, ListAccountsRequest, ListKeysRequest, RemoveKeyRequest,
-    RestoreRequest, SetPlaidKeysRequest, SignInAnswer, SignInRequest, StatusRequest, VERSION,
+    ExcludeImportRequest, FindRequest, HistoryRequest, ImportCsvRequest, ImportOfxRequest,
+    ListAccountsRequest, ListKeysRequest, RemoveKeyRequest, RestoreRequest, SetPlaidKeysRequest,
+    SignInAnswer, SignInRequest, StatusRequest, SyncStatusRequest, VERSION,
 };
 use crate::plaid::Environment;
 use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
-use crate::storage::{AccountId, CategoryId, CategoryKind, EntryId, KeyId, KeyKind, SignInId};
+use crate::storage::{
+    AccountId, CategoryId, CategoryKind, EntryId, ImportId, KeyId, KeyKind, SignInId,
+    TransactionId, TransactionState,
+};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -347,7 +354,7 @@ fn ask_answers(
     Ok(answers)
 }
 
-/// Runs `bagang import ofx`, an owner command, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
+/// Runs `bagang import ofx`, `csv`, or `exclude`, owner commands, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
 pub(crate) async fn import(
     settings: &Settings,
     command: ImportCommand,
@@ -359,6 +366,57 @@ pub(crate) async fn import(
                 account: AccountId(account),
             };
             owner_command(settings, "import_ofx", &request).await
+        }
+        ImportCommand::Csv {
+            file,
+            account,
+            currency,
+            date_column,
+            date_format,
+            description_column,
+            amount_column,
+            sign,
+            debit_column,
+            credit_column,
+        } => {
+            let amount = match (amount_column, sign, debit_column, credit_column) {
+                (Some(column), Some(sign), None, None) => AmountColumns::Signed {
+                    column,
+                    sign: match sign {
+                        Sign::PositiveLeft => SignRule::PositiveLeft,
+                        Sign::PositiveEntered => SignRule::PositiveEntered,
+                    },
+                },
+                (None, None, Some(debit), Some(credit)) => {
+                    AmountColumns::DebitCredit { debit, credit }
+                }
+                _ => anyhow::bail!(
+                    "state the amount as --amount-column with --sign, or as --debit-column with --credit-column"
+                ),
+            };
+            let date_format = match date_format {
+                app::DateFormat::YearMonthDay => DateFormat::YearMonthDay,
+                app::DateFormat::MonthDayYear => DateFormat::MonthDayYear,
+                app::DateFormat::DayMonthYear => DateFormat::DayMonthYear,
+            };
+            let request = ImportCsvRequest {
+                file: std::path::absolute(file)?,
+                account: AccountId(account),
+                layout: Layout {
+                    currency,
+                    date_column,
+                    date_format,
+                    description_column,
+                    amount,
+                },
+            };
+            owner_command(settings, "import_csv", &request).await
+        }
+        ImportCommand::Exclude { id } => {
+            let request = ExcludeImportRequest {
+                import: ImportId(id),
+            };
+            owner_command(settings, "exclude_import", &request).await
         }
     }
 }
@@ -496,6 +554,42 @@ pub(crate) async fn history(
         cursor: cursor.map(EntryId),
     };
     agent_operation(settings, key, "history", &request).await
+}
+
+/// Runs `bagang find`, the agent operation `find_transactions`, as [`agent_operation`] does.
+pub(crate) async fn find(
+    settings: &Settings,
+    key: Option<&Secret>,
+    args: FindArgs,
+) -> anyhow::Result<ExitCode> {
+    let request = FindRequest {
+        account: args.account.map(AccountId),
+        category: args.category.map(CategoryId),
+        state: args.state.map(|state| match state {
+            app::State::Pending => TransactionState::Pending,
+            app::State::Posted => TransactionState::Posted,
+        }),
+        from: args.from,
+        to: args.to,
+        min_amount: args.min_amount.map(Cents::new),
+        max_amount: args.max_amount.map(Cents::new),
+        text: args.text,
+        counted: args.counted,
+        cursor: args.cursor.map(TransactionId),
+    };
+    agent_operation(settings, key, "find_transactions", &request).await
+}
+
+/// Runs `bagang sync-status`, the agent operation `accounts_and_sync_status`, as [`agent_operation`] does.
+pub(crate) async fn sync_status(
+    settings: &Settings,
+    key: Option<&Secret>,
+    cursor: Option<i64>,
+) -> anyhow::Result<ExitCode> {
+    let request = SyncStatusRequest {
+        cursor: cursor.map(AccountId),
+    };
+    agent_operation(settings, key, "accounts_and_sync_status", &request).await
 }
 
 /// Sends one agent operation to `POST /op/<operation>` on 127.0.0.1 at the port in `settings.json`, directly and never through a proxy, with `key` as its bearer key. Without a key the request goes without one and the engine refuses it; the tool never falls back to the owner channel (ADR-0016 decisions 10 and 12).

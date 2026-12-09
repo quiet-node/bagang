@@ -2,11 +2,13 @@ use super::backup::{BackupMade, NOTICE};
 use super::{
     Agent, BackupFailure, BackupRequest, Backups, BeforeChange, Caller, CategoriesRequest, Change,
     CloseAccountRequest, CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest,
-    HistoryRequest, ImportOfxRequest, ListAccountsRequest, ListKeysRequest, NewerReport, OpError,
-    RemoveKeyRequest, RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, backup,
-    categories_and_rules, close_account, create_account, create_key, edit_categories, history,
-    import_ofx, list_accounts, list_keys, remove_key, restore, status,
+    ExcludeImportRequest, HistoryRequest, ImportCsvRequest, ImportOfxRequest, ListAccountsRequest,
+    ListKeysRequest, NewerReport, OpError, RemoveKeyRequest, RestoreRequest, Status, StatusRequest,
+    UnreadableRow, VERSION, backup, categories_and_rules, close_account, create_account,
+    create_key, edit_categories, exclude_import, history, import_csv, import_ofx, list_accounts,
+    list_keys, remove_key, restore, status,
 };
+use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
 use crate::plaid::{Environment, PlaidCode};
@@ -60,6 +62,7 @@ fn every_error() -> Vec<OpError> {
         OpError::AccountNameInvalid,
         OpError::AccountNotFound,
         OpError::AccountClosed,
+        OpError::ImportNotFound,
         OpError::FileUnreadable {
             file: PathBuf::from("/tmp/march.ofx"),
         },
@@ -122,7 +125,8 @@ fn every_error() -> Vec<OpError> {
             OpError::AccountNameInvalid
             | OpError::AccountNotFound
             | OpError::AccountClosed
-            | OpError::AccountConnected => {}
+            | OpError::AccountConnected
+            | OpError::ImportNotFound => {}
             OpError::PlaidKeysRefused { .. }
             | OpError::PlaidUnreachable
             | OpError::PlaidEnvironmentMismatch { .. } => {}
@@ -158,6 +162,7 @@ fn codes_are_stable() {
             "file_refused",
             "file_unreadable",
             "host_refused",
+            "import_not_found",
             "internal",
             "invalid_request",
             "key_missing",
@@ -600,12 +605,16 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("list_accounts", [false, false, false, true]),
     ("create_account", [false, false, false, true]),
     ("close_account", [false, false, false, true]),
+    ("find_transactions", [true, false, true, false]),
+    ("accounts_and_sync_status", [true, false, true, false]),
     ("set_plaid_keys", [false, false, false, true]),
     ("import_ofx", [false, false, false, true]),
     ("connect_bank", [false, false, false, true]),
     ("sign_in", [false, false, false, true]),
     ("answer_sign_in", [false, false, false, true]),
     ("cancel_sign_in", [false, false, false, true]),
+    ("import_csv", [false, false, false, true]),
+    ("exclude_import", [false, false, false, true]),
 ];
 
 /// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
@@ -768,6 +777,14 @@ async fn run(
             .await
             .map(drop)
         }
+        "find_transactions" => find_transactions(database, caller, FindRequest::default())
+            .await
+            .map(drop),
+        "accounts_and_sync_status" => {
+            accounts_and_sync_status(database, caller, SyncStatusRequest::default())
+                .await
+                .map(drop)
+        }
         "import_ofx" => {
             let request = CreateAccountRequest {
                 name: format!("Imported by {}", caller_name(&caller)),
@@ -853,6 +870,41 @@ async fn run(
                 .map(drop);
             end_open_sign_in(database).await;
             result
+        }
+        "import_csv" | "exclude_import" => {
+            let request = CreateAccountRequest {
+                name: format!("{name} by {}", caller_name(&caller)),
+            };
+            let account = create_account(database, Caller::Owner, request, now)
+                .await
+                .unwrap();
+            let file = backups.with_file_name("empty.csv");
+            std::fs::write(&file, "Date,Description,Amount\n").unwrap();
+            let layout = serde_json::from_value(serde_json::json!({
+                "currency": "USD",
+                "date_column": "Date",
+                "date_format": "YYYY-MM-DD",
+                "description_column": "Description",
+                "amount": {"signed": {"column": "Amount", "sign": "positive_left"}}
+            }))
+            .unwrap();
+            let request = ImportCsvRequest {
+                file,
+                account: account.id,
+                layout,
+            };
+            if name == "import_csv" {
+                return import_csv(database, caller, request, now).await.map(drop);
+            }
+            let report = import_csv(database, Caller::Owner, request, now)
+                .await
+                .unwrap();
+            let request = ExcludeImportRequest {
+                import: report.import,
+            };
+            exclude_import(database, caller, request, now)
+                .await
+                .map(drop)
         }
         _ => panic!("the authorization table has a row for {name} but no call"),
     }

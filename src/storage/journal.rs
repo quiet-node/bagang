@@ -33,6 +33,8 @@ pub(crate) enum Operation {
     ImportFile,
     /// The owner's batch that stores a new bank connection and its accounts (ADR-0013 decision 5). It is never undone (ADR-0013 decision 13).
     ConnectBank,
+    /// The owner's batch that excludes one file import (ADR-0024 decision 14). The owner undo command undoes it (#35).
+    ExcludeImport,
 }
 
 impl Operation {
@@ -48,6 +50,7 @@ impl Operation {
             Self::ProviderSync => "provider_sync",
             Self::ImportFile => "import_file",
             Self::ConnectBank => "connect_bank",
+            Self::ExcludeImport => "exclude_import",
         }
     }
 }
