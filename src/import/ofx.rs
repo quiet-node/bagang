@@ -9,7 +9,7 @@
 //! - The currency is the transaction's `CURRENCY` aggregate when it has one, and the statement's `CURDEF` otherwise. `ORIGCURRENCY` means the amount was already converted to `CURDEF`. A transaction not in US dollars is skipped and counted; one whose currency is unknown is unreadable.
 //! - The description is `NAME`, or `MEMO` when there is no `NAME`, or empty. A `NAME` inside `PAYEE` is not the description. The text is held as received, apart from the markup: the whitespace at its ends and the entities `&amp;`, `&lt;`, `&gt;`, `&quot;`, and `&apos;`. Text that is not UTF-8 is unreadable, never decoded with a guessed encoding.
 //! - A field given twice in one transaction makes it unreadable.
-//! - An element directly inside a transaction is a leaf unless it is one of the transaction's aggregates, so an empty OFX 1 leaf, which has no end tag, never hides the fields after it. A CDATA section refuses the file.
+//! - A field of a transaction is read wherever it sits inside the transaction, unless it is inside one of the transaction's aggregates, such as `PAYEE`. So an empty OFX 1 leaf, which has no end tag and holds the elements after it, never hides a field, and an extension aggregate is read past. A field inside an extension counts as given twice. A CDATA section refuses the file.
 
 use crate::bank_text::BankText;
 use crate::money::Cents;
@@ -115,7 +115,7 @@ const AGGREGATES: &[&[u8]] = &[
     b"CURRENCY",
 ];
 
-/// The aggregates a transaction can hold (OFX 2.2, `STMTTRN`). Any other element directly inside a transaction is a leaf, so in OFX 1 an empty one, which has no end tag, is closed by the next start tag.
+/// The aggregates a transaction can hold (OFX 2.2, `STMTTRN`). A `NAME` or other field inside one of them is not the transaction's own.
 const TRANSACTION_AGGREGATES: &[&[u8]] = &[
     b"PAYEE",
     b"BANKACCTTO",
@@ -290,7 +290,7 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn start(&mut self, name: &'a [u8], line: usize) -> Result<(), Refusal> {
-        if self.stack.last().is_some_and(|open| open.has_text) || self.top_is_empty_leaf() {
+        if self.stack.last().is_some_and(|open| open.has_text) {
             self.pop()?;
         }
         if self.stack.len() >= MAX_DEPTH {
@@ -319,18 +319,6 @@ impl<'a> Reader<'a> {
             has_text: false,
         });
         Ok(())
-    }
-
-    /// Whether the innermost open element is a leaf of the open transaction that holds no text yet.
-    fn top_is_empty_leaf(&self) -> bool {
-        let Some(transaction) = &self.transaction else {
-            return false;
-        };
-        self.stack.len() == transaction.depth + 2
-            && self
-                .stack
-                .last()
-                .is_some_and(|open| !TRANSACTION_AGGREGATES.contains(&open.name))
     }
 
     /// Opens a transaction, which must sit in the statement's `BANKTRANLIST`. One anywhere else inside the statement refuses the file, so that none is lost; one outside any statement, such as in an investment statement, is not read.
@@ -384,7 +372,15 @@ impl<'a> Reader<'a> {
         let depth = self.stack.len() - 1;
         let parent = depth.checked_sub(1).and_then(|index| self.stack.get(index));
         if let Some(transaction) = &mut self.transaction {
-            if depth == transaction.depth + 1 {
+            let own_field = self
+                .stack
+                .get(transaction.depth + 1..depth)
+                .is_some_and(|between| {
+                    !between
+                        .iter()
+                        .any(|open| TRANSACTION_AGGREGATES.contains(&open.name))
+                });
+            if own_field {
                 match leaf {
                     b"TRNAMT" => transaction.amount.put(text),
                     b"DTPOSTED" => transaction.posted.put(text),
