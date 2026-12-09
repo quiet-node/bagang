@@ -379,11 +379,9 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Closes the innermost open element, and the transaction or statement it holds.
+    /// Closes the innermost open element, which the caller has checked is there, and the transaction or statement it holds.
     fn pop(&mut self) -> Result<(), Refusal> {
-        if self.stack.pop().is_none() {
-            return Ok(());
-        }
+        self.stack.pop();
         let depth = self.stack.len();
         if self
             .transaction
