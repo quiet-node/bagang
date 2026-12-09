@@ -241,12 +241,15 @@ pub(crate) enum OpError {
     /// The request ran past its time limit and runs on to completion (ADR-0025 decision 16).
     #[error("the request ran longer than 30 seconds, and its outcome is unknown")]
     TimedOut,
-    /// The account name is empty, too long, or holds a control character.
+    /// The account name, once cleaned, is empty or too long.
     #[error("an account name is 1 to 40 characters on one line")]
     AccountNameInvalid,
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,
+    /// The account belongs to a bank connection that is not removed, so only removing the connection closes it (ADR-0024 decision 13).
+    #[error("the account belongs to a bank connection that exists, so it cannot be closed")]
+    AccountConnected,
     /// A CSV import states a currency other than US dollars (ADR-0024 decision 5).
     #[error("the file's stated currency is not USD, and only US dollars are stored")]
     CurrencyNotUsd,
@@ -310,6 +313,7 @@ impl OpError {
             Self::TimedOut => "timed_out",
             Self::AccountNameInvalid => "account_name_invalid",
             Self::AccountNotFound => "account_not_found",
+            Self::AccountConnected => "account_connected",
             Self::CurrencyNotUsd => "currency_not_usd",
             Self::UnreadableRows { .. } => "unreadable_rows",
         }
@@ -369,6 +373,9 @@ impl OpError {
             }
             Self::AccountNameInvalid => "choose a short plain name, such as Credit union checking",
             Self::AccountNotFound => "list the accounts to find the identifier",
+            Self::AccountConnected => {
+                "remove the bank connection instead: removing a connection closes its accounts"
+            }
             Self::CurrencyNotUsd => {
                 "state the currency as USD; a file in another currency cannot be imported"
             }
@@ -389,6 +396,7 @@ impl From<StorageError> for OpError {
             StorageError::CategoryNameTaken => Self::CategoryNameTaken,
             StorageError::CategoryRequestWaiting(id) => Self::CategoryRequestWaiting { id },
             StorageError::AccountNotFound => Self::AccountNotFound,
+            StorageError::AccountConnected => Self::AccountConnected,
         }
     }
 }
