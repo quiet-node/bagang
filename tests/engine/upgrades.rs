@@ -109,7 +109,7 @@ fn the_stored_database_of_every_release_upgrades_to_the_current_schema() {
         let history = printed(
             &folders
                 .command(&["history"])
-                .env("BAGANG_API_KEY", key)
+                .env("BAGANG_API_KEY", &key)
                 .output()
                 .unwrap(),
         );
@@ -134,6 +134,27 @@ fn the_stored_database_of_every_release_upgrades_to_the_current_schema() {
         for name in ["Coffee shops", "Side gigs"] {
             assert!(text.contains(name), "{}: {text}", original.display());
         }
+
+        // The starter set of categories is there after the upgrade, covering all three kinds.
+        let listed = printed(
+            &folders
+                .command(&["category", "list"])
+                .env("BAGANG_API_KEY", &key)
+                .output()
+                .unwrap(),
+        );
+        let kinds: std::collections::BTreeSet<&str> = listed["data"]["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|category| category["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds.into_iter().collect::<Vec<_>>(),
+            ["income", "spending", "transfer"],
+            "{}: {listed}",
+            original.display()
+        );
 
         assert!(server.stop().success());
         assert_eq!(

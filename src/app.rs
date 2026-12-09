@@ -47,7 +47,7 @@ pub enum Command {
         /// The backup file.
         file: PathBuf,
     },
-    /// Ask the owner for a change to the category list. Needs a full key in BAGANG_API_KEY.
+    /// List the categories, or ask the owner for a change to the category list. Needs a key in BAGANG_API_KEY.
     #[command(subcommand)]
     Category(CategoryCommand),
     /// Show the change journal, newest first, 50 entries at a time. Needs a read-only or full key in BAGANG_API_KEY.
@@ -61,10 +61,16 @@ pub enum Command {
     },
 }
 
-/// Requests to change the category list (ADR-0009). Each request waits for the owner's approval.
+/// The category list, and requests to change it (ADR-0009). Each request waits for the owner's approval.
 #[derive(Debug, clap::Subcommand)]
 pub enum CategoryCommand {
-    /// Ask the owner to create a category. The request waits for the owner's approval.
+    /// List the categories with their kinds, 50 at a time. Needs a read-only, sorter, or full key.
+    List {
+        /// Start at this category identifier, the cursor the previous page gave.
+        #[arg(long)]
+        cursor: Option<i64>,
+    },
+    /// Ask the owner to create a category. The request waits for the owner's approval. Needs a full key.
     Create {
         /// The category's name: at most 40 characters on one line.
         name: String,

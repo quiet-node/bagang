@@ -143,6 +143,7 @@ async fn an_internal_error_answers_without_its_source_text() {
 async fn each_code_has_its_status() {
     let cases = [
         (OpError::KeyNameTaken, StatusCode::CONFLICT),
+        (OpError::CategoryNameTaken, StatusCode::CONFLICT),
         (OpError::KeyNotFound, StatusCode::NOT_FOUND),
         (OpError::UnknownOperation, StatusCode::NOT_FOUND),
         (OpError::HostRefused, StatusCode::FORBIDDEN),

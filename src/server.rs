@@ -275,7 +275,7 @@ async fn refuse_while_newer(
 fn http_status(error: &OpError) -> StatusCode {
     match error {
         OpError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        OpError::KeyNameTaken => StatusCode::CONFLICT,
+        OpError::KeyNameTaken | OpError::CategoryNameTaken => StatusCode::CONFLICT,
         OpError::KeyNotFound | OpError::UnknownOperation => StatusCode::NOT_FOUND,
         OpError::KeyMissing | OpError::KeyUnknown | OpError::KeyRemoved { .. } => {
             StatusCode::UNAUTHORIZED
