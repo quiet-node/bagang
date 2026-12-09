@@ -71,6 +71,9 @@ pub(crate) enum StorageError {
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,
+    /// The account belongs to a provider connection that is not removed (ADR-0024 decision 13).
+    #[error("the account belongs to a bank connection that exists")]
+    AccountConnected,
 }
 
 impl From<rusqlite::Error> for StorageError {
