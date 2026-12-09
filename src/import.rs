@@ -5,4 +5,4 @@
     expect(dead_code, reason = "called from #38 import command")
 )]
 pub(crate) mod csv;
-mod ofx;
+pub(crate) mod ofx;

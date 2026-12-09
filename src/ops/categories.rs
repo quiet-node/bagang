@@ -1,6 +1,7 @@
 //! Edit categories (ADR-0025 decision 1, ADR-0009): an agent with a full key asks for a change to the category list, and the request is held for the owner. Only a create request exists so far; rename, merge, change of kind, and approval arrive with #18.
 
 use super::{Caller, OpError, gone};
+use crate::bank_text::invisible;
 use crate::storage::{
     Actor, BatchId, CategoryKind, CategoryRequestId, Database, KeyKind, Mode, NewBatch, Operation,
 };
@@ -97,42 +98,21 @@ pub(crate) async fn edit_categories(
 /// The longest category name, in characters (ADR-0008 decision 9).
 const NAME_LIMIT: usize = 40;
 
-/// A category name with control and invisible characters removed and the ends trimmed: 1 to 40 characters on one line (ADR-0008 decision 9).
+/// A category name, cleaned as [`clean`] does (ADR-0008 decision 9).
 fn clean_name(name: &str) -> Result<String, OpError> {
+    clean(name).ok_or(OpError::CategoryNameInvalid)
+}
+
+/// A name with control and invisible characters removed and the ends trimmed, or `None` when what is left is not 1 to 40 characters. The result shows on one line as written. Category and account names are cleaned the same way.
+pub(super) fn clean(name: &str) -> Option<String> {
     let kept: String = name
         .chars()
         .filter(|c| !c.is_control() && !invisible(*c))
         .collect();
     let kept = kept.trim();
-    if kept.is_empty() || kept.chars().count() > NAME_LIMIT {
-        return Err(OpError::CategoryNameInvalid);
-    }
-    Ok(kept.to_owned())
-}
-
-/// Characters that show nothing, or that break or reorder a line: format characters such as zero-width spaces, joiners, and direction marks; line and paragraph separators; variation selectors; fillers; and tags.
-fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{115F}'
-            | '\u{1160}'
-            | '\u{17B4}'
-            | '\u{17B5}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF0}'..='\u{FFFB}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0FFF}'
-    )
+    (1..=NAME_LIMIT)
+        .contains(&kept.chars().count())
+        .then(|| kept.to_owned())
 }
 
 #[cfg(test)]

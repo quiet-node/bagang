@@ -308,20 +308,20 @@ fn an_empty_field_is_missing() {
 
 #[test]
 fn an_empty_leaf_does_not_hide_the_fields_after_it() {
-    let with_empty = |empty: &'static str, rest: Vec<Part>| {
+    let with_empty = |id: &str, empty: &'static str, rest: Vec<Part>| {
         let mut parts = vec![
             leaf("DTPOSTED", "20261201"),
             leaf("TRNAMT", "-1.00"),
-            leaf("FITID", "A-1"),
+            leaf("FITID", id),
             leaf(empty, ""),
         ];
         parts.extend(rest);
         parts
     };
     let transactions = [
-        with_empty("CHECKNUM", vec![leaf("NAME", "COFFEE SHOP")]),
-        with_empty("NAME", vec![leaf("MEMO", "THE MEMO")]),
-        with_empty("MEMO", vec![leaf("NAME", "THE NAME")]),
+        with_empty("A-1", "CHECKNUM", vec![leaf("NAME", "COFFEE SHOP")]),
+        with_empty("A-2", "NAME", vec![leaf("MEMO", "THE MEMO")]),
+        with_empty("A-3", "MEMO", vec![leaf("NAME", "THE NAME")]),
     ];
     for style in [Style::Sgml, Style::Xml] {
         let file = file_with(style, &statement(style, Some("USD"), &transactions));
@@ -452,13 +452,88 @@ fn a_repeated_field_makes_its_row_unreadable() {
 }
 
 #[test]
+fn an_id_given_to_more_than_one_transaction_makes_every_row_that_carries_it_unreadable() {
+    let same = transaction("-4.50", "20261201", "A-1", "COFFEE");
+    for repeated in [
+        same.clone(),
+        transaction("-99.00", "20261201", "A-1", "COFFEE"),
+        transaction("-4.50", "20261202", "A-1", "TEA"),
+    ] {
+        let file = sgml_file(&[
+            same.clone(),
+            transaction("-1.00", "20261201", "A-2", "BUS"),
+            repeated.clone(),
+            repeated,
+        ]);
+        let read = parsed(&file);
+        assert_eq!(read.rows, [row("A-2", date(2026, 12, 1), 100, "BUS")]);
+        let expected: Vec<Unreadable> = [1, 3, 4]
+            .into_iter()
+            .map(|number| Unreadable {
+                number,
+                line: line_of_transaction(&file, number),
+                problem: Problem::IdRepeated,
+            })
+            .collect();
+        assert_eq!(read.unreadable, expected);
+    }
+}
+
+#[test]
+fn a_repeated_id_sits_among_the_other_unreadable_rows_in_file_order() {
+    let file = sgml_file(&[
+        transaction("-4.50", "20261201", "A-1", "COFFEE"),
+        transaction("-1.234", "20261201", "A-2", "BUS"),
+        transaction("-4.50", "20261201", "A-1", "COFFEE"),
+    ]);
+    let problems: Vec<(usize, Problem)> = parsed(&file)
+        .unreadable
+        .iter()
+        .map(|unreadable| (unreadable.number, unreadable.problem))
+        .collect();
+    assert_eq!(
+        problems,
+        [
+            (1, Problem::IdRepeated),
+            (2, Problem::Invalid(Field::Amount)),
+            (3, Problem::IdRepeated)
+        ]
+    );
+}
+
+#[test]
+fn an_id_of_more_than_255_bytes_or_outside_printable_ascii_makes_its_row_unreadable() {
+    let longest = "A".repeat(255);
+    assert_eq!(
+        parsed(&sgml_file(&[transaction(
+            "1.00", "20261201", &longest, "X"
+        )]))
+        .rows[0]
+            .id,
+        longest
+    );
+    for id in ["A".repeat(256), "A\u{e9}1".to_owned(), "A\t1".to_owned()] {
+        assert_eq!(
+            problem_of(transaction("1.00", "20261201", &id, "X")),
+            Problem::Invalid(Field::Id),
+            "{id:?}"
+        );
+    }
+    assert_eq!(
+        parsed(&sgml_file(&[transaction("1.00", "20261201", "A 1/~", "X")])).rows[0].id,
+        "A 1/~"
+    );
+}
+
+#[test]
 fn the_description_is_name_then_memo_then_empty() {
     let mut with_memo = transaction("1.00", "20261201", "A-1", "THE NAME");
     with_memo.push(leaf("MEMO", "THE MEMO"));
-    let mut memo_only = with_memo.clone();
+    let mut memo_only = transaction("1.00", "20261201", "A-2", "THE NAME");
+    memo_only.push(leaf("MEMO", "THE MEMO"));
     memo_only.remove(4);
-    let mut neither = memo_only.clone();
-    neither.pop();
+    let mut neither = transaction("1.00", "20261201", "A-3", "THE NAME");
+    neither.remove(4);
     let rows = parsed(&sgml_file(&[with_memo, memo_only, neither])).rows;
     let descriptions: Vec<&str> = rows
         .iter()
@@ -876,6 +951,9 @@ proptest! {
     fn ofx_1_and_ofx_2_files_read_every_transaction_exactly(
         transactions in prop::collection::vec(stored_transaction(), 0..6),
     ) {
+        // A repeated identifier is unreadable, so each transaction has its own.
+        let ids: std::collections::BTreeSet<&String> = transactions.iter().map(|(id, ..)| id).collect();
+        prop_assume!(ids.len() == transactions.len());
         let parts: Vec<Vec<Part>> = transactions
             .iter()
             .map(|(id, posted, count, description)| parts_of(id, *posted, *count, description))
@@ -900,6 +978,8 @@ proptest! {
             0..4,
         ),
     ) {
+        let ids: std::collections::BTreeSet<&String> = transactions.iter().map(|((id, ..), _)| id).collect();
+        prop_assume!(ids.len() == transactions.len());
         let expected: Vec<Row> = transactions
             .iter()
             .map(|((id, posted, count, description), _)| row(id, *posted, *count, description))
@@ -940,5 +1020,51 @@ proptest! {
             problem_of(transaction(&amount, "20261201", "A-1", "X")),
             Problem::Invalid(Field::Amount)
         );
+    }
+}
+
+#[test]
+fn every_problem_has_its_own_reason_that_names_its_field() {
+    let fields = [
+        Field::Amount,
+        Field::Date,
+        Field::Id,
+        Field::Description,
+        Field::Currency,
+    ];
+    let mut problems: Vec<Problem> = fields
+        .iter()
+        .flat_map(|field| {
+            [
+                Problem::Missing(*field),
+                Problem::Repeated(*field),
+                Problem::Invalid(*field),
+            ]
+        })
+        .collect();
+    problems.push(Problem::IdRepeated);
+    let reasons: std::collections::BTreeSet<&str> =
+        problems.iter().map(|problem| problem.reason()).collect();
+    assert_eq!(reasons.len(), problems.len());
+    for problem in problems {
+        let reason = problem.reason();
+        let named = match problem {
+            Problem::Missing(Field::Currency) | Problem::Repeated(Field::Currency) => "CURRENCY",
+            Problem::Invalid(Field::Currency) => "currency",
+            Problem::Missing(Field::Amount)
+            | Problem::Repeated(Field::Amount)
+            | Problem::Invalid(Field::Amount) => "TRNAMT",
+            Problem::Missing(Field::Date)
+            | Problem::Repeated(Field::Date)
+            | Problem::Invalid(Field::Date) => "DTPOSTED",
+            Problem::Missing(Field::Id)
+            | Problem::Repeated(Field::Id)
+            | Problem::Invalid(Field::Id)
+            | Problem::IdRepeated => "FITID",
+            Problem::Missing(Field::Description)
+            | Problem::Repeated(Field::Description)
+            | Problem::Invalid(Field::Description) => "NAME or MEMO",
+        };
+        assert!(reason.contains(named), "{reason}");
     }
 }

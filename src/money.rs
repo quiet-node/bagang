@@ -61,7 +61,6 @@ impl Cents {
         self.0.checked_sub(other.0).map(Self).ok_or(Overflow)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #37"))]
     pub(crate) fn checked_neg(self) -> Result<Self, Overflow> {
         self.0.checked_neg().map(Self).ok_or(Overflow)
     }

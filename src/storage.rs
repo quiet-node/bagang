@@ -9,6 +9,7 @@ mod category_requests;
 mod connection;
 mod find;
 mod history;
+mod imports;
 mod jobs;
 mod journal;
 mod keys;
@@ -26,6 +27,7 @@ pub(crate) use categories::{Category, CategoryId};
 pub(crate) use category_requests::{CategoryKind, CategoryRequestId};
 pub(crate) use find::{Filter, FoundTransaction, TransactionState};
 pub(crate) use history::{Entry, EntryId};
+pub(crate) use imports::{Format, ImportId, ImportedRow};
 #[cfg(test)]
 pub(crate) use jobs::JobRecord;
 pub(crate) use jobs::{JOBS, Job, RETRY, due};
@@ -75,6 +77,12 @@ pub(crate) enum StorageError {
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,
+    /// The account is closed, and accepts no import (ADR-0024 decision 13).
+    #[error("the account is closed")]
+    AccountClosed,
+    /// The account belongs to a provider connection that is not removed (ADR-0024 decision 13).
+    #[error("the account belongs to a bank connection that exists")]
+    AccountConnected,
 }
 
 impl From<rusqlite::Error> for StorageError {

@@ -352,7 +352,7 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
     let mut statement = conn
         .prepare(
             "SELECT batch_id, key_id, category_request_id, account_id, provider_connection_id, transaction_id,
-                    transaction_link_id, field, old_value, new_value
+                    transaction_link_id, file_import_id, field, old_value, new_value
              FROM journal_entries ORDER BY id",
         )
         .unwrap();
@@ -365,6 +365,7 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
                 "provider_connection_id",
                 "transaction_id",
                 "transaction_link_id",
+                "file_import_id",
             ];
             let mut record = None;
             for (index, column) in columns.into_iter().enumerate() {
@@ -375,9 +376,9 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
             Ok(StoredEntry {
                 batch: row.get(0)?,
                 record: record.unwrap(),
-                field: row.get(7)?,
-                old: row.get(8)?,
-                new: row.get(9)?,
+                field: row.get(8)?,
+                old: row.get(9)?,
+                new: row.get(10)?,
             })
         })
         .unwrap()
@@ -415,4 +416,69 @@ pub(crate) fn mark_duplicate(
             rusqlite::params![of.0, transaction.0],
         )
         .unwrap();
+}
+
+/// A stored file import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredImport {
+    pub(crate) id: super::ImportId,
+    pub(crate) account: super::AccountId,
+    pub(crate) file_name: String,
+    pub(crate) format: String,
+    pub(crate) imported_at: i64,
+    pub(crate) excluded: bool,
+}
+
+/// Every file import, in the order made.
+pub(crate) fn file_imports(path: &Path) -> Vec<StoredImport> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT id, account_id, file_name, format, imported_at, excluded FROM file_imports ORDER BY id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok(StoredImport {
+                id: super::ImportId(row.get(0)?),
+                account: super::AccountId(row.get(1)?),
+                file_name: row.get(2)?,
+                format: row.get(3)?,
+                imported_at: row.get(4)?,
+                excluded: row.get(5)?,
+            })
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A stored link from a file import: the transaction, the import, and the bank's identifier when the file holds one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredFileLink {
+    pub(crate) transaction: super::TransactionId,
+    pub(crate) import: super::ImportId,
+    pub(crate) identifier: Option<String>,
+}
+
+/// Every link from a file import, in the order stored.
+pub(crate) fn file_links(path: &Path) -> Vec<StoredFileLink> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT transaction_id, file_import_id, source_identifier FROM transaction_links
+             WHERE file_import_id IS NOT NULL ORDER BY id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok(StoredFileLink {
+                transaction: super::TransactionId(row.get(0)?),
+                import: super::ImportId(row.get(1)?),
+                identifier: row.get(2)?,
+            })
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
 }

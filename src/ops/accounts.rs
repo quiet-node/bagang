@@ -1,5 +1,6 @@
 //! Accounts (ADR-0024 decisions 12 and 13, ADR-0023 decision 1): the owner commands that list accounts, create an account with no provider, and close an account.
 
+use super::categories::clean;
 use super::{Caller, OpError, PAGE, gone, owner_only};
 use crate::storage::{
     Account, AccountId, Actor, Database, Mode, NewBatch, Operation, StorageError,
@@ -41,9 +42,6 @@ pub(crate) struct ClosedAccount {
     pub(crate) closed: bool,
 }
 
-/// The longest account name, in characters.
-const NAME_LIMIT: usize = 40;
-
 /// Lists the accounts, closed ones included, 50 at a time. An owner command (ADR-0025 decision 3).
 pub(crate) async fn list_accounts(
     database: &Database,
@@ -71,7 +69,7 @@ pub(crate) async fn list_accounts(
     })
 }
 
-/// Creates an open account with no provider in one owner batch. It cannot be undone; an account created by mistake is closed (ADR-0024 decision 13). The name, without the spaces around it, is 1 to 40 characters with no control character. An owner command.
+/// Creates an open account with no provider in one owner batch. It cannot be undone; an account created by mistake is closed (ADR-0024 decision 13). The name is cleaned as a category name is: control and invisible characters are removed and the ends trimmed, leaving 1 to 40 characters. An owner command.
 pub(crate) async fn create_account(
     database: &Database,
     caller: Caller,
@@ -79,10 +77,7 @@ pub(crate) async fn create_account(
     now: jiff::Timestamp,
 ) -> Result<Account, OpError> {
     owner_only(&caller)?;
-    let name = request.name.trim().to_owned();
-    if !(1..=NAME_LIMIT).contains(&name.chars().count()) || name.chars().any(char::is_control) {
-        return Err(OpError::AccountNameInvalid);
-    }
+    let name = clean(&request.name).ok_or(OpError::AccountNameInvalid)?;
     let batch = NewBatch {
         actor: Actor::Owner,
         operation: Operation::CreateAccount,
@@ -104,7 +99,7 @@ pub(crate) async fn create_account(
     })
 }
 
-/// Closes an account in one owner batch. It keeps its history, and its transactions stay counted (ADR-0024 decision 13). Closing a closed account changes nothing and writes no batch. An owner command.
+/// Closes an account in one owner batch. It keeps its history, and its transactions stay counted (ADR-0024 decision 13). Closing a closed account changes nothing and writes no batch. An account whose bank connection exists is refused: removing the connection closes it. An owner command.
 pub(crate) async fn close_account(
     database: &Database,
     caller: Caller,

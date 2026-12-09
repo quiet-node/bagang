@@ -1,7 +1,7 @@
 //! The change journal (ADR-0003): every change is written with its journal entry, in one transaction, inside a batch.
 
 use super::sync::{ConnectionId, LinkId, TransactionId};
-use super::{AccountId, CategoryRequestId, KeyId, StorageError};
+use super::{AccountId, CategoryRequestId, ImportId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 /// A batch identifier. It only grows, and is never reused (ADR-0003 decision 4).
@@ -29,6 +29,8 @@ pub(crate) enum Operation {
     CloseAccount,
     /// The engine's batch that applies one update from the provider (ADR-0013 decision 3). It is never undone (ADR-0003 decision 8).
     ProviderSync,
+    /// The owner's batch that stores one file import (ADR-0024 decision 6).
+    ImportFile,
 }
 
 impl Operation {
@@ -42,6 +44,7 @@ impl Operation {
             Self::CreateAccount => "create_account",
             Self::CloseAccount => "close_account",
             Self::ProviderSync => "provider_sync",
+            Self::ImportFile => "import_file",
         }
     }
 }
@@ -71,6 +74,7 @@ pub(crate) enum Record {
     ProviderConnection(ConnectionId),
     Transaction(TransactionId),
     TransactionLink(LinkId),
+    FileImport(ImportId),
 }
 
 impl Record {
@@ -106,6 +110,11 @@ impl Record {
                 "INSERT INTO journal_entries (batch_id, transaction_link_id, field, old_value, new_value)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 link.0,
+            ),
+            Self::FileImport(import) => (
+                "INSERT INTO journal_entries (batch_id, file_import_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                import.0,
             ),
         }
     }
