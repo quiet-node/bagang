@@ -2,6 +2,7 @@
 
 use super::{answer, refuse_while_newer, request, same_version};
 use crate::ops::{self, Caller, OpError};
+use crate::plaid::{Bank, PlaidClient};
 use crate::storage::{Database, SafetyBackup};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -12,11 +13,13 @@ use axum::{Extension, Router};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// What the owner commands read besides the database: the backups folder, and the backup this server made before it upgraded the database.
+/// What the owner commands read besides the database: the data folder, the backups folder, the backup this server made before it upgraded the database, and the client of the stored Plaid keys.
 #[derive(Clone, Debug)]
 pub(super) struct Facts {
+    pub(super) data_dir: PathBuf,
     pub(super) backups: PathBuf,
     pub(super) upgrade: Option<SafetyBackup>,
+    pub(super) bank: Arc<Bank>,
 }
 
 /// The owner router. The version check wraps every route and the fallback.
@@ -29,6 +32,7 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/list_accounts", post(list_accounts))
         .route("/owner/create_account", post(create_account))
         .route("/owner/close_account", post(close_account))
+        .route("/owner/set_plaid_keys", post(set_plaid_keys))
         .route("/owner/import_ofx", post(import_ofx))
         // Every command above is refused while the database is newer than this engine; the two below still run (ADR-0017 decision 10).
         .route_layer(middleware::from_fn_with_state(
@@ -151,6 +155,34 @@ async fn close_account(State(database): State<Arc<Database>>, body: Bytes) -> Re
     let result = match request(&body) {
         Ok(request) => {
             ops::close_account(&database, Caller::Owner, request, jiff::Timestamp::now()).await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn set_plaid_keys(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::set_plaid_keys(
+                &database,
+                Caller::Owner,
+                request,
+                &facts.bank,
+                &facts.data_dir,
+                |keys| {
+                    PlaidClient::new(
+                        keys.environment,
+                        keys.client_id.clone(),
+                        keys.secret.clone(),
+                    )
+                },
+            )
+            .await
         }
         Err(error) => Err(error),
     };

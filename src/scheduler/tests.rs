@@ -138,7 +138,7 @@ async fn the_scheduler_checks_on_its_own_until_it_is_stopped() {
     let task = tokio::spawn(run(
         Arc::clone(&setup.database),
         setup.backups(),
-        None,
+        Arc::new(crate::plaid::Bank::default()),
         Duration::from_millis(10),
         async {
             let _ = stopped.await;
@@ -336,4 +336,38 @@ async fn a_poll_with_no_connection_succeeds() {
     let setup = Setup::new();
     check_with_bank(&setup, vec![], 0).await;
     assert!(setup.job(Job::BankPoll).await.unwrap().last_ok);
+}
+
+#[tokio::test]
+async fn keys_stored_while_the_scheduler_runs_turn_the_bank_poll_on() {
+    let setup = Setup::new();
+    let bank = Arc::new(crate::plaid::Bank::default());
+    let fake = crate::plaid::tests::serve(vec![]).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(run(
+        Arc::clone(&setup.database),
+        setup.backups(),
+        Arc::clone(&bank),
+        Duration::from_millis(10),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    for _ in 0..500 {
+        if setup.job(Job::Optimize).await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(setup.job(Job::BankPoll).await.is_none(), "no keys, no poll");
+    bank.replace(fake.client());
+    for _ in 0..500 {
+        if setup.job(Job::BankPoll).await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(setup.job(Job::BankPoll).await.unwrap().last_ok);
+    stop.send(()).unwrap();
+    task.await.unwrap();
 }

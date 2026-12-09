@@ -6,6 +6,7 @@ mod item;
 mod link;
 mod transactions;
 
+pub(crate) use link::SessionKind;
 #[cfg(test)]
 pub(crate) use transactions::Removed;
 pub(crate) use transactions::{Changes, History, Skipped, Transaction};
@@ -15,6 +16,7 @@ use reqwest::header::HeaderValue;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fmt;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 /// The version of Plaid's API the client is written against. Pinning it keeps the shape of every response fixed.
@@ -26,15 +28,32 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long opening a connection to Plaid may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The Plaid environment the keys belong to. One data folder holds one environment (ADR-0013 decision 12).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
+/// The Plaid environment the keys belong to. One data folder holds one environment (ADR-0013 decision 12). It is written `sandbox` or `production`, as the key file and the database hold it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Environment {
     Sandbox,
     Production,
 }
 
 impl Environment {
+    /// The environment's name, as the key file and the database hold it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Sandbox => "sandbox",
+            Self::Production => "production",
+        }
+    }
+
+    /// The environment of a stored name.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "sandbox" => Some(Self::Sandbox),
+            "production" => Some(Self::Production),
+            _ => None,
+        }
+    }
+
     /// The address of the environment's API.
     fn host(self) -> &'static str {
         match self {
@@ -133,6 +152,8 @@ impl PlaidError {
 #[derive(Debug)]
 pub(crate) struct PlaidClient {
     http: reqwest::Client,
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
+    environment: Environment,
     base: String,
     client_id: HeaderValue,
     secret: HeaderValue,
@@ -140,17 +161,32 @@ pub(crate) struct PlaidClient {
 
 impl PlaidClient {
     /// A client that calls the environment the keys belong to. Building it makes no call.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
     pub(crate) fn new(
         environment: Environment,
         client_id: Secret,
         secret: Secret,
     ) -> Result<Self, PlaidError> {
-        Self::at(environment.host().to_owned(), client_id, secret)
+        Self::at(
+            environment,
+            environment.host().to_owned(),
+            client_id,
+            secret,
+        )
     }
 
-    /// A client that calls `base`. Tests point it at a local stand-in for Plaid.
-    fn at(base: String, client_id: Secret, secret: Secret) -> Result<Self, PlaidError> {
+    /// The environment the client's keys belong to.
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
+    pub(crate) fn environment(&self) -> Environment {
+        self.environment
+    }
+
+    /// A client of `environment` that calls `base`. Tests point it at a local stand-in for Plaid.
+    fn at(
+        environment: Environment,
+        base: String,
+        client_id: Secret,
+        secret: Secret,
+    ) -> Result<Self, PlaidError> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(CALL_TIMEOUT)
@@ -159,6 +195,7 @@ impl PlaidClient {
             .map_err(PlaidError::Transport)?;
         Ok(Self {
             http,
+            environment,
             base,
             client_id: sensitive(&client_id)?,
             secret: sensitive(&secret)?,
@@ -194,6 +231,42 @@ impl PlaidClient {
         } else {
             Err(PlaidError::from_response(status, &body))
         }
+    }
+}
+
+/// The client of the stored Plaid keys, which the server holds while it runs. It is empty until keys are stored, and replaced when the owner replaces them, so the bank poll and every owner command use the keys stored last (ADR-0007 decisions 1 and 3).
+#[derive(Debug, Default)]
+pub(crate) struct Bank {
+    client: std::sync::RwLock<Option<Arc<PlaidClient>>>,
+    /// Held while keys are checked and stored, so two replacements never interleave.
+    replacing: tokio::sync::Mutex<()>,
+}
+
+impl Bank {
+    /// A holder of `client`, or an empty one.
+    pub(crate) fn new(client: Option<PlaidClient>) -> Self {
+        Self {
+            client: std::sync::RwLock::new(client.map(Arc::new)),
+            replacing: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// The client of the keys stored last, if any.
+    pub(crate) fn client(&self) -> Option<Arc<PlaidClient>> {
+        self.client
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Holds `client` in place of the one held.
+    pub(crate) fn replace(&self, client: PlaidClient) {
+        *self.client.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(client));
+    }
+
+    /// Waits until no other replacement runs, and holds the turn until the guard is dropped.
+    pub(crate) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.replacing.lock().await
     }
 }
 

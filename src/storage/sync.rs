@@ -3,7 +3,7 @@
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
 use super::rules::Setter;
 use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageError};
-use crate::plaid::{Changes, History};
+use crate::plaid::{Changes, Environment, History};
 use crate::secret::Secret;
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -41,6 +41,8 @@ pub(crate) struct LinkId(pub(crate) i64);
 #[derive(Debug)]
 pub(crate) struct PolledConnection {
     pub(crate) id: ConnectionId,
+    /// The provider's identifier for the connection.
+    pub(crate) provider_item: String,
     pub(crate) access_token: Secret,
     /// The stored bookmark, empty before the first fetch.
     pub(crate) cursor: String,
@@ -67,26 +69,43 @@ impl Reader<'_> {
     /// Every connection that is not removed, oldest first.
     pub(crate) fn connections_to_poll(&self) -> Result<Vec<PolledConnection>, StorageError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, access_token, cursor FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
+            "SELECT id, provider_item, access_token, cursor FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(PolledConnection {
                 id: ConnectionId(row.get(0)?),
-                access_token: Secret::new(row.get(1)?),
-                cursor: row.get(2)?,
+                provider_item: row.get(1)?,
+                access_token: Secret::new(row.get(2)?),
+                cursor: row.get(3)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The Plaid environment of each stored provider connection, removed ones included, each named once. An environment the schema does not allow is an error.
+    pub(crate) fn connection_environments(&self) -> Result<Vec<Environment>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT environment FROM provider_connections ORDER BY environment",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|name| {
+            let name = name?;
+            Environment::parse(&name).ok_or_else(|| {
+                StorageError::Internal("a provider connection names an unknown environment".into())
+            })
+        })
+        .collect()
     }
 }
 
 impl Database {
     /// Applies one whole update from `connection` in one write transaction: the added, modified and removed transactions, then the links from posted to pending transactions, then the new bookmark and the history status (ADR-0013 decision 3). An update that changes nothing writes no batch, but its bookmark is still saved. Any failure saves nothing, the bookmark included.
     ///
-    /// `from` is the bookmark the fetch began from. When the stored bookmark is no longer `from`, such as after a restore replaced the database while the update was fetched, nothing is saved, so no change between the two bookmarks is skipped; the next poll fetches again from the stored one.
+    /// `provider_item` is the provider's identifier of the connection the update was fetched for, and `from` the bookmark the fetch began from. When the connection stored under `connection` is no longer that one, or its bookmark is no longer `from`, such as after a restore replaced the database while the update was fetched, nothing is saved, so no change is applied to another connection and no change between the two bookmarks is skipped; the next poll fetches again from the stored one.
     pub(crate) fn apply_changes(
         &self,
         connection: ConnectionId,
+        provider_item: String,
         from: String,
         changes: Changes,
         now: Timestamp,
@@ -102,7 +121,7 @@ impl Database {
                 conn,
                 &batch,
                 |journal| journal.apply(connection, &changes),
-                |tx| keep(tx, connection, &from, &changes, now),
+                |tx| keep(tx, connection, &provider_item, &from, &changes, now),
             );
             let _ = reply.send(written.map(|(batch, applied)| Applied { batch, ..applied }));
         }));
@@ -154,10 +173,11 @@ impl Database {
     }
 }
 
-/// Saves the bookmark, the history status and the time of this successful update, and clears the connection's error (ADR-0023 decision 2), only while the stored bookmark is still `from`. Once the history is complete it stays complete.
+/// Saves the bookmark, the history status and the time of this successful update, and clears the connection's error (ADR-0023 decision 2), only while the connection stored under `connection` is still the provider's `provider_item` and its bookmark is still `from`. Once the history is complete it stays complete.
 fn keep(
     tx: &Transaction<'_>,
     connection: ConnectionId,
+    provider_item: &str,
     from: &str,
     changes: &Changes,
     now: Timestamp,
@@ -165,12 +185,13 @@ fn keep(
     let changed = tx.execute(
         "UPDATE provider_connections
          SET cursor = ?1, history_complete = max(history_complete, ?2), last_ok_at = ?3, last_error = NULL
-         WHERE id = ?4 AND cursor = ?5",
+         WHERE id = ?4 AND provider_item = ?5 AND cursor = ?6",
         params![
             changes.cursor,
             changes.history == History::Complete,
             now.as_millisecond(),
             connection.0,
+            provider_item,
             from
         ],
     )?;
@@ -178,7 +199,7 @@ fn keep(
         Ok(())
     } else {
         Err(StorageError::Internal(
-            "the connection's bookmark changed while its update was fetched".into(),
+            "the connection or its bookmark changed while its update was fetched".into(),
         ))
     }
 }
