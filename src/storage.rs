@@ -73,6 +73,9 @@ pub(crate) enum StorageError {
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,
+    /// No file import has this identifier.
+    #[error("no file import has this identifier")]
+    ImportNotFound,
     /// The account is closed, and accepts no import (ADR-0024 decision 13).
     #[error("the account is closed")]
     AccountClosed,

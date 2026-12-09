@@ -7,7 +7,7 @@ use crate::money::{Cents, ParseAmountError};
 use jiff::civil::Date;
 
 /// The layout an import command states. Every field is required, so a command that leaves one out is refused before any row is read (ADR-0024 decision 5).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Layout {
     /// The currency of every row of the file. Only `USD` is accepted.
@@ -21,7 +21,7 @@ pub(crate) struct Layout {
 }
 
 /// The date formats a CSV import accepts (ADR-0024 decision 18). The year always has four digits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum DateFormat {
     /// `2026-12-09`: two-digit month and day.
     #[serde(rename = "YYYY-MM-DD")]
@@ -35,7 +35,7 @@ pub(crate) enum DateFormat {
 }
 
 /// Where the amount is: one column with its sign rule, or a debit column and a credit column.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AmountColumns {
     /// One column, read by its sign rule.
@@ -45,7 +45,7 @@ pub(crate) enum AmountColumns {
 }
 
 /// What a positive number in a single amount column means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SignRule {
     /// Positive means money left the account, the engine's own rule: the amount is stored as read.

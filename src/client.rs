@@ -1,15 +1,17 @@
 //! The command-line tool's side of both channels: it sends an owner command over the owner socket, or an agent operation over HTTP to 127.0.0.1 with the key from `BAGANG_API_KEY`, and prints the answer (ADR-0010 decisions 5 and 6, ADR-0016 decisions 7 to 12, ADR-0025 decision 7).
 
-use crate::app::{self, AccountCommand, CategoryCommand, ImportCommand, KeyCommand, Kind};
+use crate::app::{self, AccountCommand, CategoryCommand, ImportCommand, KeyCommand, Kind, Sign};
+use crate::import::csv::{AmountColumns, DateFormat, Layout, SignRule};
 use crate::ops::{
     BackupRequest, CategoriesRequest, Change, CloseAccountRequest, CreateAccountRequest,
-    CreateKeyRequest, EditCategoriesRequest, HistoryRequest, ImportOfxRequest, ListAccountsRequest,
-    ListKeysRequest, RemoveKeyRequest, RestoreRequest, StatusRequest, VERSION,
+    CreateKeyRequest, EditCategoriesRequest, ExcludeImportRequest, HistoryRequest,
+    ImportCsvRequest, ImportOfxRequest, ListAccountsRequest, ListKeysRequest, RemoveKeyRequest,
+    RestoreRequest, StatusRequest, VERSION,
 };
 use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
-use crate::storage::{AccountId, CategoryId, CategoryKind, EntryId, KeyId, KeyKind};
+use crate::storage::{AccountId, CategoryId, CategoryKind, EntryId, ImportId, KeyId, KeyKind};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::path::Path;
 use std::process::ExitCode;
@@ -88,7 +90,7 @@ pub(crate) async fn account(
     }
 }
 
-/// Runs `bagang import ofx`, an owner command, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
+/// Runs `bagang import ofx`, `csv`, or `exclude`, owner commands, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
 pub(crate) async fn import(
     settings: &Settings,
     command: ImportCommand,
@@ -100,6 +102,57 @@ pub(crate) async fn import(
                 account: AccountId(account),
             };
             owner_command(settings, "import_ofx", &request).await
+        }
+        ImportCommand::Csv {
+            file,
+            account,
+            currency,
+            date_column,
+            date_format,
+            description_column,
+            amount_column,
+            sign,
+            debit_column,
+            credit_column,
+        } => {
+            let amount = match (amount_column, sign, debit_column, credit_column) {
+                (Some(column), Some(sign), None, None) => AmountColumns::Signed {
+                    column,
+                    sign: match sign {
+                        Sign::PositiveLeft => SignRule::PositiveLeft,
+                        Sign::PositiveEntered => SignRule::PositiveEntered,
+                    },
+                },
+                (None, None, Some(debit), Some(credit)) => {
+                    AmountColumns::DebitCredit { debit, credit }
+                }
+                _ => anyhow::bail!(
+                    "state the amount as --amount-column with --sign, or as --debit-column with --credit-column"
+                ),
+            };
+            let date_format = match date_format {
+                app::DateFormat::YearMonthDay => DateFormat::YearMonthDay,
+                app::DateFormat::MonthDayYear => DateFormat::MonthDayYear,
+                app::DateFormat::DayMonthYear => DateFormat::DayMonthYear,
+            };
+            let request = ImportCsvRequest {
+                file: std::path::absolute(file)?,
+                account: AccountId(account),
+                layout: Layout {
+                    currency,
+                    date_column,
+                    date_format,
+                    description_column,
+                    amount,
+                },
+            };
+            owner_command(settings, "import_csv", &request).await
+        }
+        ImportCommand::Exclude { id } => {
+            let request = ExcludeImportRequest {
+                import: ImportId(id),
+            };
+            owner_command(settings, "exclude_import", &request).await
         }
     }
 }

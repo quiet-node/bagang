@@ -1,4 +1,8 @@
-use super::{ImportOfxRequest, ImportReport, import_ofx};
+use super::{
+    ExcludeImportRequest, ExcludedImport, ImportCsvRequest, ImportOfxRequest, ImportReport,
+    exclude_import, import_csv, import_ofx,
+};
+use crate::import::csv::{AmountColumns, DateFormat, Layout, SignRule};
 use crate::ops::{
     Caller, CloseAccountRequest, CreateAccountRequest, OpError, UnreadableRow, close_account,
     create_account,
@@ -340,4 +344,279 @@ fn the_request_names_the_file_and_the_account_and_nothing_else() {
             "{invalid}"
         );
     }
+}
+
+/// The layout of a file with a `Date` column in `MM/DD/YYYY`, a `Description` column, and a `Debit` and a `Credit` column.
+fn debit_credit() -> Layout {
+    Layout {
+        currency: "USD".to_owned(),
+        date_column: "Date".to_owned(),
+        date_format: DateFormat::MonthDayYear,
+        description_column: "Description".to_owned(),
+        amount: AmountColumns::DebitCredit {
+            debit: "Debit".to_owned(),
+            credit: "Credit".to_owned(),
+        },
+    }
+}
+
+impl Fixture {
+    async fn import_csv(&self, file: PathBuf, layout: Layout) -> Result<ImportReport, OpError> {
+        let request = ImportCsvRequest {
+            file,
+            account: self.account,
+            layout,
+        };
+        import_csv(&self.database, Caller::Owner, request, now()).await
+    }
+
+    async fn exclude(&self, import: ImportId) -> Result<ExcludedImport, OpError> {
+        exclude_import(
+            &self.database,
+            Caller::Owner,
+            ExcludeImportRequest { import },
+            now(),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn a_csv_file_stores_a_debit_as_positive_and_a_credit_as_negative() {
+    let fixture = fixture().await;
+    let file = fixture.file(
+        "april.csv",
+        b"Date,Description,Debit,Credit\n12/1/2026,COFFEE,12.34,\n12/02/2026,PAYROLL,,2500.00\n",
+    );
+    let report = fixture.import_csv(file, debit_credit()).await.unwrap();
+    assert_eq!(
+        report,
+        ImportReport {
+            import: ImportId(1),
+            added: 2,
+            skipped: 0
+        }
+    );
+    let stored = transactions(&fixture.path);
+    assert_eq!(
+        stored
+            .iter()
+            .map(|row| (
+                row.amount,
+                row.posted_date.as_str(),
+                row.state.as_str(),
+                row.counted
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1234, "2026-12-01", "posted", true),
+            (-250_000, "2026-12-02", "posted", true)
+        ]
+    );
+    assert!(
+        file_links(&fixture.path)
+            .iter()
+            .all(|link| link.identifier.is_none())
+    );
+    let import = &file_imports(&fixture.path)[0];
+    assert_eq!(
+        (import.file_name.as_str(), import.format.as_str()),
+        ("april.csv", "csv")
+    );
+    assert_eq!(batches(&fixture.path)[1].operation, "import_file");
+}
+
+#[tokio::test]
+async fn a_signed_column_is_read_by_its_stated_sign_rule() {
+    let fixture = fixture().await;
+    let content = b"Posted,Memo,Amount\n2026-12-01,COFFEE,-12.34\n";
+    for (sign, stored) in [
+        (SignRule::PositiveEntered, 1234),
+        (SignRule::PositiveLeft, -1234),
+    ] {
+        let layout = Layout {
+            date_column: "Posted".to_owned(),
+            date_format: DateFormat::YearMonthDay,
+            description_column: "Memo".to_owned(),
+            amount: AmountColumns::Signed {
+                column: "Amount".to_owned(),
+                sign,
+            },
+            ..debit_credit()
+        };
+        let file = fixture.file("signed.csv", content);
+        fixture.import_csv(file, layout).await.unwrap();
+        assert_eq!(transactions(&fixture.path).last().unwrap().amount, stored);
+    }
+}
+
+#[tokio::test]
+async fn a_negative_number_in_the_debit_or_the_credit_column_refuses_the_file_whole() {
+    for (content, line) in [
+        "Date,Description,Debit,Credit\n12/01/2026,COFFEE,12.34,\n12/02/2026,REFUND,-5.00,\n",
+        "Date,Description,Debit,Credit\n12/01/2026,COFFEE,12.34,\n12/02/2026,REFUND,,-5.00\n",
+    ]
+    .into_iter()
+    .zip([3, 3])
+    {
+        let fixture = fixture().await;
+        let file = fixture.file("april.csv", content.as_bytes());
+        let Err(OpError::UnreadableRows { rows }) = fixture.import_csv(file, debit_credit()).await
+        else {
+            panic!("the file was imported");
+        };
+        assert_eq!(
+            rows,
+            [UnreadableRow {
+                row: line,
+                reason: "the debit or credit column holds a negative number"
+            }]
+        );
+        fixture.nothing_stored();
+    }
+}
+
+#[tokio::test]
+async fn a_row_with_an_amount_in_both_or_neither_column_or_three_decimal_places_refuses_the_file() {
+    let fixture = fixture().await;
+    let file = fixture.file(
+        "april.csv",
+        b"Date,Description,Debit,Credit\n12/01/2026,A,1.00,2.00\n12/01/2026,B,,\n12/01/2026,C,1.234,\n",
+    );
+    let Err(OpError::UnreadableRows { rows }) = fixture.import_csv(file, debit_credit()).await
+    else {
+        panic!("the file was imported");
+    };
+    assert_eq!(
+        rows,
+        [
+            UnreadableRow {
+                row: 2,
+                reason: "both the debit and the credit column hold an amount"
+            },
+            UnreadableRow {
+                row: 3,
+                reason: "neither the debit nor the credit column holds an amount"
+            },
+            UnreadableRow {
+                row: 4,
+                reason: "the amount has more than two decimal places"
+            },
+        ]
+    );
+    fixture.nothing_stored();
+}
+
+#[tokio::test]
+async fn a_stated_currency_other_than_usd_refuses_the_file_and_stores_nothing() {
+    let fixture = fixture().await;
+    let file = fixture.file(
+        "april.csv",
+        b"Date,Description,Debit,Credit\n12/01/2026,COFFEE,12.34,\n",
+    );
+    let layout = Layout {
+        currency: "EUR".to_owned(),
+        ..debit_credit()
+    };
+    let refused = fixture.import_csv(file, layout).await.unwrap_err();
+    assert_eq!(refused.code(), "currency_not_usd");
+    fixture.nothing_stored();
+}
+
+#[tokio::test]
+async fn a_csv_import_names_a_readable_file_and_an_open_account() {
+    let fixture = fixture().await;
+    let missing = fixture.dir.path().join("missing.csv");
+    let refused = fixture
+        .import_csv(missing, debit_credit())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "file_unreadable");
+    let file = fixture.file("april.csv", b"Date,Description,Debit,Credit\n");
+    let request = ImportCsvRequest {
+        file,
+        account: AccountId(9),
+        layout: debit_credit(),
+    };
+    let unknown = import_csv(&fixture.database, Caller::Owner, request, now())
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code(), "account_not_found");
+    fixture.nothing_stored();
+}
+
+#[test]
+fn a_csv_request_states_every_part_of_the_layout_and_the_engine_never_guesses() {
+    let full = serde_json::json!({
+        "file": "/tmp/april.csv",
+        "account": 1,
+        "layout": {
+            "currency": "USD",
+            "date_column": "Date",
+            "date_format": "MM/DD/YYYY",
+            "description_column": "Description",
+            "amount": {"debit_credit": {"debit": "Debit", "credit": "Credit"}}
+        }
+    });
+    let request: ImportCsvRequest = serde_json::from_value(full.clone()).unwrap();
+    assert_eq!(request.layout, debit_credit());
+    for part in [
+        "currency",
+        "date_column",
+        "date_format",
+        "description_column",
+        "amount",
+    ] {
+        let mut missing = full.clone();
+        missing["layout"].as_object_mut().unwrap().remove(part);
+        assert!(
+            serde_json::from_value::<ImportCsvRequest>(missing).is_err(),
+            "{part}"
+        );
+    }
+    let mut no_sign = full;
+    no_sign["layout"]["amount"] = serde_json::json!({"signed": {"column": "Amount"}});
+    assert!(serde_json::from_value::<ImportCsvRequest>(no_sign).is_err());
+}
+
+#[tokio::test]
+async fn excluding_an_import_stops_counting_its_transactions_and_keeps_them() {
+    let fixture = fixture().await;
+    let file = fixture.file(
+        "april.csv",
+        b"Date,Description,Debit,Credit\n12/01/2026,COFFEE,12.34,\n",
+    );
+    let report = fixture.import_csv(file, debit_credit()).await.unwrap();
+    assert_eq!(
+        fixture.exclude(report.import).await.unwrap(),
+        ExcludedImport { excluded: true }
+    );
+    let stored = transactions(&fixture.path);
+    assert_eq!(stored.len(), 1);
+    assert!(!stored[0].counted);
+    assert_eq!(file_links(&fixture.path).len(), 1);
+    assert_eq!(
+        batches(&fixture.path)[2],
+        StoredBatch {
+            actor: "owner".to_owned(),
+            operation: "exclude_import".to_owned()
+        }
+    );
+    assert_eq!(
+        fixture.exclude(report.import).await.unwrap(),
+        ExcludedImport { excluded: false },
+        "sent twice, the second changes nothing"
+    );
+    assert_eq!(batches(&fixture.path).len(), 3);
+    let unknown = fixture.exclude(ImportId(9)).await.unwrap_err();
+    assert_eq!(unknown.code(), "import_not_found");
+}
+
+#[test]
+fn an_exclude_request_names_the_import_and_nothing_else() {
+    let request: ExcludeImportRequest = serde_json::from_str(r#"{"import": 3}"#).unwrap();
+    assert_eq!(request.import, ImportId(3));
+    assert!(
+        serde_json::from_str::<ExcludeImportRequest>(r#"{"import": 3, "preview": true}"#).is_err()
+    );
 }

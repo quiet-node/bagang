@@ -1,11 +1,11 @@
 //! File import (ADR-0024): the owner commands that import a bank file into an account.
 
 use super::{Caller, OpError, UnreadableRow, gone, owner_only};
-use crate::import::ofx;
+use crate::import::{csv, ofx};
 use crate::storage::{
     AccountId, Actor, Database, Format, ImportId, ImportedRow, Mode, NewBatch, Operation,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The request of `import_ofx`: the file, by its full path, and the account it goes into.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -13,6 +13,28 @@ use std::path::PathBuf;
 pub(crate) struct ImportOfxRequest {
     pub(crate) file: PathBuf,
     pub(crate) account: AccountId,
+}
+
+/// The request of `import_csv`: the file, the account it goes into, and the layout of the file, every part of which is stated (ADR-0024 decision 5).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImportCsvRequest {
+    pub(crate) file: PathBuf,
+    pub(crate) account: AccountId,
+    pub(crate) layout: csv::Layout,
+}
+
+/// The request of `exclude_import`: the import, by the identifier its report gave.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExcludeImportRequest {
+    pub(crate) import: ImportId,
+}
+
+/// The answer of `exclude_import`: false when the import was already excluded, and nothing changed.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ExcludedImport {
+    pub(crate) excluded: bool,
 }
 
 /// The report of an import: the import, which is its own source, how many transactions were added, and how many were skipped because they were not in US dollars (ADR-0024 decision 9).
@@ -31,13 +53,7 @@ pub(crate) async fn import_ofx(
     now: jiff::Timestamp,
 ) -> Result<ImportReport, OpError> {
     owner_only(&caller)?;
-    let file = request.file.clone();
-    let bytes = tokio::task::spawn_blocking(move || std::fs::read(file))
-        .await
-        .map_err(|error| OpError::Internal(Box::new(error)))?
-        .map_err(|_| OpError::FileUnreadable {
-            file: request.file.clone(),
-        })?;
+    let bytes = read(&request.file).await?;
     let parsed = ofx::parse(&bytes).map_err(|refusal| OpError::FileRefused {
         reason: refusal.to_string(),
     })?;
@@ -62,8 +78,91 @@ pub(crate) async fn import_ofx(
             description: row.description,
         })
         .collect();
-    let file_name = request
-        .file
+    let mut report = store(
+        database,
+        &request.file,
+        request.account,
+        Format::Ofx,
+        rows,
+        now,
+    )
+    .await?;
+    report.skipped = parsed.skipped_not_usd;
+    Ok(report)
+}
+
+/// Imports a CSV file into an account that exists and is open, in one owner batch, read by the layout the request states (ADR-0024 decisions 5 to 8 and 18). The stated currency must be `USD`. Either every row is stored as posted, or nothing is stored and the refusal names the rows that cannot be read. An owner command.
+pub(crate) async fn import_csv(
+    database: &Database,
+    caller: Caller,
+    request: ImportCsvRequest,
+    now: jiff::Timestamp,
+) -> Result<ImportReport, OpError> {
+    owner_only(&caller)?;
+    let bytes = read(&request.file).await?;
+    let rows = csv::parse(&bytes, &request.layout)?
+        .into_iter()
+        .map(|row| ImportedRow {
+            identifier: None,
+            posted: row.date,
+            amount: row.amount,
+            description: row.description,
+        })
+        .collect();
+    store(
+        database,
+        &request.file,
+        request.account,
+        Format::Csv,
+        rows,
+        now,
+    )
+    .await
+}
+
+/// Excludes an import in one owner batch: its links are kept and stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and writes no batch. The owner undo command undoes the batch (#35). An owner command.
+pub(crate) async fn exclude_import(
+    database: &Database,
+    caller: Caller,
+    request: ExcludeImportRequest,
+    now: jiff::Timestamp,
+) -> Result<ExcludedImport, OpError> {
+    owner_only(&caller)?;
+    let batch = NewBatch {
+        actor: Actor::Owner,
+        operation: Operation::ExcludeImport,
+        now,
+    };
+    let (_, excluded) = database
+        .write(batch, Mode::Save, move |journal| {
+            journal.exclude_import(request.import)
+        })
+        .await
+        .map_err(gone)??;
+    Ok(ExcludedImport { excluded })
+}
+
+/// Reads the whole file on a blocking thread.
+async fn read(file: &Path) -> Result<Vec<u8>, OpError> {
+    let path = file.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::read(path))
+        .await
+        .map_err(|error| OpError::Internal(Box::new(error)))?
+        .map_err(|_| OpError::FileUnreadable {
+            file: file.to_path_buf(),
+        })
+}
+
+/// Stores the rows read from `file` as one import into `account`, in one owner batch, and reports it with none skipped.
+async fn store(
+    database: &Database,
+    file: &Path,
+    account: AccountId,
+    format: Format,
+    rows: Vec<ImportedRow>,
+    now: jiff::Timestamp,
+) -> Result<ImportReport, OpError> {
+    let file_name = file
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -72,17 +171,16 @@ pub(crate) async fn import_ofx(
         operation: Operation::ImportFile,
         now,
     };
-    let account = request.account;
     let (_, imported) = database
         .write(batch, Mode::Save, move |journal| {
-            journal.import_file(account, &file_name, Format::Ofx, &rows)
+            journal.import_file(account, &file_name, format, &rows)
         })
         .await
         .map_err(gone)??;
     Ok(ImportReport {
         import: imported.import,
         added: imported.added,
-        skipped: parsed.skipped_not_usd,
+        skipped: 0,
     })
 }
 
