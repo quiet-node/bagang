@@ -292,9 +292,64 @@ fn a_missing_field_makes_its_row_unreadable() {
 
 #[test]
 fn an_empty_field_is_missing() {
+    for style in [Style::Sgml, Style::Xml] {
+        let mut parts = transaction("1.00", "20261201", "A-1", "X");
+        parts[3] = leaf("FITID", "");
+        let file = file_with(style, &statement(style, Some("USD"), &[parts]));
+        let read = parsed(&file);
+        assert!(read.rows.is_empty(), "{style:?}");
+        assert_eq!(
+            read.unreadable[0].problem,
+            Problem::Missing(Field::Id),
+            "{style:?}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_leaf_does_not_hide_the_fields_after_it() {
+    let with_empty = |empty: &'static str, rest: Vec<Part>| {
+        let mut parts = vec![
+            leaf("DTPOSTED", "20261201"),
+            leaf("TRNAMT", "-1.00"),
+            leaf("FITID", "A-1"),
+            leaf(empty, ""),
+        ];
+        parts.extend(rest);
+        parts
+    };
+    let transactions = [
+        with_empty("CHECKNUM", vec![leaf("NAME", "COFFEE SHOP")]),
+        with_empty("NAME", vec![leaf("MEMO", "THE MEMO")]),
+        with_empty("MEMO", vec![leaf("NAME", "THE NAME")]),
+    ];
+    for style in [Style::Sgml, Style::Xml] {
+        let file = file_with(style, &statement(style, Some("USD"), &transactions));
+        let read = parsed(&file);
+        let descriptions: Vec<&str> = read
+            .rows
+            .iter()
+            .map(|row| row.description.as_received())
+            .collect();
+        assert_eq!(
+            descriptions,
+            ["COFFEE SHOP", "THE MEMO", "THE NAME"],
+            "{style:?}"
+        );
+        assert!(read.unreadable.is_empty(), "{style:?}");
+    }
+}
+
+#[test]
+fn an_empty_aggregate_in_a_transaction_keeps_its_children() {
     let mut parts = transaction("1.00", "20261201", "A-1", "X");
-    parts[3] = raw("<FITID>\n");
-    assert_eq!(problem_of(parts), Problem::Missing(Field::Id));
+    parts.push(raw("<CURRENCY>\n<CURRATE>1.1\n<CURSYM>EUR\n</CURRENCY>\n"));
+    parts.push(raw(
+        "<BANKACCTTO>\n<BANKID>1\n<ACCTID>2\n<ACCTTYPE>SAVINGS\n</BANKACCTTO>\n",
+    ));
+    let read = parsed(&sgml_file(&[parts]));
+    assert_eq!(read.skipped_not_usd, 1);
+    assert!(read.unreadable.is_empty());
 }
 
 #[test]
@@ -574,6 +629,12 @@ fn an_end_tag_with_no_open_element_refuses_the_file() {
 #[test]
 fn deep_nesting_refuses_the_file() {
     let file = format!("<OFX>{}", "<A>".repeat(100_000));
+    assert_eq!(parse(file.as_bytes()), Err(Refusal::Malformed));
+}
+
+#[test]
+fn a_cdata_section_refuses_the_file() {
+    let file = sgml_file(&[transaction("1.00", "20261201", "A-1", "<![CDATA[A > B]]>")]);
     assert_eq!(parse(file.as_bytes()), Err(Refusal::Malformed));
 }
 
