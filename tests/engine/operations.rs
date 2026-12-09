@@ -391,6 +391,83 @@ fn an_operation_sent_with_another_method_is_answered_with_the_envelope() {
 }
 
 #[test]
+fn the_queue_classify_and_explain_commands_run_by_key_kind_and_log_no_bank_text() {
+    let e = engine();
+    for key in [&e.read_only, &e.sorter, &e.full] {
+        let queue = agent(&e.folders, key, &["queue"]);
+        assert!(queue.status.success(), "{queue:?}");
+        assert_eq!(printed(&queue)["data"]["total"], 0);
+    }
+    let merchant = [
+        "classify",
+        "999",
+        "--category",
+        "1",
+        "--merchant",
+        "SENTINEL-MERCHANT",
+    ];
+    refused(&agent(&e.folders, &e.read_only, &merchant), "not_allowed");
+    refused(
+        &agent(&e.folders, &e.sorter, &merchant),
+        "transaction_not_in_queue",
+    );
+    let transfer = ["classify", "999", "--category", "20", "--only-this"];
+    refused(
+        &agent(&e.folders, &e.sorter, &transfer),
+        "transfer_needs_full_key",
+    );
+    refused(
+        &agent(&e.folders, &e.full, &transfer),
+        "transaction_not_in_queue",
+    );
+    let explain = ["category", "explain", "999"];
+    refused(&agent(&e.folders, &e.sorter, &explain), "not_allowed");
+    refused(
+        &agent(&e.folders, &e.full, &explain),
+        "transaction_not_found",
+    );
+    let listed = agent(&e.folders, &e.sorter, &["category", "list"]);
+    assert_eq!(printed(&listed)["data"]["rules_total"], 0, "{listed:?}");
+
+    let Engine {
+        folders, server, ..
+    } = e;
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    for (agent, code) in [
+        ("reader", "not_allowed"),
+        ("sorter", "transaction_not_in_queue"),
+        ("sorter", "transfer_needs_full_key"),
+        ("sorter", "not_allowed"),
+    ] {
+        let found = log.lines().any(|line| {
+            line.contains("refused")
+                && line.contains(&format!("agent={agent}"))
+                && line.contains(code)
+        });
+        assert!(found, "{agent} {code}: {log}");
+    }
+    assert!(!log.contains("SENTINEL"), "the log holds bank text: {log}");
+}
+
+#[test]
+fn classify_states_its_scope_on_the_command_line() {
+    let e = engine();
+    let output = agent(&e.folders, &e.full, &["classify", "1", "--category", "1"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let both = [
+        "classify",
+        "1",
+        "--category",
+        "1",
+        "--only-this",
+        "--merchant",
+        "SHOP",
+    ];
+    assert_eq!(agent(&e.folders, &e.full, &both).status.code(), Some(2));
+}
+
+#[test]
 fn a_read_only_or_full_key_finds_transactions_and_reads_accounts_and_sync_status() {
     let e = engine();
     let created = e

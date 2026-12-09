@@ -2,7 +2,7 @@
 
 use super::{
     AccountId, BatchId, CategoryRequestId, ConnectionId, ImportId, KeyId, LinkId, Reader, Record,
-    StorageError, TransactionId,
+    RuleId, StorageError, TransactionId,
 };
 use rusqlite::params;
 
@@ -33,6 +33,20 @@ pub(crate) enum ActorKind {
     Engine,
 }
 
+impl ActorKind {
+    /// The actor whose stored name is `name`.
+    pub(super) fn stored(name: &str) -> Result<Self, StorageError> {
+        match name {
+            "agent" => Ok(Self::Agent),
+            "owner" => Ok(Self::Owner),
+            "engine" => Ok(Self::Engine),
+            _ => Err(StorageError::Internal(
+                "a batch has an unknown actor".into(),
+            )),
+        }
+    }
+}
+
 /// One journal entry with its batch's facts. `agent` is the key's name when an agent made the batch. A value is JSON, and `None` is no value.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct Entry {
@@ -60,7 +74,7 @@ impl Reader<'_> {
             "SELECT journal_entries.id, batch_id, batches.created_at, batches.actor, keys.name, batches.operation,
                     journal_entries.key_id, category_request_id, journal_entries.account_id,
                     journal_entries.provider_connection_id, journal_entries.transaction_id, transaction_link_id,
-                    journal_entries.file_import_id, field, old_value, new_value
+                    journal_entries.file_import_id, journal_entries.rule_id, field, old_value, new_value
              FROM journal_entries
              JOIN batches ON batches.id = journal_entries.batch_id
              LEFT JOIN keys ON keys.id = batches.agent_key_id
@@ -86,10 +100,11 @@ impl Reader<'_> {
                     row.get(10)?,
                     row.get(11)?,
                     row.get(12)?,
+                    row.get(13)?,
                 ],
-                field: row.get(13)?,
-                old: row.get(14)?,
-                new: row.get(15)?,
+                field: row.get(14)?,
+                old: row.get(15)?,
+                new: row.get(16)?,
             })
         })?;
         rows.map(|row| row?.into_entry()).collect()
@@ -119,7 +134,7 @@ struct RawEntry {
     agent: Option<String>,
     operation: String,
     /// The record columns, in the order of [`Record`]'s variants; exactly one is set.
-    records: [Option<i64>; 7],
+    records: [Option<i64>; 8],
     field: Option<String>,
     old: Option<String>,
     new: Option<String>,
@@ -128,26 +143,26 @@ struct RawEntry {
 impl RawEntry {
     fn into_entry(self) -> Result<Entry, StorageError> {
         let internal = |error: &'static str| StorageError::Internal(error.into());
-        let actor = match self.actor.as_str() {
-            "agent" => ActorKind::Agent,
-            "owner" => ActorKind::Owner,
-            "engine" => ActorKind::Engine,
-            _ => return Err(internal("a batch has an unknown actor")),
-        };
+        let actor = ActorKind::stored(&self.actor)?;
         let record = match self.records {
-            [Some(id), None, None, None, None, None, None] => Record::Key(KeyId(id)),
-            [None, Some(id), None, None, None, None, None] => {
+            [Some(id), None, None, None, None, None, None, None] => Record::Key(KeyId(id)),
+            [None, Some(id), None, None, None, None, None, None] => {
                 Record::CategoryRequest(CategoryRequestId(id))
             }
-            [None, None, Some(id), None, None, None, None] => Record::Account(AccountId(id)),
-            [None, None, None, Some(id), None, None, None] => {
+            [None, None, Some(id), None, None, None, None, None] => Record::Account(AccountId(id)),
+            [None, None, None, Some(id), None, None, None, None] => {
                 Record::ProviderConnection(ConnectionId(id))
             }
-            [None, None, None, None, Some(id), None, None] => {
+            [None, None, None, None, Some(id), None, None, None] => {
                 Record::Transaction(TransactionId(id))
             }
-            [None, None, None, None, None, Some(id), None] => Record::TransactionLink(LinkId(id)),
-            [None, None, None, None, None, None, Some(id)] => Record::FileImport(ImportId(id)),
+            [None, None, None, None, None, Some(id), None, None] => {
+                Record::TransactionLink(LinkId(id))
+            }
+            [None, None, None, None, None, None, Some(id), None] => {
+                Record::FileImport(ImportId(id))
+            }
+            [None, None, None, None, None, None, None, Some(id)] => Record::Rule(RuleId(id)),
             _ => return Err(internal("a journal entry names no single record")),
         };
         let value = |text: Option<String>| {
@@ -157,9 +172,16 @@ impl RawEntry {
         };
         let mut old = value(self.old)?;
         let mut new = value(self.new)?;
-        if matches!(record, Record::Transaction(_)) {
-            hide_bank_text(self.field.as_deref(), &mut old);
-            hide_bank_text(self.field.as_deref(), &mut new);
+        match record {
+            Record::Transaction(_) => {
+                hide_bank_text(self.field.as_deref(), "description", &mut old);
+                hide_bank_text(self.field.as_deref(), "description", &mut new);
+            }
+            Record::Rule(_) => {
+                hide_bank_text(self.field.as_deref(), "text", &mut old);
+                hide_bank_text(self.field.as_deref(), "text", &mut new);
+            }
+            _ => {}
         }
         Ok(Entry {
             id: EntryId(self.id),
@@ -177,19 +199,19 @@ impl RawEntry {
     }
 }
 
-/// What History shows in place of a transaction's description until the cleaned copy for agents exists (ADR-0008 decisions 3, 4 and 6). The journal keeps the text as received.
+/// What History shows in place of bank text, a transaction's description or a rule's merchant text, until History returns the cleaned copy in a `bank_text` field (ADR-0008 decisions 3, 4 and 6). The journal keeps the text as received.
 const HIDDEN_BANK_TEXT: &str = "[bank text]";
 
-/// Hides the description in the value of a transaction entry: the value of its `description` field, or the `description` of the whole row.
-fn hide_bank_text(field: Option<&str>, value: &mut Option<serde_json::Value>) {
+/// Hides the bank text `name` in the value of an entry: the value of its `name` field, or the `name` of the whole row.
+fn hide_bank_text(field: Option<&str>, name: &str, value: &mut Option<serde_json::Value>) {
     let Some(value) = value else {
         return;
     };
     match field {
-        Some("description") => *value = serde_json::Value::from(HIDDEN_BANK_TEXT),
+        Some(field) if field == name => *value = serde_json::Value::from(HIDDEN_BANK_TEXT),
         None => {
-            if let Some(description) = value.get_mut("description") {
-                *description = serde_json::Value::from(HIDDEN_BANK_TEXT);
+            if let Some(text) = value.get_mut(name) {
+                *text = serde_json::Value::from(HIDDEN_BANK_TEXT);
             }
         }
         Some(_) => {}

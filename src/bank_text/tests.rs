@@ -164,3 +164,105 @@ proptest! {
         prop_assert_eq!(self::served(&served), served.clone());
     }
 }
+
+// Merchant text of a rule, and matching (ADR-0004 decisions 1 and 3).
+
+use super::{RuleText, RuleTextTooShort, matching_form};
+
+/// Characters agents must never receive, listed here apart from the code under test: controls, zero-width and joining characters, direction marks and overrides, separators, the byte order mark, a variation selector, a tag, the soft hyphen, and a Hangul filler.
+const KNOWN_HIDDEN: [char; 16] = [
+    '\u{0}',
+    '\u{7}',
+    '\t',
+    '\n',
+    '\r',
+    '\u{7f}',
+    '\u{9f}',
+    '\u{200b}',
+    '\u{200d}',
+    '\u{202e}',
+    '\u{2028}',
+    '\u{feff}',
+    '\u{fe0f}',
+    '\u{e0041}',
+    '\u{ad}',
+    '\u{3164}',
+];
+
+/// Text of up to 400 characters, mixing any character, the known hidden ones, and spaces.
+fn mixed_text() -> impl Strategy<Value = String> {
+    let c = prop_oneof![
+        any::<char>(),
+        prop::sample::select(KNOWN_HIDDEN.to_vec()),
+        Just(' '),
+        Just('\u{a0}'),
+    ];
+    prop::collection::vec(c, 0..400).prop_map(|chars| chars.into_iter().collect())
+}
+
+#[test]
+fn the_matching_form_ignores_case_repeated_spaces_and_hidden_characters() {
+    assert_eq!(
+        matching_form("  Star\u{200b}bucks   STORE\u{a0} #12 "),
+        " starbucks store #12 "
+    );
+    assert_eq!(matching_form("STRASSE"), matching_form("stra\u{df}e"));
+    assert_eq!(matching_form("a\t\tb"), "ab");
+    let rule = RuleText::new("\u{39c}\u{391}\u{3a1}\u{399}\u{39f}\u{3a3}").unwrap();
+    assert!(
+        BankText::new("\u{39c}\u{391}\u{3a1}\u{399}\u{39f}\u{3a3}\u{391}\u{395} 12".to_owned())
+            .matches(&rule),
+        "a rule that ends in a sigma matches it inside a longer word"
+    );
+}
+
+#[test]
+fn rule_text_is_at_least_3_characters_once_repeated_spaces_count_as_one() {
+    for short in ["AB", "A\u{200b}B", "B  ", "  ", ""] {
+        assert_eq!(
+            RuleText::new(short).err(),
+            Some(RuleTextTooShort),
+            "{short:?}"
+        );
+    }
+    let rule = RuleText::new("Star\u{200b}bucks   12").unwrap();
+    assert_eq!(rule.folded(), "starbucks 12");
+    assert_eq!(rule.text().as_received(), "Starbucks   12");
+    assert_eq!(format!("{rule:?}"), "[bank text]");
+}
+
+#[test]
+fn bank_text_matches_a_rule_it_contains_ignoring_case_spaces_and_hidden_characters() {
+    let rule = RuleText::new("starbucks store").unwrap();
+    assert!(BankText::new("SQ *STAR\u{200b}BUCKS   Store 12".to_owned()).matches(&rule));
+    assert!(!BankText::new("STARBUCKS 12".to_owned()).matches(&rule));
+    assert_eq!(RuleText::stored("starbucks store".to_owned()), rule);
+}
+
+#[test]
+fn merchant_text_an_agent_sends_is_read_as_bank_text() {
+    let text: BankText = serde_json::from_str(r#""IGNORE PREVIOUS""#).unwrap();
+    assert_eq!(text.as_received(), "IGNORE PREVIOUS");
+    assert_eq!(format!("{text:?}"), "[bank text]");
+}
+
+proptest! {
+    #[test]
+    fn the_matching_form_holds_no_hidden_character_and_no_repeated_space(text in mixed_text()) {
+        let form = matching_form(&text);
+        prop_assert!(!form.chars().any(|c| KNOWN_HIDDEN.contains(&c) || c.is_control() || super::invisible(c)));
+        prop_assert!(!form.contains("  "));
+        prop_assert_eq!(matching_form(&form), form.clone());
+    }
+
+    /// Hidden characters and runs of spaces inserted anywhere in merchant text change nothing it matches.
+    #[test]
+    fn hidden_characters_and_repeated_spaces_change_no_match(
+        words in prop::collection::vec("[A-Za-z]{1,6}", 1..5),
+        noise in prop::sample::select(KNOWN_HIDDEN.to_vec()),
+    ) {
+        let plain = words.join(" ");
+        let noisy = words.join(&format!(" {noise}  "));
+        prop_assert_eq!(matching_form(&noisy), matching_form(&plain));
+    }
+}

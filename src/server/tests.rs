@@ -4,7 +4,7 @@ use super::{
 };
 use crate::ops::OpError;
 use crate::settings::Settings;
-use crate::storage::DATABASE_FILE;
+use crate::storage::{CategoryId, DATABASE_FILE, RuleId, TransactionId};
 use axum::http::StatusCode;
 use std::path::Path;
 
@@ -205,6 +205,49 @@ async fn each_code_has_its_status() {
             OpError::DatabaseNewer { found: 2, known: 1 },
             StatusCode::SERVICE_UNAVAILABLE,
         ),
+        (OpError::TooManyTransactions, StatusCode::BAD_REQUEST),
+        (
+            OpError::TransactionNotInQueue {
+                transaction: TransactionId(4),
+            },
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            OpError::TransactionNotFound {
+                transaction: TransactionId(4),
+            },
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            OpError::CategoryNotFound {
+                category: CategoryId(9),
+            },
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            OpError::TransferNeedsFullKey {
+                category: CategoryId(20),
+            },
+            StatusCode::FORBIDDEN,
+        ),
+        (OpError::RuleTextTooShort, StatusCode::BAD_REQUEST),
+        (
+            OpError::RuleTextDoesNotMatch {
+                transaction: TransactionId(4),
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            OpError::RuleExists { rule: RuleId(2) },
+            StatusCode::CONFLICT,
+        ),
+        (
+            OpError::MerchantCategoryConflict {
+                first: TransactionId(4),
+                second: TransactionId(5),
+            },
+            StatusCode::BAD_REQUEST,
+        ),
     ];
     for (error, expected) in cases {
         let code = error.code();
@@ -260,6 +303,118 @@ async fn temporary_backup_files_are_removed_from_both_folders_at_start() {
     for file in &left {
         assert!(!file.exists(), "{file:?}");
     }
+}
+
+/// A log writer that keeps every line in memory.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn no_refusal_on_the_rule_path_carries_the_merchant_text_in_its_answer_or_its_log_line() {
+    use crate::bank_text::BankText;
+    use crate::ops::{
+        Agent, Caller, Classification, ClassifyRequest, CreateKeyRequest, classify, create_key,
+    };
+    use crate::storage::{KeyKind, Opened, testing};
+
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = crate::storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let connection = testing::add_connection(&path, "item-1", "token");
+    let account = testing::add_account(&path, connection, "account-1");
+    let first = testing::add_transaction(
+        &path,
+        account,
+        "2026-12-01",
+        "SENTINEL MERCHANT 1",
+        "posted",
+    );
+    let now = jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap();
+    let request = CreateKeyRequest {
+        name: "claude".to_owned(),
+        kind: KeyKind::Full,
+    };
+    let key = create_key(&database, Caller::Owner, request, now)
+        .await
+        .unwrap();
+    let caller = Caller::Agent(Agent {
+        id: key.id,
+        name: key.name,
+        kind: KeyKind::Full,
+    });
+    let send = |transaction, text: &str| ClassifyRequest {
+        transactions: vec![Classification::Merchant {
+            transaction,
+            category: CategoryId(1),
+            merchant_text: BankText::new(text.to_owned()),
+        }],
+        preview: false,
+    };
+    let mut seen = String::new();
+    let mut codes = Vec::new();
+    for text in ["S\u{200b}E", "SENTINEL ELSEWHERE"] {
+        let request = send(first, text);
+        seen.push_str(&format!("{request:?}\n"));
+        let error = classify(&database, caller.clone(), request, now)
+            .await
+            .unwrap_err();
+        codes.push(error.code());
+        seen.push_str(&format!("{error:?} {error} {}\n", error.hint()));
+        seen.push_str(&body(answer::<()>(Err(error))).await.1);
+    }
+    classify(
+        &database,
+        caller.clone(),
+        send(first, "sentinel merchant"),
+        now,
+    )
+    .await
+    .unwrap();
+    let second = testing::add_transaction(
+        &path,
+        account,
+        "2026-12-02",
+        "SENTINEL MERCHANT 2",
+        "posted",
+    );
+    let error = classify(&database, caller, send(second, "Sentinel  Merchant"), now)
+        .await
+        .unwrap_err();
+    codes.push(error.code());
+    seen.push_str(&format!("{error:?} {error} {}\n", error.hint()));
+    seen.push_str(&body(answer::<()>(Err(error))).await.1);
+    seen.push_str(&String::from_utf8(captured.0.lock().unwrap().clone()).unwrap());
+
+    assert_eq!(
+        codes,
+        [
+            "rule_text_too_short",
+            "rule_text_does_not_match",
+            "rule_exists"
+        ]
+    );
+    assert!(!seen.to_lowercase().contains("sentinel"), "{seen}");
 }
 
 #[tokio::test]

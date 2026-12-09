@@ -1,5 +1,6 @@
 //! The change journal (ADR-0003): every change is written with its journal entry, in one transaction, inside a batch.
 
+use super::rules::RuleId;
 use super::sync::{ConnectionId, LinkId, TransactionId};
 use super::{AccountId, CategoryRequestId, ImportId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -7,7 +8,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 /// A batch identifier. It only grows, and is never reused (ADR-0003 decision 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(transparent)]
-pub(crate) struct BatchId(pub(super) i64);
+pub(crate) struct BatchId(pub(crate) i64);
 
 /// Who made a batch (ADR-0023 decision 8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +30,8 @@ pub(crate) enum Operation {
     CloseAccount,
     /// The engine's batch that applies one update from the provider (ADR-0013 decision 3). It is never undone (ADR-0003 decision 8).
     ProviderSync,
+    /// An agent's classify (ADR-0004 decisions 3 and 10).
+    Classify,
     /// The owner's batch that stores one file import (ADR-0024 decision 6).
     ImportFile,
     /// The owner's batch that excludes one file import (ADR-0024 decision 14). The owner undo command undoes it (#35).
@@ -46,6 +49,7 @@ impl Operation {
             Self::CreateAccount => "create_account",
             Self::CloseAccount => "close_account",
             Self::ProviderSync => "provider_sync",
+            Self::Classify => "classify",
             Self::ImportFile => "import_file",
             Self::ExcludeImport => "exclude_import",
         }
@@ -67,7 +71,7 @@ pub(crate) struct NewBatch {
     pub(crate) now: jiff::Timestamp,
 }
 
-/// The record a journal entry names. Each kind of record has its own column, a foreign key. History shows it as `{"key": 3}`, `{"category_request": 1}`, or `{"account": 2}`.
+/// The record a journal entry names. Each kind of record has its own column, a foreign key. History shows it as `{"key": 3}`, `{"category_request": 1}`, `{"account": 2}`, or `{"rule": 4}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Record {
@@ -77,6 +81,7 @@ pub(crate) enum Record {
     ProviderConnection(ConnectionId),
     Transaction(TransactionId),
     TransactionLink(LinkId),
+    Rule(RuleId),
     FileImport(ImportId),
 }
 
@@ -114,6 +119,11 @@ impl Record {
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 link.0,
             ),
+            Self::Rule(rule) => (
+                "INSERT INTO journal_entries (batch_id, rule_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rule.0,
+            ),
             Self::FileImport(import) => (
                 "INSERT INTO journal_entries (batch_id, file_import_id, field, old_value, new_value)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -133,7 +143,6 @@ pub(crate) struct Journal<'t> {
 
 impl Journal<'_> {
     /// The batch being written.
-    #[expect(dead_code, reason = "called from #13")]
     pub(crate) fn batch(&self) -> BatchId {
         self.batch
     }
