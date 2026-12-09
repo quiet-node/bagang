@@ -7,7 +7,6 @@ use crate::bank_text::BankText;
 use crate::money::Cents;
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
-use std::collections::HashMap;
 
 /// A file import's identifier.
 #[derive(
@@ -55,7 +54,7 @@ pub(crate) struct Imported {
 impl Journal<'_> {
     /// Stores one file import into `account`, which must exist and be open, and each of `rows` as a posted transaction linked to it, each with its journal entry (ADR-0024 decisions 6 and 8).
     ///
-    /// A row whose identifier an earlier row of the file already gave is the same transaction and adds nothing (ADR-0006 decision 1). A file cannot change bank facts (ADR-0003 decision 3), so the same identifier with other facts is an error and the caller refuses such a file before it gets here.
+    /// An identifier is unique within its import: the caller refuses a file that repeats one before it gets here, and the schema refuses it again.
     pub(crate) fn import_file(
         &mut self,
         account: AccountId,
@@ -88,26 +87,13 @@ impl Journal<'_> {
             "excluded": false,
         });
         self.record(Record::FileImport(import), None, None, Some(&made))?;
-        let mut held: HashMap<&str, &ImportedRow> = HashMap::new();
-        let mut added = 0;
         for row in rows {
-            if let Some(identifier) = row.identifier.as_deref() {
-                match held.get(identifier) {
-                    Some(earlier) if *earlier == row => continue,
-                    Some(_) => {
-                        return Err(StorageError::Internal(
-                            "a file gives one identifier to two different transactions".into(),
-                        ));
-                    }
-                    None => {
-                        held.insert(identifier, row);
-                    }
-                }
-            }
             self.add_imported(account, import, row)?;
-            added += 1;
         }
-        Ok(Imported { import, added })
+        Ok(Imported {
+            import,
+            added: rows.len(),
+        })
     }
 
     /// Stores one posted transaction and its link to `import`, each with its journal entry. The transaction's entry holds the same row as one a provider supplied.

@@ -193,26 +193,29 @@ async fn a_file_with_an_unreadable_row_stores_nothing_and_names_each_row_by_its_
 }
 
 #[tokio::test]
-async fn one_identifier_given_to_two_different_transactions_refuses_the_file() {
+async fn one_identifier_given_to_two_transactions_refuses_the_file_and_names_both_rows() {
     let fixture = fixture().await;
     let file = fixture.file(
         "march.ofx",
         ofx(
             "USD",
             &[
-                ("-12.34", "20261201", "F-1", "COFFEE"),
-                ("-99.00", "20261201", "F-1", "COFFEE"),
+                ("-4.50", "20261201", "F-1", "COFFEE"),
+                ("-4.50", "20261201", "F-1", "COFFEE"),
             ],
         )
         .as_bytes(),
     );
-    let refused = fixture.import(file, fixture.account).await.unwrap_err();
-    assert_eq!(refused.code(), "unreadable_rows");
-    assert!(
-        refused.to_string().contains(
-            "row 18 (an earlier transaction of the file has this identifier (FITID) with other facts)"
-        ),
-        "{refused}"
+    let Err(OpError::UnreadableRows { rows }) = fixture.import(file, fixture.account).await else {
+        panic!("the file was imported");
+    };
+    let reason = "another transaction of the file has the same bank identifier (FITID)";
+    assert_eq!(
+        rows,
+        [
+            UnreadableRow { row: 11, reason },
+            UnreadableRow { row: 18, reason }
+        ]
     );
     fixture.nothing_stored();
 }

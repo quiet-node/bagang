@@ -452,40 +452,53 @@ fn a_repeated_field_makes_its_row_unreadable() {
 }
 
 #[test]
-fn an_id_given_to_two_transactions_with_the_same_facts_is_one_transaction() {
-    let file = sgml_file(&[
-        transaction("-12.34", "20261201", "A-1", "COFFEE"),
-        transaction("-12.34", "20261201", "A-1", "COFFEE"),
-    ]);
-    assert_eq!(
-        parsed(&file),
-        Parsed {
-            rows: vec![row("A-1", date(2026, 12, 1), 1234, "COFFEE")],
-            skipped_not_usd: 0,
-            unreadable: vec![],
-        }
-    );
+fn an_id_given_to_more_than_one_transaction_makes_every_row_that_carries_it_unreadable() {
+    let same = transaction("-4.50", "20261201", "A-1", "COFFEE");
+    for repeated in [
+        same.clone(),
+        transaction("-99.00", "20261201", "A-1", "COFFEE"),
+        transaction("-4.50", "20261202", "A-1", "TEA"),
+    ] {
+        let file = sgml_file(&[
+            same.clone(),
+            transaction("-1.00", "20261201", "A-2", "BUS"),
+            repeated.clone(),
+            repeated,
+        ]);
+        let read = parsed(&file);
+        assert_eq!(read.rows, [row("A-2", date(2026, 12, 1), 100, "BUS")]);
+        let expected: Vec<Unreadable> = [1, 3, 4]
+            .into_iter()
+            .map(|number| Unreadable {
+                number,
+                line: line_of_transaction(&file, number),
+                problem: Problem::IdRepeated,
+            })
+            .collect();
+        assert_eq!(read.unreadable, expected);
+    }
 }
 
 #[test]
-fn an_id_given_to_two_transactions_with_other_facts_makes_the_later_unreadable() {
-    for later in [
-        transaction("-99.00", "20261201", "A-1", "COFFEE"),
-        transaction("-12.34", "20261202", "A-1", "COFFEE"),
-        transaction("-12.34", "20261201", "A-1", "TEA"),
-    ] {
-        let file = sgml_file(&[transaction("-12.34", "20261201", "A-1", "COFFEE"), later]);
-        let read = parsed(&file);
-        assert_eq!(read.rows, [row("A-1", date(2026, 12, 1), 1234, "COFFEE")]);
-        assert_eq!(
-            read.unreadable,
-            [Unreadable {
-                number: 2,
-                line: line_of_transaction(&file, 2),
-                problem: Problem::IdTaken,
-            }]
-        );
-    }
+fn a_repeated_id_sits_among_the_other_unreadable_rows_in_file_order() {
+    let file = sgml_file(&[
+        transaction("-4.50", "20261201", "A-1", "COFFEE"),
+        transaction("-1.234", "20261201", "A-2", "BUS"),
+        transaction("-4.50", "20261201", "A-1", "COFFEE"),
+    ]);
+    let problems: Vec<(usize, Problem)> = parsed(&file)
+        .unreadable
+        .iter()
+        .map(|unreadable| (unreadable.number, unreadable.problem))
+        .collect();
+    assert_eq!(
+        problems,
+        [
+            (1, Problem::IdRepeated),
+            (2, Problem::Invalid(Field::Amount)),
+            (3, Problem::IdRepeated)
+        ]
+    );
 }
 
 #[test]
@@ -938,7 +951,7 @@ proptest! {
     fn ofx_1_and_ofx_2_files_read_every_transaction_exactly(
         transactions in prop::collection::vec(stored_transaction(), 0..6),
     ) {
-        // One identifier with other facts is unreadable, so each transaction has its own.
+        // A repeated identifier is unreadable, so each transaction has its own.
         let ids: std::collections::BTreeSet<&String> = transactions.iter().map(|(id, ..)| id).collect();
         prop_assume!(ids.len() == transactions.len());
         let parts: Vec<Vec<Part>> = transactions
@@ -1029,7 +1042,7 @@ fn every_problem_has_its_own_reason_that_names_its_field() {
             ]
         })
         .collect();
-    problems.push(Problem::IdTaken);
+    problems.push(Problem::IdRepeated);
     let reasons: std::collections::BTreeSet<&str> =
         problems.iter().map(|problem| problem.reason()).collect();
     assert_eq!(reasons.len(), problems.len());
@@ -1047,7 +1060,7 @@ fn every_problem_has_its_own_reason_that_names_its_field() {
             Problem::Missing(Field::Id)
             | Problem::Repeated(Field::Id)
             | Problem::Invalid(Field::Id)
-            | Problem::IdTaken => "FITID",
+            | Problem::IdRepeated => "FITID",
             Problem::Missing(Field::Description)
             | Problem::Repeated(Field::Description)
             | Problem::Invalid(Field::Description) => "NAME or MEMO",

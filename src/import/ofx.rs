@@ -9,13 +9,13 @@
 //! - The currency is the transaction's `CURRENCY` aggregate when it has one, and the statement's `CURDEF` otherwise. `ORIGCURRENCY` means the amount was already converted to `CURDEF`. A transaction not in US dollars is skipped and counted; one whose currency is unknown is unreadable.
 //! - The description is `NAME`, or `MEMO` when there is no `NAME`, or empty. A `NAME` inside `PAYEE` is not the description. The text is held as received, apart from the markup: the whitespace at its ends and the entities `&amp;`, `&lt;`, `&gt;`, `&quot;`, and `&apos;`. Text that is not UTF-8 is unreadable, never decoded with a guessed encoding.
 //! - A field given twice in one transaction makes it unreadable.
-//! - `FITID` is at most 255 bytes of printable ASCII, the limit OFX sets; any other identifier is unreadable. Two transactions with one identifier and the same facts are one transaction (ADR-0006 decision 1); with other facts, the later one is unreadable.
+//! - `FITID` is at most 255 bytes of printable ASCII, the limit OFX sets; any other identifier is unreadable. An identifier that more than one transaction of the file carries makes each of them unreadable.
 //! - A field of a transaction is read wherever it sits inside the transaction, unless it is inside one of the transaction's aggregates, such as `PAYEE`. So an empty OFX 1 leaf, which has no end tag and holds the elements after it, never hides a field, and an extension aggregate is read past. A field inside an extension counts as given twice, or as the field when the transaction has none of its own. A CDATA section refuses the file.
 
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use jiff::civil::Date;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// One transaction read from the file, in US dollars. Every row from a file is posted (ADR-0024 decision 8).
 #[derive(Debug, PartialEq, Eq)]
@@ -46,8 +46,8 @@ pub(crate) enum Problem {
     Missing(Field),
     Repeated(Field),
     Invalid(Field),
-    /// An earlier transaction of the file has the same identifier and other facts. A file cannot change a transaction it already gave (ADR-0003 decision 3).
-    IdTaken,
+    /// Another transaction of the file has the same identifier. Some banks build it from the date and the amount, so two real purchases can share one; neither is guessed to be a copy.
+    IdRepeated,
 }
 
 impl Problem {
@@ -81,8 +81,8 @@ impl Problem {
             }
             Self::Invalid(Field::Description) => "the description (NAME or MEMO) is not UTF-8 text",
             Self::Invalid(Field::Currency) => "the currency is not a three-letter code",
-            Self::IdTaken => {
-                "an earlier transaction of the file has this identifier (FITID) with other facts"
+            Self::IdRepeated => {
+                "another transaction of the file has the same bank identifier (FITID)"
             }
         }
     }
@@ -327,8 +327,10 @@ struct Reader<'a> {
     transaction: Option<Pending<'a>>,
     transactions: usize,
     parsed: Parsed,
-    /// The place in `parsed.rows` of the row with each identifier.
-    ids: HashMap<String, usize>,
+    /// The number and line of the first transaction read with each identifier.
+    ids: HashMap<String, (usize, usize)>,
+    /// The identifiers more than one transaction carries.
+    repeated: HashSet<String>,
 }
 
 impl<'a> Reader<'a> {
@@ -483,23 +485,41 @@ impl<'a> Reader<'a> {
         }
         match self.statements {
             0 => Err(Refusal::NoStatement),
-            _ => Ok(self.parsed),
+            _ => {
+                let mut parsed = self.parsed;
+                if !self.repeated.is_empty() {
+                    parsed.rows.retain(|row| !self.repeated.contains(&row.id));
+                    parsed
+                        .unreadable
+                        .sort_by_key(|unreadable| unreadable.number);
+                }
+                Ok(parsed)
+            }
         }
     }
 }
 
 impl Reader<'_> {
-    /// Adds a transaction's row, counts it as skipped, or records why it cannot be read. A row whose identifier an earlier row has is the same transaction when their facts agree.
+    /// Adds a transaction's row, counts it as skipped, or records why it cannot be read. A second transaction with an identifier already read makes both unreadable; [`Reader::finish`] drops the first one's row.
     fn add(&mut self, transaction: &Pending<'_>, curdef: Option<&[u8]>) {
         let problem = match read(transaction, curdef) {
             Ok(Some(row)) => match self.ids.get(&row.id) {
                 None => {
-                    self.ids.insert(row.id.clone(), self.parsed.rows.len());
+                    let place = (transaction.number, transaction.line);
+                    self.ids.insert(row.id.clone(), place);
                     self.parsed.rows.push(row);
                     return;
                 }
-                Some(&earlier) if self.parsed.rows.get(earlier) == Some(&row) => return,
-                Some(_) => Problem::IdTaken,
+                Some(&(number, line)) => {
+                    if self.repeated.insert(row.id) {
+                        self.parsed.unreadable.push(Unreadable {
+                            number,
+                            line,
+                            problem: Problem::IdRepeated,
+                        });
+                    }
+                    Problem::IdRepeated
+                }
             },
             Ok(None) => {
                 self.parsed.skipped_not_usd += 1;

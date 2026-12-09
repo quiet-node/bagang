@@ -223,31 +223,14 @@ fn a_csv_import_links_each_row_with_no_identifier() {
 }
 
 #[test]
-fn an_identifier_repeated_with_the_same_facts_is_one_transaction() {
-    let setup = setup();
-    let imported = setup
-        .import(
-            setup.account,
-            Format::Ofx,
-            vec![
-                row(Some("F-1"), 1234, "2026-12-01", "COFFEE"),
-                row(Some("F-1"), 1234, "2026-12-01", "COFFEE"),
-            ],
-        )
-        .unwrap();
-    assert_eq!(imported.added, 1);
-    assert_eq!(transactions(path(&setup)).len(), 1);
-}
-
-#[test]
-fn an_identifier_repeated_with_other_facts_stores_nothing() {
+fn an_identifier_repeated_within_one_import_stores_nothing() {
     let setup = setup();
     let refused = setup.import(
         setup.account,
         Format::Ofx,
         vec![
-            row(Some("F-1"), 1234, "2026-12-01", "COFFEE"),
-            row(Some("F-1"), 999, "2026-12-01", "COFFEE"),
+            row(Some("F-1"), 450, "2026-12-01", "COFFEE"),
+            row(Some("F-1"), 450, "2026-12-01", "COFFEE"),
         ],
     );
     assert!(matches!(refused, Err(StorageError::Internal(_))));
