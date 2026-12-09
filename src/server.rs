@@ -289,7 +289,10 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::VersionMismatch { .. }
         | OpError::CategoryRequestWaiting { .. }
         | OpError::BackupNewer { .. } => StatusCode::CONFLICT,
-        OpError::CategoryNameInvalid | OpError::BackupInvalid { .. } => StatusCode::BAD_REQUEST,
+        OpError::CategoryNameInvalid
+        | OpError::BackupInvalid { .. }
+        | OpError::CurrencyNotUsd
+        | OpError::UnreadableRows { .. } => StatusCode::BAD_REQUEST,
         OpError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         OpError::TimedOut | OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {
             StatusCode::SERVICE_UNAVAILABLE

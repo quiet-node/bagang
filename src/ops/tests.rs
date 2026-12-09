@@ -2,9 +2,11 @@ use super::backup::{BackupMade, NOTICE};
 use super::{
     Agent, BackupFailure, BackupRequest, Backups, BeforeChange, Caller, Change, CreateKeyRequest,
     EditCategoriesRequest, HistoryRequest, ListKeysRequest, NewerReport, OpError, RemoveKeyRequest,
-    RestoreRequest, Status, StatusRequest, VERSION, backup, create_key, edit_categories, history,
-    list_keys, remove_key, restore, status,
+    RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, backup, create_key,
+    edit_categories, history, list_keys, remove_key, restore, status,
 };
+use crate::import::csv::{CsvError, Problem, Unreadable};
+use crate::money::ParseAmountError;
 use crate::storage::{
     self, BackupError, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyId, KeyKind,
     NewerDatabase, Opened, RestoreError, SafetyBackup, StorageError,
@@ -51,6 +53,13 @@ fn every_error() -> Vec<OpError> {
         },
         OpError::RequestTooLarge,
         OpError::TimedOut,
+        OpError::CurrencyNotUsd,
+        OpError::UnreadableRows {
+            rows: vec![UnreadableRow {
+                row: 3,
+                reason: "the date is not a real date in the stated format",
+            }],
+        },
     ];
     for error in &all {
         match error {
@@ -75,7 +84,9 @@ fn every_error() -> Vec<OpError> {
             OpError::CategoryNameInvalid
             | OpError::CategoryRequestWaiting { .. }
             | OpError::RequestTooLarge
-            | OpError::TimedOut => {}
+            | OpError::TimedOut
+            | OpError::CurrencyNotUsd
+            | OpError::UnreadableRows { .. } => {}
         }
     }
     all
@@ -93,6 +104,7 @@ fn codes_are_stable() {
             "backups_unreachable",
             "category_name_invalid",
             "category_request_waiting",
+            "currency_not_usd",
             "database_newer",
             "host_refused",
             "internal",
@@ -108,6 +120,7 @@ fn codes_are_stable() {
             "request_too_large",
             "timed_out",
             "unknown_operation",
+            "unreadable_rows",
             "version_mismatch",
             "version_missing",
         ]
@@ -123,6 +136,43 @@ fn codes_are_lower_snake_case() {
             "{code}"
         );
     }
+}
+
+#[test]
+fn a_csv_refusal_maps_to_its_code() {
+    assert_eq!(
+        OpError::from(CsvError::CurrencyNotUsd).code(),
+        "currency_not_usd"
+    );
+    let error = OpError::from(CsvError::UnreadableRows(vec![
+        Unreadable {
+            row: 3,
+            problem: Problem::NegativeInColumn,
+        },
+        Unreadable {
+            row: 7,
+            problem: Problem::Amount(ParseAmountError::TooManyDecimals),
+        },
+    ]));
+    assert_eq!(error.code(), "unreadable_rows");
+    assert_eq!(
+        error.to_string(),
+        "the file cannot be imported, because these rows cannot be read: row 3 (the debit or credit column holds a negative number), row 7 (the amount has more than two decimal places)"
+    );
+}
+
+#[test]
+fn a_report_of_unreadable_rows_names_the_first_twenty_and_counts_the_rest() {
+    let rows = (1..=25)
+        .map(|row| UnreadableRow {
+            row,
+            reason: "the date is not a real date in the stated format",
+        })
+        .collect();
+    let message = OpError::UnreadableRows { rows }.to_string();
+    assert!(message.contains("row 20 (the date"), "{message}");
+    assert!(!message.contains("row 21 "), "{message}");
+    assert!(message.ends_with(", and 5 more rows"), "{message}");
 }
 
 #[test]

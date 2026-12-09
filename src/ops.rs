@@ -15,6 +15,7 @@ pub(crate) use keys::{
 };
 pub(crate) use restore::{RestoreRequest, restore};
 
+use crate::import::csv::CsvError;
 use crate::storage::{
     BackupError, CategoryRequestId, Database, Job, KeyId, KeyKind, NewerDatabase, RestoreError,
     SafetyBackup, StorageError,
@@ -230,6 +231,38 @@ pub(crate) enum OpError {
     /// The request ran past its time limit and runs on to completion (ADR-0025 decision 16).
     #[error("the request ran longer than 30 seconds, and its outcome is unknown")]
     TimedOut,
+    /// A CSV import states a currency other than US dollars (ADR-0024 decision 5).
+    #[error("the file's stated currency is not USD, and only US dollars are stored")]
+    CurrencyNotUsd,
+    /// Rows of a bank file cannot be read, so the whole file is refused and nothing is stored (ADR-0024 decision 6).
+    #[error("{}", unreadable_message(rows))]
+    UnreadableRows { rows: Vec<UnreadableRow> },
+}
+
+/// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UnreadableRow {
+    pub(crate) row: u64,
+    pub(crate) reason: &'static str,
+}
+
+/// Most unreadable rows one message names; the rest are counted.
+const NAMED_ROWS: usize = 20;
+
+fn unreadable_message(rows: &[UnreadableRow]) -> String {
+    let named: Vec<String> = rows
+        .iter()
+        .take(NAMED_ROWS)
+        .map(|unreadable| format!("row {} ({})", unreadable.row, unreadable.reason))
+        .collect();
+    let mut message = format!(
+        "the file cannot be imported, because these rows cannot be read: {}",
+        named.join(", ")
+    );
+    if let Some(more) = rows.len().checked_sub(NAMED_ROWS).filter(|more| *more > 0) {
+        message.push_str(&format!(", and {more} more rows"));
+    }
+    message
 }
 
 impl OpError {
@@ -258,6 +291,8 @@ impl OpError {
             Self::CategoryRequestWaiting { .. } => "category_request_waiting",
             Self::RequestTooLarge => "request_too_large",
             Self::TimedOut => "timed_out",
+            Self::CurrencyNotUsd => "currency_not_usd",
+            Self::UnreadableRows { .. } => "unreadable_rows",
         }
     }
 
@@ -310,6 +345,12 @@ impl OpError {
             Self::TimedOut => {
                 "send the same request again: it is safe, and a change already made is not made twice"
             }
+            Self::CurrencyNotUsd => {
+                "state the currency as USD; a file in another currency cannot be imported"
+            }
+            Self::UnreadableRows { .. } => {
+                "nothing was stored; fix those rows in the file, or the layout the command states, and import the file again"
+            }
         }
     }
 }
@@ -343,6 +384,23 @@ impl From<RestoreError> for OpError {
             RestoreError::Newer { found, known } => Self::BackupNewer { found, known },
             RestoreError::Backup(error) => error.into(),
             RestoreError::Storage(error) => error.into(),
+        }
+    }
+}
+
+impl From<CsvError> for OpError {
+    fn from(error: CsvError) -> Self {
+        match error {
+            CsvError::CurrencyNotUsd => Self::CurrencyNotUsd,
+            CsvError::UnreadableRows(rows) => Self::UnreadableRows {
+                rows: rows
+                    .into_iter()
+                    .map(|unreadable| UnreadableRow {
+                        row: unreadable.row,
+                        reason: unreadable.problem.reason(),
+                    })
+                    .collect(),
+            },
         }
     }
 }
