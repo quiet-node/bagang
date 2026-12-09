@@ -1,14 +1,15 @@
 //! The command-line tool's side of both channels: it sends an owner command over the owner socket, or an agent operation over HTTP to 127.0.0.1 with the key from `BAGANG_API_KEY`, and prints the answer (ADR-0010 decisions 5 and 6, ADR-0016 decisions 7 to 12, ADR-0025 decision 7).
 
-use crate::app::{self, CategoryCommand, KeyCommand, Kind};
+use crate::app::{self, AccountCommand, CategoryCommand, KeyCommand, Kind};
 use crate::ops::{
-    BackupRequest, CategoriesRequest, Change, CreateKeyRequest, EditCategoriesRequest,
-    HistoryRequest, ListKeysRequest, RemoveKeyRequest, RestoreRequest, StatusRequest, VERSION,
+    BackupRequest, CategoriesRequest, Change, CloseAccountRequest, CreateAccountRequest,
+    CreateKeyRequest, EditCategoriesRequest, HistoryRequest, ListAccountsRequest, ListKeysRequest,
+    RemoveKeyRequest, RestoreRequest, StatusRequest, VERSION,
 };
 use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
-use crate::storage::{CategoryId, CategoryKind, EntryId, KeyId, KeyKind};
+use crate::storage::{AccountId, CategoryId, CategoryKind, EntryId, KeyId, KeyKind};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::path::Path;
 use std::process::ExitCode;
@@ -61,6 +62,28 @@ pub(crate) async fn key(settings: &Settings, command: KeyCommand) -> anyhow::Res
         }
         KeyCommand::Remove { id } => {
             owner_command(settings, "remove_key", &RemoveKeyRequest { id: KeyId(id) }).await
+        }
+    }
+}
+
+/// Runs `bagang account list`, `create`, or `close`, owner commands, as [`status`] does.
+pub(crate) async fn account(
+    settings: &Settings,
+    command: AccountCommand,
+) -> anyhow::Result<ExitCode> {
+    match command {
+        AccountCommand::List { cursor } => {
+            let request = ListAccountsRequest {
+                cursor: cursor.map(AccountId),
+            };
+            owner_command(settings, "list_accounts", &request).await
+        }
+        AccountCommand::Create { name } => {
+            owner_command(settings, "create_account", &CreateAccountRequest { name }).await
+        }
+        AccountCommand::Close { id } => {
+            let request = CloseAccountRequest { id: AccountId(id) };
+            owner_command(settings, "close_account", &request).await
         }
     }
 }
