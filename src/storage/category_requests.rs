@@ -1,5 +1,6 @@
 //! Category requests as stored (ADR-0023 decision 11, ADR-0009): held through the journal, never deleted. A request is only held here; approval, decline, and lapse arrive with #18.
 
+use super::categories::fold;
 use super::journal::Record;
 use super::{Journal, KeyId, StorageError};
 use rusqlite::{OptionalExtension, params};
@@ -40,18 +41,38 @@ impl CategoryKind {
             Self::Transfer => "transfer",
         }
     }
+
+    /// The kind whose stored name is `name`.
+    pub(super) fn stored(name: &str) -> Result<Self, StorageError> {
+        match name {
+            "spending" => Ok(Self::Spending),
+            "income" => Ok(Self::Income),
+            "transfer" => Ok(Self::Transfer),
+            _ => Err(StorageError::Internal(
+                "a category has an unknown kind".into(),
+            )),
+        }
+    }
 }
 
 impl Journal<'_> {
     /// Holds a waiting request from the agent `key` to create the category `name` of `kind`, and journals the new row.
     ///
-    /// A request identical to one that is waiting, the same change, name, and kind from any key, is refused with the waiting request's identifier (ADR-0025 decision 15).
+    /// A request for a name that a category holds, ignoring case, is refused (ADR-0009 decision 6). A request identical to one that is waiting, the same change, name, and kind from any key, is refused with the waiting request's identifier (ADR-0025 decision 15).
     pub(crate) fn request_category(
         &mut self,
         key: KeyId,
         name: &str,
         kind: CategoryKind,
     ) -> Result<CategoryRequestId, StorageError> {
+        let taken: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM categories WHERE folded_name = ?1)",
+            params![fold(name)],
+            |row| row.get(0),
+        )?;
+        if taken {
+            return Err(StorageError::CategoryNameTaken);
+        }
         let waiting = self
             .tx
             .query_row(

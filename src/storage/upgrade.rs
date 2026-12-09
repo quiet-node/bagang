@@ -20,10 +20,15 @@ macro_rules! step {
 }
 
 /// Every upgrade step, in order. The first schema may change until `v0.0.1` is tagged; after the tag, every change is a new step.
-pub(super) const STEPS: &[Step] = &[step!(1)];
+pub(super) const STEPS: &[Step] = &[step!(1), step!(2), step!(3)];
 
 /// The newest schema version this engine knows.
 pub(crate) const SCHEMA_VERSION: u32 = STEPS[STEPS.len() - 1].version;
+
+/// The newest schema version that `steps` reach: the version of the last step, or 0 when there is none.
+pub(super) fn newest(steps: &[Step]) -> u32 {
+    steps.last().map_or(0, |step| step.version)
+}
 
 /// What the runner did.
 #[derive(Debug, PartialEq, Eq)]
@@ -48,7 +53,7 @@ pub(super) fn run(conn: &mut Connection, steps: &[Step]) -> Result<Outcome, Stor
 
 /// Runs the pending steps in one immediate transaction, with foreign key checks already off.
 fn apply(conn: &mut Connection, steps: &[Step]) -> Result<Outcome, StorageError> {
-    let known = steps.last().map_or(0, |step| step.version);
+    let known = newest(steps);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let found = user_version(&tx)?;
     if found > known {

@@ -128,7 +128,9 @@ fn opening_a_new_file_creates_the_current_schema() {
     assert_eq!(
         tables(&conn),
         [
+            "accounts",
             "batches",
+            "categories",
             "category_requests",
             "journal_entries",
             "keys",
@@ -408,9 +410,11 @@ fn every_reference_is_a_foreign_key_and_none_cascades() {
     let expected: BTreeSet<String> = [
         "batches.agent_key_id -> keys.id",
         "batches.undone_by_batch_id -> batches.id",
+        "categories.merged_into_category_id -> categories.id",
         "category_requests.applied_batch_id -> batches.id",
         "category_requests.created_batch_id -> batches.id",
         "category_requests.key_id -> keys.id",
+        "journal_entries.account_id -> accounts.id",
         "journal_entries.batch_id -> batches.id",
         "journal_entries.category_request_id -> category_requests.id",
         "journal_entries.key_id -> keys.id",
@@ -584,6 +588,60 @@ fn a_journal_entry_names_exactly_one_record_in_its_batch_with_json_values() {
         "INSERT INTO journal_entries (batch_id, key_id, field, new_value) VALUES (1, 1, 'name', '\"a\"')",
     )
     .unwrap();
+
+    conn.execute_batch("INSERT INTO accounts (name) VALUES ('Checking')")
+        .unwrap();
+    for refused in [
+        "INSERT INTO journal_entries (batch_id, key_id, account_id, new_value) VALUES (1, 1, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, category_request_id, account_id, new_value) VALUES (1, 1, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, account_id, new_value) VALUES (1, 999, '{}')",
+    ] {
+        assert_refused(&conn, refused);
+    }
+    conn.execute_batch(
+        "INSERT INTO journal_entries (batch_id, account_id, field, old_value, new_value) VALUES (1, 1, 'closed', 'false', 'true')",
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_account_holds_a_name_and_whether_it_is_closed_and_is_never_deleted() {
+    let (_dir, conn) = fresh_schema();
+    for refused in [
+        "INSERT INTO accounts (name) VALUES (NULL)",
+        "INSERT INTO accounts (name, closed) VALUES ('Checking', 2)",
+        "INSERT INTO accounts (name, closed) VALUES ('Checking', NULL)",
+    ] {
+        assert_refused(&conn, refused);
+    }
+    conn.execute_batch(
+        "INSERT INTO accounts (name) VALUES ('Savings');
+         INSERT INTO accounts (name, institution, last_four) VALUES ('Card', 'First Bank', '0042');
+         UPDATE accounts SET closed = 1 WHERE id = 2;",
+    )
+    .unwrap();
+    let accounts: Vec<(String, Option<String>, Option<String>, i64)> = conn
+        .prepare("SELECT name, institution, last_four, closed FROM accounts ORDER BY id")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        accounts,
+        [
+            ("Savings".to_owned(), None, None, 0),
+            (
+                "Card".to_owned(),
+                Some("First Bank".to_owned()),
+                Some("0042".to_owned()),
+                1
+            ),
+        ]
+    );
+    assert_refused(&conn, "DELETE FROM accounts");
 }
 
 #[test]
@@ -684,4 +742,30 @@ fn a_category_request_holds_a_known_change_kind_and_state_and_keeps_its_facts() 
         &conn,
         "UPDATE category_requests SET state = 'declined', applied_batch_id = NULL",
     );
+}
+
+#[test]
+fn a_category_holds_a_known_kind_and_a_plain_name_unique_ignoring_case_and_is_never_deleted() {
+    let (_dir, conn) = fresh_schema();
+    let insert = |values: &str| {
+        format!(
+            "INSERT INTO categories (name, folded_name, kind, merged_into_category_id) VALUES ({values})"
+        )
+    };
+    for refused in [
+        "'Tea', 'tea', 'savings', NULL",
+        "'Tea', 'tea', NULL, NULL",
+        "NULL, 'tea', 'spending', NULL",
+        "'Tea', NULL, 'spending', NULL",
+        "'', '', 'spending', NULL",
+        "'12345678901234567890123456789012345678901', '12345678901234567890123456789012345678901', 'spending', NULL",
+        "'GROCERIES', 'groceries', 'spending', NULL",
+        "'Tea', 'tea', 'spending', 999",
+    ] {
+        assert_refused(&conn, &insert(refused));
+    }
+    conn.execute_batch(&insert("'Tea', 'tea', 'spending', 1"))
+        .unwrap();
+    assert_refused(&conn, "DELETE FROM categories");
+    assert_refused(&conn, "DELETE FROM categories WHERE name = 'Tea'");
 }
