@@ -9,11 +9,13 @@
 //! - The currency is the transaction's `CURRENCY` aggregate when it has one, and the statement's `CURDEF` otherwise. `ORIGCURRENCY` means the amount was already converted to `CURDEF`. A transaction not in US dollars is skipped and counted; one whose currency is unknown is unreadable.
 //! - The description is `NAME`, or `MEMO` when there is no `NAME`, or empty. A `NAME` inside `PAYEE` is not the description. The text is held as received, apart from the markup: the whitespace at its ends and the entities `&amp;`, `&lt;`, `&gt;`, `&quot;`, and `&apos;`. Text that is not UTF-8 is unreadable, never decoded with a guessed encoding.
 //! - A field given twice in one transaction makes it unreadable.
+//! - `FITID` is at most 255 bytes of printable ASCII, the limit OFX sets; any other identifier is unreadable. An identifier that more than one transaction of the file carries makes each of them unreadable.
 //! - A field of a transaction is read wherever it sits inside the transaction, unless it is inside one of the transaction's aggregates, such as `PAYEE`. So an empty OFX 1 leaf, which has no end tag and holds the elements after it, never hides a field, and an extension aggregate is read past. A field inside an extension counts as given twice, or as the field when the transaction has none of its own. A CDATA section refuses the file.
 
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use jiff::civil::Date;
+use std::collections::{HashMap, HashSet};
 
 /// One transaction read from the file, in US dollars. Every row from a file is posted (ADR-0024 decision 8).
 #[derive(Debug, PartialEq, Eq)]
@@ -44,6 +46,46 @@ pub(crate) enum Problem {
     Missing(Field),
     Repeated(Field),
     Invalid(Field),
+    /// Another transaction of the file has the same identifier. Some banks build it from the date and the amount, so two real purchases can share one; neither is guessed to be a copy.
+    IdRepeated,
+}
+
+impl Problem {
+    /// The problem in words, for the report. It names the field and never quotes the file.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Missing(Field::Amount) => "the transaction has no amount (TRNAMT)",
+            Self::Missing(Field::Date) => "the transaction has no posted date (DTPOSTED)",
+            Self::Missing(Field::Id) => "the transaction has no identifier (FITID)",
+            Self::Missing(Field::Description) => {
+                "the transaction has no description (NAME or MEMO)"
+            }
+            Self::Missing(Field::Currency) => {
+                "the transaction's currency is unknown: it has no CURRENCY and the statement no CURDEF"
+            }
+            Self::Repeated(Field::Amount) => "the transaction gives its amount (TRNAMT) twice",
+            Self::Repeated(Field::Date) => "the transaction gives its posted date (DTPOSTED) twice",
+            Self::Repeated(Field::Id) => "the transaction gives its identifier (FITID) twice",
+            Self::Repeated(Field::Description) => {
+                "the transaction gives its description (NAME or MEMO) twice"
+            }
+            Self::Repeated(Field::Currency) => {
+                "the transaction gives its currency (CURRENCY) twice"
+            }
+            Self::Invalid(Field::Amount) => {
+                "the amount (TRNAMT) is not a plain decimal number with at most two decimal places"
+            }
+            Self::Invalid(Field::Date) => "the posted date (DTPOSTED) is not a calendar date",
+            Self::Invalid(Field::Id) => {
+                "the identifier (FITID) is not at most 255 characters of printable ASCII"
+            }
+            Self::Invalid(Field::Description) => "the description (NAME or MEMO) is not UTF-8 text",
+            Self::Invalid(Field::Currency) => "the currency is not a three-letter code",
+            Self::IdRepeated => {
+                "another transaction of the file has the same bank identifier (FITID)"
+            }
+        }
+    }
 }
 
 /// A transaction that cannot be read, named by its place in the file and never by its content (ADR-0025 decision 9).
@@ -80,10 +122,6 @@ pub(crate) enum Refusal {
     SeveralStatements,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called from #37 import command")
-)]
 pub(crate) fn parse(bytes: &[u8]) -> Result<Parsed, Refusal> {
     let start = find(bytes, b"<OFX>").ok_or(Refusal::NotOfx)?;
     let (header, body) = bytes.split_at(start);
@@ -278,6 +316,9 @@ struct Statement<'a> {
     transactions: Vec<Pending<'a>>,
 }
 
+/// The longest `FITID`, in bytes (OFX 2.2, section 3.2.1).
+const MAX_ID: usize = 255;
+
 #[derive(Default)]
 struct Reader<'a> {
     stack: Vec<Open<'a>>,
@@ -286,6 +327,10 @@ struct Reader<'a> {
     transaction: Option<Pending<'a>>,
     transactions: usize,
     parsed: Parsed,
+    /// The number and line of the first transaction read with each identifier.
+    ids: HashMap<String, (usize, usize)>,
+    /// The identifiers more than one transaction carries.
+    repeated: HashSet<String>,
 }
 
 impl<'a> Reader<'a> {
@@ -425,7 +470,7 @@ impl<'a> Reader<'a> {
                 .get(Field::Currency)
                 .map_err(|_| Refusal::Malformed)?;
             for transaction in statement.transactions {
-                self.parsed.add(&transaction, curdef);
+                self.add(&transaction, curdef);
             }
         }
         Ok(())
@@ -440,22 +485,53 @@ impl<'a> Reader<'a> {
         }
         match self.statements {
             0 => Err(Refusal::NoStatement),
-            _ => Ok(self.parsed),
+            _ => {
+                let mut parsed = self.parsed;
+                if !self.repeated.is_empty() {
+                    parsed.rows.retain(|row| !self.repeated.contains(&row.id));
+                    parsed
+                        .unreadable
+                        .sort_by_key(|unreadable| unreadable.number);
+                }
+                Ok(parsed)
+            }
         }
     }
 }
 
-impl Parsed {
+impl Reader<'_> {
+    /// Adds a transaction's row, counts it as skipped, or records why it cannot be read. A second transaction with an identifier already read makes both unreadable; [`Reader::finish`] drops the first one's row.
     fn add(&mut self, transaction: &Pending<'_>, curdef: Option<&[u8]>) {
-        match read(transaction, curdef) {
-            Ok(Some(row)) => self.rows.push(row),
-            Ok(None) => self.skipped_not_usd += 1,
-            Err(problem) => self.unreadable.push(Unreadable {
-                number: transaction.number,
-                line: transaction.line,
-                problem,
-            }),
-        }
+        let problem = match read(transaction, curdef) {
+            Ok(Some(row)) => match self.ids.get(&row.id) {
+                None => {
+                    let place = (transaction.number, transaction.line);
+                    self.ids.insert(row.id.clone(), place);
+                    self.parsed.rows.push(row);
+                    return;
+                }
+                Some(&(number, line)) => {
+                    if self.repeated.insert(row.id) {
+                        self.parsed.unreadable.push(Unreadable {
+                            number,
+                            line,
+                            problem: Problem::IdRepeated,
+                        });
+                    }
+                    Problem::IdRepeated
+                }
+            },
+            Ok(None) => {
+                self.parsed.skipped_not_usd += 1;
+                return;
+            }
+            Err(problem) => problem,
+        };
+        self.parsed.unreadable.push(Unreadable {
+            number: transaction.number,
+            line: transaction.line,
+            problem,
+        });
     }
 }
 
@@ -478,7 +554,14 @@ fn read(transaction: &Pending<'_>, curdef: Option<&[u8]>) -> Result<Option<Row>,
     let posted = transaction.posted.required(Field::Date)?;
     let posted = read_date(posted).ok_or(Problem::Invalid(Field::Date))?;
     let id = transaction.id.required(Field::Id)?;
-    let id = text_of(id).ok_or(Problem::Invalid(Field::Id))?;
+    let id = text_of(id)
+        .filter(|id| {
+            id.len() <= MAX_ID
+                && id
+                    .bytes()
+                    .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+        })
+        .ok_or(Problem::Invalid(Field::Id))?;
     let name = transaction.name.get(Field::Description)?;
     let memo = transaction.memo.get(Field::Description)?;
     let description =

@@ -285,3 +285,45 @@ fn step_4_joins_accounts_to_provider_connections_without_rebuilding_the_table() 
         assert!(conn.execute_batch(refused).is_err(), "{refused}");
     }
 }
+
+/// Step 5 adds file imports as a second kind of source without rebuilding `transaction_links`: a transaction a provider supplied keeps its link and stays counted.
+#[test]
+fn step_5_adds_file_imports_and_a_provider_s_transaction_stays_counted() {
+    let before: Vec<Step> = STEPS
+        .iter()
+        .filter(|step| step.version < 5)
+        .map(|step| Step {
+            version: step.version,
+            sql: step.sql,
+        })
+        .collect();
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1);
+         INSERT INTO accounts (name, provider_connection_id, provider_account) VALUES ('Checking', 1, 'acc-1');
+         INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (1, 500, '2026-12-01', 'A', 'posted');
+         INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-1');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: 4,
+            to: SCHEMA_VERSION
+        }
+    );
+    let counted: i64 = conn
+        .query_row("SELECT count(*) FROM counted_transactions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(counted, 1);
+    conn.execute_batch(
+        "INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (1, 'march.ofx', 'ofx', 2);
+         INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (1, 1, 'F-1');",
+    )
+    .unwrap();
+}

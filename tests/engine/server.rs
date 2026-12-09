@@ -106,6 +106,7 @@ fn the_http_port_offers_no_owner_command() {
         "list_accounts",
         "create_account",
         "close_account",
+        "import_ofx",
     ] {
         for path in [format!("/owner/{command}"), format!("/op/{command}")] {
             let response = http(&server.address, &post(&path, &headers));
