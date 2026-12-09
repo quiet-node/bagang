@@ -304,18 +304,29 @@ fn operation_names_are_stable() {
         Operation::CreateKey
         | Operation::RemoveKey
         | Operation::EditCategories
-        | Operation::Restore => operation.name(),
+        | Operation::Restore
+        | Operation::CreateAccount
+        | Operation::CloseAccount => operation.name(),
     };
     let mut listed = [
         names(Operation::CreateKey),
         names(Operation::RemoveKey),
         names(Operation::EditCategories),
         names(Operation::Restore),
+        names(Operation::CreateAccount),
+        names(Operation::CloseAccount),
     ];
     listed.sort_unstable();
     assert_eq!(
         listed,
-        ["create_key", "edit_categories", "remove_key", "restore"]
+        [
+            "close_account",
+            "create_account",
+            "create_key",
+            "edit_categories",
+            "remove_key",
+            "restore"
+        ]
     );
 }
 
