@@ -73,9 +73,12 @@ impl Reader<'_> {
 
 impl Database {
     /// Applies one whole update from `connection` in one write transaction: the added, modified and removed transactions, then the links from posted to pending transactions, then the new bookmark and the history status (ADR-0013 decision 3). An update that changes nothing writes no batch, but its bookmark is still saved. Any failure saves nothing, the bookmark included.
+    ///
+    /// `from` is the bookmark the fetch began from. When the stored bookmark is no longer `from`, such as after a restore replaced the database while the update was fetched, nothing is saved, so no change between the two bookmarks is skipped; the next poll fetches again from the stored one.
     pub(crate) fn apply_changes(
         &self,
         connection: ConnectionId,
+        from: String,
         changes: Changes,
         now: Timestamp,
     ) -> Reply<Result<Applied, StorageError>> {
@@ -90,7 +93,7 @@ impl Database {
                 conn,
                 &batch,
                 |journal| journal.apply(connection, &changes),
-                |tx| keep(tx, connection, &changes, now),
+                |tx| keep(tx, connection, &from, &changes, now),
             );
             let _ = reply.send(written.map(|(batch, applied)| Applied { batch, ..applied }));
         }));
@@ -142,25 +145,33 @@ impl Database {
     }
 }
 
-/// Saves the bookmark, the history status and the time of this successful update, and clears the connection's error (ADR-0023 decision 2). Once the history is complete it stays complete.
+/// Saves the bookmark, the history status and the time of this successful update, and clears the connection's error (ADR-0023 decision 2), only while the stored bookmark is still `from`. Once the history is complete it stays complete.
 fn keep(
     tx: &Transaction<'_>,
     connection: ConnectionId,
+    from: &str,
     changes: &Changes,
     now: Timestamp,
 ) -> Result<(), StorageError> {
     let changed = tx.execute(
         "UPDATE provider_connections
          SET cursor = ?1, history_complete = max(history_complete, ?2), last_ok_at = ?3, last_error = NULL
-         WHERE id = ?4",
+         WHERE id = ?4 AND cursor = ?5",
         params![
             changes.cursor,
             changes.history == History::Complete,
             now.as_millisecond(),
-            connection.0
+            connection.0,
+            from
         ],
     )?;
-    one_row(changed)
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StorageError::Internal(
+            "the connection's bookmark changed while its update was fetched".into(),
+        ))
+    }
 }
 
 /// Fails unless a statement changed exactly one row.

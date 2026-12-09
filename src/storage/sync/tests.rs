@@ -101,8 +101,19 @@ impl Setup {
         changes: Changes,
         minute: i64,
     ) -> Result<Applied, crate::storage::StorageError> {
+        let from = connection(&self.path, self.connection).cursor;
+        self.apply_from(&from, changes, minute)
+    }
+
+    /// Applies `changes` as fetched from the bookmark `from`.
+    fn apply_from(
+        &self,
+        from: &str,
+        changes: Changes,
+        minute: i64,
+    ) -> Result<Applied, crate::storage::StorageError> {
         self.database
-            .apply_changes(self.connection, changes, now(minute))
+            .apply_changes(self.connection, from.to_owned(), changes, now(minute))
             .blocking_recv()
             .unwrap()
     }
@@ -647,6 +658,34 @@ fn a_failure_while_applying_saves_nothing_not_even_the_bookmark() {
 
     stop_failing_links(path(&setup));
     assert_eq!(setup.apply(changes(), 1).added, 2);
+}
+
+#[test]
+fn an_update_fetched_from_a_bookmark_no_longer_stored_saves_nothing() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 100, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    // As after a restore that replaced the database while the update was fetched: the stored bookmark is not the one the fetch began from.
+    let stale = setup.apply_from(
+        "c0",
+        update(
+            vec![posted("t-2", 200, "2026-12-01", "B")],
+            vec![],
+            &[],
+            "c2",
+        ),
+        1,
+    );
+    assert!(stale.is_err());
+    assert_eq!(transactions(path(&setup)).len(), 1);
+    assert_eq!(connection(path(&setup), setup.connection).cursor, "c1");
 }
 
 #[test]

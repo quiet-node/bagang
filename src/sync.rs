@@ -1,6 +1,7 @@
 //! The bank poll: fetches each connection's update from Plaid and applies it whole (ADR-0013 decisions 3, 8 to 11, and 13).
 
 use crate::plaid::{History, PlaidClient, PlaidError, Skipped};
+use crate::scheduler::sources;
 use crate::storage::{Applied, ConnectionId, Database, PolledConnection, StorageError};
 use jiff::Timestamp;
 
@@ -70,14 +71,15 @@ pub(crate) async fn sync(
     connection: PolledConnection,
     now: Timestamp,
 ) -> Report {
-    let id = connection.id;
-    let outcome = match client
-        .fetch_changes(&connection.access_token, &connection.cursor)
-        .await
-    {
+    let PolledConnection {
+        id,
+        access_token,
+        cursor,
+    } = connection;
+    let outcome = match client.fetch_changes(&access_token, &cursor).await {
         Ok(changes) => {
             let (skipped, history) = (changes.skipped, changes.history);
-            match stored(database.apply_changes(id, changes, now).await) {
+            match stored(database.apply_changes(id, cursor, changes, now).await) {
                 Ok(applied) => Outcome::Synced {
                     applied,
                     skipped,
@@ -119,18 +121,6 @@ async fn failed(database: &Database, connection: ConnectionId, reason: String) -
         tracing::error!(reason = %error, op = "bank_sync", "a sync error could not be recorded");
     }
     Outcome::Failed { reason }
-}
-
-/// An error and each of its sources, for the log.
-fn sources(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(next) = source {
-        text.push_str(": ");
-        text.push_str(&next.to_string());
-        source = next.source();
-    }
-    text
 }
 
 /// Syncs every connection not removed, one after another, and returns a report for each. One connection's failure never stops the others. Fails only when the connections cannot be read.

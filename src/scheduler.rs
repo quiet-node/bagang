@@ -86,9 +86,6 @@ pub(crate) async fn run_due(
         return;
     }
     for job in JOBS {
-        if job == Job::BankPoll && bank.is_none() {
-            continue;
-        }
         let record = match database.read(move |reader| reader.job(job)).await {
             Ok(Ok(record)) => record,
             Ok(Err(error)) => {
@@ -163,7 +160,7 @@ async fn bank_poll(database: &Database, client: &PlaidClient, now: Timestamp) ->
 }
 
 /// An error and each of its sources, for the log.
-fn sources(error: &dyn std::error::Error) -> String {
+pub(crate) fn sources(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(next) = source {
