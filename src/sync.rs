@@ -1,7 +1,7 @@
 //! The bank poll: fetches each connection's update from Plaid and applies it whole (ADR-0013 decisions 3, 8 to 11, and 13).
 
-use crate::plaid::{History, PlaidClient, Skipped};
-use crate::storage::{Applied, ConnectionId, Database, PolledConnection};
+use crate::plaid::{History, PlaidClient, PlaidError, Skipped};
+use crate::storage::{Applied, ConnectionId, Database, PolledConnection, StorageError};
 use jiff::Timestamp;
 
 /// What one connection's sync did.
@@ -32,9 +32,34 @@ impl Report {
         matches!(self.outcome, Outcome::Failed { .. })
     }
 
-    /// The report in words, holding numbers and the connection's identifier only.
+    /// The report in words, holding numbers and the connection's identifier only. Until the history is complete it says "initial import still running" instead of counts (ADR-0013 decision 9).
     pub(crate) fn summary(&self) -> String {
-        todo!()
+        match &self.outcome {
+            Outcome::Synced {
+                history: History::Loading,
+                ..
+            } => "initial import still running".to_owned(),
+            Outcome::Synced {
+                applied, skipped, ..
+            } => format!(
+                "added {}, updated {}, removed {}, pending replaced {}; skipped {} not in US dollars, {} for an unknown account, {} unreadable",
+                applied.added,
+                applied.updated,
+                applied.removed,
+                applied.replaced_pending,
+                skipped.not_usd,
+                applied.unknown_account,
+                skipped.unreadable
+            ),
+            Outcome::Removed => format!(
+                "the provider no longer knows bank connection {}; it is marked removed",
+                self.connection.0
+            ),
+            Outcome::Failed { reason } => format!(
+                "bank connection {} failed to sync: {reason}",
+                self.connection.0
+            ),
+        }
     }
 }
 
@@ -45,14 +70,92 @@ pub(crate) async fn sync(
     connection: PolledConnection,
     now: Timestamp,
 ) -> Report {
-    let _ = (database, client, connection, now);
-    todo!()
+    let id = connection.id;
+    let outcome = match client
+        .fetch_changes(&connection.access_token, &connection.cursor)
+        .await
+    {
+        Ok(changes) => {
+            let (skipped, history) = (changes.skipped, changes.history);
+            match stored(database.apply_changes(id, changes, now).await) {
+                Ok(applied) => Outcome::Synced {
+                    applied,
+                    skipped,
+                    history,
+                },
+                Err(reason) => failed(database, id, reason).await,
+            }
+        }
+        Err(PlaidError::ConnectionGone) => {
+            match stored(database.remove_gone_connection(id, now).await) {
+                Ok(_) => Outcome::Removed,
+                Err(reason) => failed(database, id, reason).await,
+            }
+        }
+        Err(error) => failed(database, id, error.to_string()).await,
+    };
+    Report {
+        connection: id,
+        outcome,
+    }
 }
 
-/// Syncs every connection not removed, one after another, and returns a report for each. One connection's failure never stops the others.
-pub(crate) async fn poll(database: &Database, client: &PlaidClient, now: Timestamp) -> Vec<Report> {
-    let _ = (database, client, now);
-    todo!()
+/// The result of a storage call, with a failure in words that name no secret and its sources logged.
+fn stored<T>(
+    reply: Result<Result<T, StorageError>, tokio::sync::oneshot::error::RecvError>,
+) -> Result<T, String> {
+    let error: Box<dyn std::error::Error> = match reply {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(error)) => Box::new(error),
+        Err(error) => Box::new(error),
+    };
+    tracing::error!(reason = %sources(error.as_ref()), op = "bank_sync", "a sync could not be saved");
+    Err(error.to_string())
+}
+
+/// Records `reason` as the connection's error, and returns the failed outcome.
+async fn failed(database: &Database, connection: ConnectionId, reason: String) -> Outcome {
+    if let Err(error) = stored(database.record_sync_error(connection, reason.clone()).await) {
+        tracing::error!(reason = %error, op = "bank_sync", "a sync error could not be recorded");
+    }
+    Outcome::Failed { reason }
+}
+
+/// An error and each of its sources, for the log.
+fn sources(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(next) = source {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        source = next.source();
+    }
+    text
+}
+
+/// Syncs every connection not removed, one after another, and returns a report for each. One connection's failure never stops the others. Fails only when the connections cannot be read.
+pub(crate) async fn poll(
+    database: &Database,
+    client: &PlaidClient,
+    now: Timestamp,
+) -> Result<Vec<Report>, String> {
+    let connections = stored(database.read(|reader| reader.connections_to_poll()).await)?;
+    let mut reports = Vec::with_capacity(connections.len());
+    for connection in connections {
+        let report = sync(database, client, connection, now).await;
+        match &report.outcome {
+            Outcome::Synced { applied, .. } => {
+                let count = applied.added + applied.updated + applied.removed;
+                tracing::info!(op = "bank_sync", count, "{}", report.summary());
+            }
+            Outcome::Removed => tracing::warn!(op = "bank_sync", "{}", report.summary()),
+            Outcome::Failed { reason } => {
+                tracing::warn!(op = "bank_sync", reason = %reason, "a bank connection failed to sync");
+            }
+        }
+        reports.push(report);
+    }
+    Ok(reports)
 }
 
 #[cfg(test)]

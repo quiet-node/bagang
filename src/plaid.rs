@@ -6,7 +6,9 @@ mod item;
 mod link;
 mod transactions;
 
-pub(crate) use transactions::{Changes, History, Removed, Skipped, Transaction};
+#[cfg(test)]
+pub(crate) use transactions::Removed;
+pub(crate) use transactions::{Changes, History, Skipped, Transaction};
 
 use crate::secret::Secret;
 use reqwest::header::HeaderValue;

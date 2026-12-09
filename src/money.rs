@@ -30,12 +30,11 @@ impl Cents {
     #[cfg_attr(not(test), expect(dead_code, reason = "called from #19"))]
     pub(crate) const ZERO: Self = Self(0);
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #19"))]
     pub(crate) const fn new(count: i64) -> Self {
         Self(count)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
     pub(crate) const fn count(self) -> i64 {
         self.0
     }

@@ -18,7 +18,6 @@ const HISTORY_COMPLETE: &str = "HISTORICAL_UPDATE_COMPLETE";
 
 /// One transaction as Plaid reports it.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
 pub(crate) struct Transaction {
     pub(crate) transaction_id: String,
     pub(crate) account_id: String,
@@ -199,7 +198,6 @@ fn read_page(body: &[u8]) -> Result<Page, PlaidError> {
 
 impl PlaidClient {
     /// Fetches every page of the update after `cursor`, the stored bookmark, which is empty for a connection never fetched. The pages are held in memory and returned together with the new bookmark. On any failure the pages fetched so far are dropped, and the caller starts again from the bookmark it holds (ADR-0013 decision 3).
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
     pub(crate) async fn fetch_changes(
         &self,
         access_token: &Secret,

@@ -283,7 +283,7 @@ async fn a_poll_syncs_every_connection_and_one_failure_never_stops_the_others() 
         page("first_loading.json"),
     ])
     .await;
-    let reports = poll(&setup.database, &fake.client(), at(0)).await;
+    let reports = poll(&setup.database, &fake.client(), at(0)).await.unwrap();
     let outcomes: Vec<_> = reports
         .iter()
         .map(|report| (report.connection, report.failed()))
@@ -341,7 +341,7 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
     let client = fake.client();
     let mut outside = String::new();
     for minute in 0..4 {
-        for report in poll(&setup.database, &client, at(minute)).await {
+        for report in poll(&setup.database, &client, at(minute)).await.unwrap() {
             outside.push_str(&format!("{report:?} {}\n", report.summary()));
         }
     }

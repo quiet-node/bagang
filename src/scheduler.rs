@@ -144,8 +144,22 @@ async fn optimize(database: &Database, now: Timestamp) -> bool {
 
 /// Runs the bank poll, records it, and returns whether every connection synced.
 async fn bank_poll(database: &Database, client: &PlaidClient, now: Timestamp) -> bool {
-    let _ = (database, client, now);
-    todo!()
+    let outcome = crate::sync::poll(database, client, now)
+        .await
+        .and_then(|reports| {
+            let failed = reports.iter().filter(|report| report.failed()).count();
+            if failed == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{failed} of {} bank connections failed to sync",
+                    reports.len()
+                ))
+            }
+        });
+    let ok = outcome.is_ok();
+    database.record_run(Job::BankPoll, now, outcome).await;
+    ok
 }
 
 /// An error and each of its sources, for the log.
