@@ -341,6 +341,33 @@ fn an_empty_leaf_does_not_hide_the_fields_after_it() {
 }
 
 #[test]
+fn an_extension_aggregate_in_a_transaction_is_read_past() {
+    for style in [Style::Sgml, Style::Xml] {
+        let mut parts = transaction("-1.00", "20261201", "A-1", "COFFEE SHOP");
+        parts.insert(
+            3,
+            raw(&format!(
+                "<INTU.EXT>\n{}</INTU.EXT>\n",
+                render_leaf(style, "INTU.X", "1")
+            )),
+        );
+        let file = file_with(style, &statement(style, Some("USD"), &[parts]));
+        assert_eq!(
+            parsed(&file).rows,
+            vec![row("A-1", date(2026, 12, 1), 100, "COFFEE SHOP")],
+            "{style:?}"
+        );
+    }
+}
+
+#[test]
+fn a_field_inside_an_extension_aggregate_counts_as_given_twice() {
+    let mut parts = transaction("-1.00", "20261201", "A-1", "COFFEE SHOP");
+    parts.push(raw("<INTU.EXT>\n<NAME>OTHER\n</INTU.EXT>\n"));
+    assert_eq!(problem_of(parts), Problem::Repeated(Field::Description));
+}
+
+#[test]
 fn an_empty_aggregate_in_a_transaction_keeps_its_children() {
     let mut parts = transaction("1.00", "20261201", "A-1", "X");
     parts.push(raw("<CURRENCY>\n<CURRATE>1.1\n<CURSYM>EUR\n</CURRENCY>\n"));
