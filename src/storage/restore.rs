@@ -6,7 +6,7 @@ use super::backup::{BackupError, Kind, Temporary, passes_quick_check, safety_bac
 use super::connection::{self, Role};
 use super::journal::{self, Actor, Mode, NewBatch, Operation};
 use super::keys::CarriedKey;
-use super::{Database, NewerDatabase, SCHEMA_VERSION, SafetyBackup, StorageError, upgrade, worker};
+use super::{Database, NewerDatabase, SafetyBackup, StorageError, upgrade, worker};
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::fs;
@@ -45,12 +45,22 @@ pub(crate) struct Restored {
 impl Database {
     /// A database newer than this engine knows, left as it was, with no connection open: it waits for a restore (ADR-0017 decision 10). Every job submitted to it is dropped, so its caller sees the reply channel close.
     pub(crate) fn waiting_for_restore(path: &Path, newer: NewerDatabase) -> Self {
+        Self::waiting(path, newer, upgrade::STEPS)
+    }
+
+    /// A database newer than an engine that knows the upgrade steps `steps`, waiting for a restore.
+    pub(super) fn waiting(
+        path: &Path,
+        newer: NewerDatabase,
+        steps: &'static [upgrade::Step],
+    ) -> Self {
         Self {
             readers: worker::Worker::closed("bagang-reader"),
             writer: worker::Worker::closed("bagang-writer"),
             path: path.to_path_buf(),
             maintenance: tokio::sync::Mutex::new(()),
             newer: std::sync::Mutex::new(Some(newer)),
+            steps,
         }
     }
 
@@ -81,7 +91,7 @@ impl Database {
         backups: &Path,
         now: Timestamp,
     ) -> Result<Restored, RestoreError> {
-        check_backup(backup)?;
+        check_backup(backup, upgrade::newest(self.steps))?;
         let was_ready = self.newer().is_none();
         if was_ready {
             // The readers close first and the writer last: the last connection to close checkpoints the write-ahead file, which a read-only connection cannot do.
@@ -120,7 +130,7 @@ impl Database {
         std::io::copy(&mut from, &mut into).map_err(internal)?;
         into.sync_all().map_err(internal)?;
         drop(into);
-        prepare(&prepared.0, &carried, now)?;
+        prepare(&prepared.0, &carried, now, self.steps)?;
         fs::File::open(&prepared.0)
             .and_then(|file| file.sync_all())
             .map_err(internal)?;
@@ -132,7 +142,7 @@ impl Database {
 
     /// Opens the write connection, then the readers, on the database file, and serves again.
     fn reopen(&self) -> Result<(), StorageError> {
-        let (writer, readers) = super::connect(&self.path)?.map_err(|newer| {
+        let (writer, readers) = super::connect(&self.path, self.steps)?.map_err(|newer| {
             StorageError::Internal(format!("the restored database is newer: {newer}").into())
         })?;
         self.writer.resume(vec![writer])?;
@@ -142,8 +152,8 @@ impl Database {
     }
 }
 
-/// Refuses a file that is not a backup this engine made: one named by a relative path, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by a newer engine, and one that fails its check.
-fn check_backup(file: &Path) -> Result<(), RestoreError> {
+/// Refuses a file that is not a backup this engine made: one named by a relative path, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than schema version `known`, and one that fails its check.
+fn check_backup(file: &Path, known: u32) -> Result<(), RestoreError> {
     let refuse = |reason| RestoreError::NotABackup {
         file: file.to_path_buf(),
         reason,
@@ -166,11 +176,8 @@ fn check_backup(file: &Path) -> Result<(), RestoreError> {
     if found == 0 {
         return Err(refuse("it holds no schema of this engine"));
     }
-    if found > SCHEMA_VERSION {
-        return Err(RestoreError::Newer {
-            found,
-            known: SCHEMA_VERSION,
-        });
+    if found > known {
+        return Err(RestoreError::Newer { found, known });
     }
     if !passes_quick_check(&conn).map_err(|_| refuse("it failed its check"))? {
         return Err(refuse("it failed its check"));
@@ -211,10 +218,15 @@ fn carried(path: &Path) -> Result<Carried, StorageError> {
     Ok(Carried { keys, last_batch })
 }
 
-/// Upgrades the restored copy at `file` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it.
-fn prepare(file: &Path, carried: &Carried, now: Timestamp) -> Result<(), StorageError> {
+/// Upgrades the restored copy at `file` with `steps` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it.
+fn prepare(
+    file: &Path,
+    carried: &Carried,
+    now: Timestamp,
+    steps: &[upgrade::Step],
+) -> Result<(), StorageError> {
     let mut conn = connection::open(file, Role::Writer)?;
-    if let upgrade::Outcome::Newer(newer) = upgrade::run(&mut conn, upgrade::STEPS)? {
+    if let upgrade::Outcome::Newer(newer) = upgrade::run(&mut conn, steps)? {
         return Err(StorageError::Internal(
             format!("the backup is newer: {newer}").into(),
         ));

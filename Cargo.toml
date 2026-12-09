@@ -1,6 +1,6 @@
 [package]
 name = "bagang"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "A budgeting engine built for AI agents: safe, private, and light."
 repository = "https://github.com/quiet-node/bagang"

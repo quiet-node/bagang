@@ -238,3 +238,58 @@ fn a_later_step_adds_a_kind_of_record_to_the_journal_without_rebuilding_it() {
         assert!(conn.execute_batch(refused).is_err(), "{refused}");
     }
 }
+
+/// The later step that joins an account to its provider connection (ADR-0023 decision 1) adds nullable columns with `ALTER TABLE`, so the accounts table of step 2 is never rebuilt and an account with no provider keeps its row.
+#[test]
+fn a_later_step_joins_accounts_to_provider_connections_without_rebuilding_the_table() {
+    let later = Step {
+        version: SCHEMA_VERSION + 1,
+        sql: "CREATE TABLE provider_connections (id INTEGER PRIMARY KEY) STRICT;
+              ALTER TABLE accounts ADD COLUMN provider_connection_id INTEGER REFERENCES provider_connections (id);
+              ALTER TABLE accounts ADD COLUMN provider_account TEXT
+                  CHECK ((provider_connection_id IS NULL) = (provider_account IS NULL));
+              CREATE UNIQUE INDEX accounts_by_provider_account
+                  ON accounts (provider_connection_id, provider_account)
+                  WHERE provider_connection_id IS NOT NULL;",
+    };
+    let (_dir, mut conn) = database();
+    run(&mut conn, STEPS).unwrap();
+    conn.execute_batch("INSERT INTO accounts (name) VALUES ('Imported')")
+        .unwrap();
+    let steps: Vec<Step> = STEPS
+        .iter()
+        .map(|step| Step {
+            version: step.version,
+            sql: step.sql,
+        })
+        .chain([later])
+        .collect();
+    assert_eq!(
+        run(&mut conn, &steps).unwrap(),
+        Outcome::Upgraded {
+            from: SCHEMA_VERSION,
+            to: SCHEMA_VERSION + 1
+        }
+    );
+    let (name, connection): (String, Option<i64>) = conn
+        .query_row(
+            "SELECT name, provider_connection_id FROM accounts WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((name.as_str(), connection), ("Imported", None));
+    conn.execute_batch(
+        "INSERT INTO provider_connections (id) VALUES (1);
+         INSERT INTO accounts (name, provider_connection_id, provider_account) VALUES ('Checking', 1, 'acc-1');",
+    )
+    .unwrap();
+    for refused in [
+        "INSERT INTO accounts (name, provider_connection_id, provider_account) VALUES ('Other', 2, 'acc-2')",
+        "INSERT INTO accounts (name, provider_connection_id, provider_account) VALUES ('Again', 1, 'acc-1')",
+        "INSERT INTO accounts (name, provider_connection_id) VALUES ('Half', 1)",
+        "INSERT INTO accounts (name, provider_account) VALUES ('Half', 'acc-3')",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
+    }
+}

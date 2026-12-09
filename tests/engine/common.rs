@@ -243,3 +243,20 @@ pub fn status(folders: &Folders) -> serde_json::Value {
     let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
     answer["data"].clone()
 }
+
+/// The newest schema version: the upgrade steps are `src/storage/upgrade/1.sql` to `<n>.sql`, with no gap.
+pub fn newest_schema_version() -> u32 {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/storage/upgrade");
+    let steps = fs::read_dir(folder)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "sql")
+        })
+        .count();
+    u32::try_from(steps).unwrap()
+}
