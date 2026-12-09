@@ -2,6 +2,7 @@
 
 mod accounts;
 mod backup;
+mod bank;
 mod common;
 mod imports;
 mod keys;

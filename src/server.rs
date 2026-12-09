@@ -3,7 +3,10 @@
 mod agent;
 mod owner;
 
+use crate::data_folder::KEY_FILE;
+use crate::key_file::{self, KeyFileError};
 use crate::ops::{OpError, VERSION};
+use crate::plaid::{Bank, PlaidClient};
 use crate::scheduler;
 use crate::settings::Settings;
 use crate::storage::{self, BackupError, Database, Opened, SafetyBackup, Schema, StorageError};
@@ -56,6 +59,9 @@ pub(crate) enum ServerError {
     /// The backup before an upgrade failed, so the database was left as it was (ADR-0017 decision 9).
     #[error("the backup before upgrading the database failed, so nothing was changed: {0}")]
     UpgradeBackup(#[source] BackupError),
+    /// The Plaid key file cannot be read, or its keys cannot be used.
+    #[error(transparent)]
+    KeyFile(#[from] KeyFileError),
 }
 
 /// A server whose listeners are bound and whose database is open, ready to serve.
@@ -66,15 +72,18 @@ pub(crate) struct Server {
     owner: UnixListener,
     socket: SocketFile,
     address: SocketAddr,
+    data_dir: PathBuf,
     backups: PathBuf,
     upgrade: Option<SafetyBackup>,
+    /// The client of the stored Plaid keys, if any.
+    bank: Arc<Bank>,
     database: Arc<Database>,
 }
 
 impl Server {
     /// Binds the HTTP port on 127.0.0.1, then the owner socket, then opens the database.
     ///
-    /// The port comes first: a second server for the same data folder stops there, before it touches the socket or the database. Temporary backup files left by an earlier run are removed. A database that needs an upgrade is backed up first, and a failed backup stops the start with the database unchanged. A database newer than this engine knows is left as it was, and the server serves only status and restore until a restore replaces it.
+    /// The port comes first: a second server for the same data folder stops there, before it touches the socket or the database. A Plaid key file that cannot be read stops the start. Temporary backup files left by an earlier run are removed. A database that needs an upgrade is backed up first, and a failed backup stops the start with the database unchanged. A database newer than this engine knows is left as it was, and the server serves only status and restore until a restore replaces it.
     pub(crate) async fn bind(settings: &Settings) -> Result<Self, ServerError> {
         let socket_path = settings.data_dir.join(OWNER_SOCKET);
         let length = socket_path.as_os_str().len();
@@ -101,6 +110,16 @@ impl Server {
             source,
         })?;
         let (owner, socket) = bind_owner_socket(socket_path)?;
+        let bank = Bank::new(match key_file::read(&settings.data_dir)? {
+            Some(keys) => Some(
+                PlaidClient::new(keys.environment, keys.client_id, keys.secret).map_err(|_| {
+                    KeyFileError::Unreadable {
+                        path: settings.data_dir.join(KEY_FILE),
+                    }
+                })?,
+            ),
+            None => None,
+        });
         storage::remove_temporary(&settings.data_dir)?;
         // The backups folder may be on a disk that is not attached; the daily backup reports that.
         if let Err(error) = storage::remove_temporary(&settings.backups_dir) {
@@ -133,8 +152,10 @@ impl Server {
             owner,
             socket,
             address,
+            data_dir: settings.data_dir.clone(),
             backups: settings.backups_dir.clone(),
             upgrade,
+            bank: Arc::new(bank),
             database: Arc::new(database),
         })
     }
@@ -167,17 +188,18 @@ impl Server {
         )
         .with_graceful_shutdown(wait(stopped.clone()))
         .into_future();
-        // No Plaid client until the Plaid keys are read from the key file (#15), so the bank poll waits.
         let scheduler = tokio::spawn(scheduler::run(
             Arc::clone(&self.database),
             self.backups.clone(),
-            None,
+            Arc::clone(&self.bank),
             scheduler::CHECK,
             wait(stopped.clone()),
         ));
         let facts = owner::Facts {
+            data_dir: self.data_dir.clone(),
             backups: self.backups.clone(),
             upgrade: self.upgrade.clone(),
+            bank: Arc::clone(&self.bank),
         };
         let owner = axum::serve(self.owner, owner::router(Arc::clone(&self.database), facts))
             .with_graceful_shutdown(wait(stopped))
@@ -302,7 +324,10 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::FileUnreadable { .. }
         | OpError::FileRefused { .. }
         | OpError::CurrencyNotUsd
-        | OpError::UnreadableRows { .. } => StatusCode::BAD_REQUEST,
+        | OpError::UnreadableRows { .. }
+        | OpError::PlaidKeysRefused { .. } => StatusCode::BAD_REQUEST,
+        OpError::PlaidEnvironmentMismatch { .. } => StatusCode::CONFLICT,
+        OpError::PlaidUnreachable => StatusCode::BAD_GATEWAY,
         OpError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         OpError::TimedOut | OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {
             StatusCode::SERVICE_UNAVAILABLE

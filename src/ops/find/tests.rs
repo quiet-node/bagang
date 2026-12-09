@@ -95,7 +95,7 @@ impl Setup {
             history: History::Complete,
         };
         self.database
-            .apply_changes(self.connection, from, changes, now())
+            .apply_changes(self.connection, "item-1".to_owned(), from, changes, now())
             .await
             .unwrap()
             .unwrap();

@@ -95,7 +95,7 @@ impl Setup {
             history,
         };
         self.database
-            .apply_changes(connection_id, from, changes, at)
+            .apply_changes(connection_id, "item-1".to_owned(), from, changes, at)
             .await
             .unwrap()
             .unwrap();

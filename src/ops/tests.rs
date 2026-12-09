@@ -10,6 +10,7 @@ use super::{
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
+use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
     self, BackupError, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyId, KeyKind,
     NewerDatabase, Opened, RestoreError, SafetyBackup, StorageError,
@@ -74,6 +75,13 @@ fn every_error() -> Vec<OpError> {
                 reason: "the date is not a real date in the stated format",
             }],
         },
+        OpError::PlaidKeysRefused {
+            code: PlaidCode::parse("INVALID_API_KEYS"),
+        },
+        OpError::PlaidUnreachable,
+        OpError::PlaidEnvironmentMismatch {
+            held: Environment::Sandbox,
+        },
     ];
     for error in &all {
         match error {
@@ -108,6 +116,9 @@ fn every_error() -> Vec<OpError> {
             | OpError::AccountNotFound
             | OpError::AccountClosed
             | OpError::AccountConnected => {}
+            OpError::PlaidKeysRefused { .. }
+            | OpError::PlaidUnreachable
+            | OpError::PlaidEnvironmentMismatch { .. } => {}
         }
     }
     all
@@ -145,6 +156,9 @@ fn codes_are_stable() {
             "key_unknown",
             "not_allowed",
             "origin_refused",
+            "plaid_environment_mismatch",
+            "plaid_keys_refused",
+            "plaid_unreachable",
             "request_too_large",
             "timed_out",
             "unknown_operation",
@@ -567,6 +581,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("close_account", [false, false, false, true]),
     ("find_transactions", [true, false, true, false]),
     ("accounts_and_sync_status", [true, false, true, false]),
+    ("set_plaid_keys", [false, false, false, true]),
     ("import_ofx", [false, false, false, true]),
 ];
 
@@ -585,6 +600,27 @@ async fn run(
         "backup" => backup(database, caller, BackupRequest {}, backups, now)
             .await
             .map(drop),
+        "set_plaid_keys" => {
+            let fake = crate::plaid::tests::serve(vec![crate::plaid::tests::Reply::ok(
+                crate::plaid::tests::fixture("link_token_create.json"),
+            )])
+            .await;
+            let request = super::SetPlaidKeysRequest {
+                environment: crate::plaid::Environment::Sandbox,
+                client_id: crate::secret::Secret::new("sentinel-client-id".to_owned()),
+                secret: crate::secret::Secret::new("sentinel-plaid-secret".to_owned()),
+            };
+            super::set_plaid_keys(
+                database,
+                caller,
+                request,
+                &crate::plaid::Bank::default(),
+                backups.parent().unwrap(),
+                |keys| Ok(fake.client_for(keys)),
+            )
+            .await
+            .map(drop)
+        }
         "restore" => {
             let made = backup(database, Caller::Owner, BackupRequest {}, backups, now)
                 .await

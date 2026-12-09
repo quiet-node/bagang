@@ -1,6 +1,6 @@
 //! The scheduler (ADR-0015 decisions 6 to 8, ADR-0023 decision 12): about once a minute it compares each job's stored state with the real clock and runs the jobs that are due, one at a time.
 
-use crate::plaid::PlaidClient;
+use crate::plaid::{Bank, PlaidClient};
 use crate::storage::{Database, JOBS, Job, RETRY, StorageError, due};
 use jiff::Timestamp;
 use std::path::{Path, PathBuf};
@@ -10,11 +10,11 @@ use std::time::Duration;
 /// How often the scheduler checks for a due job.
 pub(crate) const CHECK: Duration = Duration::from_secs(60);
 
-/// Checks every `every` until `stop` completes, reading the clock at each check. A job that is running when `stop` completes runs to its end first. A check missed while the machine slept is not made up: the next one runs each job that fell due once. The bank poll runs only with a Plaid client.
+/// Checks every `every` until `stop` completes, reading the clock at each check. A job that is running when `stop` completes runs to its end first. A check missed while the machine slept is not made up: the next one runs each job that fell due once. The bank poll runs only while `bank` holds a Plaid client, and each check uses the client of the keys stored last.
 pub(crate) async fn run(
     database: Arc<Database>,
     backups: PathBuf,
-    bank: Option<Arc<PlaidClient>>,
+    bank: Arc<Bank>,
     every: Duration,
     stop: impl Future<Output = ()>,
 ) {
@@ -27,10 +27,11 @@ pub(crate) async fn run(
             _ = checks.tick() => {}
             () = &mut stop => return,
         }
+        let client = bank.client();
         run_due(
             &database,
             &backups,
-            bank.as_deref(),
+            client.as_deref(),
             &mut runs,
             Timestamp::now(),
         )

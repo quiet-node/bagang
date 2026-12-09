@@ -1,15 +1,16 @@
 //! The command-line tool's side of both channels: it sends an owner command over the owner socket, or an agent operation over HTTP to 127.0.0.1 with the key from `BAGANG_API_KEY`, and prints the answer (ADR-0010 decisions 5 and 6, ADR-0016 decisions 7 to 12, ADR-0025 decision 7).
 
 use crate::app::{
-    self, AccountCommand, CategoryCommand, FindArgs, ImportCommand, KeyCommand, Kind,
+    self, AccountCommand, BankCommand, CategoryCommand, FindArgs, ImportCommand, KeyCommand, Kind,
 };
 use crate::money::Cents;
 use crate::ops::{
     BackupRequest, CategoriesRequest, Change, CloseAccountRequest, CreateAccountRequest,
     CreateKeyRequest, EditCategoriesRequest, FindRequest, HistoryRequest, ImportOfxRequest,
-    ListAccountsRequest, ListKeysRequest, RemoveKeyRequest, RestoreRequest, StatusRequest,
-    SyncStatusRequest, VERSION,
+    ListAccountsRequest, ListKeysRequest, RemoveKeyRequest, RestoreRequest, SetPlaidKeysRequest,
+    StatusRequest, SyncStatusRequest, VERSION,
 };
+use crate::plaid::Environment;
 use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
@@ -17,6 +18,7 @@ use crate::storage::{
     AccountId, CategoryId, CategoryKind, EntryId, KeyId, KeyKind, TransactionId, TransactionState,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -94,6 +96,18 @@ pub(crate) async fn account(
     }
 }
 
+/// Runs `bagang bank keys`, an owner command, as [`status`] does: asks for the environment and the two keys on the terminal, without showing the keys as they are typed, and sends them to the server, which checks them with Plaid and stores them only when they work (ADR-0007 decisions 1 and 3).
+pub(crate) async fn bank(settings: &Settings, command: BankCommand) -> anyhow::Result<ExitCode> {
+    match command {
+        BankCommand::Keys => {
+            let stdin = std::io::stdin();
+            let hidden = rustix::termios::isatty(&stdin);
+            let request = ask_keys(&mut stdin.lock(), &mut std::io::stderr(), hidden)?;
+            owner_command(settings, "set_plaid_keys", &request).await
+        }
+    }
+}
+
 /// Runs `bagang import ofx`, an owner command, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
 pub(crate) async fn import(
     settings: &Settings,
@@ -107,6 +121,93 @@ pub(crate) async fn import(
             };
             owner_command(settings, "import_ofx", &request).await
         }
+    }
+}
+
+/// What the prompt says before it asks for the keys.
+const KEYS_INTRODUCTION: &str = "Enter the two Plaid keys from the Keys page of the Plaid dashboard. The engine checks them with Plaid and stores them in its key file in the data folder, readable by your account only. They are not shown as you type them, and never shown again.";
+
+/// Asks on `prompts` for the environment and the two keys, and reads the answers from `input`, a line each. The environment is asked again until it is `sandbox` or `production`. With `hidden`, `input` is the terminal, and its echo is switched off while a key is typed.
+fn ask_keys(
+    input: &mut impl BufRead,
+    prompts: &mut impl Write,
+    hidden: bool,
+) -> anyhow::Result<SetPlaidKeysRequest> {
+    writeln!(prompts, "{KEYS_INTRODUCTION}")?;
+    let environment = loop {
+        write!(prompts, "Environment, sandbox or production: ")?;
+        prompts.flush()?;
+        let answer = read_line(input)?;
+        match Environment::parse(answer.trim().to_lowercase().as_str()) {
+            Some(environment) => break environment,
+            None => writeln!(prompts, "Answer sandbox or production.")?,
+        }
+    };
+    let client_id = ask_key(input, prompts, hidden, "client_id")?;
+    let secret = ask_key(input, prompts, hidden, "secret")?;
+    Ok(SetPlaidKeysRequest {
+        environment,
+        client_id,
+        secret,
+    })
+}
+
+/// Asks for one key and reads it without echo when `hidden`. An empty answer is refused.
+fn ask_key(
+    input: &mut impl BufRead,
+    prompts: &mut impl Write,
+    hidden: bool,
+    name: &str,
+) -> anyhow::Result<Secret> {
+    write!(prompts, "{name}: ")?;
+    prompts.flush()?;
+    let answer = if hidden {
+        let echo = NoEcho::start()?;
+        let answer = read_line(input);
+        drop(echo);
+        writeln!(prompts)?;
+        answer?
+    } else {
+        read_line(input)?
+    };
+    let key = answer.trim();
+    anyhow::ensure!(!key.is_empty(), "no {name} was entered; nothing was stored");
+    Ok(Secret::new(key.to_owned()))
+}
+
+/// Reads one line. The end of the input before an answer is an error.
+fn read_line(input: &mut impl BufRead) -> anyhow::Result<String> {
+    let mut line = String::new();
+    anyhow::ensure!(
+        input.read_line(&mut line)? > 0,
+        "the input ended before every answer was given; nothing was stored"
+    );
+    Ok(line)
+}
+
+/// The terminal's echo switched off until this is dropped.
+struct NoEcho(rustix::termios::Termios);
+
+impl NoEcho {
+    fn start() -> std::io::Result<Self> {
+        let stdin = std::io::stdin();
+        let before = rustix::termios::tcgetattr(&stdin).map_err(std::io::Error::from)?;
+        let mut quiet = before.clone();
+        quiet.local_modes.remove(rustix::termios::LocalModes::ECHO);
+        rustix::termios::tcsetattr(&stdin, rustix::termios::OptionalActions::Now, &quiet)
+            .map_err(std::io::Error::from)?;
+        Ok(Self(before))
+    }
+}
+
+impl Drop for NoEcho {
+    fn drop(&mut self) {
+        // The terminal is put back as it was; if that fails, nothing else can be done here.
+        let _ = rustix::termios::tcsetattr(
+            std::io::stdin(),
+            rustix::termios::OptionalActions::Now,
+            &self.0,
+        );
     }
 }
 
@@ -262,3 +363,6 @@ async fn print_answer(response: reqwest::Response) -> anyhow::Result<ExitCode> {
         ExitCode::from(ENGINE_ERROR)
     })
 }
+
+#[cfg(test)]
+mod tests;
