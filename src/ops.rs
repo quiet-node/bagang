@@ -1,5 +1,6 @@
 //! The engine's operations (ADR-0025). Every error an operation returns has one stable code, given by the one `code()` match below.
 
+mod accounts;
 mod backup;
 mod categories;
 mod categories_and_rules;
@@ -7,6 +8,10 @@ mod history;
 mod keys;
 mod restore;
 
+pub(crate) use accounts::{
+    CloseAccountRequest, CreateAccountRequest, ListAccountsRequest, close_account, create_account,
+    list_accounts,
+};
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
@@ -235,6 +240,12 @@ pub(crate) enum OpError {
     /// The request ran past its time limit and runs on to completion (ADR-0025 decision 16).
     #[error("the request ran longer than 30 seconds, and its outcome is unknown")]
     TimedOut,
+    /// The account name is empty, too long, or holds a control character.
+    #[error("an account name is 1 to 40 characters on one line")]
+    AccountNameInvalid,
+    /// No account has this identifier.
+    #[error("no account has this identifier")]
+    AccountNotFound,
 }
 
 impl OpError {
@@ -264,6 +275,8 @@ impl OpError {
             Self::CategoryRequestWaiting { .. } => "category_request_waiting",
             Self::RequestTooLarge => "request_too_large",
             Self::TimedOut => "timed_out",
+            Self::AccountNameInvalid => "account_name_invalid",
+            Self::AccountNotFound => "account_not_found",
         }
     }
 
@@ -319,6 +332,8 @@ impl OpError {
             Self::TimedOut => {
                 "send the same request again: it is safe, and a change already made is not made twice"
             }
+            Self::AccountNameInvalid => "choose a short plain name, such as Credit union checking",
+            Self::AccountNotFound => "list the accounts to find the identifier",
         }
     }
 }
@@ -332,6 +347,7 @@ impl From<StorageError> for OpError {
             StorageError::KeyNotFound => Self::KeyNotFound,
             StorageError::CategoryNameTaken => Self::CategoryNameTaken,
             StorageError::CategoryRequestWaiting(id) => Self::CategoryRequestWaiting { id },
+            StorageError::AccountNotFound => Self::AccountNotFound,
         }
     }
 }

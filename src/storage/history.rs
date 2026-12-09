@@ -1,6 +1,6 @@
 //! The change journal as read for History (ADR-0025 decision 1): each entry with its batch's time, actor, and operation, newest first.
 
-use super::{BatchId, CategoryRequestId, KeyId, Reader, Record, StorageError};
+use super::{AccountId, BatchId, CategoryRequestId, KeyId, Reader, Record, StorageError};
 use rusqlite::params;
 
 /// A journal entry's identifier. It only grows.
@@ -55,7 +55,8 @@ impl Reader<'_> {
     ) -> Result<Vec<Entry>, StorageError> {
         let mut statement = self.conn.prepare(
             "SELECT journal_entries.id, batch_id, batches.created_at, batches.actor, keys.name, batches.operation,
-                    journal_entries.key_id, category_request_id, field, old_value, new_value
+                    journal_entries.key_id, category_request_id, journal_entries.account_id,
+                    field, old_value, new_value
              FROM journal_entries
              JOIN batches ON batches.id = journal_entries.batch_id
              LEFT JOIN keys ON keys.id = batches.agent_key_id
@@ -75,9 +76,10 @@ impl Reader<'_> {
                 operation: row.get(5)?,
                 key: row.get(6)?,
                 category_request: row.get(7)?,
-                field: row.get(8)?,
-                old: row.get(9)?,
-                new: row.get(10)?,
+                account: row.get(8)?,
+                field: row.get(9)?,
+                old: row.get(10)?,
+                new: row.get(11)?,
             })
         })?;
         rows.map(|row| row?.into_entry()).collect()
@@ -108,6 +110,7 @@ struct RawEntry {
     operation: String,
     key: Option<i64>,
     category_request: Option<i64>,
+    account: Option<i64>,
     field: Option<String>,
     old: Option<String>,
     new: Option<String>,
@@ -122,9 +125,10 @@ impl RawEntry {
             "engine" => ActorKind::Engine,
             _ => return Err(internal("a batch has an unknown actor")),
         };
-        let record = match (self.key, self.category_request) {
-            (Some(key), None) => Record::Key(KeyId(key)),
-            (None, Some(request)) => Record::CategoryRequest(CategoryRequestId(request)),
+        let record = match (self.key, self.category_request, self.account) {
+            (Some(key), None, None) => Record::Key(KeyId(key)),
+            (None, Some(request), None) => Record::CategoryRequest(CategoryRequestId(request)),
+            (None, None, Some(account)) => Record::Account(AccountId(account)),
             _ => return Err(internal("a journal entry names no single record")),
         };
         let value = |text: Option<String>| {

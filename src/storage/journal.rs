@@ -1,6 +1,6 @@
 //! The change journal (ADR-0003): every change is written with its journal entry, in one transaction, inside a batch.
 
-use super::{CategoryRequestId, KeyId, StorageError};
+use super::{AccountId, CategoryRequestId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 /// A batch identifier. It only grows, and is never reused (ADR-0003 decision 4).
@@ -24,6 +24,8 @@ pub(crate) enum Operation {
     EditCategories,
     /// The engine's batch in a restore, which carries forward the keys a restore must never make active again (ADR-0017 decision 15).
     Restore,
+    CreateAccount,
+    CloseAccount,
 }
 
 impl Operation {
@@ -34,6 +36,8 @@ impl Operation {
             Self::RemoveKey => "remove_key",
             Self::EditCategories => "edit_categories",
             Self::Restore => "restore",
+            Self::CreateAccount => "create_account",
+            Self::CloseAccount => "close_account",
         }
     }
 }
@@ -53,12 +57,13 @@ pub(crate) struct NewBatch {
     pub(crate) now: jiff::Timestamp,
 }
 
-/// The record a journal entry names. Each kind of record has its own column, a foreign key. History shows it as `{"key": 3}` or `{"category_request": 1}`.
+/// The record a journal entry names. Each kind of record has its own column, a foreign key. History shows it as `{"key": 3}`, `{"category_request": 1}`, or `{"account": 2}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Record {
     Key(KeyId),
     CategoryRequest(CategoryRequestId),
+    Account(AccountId),
 }
 
 /// The open batch, handed to a change. Its methods make each change together with its journal entry.
@@ -96,6 +101,11 @@ impl Journal<'_> {
                 "INSERT INTO journal_entries (batch_id, category_request_id, field, old_value, new_value)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![self.batch.0, request.0, field, old, new],
+            )?,
+            Record::Account(account) => self.tx.execute(
+                "INSERT INTO journal_entries (batch_id, account_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![self.batch.0, account.0, field, old, new],
             )?,
         };
         self.entries += 1;
