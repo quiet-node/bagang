@@ -9,7 +9,7 @@
 //! - The currency is the transaction's `CURRENCY` aggregate when it has one, and the statement's `CURDEF` otherwise. `ORIGCURRENCY` means the amount was already converted to `CURDEF`. A transaction not in US dollars is skipped and counted; one whose currency is unknown is unreadable.
 //! - The description is `NAME`, or `MEMO` when there is no `NAME`, or empty. A `NAME` inside `PAYEE` is not the description. The text is held as received, apart from the markup: the whitespace at its ends and the entities `&amp;`, `&lt;`, `&gt;`, `&quot;`, and `&apos;`. Text that is not UTF-8 is unreadable, never decoded with a guessed encoding.
 //! - A field given twice in one transaction makes it unreadable.
-//! - A field of a transaction is read wherever it sits inside the transaction, unless it is inside one of the transaction's aggregates, such as `PAYEE`. So an empty OFX 1 leaf, which has no end tag and holds the elements after it, never hides a field, and an extension aggregate is read past. A field inside an extension counts as given twice. A CDATA section refuses the file.
+//! - A field of a transaction is read wherever it sits inside the transaction, unless it is inside one of the transaction's aggregates, such as `PAYEE`. So an empty OFX 1 leaf, which has no end tag and holds the elements after it, never hides a field, and an extension aggregate is read past. A field inside an extension counts as given twice, or as the field when the transaction has none of its own. A CDATA section refuses the file.
 
 use crate::bank_text::BankText;
 use crate::money::Cents;
@@ -102,8 +102,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Parsed, Refusal> {
     reader.finish()
 }
 
-/// The most elements open at once. A real file nests about ten deep.
-const MAX_DEPTH: usize = 32;
+/// The most elements open at once. A real file nests about ten deep, and empty OFX 1 leaves, which stay open until their transaction closes, add at most about twenty.
+const MAX_DEPTH: usize = 64;
 
 /// Elements that hold other elements and never text of their own.
 const AGGREGATES: &[&[u8]] = &[

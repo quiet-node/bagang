@@ -368,6 +368,62 @@ fn a_field_inside_an_extension_aggregate_counts_as_given_twice() {
 }
 
 #[test]
+fn an_empty_leaf_before_a_required_field_hides_nothing() {
+    let mut parts = transaction("-1.00", "20261201", "A-1", "COFFEE SHOP");
+    parts.insert(1, leaf("CHECKNUM", ""));
+    parts.insert(0, leaf("SIC", ""));
+    assert_eq!(
+        parsed(&sgml_file(&[parts])).rows,
+        vec![row("A-1", date(2026, 12, 1), 100, "COFFEE SHOP")]
+    );
+}
+
+#[test]
+fn a_transaction_with_every_optional_leaf_empty_is_read() {
+    let mut parts: Vec<Part> = [
+        "DTUSER",
+        "DTAVAIL",
+        "CORRECTFITID",
+        "CORRECTACTION",
+        "SRVRTID",
+        "CHECKNUM",
+        "REFNUM",
+        "SIC",
+        "PAYEEID",
+        "EXTDNAME",
+        "INV401KSOURCE",
+    ]
+    .into_iter()
+    .map(|tag| leaf(tag, ""))
+    .collect();
+    parts.extend(transaction("-1.00", "20261201", "A-1", "COFFEE SHOP"));
+    parts.push(raw(
+        "<PAYEE>\n<NAME>PAYEE NAME\n<ADDR1>\n<CITY>\n</PAYEE>\n",
+    ));
+    assert_eq!(
+        parsed(&sgml_file(&[parts])).rows,
+        vec![row("A-1", date(2026, 12, 1), 100, "COFFEE SHOP")]
+    );
+}
+
+#[test]
+fn a_name_inside_an_extension_is_read_when_the_transaction_has_none() {
+    let mut parts = transaction("-1.00", "20261201", "A-1", "X");
+    parts.remove(4);
+    parts.push(leaf("MEMO", "THE MEMO"));
+    parts.push(raw("<INTU.EXT>\n<NAME>EXTENSION NAME\n</INTU.EXT>\n"));
+    let rows = parsed(&sgml_file(&[parts])).rows;
+    assert_eq!(rows[0].description.as_received(), "EXTENSION NAME");
+}
+
+#[test]
+fn an_empty_rate_does_not_hide_the_currency() {
+    let mut parts = transaction("1.00", "20261201", "A-1", "X");
+    parts.push(raw("<CURRENCY>\n<CURRATE>\n<CURSYM>EUR\n</CURRENCY>\n"));
+    assert_eq!(problem_of(parts), Problem::Missing(Field::Currency));
+}
+
+#[test]
 fn an_empty_aggregate_in_a_transaction_keeps_its_children() {
     let mut parts = transaction("1.00", "20261201", "A-1", "X");
     parts.push(raw("<CURRENCY>\n<CURRATE>1.1\n<CURSYM>EUR\n</CURRENCY>\n"));
@@ -833,6 +889,41 @@ proptest! {
             let read = parse(file.as_bytes()).unwrap();
             prop_assert_eq!(&read.rows, &expected);
             prop_assert_eq!(read.skipped_not_usd, 0);
+            prop_assert!(read.unreadable.is_empty());
+        }
+    }
+
+    #[test]
+    fn empty_leaves_and_extensions_anywhere_in_a_transaction_change_nothing(
+        transactions in prop::collection::vec(
+            (stored_transaction(), prop::collection::vec((any::<prop::sample::Index>(), 0_usize..4), 0..4)),
+            0..4,
+        ),
+    ) {
+        let expected: Vec<Row> = transactions
+            .iter()
+            .map(|((id, posted, count, description), _)| row(id, *posted, *count, description))
+            .collect();
+        for style in [Style::Sgml, Style::Xml] {
+            let parts: Vec<Vec<Part>> = transactions
+                .iter()
+                .map(|((id, posted, count, description), extras)| {
+                    let mut parts = parts_of(id, *posted, *count, description);
+                    for (at, kind) in extras {
+                        let extra = match kind {
+                            0 => leaf("CHECKNUM", ""),
+                            1 => leaf("REFNUM", ""),
+                            2 => leaf("SIC", ""),
+                            _ => raw(&format!("<INTU.EXT>\n{}</INTU.EXT>\n", render_leaf(style, "INTU.X", "1"))),
+                        };
+                        parts.insert(at.index(parts.len() + 1), extra);
+                    }
+                    parts
+                })
+                .collect();
+            let file = file_with(style, &statement(style, Some("USD"), &parts));
+            let read = parse(file.as_bytes()).unwrap();
+            prop_assert_eq!(&read.rows, &expected);
             prop_assert!(read.unreadable.is_empty());
         }
     }
