@@ -132,6 +132,7 @@ fn opening_a_new_file_creates_the_current_schema() {
             "batches",
             "categories",
             "category_requests",
+            "file_imports",
             "journal_entries",
             "keys",
             "provider_connections",
@@ -434,6 +435,9 @@ fn every_reference_is_a_foreign_key_and_none_cascades() {
         "transactions.category_set_by_batch_id -> batches.id",
         "transactions.duplicate_of_id -> transactions.id",
         "transactions.replaced_pending_id -> transactions.id",
+        "file_imports.account_id -> accounts.id",
+        "journal_entries.file_import_id -> file_imports.id",
+        "transaction_links.file_import_id -> file_imports.id",
     ]
     .into_iter()
     .map(String::from)
@@ -617,6 +621,140 @@ fn a_journal_entry_names_exactly_one_record_in_its_batch_with_json_values() {
         "INSERT INTO journal_entries (batch_id, account_id, field, old_value, new_value) VALUES (1, 1, 'closed', 'false', 'true')",
     )
     .unwrap();
+
+    conn.execute_batch(
+        "INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (1, 'march.ofx', 'ofx', 1)",
+    )
+    .unwrap();
+    for refused in [
+        "INSERT INTO journal_entries (batch_id, account_id, file_import_id, new_value) VALUES (1, 1, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, file_import_id, new_value) VALUES (1, 999, '{}')",
+    ] {
+        assert_refused(&conn, refused);
+    }
+    conn.execute_batch(
+        "INSERT INTO journal_entries (batch_id, file_import_id, field, old_value, new_value) VALUES (1, 1, 'excluded', 'false', 'true')",
+    )
+    .unwrap();
+}
+
+/// An open account with no provider, and a batch: what a file import needs.
+fn import_schema() -> (TempDir, Connection) {
+    let (dir, conn) = fresh_schema();
+    conn.execute_batch(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (1, 'owner', 'import_file');
+         INSERT INTO accounts (name) VALUES ('Checking');
+         INSERT INTO accounts (name, closed) VALUES ('Old card', 1);",
+    )
+    .unwrap();
+    (dir, conn)
+}
+
+#[test]
+fn a_file_import_names_an_open_account_and_a_format_and_only_its_exclusion_changes() {
+    let (_dir, conn) = import_schema();
+    for refused in [
+        "INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (2, 'old.ofx', 'ofx', 1)",
+        "INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (9, 'gone.ofx', 'ofx', 1)",
+        "INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (1, 'march.qif', 'qif', 1)",
+        "INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (1, NULL, 'ofx', 1)",
+        "INSERT INTO file_imports (account_id, file_name, format) VALUES (1, 'march.ofx', 'ofx')",
+        "INSERT INTO file_imports (account_id, file_name, format, imported_at, excluded) VALUES (1, 'march.ofx', 'ofx', 1, 2)",
+    ] {
+        assert_refused(&conn, refused);
+    }
+    conn.execute_batch(
+        "INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (1, 'march.ofx', 'ofx', 1);
+         INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (1, 'april.csv', 'csv', 2);
+         UPDATE file_imports SET excluded = 1 WHERE id = 1;
+         UPDATE file_imports SET excluded = 0 WHERE id = 1;",
+    )
+    .unwrap();
+    for refused in [
+        "UPDATE file_imports SET account_id = 2 WHERE id = 1",
+        "UPDATE file_imports SET file_name = 'other.ofx' WHERE id = 1",
+        "UPDATE file_imports SET format = 'csv' WHERE id = 1",
+        "UPDATE file_imports SET imported_at = 5 WHERE id = 1",
+        "UPDATE file_imports SET id = 7 WHERE id = 1",
+        "DELETE FROM file_imports",
+    ] {
+        assert_refused(&conn, refused);
+    }
+}
+
+#[test]
+fn a_file_link_names_its_import_with_the_bank_s_identifier_for_ofx_and_none_for_csv() {
+    let (_dir, conn) = import_schema();
+    conn.execute_batch(
+        "INSERT INTO accounts (name) VALUES ('Savings');
+         INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (1, 'march.ofx', 'ofx', 1);
+         INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (1, 'april.csv', 'csv', 2);
+         INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (1, 500, '2026-12-01', 'A', 'posted');
+         INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (1, 600, '2026-12-01', 'B', 'posted');
+         INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (3, 700, '2026-12-01', 'C', 'posted');",
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (1, 1, 'F-1');
+         INSERT INTO transaction_links (transaction_id, file_import_id) VALUES (1, 2);
+         INSERT INTO transaction_links (transaction_id, file_import_id) VALUES (2, 2);",
+    )
+    .unwrap();
+    for refused in [
+        // An OFX link holds the bank's identifier, and a CSV link holds none.
+        "INSERT INTO transaction_links (transaction_id, file_import_id) VALUES (2, 1)",
+        "INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (2, 2, 'C-1')",
+        // An identifier is unique within its import, and a transaction has one link to each import.
+        "INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (2, 1, 'F-1')",
+        "INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (1, 1, 'F-2')",
+        "INSERT INTO transaction_links (transaction_id, file_import_id) VALUES (1, 2)",
+        // A link names one source, and a file joins only transactions of its own account.
+        "INSERT INTO transaction_links (transaction_id, source_identifier) VALUES (2, 'F-3')",
+        "INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (3, 1, 'F-4')",
+        "INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (2, 9, 'F-5')",
+        // A file never removes what it supplied.
+        "INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier, removed_at) VALUES (2, 1, 'F-6', 1)",
+        "UPDATE transaction_links SET removed_at = 1 WHERE id = 1",
+        "UPDATE transaction_links SET file_import_id = 2, source_identifier = NULL WHERE id = 1",
+        "UPDATE transaction_links SET source_identifier = 'F-7' WHERE id = 1",
+        "DELETE FROM transaction_links",
+    ] {
+        assert_refused(&conn, refused);
+    }
+}
+
+#[test]
+fn a_transaction_is_counted_only_while_a_link_to_it_is_live_and_an_excluded_import_s_links_are_not()
+{
+    let (_dir, conn) = import_schema();
+    conn.execute_batch(
+        "INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (1, 'march.ofx', 'ofx', 1);
+         INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (1, 'april.csv', 'csv', 2);
+         INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (1, 500, '2026-12-01', 'Only March', 'posted');
+         INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (1, 600, '2026-12-02', 'Both', 'posted');
+         INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (1, 1, 'F-1');
+         INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (2, 1, 'F-2');
+         INSERT INTO transaction_links (transaction_id, file_import_id) VALUES (2, 2);",
+    )
+    .unwrap();
+    let counted = |conn: &Connection| -> Vec<i64> {
+        conn.prepare("SELECT id FROM counted_transactions ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(counted(&conn), [1, 2]);
+    conn.execute_batch("UPDATE file_imports SET excluded = 1 WHERE id = 1")
+        .unwrap();
+    assert_eq!(counted(&conn), [2], "April still supplies the second");
+    conn.execute_batch("UPDATE file_imports SET excluded = 1 WHERE id = 2")
+        .unwrap();
+    assert_eq!(counted(&conn), Vec::<i64>::new());
+    conn.execute_batch("UPDATE file_imports SET excluded = 0 WHERE id = 1")
+        .unwrap();
+    assert_eq!(counted(&conn), [1, 2]);
 }
 
 #[test]

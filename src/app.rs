@@ -46,6 +46,9 @@ pub enum Command {
     /// Bank connections through Plaid. Owner commands: they need no key and run over the owner socket.
     #[command(subcommand)]
     Bank(BankCommand),
+    /// Import a bank file into an account. Owner commands: they need no key and run over the owner socket. An import is not undone; it is excluded.
+    #[command(subcommand)]
+    Import(ImportCommand),
     /// Back up the database into the backups folder now. An owner command. The file holds your full transaction history and the bank tokens: keep it in encrypted storage.
     Backup,
     /// Replace the database with a backup the engine made. An owner command. It cannot be undone: the database as it is now is backed up first, and the command lists every key that is active afterward.
@@ -128,6 +131,19 @@ pub enum AccountCommand {
     },
 }
 
+/// The owner commands that import a bank file (ADR-0024).
+#[derive(Debug, clap::Subcommand)]
+pub enum ImportCommand {
+    /// Import an OFX or QFX file downloaded from the bank. Either every transaction in US dollars is stored, or nothing is and the answer names the rows that cannot be read.
+    Ofx {
+        /// The file.
+        file: PathBuf,
+        /// The identifier of the account the file belongs to, as bagang account list shows it. It must be open.
+        #[arg(long)]
+        account: i64,
+    },
+}
+
 /// The owner commands for agent keys (ADR-0005 decision 4).
 #[derive(Debug, clap::Subcommand)]
 pub enum KeyCommand {
@@ -179,6 +195,7 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
             client_runtime()?.block_on(client::account(&settings, command))
         }
         Command::Bank(command) => client_runtime()?.block_on(client::bank(&settings, command)),
+        Command::Import(command) => client_runtime()?.block_on(client::import(&settings, command)),
         Command::Backup => client_runtime()?.block_on(client::backup(&settings)),
         Command::Restore { file } => client_runtime()?.block_on(client::restore(&settings, &file)),
         Command::Category(command) => client_runtime()?.block_on(client::category(

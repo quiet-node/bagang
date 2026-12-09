@@ -299,7 +299,9 @@ async fn refuse_while_newer(
 fn http_status(error: &OpError) -> StatusCode {
     match error {
         OpError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        OpError::KeyNameTaken | OpError::CategoryNameTaken => StatusCode::CONFLICT,
+        OpError::KeyNameTaken | OpError::CategoryNameTaken | OpError::AccountClosed => {
+            StatusCode::CONFLICT
+        }
         OpError::KeyNotFound | OpError::UnknownOperation | OpError::AccountNotFound => {
             StatusCode::NOT_FOUND
         }
@@ -319,6 +321,8 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::CategoryNameInvalid
         | OpError::BackupInvalid { .. }
         | OpError::AccountNameInvalid
+        | OpError::FileUnreadable { .. }
+        | OpError::FileRefused { .. }
         | OpError::CurrencyNotUsd
         | OpError::UnreadableRows { .. }
         | OpError::PlaidKeysRefused { .. } => StatusCode::BAD_REQUEST,

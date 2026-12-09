@@ -1,10 +1,12 @@
 //! The command-line tool's side of both channels: it sends an owner command over the owner socket, or an agent operation over HTTP to 127.0.0.1 with the key from `BAGANG_API_KEY`, and prints the answer (ADR-0010 decisions 5 and 6, ADR-0016 decisions 7 to 12, ADR-0025 decision 7).
 
-use crate::app::{self, AccountCommand, BankCommand, CategoryCommand, KeyCommand, Kind};
+use crate::app::{
+    self, AccountCommand, BankCommand, CategoryCommand, ImportCommand, KeyCommand, Kind,
+};
 use crate::ops::{
     BackupRequest, CategoriesRequest, Change, CloseAccountRequest, CreateAccountRequest,
-    CreateKeyRequest, EditCategoriesRequest, HistoryRequest, ListAccountsRequest, ListKeysRequest,
-    RemoveKeyRequest, RestoreRequest, SetPlaidKeysRequest, StatusRequest, VERSION,
+    CreateKeyRequest, EditCategoriesRequest, HistoryRequest, ImportOfxRequest, ListAccountsRequest,
+    ListKeysRequest, RemoveKeyRequest, RestoreRequest, SetPlaidKeysRequest, StatusRequest, VERSION,
 };
 use crate::plaid::Environment;
 use crate::secret::Secret;
@@ -98,6 +100,22 @@ pub(crate) async fn bank(settings: &Settings, command: BankCommand) -> anyhow::R
             let hidden = rustix::termios::isatty(&stdin);
             let request = ask_keys(&mut stdin.lock(), &mut std::io::stderr(), hidden)?;
             owner_command(settings, "set_plaid_keys", &request).await
+        }
+    }
+}
+
+/// Runs `bagang import ofx`, an owner command, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
+pub(crate) async fn import(
+    settings: &Settings,
+    command: ImportCommand,
+) -> anyhow::Result<ExitCode> {
+    match command {
+        ImportCommand::Ofx { file, account } => {
+            let request = ImportOfxRequest {
+                file: std::path::absolute(file)?,
+                account: AccountId(account),
+            };
+            owner_command(settings, "import_ofx", &request).await
         }
     }
 }
