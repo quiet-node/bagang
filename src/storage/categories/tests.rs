@@ -1,5 +1,5 @@
 use super::fold;
-use crate::storage::{DATABASE_FILE, open, testing};
+use crate::storage::{CategoryKind, DATABASE_FILE, StorageError, open, testing};
 
 #[test]
 fn a_name_is_folded_ignoring_upper_and_lower_case_beyond_ascii() {
@@ -33,4 +33,16 @@ fn every_starter_category_is_stored_with_its_folded_name_and_none_is_merged() {
         kinds.into_iter().collect::<Vec<_>>(),
         ["income", "spending", "transfer"]
     );
+}
+
+#[test]
+fn a_stored_kind_is_read_back_and_an_unknown_one_is_an_internal_error() {
+    assert_eq!(
+        CategoryKind::stored("transfer").unwrap(),
+        CategoryKind::Transfer
+    );
+    assert!(matches!(
+        CategoryKind::stored("savings"),
+        Err(StorageError::Internal(_))
+    ));
 }
