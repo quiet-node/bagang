@@ -383,6 +383,68 @@ proptest! {
     }
 }
 
+#[test]
+fn an_imported_transaction_takes_the_category_of_the_rule_it_matches_in_the_import_batch() {
+    let setup = setup();
+    let coffee = crate::storage::testing::add_spending_category(&setup.path, "Test coffee");
+    let rule = crate::storage::testing::add_rule(&setup.path, "starbucks", coffee);
+    setup
+        .import(
+            setup.account,
+            Format::Ofx,
+            vec![
+                row(Some("f-1"), 645, "2026-12-01", "SQ *STARBUCKS 12"),
+                row(Some("f-2"), 900, "2026-12-01", "NOODLE BAR"),
+            ],
+        )
+        .unwrap();
+    let stored = transactions(&setup.path);
+    assert_eq!(
+        (stored[0].category, stored[0].category_set_by_rule),
+        (Some(coffee), Some(rule))
+    );
+    assert_eq!(
+        (stored[1].category, stored[1].category_set_by_rule),
+        (None, None)
+    );
+    let import_batch = entries(&setup.path)
+        .into_iter()
+        .find(|entry| entry.record.0 == "file_import_id")
+        .unwrap()
+        .batch;
+    let classified = entries(&setup.path)
+        .into_iter()
+        .find(|entry| entry.field.as_deref() == Some("category"))
+        .unwrap();
+    assert_eq!(classified.batch, import_batch);
+    assert_eq!(classified.record, ("transaction_id", stored[0].id.0));
+}
+
+#[test]
+fn a_transaction_only_an_excluded_import_supplied_leaves_the_work_queue() {
+    let setup = setup();
+    setup
+        .import(
+            setup.account,
+            Format::Ofx,
+            vec![row(Some("f-1"), 645, "2026-12-01", "NOODLE BAR")],
+        )
+        .unwrap();
+    let queued = |path: &Path| -> i64 {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM work_queue", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(queued(&setup.path), 1);
+    rusqlite::Connection::open(&setup.path)
+        .unwrap()
+        .execute_batch("UPDATE file_imports SET excluded = 1")
+        .unwrap();
+    assert_eq!(queued(&setup.path), 0);
+    assert!(!transactions(&setup.path)[0].counted);
+}
+
 impl Setup {
     fn exclude(
         &self,
@@ -514,5 +576,24 @@ fn a_file_excluded_from_the_wrong_account_is_imported_again_into_the_right_one_a
             .map(|transaction| (transaction.account, transaction.counted))
             .collect::<Vec<_>>(),
         [(setup.account, false), (right, true)]
+    );
+}
+
+#[test]
+fn a_csv_row_takes_the_category_of_the_rule_it_matches() {
+    let setup = setup();
+    let coffee = crate::storage::testing::add_spending_category(&setup.path, "Test coffee");
+    let rule = crate::storage::testing::add_rule(&setup.path, "starbucks", coffee);
+    setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "STARBUCKS   STORE 12")],
+        )
+        .unwrap();
+    let stored = &transactions(&setup.path)[0];
+    assert_eq!(
+        (stored.category, stored.category_set_by_rule),
+        (Some(coffee), Some(rule))
     );
 }

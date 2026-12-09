@@ -3,8 +3,9 @@ use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::plaid::{Changes, History, Removed, Skipped, Transaction};
 use crate::storage::testing::{
-    StoredLink, account_closed, add_account, add_connection, add_spending_category, batches,
-    classify, connection, entries, fail_links_to, links, stop_failing_links, transactions,
+    StoredLink, account_closed, add_account, add_connection, add_rule, add_spending_category,
+    batches, classify, connection, entries, fail_links_to, links, stop_failing_links, transactions,
+    undo_rule,
 };
 use crate::storage::{AccountId, BatchId, DATABASE_FILE, Database, Opened, open};
 use jiff::Timestamp;
@@ -1133,4 +1134,218 @@ proptest! {
             prop_assert_eq!(replay(path(&setup)), stored(path(&setup)));
         }
     }
+}
+
+// Rules on arrival (ADR-0004 decision 1, ADR-0023 decision 28).
+
+/// The value of the `category` journal entry of `transaction` in `batch`.
+fn category_entry(setup: &Setup, batch: BatchId, transaction: TransactionId) -> serde_json::Value {
+    let entry = entries(path(setup))
+        .into_iter()
+        .find(|entry| {
+            entry.batch == batch.0
+                && entry.record == ("transaction_id", transaction.0)
+                && entry.field.as_deref() == Some("category")
+        })
+        .unwrap();
+    assert_eq!(entry.old, None);
+    serde_json::from_str(&entry.new.unwrap()).unwrap()
+}
+
+#[test]
+fn a_new_transaction_takes_the_category_of_the_rule_it_matches_in_the_sync_batch() {
+    let setup = setup();
+    let coffee = add_spending_category(path(&setup), "Test coffee");
+    let rule = add_rule(path(&setup), "starbucks", coffee);
+    let applied = setup.apply(
+        update(
+            vec![posted(
+                "t-1",
+                645,
+                "2026-12-01",
+                "SQ *STAR\u{200b}BUCKS   STORE 12",
+            )],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let stored = &transactions(path(&setup))[0];
+    assert_eq!(
+        (
+            stored.category,
+            stored.category_set_by,
+            stored.category_set_by_rule
+        ),
+        (Some(coffee), None, Some(rule))
+    );
+    let batch = applied.batch.unwrap();
+    assert_eq!(batches(path(&setup)).last().unwrap().actor, "engine");
+    assert_eq!(
+        category_entry(&setup, batch, stored.id),
+        serde_json::json!({"category": coffee, "set_by": {"rule": rule.0}})
+    );
+}
+
+#[test]
+fn the_longest_matching_rule_wins_and_on_a_tie_the_older_one() {
+    let setup = setup();
+    let coffee = add_spending_category(path(&setup), "Test coffee");
+    let travel = add_spending_category(path(&setup), "Test travel");
+    let dining = add_spending_category(path(&setup), "Test dining");
+    let short = add_rule(path(&setup), "air", travel);
+    let long = add_rule(path(&setup), "airport cafe", coffee);
+    let older = add_rule(path(&setup), "bistro", dining);
+    let _newer = add_rule(path(&setup), "LE BIS", travel);
+    setup.apply(
+        update(
+            vec![
+                posted("t-1", 900, "2026-12-01", "AIRPORT CAFE GATE 4"),
+                posted("t-2", 900, "2026-12-01", "AIR CANADA"),
+                posted("t-3", 900, "2026-12-01", "LE BISTRO"),
+            ],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let stored = transactions(path(&setup));
+    let set_by: Vec<_> = stored.iter().map(|t| t.category_set_by_rule).collect();
+    assert_eq!(set_by, [Some(long), Some(short), Some(older)]);
+}
+
+#[test]
+fn a_new_pending_transaction_takes_the_rule_and_its_posted_version_carries_it() {
+    let setup = setup();
+    let coffee = add_spending_category(path(&setup), "Test coffee");
+    let rule = add_rule(path(&setup), "coffee", coffee);
+    setup.apply(
+        update(
+            vec![pending("t-p", 2834, "2026-12-02", "COFFEE")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let pending_id = transactions(path(&setup))[0].id;
+    assert_eq!(
+        transactions(path(&setup))[0].category_set_by_rule,
+        Some(rule)
+    );
+    let applied = setup.apply(
+        update(
+            vec![replacing("t-posted", Some("t-p"))],
+            vec![],
+            &["t-p"],
+            "c2",
+        ),
+        1,
+    );
+    let posted = &transactions(path(&setup))[1];
+    assert_eq!(
+        (
+            posted.category,
+            posted.category_set_by,
+            posted.category_set_by_rule
+        ),
+        (Some(coffee), None, Some(rule))
+    );
+    assert_eq!(
+        category_entry(&setup, applied.batch.unwrap(), posted.id),
+        serde_json::json!({"category": coffee, "set_by": {"rule": rule.0}, "carried_from": pending_id.0})
+    );
+}
+
+#[test]
+fn a_posted_transaction_keeps_the_pending_category_before_any_rule_runs() {
+    let setup = setup();
+    let (_, coffee, classify_batch) = classified_pending(&setup);
+    let travel = add_spending_category(path(&setup), "Test travel");
+    add_rule(path(&setup), "coffee shop", travel);
+    setup.apply(
+        update(
+            vec![replacing("t-posted", Some("t-p"))],
+            vec![],
+            &["t-p"],
+            "c2",
+        ),
+        1,
+    );
+    let posted = &transactions(path(&setup))[1];
+    assert_eq!(
+        (
+            posted.category,
+            posted.category_set_by,
+            posted.category_set_by_rule
+        ),
+        (Some(coffee), Some(classify_batch), None)
+    );
+}
+
+#[test]
+fn rules_run_only_on_new_transactions_and_only_rules_in_force() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "BOOKSHOP")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let books = add_spending_category(path(&setup), "Test books");
+    add_rule(path(&setup), "bookshop", books);
+    let undone = add_rule(path(&setup), "news", books);
+    undo_rule(path(&setup), undone);
+    setup.apply(
+        update(
+            vec![posted("t-2", 300, "2026-12-02", "NEWSAGENT")],
+            vec![posted("t-1", 510, "2026-12-01", "BOOKSHOP")],
+            &[],
+            "c2",
+        ),
+        1,
+    );
+    let stored = transactions(path(&setup));
+    assert_eq!((stored[0].category, stored[1].category), (None, None));
+}
+
+#[test]
+fn a_category_names_exactly_one_of_a_batch_or_a_rule() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let category = add_spending_category(path(&setup), "Test coffee");
+    let rule = add_rule(path(&setup), "coffee", category);
+    let conn = setup.raw();
+    refused(
+        &conn,
+        &format!(
+            "UPDATE transactions SET category_id = {category}, category_set_by_batch_id = 1, category_set_by_rule_id = {}",
+            rule.0
+        ),
+    );
+    refused(
+        &conn,
+        &format!(
+            "UPDATE transactions SET category_set_by_rule_id = {}",
+            rule.0
+        ),
+    );
+    conn.execute_batch(&format!(
+        "UPDATE transactions SET category_id = {category}, category_set_by_rule_id = {}",
+        rule.0
+    ))
+    .unwrap();
 }

@@ -315,6 +315,7 @@ pub(crate) struct StoredTransaction {
     pub(crate) replaced_pending: Option<super::TransactionId>,
     pub(crate) category: Option<i64>,
     pub(crate) category_set_by: Option<super::BatchId>,
+    pub(crate) category_set_by_rule: Option<super::RuleId>,
     pub(crate) counted: bool,
 }
 
@@ -324,7 +325,7 @@ pub(crate) fn transactions(path: &Path) -> Vec<StoredTransaction> {
     let mut statement = conn
         .prepare(
             "SELECT id, account_id, amount, posted_date, authorized_date, description, state, replaced_pending_id,
-                    category_id, category_set_by_batch_id,
+                    category_id, category_set_by_batch_id, category_set_by_rule_id,
                     EXISTS (SELECT 1 FROM counted_transactions WHERE counted_transactions.id = transactions.id)
              FROM transactions ORDER BY id",
         )
@@ -342,7 +343,8 @@ pub(crate) fn transactions(path: &Path) -> Vec<StoredTransaction> {
                 replaced_pending: row.get::<_, Option<i64>>(7)?.map(super::TransactionId),
                 category: row.get(8)?,
                 category_set_by: row.get::<_, Option<i64>>(9)?.map(super::BatchId),
-                counted: row.get(10)?,
+                category_set_by_rule: row.get::<_, Option<i64>>(10)?.map(super::RuleId),
+                counted: row.get(11)?,
             })
         })
         .unwrap()
@@ -435,7 +437,7 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
     let mut statement = conn
         .prepare(
             "SELECT batch_id, key_id, category_request_id, account_id, provider_connection_id, transaction_id,
-                    transaction_link_id, file_import_id, field, old_value, new_value
+                    transaction_link_id, file_import_id, rule_id, field, old_value, new_value
              FROM journal_entries ORDER BY id",
         )
         .unwrap();
@@ -449,6 +451,7 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
                 "transaction_id",
                 "transaction_link_id",
                 "file_import_id",
+                "rule_id",
             ];
             let mut record = None;
             for (index, column) in columns.into_iter().enumerate() {
@@ -459,9 +462,9 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
             Ok(StoredEntry {
                 batch: row.get(0)?,
                 record: record.unwrap(),
-                field: row.get(8)?,
-                old: row.get(9)?,
-                new: row.get(10)?,
+                field: row.get(9)?,
+                old: row.get(10)?,
+                new: row.get(11)?,
             })
         })
         .unwrap()
@@ -484,6 +487,117 @@ pub(crate) fn fail_links_to(path: &Path, identifier: &str) {
 pub(crate) fn stop_failing_links(path: &Path) {
     let conn = Connection::open(path).unwrap();
     conn.execute_batch("DROP TRIGGER test_fail_link").unwrap();
+}
+
+// Transactions and rules for the work queue and classify, written with no journal entry, as the provider or an earlier batch would leave them.
+
+/// Adds a transaction of 12.34 to `account`, an account of a provider connection, with a live link to that connection, and returns it.
+pub(crate) fn add_transaction(
+    path: &Path,
+    account: super::AccountId,
+    posted_date: &str,
+    description: &str,
+    state: &str,
+) -> super::TransactionId {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (?1, 1234, ?2, ?3, ?4)",
+        rusqlite::params![account.0, posted_date, description, state],
+    )
+    .unwrap();
+    let id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier)
+         SELECT ?1, provider_connection_id, 'transaction-' || ?1 FROM accounts WHERE id = ?2",
+        rusqlite::params![id, account.0],
+    )
+    .unwrap();
+    super::TransactionId(id)
+}
+
+/// The identifier of every account of a provider connection, in the order made.
+pub(crate) fn provider_accounts(path: &Path) -> Vec<super::AccountId> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT id FROM accounts WHERE provider_connection_id IS NOT NULL ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get(0).map(super::AccountId))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Marks every link of `transaction` removed by its source.
+pub(crate) fn end_links(path: &Path, transaction: super::TransactionId) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "UPDATE transaction_links SET removed_at = 1 WHERE transaction_id = ?1",
+        [transaction.0],
+    )
+    .unwrap();
+}
+
+/// Adds a rule of `text` and `category`, made by a batch of its own, and returns it.
+pub(crate) fn add_rule(path: &Path, text: &str, category: i64) -> super::RuleId {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (3, 'owner', 'classify')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES (?1, ?2, ?3, last_insert_rowid())",
+        rusqlite::params![text, crate::bank_text::RuleText::stored(text.to_owned()).folded(), category],
+    )
+    .unwrap();
+    super::RuleId(conn.last_insert_rowid())
+}
+
+/// Takes `rule` out of force, as the undo of the batch that made it will.
+pub(crate) fn undo_rule(path: &Path, rule: super::RuleId) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (4, 'owner', 'undo')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE rules SET undone_by_batch_id = last_insert_rowid() WHERE id = ?1",
+        [rule.0],
+    )
+    .unwrap();
+}
+
+/// A stored rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredRule {
+    pub(crate) id: super::RuleId,
+    pub(crate) text: String,
+    pub(crate) folded_text: String,
+    pub(crate) category: i64,
+    pub(crate) in_force: bool,
+}
+
+/// Every rule, in the order made.
+pub(crate) fn rules(path: &Path) -> Vec<StoredRule> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT id, text, folded_text, category_id, undone_by_batch_id IS NULL FROM rules ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok(StoredRule {
+                id: super::RuleId(row.get(0)?),
+                text: row.get(1)?,
+                folded_text: row.get(2)?,
+                category: row.get(3)?,
+                in_force: row.get(4)?,
+            })
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
 }
 
 /// Marks the transaction `transaction` as a duplicate of `of`, as the owner's mark-duplicate command will.

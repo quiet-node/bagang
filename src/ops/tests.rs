@@ -1,20 +1,22 @@
 use super::backup::{BackupMade, NOTICE};
 use super::{
     Agent, BackupFailure, BackupRequest, Backups, BeforeChange, Caller, CategoriesRequest, Change,
-    CloseAccountRequest, CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest,
-    ExcludeImportRequest, HistoryRequest, ImportCsvRequest, ImportOfxRequest, ListAccountsRequest,
-    ListKeysRequest, NewerReport, OpError, RemoveKeyRequest, RestoreRequest, Status, StatusRequest,
-    UnreadableRow, VERSION, backup, categories_and_rules, close_account, create_account,
-    create_key, edit_categories, exclude_import, history, import_csv, import_ofx, list_accounts,
-    list_keys, remove_key, restore, status,
+    Classification, ClassifyRequest, CloseAccountRequest, CreateAccountRequest, CreateKeyRequest,
+    EditCategoriesRequest, ExcludeImportRequest, HistoryRequest, ImportCsvRequest,
+    ImportOfxRequest, ListAccountsRequest, ListKeysRequest, NewerReport, OpError, RemoveKeyRequest,
+    RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, WorkQueueRequest, backup,
+    categories_and_rules, classify, close_account, create_account, create_key, edit_categories,
+    exclude_import, history, import_csv, import_ofx, list_accounts, list_keys, remove_key, restore,
+    status, work_queue,
 };
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
-    self, BackupError, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyId, KeyKind,
-    NewerDatabase, Opened, RestoreError, SafetyBackup, SignInId, SignInState, StorageError,
+    self, BackupError, CategoryId, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyId,
+    KeyKind, NewerDatabase, Opened, RestoreError, RuleId, SafetyBackup, SignInId, SignInState,
+    StorageError, TransactionId,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -77,6 +79,28 @@ fn every_error() -> Vec<OpError> {
                 reason: "the date is not a real date in the stated format",
             }],
         },
+        OpError::TooManyTransactions,
+        OpError::TransactionNotInQueue {
+            transaction: TransactionId(4),
+        },
+        OpError::TransactionNotFound {
+            transaction: TransactionId(4),
+        },
+        OpError::CategoryNotFound {
+            category: CategoryId(9),
+        },
+        OpError::TransferNeedsFullKey {
+            category: CategoryId(20),
+        },
+        OpError::RuleTextTooShort,
+        OpError::RuleTextDoesNotMatch {
+            transaction: TransactionId(4),
+        },
+        OpError::RuleExists { rule: RuleId(2) },
+        OpError::MerchantCategoryConflict {
+            first: TransactionId(4),
+            second: TransactionId(5),
+        },
         OpError::PlaidKeysRefused {
             code: PlaidCode::parse("INVALID_API_KEYS"),
         },
@@ -122,6 +146,15 @@ fn every_error() -> Vec<OpError> {
             | OpError::FileUnreadable { .. }
             | OpError::FileRefused { .. }
             | OpError::UnreadableRows { .. } => {}
+            OpError::TooManyTransactions
+            | OpError::TransactionNotInQueue { .. }
+            | OpError::TransactionNotFound { .. }
+            | OpError::CategoryNotFound { .. }
+            | OpError::TransferNeedsFullKey { .. }
+            | OpError::RuleTextTooShort
+            | OpError::RuleTextDoesNotMatch { .. }
+            | OpError::RuleExists { .. }
+            | OpError::MerchantCategoryConflict { .. } => {}
             OpError::AccountNameInvalid
             | OpError::AccountNotFound
             | OpError::AccountClosed
@@ -156,6 +189,7 @@ fn codes_are_stable() {
             "backups_unreachable",
             "category_name_invalid",
             "category_name_taken",
+            "category_not_found",
             "category_request_waiting",
             "currency_not_usd",
             "database_newer",
@@ -171,6 +205,7 @@ fn codes_are_stable() {
             "key_not_found",
             "key_removed",
             "key_unknown",
+            "merchant_category_conflict",
             "not_allowed",
             "origin_refused",
             "plaid_environment_mismatch",
@@ -178,11 +213,18 @@ fn codes_are_stable() {
             "plaid_keys_refused",
             "plaid_unreachable",
             "request_too_large",
+            "rule_exists",
+            "rule_text_does_not_match",
+            "rule_text_too_short",
             "sign_in_answers_invalid",
             "sign_in_not_found",
             "sign_in_not_waiting",
             "sign_in_waiting",
             "timed_out",
+            "too_many_transactions",
+            "transaction_not_found",
+            "transaction_not_in_queue",
+            "transfer_needs_full_key",
             "unknown_operation",
             "unreadable_rows",
             "version_mismatch",
@@ -591,7 +633,7 @@ fn callers() -> [Caller; 4] {
     ]
 }
 
-/// The authorization table (ADR-0026 decision 6, ADR-0025 decisions 1 and 3): every operation, and whether a read-only key, a sorter key, a full key, and the owner may run it.
+/// The authorization table (ADR-0026 decision 6, ADR-0025 decisions 1 and 3): every operation, and whether a read-only key, a sorter key, a full key, and the owner may run it. A row named `<operation>:<case>` is a request of that operation whose answer differs by key: classify into a transfer category, and the explanation of a transaction's category (ADR-0025 decision 23).
 const TABLE: &[(&str, [bool; 4])] = &[
     ("status", [false, false, false, true]),
     ("create_key", [false, false, false, true]),
@@ -605,6 +647,10 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("list_accounts", [false, false, false, true]),
     ("create_account", [false, false, false, true]),
     ("close_account", [false, false, false, true]),
+    ("work_queue", [true, true, true, false]),
+    ("classify", [false, true, true, false]),
+    ("classify:transfer", [false, false, true, false]),
+    ("categories_and_rules:explain", [true, false, true, false]),
     ("find_transactions", [true, false, true, false]),
     ("accounts_and_sync_status", [true, false, true, false]),
     ("set_plaid_keys", [false, false, false, true]),
@@ -657,6 +703,11 @@ async fn end_open_sign_in(database: &Database) {
             .unwrap()
             .unwrap();
     }
+}
+
+/// The operation a row of the table names: its name before any `:<case>`.
+fn operation_of(row: &str) -> &str {
+    row.split_once(':').map_or(row, |(operation, _)| operation)
 }
 
 /// Runs the operation named `name` as `caller` with a valid request.
@@ -749,6 +800,30 @@ async fn run(
             categories_and_rules(database, caller, CategoriesRequest::default())
                 .await
                 .map(drop)
+        }
+        "categories_and_rules:explain" => {
+            let request = CategoriesRequest {
+                explain: Some(queued(database).await),
+                ..CategoriesRequest::default()
+            };
+            categories_and_rules(database, caller, request)
+                .await
+                .map(drop)
+        }
+        "work_queue" => work_queue(database, caller, WorkQueueRequest::default())
+            .await
+            .map(drop),
+        "classify" | "classify:transfer" => {
+            // Starter categories: 1 is spending, 20 is transfer.
+            let category = CategoryId(if name == "classify" { 1 } else { 20 });
+            let request = ClassifyRequest {
+                transactions: vec![Classification::Transaction {
+                    transaction: queued(database).await,
+                    category,
+                }],
+                preview: false,
+            };
+            classify(database, caller, request, now).await.map(drop)
         }
         "list_accounts" => list_accounts(database, caller, ListAccountsRequest::default())
             .await
@@ -910,6 +985,19 @@ async fn run(
     }
 }
 
+/// A new transaction in the work queue, of the one account the table's database holds.
+async fn queued(database: &Arc<Database>) -> TransactionId {
+    let path = database.path().to_path_buf();
+    let account = match storage::testing::provider_accounts(&path).first() {
+        Some(account) => *account,
+        None => {
+            let connection = storage::testing::add_connection(&path, "item-1", "token");
+            storage::testing::add_account(&path, connection, "account-1")
+        }
+    };
+    storage::testing::add_transaction(&path, account, "2026-12-01", "SHOP", "posted")
+}
+
 fn caller_name(caller: &Caller) -> String {
     match caller {
         Caller::Owner => "owner".to_owned(),
@@ -956,9 +1044,16 @@ fn every_operation() -> BTreeSet<String> {
 
 #[test]
 fn the_authorization_table_has_a_row_for_every_operation() {
-    let rows: BTreeSet<String> = TABLE.iter().map(|(name, _)| (*name).to_owned()).collect();
+    let rows: BTreeSet<&str> = TABLE.iter().map(|(name, _)| *name).collect();
     assert_eq!(rows.len(), TABLE.len(), "a row is listed twice");
-    assert_eq!(rows, every_operation());
+    let operations: BTreeSet<String> = rows
+        .iter()
+        .map(|row| operation_of(row).to_owned())
+        .collect();
+    assert_eq!(operations, every_operation());
+    for row in rows.iter().filter(|row| row.contains(':')) {
+        assert!(rows.contains(operation_of(row)), "{row} has no plain row");
+    }
 }
 
 #[test]
@@ -987,6 +1082,9 @@ async fn each_caller_may_run_exactly_what_the_authorization_table_allows() {
             match run(name, &database, caller, &backups).await {
                 Ok(()) => assert!(allowed, "{label} ran"),
                 Err(OpError::NotAllowed) => assert!(!allowed, "{label} was refused"),
+                Err(OpError::TransferNeedsFullKey { .. }) if *name == "classify:transfer" => {
+                    assert!(!allowed, "{label} was refused");
+                }
                 Err(error) => panic!("{label}: {error}"),
             }
         }

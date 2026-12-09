@@ -212,11 +212,22 @@ fn a_2025_11_25_client_lists_the_tools_writes_and_reads_back() {
         [
             "accounts_and_sync_status",
             "categories_and_rules",
+            "classify",
             "edit_categories",
             "find_transactions",
-            "history"
+            "history",
+            "work_queue"
         ]
     );
+    let queue = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "work_queue")
+        .unwrap();
+    let description = queue["description"].as_str().unwrap();
+    assert!(description.contains("bank_text"), "{description}");
+    assert!(description.contains("never"), "{description}");
     let schema = &listed["result"]["tools"]
         .as_array()
         .unwrap()
@@ -408,6 +419,53 @@ fn the_committed_client_config_names_the_key_only_by_its_variable() {
         bagang["headers"],
         json!({"Authorization": "Bearer ${BAGANG_API_KEY}"})
     );
+}
+
+#[test]
+fn the_sorting_tools_answer_by_key_kind_and_log_no_bank_text() {
+    let (folders, server) = engine();
+    let sorter = create_key(&folders, "sorter", "sorter");
+    let full = create_key(&folders, "claude", "full");
+    let (queue, is_error) = tool_2026(&server, &sorter, "work_queue", json!({}));
+    assert!(!is_error, "{queue}");
+    assert_eq!(queue["data"]["total"], 0);
+    let merchant = json!({"transactions": [{"scope": "merchant", "transaction": 999, "category": 1, "merchant_text": "SENTINEL-MERCHANT"}]});
+    let (refused, is_error) = tool_2026(&server, &sorter, "classify", merchant);
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "transaction_not_in_queue");
+    let transfer =
+        json!({"transactions": [{"scope": "transaction", "transaction": 999, "category": 20}]});
+    let (refused, is_error) = tool_2026(&server, &sorter, "classify", transfer.clone());
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "transfer_needs_full_key");
+    let (refused, _) = tool_2026(&server, &full, "classify", transfer);
+    assert_eq!(refused["error"]["code"], "transaction_not_in_queue");
+    let (refused, is_error) = tool_2026(
+        &server,
+        &sorter,
+        "categories_and_rules",
+        json!({"explain": 999}),
+    );
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "not_allowed");
+    let (listed, is_error) = tool_2026(&server, &sorter, "categories_and_rules", json!({}));
+    assert!(!is_error, "{listed}");
+    assert_eq!(listed["data"]["rules_total"], 0);
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    for code in [
+        "transaction_not_in_queue",
+        "transfer_needs_full_key",
+        "not_allowed",
+    ] {
+        assert!(
+            log.lines().any(|line| line.contains("refused")
+                && line.contains("agent=sorter")
+                && line.contains(code)),
+            "{code}: {log}"
+        );
+    }
+    assert!(!log.contains("SENTINEL"), "the log holds bank text: {log}");
 }
 
 #[test]

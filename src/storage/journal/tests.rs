@@ -308,6 +308,7 @@ fn operation_names_are_stable() {
         | Operation::CreateAccount
         | Operation::CloseAccount
         | Operation::ProviderSync
+        | Operation::Classify
         | Operation::ImportFile
         | Operation::ConnectBank
         | Operation::ExcludeImport => operation.name(),
@@ -320,6 +321,7 @@ fn operation_names_are_stable() {
         names(Operation::CreateAccount),
         names(Operation::CloseAccount),
         names(Operation::ProviderSync),
+        names(Operation::Classify),
         names(Operation::ImportFile),
         names(Operation::ConnectBank),
         names(Operation::ExcludeImport),
@@ -328,6 +330,7 @@ fn operation_names_are_stable() {
     assert_eq!(
         listed,
         [
+            "classify",
             "close_account",
             "connect_bank",
             "create_account",

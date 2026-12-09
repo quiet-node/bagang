@@ -1,32 +1,112 @@
--- Step 7: sign-in sessions, and what a repair needs on a provider connection (ADR-0023 decisions 2 and 3, ADR-0013 decisions 5 and 6).
+-- Step 6: rules (ADR-0023 decision 7, ADR-0004), what set a transaction's category, and the work queue (ADR-0023 decision 29).
 
--- A sign-in session on Plaid's hosted page that waits for its result (decision 3). The server stores it and asks Plaid for the result, so a lost command does not strand a finished sign-in.
--- `kind` is connect or repair. A repair session names the connection it repairs from the start; a connect session names the connection it made once it finished. `link_token` and `url` are Plaid's, and `expires_at` is when the link token expires.
--- `state`: waiting while the server asks Plaid for the result; answering once a connect session finished, while its access token and Plaid's identifier for the connection are held here until the owner answers whether each new account is a closed one; finished, cancelled or expired once ended. The access token is held only while answering, and is never written to the journal.
-CREATE TABLE sign_in_sessions (
+-- A rule holds merchant text and a category. `text` is the merchant text with control and invisible characters removed (ADR-0008 decision 2); `folded_text` is its matching form, folded by the engine: repeated spaces as one, upper and lower case folded beyond ASCII. The matching form is at least 3 characters (ADR-0004 decision 3).
+-- A rule leaves force only when the batch that created it is undone; `undone_by_batch_id` is that undo, and the rule is kept (ADR-0004 decision 5). Two rules in force never hold the same folded text.
+CREATE TABLE rules (
     id INTEGER PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('connect', 'repair')),
-    provider_connection_id INTEGER REFERENCES provider_connections (id),
-    link_token TEXT NOT NULL,
-    url TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('waiting', 'answering', 'finished', 'cancelled', 'expired')),
-    access_token TEXT,
-    provider_item TEXT,
-    ended_at INTEGER,
-    CHECK (kind = 'connect' OR provider_connection_id IS NOT NULL),
-    CHECK (kind = 'repair' OR state <> 'finished' OR provider_connection_id IS NOT NULL),
-    CHECK (kind = 'connect' OR state <> 'answering'),
-    CHECK ((state = 'answering') = (access_token IS NOT NULL)),
-    CHECK ((access_token IS NULL) = (provider_item IS NULL)),
-    CHECK ((state IN ('finished', 'cancelled', 'expired')) = (ended_at IS NOT NULL))
+    text TEXT NOT NULL,
+    folded_text TEXT NOT NULL CHECK (length(folded_text) >= 3),
+    category_id INTEGER NOT NULL REFERENCES categories (id),
+    created_batch_id INTEGER NOT NULL REFERENCES batches (id),
+    undone_by_batch_id INTEGER REFERENCES batches (id)
 ) STRICT;
 
--- One sign-in is open at a time: waiting or answering.
-CREATE UNIQUE INDEX sign_in_sessions_one_open ON sign_in_sessions ((1))
-WHERE state IN ('waiting', 'answering');
+CREATE UNIQUE INDEX rules_in_force_by_text ON rules (folded_text)
+WHERE undone_by_batch_id IS NULL;
 
--- `repair_needed_at` is when the engine learned that the connection needs the owner to sign in again: from a fetch that returned ITEM_LOGIN_REQUIRED, or from the state read during the poll (ADR-0013 decision 6). It is the engine's bookkeeping, like `last_error`, and is cleared by a finished repair or a successful update. `repaired_at` is the time of the last finished repair, journaled by its batch.
-ALTER TABLE provider_connections ADD COLUMN repair_needed_at INTEGER;
-ALTER TABLE provider_connections ADD COLUMN repaired_at INTEGER;
+CREATE TRIGGER rules_are_never_deleted
+BEFORE DELETE ON rules
+BEGIN
+    SELECT RAISE(ABORT, 'rules are never deleted');
+END;
+
+-- A rule keeps its text and the batch that made it. A correction changes its category, and its undo is recorded once.
+CREATE TRIGGER rules_keep_their_facts
+BEFORE UPDATE ON rules
+WHEN NEW.id IS NOT OLD.id
+    OR NEW.text IS NOT OLD.text
+    OR NEW.folded_text IS NOT OLD.folded_text
+    OR NEW.created_batch_id IS NOT OLD.created_batch_id
+    OR (OLD.undone_by_batch_id IS NOT NULL AND NEW.undone_by_batch_id IS NOT OLD.undone_by_batch_id)
+BEGIN
+    SELECT RAISE(ABORT, 'a rule keeps its text and its batch, and records its undo once');
+END;
+
+-- What set a transaction's category: the batch of a direct change, or a rule (ADR-0004 decision 6). Exactly one, when it has a category.
+ALTER TABLE transactions ADD COLUMN category_set_by_rule_id INTEGER REFERENCES rules (id);
+
+DROP TRIGGER transactions_name_what_set_the_category;
+DROP TRIGGER transactions_keep_naming_what_set_the_category;
+
+CREATE TRIGGER transactions_name_what_set_the_category
+BEFORE INSERT ON transactions
+WHEN (NEW.category_id IS NOT NULL) + (NEW.category_set_by_batch_id IS NOT NULL) + (NEW.category_set_by_rule_id IS NOT NULL) NOT IN (0, 2)
+    OR (NEW.category_set_by_batch_id IS NOT NULL AND NEW.category_set_by_rule_id IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'a transaction with a category names what set it: a batch or a rule');
+END;
+
+CREATE TRIGGER transactions_keep_naming_what_set_the_category
+BEFORE UPDATE ON transactions
+WHEN (NEW.category_id IS NOT NULL) + (NEW.category_set_by_batch_id IS NOT NULL) + (NEW.category_set_by_rule_id IS NOT NULL) NOT IN (0, 2)
+    OR (NEW.category_set_by_batch_id IS NOT NULL AND NEW.category_set_by_rule_id IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'a transaction with a category names what set it: a batch or a rule');
+END;
+
+-- Indexes (ADR-0023 decision 32): transactions by the rule that set their category, and the work queue in date order.
+CREATE INDEX transactions_by_rule ON transactions (category_set_by_rule_id)
+WHERE category_set_by_rule_id IS NOT NULL;
+
+CREATE INDEX transactions_in_queue ON transactions (posted_date, id)
+WHERE category_id IS NULL;
+
+-- The one definition of a live link (ADR-0023 decision 5): its source has not removed the transaction, and its source is not an excluded import. Both the counted set and the work queue read it.
+CREATE VIEW live_transaction_links AS
+SELECT transaction_links.*
+FROM transaction_links
+LEFT JOIN file_imports ON file_imports.id = transaction_links.file_import_id
+WHERE transaction_links.removed_at IS NULL
+    AND file_imports.excluded IS NOT 1;
+
+DROP VIEW counted_transactions;
+
+CREATE VIEW counted_transactions AS
+SELECT transactions.*
+FROM transactions
+WHERE state = 'posted'
+    AND duplicate_of_id IS NULL
+    AND EXISTS (
+        SELECT 1 FROM live_transaction_links
+        WHERE live_transaction_links.transaction_id = transactions.id
+    );
+
+-- The work queue (ADR-0023 decision 29): no category, not marked as a duplicate, and at least one live link, pending or posted.
+CREATE VIEW work_queue AS
+SELECT transactions.*
+FROM transactions
+WHERE category_id IS NULL
+    AND duplicate_of_id IS NULL
+    AND EXISTS (
+        SELECT 1 FROM live_transaction_links
+        WHERE live_transaction_links.transaction_id = transactions.id
+    );
+
+-- The journal names rules.
+ALTER TABLE journal_entries ADD COLUMN rule_id INTEGER REFERENCES rules (id);
+
+DROP TRIGGER journal_entries_name_one_record;
+
+CREATE TRIGGER journal_entries_name_one_record
+BEFORE INSERT ON journal_entries
+WHEN (NEW.key_id IS NOT NULL)
+    + (NEW.category_request_id IS NOT NULL)
+    + (NEW.account_id IS NOT NULL)
+    + (NEW.provider_connection_id IS NOT NULL)
+    + (NEW.transaction_id IS NOT NULL)
+    + (NEW.transaction_link_id IS NOT NULL)
+    + (NEW.file_import_id IS NOT NULL)
+    + (NEW.rule_id IS NOT NULL) <> 1
+BEGIN
+    SELECT RAISE(ABORT, 'a journal entry names exactly one record');
+END;

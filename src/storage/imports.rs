@@ -51,7 +51,7 @@ pub(crate) struct Imported {
 }
 
 impl Journal<'_> {
-    /// Stores one file import into `account`, which must exist and be open, and each of `rows` as a posted transaction linked to it, each with its journal entry (ADR-0024 decisions 6 and 8).
+    /// Stores one file import into `account`, which must exist and be open, and each of `rows` as a posted transaction linked to it, each with its journal entry (ADR-0024 decisions 6 and 8). Then each new transaction takes the category of the rule it matches (ADR-0004 decision 1).
     ///
     /// An identifier is unique within its import: the caller refuses a file that repeats one before it gets here, and the schema refuses it again.
     pub(crate) fn import_file(
@@ -86,9 +86,11 @@ impl Journal<'_> {
             "excluded": false,
         });
         self.record(Record::FileImport(import), None, None, Some(&made))?;
+        let mut added = Vec::with_capacity(rows.len());
         for row in rows {
-            self.add_imported(account, import, row)?;
+            added.push(self.add_imported(account, import, row)?);
         }
+        self.apply_rules(&added)?;
         Ok(Imported {
             import,
             added: rows.len(),
@@ -122,13 +124,13 @@ impl Journal<'_> {
         Ok(true)
     }
 
-    /// Stores one posted transaction and its link to `import`, each with its journal entry. The transaction's entry holds the same row as one a provider supplied.
+    /// Stores one posted transaction and its link to `import`, each with its journal entry, and returns the transaction. The transaction's entry holds the same row as one a provider supplied.
     fn add_imported(
         &mut self,
         account: AccountId,
         import: ImportId,
         row: &ImportedRow,
-    ) -> Result<(), StorageError> {
+    ) -> Result<TransactionId, StorageError> {
         let posted_date = row.posted.to_string();
         let description = row.description.as_received();
         self.tx.execute(
@@ -156,7 +158,8 @@ impl Journal<'_> {
             "file_import": import.0,
             "source_identifier": row.identifier,
         });
-        self.record(Record::TransactionLink(link), None, None, Some(&linked))
+        self.record(Record::TransactionLink(link), None, None, Some(&linked))?;
+        Ok(transaction)
     }
 }
 

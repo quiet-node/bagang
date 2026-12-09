@@ -319,13 +319,17 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::KeyNotFound
         | OpError::UnknownOperation
         | OpError::AccountNotFound
+        | OpError::TransactionNotInQueue { .. }
+        | OpError::TransactionNotFound { .. }
+        | OpError::CategoryNotFound { .. }
         | OpError::ImportNotFound => StatusCode::NOT_FOUND,
         OpError::KeyMissing | OpError::KeyUnknown | OpError::KeyRemoved { .. } => {
             StatusCode::UNAUTHORIZED
         }
-        OpError::HostRefused | OpError::OriginRefused | OpError::NotAllowed => {
-            StatusCode::FORBIDDEN
-        }
+        OpError::HostRefused
+        | OpError::OriginRefused
+        | OpError::NotAllowed
+        | OpError::TransferNeedsFullKey { .. } => StatusCode::FORBIDDEN,
         OpError::InvalidRequest | OpError::KeyNameInvalid | OpError::VersionMissing { .. } => {
             StatusCode::BAD_REQUEST
         }
@@ -340,8 +344,13 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::FileRefused { .. }
         | OpError::CurrencyNotUsd
         | OpError::UnreadableRows { .. }
+        | OpError::TooManyTransactions
+        | OpError::RuleTextTooShort
+        | OpError::RuleTextDoesNotMatch { .. }
+        | OpError::MerchantCategoryConflict { .. }
         | OpError::PlaidKeysRefused { .. } => StatusCode::BAD_REQUEST,
-        OpError::PlaidEnvironmentMismatch { .. }
+        OpError::RuleExists { .. }
+        | OpError::PlaidEnvironmentMismatch { .. }
         | OpError::PlaidKeysMissing
         | OpError::SignInWaiting { .. }
         | OpError::SignInNotWaiting { .. } => StatusCode::CONFLICT,
