@@ -5,6 +5,7 @@ mod bank_text;
 mod client;
 mod data_folder;
 mod import;
+mod key_file;
 mod money;
 mod ops;
 mod plaid;

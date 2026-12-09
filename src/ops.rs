@@ -6,6 +6,7 @@ mod categories;
 mod categories_and_rules;
 mod history;
 mod keys;
+mod plaid_keys;
 mod restore;
 
 pub(crate) use accounts::{
@@ -20,9 +21,11 @@ pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
 };
+pub(crate) use plaid_keys::{SetPlaidKeysRequest, set_plaid_keys};
 pub(crate) use restore::{RestoreRequest, restore};
 
 use crate::import::csv::CsvError;
+use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
     BackupError, CategoryRequestId, Database, Job, KeyId, KeyKind, NewerDatabase, RestoreError,
     SafetyBackup, StorageError,
@@ -253,6 +256,21 @@ pub(crate) enum OpError {
     /// Rows of a bank file cannot be read, so the whole file is refused and nothing is stored (ADR-0024 decision 6).
     #[error("{}", unreadable_message(rows))]
     UnreadableRows { rows: Vec<UnreadableRow> },
+    /// Plaid refused the keys the owner entered, so the stored keys stay (ADR-0007 decision 3). `code` is Plaid's error code, when it gave one.
+    #[error(
+        "Plaid refused the keys with error code {}; the stored keys were kept",
+        code.as_ref().map_or("none", PlaidCode::as_str)
+    )]
+    PlaidKeysRefused { code: Option<PlaidCode> },
+    /// Plaid could not be reached, or sent an answer the engine could not read.
+    #[error("Plaid could not be reached; nothing was changed")]
+    PlaidUnreachable,
+    /// The keys belong to another Plaid environment than the bank connections this data folder holds (ADR-0013 decision 12).
+    #[error(
+        "this data folder holds bank connections made in Plaid's {} environment, and one data folder holds one environment",
+        held.as_str()
+    )]
+    PlaidEnvironmentMismatch { held: Environment },
 }
 
 /// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
@@ -312,6 +330,9 @@ impl OpError {
             Self::AccountNotFound => "account_not_found",
             Self::CurrencyNotUsd => "currency_not_usd",
             Self::UnreadableRows { .. } => "unreadable_rows",
+            Self::PlaidKeysRefused { .. } => "plaid_keys_refused",
+            Self::PlaidUnreachable => "plaid_unreachable",
+            Self::PlaidEnvironmentMismatch { .. } => "plaid_environment_mismatch",
         }
     }
 
@@ -374,6 +395,15 @@ impl OpError {
             }
             Self::UnreadableRows { .. } => {
                 "nothing was stored; fix those rows in the file, or the layout the command states, and import the file again"
+            }
+            Self::PlaidKeysRefused { .. } => {
+                "copy the client_id and the secret of the chosen environment from the Keys page of the Plaid dashboard, and run bagang bank keys again"
+            }
+            Self::PlaidUnreachable => {
+                "check the network connection and try again; Plaid's status page shows an outage"
+            }
+            Self::PlaidEnvironmentMismatch { .. } => {
+                "enter keys of that environment, or keep the other environment's data in a data folder of its own, named by BAGANG_DATA_DIR"
             }
         }
     }

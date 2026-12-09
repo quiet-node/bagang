@@ -73,13 +73,18 @@ pub(crate) async fn sync(
 ) -> Report {
     let PolledConnection {
         id,
+        provider_item,
         access_token,
         cursor,
     } = connection;
     let outcome = match client.fetch_changes(&access_token, &cursor).await {
         Ok(changes) => {
             let (skipped, history) = (changes.skipped, changes.history);
-            match stored(database.apply_changes(id, cursor, changes, now).await) {
+            match stored(
+                database
+                    .apply_changes(id, provider_item, cursor, changes, now)
+                    .await,
+            ) {
                 Ok(applied) => Outcome::Synced {
                     applied,
                     skipped,

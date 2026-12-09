@@ -43,6 +43,9 @@ pub enum Command {
     /// List, create, and close accounts. Owner commands: they need no key and run over the owner socket.
     #[command(subcommand)]
     Account(AccountCommand),
+    /// Bank connections through Plaid. Owner commands: they need no key and run over the owner socket.
+    #[command(subcommand)]
+    Bank(BankCommand),
     /// Back up the database into the backups folder now. An owner command. The file holds your full transaction history and the bank tokens: keep it in encrypted storage.
     Backup,
     /// Replace the database with a backup the engine made. An owner command. It cannot be undone: the database as it is now is backed up first, and the command lists every key that is active afterward.
@@ -95,6 +98,13 @@ pub enum CategoryKind {
     Income,
     /// Money moved between the owner's own accounts.
     Transfer,
+}
+
+/// The owner commands for bank connections (ADR-0013, ADR-0007).
+#[derive(Debug, clap::Subcommand)]
+pub enum BankCommand {
+    /// Store the two Plaid keys, or replace them, through a guided prompt. The engine checks them with Plaid first and keeps the stored keys unless the new ones work. The keys are never taken from the command line or the environment, and never shown again.
+    Keys,
 }
 
 /// The owner commands for accounts (ADR-0024 decisions 12 and 13).
@@ -168,6 +178,7 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
         Command::Account(command) => {
             client_runtime()?.block_on(client::account(&settings, command))
         }
+        Command::Bank(command) => client_runtime()?.block_on(client::bank(&settings, command)),
         Command::Backup => client_runtime()?.block_on(client::backup(&settings)),
         Command::Restore { file } => client_runtime()?.block_on(client::restore(&settings, &file)),
         Command::Category(command) => client_runtime()?.block_on(client::category(
