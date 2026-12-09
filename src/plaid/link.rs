@@ -26,7 +26,6 @@ pub(crate) enum SessionKind<'a> {
 
 /// A sign-in session that Plaid hosts. The address is shown to the owner only; it and the link token are secrets.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
 pub(crate) struct Session {
     pub(crate) link_token: Secret,
     pub(crate) url: Secret,
@@ -35,7 +34,6 @@ pub(crate) struct Session {
 
 /// Where a sign-in session stands.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
 pub(crate) enum SessionResult {
     /// No session has finished yet.
     Waiting,
@@ -47,7 +45,6 @@ pub(crate) enum SessionResult {
 
 /// A new connection: its access token and Plaid's identifier for it.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
 pub(crate) struct Connection {
     pub(crate) access_token: Secret,
     pub(crate) item_id: String,
@@ -183,7 +180,6 @@ impl PlaidClient {
     }
 
     /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in another.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
     pub(crate) async fn session_result(
         &self,
         link_token: &Secret,
@@ -216,7 +212,6 @@ impl PlaidClient {
     }
 
     /// Exchanges a finished session's public token for the connection's access token.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
     pub(crate) async fn exchange(&self, public_token: &Secret) -> Result<Connection, PlaidError> {
         let request = ExchangeRequest {
             public_token: public_token.expose(),

@@ -1,0 +1,409 @@
+//! Connecting a bank (ADR-0013 decision 5, ADR-0023 decisions 1 to 3): the owner commands that start a sign-in on Plaid's hosted page, show where it stands, answer its questions, and cancel it.
+//!
+//! The server holds the sign-in and asks Plaid for its result (`crate::sign_in`), so a command that is closed does not strand it. A connect whose new accounts match no closed account finishes there; otherwise the owner says, for each match, whether it is the same account. Finishing is one owner batch that cannot be undone (ADR-0013 decision 13).
+
+use super::{Caller, OpError, gone, owner_only};
+use crate::bank_text::invisible;
+use crate::plaid::{Bank, PlaidClient, PlaidError, SessionKind};
+use crate::secret::Secret;
+use crate::sign_in::SignIns;
+use crate::storage::{
+    Account, AccountId, Connected, ConnectionId, Database, Ending, NewAccount, NewSignIn, SignIn,
+    SignInId, SignInKind, SignInState, StorageError,
+};
+use jiff::Timestamp;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The most characters of an account name (ADR-0008 decision 9).
+const NAME_LIMIT: usize = 40;
+
+/// The name of an account whose name from Plaid holds nothing once cleaned.
+const UNNAMED: &str = "Bank account";
+
+/// The request of `connect_bank`. It takes no fields; an unknown field is refused.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConnectBankRequest {}
+
+/// The request of `sign_in` and `cancel_sign_in`: the sign-in, by its identifier.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SignInRequest {
+    pub(crate) id: SignInId,
+}
+
+/// The request of `answer_sign_in`: for each new account that matches a closed one, whether it is one of them.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AnswerSignInRequest {
+    pub(crate) id: SignInId,
+    pub(crate) answers: Vec<SignInAnswer>,
+}
+
+/// One answer: the new account, by Plaid's identifier, and the closed account it is, or none when it is a new account.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SignInAnswer {
+    pub(crate) provider_account: String,
+    #[serde(default)]
+    pub(crate) same_as: Option<AccountId>,
+}
+
+/// The answer of `connect_bank`: the sign-in and the address the owner opens to sign in. The address is shown to the owner only.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SignInStarted {
+    pub(crate) id: SignInId,
+    #[serde(serialize_with = "crate::secret::send")]
+    pub(crate) url: Secret,
+    pub(crate) expires_at: Timestamp,
+    pub(crate) state: SignInState,
+}
+
+impl From<SignIn> for SignInStarted {
+    fn from(session: SignIn) -> Self {
+        Self {
+            id: session.id,
+            url: session.url,
+            expires_at: session.expires_at,
+            state: session.state,
+        }
+    }
+}
+
+/// The answer of `sign_in`: where the sign-in stands, its questions while it is answering, and the connection it made once finished.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SignInView {
+    pub(crate) id: SignInId,
+    pub(crate) state: SignInState,
+    #[serde(serialize_with = "crate::secret::send")]
+    pub(crate) url: Secret,
+    pub(crate) expires_at: Timestamp,
+    pub(crate) questions: Vec<Question>,
+    pub(crate) connection: Option<ConnectionId>,
+}
+
+/// One account the new connection supplies, and the closed accounts of the same institution with the same last four digits. Each one with matches needs an answer.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Question {
+    pub(crate) provider_account: String,
+    pub(crate) name: String,
+    pub(crate) institution: Option<String>,
+    pub(crate) last_four: Option<String>,
+    pub(crate) matches: Vec<Account>,
+}
+
+/// The answer of `cancel_sign_in`.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SignInCancelled {
+    pub(crate) id: SignInId,
+    pub(crate) state: SignInState,
+}
+
+/// Starts a sign-in on Plaid's hosted page that connects a new bank, asking for 730 days of history, and has the server watch it. An open connect sign-in is returned as it is, so a command run again resumes it; an open repair is refused. An owner command.
+pub(crate) async fn connect_bank(
+    database: &Database,
+    caller: Caller,
+    _request: ConnectBankRequest,
+    bank: &Bank,
+    sign_ins: &SignIns,
+    now: Timestamp,
+) -> Result<SignInStarted, OpError> {
+    owner_only(&caller)?;
+    let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
+    let open = database
+        .read(|reader| reader.open_sign_in())
+        .await
+        .map_err(gone)??;
+    if let Some(open) = open {
+        return resumed(open);
+    }
+    let session = client
+        .create_session(SessionKind::Connect)
+        .await
+        .map_err(plaid_failure)?;
+    let new = NewSignIn {
+        kind: SignInKind::Connect,
+        link_token: session.link_token,
+        url: session.url,
+        expires_at: session.expires_at,
+        now,
+    };
+    let (stored, made) = database.start_sign_in(new).await.map_err(gone)??;
+    if !made {
+        // Another command opened a sign-in meanwhile; the session just made at Plaid is left to expire.
+        return resumed(stored);
+    }
+    sign_ins.watch(stored.clone());
+    Ok(stored.into())
+}
+
+/// The open sign-in a connect resumes: a connect, never a repair.
+fn resumed(open: SignIn) -> Result<SignInStarted, OpError> {
+    match open.kind {
+        SignInKind::Connect => Ok(open.into()),
+        SignInKind::Repair(_) => Err(OpError::SignInWaiting { id: open.id }),
+    }
+}
+
+/// Shows where a sign-in stands. While it is answering, its questions are read again from Plaid with the connection it holds. An owner command.
+pub(crate) async fn sign_in(
+    database: &Database,
+    caller: Caller,
+    request: SignInRequest,
+    bank: &Bank,
+    now: Timestamp,
+) -> Result<SignInView, OpError> {
+    owner_only(&caller)?;
+    let mut session = read(database, request.id).await?;
+    let mut asked = Vec::new();
+    if session.state == SignInState::Answering {
+        let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
+        match questions(database, &client, request.id, now).await? {
+            Some(found) => asked = found,
+            None => session = read(database, request.id).await?,
+        }
+    }
+    Ok(SignInView {
+        id: session.id,
+        state: session.state,
+        url: session.url,
+        expires_at: session.expires_at,
+        questions: asked,
+        connection: match session.kind {
+            SignInKind::Connect => session.connection,
+            SignInKind::Repair(_) => None,
+        },
+    })
+}
+
+/// Finishes an answering connect with the owner's answers: one owner batch that stores the connection and creates or reopens each of its accounts. Every account with a closed match needs an answer, and each closed account is named once at most. An owner command; it cannot be undone.
+pub(crate) async fn answer_sign_in(
+    database: &Database,
+    caller: Caller,
+    request: AnswerSignInRequest,
+    bank: &Bank,
+    now: Timestamp,
+) -> Result<Connected, OpError> {
+    owner_only(&caller)?;
+    let session = read(database, request.id).await?;
+    if session.state != SignInState::Answering {
+        return Err(OpError::SignInNotWaiting {
+            id: session.id,
+            state: session.state,
+        });
+    }
+    let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
+    let Some(asked) = questions(database, &client, request.id, now).await? else {
+        let session = read(database, request.id).await?;
+        return Err(OpError::SignInNotWaiting {
+            id: session.id,
+            state: session.state,
+        });
+    };
+    let accounts = fit(asked, &request.answers)?;
+    Ok(database
+        .finish_connect(request.id, client.environment(), accounts, now)
+        .await
+        .map_err(gone)??)
+}
+
+/// Cancels a waiting sign-in. An answering connect holds a connection made at Plaid, so it is answered, not cancelled. Cancelling a cancelled sign-in changes nothing. An owner command.
+pub(crate) async fn cancel_sign_in(
+    database: &Database,
+    caller: Caller,
+    request: SignInRequest,
+    now: Timestamp,
+) -> Result<SignInCancelled, OpError> {
+    owner_only(&caller)?;
+    let id = request.id;
+    match database
+        .end_sign_in(id, Ending::Cancelled, now)
+        .await
+        .map_err(gone)??
+    {
+        None => Err(OpError::SignInNotFound),
+        Some(SignInState::Waiting | SignInState::Cancelled) => Ok(SignInCancelled {
+            id,
+            state: SignInState::Cancelled,
+        }),
+        Some(state) => Err(OpError::SignInNotWaiting { id, state }),
+    }
+}
+
+/// What settling an answering connect did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Settled {
+    /// No new account matched a closed one, so the connect finished.
+    Finished(Connected),
+    /// Some new account matches a closed one: the owner answers.
+    Asking,
+    /// The sign-in is no longer answering.
+    Ended,
+}
+
+/// Finishes the answering connect `id` at once when none of its new accounts matches a closed one, as the server does once a sign-in's connection is held, with no command attached.
+pub(crate) async fn settle(
+    database: &Database,
+    client: &PlaidClient,
+    id: SignInId,
+    now: Timestamp,
+) -> Result<Settled, OpError> {
+    let Some(asked) = questions(database, client, id, now).await? else {
+        return Ok(Settled::Ended);
+    };
+    if asked.iter().any(|question| !question.matches.is_empty()) {
+        return Ok(Settled::Asking);
+    }
+    let accounts = fit(asked, &[])?;
+    match database
+        .finish_connect(id, client.environment(), accounts, now)
+        .await
+        .map_err(gone)?
+    {
+        Ok(connected) => Ok(Settled::Finished(connected)),
+        // The owner's answer finished it first.
+        Err(StorageError::SignInAnswersInvalid) => Ok(Settled::Ended),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn read(database: &Database, id: SignInId) -> Result<SignIn, OpError> {
+    database
+        .read(move |reader| reader.sign_in(id))
+        .await
+        .map_err(gone)??
+        .ok_or(OpError::SignInNotFound)
+}
+
+/// The questions of the answering connect `id`: each account of the connection it holds, read from Plaid, with its closed matches. `None` when it is not answering, or when Plaid no longer knows the connection: then the sign-in is ended as expired and the connection it held is dropped.
+async fn questions(
+    database: &Database,
+    client: &PlaidClient,
+    id: SignInId,
+    now: Timestamp,
+) -> Result<Option<Vec<Question>>, OpError> {
+    let held = database
+        .read(move |reader| reader.held_connection(id))
+        .await
+        .map_err(gone)??;
+    let Some(held) = held else {
+        return Ok(None);
+    };
+    let reported = match client.accounts(&held.access_token).await {
+        Ok(reported) => reported,
+        Err(PlaidError::ConnectionGone) => {
+            database
+                .end_sign_in(id, Ending::Expired, now)
+                .await
+                .map_err(gone)??;
+            return Ok(None);
+        }
+        Err(error) => return Err(plaid_failure(error)),
+    };
+    if reported.item_id != held.provider_item {
+        return Err(OpError::Internal(
+            "Plaid reported the accounts of another connection".into(),
+        ));
+    }
+    let institution = reported.institution_name;
+    let asked: Vec<Question> = reported
+        .accounts
+        .into_iter()
+        .map(|account| Question {
+            name: account_name(&account.name),
+            provider_account: account.account_id,
+            institution: institution.clone(),
+            last_four: account.mask,
+            matches: Vec::new(),
+        })
+        .collect();
+    let asked = database
+        .read(move |reader| {
+            asked
+                .into_iter()
+                .map(|mut question| {
+                    question.matches = reader.closed_matches(
+                        question.institution.as_deref(),
+                        question.last_four.as_deref(),
+                    )?;
+                    Ok(question)
+                })
+                .collect::<Result<Vec<_>, StorageError>>()
+        })
+        .await
+        .map_err(gone)??;
+    Ok(Some(asked))
+}
+
+/// The accounts a connect stores, from its questions and the owner's answers. An answer that names no question, a question answered twice, a question with matches left unanswered, a closed account that is not one of the question's matches, or one named twice, is refused.
+fn fit(asked: Vec<Question>, answers: &[SignInAnswer]) -> Result<Vec<NewAccount>, OpError> {
+    let mut given = BTreeMap::new();
+    for answer in answers {
+        if given
+            .insert(answer.provider_account.as_str(), answer.same_as)
+            .is_some()
+        {
+            return Err(OpError::SignInAnswersInvalid);
+        }
+    }
+    let mut reopened = BTreeSet::new();
+    let mut accounts = Vec::with_capacity(asked.len());
+    for question in asked {
+        let reopen = match given.remove(question.provider_account.as_str()) {
+            None if question.matches.is_empty() => None,
+            None => return Err(OpError::SignInAnswersInvalid),
+            Some(None) => None,
+            Some(Some(same)) => {
+                let fits = question.matches.iter().any(|closed| closed.id == same);
+                if !fits || !reopened.insert(same) {
+                    return Err(OpError::SignInAnswersInvalid);
+                }
+                Some(same)
+            }
+        };
+        accounts.push(NewAccount {
+            provider_account: question.provider_account,
+            name: question.name,
+            institution: question.institution,
+            last_four: question.last_four,
+            reopen,
+        });
+    }
+    if !given.is_empty() {
+        return Err(OpError::SignInAnswersInvalid);
+    }
+    Ok(accounts)
+}
+
+/// The name of an account Plaid reports, cleaned as an owner's account name is: control and invisible characters removed, the ends trimmed, and cut to 40 characters. A name with nothing left is "Bank account".
+fn account_name(reported: &str) -> String {
+    let kept: String = reported
+        .chars()
+        .filter(|c| !c.is_control() && !invisible(*c))
+        .collect();
+    let cut: String = kept.trim().chars().take(NAME_LIMIT).collect();
+    let cut = cut.trim_end();
+    if cut.is_empty() {
+        UNNAMED.to_owned()
+    } else {
+        cut.to_owned()
+    }
+}
+
+/// The error for a failed call to Plaid during a connect: unreachable when Plaid could not be reached, sent an answer the engine could not read, or failed on its side; internal otherwise, with Plaid's error code in the log.
+fn plaid_failure(error: PlaidError) -> OpError {
+    match error {
+        PlaidError::Transport(source) => {
+            tracing::warn!(reason = %source, op = "connect_bank", "Plaid could not be reached");
+            OpError::PlaidUnreachable
+        }
+        PlaidError::Unreadable => OpError::PlaidUnreachable,
+        PlaidError::Refused { status, .. } if status == 429 || status >= 500 => {
+            OpError::PlaidUnreachable
+        }
+        other => OpError::Internal(Box::new(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests;

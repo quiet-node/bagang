@@ -7,19 +7,19 @@ use crate::app::{
 use crate::import::csv::{AmountColumns, DateFormat, Layout, SignRule};
 use crate::money::Cents;
 use crate::ops::{
-    BackupRequest, CategoriesRequest, Change, CloseAccountRequest, CreateAccountRequest,
-    CreateKeyRequest, EditCategoriesRequest, ExcludeImportRequest, FindRequest, HistoryRequest,
-    ImportCsvRequest, ImportOfxRequest, ListAccountsRequest, ListKeysRequest, RemoveKeyRequest,
-    RestoreRequest, SetPlaidKeysRequest, StatusRequest, SyncStatusRequest, VERSION,
-    WorkQueueRequest,
+    AnswerSignInRequest, BackupRequest, CategoriesRequest, Change, CloseAccountRequest,
+    ConnectBankRequest, CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest,
+    ExcludeImportRequest, FindRequest, HistoryRequest, ImportCsvRequest, ImportOfxRequest,
+    ListAccountsRequest, ListKeysRequest, RemoveKeyRequest, RestoreRequest, SetPlaidKeysRequest,
+    SignInAnswer, SignInRequest, StatusRequest, SyncStatusRequest, VERSION, WorkQueueRequest,
 };
 use crate::plaid::Environment;
 use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
 use crate::storage::{
-    AccountId, CategoryId, CategoryKind, EntryId, ImportId, KeyId, KeyKind, RuleId, TransactionId,
-    TransactionState,
+    AccountId, CategoryId, CategoryKind, EntryId, ImportId, KeyId, KeyKind, RuleId, SignInId,
+    TransactionId, TransactionState,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::io::{BufRead, Write};
@@ -100,16 +100,258 @@ pub(crate) async fn account(
     }
 }
 
-/// Runs `bagang bank keys`, an owner command, as [`status`] does: asks for the environment and the two keys on the terminal, without showing the keys as they are typed, and sends them to the server, which checks them with Plaid and stores them only when they work (ADR-0007 decisions 1 and 3).
+/// Runs `bagang bank keys`, `connect`, or `cancel`, owner commands, as [`status`] does.
+///
+/// `keys` asks for the environment and the two keys on the terminal, without showing the keys as they are typed, and sends them to the server, which checks them with Plaid and stores them only when they work (ADR-0007 decisions 1 and 3). `connect` runs as [`connect`] says.
 pub(crate) async fn bank(settings: &Settings, command: BankCommand) -> anyhow::Result<ExitCode> {
     match command {
         BankCommand::Keys => {
-            let stdin = std::io::stdin();
-            let hidden = rustix::termios::isatty(&stdin);
-            let request = ask_keys(&mut stdin.lock(), &mut std::io::stderr(), hidden)?;
+            let request = keys_from_terminal()?;
             owner_command(settings, "set_plaid_keys", &request).await
         }
+        BankCommand::Connect => connect(settings).await,
+        BankCommand::Cancel { id } => {
+            let request = SignInRequest { id: SignInId(id) };
+            owner_command(settings, "cancel_sign_in", &request).await
+        }
     }
+}
+
+/// Reads the Plaid keys through the guided prompt on the terminal.
+fn keys_from_terminal() -> anyhow::Result<SetPlaidKeysRequest> {
+    let stdin = std::io::stdin();
+    let hidden = rustix::termios::isatty(&stdin);
+    ask_keys(&mut stdin.lock(), &mut std::io::stderr(), hidden)
+}
+
+/// The answer of one owner command: whether it is ok, and its body.
+struct Answered {
+    ok: bool,
+    body: serde_json::Value,
+}
+
+impl Answered {
+    /// The error code of an answer that is an engine error.
+    fn code(&self) -> Option<&str> {
+        self.body["error"]["code"].as_str()
+    }
+
+    /// Prints the body on standard output and returns the exit code for it.
+    fn print(&self) -> ExitCode {
+        println!("{}", self.body);
+        if self.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(ENGINE_ERROR)
+        }
+    }
+}
+
+/// Sends one owner command and reads its answer, or `None` when the engine cannot be reached, which it reports on standard error.
+async fn ask_owner(
+    settings: &Settings,
+    command: &str,
+    request: &impl serde::Serialize,
+) -> anyhow::Result<Option<Answered>> {
+    let socket = settings.data_dir.join(OWNER_SOCKET);
+    let client = reqwest::Client::builder()
+        .unix_socket(socket.as_path())
+        .no_proxy()
+        .build()?;
+    let sent = client
+        .post(format!("http://127.0.0.1/owner/{command}"))
+        .header(VERSION_HEADER, VERSION)
+        .header(CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(request)?)
+        .send()
+        .await;
+    let Ok(response) = sent else {
+        eprintln!(
+            "cannot reach the engine on its owner socket {}; {START}",
+            socket.display()
+        );
+        return Ok(None);
+    };
+    let ok = response.status().is_success();
+    let body = serde_json::from_slice(&response.bytes().await?)?;
+    Ok(Some(Answered { ok, body }))
+}
+
+/// Runs `bagang bank connect` (ADR-0013 decision 5). It asks the server to start a sign-in, or to resume the open one, running the guided prompt for the Plaid keys first when none are stored. It prints the address on standard error, then asks the server every 5 seconds where the sign-in stands. Once it is answering, it asks on the terminal whether each new account with a closed match is that account, and sends the answers. The final answer is printed on standard output. The server holds the sign-in, so a command that is closed is resumed by running it again.
+async fn connect(settings: &Settings) -> anyhow::Result<ExitCode> {
+    let Some(mut started) = ask_owner(settings, "connect_bank", &ConnectBankRequest {}).await?
+    else {
+        return Ok(ExitCode::from(UNREACHABLE));
+    };
+    if started.code() == Some("plaid_keys_missing") {
+        let request = keys_from_terminal()?;
+        let Some(stored) = ask_owner(settings, "set_plaid_keys", &request).await? else {
+            return Ok(ExitCode::from(UNREACHABLE));
+        };
+        if !stored.ok {
+            return Ok(stored.print());
+        }
+        let Some(again) = ask_owner(settings, "connect_bank", &ConnectBankRequest {}).await? else {
+            return Ok(ExitCode::from(UNREACHABLE));
+        };
+        started = again;
+    }
+    if !started.ok {
+        return Ok(started.print());
+    }
+    let started: Started = serde_json::from_value(started.body["data"].clone())?;
+    eprintln!("{}", address_notice(&started));
+    let request = SignInRequest { id: started.id };
+    loop {
+        let Some(answered) = ask_owner(settings, "sign_in", &request).await? else {
+            return Ok(ExitCode::from(UNREACHABLE));
+        };
+        if !answered.ok {
+            return Ok(answered.print());
+        }
+        let view: View = serde_json::from_value(answered.body["data"].clone())?;
+        match view.state.as_str() {
+            "waiting" => tokio::time::sleep(crate::sign_in::EVERY).await,
+            "answering" => {
+                let answers = {
+                    let stdin = std::io::stdin();
+                    ask_answers(&view.questions, &mut stdin.lock(), &mut std::io::stderr())?
+                };
+                let request = AnswerSignInRequest {
+                    id: started.id,
+                    answers,
+                };
+                let Some(finished) = ask_owner(settings, "answer_sign_in", &request).await? else {
+                    return Ok(ExitCode::from(UNREACHABLE));
+                };
+                // The server finished it first, with no answer needed: show where it stands.
+                if finished.code() == Some("sign_in_not_waiting") {
+                    continue;
+                }
+                return Ok(finished.print());
+            }
+            "finished" => return Ok(answered.print()),
+            // Cancelled or expired: the sign-in ended with no connection.
+            _ => {
+                println!("{}", answered.body);
+                return Ok(ExitCode::from(ENGINE_ERROR));
+            }
+        }
+    }
+}
+
+/// The fields of `connect_bank`'s answer the command reads.
+#[derive(serde::Deserialize)]
+struct Started {
+    id: SignInId,
+    url: String,
+    expires_at: String,
+}
+
+/// The fields of `sign_in`'s answer the command reads.
+#[derive(serde::Deserialize)]
+struct View {
+    state: String,
+    questions: Vec<AskedAccount>,
+}
+
+/// One question of a sign-in, as the command reads it.
+#[derive(Debug, serde::Deserialize)]
+struct AskedAccount {
+    provider_account: String,
+    name: String,
+    institution: Option<String>,
+    last_four: Option<String>,
+    matches: Vec<ClosedMatch>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ClosedMatch {
+    id: AccountId,
+    name: String,
+}
+
+/// What the command says before it waits: the address to open, until when it is valid, and how to resume or cancel.
+fn address_notice(started: &Started) -> String {
+    format!(
+        "Open this address in a browser, on any device, and sign in to your bank:\n{}\nIt is valid until {}. This command waits for the result. If it is closed, run bagang bank connect again to resume; bagang bank cancel {} cancels the sign-in.",
+        started.url, started.expires_at, started.id.0
+    )
+}
+
+/// Text from the engine shown on the terminal, with control characters removed, so a name cannot move the cursor or change the terminal.
+fn shown(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Asks on `prompts`, for each new account with closed matches, whether it is one of them, and reads the answers from `input`, a line each. One match is answered y or n; several are answered by number, or n for a new account. A question is asked again until its answer is one of those.
+fn ask_answers(
+    questions: &[AskedAccount],
+    input: &mut impl BufRead,
+    prompts: &mut impl Write,
+) -> anyhow::Result<Vec<SignInAnswer>> {
+    let mut answers = Vec::new();
+    for question in questions
+        .iter()
+        .filter(|question| !question.matches.is_empty())
+    {
+        writeln!(
+            prompts,
+            "Plaid reports the account {} ending in {} at {}.",
+            shown(&question.name),
+            shown(question.last_four.as_deref().unwrap_or("")),
+            shown(question.institution.as_deref().unwrap_or("")),
+        )?;
+        let same_as = if let [only] = question.matches.as_slice() {
+            loop {
+                write!(
+                    prompts,
+                    "Is it the closed account {} ({})? Answer y or n: ",
+                    shown(&only.name),
+                    only.id.0
+                )?;
+                prompts.flush()?;
+                match read_line(input)?.trim().to_lowercase().as_str() {
+                    "y" | "yes" => break Some(only.id),
+                    "n" | "no" => break None,
+                    _ => writeln!(prompts, "Answer y or n.")?,
+                }
+            }
+        } else {
+            writeln!(prompts, "It may be one of these closed accounts:")?;
+            for (number, closed) in question.matches.iter().enumerate() {
+                writeln!(
+                    prompts,
+                    "{}. {} ({})",
+                    number + 1,
+                    shown(&closed.name),
+                    closed.id.0
+                )?;
+            }
+            loop {
+                write!(prompts, "Answer its number, or n if it is a new account: ")?;
+                prompts.flush()?;
+                let answer = read_line(input)?.trim().to_lowercase();
+                if answer == "n" || answer == "no" {
+                    break None;
+                }
+                let chosen = answer
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|number| number.checked_sub(1))
+                    .and_then(|index| question.matches.get(index));
+                match chosen {
+                    Some(closed) => break Some(closed.id),
+                    None => writeln!(prompts, "Answer one of the numbers, or n.")?,
+                }
+            }
+        };
+        answers.push(SignInAnswer {
+            provider_account: question.provider_account.clone(),
+            same_as,
+        });
+    }
+    Ok(answers)
 }
 
 /// Runs `bagang import ofx`, `csv`, or `exclude`, owner commands, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.

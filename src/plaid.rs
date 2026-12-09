@@ -6,7 +6,7 @@ mod item;
 mod link;
 mod transactions;
 
-pub(crate) use link::SessionKind;
+pub(crate) use link::{SessionKind, SessionResult};
 #[cfg(test)]
 pub(crate) use transactions::Removed;
 pub(crate) use transactions::{Changes, History, Skipped, Transaction};
@@ -152,7 +152,6 @@ impl PlaidError {
 #[derive(Debug)]
 pub(crate) struct PlaidClient {
     http: reqwest::Client,
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
     environment: Environment,
     base: String,
     client_id: HeaderValue,
@@ -175,7 +174,6 @@ impl PlaidClient {
     }
 
     /// The environment the client's keys belong to.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
     pub(crate) fn environment(&self) -> Environment {
         self.environment
     }

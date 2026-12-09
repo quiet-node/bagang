@@ -194,6 +194,10 @@ pub enum CategoryKind {
 pub enum BankCommand {
     /// Store the two Plaid keys, or replace them, through a guided prompt. The engine checks them with Plaid first and keeps the stored keys unless the new ones work. The keys are never taken from the command line or the environment, and never shown again.
     Keys,
+    /// Connect a bank on Plaid's hosted page: prints the address to open in a browser, on any device, then waits for the sign-in and asks whether each new account is a closed one. The server holds the sign-in, so running the command again resumes it. A connection cannot be undone.
+    Connect,
+    /// Cancel a bank sign-in that is waiting, by the identifier connect printed.
+    Cancel { id: i64 },
 }
 
 /// The owner commands for accounts (ADR-0024 decisions 12 and 13).

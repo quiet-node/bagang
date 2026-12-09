@@ -310,6 +310,7 @@ fn operation_names_are_stable() {
         | Operation::ProviderSync
         | Operation::Classify
         | Operation::ImportFile
+        | Operation::ConnectBank
         | Operation::ExcludeImport => operation.name(),
     };
     let mut listed = [
@@ -322,6 +323,7 @@ fn operation_names_are_stable() {
         names(Operation::ProviderSync),
         names(Operation::Classify),
         names(Operation::ImportFile),
+        names(Operation::ConnectBank),
         names(Operation::ExcludeImport),
     ];
     listed.sort_unstable();
@@ -330,6 +332,7 @@ fn operation_names_are_stable() {
         [
             "classify",
             "close_account",
+            "connect_bank",
             "create_account",
             "create_key",
             "edit_categories",

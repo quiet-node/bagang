@@ -575,3 +575,103 @@ async fn a_downgrade_restores_the_backup_made_before_the_upgrade_with_every_chan
     assert_eq!(written.len(), 7);
     assert_eq!(entries[..written.len()], written[..]);
 }
+
+/// Starts a connect sign-in on `database`, as the connect command does, and returns it.
+async fn start_sign_in(database: &Database) -> crate::storage::SignIn {
+    let new = crate::storage::NewSignIn {
+        kind: crate::storage::SignInKind::Connect,
+        link_token: crate::secret::Secret::new("sentinel-link-token".to_owned()),
+        url: crate::secret::Secret::new("https://hosted.plaid.example/sentinel".to_owned()),
+        expires_at: at(30),
+        now: at(1),
+    };
+    database.start_sign_in(new).await.unwrap().unwrap().0
+}
+
+async fn answered(database: &Database, id: crate::storage::SignInId) {
+    let held = crate::storage::HeldConnection {
+        access_token: crate::secret::Secret::new("sentinel-access-token".to_owned()),
+        provider_item: "item-new".to_owned(),
+    };
+    assert!(database.sign_in_answered(id, held).await.unwrap().unwrap());
+}
+
+#[tokio::test]
+async fn a_restore_is_refused_while_a_sign_in_waits_or_is_answered_and_the_database_serves_on() {
+    for answering in [false, true] {
+        let setup = Setup::new().await;
+        let session = start_sign_in(&setup.database).await;
+        if answering {
+            answered(&setup.database, session.id).await;
+        }
+        let error = setup.restore(&setup.backup).await.unwrap_err();
+        assert!(
+            matches!(error, RestoreError::SignInWaiting { id } if id == session.id),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("sentinel"), "{error}");
+        assert!(
+            !setup.backups().exists() || names(&setup.backups()).is_empty(),
+            "a refused restore backs nothing up"
+        );
+        create_key(&setup.database, "after-refusal", 2)
+            .await
+            .unwrap();
+        assert_eq!(keys(&setup.database).await.len(), 2);
+        let expected = vec![(
+            if answering { "answering" } else { "waiting" }.to_owned(),
+            answering,
+        )];
+        assert_eq!(testing::sign_ins(&setup.file()), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_restore_runs_again_once_the_sign_in_is_cancelled() {
+    let setup = Setup::new().await;
+    let session = start_sign_in(&setup.database).await;
+    setup
+        .database
+        .end_sign_in(session.id, crate::storage::Ending::Cancelled, at(2))
+        .await
+        .unwrap()
+        .unwrap();
+    setup.restore(&setup.backup).await.unwrap();
+    assert_eq!(keys(&setup.database).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_sign_in_open_in_the_backup_is_cancelled_in_the_restored_database() {
+    for answering in [false, true] {
+        let setup = Setup::new().await;
+        let session = start_sign_in(&setup.database).await;
+        if answering {
+            answered(&setup.database, session.id).await;
+        }
+        let backup = back_up(
+            &setup.file(),
+            &setup.dir.path().join("with-sign-in"),
+            Kind::Daily,
+            at(3),
+        )
+        .unwrap();
+        setup
+            .database
+            .end_sign_in(session.id, crate::storage::Ending::Expired, at(4))
+            .await
+            .unwrap()
+            .unwrap();
+        setup.restore(&backup).await.unwrap();
+        assert_eq!(
+            testing::sign_ins(&setup.file()),
+            [("cancelled".to_owned(), false)]
+        );
+        let open = setup
+            .database
+            .read(|reader| reader.open_sign_in())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open, None);
+    }
+}

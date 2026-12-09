@@ -3,6 +3,7 @@
 use super::{answer, refuse_while_newer, request, same_version};
 use crate::ops::{self, Caller, OpError};
 use crate::plaid::{Bank, PlaidClient};
+use crate::sign_in::SignIns;
 use crate::storage::{Database, SafetyBackup};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -13,13 +14,14 @@ use axum::{Extension, Router};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// What the owner commands read besides the database: the data folder, the backups folder, the backup this server made before it upgraded the database, and the client of the stored Plaid keys.
-#[derive(Clone, Debug)]
+/// What the owner commands read besides the database: the data folder, the backups folder, the backup this server made before it upgraded the database, the client of the stored Plaid keys, and the tasks that watch bank sign-ins.
+#[derive(Clone)]
 pub(super) struct Facts {
     pub(super) data_dir: PathBuf,
     pub(super) backups: PathBuf,
     pub(super) upgrade: Option<SafetyBackup>,
     pub(super) bank: Arc<Bank>,
+    pub(super) sign_ins: Arc<SignIns>,
 }
 
 /// The owner router. The version check wraps every route and the fallback.
@@ -34,6 +36,10 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/close_account", post(close_account))
         .route("/owner/set_plaid_keys", post(set_plaid_keys))
         .route("/owner/import_ofx", post(import_ofx))
+        .route("/owner/connect_bank", post(connect_bank))
+        .route("/owner/sign_in", post(sign_in))
+        .route("/owner/answer_sign_in", post(answer_sign_in))
+        .route("/owner/cancel_sign_in", post(cancel_sign_in))
         .route("/owner/import_csv", post(import_csv))
         .route("/owner/exclude_import", post(exclude_import))
         // Every command above is refused while the database is newer than this engine; the two below still run (ADR-0017 decision 10).
@@ -201,10 +207,84 @@ async fn import_ofx(State(database): State<Arc<Database>>, body: Bytes) -> Respo
     answer(result)
 }
 
+async fn connect_bank(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::connect_bank(
+                &database,
+                Caller::Owner,
+                request,
+                &facts.bank,
+                &facts.sign_ins,
+                jiff::Timestamp::now(),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
 async fn import_csv(State(database): State<Arc<Database>>, body: Bytes) -> Response {
     let result = match request(&body) {
         Ok(request) => {
             ops::import_csv(&database, Caller::Owner, request, jiff::Timestamp::now()).await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn sign_in(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::sign_in(
+                &database,
+                Caller::Owner,
+                request,
+                &facts.bank,
+                jiff::Timestamp::now(),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn answer_sign_in(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::answer_sign_in(
+                &database,
+                Caller::Owner,
+                request,
+                &facts.bank,
+                jiff::Timestamp::now(),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn cancel_sign_in(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::cancel_sign_in(&database, Caller::Owner, request, jiff::Timestamp::now()).await
         }
         Err(error) => Err(error),
     };

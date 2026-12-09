@@ -1,6 +1,8 @@
 //! Runs `bagang bank` against `bagang serve`: the guided prompt that stores the Plaid keys, over the owner socket only (ADR-0007 decisions 1 to 3 and 6, ADR-0025 decision 3). No test here reaches Plaid; the engine's own tests check the keys against a local stand-in.
 
-use crate::common::{Folders, Server, create_key, http, logs, post, stderr, stdout};
+use crate::common::{
+    Folders, Server, VERSION, create_key, http, logs, owner, post, stderr, stdout,
+};
 use std::io::Write;
 use std::process::{Output, Stdio};
 
@@ -66,4 +68,92 @@ fn the_http_port_does_not_offer_the_plaid_keys_command() {
         assert_ne!(response.status, 200, "{path}: {response:?}");
     }
     assert!(!folders.data.join("plaid-keys.json").exists());
+}
+
+#[test]
+fn the_http_port_does_not_offer_the_connect_commands() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let key = create_key(&folders, "claude", "full");
+    let headers = format!(
+        "Host: {}\r\nAuthorization: Bearer {key}\r\n",
+        server.address
+    );
+    for command in [
+        "connect_bank",
+        "sign_in",
+        "answer_sign_in",
+        "cancel_sign_in",
+    ] {
+        for path in [format!("/op/{command}"), format!("/owner/{command}")] {
+            let response = http(&server.address, &post(&path, &headers));
+            assert_eq!(response.status, 404, "{path}: {response:?}");
+        }
+    }
+}
+
+#[test]
+fn connect_with_no_plaid_keys_asks_for_them_first() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    let mut child = folders
+        .command(&["bank", "connect"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = stderr(&output);
+    assert!(error.contains("Enter the two Plaid keys"), "{error}");
+    assert!(error.contains("nothing was stored"), "{error}");
+    assert!(!folders.data.join("plaid-keys.json").exists());
+}
+
+#[test]
+fn cancelling_a_sign_in_that_does_not_exist_is_refused_with_its_code() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    let output = folders.command(&["bank", "cancel", "5"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(answer["error"]["code"], "sign_in_not_found");
+}
+
+/// A `POST` of `body` over the owner socket to `/owner/<command>`, stating the tool's version.
+fn owner_post(folders: &Folders, command: &str, body: &str) -> crate::common::Response {
+    let request = format!(
+        "POST /owner/{command} HTTP/1.1\r\nBagang-Version: {VERSION}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    owner(&folders.socket(), &request)
+}
+
+#[test]
+fn the_owner_socket_answers_each_connect_command_with_its_code() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    for (command, body, code) in [
+        ("connect_bank", "{}", "plaid_keys_missing"),
+        ("connect_bank", r#"{"x": 1}"#, "invalid_request"),
+        ("sign_in", r#"{"id": 1}"#, "sign_in_not_found"),
+        ("sign_in", "{}", "invalid_request"),
+        (
+            "answer_sign_in",
+            r#"{"id": 1, "answers": []}"#,
+            "sign_in_not_found",
+        ),
+        ("answer_sign_in", "{}", "invalid_request"),
+        ("cancel_sign_in", r#"{"id": 1}"#, "sign_in_not_found"),
+        ("cancel_sign_in", "{}", "invalid_request"),
+    ] {
+        let response = owner_post(&folders, command, body);
+        let answer: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(
+            answer["error"]["code"], code,
+            "{command} {body}: {response:?}"
+        );
+    }
 }

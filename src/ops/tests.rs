@@ -15,8 +15,8 @@ use crate::money::ParseAmountError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
     self, BackupError, CategoryId, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyId,
-    KeyKind, NewerDatabase, Opened, RestoreError, RuleId, SafetyBackup, StorageError,
-    TransactionId,
+    KeyKind, NewerDatabase, Opened, RestoreError, RuleId, SafetyBackup, SignInId, SignInState,
+    StorageError, TransactionId,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -108,6 +108,14 @@ fn every_error() -> Vec<OpError> {
         OpError::PlaidEnvironmentMismatch {
             held: Environment::Sandbox,
         },
+        OpError::PlaidKeysMissing,
+        OpError::SignInWaiting { id: SignInId(1) },
+        OpError::SignInNotFound,
+        OpError::SignInNotWaiting {
+            id: SignInId(1),
+            state: SignInState::Expired,
+        },
+        OpError::SignInAnswersInvalid,
     ];
     for error in &all {
         match error {
@@ -155,6 +163,11 @@ fn every_error() -> Vec<OpError> {
             OpError::PlaidKeysRefused { .. }
             | OpError::PlaidUnreachable
             | OpError::PlaidEnvironmentMismatch { .. } => {}
+            OpError::PlaidKeysMissing
+            | OpError::SignInWaiting { .. }
+            | OpError::SignInNotFound
+            | OpError::SignInNotWaiting { .. }
+            | OpError::SignInAnswersInvalid => {}
         }
     }
     all
@@ -196,12 +209,17 @@ fn codes_are_stable() {
             "not_allowed",
             "origin_refused",
             "plaid_environment_mismatch",
+            "plaid_keys_missing",
             "plaid_keys_refused",
             "plaid_unreachable",
             "request_too_large",
             "rule_exists",
             "rule_text_does_not_match",
             "rule_text_too_short",
+            "sign_in_answers_invalid",
+            "sign_in_not_found",
+            "sign_in_not_waiting",
+            "sign_in_waiting",
             "timed_out",
             "too_many_transactions",
             "transaction_not_found",
@@ -562,6 +580,10 @@ fn a_restore_error_maps_to_its_code() {
         "backup_newer"
     );
     assert_eq!(
+        code(RestoreError::SignInWaiting { id: SignInId(4) }),
+        "sign_in_waiting"
+    );
+    assert_eq!(
         code(RestoreError::Backup(BackupError::CheckFailed)),
         "internal"
     );
@@ -633,9 +655,55 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("accounts_and_sync_status", [true, false, true, false]),
     ("set_plaid_keys", [false, false, false, true]),
     ("import_ofx", [false, false, false, true]),
+    ("connect_bank", [false, false, false, true]),
+    ("sign_in", [false, false, false, true]),
+    ("answer_sign_in", [false, false, false, true]),
+    ("cancel_sign_in", [false, false, false, true]),
     ("import_csv", [false, false, false, true]),
     ("exclude_import", [false, false, false, true]),
 ];
+
+/// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
+async fn open_sign_in(database: &Database, answering: bool) -> SignInId {
+    let new = storage::NewSignIn {
+        kind: storage::SignInKind::Connect,
+        link_token: crate::secret::Secret::new("sentinel-link-token".to_owned()),
+        url: crate::secret::Secret::new("https://hosted.plaid.example/link/1".to_owned()),
+        expires_at: now(),
+        now: now(),
+    };
+    let (session, _) = database.start_sign_in(new).await.unwrap().unwrap();
+    if answering {
+        let held = storage::HeldConnection {
+            access_token: crate::secret::Secret::new("sentinel-access-token".to_owned()),
+            provider_item: "item-placeholder-1".to_owned(),
+        };
+        assert!(
+            database
+                .sign_in_answered(session.id, held)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+    }
+    session.id
+}
+
+/// Ends the open sign-in, if any, so the next row can open one.
+async fn end_open_sign_in(database: &Database) {
+    if let Some(open) = database
+        .read(|reader| reader.open_sign_in())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        database
+            .end_sign_in(open.id, storage::Ending::Expired, now())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
 
 /// The operation a row of the table names: its name before any `:<case>`.
 fn operation_of(row: &str) -> &str {
@@ -806,6 +874,77 @@ async fn run(
                 account: account.id,
             };
             import_ofx(database, caller, request, now).await.map(drop)
+        }
+        "connect_bank" => {
+            let fake = crate::plaid::tests::serve(vec![crate::plaid::tests::Reply::ok(
+                crate::plaid::tests::fixture("link_token_create.json"),
+            )])
+            .await;
+            let bank = crate::plaid::Bank::new(Some(fake.client()));
+            let watcher = crate::sign_in::SignIns::new(
+                Arc::clone(database),
+                Arc::new(crate::plaid::Bank::default()),
+                std::time::Duration::from_secs(60),
+            );
+            let result = super::connect_bank(
+                database,
+                caller,
+                super::ConnectBankRequest {},
+                &bank,
+                &watcher,
+                now,
+            )
+            .await
+            .map(drop);
+            watcher.stop().await;
+            end_open_sign_in(database).await;
+            result
+        }
+        "sign_in" => {
+            let id = open_sign_in(database, false).await;
+            let request = super::SignInRequest { id };
+            let result = super::sign_in(
+                database,
+                caller,
+                request,
+                &crate::plaid::Bank::default(),
+                now,
+            )
+            .await
+            .map(drop);
+            end_open_sign_in(database).await;
+            result
+        }
+        "answer_sign_in" => {
+            let id = open_sign_in(database, true).await;
+            let fake = crate::plaid::tests::serve(vec![crate::plaid::tests::Reply::ok(
+                crate::plaid::tests::fixture("accounts_get.json"),
+            )])
+            .await;
+            let request = super::AnswerSignInRequest {
+                id,
+                answers: vec![],
+            };
+            let result = super::answer_sign_in(
+                database,
+                caller,
+                request,
+                &crate::plaid::Bank::new(Some(fake.client())),
+                now,
+            )
+            .await
+            .map(drop);
+            end_open_sign_in(database).await;
+            result
+        }
+        "cancel_sign_in" => {
+            let id = open_sign_in(database, false).await;
+            let request = super::SignInRequest { id };
+            let result = super::cancel_sign_in(database, caller, request, now)
+                .await
+                .map(drop);
+            end_open_sign_in(database).await;
+            result
         }
         "import_csv" | "exclude_import" => {
             let request = CreateAccountRequest {

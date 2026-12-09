@@ -15,6 +15,7 @@ mod journal;
 mod keys;
 mod restore;
 mod rules;
+mod sign_in;
 mod sync;
 mod sync_status;
 #[cfg(test)]
@@ -38,6 +39,10 @@ pub(crate) use restore::RestoreError;
 #[cfg(test)]
 pub(crate) use rules::SetBy;
 pub(crate) use rules::{Classified, Explanation, QueueItem, Rule, RuleId};
+pub(crate) use sign_in::{
+    Connected, Ending, HeldConnection, NewAccount, NewSignIn, SignIn, SignInId, SignInKind,
+    SignInState,
+};
 pub(crate) use sync::{Applied, ConnectionId, LinkId, PolledConnection, TransactionId};
 pub(crate) use sync_status::AccountStatus;
 pub(crate) use upgrade::SCHEMA_VERSION;
@@ -108,6 +113,9 @@ pub(crate) enum StorageError {
     /// The account belongs to a provider connection that is not removed (ADR-0024 decision 13).
     #[error("the account belongs to a bank connection that exists")]
     AccountConnected,
+    /// The sign-in is not answering, or an account named to reopen is not a closed account of the same institution and last four digits that no connection holds.
+    #[error("the answers do not fit the sign-in")]
+    SignInAnswersInvalid,
 }
 
 impl From<rusqlite::Error> for StorageError {

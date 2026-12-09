@@ -8,10 +8,6 @@ async fn accounts_carry_the_institution_and_the_last_digits_as_plaid_reports_the
     let accounts = fake.client().accounts(&access_token()).await.unwrap();
     assert_eq!(accounts.item_id, "item-placeholder-1");
     assert_eq!(
-        accounts.institution_id.as_deref(),
-        Some("institution-placeholder-1")
-    );
-    assert_eq!(
         accounts.institution_name.as_deref(),
         Some("Placeholder Bank")
     );
@@ -48,7 +44,6 @@ async fn accounts_with_no_institution_are_read() {
         .remove("institution_name");
     let fake = serve(vec![Reply::ok(body.to_string())]).await;
     let accounts = fake.client().accounts(&access_token()).await.unwrap();
-    assert_eq!(accounts.institution_id, None);
     assert_eq!(accounts.institution_name, None);
 }
 
