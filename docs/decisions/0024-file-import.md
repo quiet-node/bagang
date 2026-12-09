@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-08, the CSV command states the currency, which must be US dollars, and a negative number in a debit or credit column makes its row unreadable; both open items closed (readiness audit, finding DEP-01)
+- **Amended:** 2026-12-09, the OFX and QFX parser is a small reader written in the project (decision 17); its open item closed (#37)
 
 ## Context
 
@@ -37,8 +38,17 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 15. **Withdrawn.** It said that a later source is never linked to an excluded transaction. A later source now links to a transaction that has no live link, as [ADR-0006](0006-duplicate-removal.md) matches it, and the transaction is counted again. Undoing an exclusion therefore never creates a duplicate. The number stays so that other records can still cite it.
 16. **An import is not undone; it is excluded.** Undo restores old values, and an import has none to restore, because nothing is erased. An excluded import can be imported again into the right account as a new source.
 
+### The OFX and QFX parser
+
+17. **OFX and QFX files are read by a small reader written in the project, with no new package.** It reads OFX 1, which is SGML and leaves a leaf element without an end tag, and OFX 2, which is XML, in one pass. It never recurses and caps how deeply elements nest, so no file can exhaust the stack (decision 11). It reads only what decisions 4 and 7 need, and refuses rather than guesses:
+    - A file holds exactly one bank or credit card statement, because the import names one account. A file with none, with two, or cut short with an element still open, is refused.
+    - The currency of a transaction is its `CURRENCY` aggregate when it has one, and the statement's `CURDEF` otherwise; `ORIGCURRENCY` means the amount was already converted to `CURDEF`. A transaction whose currency is unknown cannot be read.
+    - The description is `NAME`, or `MEMO` when there is no `NAME`. Text that is not UTF-8 cannot be read; it is never decoded with a guessed encoding.
+    - A field given twice in one transaction makes it unreadable.
+
 ## Alternatives considered
 
+- **An OFX package from crates.io** (checked on 2026-12-09). `ofxy` is GPL-3.0-or-later, which [ADR-0020](0020-code-layout-and-rust-tools.md) decision 4 does not allow. `ofx-rs` (MIT, first released 2026-03-19) and `ofx-kit` (MIT, first released 2026-11-06) have two releases each and bring `rust_decimal`, `time`, and `quick-xml`: a decimal type beside the engine's one cents type ([ADR-0023](0023-data-model-and-money-rules.md) decision 26), a second date library beside jiff, and an XML reader. The engine needs five fields of one aggregate, so its own reader is smaller to check than any of them.
 - **CSV first.** Every bank offers it, but it carries no identifier and no defined sign, so it is the harder format to get right.
 - **Guessing the CSV layout.** Banks lay out their files differently. A wrong guess about the sign flips every amount of a file without any error. Stating the layout on the command turns a wrong layout into a refusal or a visible mistake.
 - **Skipping rows that cannot be read and importing the rest.** A transaction would be lost without notice.
@@ -62,6 +72,5 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 
 ## Open items
 
-- Which OFX parser is used: a maintained package with a permitted license ([ADR-0020](0020-code-layout-and-rust-tools.md) decision 4), or a small parser written in the project. Decided in the file import ticket.
 - Whether the bank's identifier in an OFX file is used to recognize a transaction already imported from an earlier file of the same account. Identifiers are matched within one source today, so a second file is matched by amount and date.
 - The date formats the CSV command accepts.
