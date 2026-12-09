@@ -12,6 +12,7 @@ pub mod secret;
 mod server;
 mod settings;
 mod storage;
+mod sync;
 
 #[cfg(test)]
 mod tests {

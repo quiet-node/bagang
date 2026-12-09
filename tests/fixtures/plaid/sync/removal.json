@@ -1,0 +1,15 @@
+{
+  "accounts": [],
+  "added": [],
+  "modified": [],
+  "removed": [
+    {
+      "account_id": "account-checking-1",
+      "transaction_id": "transaction-2"
+    }
+  ],
+  "next_cursor": "cursor-5",
+  "has_more": false,
+  "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE",
+  "request_id": "request-placeholder"
+}

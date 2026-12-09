@@ -52,14 +52,15 @@ fn a_last_run_in_the_future_counts_as_due() {
 }
 
 #[test]
-fn every_job_has_a_name_of_its_own_and_runs_once_a_day() {
+fn every_job_has_a_name_of_its_own_and_its_own_interval() {
     let names: std::collections::BTreeSet<_> = JOBS.iter().map(|job| job.name()).collect();
     assert_eq!(names.len(), JOBS.len());
     assert_eq!(Job::Backup.name(), "backup");
     assert_eq!(Job::Optimize.name(), "optimize");
-    for job in JOBS {
-        assert_eq!(job.every(), SignedDuration::from_hours(24));
-    }
+    assert_eq!(Job::BankPoll.name(), "bank_poll");
+    assert_eq!(Job::Backup.every(), SignedDuration::from_hours(24));
+    assert_eq!(Job::Optimize.every(), SignedDuration::from_hours(24));
+    assert_eq!(Job::BankPoll.every(), SignedDuration::from_hours(4));
     assert_eq!(RETRY, SignedDuration::from_mins(15));
 }
 

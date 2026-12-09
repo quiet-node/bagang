@@ -1,0 +1,37 @@
+{
+  "accounts": [],
+  "added": [
+    {
+      "account_id": "account-checking-1",
+      "amount": 28.34,
+      "iso_currency_code": "USD",
+      "unofficial_currency_code": null,
+      "date": "2026-12-03",
+      "datetime": null,
+      "authorized_date": "2026-12-02",
+      "authorized_datetime": null,
+      "name": "COFFEE SHOP",
+      "merchant_name": null,
+      "payment_channel": "in store",
+      "pending": false,
+      "pending_transaction_id": "transaction-3",
+      "transaction_id": "transaction-6",
+      "personal_finance_category": {
+        "primary": "GENERAL_MERCHANDISE",
+        "detailed": "GENERAL_MERCHANDISE_OTHER",
+        "confidence_level": "LOW"
+      }
+    }
+  ],
+  "modified": [],
+  "removed": [
+    {
+      "account_id": "account-checking-1",
+      "transaction_id": "transaction-3"
+    }
+  ],
+  "next_cursor": "cursor-3",
+  "has_more": false,
+  "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE",
+  "request_id": "request-placeholder"
+}

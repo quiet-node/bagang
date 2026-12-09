@@ -1,5 +1,6 @@
 //! The change journal (ADR-0003): every change is written with its journal entry, in one transaction, inside a batch.
 
+use super::sync::{AccountId, ConnectionId, LinkId, TransactionId};
 use super::{CategoryRequestId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -24,6 +25,8 @@ pub(crate) enum Operation {
     EditCategories,
     /// The engine's batch in a restore, which carries forward the keys a restore must never make active again (ADR-0017 decision 15).
     Restore,
+    /// The engine's batch that applies one update from the provider (ADR-0013 decision 3). It is never undone (ADR-0003 decision 8).
+    ProviderSync,
 }
 
 impl Operation {
@@ -34,6 +37,7 @@ impl Operation {
             Self::RemoveKey => "remove_key",
             Self::EditCategories => "edit_categories",
             Self::Restore => "restore",
+            Self::ProviderSync => "provider_sync",
         }
     }
 }
@@ -59,6 +63,48 @@ pub(crate) struct NewBatch {
 pub(crate) enum Record {
     Key(KeyId),
     CategoryRequest(CategoryRequestId),
+    Account(AccountId),
+    ProviderConnection(ConnectionId),
+    Transaction(TransactionId),
+    TransactionLink(LinkId),
+}
+
+impl Record {
+    /// The statement that writes an entry naming this kind of record, and the record's identifier.
+    fn insert(self) -> (&'static str, i64) {
+        match self {
+            Self::Key(key) => (
+                "INSERT INTO journal_entries (batch_id, key_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                key.0,
+            ),
+            Self::CategoryRequest(request) => (
+                "INSERT INTO journal_entries (batch_id, category_request_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                request.0,
+            ),
+            Self::Account(account) => (
+                "INSERT INTO journal_entries (batch_id, account_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                account.0,
+            ),
+            Self::ProviderConnection(connection) => (
+                "INSERT INTO journal_entries (batch_id, provider_connection_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                connection.0,
+            ),
+            Self::Transaction(transaction) => (
+                "INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                transaction.0,
+            ),
+            Self::TransactionLink(link) => (
+                "INSERT INTO journal_entries (batch_id, transaction_link_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                link.0,
+            ),
+        }
+    }
 }
 
 /// The open batch, handed to a change. Its methods make each change together with its journal entry.
@@ -86,18 +132,9 @@ impl Journal<'_> {
     ) -> Result<(), StorageError> {
         let old = old.map(serde_json::Value::to_string);
         let new = new.map(serde_json::Value::to_string);
-        match record {
-            Record::Key(key) => self.tx.execute(
-                "INSERT INTO journal_entries (batch_id, key_id, field, old_value, new_value)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![self.batch.0, key.0, field, old, new],
-            )?,
-            Record::CategoryRequest(request) => self.tx.execute(
-                "INSERT INTO journal_entries (batch_id, category_request_id, field, old_value, new_value)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![self.batch.0, request.0, field, old, new],
-            )?,
-        };
+        let (statement, id) = record.insert();
+        self.tx
+            .execute(statement, params![self.batch.0, id, field, old, new])?;
         self.entries += 1;
         Ok(())
     }
@@ -113,6 +150,49 @@ pub(super) fn write_batch<T, E: From<StorageError>>(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(StorageError::from)?;
+    let mut journal = open_batch(&tx, batch)?;
+    let value = change(&mut journal)?;
+    if journal.entries == 0 || mode == Mode::Preview {
+        // Dropping the transaction rolls it back.
+        return Ok((None, value));
+    }
+    let id = journal.batch;
+    tx.commit().map_err(StorageError::from)?;
+    Ok((Some(id), value))
+}
+
+/// Writes one batch as [`write_batch`] does, then `keep`, the engine's own bookkeeping, which is no change to the owner's records and has no journal entry, in the same transaction.
+///
+/// A change that writes no journal entry leaves no batch, but `keep` is still saved. An error from either rolls back both.
+pub(super) fn write_batch_keeping<T, E: From<StorageError>>(
+    conn: &mut Connection,
+    batch: &NewBatch,
+    change: impl FnOnce(&mut Journal<'_>) -> Result<T, E>,
+    keep: impl FnOnce(&Transaction<'_>) -> Result<(), E>,
+) -> Result<(Option<BatchId>, T), E> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StorageError::from)?;
+    tx.execute_batch("SAVEPOINT batch")
+        .map_err(StorageError::from)?;
+    let mut journal = open_batch(&tx, batch)?;
+    let value = change(&mut journal)?;
+    let id = if journal.entries == 0 {
+        tx.execute_batch("ROLLBACK TO batch; RELEASE batch")
+            .map_err(StorageError::from)?;
+        None
+    } else {
+        tx.execute_batch("RELEASE batch")
+            .map_err(StorageError::from)?;
+        Some(journal.batch)
+    };
+    keep(&tx)?;
+    tx.commit().map_err(StorageError::from)?;
+    Ok((id, value))
+}
+
+/// Writes the batch row in `tx` and returns the open batch.
+fn open_batch<'t>(tx: &'t Transaction<'t>, batch: &NewBatch) -> Result<Journal<'t>, StorageError> {
     let (actor, agent_key) = match batch.actor {
         Actor::Agent(key) => ("agent", Some(key.0)),
         Actor::Owner => ("owner", None),
@@ -122,22 +202,13 @@ pub(super) fn write_batch<T, E: From<StorageError>>(
     tx.execute(
         "INSERT INTO batches (created_at, actor, agent_key_id, operation) VALUES (?1, ?2, ?3, ?4)",
         params![now, actor, agent_key, batch.operation.name()],
-    )
-    .map_err(StorageError::from)?;
-    let id = BatchId(tx.last_insert_rowid());
-    let mut journal = Journal {
-        tx: &tx,
-        batch: id,
+    )?;
+    Ok(Journal {
+        tx,
+        batch: BatchId(tx.last_insert_rowid()),
         now,
         entries: 0,
-    };
-    let value = change(&mut journal)?;
-    if journal.entries == 0 || mode == Mode::Preview {
-        // Dropping the transaction rolls it back.
-        return Ok((None, value));
-    }
-    tx.commit().map_err(StorageError::from)?;
-    Ok((Some(id), value))
+    })
 }
 
 #[cfg(test)]

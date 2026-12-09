@@ -1,5 +1,6 @@
 //! The scheduler (ADR-0015 decisions 6 to 8, ADR-0023 decision 12): about once a minute it compares each job's stored state with the real clock and runs the jobs that are due, one at a time.
 
+use crate::plaid::PlaidClient;
 use crate::storage::{Database, JOBS, Job, RETRY, StorageError, due};
 use jiff::Timestamp;
 use std::path::{Path, PathBuf};
@@ -9,10 +10,11 @@ use std::time::Duration;
 /// How often the scheduler checks for a due job.
 pub(crate) const CHECK: Duration = Duration::from_secs(60);
 
-/// Checks every `every` until `stop` completes, reading the clock at each check. A job that is running when `stop` completes runs to its end first. A check missed while the machine slept is not made up: the next one runs each job that fell due once.
+/// Checks every `every` until `stop` completes, reading the clock at each check. A job that is running when `stop` completes runs to its end first. A check missed while the machine slept is not made up: the next one runs each job that fell due once. The bank poll runs only with a Plaid client.
 pub(crate) async fn run(
     database: Arc<Database>,
     backups: PathBuf,
+    bank: Option<Arc<PlaidClient>>,
     every: Duration,
     stop: impl Future<Output = ()>,
 ) {
@@ -25,7 +27,14 @@ pub(crate) async fn run(
             _ = checks.tick() => {}
             () = &mut stop => return,
         }
-        run_due(&database, &backups, &mut runs, Timestamp::now()).await;
+        run_due(
+            &database,
+            &backups,
+            bank.as_deref(),
+            &mut runs,
+            Timestamp::now(),
+        )
+        .await;
     }
 }
 
@@ -60,16 +69,26 @@ fn index(job: Job) -> usize {
     match job {
         Job::Backup => 0,
         Job::Optimize => 1,
+        Job::BankPoll => 2,
     }
 }
 
-/// Runs, in order, each job that is due at `now`, and records its result in the database and in `runs`. A failure is recorded and logged; it never stops the other jobs. Nothing runs while the database is newer than this engine.
-pub(crate) async fn run_due(database: &Database, backups: &Path, runs: &mut Runs, now: Timestamp) {
+/// Runs, in order, each job that is due at `now`, and records its result in the database and in `runs`. A failure is recorded and logged; it never stops the other jobs. Nothing runs while the database is newer than this engine. The bank poll runs only with `bank`, a Plaid client: with none, no Plaid keys are stored, so no connection exists.
+pub(crate) async fn run_due(
+    database: &Database,
+    backups: &Path,
+    bank: Option<&PlaidClient>,
+    runs: &mut Runs,
+    now: Timestamp,
+) {
     // A database newer than this engine has no connection open, and no job runs until a restore replaces it.
     if database.newer().is_some() {
         return;
     }
     for job in JOBS {
+        if job == Job::BankPoll && bank.is_none() {
+            continue;
+        }
         let record = match database.read(move |reader| reader.job(job)).await {
             Ok(Ok(record)) => record,
             Ok(Err(error)) => {
@@ -93,6 +112,10 @@ pub(crate) async fn run_due(database: &Database, backups: &Path, runs: &mut Runs
                 }
             },
             Job::Optimize => optimize(database, now).await,
+            Job::BankPoll => match bank {
+                Some(client) => bank_poll(database, client, now).await,
+                None => continue,
+            },
         };
         runs.remember(job, now, ok);
     }
@@ -117,6 +140,12 @@ async fn optimize(database: &Database, now: Timestamp) -> bool {
         )
         .await;
     ok
+}
+
+/// Runs the bank poll, records it, and returns whether every connection synced.
+async fn bank_poll(database: &Database, client: &PlaidClient, now: Timestamp) -> bool {
+    let _ = (database, client, now);
+    todo!()
 }
 
 /// An error and each of its sources, for the log.

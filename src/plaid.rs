@@ -6,6 +6,8 @@ mod item;
 mod link;
 mod transactions;
 
+pub(crate) use transactions::{Changes, History, Removed, Skipped, Transaction};
+
 use crate::secret::Secret;
 use reqwest::header::HeaderValue;
 use serde::Serialize;
@@ -220,4 +222,4 @@ struct ForConnection<'a> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
