@@ -90,6 +90,8 @@ pub(crate) enum Classified {
     Direct,
     /// The rule was made, and the transaction took its category, set by the rule. [`Journal::sweep_queue`] then gives it the rest of the queue it matches.
     Rule { id: RuleId },
+    /// The rule that an earlier classification of this batch made with the same text and category set the transaction's category.
+    SameRule { id: RuleId },
 }
 
 /// What sets a category: the batch of a direct change, or a rule.
@@ -363,16 +365,26 @@ impl Journal<'_> {
         if !BankText::new(description).matches(&rule_text) {
             return Err(StorageError::RuleTextDoesNotMatch(transaction));
         }
-        let existing: Option<i64> = self
+        let existing: Option<(i64, i64, i64)> = self
             .tx
             .query_row(
-                "SELECT id FROM rules WHERE folded_text = ?1 AND undone_by_batch_id IS NULL",
+                "SELECT id, category_id, created_batch_id FROM rules
+                 WHERE folded_text = ?1 AND undone_by_batch_id IS NULL",
                 params![rule_text.folded()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        if let Some(existing) = existing {
-            return Err(StorageError::RuleExists(RuleId(existing)));
+        if let Some((existing, held_category, made_in)) = existing {
+            let existing = RuleId(existing);
+            // A rule this batch made: the same merchant text named again in the same call.
+            if made_in == self.batch().0 {
+                if held_category != category.0 {
+                    return Err(StorageError::RuleCategoryConflict(existing));
+                }
+                self.set_category(transaction, category, Setter::Rule(existing), None)?;
+                return Ok(Classified::SameRule { id: existing });
+            }
+            return Err(StorageError::RuleExists(existing));
         }
         let text = rule_text.text().as_received();
         self.tx.execute(

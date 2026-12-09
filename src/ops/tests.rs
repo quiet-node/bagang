@@ -97,6 +97,10 @@ fn every_error() -> Vec<OpError> {
             transaction: TransactionId(4),
         },
         OpError::RuleExists { rule: RuleId(2) },
+        OpError::MerchantCategoryConflict {
+            first: TransactionId(4),
+            second: TransactionId(5),
+        },
         OpError::PlaidKeysRefused {
             code: PlaidCode::parse("INVALID_API_KEYS"),
         },
@@ -141,7 +145,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::TransferNeedsFullKey { .. }
             | OpError::RuleTextTooShort
             | OpError::RuleTextDoesNotMatch { .. }
-            | OpError::RuleExists { .. } => {}
+            | OpError::RuleExists { .. }
+            | OpError::MerchantCategoryConflict { .. } => {}
             OpError::AccountNameInvalid
             | OpError::AccountNotFound
             | OpError::AccountClosed
@@ -187,6 +192,7 @@ fn codes_are_stable() {
             "key_not_found",
             "key_removed",
             "key_unknown",
+            "merchant_category_conflict",
             "not_allowed",
             "origin_refused",
             "plaid_environment_mismatch",

@@ -4,7 +4,7 @@ use super::{Caller, OpError, gone};
 use crate::bank_text::BankText;
 use crate::storage::{
     Actor, BatchId, CategoryId, CategoryKind, Classified as Done, Database, KeyKind, Mode,
-    NewBatch, Operation, RuleId, TransactionId,
+    NewBatch, Operation, RuleId, StorageError, TransactionId,
 };
 
 /// The most transactions one call carries (ADR-0025 decision 11).
@@ -66,11 +66,11 @@ pub(crate) struct Classified {
     pub(crate) skipped: Vec<Skipped>,
 }
 
-/// A rule a classification made: the transaction it was asked with, its category, and how many transactions of the work queue it classified, that one among them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+/// A rule the call made: the transactions it was asked with, its category, and how many transactions of the work queue it classified, those among them. Classifications of one call that name the same merchant text and category make one rule.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct CreatedRule {
     pub(crate) id: RuleId,
-    pub(crate) transaction: TransactionId,
+    pub(crate) transactions: Vec<TransactionId>,
     pub(crate) category: CategoryId,
     pub(crate) classified: u64,
 }
@@ -121,7 +121,26 @@ pub(crate) async fn classify(
             let mut answer = Classified::default();
             for classification in &request.transactions {
                 let (transaction, category, merchant) = classification.parts();
-                match journal.classify(transaction, category, merchant)? {
+                let done = match journal.classify(transaction, category, merchant) {
+                    Err(StorageError::RuleCategoryConflict(rule)) => {
+                        let first = answer
+                            .rules
+                            .iter()
+                            .find(|made| made.id == rule)
+                            .and_then(|made| made.transactions.first().copied())
+                            .ok_or_else(|| {
+                                OpError::Internal(
+                                    "a rule of this call has no classification".into(),
+                                )
+                            })?;
+                        return Err(OpError::MerchantCategoryConflict {
+                            first,
+                            second: transaction,
+                        });
+                    }
+                    done => done?,
+                };
+                match done {
                     Done::Skipped => answer.skipped.push(Skipped {
                         transaction,
                         rule_skipped: merchant.is_some(),
@@ -129,10 +148,24 @@ pub(crate) async fn classify(
                     Done::Direct => answer.classified.push(transaction),
                     Done::Rule { id } => answer.rules.push(CreatedRule {
                         id,
-                        transaction,
+                        transactions: vec![transaction],
                         category,
                         classified: 1,
                     }),
+                    Done::SameRule { id } => {
+                        let made = answer
+                            .rules
+                            .iter_mut()
+                            .find(|made| made.id == id)
+                            .ok_or_else(|| {
+                                OpError::Internal("a rule of this call was not reported".into())
+                            })?;
+                        made.transactions.push(transaction);
+                        made.classified = made
+                            .classified
+                            .checked_add(1)
+                            .ok_or_else(|| OpError::Internal("a rule's count overflowed".into()))?;
+                    }
                 }
             }
             // Each transaction of the call has taken its own classification; the new rules then sort the rest of the queue.

@@ -241,6 +241,13 @@ async fn each_code_has_its_status() {
             OpError::RuleExists { rule: RuleId(2) },
             StatusCode::CONFLICT,
         ),
+        (
+            OpError::MerchantCategoryConflict {
+                first: TransactionId(4),
+                second: TransactionId(5),
+            },
+            StatusCode::BAD_REQUEST,
+        ),
     ];
     for (error, expected) in cases {
         let code = error.code();

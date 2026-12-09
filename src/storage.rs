@@ -96,6 +96,9 @@ pub(crate) enum StorageError {
     /// A rule in force holds the same merchant text.
     #[error("a rule holds this merchant text")]
     RuleExists(RuleId),
+    /// A rule this batch made holds the same merchant text with another category.
+    #[error("a rule made in this batch holds this merchant text with another category")]
+    RuleCategoryConflict(RuleId),
     /// No file import has this identifier.
     #[error("no file import has this identifier")]
     ImportNotFound,

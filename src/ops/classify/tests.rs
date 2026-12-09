@@ -232,7 +232,7 @@ async fn a_preview_answers_as_the_change_would_and_saves_nothing() {
     assert!(saved.batch.is_some() && !saved.preview);
     assert_eq!(saved.rules, preview.rules);
     assert_eq!(saved.rules[0].classified, 2);
-    assert_eq!(saved.rules[0].transaction, cafe);
+    assert_eq!(saved.rules[0].transactions, [cafe]);
     let _ = other;
 }
 
@@ -264,7 +264,7 @@ async fn a_rule_classifies_every_matching_transaction_in_the_queue_in_the_same_b
         answer.rules,
         [CreatedRule {
             id: rule,
-            transaction: cafe,
+            transactions: vec![cafe],
             category: DINING,
             classified: 2
         }]
@@ -573,7 +573,7 @@ async fn each_transaction_of_a_call_keeps_its_own_classification_before_a_new_ru
         answer.rules,
         [CreatedRule {
             id: rule,
-            transaction: cafe,
+            transactions: vec![cafe],
             category: DINING,
             classified: 2
         }]
@@ -621,4 +621,113 @@ async fn rules_made_in_one_call_sweep_the_queue_longest_text_first() {
         ]
     );
     let _ = (more_eats, pool);
+}
+
+#[tokio::test]
+async fn items_of_one_call_with_the_same_merchant_text_and_category_make_one_rule_each_classified_as_itself()
+ {
+    let engine = engine();
+    let first = engine.add("STARBUCKS 12");
+    let second = engine.add("SQ *STARBUCKS 40");
+    let waiting = engine.add("STARBUCKS RESERVE");
+    let caller = engine.agent(KeyKind::Full).await;
+    let answer = engine
+        .classify(
+            &caller,
+            vec![
+                merchant(first, DINING, "starbucks"),
+                merchant(second, DINING, "Star\u{200b}bucks"),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+    let stored = testing::rules(&engine.path);
+    assert_eq!(stored.len(), 1);
+    let rule = stored[0].id;
+    assert!(answer.skipped.is_empty(), "{answer:?}");
+    assert_eq!(
+        answer.rules,
+        [CreatedRule {
+            id: rule,
+            transactions: vec![first, second],
+            category: DINING,
+            classified: 3
+        }]
+    );
+    let set_by: Vec<_> = engine.categories().into_iter().map(|c| c.2).collect();
+    assert_eq!(set_by, [Some(rule.0), Some(rule.0), Some(rule.0)]);
+    let _ = waiting;
+}
+
+#[tokio::test]
+async fn the_same_merchant_text_with_two_categories_in_one_call_is_refused_naming_the_items() {
+    let engine = engine();
+    let first = engine.add("STARBUCKS 12");
+    let second = engine.add("STARBUCKS 40");
+    let caller = engine.agent(KeyKind::Full).await;
+    let before = testing::entries(&engine.path);
+    let refused = engine
+        .classify(
+            &caller,
+            vec![
+                merchant(first, DINING, "starbucks"),
+                merchant(second, GROCERIES, "STARBUCKS"),
+            ],
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, OpError::MerchantCategoryConflict { first: a, second: b } if a == first && b == second),
+        "{refused:?}"
+    );
+    let message = refused.to_string();
+    assert!(
+        message.contains(&first.0.to_string()) && message.contains(&second.0.to_string()),
+        "{message}"
+    );
+    assert!(!message.to_lowercase().contains("starbucks"), "{message}");
+    assert_eq!(testing::entries(&engine.path), before);
+    assert!(testing::rules(&engine.path).is_empty());
+    assert_eq!(
+        engine.categories(),
+        [(None, None, None), (None, None, None)]
+    );
+}
+
+#[tokio::test]
+async fn bagang_classify_of_several_transactions_with_one_merchant_text_makes_one_rule() {
+    // The command-line form: one category and one merchant text for every transaction named.
+    let engine = engine();
+    let first = engine.add("STARBUCKS 12");
+    let second = engine.add("STARBUCKS 40");
+    let caller = engine.agent(KeyKind::Sorter).await;
+    let answer = engine
+        .classify(
+            &caller,
+            vec![
+                merchant(first, DINING, "starbucks"),
+                merchant(second, DINING, "starbucks"),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.rules.len(), 1);
+    assert_eq!(answer.rules[0].transactions, [first, second]);
+    assert_eq!(answer.rules[0].classified, 2);
+    let again = engine
+        .classify(
+            &caller,
+            vec![
+                merchant(first, DINING, "starbucks"),
+                merchant(second, DINING, "starbucks"),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.batch, None);
+    assert_eq!(again.skipped.len(), 2, "a repeat skips both");
 }

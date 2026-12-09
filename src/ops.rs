@@ -327,6 +327,12 @@ pub(crate) enum OpError {
     /// A rule in force holds the same merchant text, ignoring case and repeated spaces (ADR-0004 decision 3).
     #[error("rule {} already holds this merchant text", rule.0)]
     RuleExists { rule: RuleId },
+    /// Two classifications of one call name the same merchant text with different categories, so nothing was saved.
+    #[error("the classifications of transactions {} and {} name the same merchant text with different categories; nothing was saved", first.0, second.0)]
+    MerchantCategoryConflict {
+        first: TransactionId,
+        second: TransactionId,
+    },
     /// Plaid refused the keys the owner entered, so the stored keys stay (ADR-0007 decision 3). `code` is Plaid's error code, when it gave one.
     #[error(
         "Plaid refused the keys with error code {}; the stored keys were kept",
@@ -414,6 +420,7 @@ impl OpError {
             Self::RuleTextTooShort => "rule_text_too_short",
             Self::RuleTextDoesNotMatch { .. } => "rule_text_does_not_match",
             Self::RuleExists { .. } => "rule_exists",
+            Self::MerchantCategoryConflict { .. } => "merchant_category_conflict",
             Self::PlaidKeysRefused { .. } => "plaid_keys_refused",
             Self::PlaidUnreachable => "plaid_unreachable",
             Self::PlaidEnvironmentMismatch { .. } => "plaid_environment_mismatch",
@@ -511,6 +518,9 @@ impl OpError {
             Self::RuleExists { .. } => {
                 "classify this transaction only, or change that rule's category with the correct operation"
             }
+            Self::MerchantCategoryConflict { .. } => {
+                "give one merchant text one category in a call, or classify one of the transactions for itself only"
+            }
             Self::PlaidKeysRefused { .. } => {
                 "copy the client_id and the secret of the chosen environment from the Keys page of the Plaid dashboard, and run bagang bank keys again"
             }
@@ -543,6 +553,7 @@ impl From<StorageError> for OpError {
                 Self::RuleTextDoesNotMatch { transaction }
             }
             StorageError::RuleExists(rule) => Self::RuleExists { rule },
+            StorageError::RuleCategoryConflict(_) => Self::Internal(Box::new(error)),
             StorageError::AccountClosed => Self::AccountClosed,
             StorageError::ImportNotFound => Self::ImportNotFound,
             StorageError::AccountConnected => Self::AccountConnected,

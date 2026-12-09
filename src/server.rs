@@ -333,6 +333,7 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::TooManyTransactions
         | OpError::RuleTextTooShort
         | OpError::RuleTextDoesNotMatch { .. }
+        | OpError::MerchantCategoryConflict { .. }
         | OpError::PlaidKeysRefused { .. } => StatusCode::BAD_REQUEST,
         OpError::RuleExists { .. } | OpError::PlaidEnvironmentMismatch { .. } => {
             StatusCode::CONFLICT
