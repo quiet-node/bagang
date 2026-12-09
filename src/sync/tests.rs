@@ -369,3 +369,27 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
         }
     }
 }
+
+#[tokio::test]
+async fn a_database_failure_while_applying_saves_nothing_and_is_recorded_on_the_connection() {
+    let setup = setup();
+    crate::storage::testing::fail_links_to(setup.path(), "transaction-1");
+    let (report, _) = setup.sync(vec![page("first_loading.json")], 0).await;
+    assert_eq!(
+        report.outcome,
+        Outcome::Failed {
+            reason: "the database failed".to_owned()
+        }
+    );
+    assert_eq!(
+        report.summary(),
+        format!(
+            "bank connection {} failed to sync: the database failed",
+            setup.connection.0
+        )
+    );
+    assert!(transactions(setup.path()).is_empty());
+    let stored = connection(setup.path(), setup.connection);
+    assert_eq!(stored.cursor, "");
+    assert_eq!(stored.last_error.as_deref(), Some("the database failed"));
+}
