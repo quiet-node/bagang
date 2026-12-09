@@ -88,10 +88,10 @@ pub struct FindArgs {
     #[arg(long, value_enum)]
     pub state: Option<State>,
     /// Only transactions posted on or after this date, YYYY-MM-DD.
-    #[arg(long)]
+    #[arg(long, value_parser = crate::ops::parse_day)]
     pub from: Option<jiff::civil::Date>,
     /// Only transactions posted on or before this date, YYYY-MM-DD.
-    #[arg(long)]
+    #[arg(long, value_parser = crate::ops::parse_day)]
     pub to: Option<jiff::civil::Date>,
     /// Only amounts of at least this many cents; positive is money that left the account.
     #[arg(long, allow_negative_numbers = true)]

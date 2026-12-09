@@ -487,6 +487,11 @@ fn the_request_takes_named_filters_in_their_own_forms() {
     for refused in [
         r#"{"extra": 1}"#,
         r#"{"from": "2026-3-1"}"#,
+        r#"{"from": "20260301"}"#,
+        r#"{"to": "2026-03-01T10:00:00"}"#,
+        r#"{"to": " 2026-03-01"}"#,
+        r#"{"from": "2026-02-30"}"#,
+        r#"{"from": "+02026-03-01"}"#,
         r#"{"to": "yesterday"}"#,
         r#"{"min_amount": 12.5}"#,
         r#"{"max_amount": "12.50"}"#,
@@ -497,4 +502,21 @@ fn the_request_takes_named_filters_in_their_own_forms() {
             "{refused}"
         );
     }
+}
+
+#[test]
+fn a_filter_date_is_exactly_yyyy_mm_dd() {
+    assert_eq!(super::parse_day("2026-03-01"), Ok(day("2026-03-01")));
+    for refused in [
+        "20260301",
+        "2026-03-01T10:00:00",
+        "2026-3-01",
+        "2026-13-01",
+        "",
+        "2026-03-0１",
+    ] {
+        assert!(super::parse_day(refused).is_err(), "{refused}");
+    }
+    let refused = super::parse_day("20260301").unwrap_err();
+    assert!(!refused.contains("2026"), "{refused}");
 }

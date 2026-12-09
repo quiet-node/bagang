@@ -23,11 +23,19 @@ pub(crate) struct FindRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) state: Option<TransactionState>,
     /// Only transactions posted on or after this date, YYYY-MM-DD.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "day",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "Option<String>")]
     pub(crate) from: Option<Date>,
     /// Only transactions posted on or before this date, YYYY-MM-DD.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "day",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "Option<String>")]
     pub(crate) to: Option<Date>,
     /// Only amounts of at least this many cents. Positive is money that left the account.
@@ -45,6 +53,29 @@ pub(crate) struct FindRequest {
     /// The cursor the previous page gave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cursor: Option<TransactionId>,
+}
+
+/// Why a filter's date was refused. It never repeats the text.
+const NOT_A_DAY: &str = "a date is written YYYY-MM-DD";
+
+/// A date written exactly as YYYY-MM-DD, such as 2026-03-01. Any other form, such as 20260301 or a date with a time, is refused (ADR-0025 decision 25).
+pub(crate) fn parse_day(text: &str) -> Result<Date, &'static str> {
+    let shaped = text.len() == 10
+        && text.bytes().enumerate().all(|(at, byte)| match at {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        });
+    if !shaped {
+        return Err(NOT_A_DAY);
+    }
+    text.parse().map_err(|_| NOT_A_DAY)
+}
+
+/// Reads an optional filter date with [`parse_day`].
+fn day<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Date>, D::Error> {
+    let text: Option<String> = serde::Deserialize::deserialize(deserializer)?;
+    text.map(|text| parse_day(&text).map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 /// The answer of `find_transactions`: one page, the cursor of the next page if there is one, and how many transactions the filters match (ADR-0025 decision 10).

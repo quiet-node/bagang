@@ -441,9 +441,11 @@ fn a_read_only_or_full_key_finds_transactions_and_reads_accounts_and_sync_status
 #[test]
 fn a_find_with_a_date_that_is_not_a_date_is_a_usage_error() {
     let folders = Folders::new();
-    let output = folders.run(&["find", "--from", "2026-13-01"]);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(stdout(&output).is_empty());
+    for date in ["2026-13-01", "20261201", "2026-12-01T10:00:00"] {
+        let output = folders.run(&["find", "--from", date]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(stdout(&output).is_empty());
+    }
 }
 
 #[test]
