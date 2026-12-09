@@ -31,6 +31,8 @@ pub(crate) enum Operation {
     ProviderSync,
     /// The owner's batch that stores one file import (ADR-0024 decision 6).
     ImportFile,
+    /// The owner's batch that excludes one file import (ADR-0024 decision 14). The owner undo command undoes it (#35).
+    ExcludeImport,
 }
 
 impl Operation {
@@ -45,6 +47,7 @@ impl Operation {
             Self::CloseAccount => "close_account",
             Self::ProviderSync => "provider_sync",
             Self::ImportFile => "import_file",
+            Self::ExcludeImport => "exclude_import",
         }
     }
 }

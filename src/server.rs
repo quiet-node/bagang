@@ -302,9 +302,10 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::KeyNameTaken | OpError::CategoryNameTaken | OpError::AccountClosed => {
             StatusCode::CONFLICT
         }
-        OpError::KeyNotFound | OpError::UnknownOperation | OpError::AccountNotFound => {
-            StatusCode::NOT_FOUND
-        }
+        OpError::KeyNotFound
+        | OpError::UnknownOperation
+        | OpError::AccountNotFound
+        | OpError::ImportNotFound => StatusCode::NOT_FOUND,
         OpError::KeyMissing | OpError::KeyUnknown | OpError::KeyRemoved { .. } => {
             StatusCode::UNAUTHORIZED
         }

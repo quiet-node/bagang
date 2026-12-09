@@ -34,6 +34,8 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/close_account", post(close_account))
         .route("/owner/set_plaid_keys", post(set_plaid_keys))
         .route("/owner/import_ofx", post(import_ofx))
+        .route("/owner/import_csv", post(import_csv))
+        .route("/owner/exclude_import", post(exclude_import))
         // Every command above is refused while the database is newer than this engine; the two below still run (ADR-0017 decision 10).
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&database),
@@ -193,6 +195,26 @@ async fn import_ofx(State(database): State<Arc<Database>>, body: Bytes) -> Respo
     let result = match request(&body) {
         Ok(request) => {
             ops::import_ofx(&database, Caller::Owner, request, jiff::Timestamp::now()).await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn import_csv(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::import_csv(&database, Caller::Owner, request, jiff::Timestamp::now()).await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn exclude_import(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::exclude_import(&database, Caller::Owner, request, jiff::Timestamp::now()).await
         }
         Err(error) => Err(error),
     };

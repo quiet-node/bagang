@@ -21,7 +21,10 @@ pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
 pub(crate) use find::{FindRequest, find_transactions, parse_day};
 pub(crate) use history::{HistoryRequest, history};
-pub(crate) use imports::{ImportOfxRequest, import_ofx};
+pub(crate) use imports::{
+    ExcludeImportRequest, ImportCsvRequest, ImportOfxRequest, exclude_import, import_csv,
+    import_ofx,
+};
 pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
@@ -276,6 +279,9 @@ pub(crate) enum OpError {
     /// The account is closed, so it accepts no import (ADR-0024 decision 13).
     #[error("the account is closed, and a closed account accepts no import")]
     AccountClosed,
+    /// No file import has this identifier.
+    #[error("no file import has this identifier")]
+    ImportNotFound,
     /// The file named for an import cannot be read: it does not exist, is a folder, or the engine may not read it.
     #[error("the file {} cannot be read", file.display())]
     FileUnreadable { file: PathBuf },
@@ -365,6 +371,7 @@ impl OpError {
             Self::AccountNotFound => "account_not_found",
             Self::AccountClosed => "account_closed",
             Self::FileUnreadable { .. } => "file_unreadable",
+            Self::ImportNotFound => "import_not_found",
             Self::FileRefused { .. } => "file_refused",
             Self::AccountConnected => "account_connected",
             Self::CurrencyNotUsd => "currency_not_usd",
@@ -432,6 +439,7 @@ impl OpError {
             Self::AccountClosed => {
                 "import the file into an open account; list the accounts to find one"
             }
+            Self::ImportNotFound => "use the import identifier that the import's answer gave",
             Self::FileUnreadable { .. } => {
                 "name a file the engine can read, by its path; the engine runs as your user"
             }
@@ -471,6 +479,7 @@ impl From<StorageError> for OpError {
             StorageError::CategoryRequestWaiting(id) => Self::CategoryRequestWaiting { id },
             StorageError::AccountNotFound => Self::AccountNotFound,
             StorageError::AccountClosed => Self::AccountClosed,
+            StorageError::ImportNotFound => Self::ImportNotFound,
             StorageError::AccountConnected => Self::AccountConnected,
         }
     }

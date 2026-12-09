@@ -19,7 +19,6 @@ pub(crate) struct ImportId(pub(crate) i64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
     Ofx,
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #38"))]
     Csv,
 }
 
@@ -94,6 +93,33 @@ impl Journal<'_> {
             import,
             added: rows.len(),
         })
+    }
+
+    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false.
+    pub(crate) fn exclude_import(&mut self, import: ImportId) -> Result<bool, StorageError> {
+        let excluded: bool = self
+            .tx
+            .query_row(
+                "SELECT excluded FROM file_imports WHERE id = ?1",
+                params![import.0],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::ImportNotFound)?;
+        if excluded {
+            return Ok(false);
+        }
+        self.tx.execute(
+            "UPDATE file_imports SET excluded = 1 WHERE id = ?1",
+            params![import.0],
+        )?;
+        self.record(
+            Record::FileImport(import),
+            Some("excluded"),
+            Some(&json!(false)),
+            Some(&json!(true)),
+        )?;
+        Ok(true)
     }
 
     /// Stores one posted transaction and its link to `import`, each with its journal entry. The transaction's entry holds the same row as one a provider supplied.
