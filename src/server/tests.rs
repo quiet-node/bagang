@@ -261,3 +261,42 @@ async fn temporary_backup_files_are_removed_from_both_folders_at_start() {
         assert!(!file.exists(), "{file:?}");
     }
 }
+
+#[tokio::test]
+async fn a_server_with_stored_plaid_keys_holds_a_client_of_their_environment() {
+    let data = tempfile::tempdir().unwrap();
+    crate::key_file::write(
+        data.path(),
+        &crate::key_file::PlaidKeys {
+            environment: crate::plaid::Environment::Production,
+            client_id: crate::secret::Secret::new("sentinel-client-id".to_owned()),
+            secret: crate::secret::Secret::new("sentinel-plaid-secret".to_owned()),
+        },
+    )
+    .unwrap();
+    let server = Server::bind(&settings(data.path(), 0)).await.unwrap();
+    let client = server.bank.client().expect("a client for the stored keys");
+    assert_eq!(client.environment(), crate::plaid::Environment::Production);
+}
+
+#[tokio::test]
+async fn a_server_with_no_plaid_keys_holds_no_client() {
+    let data = tempfile::tempdir().unwrap();
+    let server = Server::bind(&settings(data.path(), 0)).await.unwrap();
+    assert!(server.bank.client().is_none());
+}
+
+#[tokio::test]
+async fn a_key_file_that_cannot_be_read_stops_the_start_naming_the_file_and_none_of_its_text() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(
+        data.path().join(crate::data_folder::KEY_FILE),
+        "not json sentinel-plaid-secret",
+    )
+    .unwrap();
+    let error = Server::bind(&settings(data.path(), 0)).await.err().unwrap();
+    let message = format!("{error} {error:?}");
+    assert!(matches!(error, ServerError::KeyFile(_)), "{message}");
+    assert!(message.contains(crate::data_folder::KEY_FILE), "{message}");
+    assert!(!message.contains("sentinel"), "{message}");
+}
