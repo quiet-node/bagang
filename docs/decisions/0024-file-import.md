@@ -5,6 +5,7 @@
 - **Amended:** 2026-12-08, the CSV command states the currency, which must be US dollars, and a negative number in a debit or credit column makes its row unreadable; both open items closed (readiness audit, finding DEP-01)
 - **Amended:** 2026-12-09, the OFX and QFX parser is a small reader written in the project (decision 17); its open item closed (#37)
 - **Amended:** 2026-12-09, the form of a CSV file and the date formats its command accepts (decision 18); the open item on date formats closed
+- **Amended:** 2026-12-09, the bank's identifier in an OFX file is at most 255 bytes of printable ASCII, and one identifier given to two different transactions of a file makes the later one unreadable (decision 17, #37)
 
 ## Context
 
@@ -46,6 +47,7 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
     - The currency of a transaction is its `CURRENCY` aggregate when it has one, and the statement's `CURDEF` otherwise; `ORIGCURRENCY` means the amount was already converted to `CURDEF`. A transaction whose currency is unknown cannot be read.
     - The description is `NAME`, or `MEMO` when there is no `NAME`. Text that is not UTF-8 cannot be read; it is never decoded with a guessed encoding.
     - A field given twice in one transaction makes it unreadable.
+    - The bank's identifier, `FITID`, is at most 255 bytes of printable ASCII, the limit OFX sets, because History shows it to agents; any other identifier makes its transaction unreadable. Two transactions of a file with the same identifier and the same facts are one transaction ([ADR-0006](0006-duplicate-removal.md) decision 1). With other facts, the later one cannot be read: a file cannot change a transaction it already gave ([ADR-0003](0003-change-journal-and-undo.md) decision 3).
 
 ### Reading a CSV file
 

@@ -2,10 +2,10 @@ use super::backup::{BackupMade, NOTICE};
 use super::{
     Agent, BackupFailure, BackupRequest, Backups, BeforeChange, Caller, CategoriesRequest, Change,
     CloseAccountRequest, CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest,
-    HistoryRequest, ListAccountsRequest, ListKeysRequest, NewerReport, OpError, RemoveKeyRequest,
-    RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, backup, categories_and_rules,
-    close_account, create_account, create_key, edit_categories, history, list_accounts, list_keys,
-    remove_key, restore, status,
+    HistoryRequest, ImportOfxRequest, ListAccountsRequest, ListKeysRequest, NewerReport, OpError,
+    RemoveKeyRequest, RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, backup,
+    categories_and_rules, close_account, create_account, create_key, edit_categories, history,
+    import_ofx, list_accounts, list_keys, remove_key, restore, status,
 };
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
@@ -58,6 +58,13 @@ fn every_error() -> Vec<OpError> {
         OpError::TimedOut,
         OpError::AccountNameInvalid,
         OpError::AccountNotFound,
+        OpError::AccountClosed,
+        OpError::FileUnreadable {
+            file: PathBuf::from("/tmp/march.ofx"),
+        },
+        OpError::FileRefused {
+            reason: "the file is not an OFX or QFX file".to_owned(),
+        },
         OpError::CurrencyNotUsd,
         OpError::UnreadableRows {
             rows: vec![UnreadableRow {
@@ -92,8 +99,10 @@ fn every_error() -> Vec<OpError> {
             | OpError::RequestTooLarge
             | OpError::TimedOut
             | OpError::CurrencyNotUsd
+            | OpError::FileUnreadable { .. }
+            | OpError::FileRefused { .. }
             | OpError::UnreadableRows { .. } => {}
-            OpError::AccountNameInvalid | OpError::AccountNotFound => {}
+            OpError::AccountNameInvalid | OpError::AccountNotFound | OpError::AccountClosed => {}
         }
     }
     all
@@ -106,6 +115,7 @@ fn codes_are_stable() {
     assert_eq!(
         codes,
         [
+            "account_closed",
             "account_name_invalid",
             "account_not_found",
             "backup_invalid",
@@ -116,6 +126,8 @@ fn codes_are_stable() {
             "category_request_waiting",
             "currency_not_usd",
             "database_newer",
+            "file_refused",
+            "file_unreadable",
             "host_refused",
             "internal",
             "invalid_request",
@@ -547,6 +559,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("list_accounts", [false, false, false, true]),
     ("create_account", [false, false, false, true]),
     ("close_account", [false, false, false, true]),
+    ("import_ofx", [false, false, false, true]),
 ];
 
 /// Runs the operation named `name` as `caller` with a valid request.
@@ -645,6 +658,21 @@ async fn run(
             )
             .await
             .map(drop)
+        }
+        "import_ofx" => {
+            let request = CreateAccountRequest {
+                name: format!("Imported by {}", caller_name(&caller)),
+            };
+            let account = create_account(database, Caller::Owner, request, now)
+                .await
+                .unwrap();
+            let file = backups.with_file_name("empty.ofx");
+            std::fs::write(&file, "<OFX><STMTRS><CURDEF>USD</CURDEF></STMTRS></OFX>").unwrap();
+            let request = ImportOfxRequest {
+                file,
+                account: account.id,
+            };
+            import_ofx(database, caller, request, now).await.map(drop)
         }
         _ => panic!("the authorization table has a row for {name} but no call"),
     }

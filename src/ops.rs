@@ -5,6 +5,7 @@ mod backup;
 mod categories;
 mod categories_and_rules;
 mod history;
+mod imports;
 mod keys;
 mod restore;
 
@@ -16,6 +17,7 @@ pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
 pub(crate) use history::{HistoryRequest, history};
+pub(crate) use imports::{ImportOfxRequest, import_ofx};
 pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
@@ -247,6 +249,15 @@ pub(crate) enum OpError {
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,
+    /// The account is closed, so it accepts no import (ADR-0024 decision 13).
+    #[error("the account is closed, and a closed account accepts no import")]
+    AccountClosed,
+    /// The file named for an import cannot be read: it does not exist, is a folder, or the engine may not read it.
+    #[error("the file {} cannot be read", file.display())]
+    FileUnreadable { file: PathBuf },
+    /// The whole file is refused before any row is read, such as a file that is not OFX (ADR-0024 decisions 11 and 17).
+    #[error("the file cannot be imported: {reason}")]
+    FileRefused { reason: String },
     /// A CSV import states a currency other than US dollars (ADR-0024 decision 5).
     #[error("the file's stated currency is not USD, and only US dollars are stored")]
     CurrencyNotUsd,
@@ -310,6 +321,9 @@ impl OpError {
             Self::TimedOut => "timed_out",
             Self::AccountNameInvalid => "account_name_invalid",
             Self::AccountNotFound => "account_not_found",
+            Self::AccountClosed => "account_closed",
+            Self::FileUnreadable { .. } => "file_unreadable",
+            Self::FileRefused { .. } => "file_refused",
             Self::CurrencyNotUsd => "currency_not_usd",
             Self::UnreadableRows { .. } => "unreadable_rows",
         }
@@ -369,6 +383,15 @@ impl OpError {
             }
             Self::AccountNameInvalid => "choose a short plain name, such as Credit union checking",
             Self::AccountNotFound => "list the accounts to find the identifier",
+            Self::AccountClosed => {
+                "import the file into an open account; list the accounts to find one"
+            }
+            Self::FileUnreadable { .. } => {
+                "name a file the engine can read, by its path; the engine runs as your user"
+            }
+            Self::FileRefused { .. } => {
+                "nothing was stored; download the statement from the bank again as an OFX or QFX file that holds one account"
+            }
             Self::CurrencyNotUsd => {
                 "state the currency as USD; a file in another currency cannot be imported"
             }
@@ -389,6 +412,7 @@ impl From<StorageError> for OpError {
             StorageError::CategoryNameTaken => Self::CategoryNameTaken,
             StorageError::CategoryRequestWaiting(id) => Self::CategoryRequestWaiting { id },
             StorageError::AccountNotFound => Self::AccountNotFound,
+            StorageError::AccountClosed => Self::AccountClosed,
         }
     }
 }
