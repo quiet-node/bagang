@@ -533,6 +533,10 @@ fn a_restore_error_maps_to_its_code() {
         "backup_newer"
     );
     assert_eq!(
+        code(RestoreError::SignInWaiting { id: SignInId(4) }),
+        "sign_in_waiting"
+    );
+    assert_eq!(
         code(RestoreError::Backup(BackupError::CheckFailed)),
         "internal"
     );

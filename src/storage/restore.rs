@@ -6,9 +6,9 @@ use super::backup::{BackupError, Kind, Temporary, passes_quick_check, safety_bac
 use super::connection::{self, Role};
 use super::journal::{self, Actor, Mode, NewBatch, Operation};
 use super::keys::CarriedKey;
-use super::{Database, NewerDatabase, SafetyBackup, StorageError, upgrade, worker};
+use super::{Database, NewerDatabase, SafetyBackup, SignInId, StorageError, upgrade, worker};
 use jiff::Timestamp;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,9 @@ pub(crate) enum RestoreError {
     /// The backup of the current database, made before the restore, failed, so nothing was changed.
     #[error("the backup of the current database failed, so nothing was changed: {0}")]
     Backup(#[from] BackupError),
+    /// A bank sign-in is open, so its token could be written into a database about to be replaced (ADR-0017 decision 15).
+    #[error("bank sign-in {} is open; finish or cancel it before a restore", id.0)]
+    SignInWaiting { id: SignInId },
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -98,7 +101,7 @@ impl Database {
             self.readers.stop()?;
             self.writer.stop()?;
         }
-        let replaced = self.replace_with(backup, backups, now);
+        let replaced = self.replace_with(backup, backups, now, was_ready);
         if (replaced.is_ok() || was_ready)
             && let Err(error) = self.reopen()
         {
@@ -110,17 +113,23 @@ impl Database {
     }
 
     /// Prepares the restored file beside the database, backs up the current database, and puts the restored file in place. Until the rename, a failure leaves the current database as it was, and a failure before the backup removes no earlier backup.
+    ///
+    /// A database that was serving, `was_ready`, is refused while a bank sign-in in it is open. A database newer than this engine runs no sign-in, so it has none to wait for.
     fn replace_with(
         &self,
         backup: &Path,
         backups: &Path,
         now: Timestamp,
+        was_ready: bool,
     ) -> Result<SafetyBackup, RestoreError> {
         let data = self
             .path
             .parent()
             .ok_or_else(|| StorageError::Internal("the database file has no folder".into()))?;
         let carried = carried(&self.path)?;
+        if was_ready && let Some(id) = carried.open_sign_in {
+            return Err(RestoreError::SignInWaiting { id });
+        }
         let prepared = Temporary::create(&self.path).map_err(internal)?;
         let mut from = fs::File::open(backup).map_err(internal)?;
         let mut into = fs::OpenOptions::new()
@@ -190,9 +199,20 @@ struct Carried {
     keys: Vec<CarriedKey>,
     /// The highest batch identifier it ever gave.
     last_batch: i64,
+    /// Its open bank sign-in, waiting or answering, if any.
+    open_sign_in: Option<SignInId>,
 }
 
-/// Reads the keys and the highest batch identifier of the database at `path`, on a read-only connection.
+/// Whether the database on `conn` holds the sign-in sessions table, which a test that plays an older engine lacks.
+fn holds_sign_ins(conn: &Connection) -> Result<bool, StorageError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sign_in_sessions')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Reads the keys, the highest batch identifier, and the open bank sign-in of the database at `path`, on a read-only connection.
 fn carried(path: &Path) -> Result<Carried, StorageError> {
     let conn = connection::open(path, Role::Reader)?;
     let mut statement =
@@ -215,10 +235,24 @@ fn carried(path: &Path) -> Result<Carried, StorageError> {
         [],
         |row| row.get(0),
     )?;
-    Ok(Carried { keys, last_batch })
+    let open_sign_in = if holds_sign_ins(&conn)? {
+        conn.query_row(
+            "SELECT id FROM sign_in_sessions WHERE state IN ('waiting', 'answering')",
+            [],
+            |row| row.get(0).map(SignInId),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    Ok(Carried {
+        keys,
+        last_batch,
+        open_sign_in,
+    })
 }
 
-/// Upgrades the restored copy at `file` with `steps` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it.
+/// Upgrades the restored copy at `file` with `steps` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it. A bank sign-in open in the backup is cancelled and its token dropped: its result belonged to the database the backup was made from.
 fn prepare(
     file: &Path,
     carried: &Carried,
@@ -242,6 +276,13 @@ fn prepare(
          WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'batches')",
         params![carried.last_batch],
     )?;
+    if holds_sign_ins(&tx)? {
+        tx.execute(
+            "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1, access_token = NULL, provider_item = NULL
+             WHERE state IN ('waiting', 'answering')",
+            params![now.as_millisecond()],
+        )?;
+    }
     tx.commit()?;
     let batch = NewBatch {
         actor: Actor::Engine,

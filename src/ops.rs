@@ -505,6 +505,7 @@ impl From<RestoreError> for OpError {
             RestoreError::NotABackup { file, reason } => Self::BackupInvalid { file, reason },
             RestoreError::Newer { found, known } => Self::BackupNewer { found, known },
             RestoreError::Backup(error) => error.into(),
+            RestoreError::SignInWaiting { id } => Self::SignInWaiting { id },
             RestoreError::Storage(error) => error.into(),
         }
     }
