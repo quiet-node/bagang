@@ -22,7 +22,7 @@ pub(crate) struct SyncStatus {
     pub(crate) backups: BackupState,
 }
 
-/// Lists each account, closed ones included, 50 at a time, with its connection's last successful update, error, need for repair, and initial import, and gives the last backup and the last backup failure. A read-only or full key may read it (ADR-0025 decision 1).
+/// Lists each account, closed ones included, 50 at a time, with its connection's last successful update, error, and initial import, and gives the last backup and the last backup failure. A read-only or full key may read it (ADR-0025 decision 1).
 pub(crate) async fn accounts_and_sync_status(
     database: &Database,
     caller: Caller,

@@ -1,7 +1,6 @@
-//! Each account with the state of its provider connection, as Accounts and sync status reads it (ADR-0025 decision 1, ADR-0013 decisions 6 and 9). It reads no bank text.
+//! Each account with the state of its provider connection, as Accounts and sync status reads it (ADR-0025 decision 1, ADR-0013 decision 9). It reads no bank text.
 
 use super::{Account, AccountId, ConnectionId, Reader, StorageError};
-use crate::plaid::PlaidError;
 use jiff::Timestamp;
 use rusqlite::{Row, params};
 
@@ -21,8 +20,6 @@ pub(crate) struct ConnectionStatus {
     pub(crate) last_ok_at: Option<Timestamp>,
     /// The error of the last update, in words that name no secret, until an update succeeds.
     pub(crate) error: Option<String>,
-    /// Whether the owner must sign in again with the repair command (ADR-0013 decision 6).
-    pub(crate) needs_repair: bool,
     /// Whether the provider has not yet sent the whole history, so counts are not yet complete (ADR-0013 decision 9). A removed connection is no longer polled, so its import is not running.
     pub(crate) initial_import_running: bool,
     /// When the connection was removed.
@@ -73,7 +70,6 @@ impl RawStatus {
                 Some(ConnectionStatus {
                     id: ConnectionId(id),
                     last_ok_at: time(self.last_ok_at)?,
-                    needs_repair: self.error == Some(PlaidError::LoginRequired.to_string()),
                     error: self.error,
                     initial_import_running: self.history_complete != Some(true)
                         && removed_at.is_none(),

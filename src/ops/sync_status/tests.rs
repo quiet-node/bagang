@@ -175,7 +175,6 @@ async fn a_connected_account_shows_its_last_update_and_whether_its_initial_impor
             "id": link.0,
             "last_ok_at": null,
             "error": null,
-            "needs_repair": false,
             "initial_import_running": true,
             "removed_at": null,
         })
@@ -191,7 +190,7 @@ async fn a_connected_account_shows_its_last_update_and_whether_its_initial_impor
 }
 
 #[tokio::test]
-async fn a_failed_sync_shows_its_error_and_a_login_error_shows_the_need_for_repair() {
+async fn a_failed_sync_shows_its_error_until_an_update_succeeds() {
     let s = setup();
     let link = add_connection(&s.path, "item-1", "sentinel-access-token");
     let account = add_account(&s.path, link, "checking");
@@ -200,17 +199,14 @@ async fn a_failed_sync_shows_its_error_and_a_login_error_shows_the_need_for_repa
     s.fail(link, unreadable.clone()).await;
     let failed = s.account(account).await;
     assert_eq!(failed["connection"]["error"], unreadable.as_str());
-    assert_eq!(failed["connection"]["needs_repair"], false);
     assert_eq!(failed["connection"]["last_ok_at"], later(1).to_string());
     let login = PlaidError::LoginRequired.to_string();
     s.fail(link, login.clone()).await;
     let repair = s.account(account).await;
     assert_eq!(repair["connection"]["error"], login.as_str());
-    assert_eq!(repair["connection"]["needs_repair"], true);
     s.sync(link, Vec::new(), History::Complete, later(2)).await;
     let repaired = s.account(account).await;
     assert_eq!(repaired["connection"]["error"], serde_json::Value::Null);
-    assert_eq!(repaired["connection"]["needs_repair"], false);
 }
 
 #[tokio::test]
