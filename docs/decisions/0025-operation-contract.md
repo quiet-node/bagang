@@ -5,6 +5,7 @@
 - **Amended:** 2026-12-06, how an error is returned on each channel, where codes are defined, how they are kept stable, and what an error logs (build-readiness audit)
 - **Amended:** 2026-12-08, undo of a rule's category after a correction or a merge reaches the transactions the rule classified later (readiness audit, finding U1)
 - **Amended:** 2026-12-08, an undo that would restore a category merged away since is refused with `category_merged` (readiness audit, finding U1)
+- **Amended:** 2026-12-09, the filters, order, and base set of find transactions, and what accounts and sync status shows (issue #36, which closes the open item)
 
 ## Context
 
@@ -81,6 +82,22 @@ This record lists every operation once and sets the rules that hold for all of t
 
 23. **Only a read-only or full key can ask why a transaction has its category.** A sorter key lists categories and rules and is refused an explanation, so its disclosure stays the work queue and the merchant text in rules ([ADR-0008](0008-untrusted-bank-text.md) decision 7). The explanation carries none of the transaction's own facts. It names the transaction by its identifier and returns its category, the rule that set it with the rule's merchant text in `bank_text` or the batch of the direct change that set it, and who set it and when. It never returns the transaction's bank text, amount, date, or account.
 
+### Find transactions and accounts and sync status
+
+24. **Find transactions lists every stored transaction and says which are counted.** Pending transactions, transactions marked as a duplicate, and transactions with no live link are listed too, so an agent can find any transaction it was told about. Each item carries its identifier, account, amount in cents, posted date, authorized date, state, category, the transaction it duplicates, whether it is in the counted set ([ADR-0023](0023-data-model-and-money-rules.md) decision 29, read from the one predicate), and its description in `bank_text`. A total is never summed from this list; the overview gives totals.
+25. **Its filters are optional, and every filter that is set must match.**
+    - `account`: one account, by identifier.
+    - `category`: one category, by identifier.
+    - `state`: `pending` or `posted`.
+    - `from` and `to`: the posted date, YYYY-MM-DD, both included.
+    - `min_amount` and `max_amount`: the amount in signed cents, both included. Positive is money that left the account, so `max_amount: -1` finds money that came in.
+    - `text`: text the description holds, matched against the text as received and ignoring the case of ASCII letters. It is a plain substring: no character is a wildcard.
+    - `counted`: `true` for the transactions in the counted set, `false` for the rest.
+
+    A filter value that is not of its form, such as a date that is not YYYY-MM-DD or an amount with a decimal point, is refused with `invalid_request`, and the error and the log never repeat it.
+26. **Find transactions lists the newest posted date first, and then the newest stored transaction.** The cursor is the identifier of the first transaction of the next page, and the next page starts at that transaction's place in this order, so a transaction stored between two pages is neither skipped nor repeated. The total counts every transaction the filters match.
+27. **Accounts and sync status lists every account, closed ones included, in the order made.** Each account carries its identifier, name, institution, last four digits, and whether it is closed. An account of a provider connection also carries the connection's identifier, its last successful update, its current error in words that name no secret, whether its initial import is still running (the provider has not yet reported the whole history and the connection is not removed), and when it was removed. The answer also gives the time of the last backup that passed its check and the last backup failure with its time and reason. It carries no bank text: an account's name, institution, and last four digits are account fields, set by the owner or by the provider's list of institutions ([ADR-0008](0008-untrusted-bank-text.md) decision 4).
+
 ## Alternatives considered
 
 - **A separate implementation for each interface.** Each would be short, but every rule would be written twice, and a rule fixed on one path could stay broken on the other. The command-line tool is the primary interface and MCP the second, so a gap would sit on whichever path was tested less.
@@ -97,4 +114,4 @@ This record lists every operation once and sets the rules that hold for all of t
 
 ## Open items
 
-- The filters of the find transactions operation. They are decided in the find ticket.
+None.
