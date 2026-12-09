@@ -1,10 +1,11 @@
 use super::backup::{BackupMade, NOTICE};
 use super::{
     Agent, BackupFailure, BackupRequest, Backups, BeforeChange, Caller, CategoriesRequest, Change,
-    CreateKeyRequest, EditCategoriesRequest, HistoryRequest, ListKeysRequest, NewerReport, OpError,
-    RemoveKeyRequest, RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, backup,
-    categories_and_rules, create_key, edit_categories, history, list_keys, remove_key, restore,
-    status,
+    CloseAccountRequest, CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest,
+    HistoryRequest, ListAccountsRequest, ListKeysRequest, NewerReport, OpError, RemoveKeyRequest,
+    RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, backup, categories_and_rules,
+    close_account, create_account, create_key, edit_categories, history, list_accounts, list_keys,
+    remove_key, restore, status,
 };
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
@@ -55,6 +56,8 @@ fn every_error() -> Vec<OpError> {
         },
         OpError::RequestTooLarge,
         OpError::TimedOut,
+        OpError::AccountNameInvalid,
+        OpError::AccountNotFound,
         OpError::CurrencyNotUsd,
         OpError::UnreadableRows {
             rows: vec![UnreadableRow {
@@ -90,6 +93,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::TimedOut
             | OpError::CurrencyNotUsd
             | OpError::UnreadableRows { .. } => {}
+            OpError::AccountNameInvalid | OpError::AccountNotFound => {}
         }
     }
     all
@@ -102,6 +106,8 @@ fn codes_are_stable() {
     assert_eq!(
         codes,
         [
+            "account_name_invalid",
+            "account_not_found",
             "backup_invalid",
             "backup_newer",
             "backups_unreachable",
@@ -538,6 +544,9 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("edit_categories", [false, false, true, false]),
     ("history", [true, false, true, false]),
     ("categories_and_rules", [true, true, true, false]),
+    ("list_accounts", [false, false, false, true]),
+    ("create_account", [false, false, false, true]),
+    ("close_account", [false, false, false, true]),
 ];
 
 /// Runs the operation named `name` as `caller` with a valid request.
@@ -609,6 +618,33 @@ async fn run(
             categories_and_rules(database, caller, CategoriesRequest::default())
                 .await
                 .map(drop)
+        }
+        "list_accounts" => list_accounts(database, caller, ListAccountsRequest::default())
+            .await
+            .map(drop),
+        "create_account" => {
+            let request = CreateAccountRequest {
+                name: format!("Made by {}", caller_name(&caller)),
+            };
+            create_account(database, caller, request, now)
+                .await
+                .map(drop)
+        }
+        "close_account" => {
+            let request = CreateAccountRequest {
+                name: format!("Closed by {}", caller_name(&caller)),
+            };
+            let account = create_account(database, Caller::Owner, request, now)
+                .await
+                .unwrap();
+            close_account(
+                database,
+                caller,
+                CloseAccountRequest { id: account.id },
+                now,
+            )
+            .await
+            .map(drop)
         }
         _ => panic!("the authorization table has a row for {name} but no call"),
     }

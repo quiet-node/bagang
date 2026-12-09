@@ -40,6 +40,9 @@ pub enum Command {
     /// Create, list, and remove agent keys. Owner commands: they need no key and run over the owner socket.
     #[command(subcommand)]
     Key(KeyCommand),
+    /// List, create, and close accounts. Owner commands: they need no key and run over the owner socket.
+    #[command(subcommand)]
+    Account(AccountCommand),
     /// Back up the database into the backups folder now. An owner command. The file holds your full transaction history and the bank tokens: keep it in encrypted storage.
     Backup,
     /// Replace the database with a backup the engine made. An owner command. It cannot be undone: the database as it is now is backed up first, and the command lists every key that is active afterward.
@@ -94,6 +97,27 @@ pub enum CategoryKind {
     Transfer,
 }
 
+/// The owner commands for accounts (ADR-0024 decisions 12 and 13).
+#[derive(Debug, clap::Subcommand)]
+pub enum AccountCommand {
+    /// List the accounts, closed ones included, 50 at a time.
+    List {
+        /// Start at this account identifier, the cursor the previous page gave.
+        #[arg(long)]
+        cursor: Option<i64>,
+    },
+    /// Create an account with no bank connection, fed by bank file import. It cannot be undone; close an account created by mistake.
+    Create {
+        /// The account's name: 1 to 40 characters on one line.
+        name: String,
+    },
+    /// Close an account, by the identifier the list shows. It keeps its history, its transactions stay counted, and it accepts no import.
+    Close {
+        /// The account's identifier.
+        id: i64,
+    },
+}
+
 /// The owner commands for agent keys (ADR-0005 decision 4).
 #[derive(Debug, clap::Subcommand)]
 pub enum KeyCommand {
@@ -141,6 +165,9 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
         Command::Serve => serve(&settings).map(|()| ExitCode::SUCCESS),
         Command::Status => client_runtime()?.block_on(client::status(&settings)),
         Command::Key(command) => client_runtime()?.block_on(client::key(&settings, command)),
+        Command::Account(command) => {
+            client_runtime()?.block_on(client::account(&settings, command))
+        }
         Command::Backup => client_runtime()?.block_on(client::backup(&settings)),
         Command::Restore { file } => client_runtime()?.block_on(client::restore(&settings, &file)),
         Command::Category(command) => client_runtime()?.block_on(client::category(

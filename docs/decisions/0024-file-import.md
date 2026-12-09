@@ -2,7 +2,9 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-06
-- **Amended:** 2026-12-08, the CSV command states the currency, which must be US dollars, and a negative number in a debit or credit column makes its row unreadable; both open items closed (readiness audit, finding DEP-01); 2026-12-09, the form of a CSV file and the date formats its command accepts (decision 17), closing the open item on date formats
+- **Amended:** 2026-12-08, the CSV command states the currency, which must be US dollars, and a negative number in a debit or credit column makes its row unreadable; both open items closed (readiness audit, finding DEP-01)
+- **Amended:** 2026-12-09, the OFX and QFX parser is a small reader written in the project (decision 17); its open item closed (#37)
+- **Amended:** 2026-12-09, the form of a CSV file and the date formats its command accepts (decision 18); the open item on date formats closed
 
 ## Context
 
@@ -37,9 +39,17 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 15. **Withdrawn.** It said that a later source is never linked to an excluded transaction. A later source now links to a transaction that has no live link, as [ADR-0006](0006-duplicate-removal.md) matches it, and the transaction is counted again. Undoing an exclusion therefore never creates a duplicate. The number stays so that other records can still cite it.
 16. **An import is not undone; it is excluded.** Undo restores old values, and an import has none to restore, because nothing is erased. An excluded import can be imported again into the right account as a new source.
 
+### The OFX and QFX parser
+
+17. **OFX and QFX files are read by a small reader written in the project, with no new package.** It reads OFX 1, which is SGML and leaves a leaf element without an end tag, and OFX 2, which is XML, in one pass. It never recurses and caps how deeply elements nest, so no file can exhaust the stack (decision 11). It reads only what decisions 4 and 7 need, and refuses rather than guesses:
+    - A file holds exactly one bank or credit card statement, because the import names one account. A file with none, with two, or cut short with an element still open, is refused.
+    - The currency of a transaction is its `CURRENCY` aggregate when it has one, and the statement's `CURDEF` otherwise; `ORIGCURRENCY` means the amount was already converted to `CURDEF`. A transaction whose currency is unknown cannot be read.
+    - The description is `NAME`, or `MEMO` when there is no `NAME`. Text that is not UTF-8 cannot be read; it is never decoded with a guessed encoding.
+    - A field given twice in one transaction makes it unreadable.
+
 ### Reading a CSV file
 
-17. **A CSV file is read in one fixed form, and the command names its columns by their header.** The first line that is not blank is the header. Each column the command names is found there by its exact name; a header with no column of that name, or with two, refuses the file with `unreadable_rows`, naming the header's line. A UTF-8 byte order mark before the header is skipped, and so are blank lines. Each other line is one row, and a row with a different number of fields from the header cannot be read. Fields are separated by commas and may be quoted as RFC 4180 sets out, so a quoted field can hold commas and doubled quotes, but it closes on its own line. A quote anywhere else, or a line end inside quotes, makes its row unreadable, and reading goes on from the next line. A stray quote, such as an inch mark in a description, therefore never joins rows. The report names a row by its line in the file. Fields are read as they stand, with no trimming: the amount as plain decimal text (decision 7), and the description exactly as received, which must be UTF-8 text. The command names one of three date formats:
+18. **A CSV file is read in one fixed form, and the command names its columns by their header.** The first line that is not blank is the header. Each column the command names is found there by its exact name; a header with no column of that name, or with two, refuses the file with `unreadable_rows`, naming the header's line. A UTF-8 byte order mark before the header is skipped, and so are blank lines. Each other line is one row, and a row with a different number of fields from the header cannot be read. Fields are separated by commas and may be quoted as RFC 4180 sets out, so a quoted field can hold commas and doubled quotes, but it closes on its own line. A quote anywhere else, or a line end inside quotes, makes its row unreadable, and reading goes on from the next line. A stray quote, such as an inch mark in a description, therefore never joins rows. The report names a row by its line in the file. Fields are read as they stand, with no trimming: the amount as plain decimal text (decision 7), and the description exactly as received, which must be UTF-8 text. The command names one of three date formats:
 
     | Format | Example | Rule |
     |---|---|---|
@@ -51,6 +61,7 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 
 ## Alternatives considered
 
+- **An OFX package from crates.io** (checked on 2026-12-09). `ofxy` is GPL-3.0-or-later, which [ADR-0020](0020-code-layout-and-rust-tools.md) decision 4 does not allow. `ofx-rs` (MIT, first released 2026-03-19) and `ofx-kit` (MIT, first released 2026-11-06) have two releases each and bring `rust_decimal`, `time`, and `quick-xml`: a decimal type beside the engine's one cents type ([ADR-0023](0023-data-model-and-money-rules.md) decision 26), a second date library beside jiff, and an XML reader. The engine needs five fields of one aggregate, so its own reader is smaller to check than any of them.
 - **CSV first.** Every bank offers it, but it carries no identifier and no defined sign, so it is the harder format to get right.
 - **Guessing the CSV layout.** Banks lay out their files differently. A wrong guess about the sign flips every amount of a file without any error. Stating the layout on the command turns a wrong layout into a refusal or a visible mistake.
 - **Skipping rows that cannot be read and importing the rest.** A transaction would be lost without notice.
@@ -79,5 +90,4 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 
 ## Open items
 
-- Which OFX parser is used: a maintained package with a permitted license ([ADR-0020](0020-code-layout-and-rust-tools.md) decision 4), or a small parser written in the project. Decided in the file import ticket.
 - Whether the bank's identifier in an OFX file is used to recognize a transaction already imported from an earlier file of the same account. Identifiers are matched within one source today, so a second file is matched by amount and date.

@@ -1,4 +1,4 @@
-//! Reading a CSV bank file by the layout its import command states (ADR-0024 decisions 5 to 7, 11, and 17).
+//! Reading a CSV bank file by the layout its import command states (ADR-0024 decisions 5 to 7, 11, and 18).
 //!
 //! The file is untrusted bytes. Every input gives rows or a refusal, and none ends the process. The engine never guesses the layout: the command states the currency, the columns, the date format, and the sign.
 
@@ -20,7 +20,7 @@ pub(crate) struct Layout {
     pub(crate) amount: AmountColumns,
 }
 
-/// The date formats a CSV import accepts (ADR-0024 decision 17). The year always has four digits.
+/// The date formats a CSV import accepts (ADR-0024 decision 18). The year always has four digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum DateFormat {
     /// `2026-12-09`: two-digit month and day.

@@ -276,7 +276,9 @@ fn http_status(error: &OpError) -> StatusCode {
     match error {
         OpError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         OpError::KeyNameTaken | OpError::CategoryNameTaken => StatusCode::CONFLICT,
-        OpError::KeyNotFound | OpError::UnknownOperation => StatusCode::NOT_FOUND,
+        OpError::KeyNotFound | OpError::UnknownOperation | OpError::AccountNotFound => {
+            StatusCode::NOT_FOUND
+        }
         OpError::KeyMissing | OpError::KeyUnknown | OpError::KeyRemoved { .. } => {
             StatusCode::UNAUTHORIZED
         }
@@ -291,6 +293,7 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::BackupNewer { .. } => StatusCode::CONFLICT,
         OpError::CategoryNameInvalid
         | OpError::BackupInvalid { .. }
+        | OpError::AccountNameInvalid
         | OpError::CurrencyNotUsd
         | OpError::UnreadableRows { .. } => StatusCode::BAD_REQUEST,
         OpError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,

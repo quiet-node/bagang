@@ -86,6 +86,9 @@ fn a_newer_database_serves_only_status_and_restore_until_a_backup_is_restored() 
         &["key", "create", "another", "--kind", "full"],
         &["key", "remove", "1"],
         &["backup"],
+        &["account", "list"],
+        &["account", "create", "Checking"],
+        &["account", "close", "1"],
     ] {
         let output = folders.run(args);
         assert_eq!(output.status.code(), Some(1), "{args:?} {output:?}");
