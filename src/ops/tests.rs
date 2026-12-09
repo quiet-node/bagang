@@ -1,9 +1,10 @@
 use super::backup::{BackupMade, NOTICE};
 use super::{
-    Agent, BackupFailure, BackupRequest, Backups, BeforeChange, Caller, Change, CreateKeyRequest,
-    EditCategoriesRequest, HistoryRequest, ListKeysRequest, NewerReport, OpError, RemoveKeyRequest,
-    RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, backup, create_key,
-    edit_categories, history, list_keys, remove_key, restore, status,
+    Agent, BackupFailure, BackupRequest, Backups, BeforeChange, Caller, CategoriesRequest, Change,
+    CreateKeyRequest, EditCategoriesRequest, HistoryRequest, ListKeysRequest, NewerReport, OpError,
+    RemoveKeyRequest, RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, backup,
+    categories_and_rules, create_key, edit_categories, history, list_keys, remove_key, restore,
+    status,
 };
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
@@ -48,6 +49,7 @@ fn every_error() -> Vec<OpError> {
         OpError::BackupNewer { found: 2, known: 1 },
         OpError::DatabaseNewer { found: 2, known: 1 },
         OpError::CategoryNameInvalid,
+        OpError::CategoryNameTaken,
         OpError::CategoryRequestWaiting {
             id: CategoryRequestId(3),
         },
@@ -82,6 +84,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::BackupNewer { .. }
             | OpError::DatabaseNewer { .. } => {}
             OpError::CategoryNameInvalid
+            | OpError::CategoryNameTaken
             | OpError::CategoryRequestWaiting { .. }
             | OpError::RequestTooLarge
             | OpError::TimedOut
@@ -103,6 +106,7 @@ fn codes_are_stable() {
             "backup_newer",
             "backups_unreachable",
             "category_name_invalid",
+            "category_name_taken",
             "category_request_waiting",
             "currency_not_usd",
             "database_newer",
@@ -189,6 +193,7 @@ fn a_storage_error_maps_to_its_code() {
         code(StorageError::CategoryRequestWaiting(CategoryRequestId(3))),
         "category_request_waiting"
     );
+    assert_eq!(code(StorageError::CategoryNameTaken), "category_name_taken");
 }
 
 #[test]
@@ -532,6 +537,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("restore", [false, false, false, true]),
     ("edit_categories", [false, false, true, false]),
     ("history", [true, false, true, false]),
+    ("categories_and_rules", [true, true, true, false]),
 ];
 
 /// Runs the operation named `name` as `caller` with a valid request.
@@ -599,6 +605,11 @@ async fn run(
         "history" => history(database, caller, HistoryRequest::default())
             .await
             .map(drop),
+        "categories_and_rules" => {
+            categories_and_rules(database, caller, CategoriesRequest::default())
+                .await
+                .map(drop)
+        }
         _ => panic!("the authorization table has a row for {name} but no call"),
     }
 }

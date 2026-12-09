@@ -2,12 +2,14 @@
 
 mod backup;
 mod categories;
+mod categories_and_rules;
 mod history;
 mod keys;
 mod restore;
 
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
+pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
 pub(crate) use history::{HistoryRequest, history};
 pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
@@ -222,6 +224,9 @@ pub(crate) enum OpError {
     /// The category name is empty or too long once cleaned (ADR-0008 decision 9).
     #[error("a category name is 1 to 40 visible characters on one line")]
     CategoryNameInvalid,
+    /// A category holds the name, ignoring upper and lower case (ADR-0009 decision 6).
+    #[error("a category with this name exists, ignoring upper and lower case")]
+    CategoryNameTaken,
     /// An identical category request is waiting for the owner (ADR-0025 decision 15).
     #[error("an identical category request, {}, is already waiting for the owner", id.0)]
     CategoryRequestWaiting { id: CategoryRequestId },
@@ -288,6 +293,7 @@ impl OpError {
             Self::BackupNewer { .. } => "backup_newer",
             Self::DatabaseNewer { .. } => "database_newer",
             Self::CategoryNameInvalid => "category_name_invalid",
+            Self::CategoryNameTaken => "category_name_taken",
             Self::CategoryRequestWaiting { .. } => "category_request_waiting",
             Self::RequestTooLarge => "request_too_large",
             Self::TimedOut => "timed_out",
@@ -338,6 +344,9 @@ impl OpError {
                 "install the newer engine, or restore the backup made before the upgrade: bagang restore <file>"
             }
             Self::CategoryNameInvalid => "choose a short plain name, such as Coffee",
+            Self::CategoryNameTaken => {
+                "list the categories to find the one that holds the name, or choose another name"
+            }
             Self::CategoryRequestWaiting { .. } => {
                 "wait for the owner to approve or decline the waiting request; sending it again changes nothing"
             }
@@ -362,6 +371,7 @@ impl From<StorageError> for OpError {
             StorageError::UpgradeViolation { .. } => Self::Internal(Box::new(error)),
             StorageError::KeyNameTaken => Self::KeyNameTaken,
             StorageError::KeyNotFound => Self::KeyNotFound,
+            StorageError::CategoryNameTaken => Self::CategoryNameTaken,
             StorageError::CategoryRequestWaiting(id) => Self::CategoryRequestWaiting { id },
         }
     }

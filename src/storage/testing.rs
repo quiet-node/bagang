@@ -103,3 +103,49 @@ pub(crate) fn user_version(path: &Path) -> u32 {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap()
 }
+
+/// Adds the category `name` of `kind`, as an approved request will.
+pub(crate) fn add_category(path: &Path, name: &str, kind: &str) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO categories (name, folded_name, kind) VALUES (?1, ?2, ?3)",
+        rusqlite::params![name, super::categories::fold(name), kind],
+    )
+    .unwrap();
+}
+
+/// Marks the category `from` as merged into `into`, as an approved merge will.
+pub(crate) fn merge_category(path: &Path, from: i64, into: i64) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "UPDATE categories SET merged_into_category_id = ?2 WHERE id = ?1",
+        rusqlite::params![from, into],
+    )
+    .unwrap();
+}
+
+/// Every category's identifier, name, and kind, merged ones included, in the order made.
+pub(crate) fn categories(path: &Path) -> Vec<(i64, String, String)> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT id, name, kind FROM categories ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Every category's name, folded name, and the category it was merged into, in the order made.
+pub(crate) fn folded_names(path: &Path) -> Vec<(String, String, Option<i64>)> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT name, folded_name, merged_into_category_id FROM categories ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}

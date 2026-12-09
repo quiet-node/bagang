@@ -47,6 +47,10 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Durati
             post(edit_categories).fallback(unknown),
         )
         .route("/op/history", post(history).fallback(unknown))
+        .route(
+            "/op/categories_and_rules",
+            post(categories_and_rules).fallback(unknown),
+        )
         .route_layer(middleware::from_fn(same_version))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(engine)
@@ -84,6 +88,17 @@ async fn history(
 ) -> Response {
     run(engine, body, move |database, request| async move {
         ops::history(&database, caller, request).await
+    })
+    .await
+}
+
+async fn categories_and_rules(
+    State(engine): State<Engine>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    run(engine, body, move |database, request| async move {
+        ops::categories_and_rules(&database, caller, request).await
     })
     .await
 }

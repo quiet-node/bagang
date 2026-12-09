@@ -216,3 +216,16 @@ proptest::proptest! {
         proptest::prop_assert_eq!(testing::batches(&path).len(), held.len() + 1);
     }
 }
+
+#[test]
+fn a_create_request_for_a_name_a_category_holds_is_refused_ignoring_case() {
+    let (_dir, path, database, key) = database();
+    for mode in [Mode::Save, Mode::Preview] {
+        assert!(matches!(
+            request(&database, key, "PAYCHECK", CategoryKind::Income, mode),
+            Err(StorageError::CategoryNameTaken)
+        ));
+    }
+    drop(database);
+    assert!(testing::category_requests(&path).is_empty());
+}

@@ -149,6 +149,42 @@ fn each_key_kind_runs_only_what_its_row_allows() {
             .success()
     );
     assert!(agent(&e.folders, &e.full, &["history"]).status.success());
+    for key in [&e.read_only, &e.sorter, &e.full] {
+        let listed = agent(&e.folders, key, &["category", "list"]);
+        assert!(listed.status.success(), "{listed:?}");
+    }
+}
+
+#[test]
+fn any_key_lists_the_categories_with_their_kinds_a_page_at_a_time() {
+    let e = engine();
+    let listed = agent(&e.folders, &e.sorter, &["category", "list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let listed = printed(&listed);
+    assert_eq!(listed["ok"], true);
+    assert_eq!(listed["data"]["total"], 22);
+    assert_eq!(listed["data"]["cursor"], Value::Null);
+    let first = &listed["data"]["categories"][0];
+    assert_eq!(first["id"], 1);
+    assert_eq!(first["name"], "Groceries");
+    assert_eq!(first["kind"], "spending");
+    let from = agent(
+        &e.folders,
+        &e.sorter,
+        &["category", "list", "--cursor", "22"],
+    );
+    let from = printed(&from);
+    assert_eq!(from["data"]["categories"].as_array().unwrap().len(), 1);
+    assert_eq!(from["data"]["total"], 22);
+}
+
+#[test]
+fn a_request_to_create_a_category_whose_name_exists_is_refused_ignoring_case() {
+    let e = engine();
+    let create = ["category", "create", "gROCERIES", "--kind", "spending"];
+    refused(&agent(&e.folders, &e.full, &create), "category_name_taken");
+    let history = printed(&agent(&e.folders, &e.full, &["history"]));
+    assert_eq!(history["data"]["total"], 3, "only the three keys' creation");
 }
 
 #[test]
@@ -276,8 +312,15 @@ fn the_log_holds_reads_and_refusals_and_never_a_key_or_a_category_name() {
         "category_request_waiting",
     );
     refused(&agent(&e.folders, &e.read_only, &create), "not_allowed");
+    let taken = ["category", "create", "gROCERIES", "--kind", "spending"];
+    refused(&agent(&e.folders, &e.full, &taken), "category_name_taken");
     assert!(
         agent(&e.folders, &e.read_only, &["history"])
+            .status
+            .success()
+    );
+    assert!(
+        agent(&e.folders, &e.sorter, &["category", "list"])
             .status
             .success()
     );
@@ -310,11 +353,28 @@ fn the_log_holds_reads_and_refusals_and_never_a_key_or_a_category_name() {
         1,
         "{log}"
     );
+    assert_eq!(
+        lines(&["refused", "agent=claude", "category_name_taken"]),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        lines(&[
+            "read",
+            "agent=sorter",
+            "op=\"categories_and_rules\"",
+            "count=22"
+        ]),
+        1,
+        "{log}"
+    );
     for secret in [
         full.as_str(),
         read_only.as_str(),
         sorter.as_str(),
         "Zebracafe",
+        "gROCERIES",
+        "Groceries",
     ] {
         assert!(!log.contains(secret), "the log holds {secret}: {log}");
     }
