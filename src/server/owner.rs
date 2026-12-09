@@ -29,6 +29,7 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/list_accounts", post(list_accounts))
         .route("/owner/create_account", post(create_account))
         .route("/owner/close_account", post(close_account))
+        .route("/owner/import_ofx", post(import_ofx))
         // Every command above is refused while the database is newer than this engine; the two below still run (ADR-0017 decision 10).
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&database),
@@ -150,6 +151,16 @@ async fn close_account(State(database): State<Arc<Database>>, body: Bytes) -> Re
     let result = match request(&body) {
         Ok(request) => {
             ops::close_account(&database, Caller::Owner, request, jiff::Timestamp::now()).await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn import_ofx(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::import_ofx(&database, Caller::Owner, request, jiff::Timestamp::now()).await
         }
         Err(error) => Err(error),
     };

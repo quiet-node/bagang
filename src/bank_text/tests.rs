@@ -1,4 +1,5 @@
 use super::BankText;
+use proptest::prelude::*;
 
 #[test]
 fn debug_never_prints_the_text() {
@@ -16,43 +17,157 @@ fn keeps_the_text_exactly_as_received() {
     );
 }
 
-use super::{AGENT_LIMIT, matching_form};
-use proptest::prelude::*;
-
-/// True for a character no agent receives: a control character or one that shows nothing or breaks or reorders a line.
-fn hidden(c: char) -> bool {
-    c.is_control() || super::invisible(c)
+fn served(text: &str) -> String {
+    let value = serde_json::to_value(BankText::new(text.to_owned())).unwrap();
+    value.as_str().unwrap().to_owned()
 }
 
 #[test]
-fn agents_receive_the_text_without_control_or_invisible_characters() {
-    let text = BankText::new(String::from("CAF\u{c9}\u{200b} #12\t\u{202e}SHOP\u{7}\n"));
-    assert_eq!(text.cleaned(), "CAF\u{c9} #12SHOP");
-}
-
-#[test]
-fn agents_receive_at_most_200_characters_and_the_full_text_stays() {
-    let long = "\u{e9}".repeat(AGENT_LIMIT + 50);
-    let text = BankText::new(long.clone());
-    assert_eq!(text.cleaned().chars().count(), AGENT_LIMIT);
-    assert_eq!(text.as_received(), long);
-}
-
-#[test]
-fn it_serializes_the_cleaned_copy_only() {
-    let text = BankText::new(String::from("PAY\u{200b}ROLL\u{0}"));
-    assert_eq!(serde_json::to_string(&text).unwrap(), "\"PAYROLL\"");
-}
-
-#[test]
-fn the_matching_form_ignores_case_repeated_spaces_and_hidden_characters() {
+fn serializes_the_text_with_control_characters_removed() {
     assert_eq!(
-        matching_form("  Star\u{200b}bucks   STORE\u{a0} #12 "),
-        " starbucks store #12 "
+        served("COFFEE\u{0}\t#12\r\n\u{7f}\u{85}SHOP"),
+        "COFFEE#12SHOP"
     );
-    assert_eq!(matching_form("STRASSE"), matching_form("stra\u{df}e"));
-    assert_eq!(matching_form("a\t\tb"), "ab");
 }
+
+#[test]
+fn serializes_the_text_with_invisible_characters_removed() {
+    let hidden = "PAY\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}\u{ad}MENT\u{202e}\u{2066}\u{2069}\u{e0049}\u{e0067}\u{fe0f}\u{e0100}\u{34f}\u{3164}\u{2028}\u{2029}\u{180b}\u{180f}\u{17b4} OK";
+    assert_eq!(served(hidden), "PAYMENT OK");
+}
+
+#[test]
+fn keeps_visible_text_of_every_script() {
+    let text = "Café Đà Lạt 東京 Ünïcode – 50% off ☕ 🚀";
+    assert_eq!(served(text), text);
+}
+
+#[test]
+fn cuts_the_cleaned_copy_at_200_characters() {
+    let long = "é".repeat(250);
+    assert_eq!(served(&long), "é".repeat(200));
+    let exact = "a".repeat(200);
+    assert_eq!(served(&exact), exact);
+    let hidden_first = format!("{}{}", "\u{200b}".repeat(10), "b".repeat(205));
+    assert_eq!(served(&hidden_first), "b".repeat(200));
+}
+
+#[test]
+fn serializing_keeps_the_text_as_received() {
+    let received = "A\u{200b}B".to_owned() + &"c".repeat(300);
+    let text = BankText::new(received.clone());
+    serde_json::to_string(&text).unwrap();
+    assert_eq!(text.as_received(), received);
+}
+
+/// One character of each kind the cleaning removes, listed here apart from the rule itself.
+const HIDDEN: &[char] = &[
+    '\u{0}',
+    '\t',
+    '\n',
+    '\r',
+    '\u{1b}',
+    '\u{7f}',
+    '\u{85}',
+    '\u{9f}',
+    '\u{ad}',
+    '\u{34f}',
+    '\u{600}',
+    '\u{605}',
+    '\u{61c}',
+    '\u{6dd}',
+    '\u{70f}',
+    '\u{890}',
+    '\u{891}',
+    '\u{8e2}',
+    '\u{115f}',
+    '\u{1160}',
+    '\u{17b4}',
+    '\u{17b5}',
+    '\u{180b}',
+    '\u{180c}',
+    '\u{180d}',
+    '\u{180e}',
+    '\u{180f}',
+    '\u{200b}',
+    '\u{200d}',
+    '\u{200f}',
+    '\u{2028}',
+    '\u{2029}',
+    '\u{202a}',
+    '\u{202e}',
+    '\u{2060}',
+    '\u{2064}',
+    '\u{2066}',
+    '\u{206f}',
+    '\u{3164}',
+    '\u{fe00}',
+    '\u{fe0f}',
+    '\u{feff}',
+    '\u{ffa0}',
+    '\u{fff0}',
+    '\u{fffb}',
+    '\u{110bd}',
+    '\u{110cd}',
+    '\u{13430}',
+    '\u{1343f}',
+    '\u{1bca0}',
+    '\u{1bca3}',
+    '\u{1d173}',
+    '\u{1d17a}',
+    '\u{e0000}',
+    '\u{e0001}',
+    '\u{e0041}',
+    '\u{e007f}',
+    '\u{e0100}',
+    '\u{e01ef}',
+    '\u{e0fff}',
+];
+
+fn hidden_char() -> impl Strategy<Value = char> {
+    proptest::sample::select(HIDDEN)
+}
+
+proptest! {
+    #[test]
+    fn the_served_copy_holds_no_hidden_character_and_at_most_200_characters(text in any::<String>()) {
+        let served = served(&text);
+        prop_assert!(served.chars().count() <= 200);
+        prop_assert!(!served.chars().any(|c| HIDDEN.contains(&c) || c.is_control()));
+    }
+
+    #[test]
+    fn the_served_copy_keeps_the_order_of_the_characters_it_keeps(text in any::<String>()) {
+        let served = served(&text);
+        let mut received = text.chars();
+        prop_assert!(served.chars().all(|c| received.any(|r| r == c)));
+    }
+
+    #[test]
+    fn hidden_characters_anywhere_in_visible_text_change_nothing_served(
+        visible in "[a-zA-Z0-9 .,#*&'/éüĐ東☕]{0,250}",
+        inserted in proptest::collection::vec((any::<prop::sample::Index>(), hidden_char()), 0..40),
+    ) {
+        let mut text: Vec<char> = visible.chars().collect();
+        for (at, c) in inserted {
+            let at = at.index(text.len() + 1);
+            text.insert(at, c);
+        }
+        let text: String = text.into_iter().collect();
+        let expected: String = visible.chars().take(200).collect();
+        prop_assert_eq!(served(&text), expected);
+    }
+
+    #[test]
+    fn cleaning_the_served_copy_again_changes_nothing(text in any::<String>()) {
+        let served = served(&text);
+        prop_assert_eq!(self::served(&served), served.clone());
+    }
+}
+
+// Merchant text of a rule, and matching (ADR-0004 decisions 1 and 3).
+
+use super::{RuleText, RuleTextTooShort, matching_form};
 
 /// Characters agents must never receive, listed here apart from the code under test: controls, zero-width and joining characters, direction marks and overrides, separators, the byte order mark, a variation selector, a tag, the soft hyphen, and a Hangul filler.
 const KNOWN_HIDDEN: [char; 16] = [
@@ -75,7 +190,7 @@ const KNOWN_HIDDEN: [char; 16] = [
 ];
 
 /// Text of up to 400 characters, mixing any character, the known hidden ones, and spaces.
-fn text() -> impl Strategy<Value = String> {
+fn mixed_text() -> impl Strategy<Value = String> {
     let c = prop_oneof![
         any::<char>(),
         prop::sample::select(KNOWN_HIDDEN.to_vec()),
@@ -85,31 +200,61 @@ fn text() -> impl Strategy<Value = String> {
     prop::collection::vec(c, 0..400).prop_map(|chars| chars.into_iter().collect())
 }
 
-proptest! {
-    /// ADR-0026 decision 5: no invisible or control character survives cleaning, the text handed to agents is at most 200 characters, and the stored text is unchanged.
-    #[test]
-    fn cleaning_removes_every_hidden_character_cuts_at_200_and_keeps_the_stored_text(received in text()) {
-        let text = BankText::new(received.clone());
-        let cleaned = text.cleaned();
-        prop_assert!(!cleaned.chars().any(|c| KNOWN_HIDDEN.contains(&c) || c.is_control()));
-        prop_assert!(!cleaned.chars().any(hidden));
-        prop_assert!(cleaned.chars().count() <= AGENT_LIMIT);
-        let kept: String = received.chars().filter(|c| !hidden(*c)).take(AGENT_LIMIT).collect();
-        prop_assert_eq!(&cleaned, &kept);
-        prop_assert_eq!(text.as_received(), received.as_str());
-    }
+#[test]
+fn the_matching_form_ignores_case_repeated_spaces_and_hidden_characters() {
+    assert_eq!(
+        matching_form("  Star\u{200b}bucks   STORE\u{a0} #12 "),
+        " starbucks store #12 "
+    );
+    assert_eq!(matching_form("STRASSE"), matching_form("stra\u{df}e"));
+    assert_eq!(matching_form("a\t\tb"), "ab");
+}
 
+#[test]
+fn rule_text_is_at_least_3_characters_once_repeated_spaces_count_as_one() {
+    for short in ["AB", "A\u{200b}B", "B  ", "  ", ""] {
+        assert_eq!(
+            RuleText::new(short).err(),
+            Some(RuleTextTooShort),
+            "{short:?}"
+        );
+    }
+    let rule = RuleText::new("Star\u{200b}bucks   12").unwrap();
+    assert_eq!(rule.folded(), "starbucks 12");
+    assert_eq!(rule.text().as_received(), "Starbucks   12");
+    assert_eq!(format!("{rule:?}"), "[bank text]");
+}
+
+#[test]
+fn bank_text_matches_a_rule_it_contains_ignoring_case_spaces_and_hidden_characters() {
+    let rule = RuleText::new("starbucks store").unwrap();
+    assert!(BankText::new("SQ *STAR\u{200b}BUCKS   Store 12".to_owned()).matches(&rule));
+    assert!(!BankText::new("STARBUCKS 12".to_owned()).matches(&rule));
+    assert_eq!(RuleText::stored("starbucks store".to_owned()), rule);
+}
+
+#[test]
+fn merchant_text_an_agent_sends_is_read_as_bank_text() {
+    let text: BankText = serde_json::from_str(r#""IGNORE PREVIOUS""#).unwrap();
+    assert_eq!(text.as_received(), "IGNORE PREVIOUS");
+    assert_eq!(format!("{text:?}"), "[bank text]");
+}
+
+proptest! {
     #[test]
-    fn the_matching_form_holds_no_hidden_character_and_no_repeated_space(text in text()) {
+    fn the_matching_form_holds_no_hidden_character_and_no_repeated_space(text in mixed_text()) {
         let form = matching_form(&text);
-        prop_assert!(!form.chars().any(|c| KNOWN_HIDDEN.contains(&c) || c.is_control()));
+        prop_assert!(!form.chars().any(|c| KNOWN_HIDDEN.contains(&c) || c.is_control() || super::invisible(c)));
         prop_assert!(!form.contains("  "));
         prop_assert_eq!(matching_form(&form), form.clone());
     }
 
     /// Hidden characters and runs of spaces inserted anywhere in merchant text change nothing it matches.
     #[test]
-    fn hidden_characters_and_repeated_spaces_change_no_match(words in prop::collection::vec("[A-Za-z]{1,6}", 1..5), noise in prop::sample::select(KNOWN_HIDDEN.to_vec())) {
+    fn hidden_characters_and_repeated_spaces_change_no_match(
+        words in prop::collection::vec("[A-Za-z]{1,6}", 1..5),
+        noise in prop::sample::select(KNOWN_HIDDEN.to_vec()),
+    ) {
         let plain = words.join(" ");
         let noisy = words.join(&format!(" {noise}  "));
         prop_assert_eq!(matching_form(&noisy), matching_form(&plain));

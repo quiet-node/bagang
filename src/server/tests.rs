@@ -144,6 +144,19 @@ async fn each_code_has_its_status() {
     let cases = [
         (OpError::KeyNameTaken, StatusCode::CONFLICT),
         (OpError::CategoryNameTaken, StatusCode::CONFLICT),
+        (OpError::AccountClosed, StatusCode::CONFLICT),
+        (
+            OpError::FileUnreadable {
+                file: "/tmp/march.ofx".into(),
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            OpError::FileRefused {
+                reason: "the file is not an OFX or QFX file".to_owned(),
+            },
+            StatusCode::BAD_REQUEST,
+        ),
         (OpError::KeyNotFound, StatusCode::NOT_FOUND),
         (OpError::UnknownOperation, StatusCode::NOT_FOUND),
         (OpError::HostRefused, StatusCode::FORBIDDEN),
