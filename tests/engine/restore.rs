@@ -75,12 +75,12 @@ fn a_newer_database_serves_only_status_and_restore_until_a_backup_is_restored() 
     assert_eq!(server.stop().code(), Some(0));
     let path = folders.data.join("bagang.db");
     let mut bytes = fs::read(&path).unwrap();
-    bytes[USER_VERSION_OFFSET..USER_VERSION_OFFSET + 4].copy_from_slice(&2_u32.to_be_bytes());
+    bytes[USER_VERSION_OFFSET..USER_VERSION_OFFSET + 4].copy_from_slice(&99_u32.to_be_bytes());
     fs::write(&path, &bytes).unwrap();
 
     let server = Server::start(&folders);
     let reported = status(&folders);
-    assert_eq!(reported["database_newer"]["found"], 2, "{reported}");
+    assert_eq!(reported["database_newer"]["found"], 99, "{reported}");
     for args in [
         &["key", "list"][..],
         &["key", "create", "another", "--kind", "full"],

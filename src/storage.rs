@@ -112,6 +112,8 @@ pub(crate) struct Database {
     maintenance: tokio::sync::Mutex<()>,
     /// Set while the database is newer than this engine knows and no connection is open.
     newer: std::sync::Mutex<Option<NewerDatabase>>,
+    /// The upgrade steps this engine knows: every step, except in a test that plays an older engine.
+    steps: &'static [upgrade::Step],
 }
 
 /// Read access on a read-only connection.
@@ -121,12 +123,16 @@ pub(crate) struct Reader<'c> {
 
 /// Reads the schema version of the database at `path` on a read-only connection, without writing to it. A missing file is version 0.
 pub(crate) fn inspect(path: &Path) -> Result<Schema, StorageError> {
+    inspect_against(path, SCHEMA_VERSION)
+}
+
+/// Reads the schema version of the database at `path`, as an engine that knows up to version `known` sees it.
+fn inspect_against(path: &Path, known: u32) -> Result<Schema, StorageError> {
     let found = if path.exists() {
         upgrade::user_version(&connection::open(path, Role::Reader)?)?
     } else {
         0
     };
-    let known = SCHEMA_VERSION;
     Ok(match found.cmp(&known) {
         std::cmp::Ordering::Equal => Schema::Current,
         std::cmp::Ordering::Less => Schema::Behind { found, known },
@@ -138,10 +144,15 @@ pub(crate) fn inspect(path: &Path) -> Result<Schema, StorageError> {
 ///
 /// A database newer than this engine knows is reported as [`Opened::Newer`] after a read-only look, before any connection opens it for writing. Otherwise every pending upgrade step runs, the write connection runs `PRAGMA optimize=0x10002`, and the read connections open.
 pub(crate) fn open(path: &Path) -> Result<Opened, StorageError> {
-    if let Schema::Newer(newer) = inspect(path)? {
+    open_with(path, upgrade::STEPS)
+}
+
+/// Opens the database at `path` as an engine that knows the upgrade steps `steps`.
+fn open_with(path: &Path, steps: &'static [upgrade::Step]) -> Result<Opened, StorageError> {
+    if let Schema::Newer(newer) = inspect_against(path, upgrade::newest(steps))? {
         return Ok(Opened::Newer(newer));
     }
-    let (writer, readers) = match connect(path)? {
+    let (writer, readers) = match connect(path, steps)? {
         Ok(connections) => connections,
         Err(newer) => return Ok(Opened::Newer(newer)),
     };
@@ -151,15 +162,17 @@ pub(crate) fn open(path: &Path) -> Result<Opened, StorageError> {
         path: path.to_path_buf(),
         maintenance: tokio::sync::Mutex::new(()),
         newer: std::sync::Mutex::new(None),
+        steps,
     }))
 }
 
-/// Opens the write connection, runs every pending upgrade step and `PRAGMA optimize=0x10002` on it, then opens the read connections. A database found newer inside the upgrade's transaction is left as it was.
+/// Opens the write connection, runs every pending step of `steps` and `PRAGMA optimize=0x10002` on it, then opens the read connections. A database found newer inside the upgrade's transaction is left as it was.
 fn connect(
     path: &Path,
+    steps: &[upgrade::Step],
 ) -> Result<Result<(Connection, Vec<Connection>), NewerDatabase>, StorageError> {
     let mut writer = connection::open(path, Role::Writer)?;
-    if let upgrade::Outcome::Newer(newer) = upgrade::run(&mut writer, upgrade::STEPS)? {
+    if let upgrade::Outcome::Newer(newer) = upgrade::run(&mut writer, steps)? {
         return Ok(Err(newer));
     }
     writer.pragma_update(None, "optimize", 0x10002)?;
