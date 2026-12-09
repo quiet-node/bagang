@@ -1,5 +1,6 @@
 //! Accounts (ADR-0024 decisions 12 and 13, ADR-0023 decision 1): the owner commands that list accounts, create an account with no provider, and close an account.
 
+use super::categories::invisible;
 use super::{Caller, OpError, PAGE, gone, owner_only};
 use crate::storage::{
     Account, AccountId, Actor, Database, Mode, NewBatch, Operation, StorageError,
@@ -71,7 +72,7 @@ pub(crate) async fn list_accounts(
     })
 }
 
-/// Creates an open account with no provider in one owner batch. It cannot be undone; an account created by mistake is closed (ADR-0024 decision 13). The name, without the spaces around it, is 1 to 40 characters with no control character. An owner command.
+/// Creates an open account with no provider in one owner batch. It cannot be undone; an account created by mistake is closed (ADR-0024 decision 13). The name, without the spaces around it, is 1 to 40 characters with no control or invisible character, so it shows on one line as written. An owner command.
 pub(crate) async fn create_account(
     database: &Database,
     caller: Caller,
@@ -80,7 +81,9 @@ pub(crate) async fn create_account(
 ) -> Result<Account, OpError> {
     owner_only(&caller)?;
     let name = request.name.trim().to_owned();
-    if !(1..=NAME_LIMIT).contains(&name.chars().count()) || name.chars().any(char::is_control) {
+    if !(1..=NAME_LIMIT).contains(&name.chars().count())
+        || name.chars().any(|c| c.is_control() || invisible(c))
+    {
         return Err(OpError::AccountNameInvalid);
     }
     let batch = NewBatch {
@@ -104,7 +107,7 @@ pub(crate) async fn create_account(
     })
 }
 
-/// Closes an account in one owner batch. It keeps its history, and its transactions stay counted (ADR-0024 decision 13). Closing a closed account changes nothing and writes no batch. An owner command.
+/// Closes an account in one owner batch. It keeps its history, and its transactions stay counted (ADR-0024 decision 13). Closing a closed account changes nothing and writes no batch. An account whose bank connection exists is refused: removing the connection closes it. An owner command.
 pub(crate) async fn close_account(
     database: &Database,
     caller: Caller,

@@ -1,6 +1,10 @@
 use super::{Account, AccountId};
+use crate::bank_text::BankText;
+use crate::money::Cents;
+use crate::plaid::{Changes, History, Skipped, Transaction};
 use crate::storage::connection::{self, Role};
 use crate::storage::journal::{Actor, Mode, NewBatch, Operation, write_batch};
+use crate::storage::testing::{account_closed, add_account, add_connection, transactions};
 use crate::storage::upgrade::{self, STEPS};
 use crate::storage::{DATABASE_FILE, Opened, StorageError, open};
 use proptest::prelude::*;
@@ -151,6 +155,91 @@ fn closing_an_unknown_account_is_refused_and_writes_no_batch() {
         Err(StorageError::AccountNotFound)
     ));
     assert_eq!(count(&conn, "SELECT count(*) FROM batches"), 0);
+}
+
+/// Marks the connection `id` removed and leaves its accounts open, as a restore of a database made before the removal can leave them.
+fn remove_connection_only(path: &std::path::Path, id: i64) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "UPDATE provider_connections SET removed_at = ?1 WHERE id = ?2",
+        rusqlite::params![NOW, id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_account_whose_connection_exists_cannot_be_closed() {
+    let (dir, mut conn) = writer();
+    let path = dir.path().join("test.db");
+    let connection = add_connection(&path, "item-1", "sentinel-access-token");
+    let account = add_account(&path, connection, "account-checking-1");
+    let batches = count(&conn, "SELECT count(*) FROM batches");
+    assert!(matches!(
+        close(&mut conn, account),
+        Err(StorageError::AccountConnected)
+    ));
+    assert_eq!(count(&conn, "SELECT count(*) FROM batches"), batches);
+    assert!(!account_closed(&path, account));
+}
+
+#[test]
+fn an_account_whose_connection_was_removed_can_be_closed() {
+    let (dir, mut conn) = writer();
+    let path = dir.path().join("test.db");
+    let connection = add_connection(&path, "item-1", "sentinel-access-token");
+    let account = add_account(&path, connection, "account-checking-1");
+    remove_connection_only(&path, connection.0);
+    assert!(close(&mut conn, account).unwrap());
+    assert!(account_closed(&path, account));
+}
+
+#[test]
+fn an_account_the_owner_closed_keeps_its_transactions_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let connection = add_connection(&path, "item-1", "sentinel-access-token");
+    let account = add_account(&path, connection, "account-checking-1");
+    let changes = Changes {
+        added: vec![Transaction {
+            transaction_id: "t-1".to_owned(),
+            account_id: "account-checking-1".to_owned(),
+            amount: Cents::new(500),
+            date: "2026-12-01".parse().unwrap(),
+            authorized_date: None,
+            description: BankText::new("Coffee".to_owned()),
+            pending: false,
+            pending_transaction_id: None,
+        }],
+        modified: vec![],
+        removed: vec![],
+        skipped: Skipped::default(),
+        cursor: "c1".to_owned(),
+        history: History::Complete,
+    };
+    let now = jiff::Timestamp::from_millisecond(NOW).unwrap();
+    database
+        .apply_changes(connection, String::new(), changes, now)
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    remove_connection_only(&path, connection.0);
+    database
+        .write(batch(Operation::CloseAccount), Mode::Save, move |journal| {
+            journal.close_account(account)
+        })
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(account_closed(&path, account));
+    let held = transactions(&path);
+    assert_eq!(held.len(), 1);
+    assert!(
+        held[0].counted,
+        "a closed account's transactions stay counted"
+    );
 }
 
 #[test]

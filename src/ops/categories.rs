@@ -111,7 +111,7 @@ fn clean_name(name: &str) -> Result<String, OpError> {
 }
 
 /// Characters that show nothing, or that break or reorder a line: format characters such as zero-width spaces, joiners, and direction marks; line and paragraph separators; variation selectors; fillers; and tags.
-fn invisible(c: char) -> bool {
+pub(super) fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'

@@ -58,6 +58,7 @@ fn every_error() -> Vec<OpError> {
         OpError::TimedOut,
         OpError::AccountNameInvalid,
         OpError::AccountNotFound,
+        OpError::AccountConnected,
         OpError::CurrencyNotUsd,
         OpError::UnreadableRows {
             rows: vec![UnreadableRow {
@@ -93,7 +94,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::TimedOut
             | OpError::CurrencyNotUsd
             | OpError::UnreadableRows { .. } => {}
-            OpError::AccountNameInvalid | OpError::AccountNotFound => {}
+            OpError::AccountNameInvalid | OpError::AccountNotFound | OpError::AccountConnected => {}
         }
     }
     all
@@ -106,6 +107,7 @@ fn codes_are_stable() {
     assert_eq!(
         codes,
         [
+            "account_connected",
             "account_name_invalid",
             "account_not_found",
             "backup_invalid",

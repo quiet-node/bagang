@@ -3,7 +3,7 @@ use super::{
     close_account, create_account, list_accounts,
 };
 use crate::ops::{Agent, Caller, CreateKeyRequest, HistoryRequest, OpError, create_key, history};
-use crate::storage::testing::{StoredBatch, batches};
+use crate::storage::testing::{StoredBatch, add_account, add_connection, batches};
 use crate::storage::{self, Account, AccountId, DATABASE_FILE, Database, KeyKind, Opened, Record};
 use serde_json::json;
 use std::path::PathBuf;
@@ -95,6 +95,9 @@ async fn an_account_name_is_1_to_40_characters_with_no_control_character() {
         "a".repeat(41),
         "Checking\nSavings".to_owned(),
         "Checking\u{7}".to_owned(),
+        "Checking\u{2028}Savings".to_owned(),
+        "Check\u{200B}ing".to_owned(),
+        "\u{202E}gnikcehC".to_owned(),
     ] {
         assert!(
             matches!(
@@ -153,6 +156,23 @@ async fn closing_an_unknown_account_is_refused() {
         Err(OpError::AccountNotFound)
     ));
     assert!(batches(&fixture.path).is_empty());
+}
+
+#[tokio::test]
+async fn an_account_of_a_bank_connection_that_exists_is_not_closed() {
+    let fixture = fixture();
+    let connection = add_connection(&fixture.path, "item-1", "sentinel-access-token");
+    let account = add_account(&fixture.path, connection, "account-checking-1");
+    assert!(matches!(
+        close(&fixture, account).await,
+        Err(OpError::AccountConnected)
+    ));
+    assert!(
+        batches(&fixture.path)
+            .iter()
+            .all(|batch| batch.operation != "close_account")
+    );
+    assert!(!list(&fixture, None).await.accounts[0].closed);
 }
 
 #[tokio::test]
