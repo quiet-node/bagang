@@ -221,7 +221,7 @@ fn an_account_the_owner_closed_keeps_its_transactions_counted() {
     };
     let now = jiff::Timestamp::from_millisecond(NOW).unwrap();
     database
-        .apply_changes(connection, String::new(), changes, now)
+        .apply_changes(connection, "item-1".to_owned(), String::new(), changes, now)
         .blocking_recv()
         .unwrap()
         .unwrap();

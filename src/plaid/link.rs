@@ -145,7 +145,6 @@ struct ExchangeResponse {
 
 impl PlaidClient {
     /// Creates a sign-in session on Plaid's hosted page.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
     pub(crate) async fn create_session(
         &self,
         kind: SessionKind<'_>,

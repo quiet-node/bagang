@@ -154,11 +154,35 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Request {
 impl Fake {
     pub(crate) fn client(&self) -> PlaidClient {
         PlaidClient::at(
+            Environment::Sandbox,
             self.base.clone(),
             Secret::new(CLIENT_ID.to_owned()),
             Secret::new(SECRET.to_owned()),
         )
         .unwrap()
+    }
+
+    /// A client of `keys` that calls this stand-in.
+    pub(crate) fn client_for(&self, keys: &crate::key_file::PlaidKeys) -> PlaidClient {
+        PlaidClient::at(
+            keys.environment,
+            self.base.clone(),
+            keys.client_id.clone(),
+            keys.secret.clone(),
+        )
+        .unwrap()
+    }
+
+    /// A stand-in on a port nothing listens on, so every call fails to connect.
+    pub(crate) async fn unreachable() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        Self {
+            base,
+            received: Arc::new(Mutex::new(Vec::new())),
+            task: tokio::spawn(async {}),
+        }
     }
 
     /// The requests received so far. Every request a finished call made is here, because the stand-in records a request before it answers.
@@ -187,6 +211,39 @@ pub(crate) fn assert_no_secret(printed: &str) {
     for secret in [CLIENT_ID, SECRET, ACCESS_TOKEN, "sentinel"] {
         assert!(!printed.contains(secret), "{secret} printed in: {printed}");
     }
+}
+
+#[test]
+fn an_environment_is_named_as_the_key_file_and_the_database_hold_it() {
+    for (environment, name) in [
+        (Environment::Sandbox, "sandbox"),
+        (Environment::Production, "production"),
+    ] {
+        assert_eq!(environment.as_str(), name);
+        assert_eq!(Environment::parse(name), Some(environment));
+        assert_eq!(serde_json::to_value(environment).unwrap(), name);
+    }
+    assert_eq!(Environment::parse("development"), None);
+}
+
+#[tokio::test]
+async fn the_bank_holds_the_client_stored_last() {
+    let bank = super::Bank::default();
+    assert!(bank.client().is_none());
+    let _turn = bank.turn().await;
+    bank.replace(
+        PlaidClient::new(
+            Environment::Production,
+            Secret::new(CLIENT_ID.to_owned()),
+            Secret::new(SECRET.to_owned()),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        bank.client().unwrap().environment(),
+        Environment::Production
+    );
+    assert_no_secret(&format!("{bank:?}"));
 }
 
 #[test]
@@ -330,6 +387,7 @@ async fn a_host_that_cannot_be_reached_is_a_transport_error() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     let client = PlaidClient::at(
+        Environment::Sandbox,
         base,
         Secret::new(CLIENT_ID.to_owned()),
         Secret::new(SECRET.to_owned()),

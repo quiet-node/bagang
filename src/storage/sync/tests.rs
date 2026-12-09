@@ -112,8 +112,25 @@ impl Setup {
         changes: Changes,
         minute: i64,
     ) -> Result<Applied, crate::storage::StorageError> {
+        self.apply_as("item-1", from, changes, minute)
+    }
+
+    /// Applies `changes` as fetched for the provider's connection `item` from the bookmark `from`.
+    fn apply_as(
+        &self,
+        item: &str,
+        from: &str,
+        changes: Changes,
+        minute: i64,
+    ) -> Result<Applied, crate::storage::StorageError> {
         self.database
-            .apply_changes(self.connection, from.to_owned(), changes, now(minute))
+            .apply_changes(
+                self.connection,
+                item.to_owned(),
+                from.to_owned(),
+                changes,
+                now(minute),
+            )
             .blocking_recv()
             .unwrap()
     }
@@ -686,6 +703,26 @@ fn an_update_fetched_from_a_bookmark_no_longer_stored_saves_nothing() {
     assert!(stale.is_err());
     assert_eq!(transactions(path(&setup)).len(), 1);
     assert_eq!(connection(path(&setup), setup.connection).cursor, "c1");
+}
+
+#[test]
+fn an_update_fetched_for_another_provider_connection_under_the_same_identifier_saves_nothing() {
+    let setup = setup();
+    // As after a restore that put another provider connection, with an empty bookmark, under the identifier the fetch began for.
+    let other = setup.apply_as(
+        "item-2",
+        "",
+        update(
+            vec![posted("t-1", 100, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    assert!(other.is_err());
+    assert!(transactions(path(&setup)).is_empty());
+    assert_eq!(connection(path(&setup), setup.connection).cursor, "");
 }
 
 #[test]
