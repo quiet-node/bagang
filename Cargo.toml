@@ -10,7 +10,6 @@ publish = false
 anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-csv = { version = "1.4.0", default-features = false }
 getrandom = { version = "0.4.4", default-features = false }
 jiff = { version = "1.1.0", default-features = false, features = ["serde", "std"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }

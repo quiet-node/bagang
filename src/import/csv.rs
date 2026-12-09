@@ -89,8 +89,8 @@ pub(crate) struct Unreadable {
 pub(crate) enum Problem {
     /// The file has no header line.
     NoHeader,
-    /// The reader could not split the row into fields.
-    NotCsv,
+    /// A quote is where RFC 4180 allows none, or a quoted field is never closed.
+    Quoting,
     /// The header has no column with a name the command states.
     ColumnMissing,
     /// The header has more than one column with a name the command states.
@@ -116,7 +116,7 @@ impl Problem {
     pub(crate) fn reason(&self) -> &'static str {
         match self {
             Self::NoHeader => "the file has no header line",
-            Self::NotCsv => "the row cannot be split into fields",
+            Self::Quoting => "a quote is where CSV allows none, or a quoted field is never closed",
             Self::ColumnMissing => "the header has no column with a name the command states",
             Self::ColumnRepeated => "the header names a column the command states more than once",
             Self::FieldCount => "the row has a different number of fields from the header",
@@ -141,44 +141,34 @@ impl Problem {
 
 /// Reads a CSV file by its stated layout. Either every row is read, or the file is refused.
 ///
-/// The currency is checked first. The first line that is not blank is the header, and each stated column is found by its exact name there. Every other line that is not blank is a row with as many fields as the header. Fields follow RFC 4180 quoting, and a UTF-8 byte order mark before the header is skipped.
+/// The currency is checked first. The first line that is not blank is the header, and each stated column is found by its exact name there. Every other line that is not blank starts a row with as many fields as the header. Quoting follows RFC 4180, and a quote anywhere else makes its row unreadable. A UTF-8 byte order mark before the header is skipped.
 pub(crate) fn parse(bytes: &[u8], layout: &Layout) -> Result<Vec<Row>, CsvError> {
     if layout.currency != "USD" {
         return Err(CsvError::CurrencyNotUsd);
     }
     let refuse = |row, problem| CsvError::UnreadableRows(vec![Unreadable { row, problem }]);
-    let mut reader = ::csv::ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(bytes);
-    let mut lines = Lines::new(bytes);
-    let mut header = ::csv::ByteRecord::new();
-    if !matches!(reader.read_byte_record(&mut header), Ok(true)) {
+    let mut records = Records::new(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes));
+    let Some(header) = records.next() else {
         return Err(refuse(1, Problem::NoHeader));
-    }
-    let columns = Columns::find(&header, layout)
-        .map_err(|problem| refuse(lines.start_of(&header), problem))?;
+    };
+    let Some(names) = header.fields else {
+        return Err(refuse(header.line, Problem::Quoting));
+    };
+    let columns = Columns::find(&names, layout).map_err(|problem| refuse(header.line, problem))?;
 
     let mut rows = Vec::new();
     let mut unreadable = Vec::new();
-    let mut record = ::csv::ByteRecord::new();
-    loop {
-        let more = reader.read_byte_record(&mut record);
-        let row = lines.start_of(&record);
-        match more {
-            Ok(false) => break,
-            Ok(true) => match columns.read(&record, header.len(), layout.date_format) {
-                Ok(read) => rows.push(read),
-                Err(problem) => unreadable.push(Unreadable { row, problem }),
-            },
-            // A reader over bytes in memory, with records of any length allowed, reports no error; a refusal keeps it from ending the file early.
-            Err(_) => {
-                unreadable.push(Unreadable {
-                    row,
-                    problem: Problem::NotCsv,
-                });
-                break;
-            }
+    for record in records {
+        let read = match record.fields {
+            Some(fields) => columns.read(&fields, names.len(), layout.date_format),
+            None => Err(Problem::Quoting),
+        };
+        match read {
+            Ok(row) => rows.push(row),
+            Err(problem) => unreadable.push(Unreadable {
+                row: record.line,
+                problem,
+            }),
         }
     }
     if unreadable.is_empty() {
@@ -201,12 +191,12 @@ enum AmountAt {
 }
 
 impl Columns {
-    fn find(header: &::csv::ByteRecord, layout: &Layout) -> Result<Self, Problem> {
+    fn find(header: &[Vec<u8>], layout: &Layout) -> Result<Self, Problem> {
         let at = |name: &str| {
             let mut found = header
                 .iter()
                 .enumerate()
-                .filter(|(_, field)| *field == name.as_bytes())
+                .filter(|(_, field)| field.as_slice() == name.as_bytes())
                 .map(|(index, _)| index);
             match (found.next(), found.next()) {
                 (Some(index), None) => Ok(index),
@@ -228,16 +218,11 @@ impl Columns {
     }
 
     /// Reads one row, or names the first problem in it: its width, then the date, the description, and the amount.
-    fn read(
-        &self,
-        record: &::csv::ByteRecord,
-        width: usize,
-        format: DateFormat,
-    ) -> Result<Row, Problem> {
+    fn read(&self, record: &[Vec<u8>], width: usize, format: DateFormat) -> Result<Row, Problem> {
         if record.len() != width {
             return Err(Problem::FieldCount);
         }
-        let field = |index| record.get(index).unwrap_or_default();
+        let field = |index: usize| record.get(index).map_or(&[][..], Vec::as_slice);
         let date = read_date(field(self.date), format).ok_or(Problem::Date)?;
         let description = String::from_utf8(field(self.description).to_vec())
             .map(BankText::new)
@@ -334,44 +319,123 @@ fn number(text: &str, fewest: usize, most: usize) -> Option<u16> {
     digits.then(|| text.parse().ok()).flatten()
 }
 
-/// Counts the lines of the file up to each record, in one pass. A line ends at `\n`, `\r\n`, or a lone `\r`, as records do.
-struct Lines<'a> {
+/// A record of the file: the line on which it starts, and its fields, or `None` when its quoting breaks RFC 4180.
+struct Record {
+    line: u64,
+    fields: Option<Vec<Vec<u8>>>,
+}
+
+/// Splits a file into records as RFC 4180 sets out, with commas between fields. A record ends at `\n`, `\r\n`, or a lone `\r`, and blank lines are skipped. After a record whose quoting is broken, reading goes on from the next line, so one stray quote never joins rows.
+struct Records<'a> {
     bytes: &'a [u8],
-    offset: usize,
+    at: usize,
     line: u64,
 }
 
-impl<'a> Lines<'a> {
+impl<'a> Records<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self {
             bytes,
-            offset: 0,
+            at: 0,
             line: 1,
         }
     }
 
-    /// The line on which the record starts: the reader places a record where the last one ended, before any blank lines and line ends it skipped.
-    fn start_of(&mut self, record: &::csv::ByteRecord) -> u64 {
-        let ended = record
-            .position()
-            .and_then(|position| usize::try_from(position.byte()).ok())
-            .unwrap_or(self.offset);
-        let mut start = ended.max(self.offset);
-        while let Some(b'\r' | b'\n') = self.bytes.get(start) {
-            start += 1;
+    fn peek(&self, ahead: usize) -> Option<u8> {
+        self.bytes.get(self.at + ahead).copied()
+    }
+
+    /// Steps past one byte, counting a line when it ends one.
+    fn step(&mut self) {
+        let ends_line = match self.peek(0) {
+            Some(b'\n') => true,
+            Some(b'\r') => self.peek(1) != Some(b'\n'),
+            _ => false,
+        };
+        if ends_line {
+            self.line += 1;
         }
-        while self.offset < start {
-            let ends_line = match self.bytes.get(self.offset) {
-                Some(b'\n') => true,
-                Some(b'\r') => self.bytes.get(self.offset + 1) != Some(&b'\n'),
-                _ => false,
-            };
-            if ends_line {
-                self.line += 1;
+        self.at += 1;
+    }
+
+    /// Reads the fields of one record, leaving `at` after its line end; `None` leaves `at` on the byte that breaks the quoting.
+    fn fields(&mut self) -> Option<Vec<Vec<u8>>> {
+        let mut fields = Vec::new();
+        loop {
+            let mut field = Vec::new();
+            if self.peek(0) == Some(b'"') {
+                self.step();
+                loop {
+                    match (self.peek(0)?, self.peek(1)) {
+                        (b'"', Some(b'"')) => {
+                            field.push(b'"');
+                            self.step();
+                            self.step();
+                        }
+                        (b'"', _) => {
+                            self.step();
+                            break;
+                        }
+                        (byte, _) => {
+                            field.push(byte);
+                            self.step();
+                        }
+                    }
+                }
+            } else {
+                while let Some(byte) = self.peek(0) {
+                    match byte {
+                        b',' | b'\r' | b'\n' => break,
+                        b'"' => return None,
+                        _ => {
+                            field.push(byte);
+                            self.step();
+                        }
+                    }
+                }
             }
-            self.offset += 1;
+            fields.push(field);
+            match self.peek(0) {
+                None => return Some(fields),
+                Some(b',') => self.step(),
+                Some(b'\r' | b'\n') => {
+                    self.end_line();
+                    return Some(fields);
+                }
+                Some(_) => return None,
+            }
         }
-        self.line
+    }
+
+    /// Steps past one line end: `\r\n` together, or a lone `\r` or `\n`.
+    fn end_line(&mut self) {
+        if self.peek(0) == Some(b'\r') && self.peek(1) == Some(b'\n') {
+            self.step();
+        }
+        self.step();
+    }
+}
+
+impl Iterator for Records<'_> {
+    type Item = Record;
+
+    fn next(&mut self) -> Option<Record> {
+        while let Some(b'\r' | b'\n') = self.peek(0) {
+            self.end_line();
+        }
+        self.peek(0)?;
+        let line = self.line;
+        let fields = self.fields();
+        if fields.is_none() {
+            while let Some(byte) = self.peek(0) {
+                if matches!(byte, b'\r' | b'\n') {
+                    self.end_line();
+                    break;
+                }
+                self.step();
+            }
+        }
+        Some(Record { line, fields })
     }
 }
 

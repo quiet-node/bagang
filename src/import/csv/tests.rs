@@ -375,6 +375,70 @@ fn names_the_line_of_a_header_after_blank_lines() {
 }
 
 #[test]
+fn refuses_a_stray_quote_instead_of_joining_rows() {
+    let file = b"Date,Description,Amount\n\
+        2026-12-01,\"BEST DINER,4.50\n\
+        2026-12-02,Tea,3.00\n\
+        2026-12-03,\"12 PIPE,2.00\n";
+    assert_eq!(
+        parse(file, &signed(SignRule::PositiveLeft)),
+        unreadable([(2, Problem::Quoting)])
+    );
+}
+
+#[test]
+fn refuses_a_quote_that_rfc_4180_does_not_allow() {
+    for row in [
+        "2026-12-01,\"Coffee\"Shop,4.50",
+        "2026-12-01,Coffee,\"4\"50",
+        "2026-12-01,Cof\"fee,4.50",
+        "2026-12-01,Coffee,4.50\"",
+        "2026-12-01,Tea,\"12",
+        "2026-12-01,\"Tea,12\n",
+    ] {
+        let file = format!("Date,Description,Amount\n{row}");
+        assert_eq!(
+            parse(file.as_bytes(), &signed(SignRule::PositiveLeft)),
+            unreadable([(2, Problem::Quoting)]),
+            "{row}"
+        );
+    }
+}
+
+#[test]
+fn reads_on_after_a_misplaced_quote_from_the_next_line() {
+    let file = b"Date,Description,Amount\n\
+        2026-12-01,Cof\"fee,4.50\n\
+        2026-12-02,Tea,3.001\n\
+        2026-12-03,Cake,2.00\n";
+    assert_eq!(
+        parse(file, &signed(SignRule::PositiveLeft)),
+        unreadable([
+            (2, Problem::Quoting),
+            (3, Problem::Amount(ParseAmountError::TooManyDecimals)),
+        ])
+    );
+}
+
+#[test]
+fn refuses_a_header_with_a_misplaced_quote() {
+    let file = b"Date,\"Description\"x,Amount\n2026-12-01,Coffee,4.50\n";
+    assert_eq!(
+        parse(file, &signed(SignRule::PositiveLeft)),
+        unreadable([(1, Problem::Quoting)])
+    );
+}
+
+#[test]
+fn counts_lines_after_a_byte_order_mark() {
+    let file = b"\xEF\xBB\xBF\nPosted,Description,Amount\n2026-12-01,Coffee,4.50\n";
+    assert_eq!(
+        parse(file, &signed(SignRule::PositiveLeft)),
+        unreadable([(2, Problem::ColumnMissing)])
+    );
+}
+
+#[test]
 fn keeps_the_description_exactly_as_received() {
     let file = "Date,Description,Amount\n2026-12-01,  Café  <b>x</b>\t,4.50\n2026-12-02,,1.00\n";
     assert_eq!(
@@ -616,7 +680,7 @@ fn a_reason_never_repeats_text_from_the_file() {
 fn every_problem_has_its_own_reason() {
     let problems = [
         Problem::NoHeader,
-        Problem::NotCsv,
+        Problem::Quoting,
         Problem::ColumnMissing,
         Problem::ColumnRepeated,
         Problem::FieldCount,
