@@ -157,7 +157,7 @@ fn closing_an_unknown_account_is_refused_and_writes_no_batch() {
     assert_eq!(count(&conn, "SELECT count(*) FROM batches"), 0);
 }
 
-/// Marks the connection `id` removed and leaves its accounts open, as a restore of a database made before the removal can leave them.
+/// Marks the connection `id` removed and leaves its accounts open, so the close below is the one that closes the account.
 fn remove_connection_only(path: &std::path::Path, id: i64) {
     let conn = Connection::open(path).unwrap();
     conn.execute(

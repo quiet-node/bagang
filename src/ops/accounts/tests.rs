@@ -85,19 +85,26 @@ async fn the_owner_creates_an_account_with_no_provider_in_one_owner_batch() {
 }
 
 #[tokio::test]
-async fn an_account_name_is_1_to_40_characters_with_no_control_character() {
+async fn an_account_name_is_cleaned_like_a_category_name_and_is_1_to_40_characters() {
     let fixture = fixture();
     let longest = "é".repeat(40);
     assert_eq!(create(&fixture, &longest).await.unwrap().name, longest);
+    for (given, kept) in [
+        ("\u{2708}\u{FE0F} Travel", "\u{2708} Travel"),
+        ("Checking\u{2028}\u{200B}", "Checking"),
+        ("\u{202E}Card\n", "Card"),
+    ] {
+        assert_eq!(
+            create(&fixture, given).await.unwrap().name,
+            kept,
+            "{given:?}"
+        );
+    }
     for bad in [
         String::new(),
         "   ".to_owned(),
         "a".repeat(41),
-        "Checking\nSavings".to_owned(),
-        "Checking\u{7}".to_owned(),
-        "Checking\u{2028}Savings".to_owned(),
-        "Check\u{200B}ing".to_owned(),
-        "\u{202E}gnikcehC".to_owned(),
+        "\u{200B}\u{7}".to_owned(),
     ] {
         assert!(
             matches!(
@@ -107,7 +114,7 @@ async fn an_account_name_is_1_to_40_characters_with_no_control_character() {
             "{bad:?}"
         );
     }
-    assert_eq!(batches(&fixture.path).len(), 1);
+    assert_eq!(batches(&fixture.path).len(), 4);
 }
 
 #[tokio::test]

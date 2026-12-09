@@ -241,7 +241,7 @@ pub(crate) enum OpError {
     /// The request ran past its time limit and runs on to completion (ADR-0025 decision 16).
     #[error("the request ran longer than 30 seconds, and its outcome is unknown")]
     TimedOut,
-    /// The account name is empty, too long, or holds a control or invisible character.
+    /// The account name, once cleaned, is empty or too long.
     #[error("an account name is 1 to 40 characters on one line")]
     AccountNameInvalid,
     /// No account has this identifier.
