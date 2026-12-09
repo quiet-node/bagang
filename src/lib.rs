@@ -4,6 +4,7 @@ pub mod app;
 mod bank_text;
 mod client;
 mod data_folder;
+mod import;
 mod money;
 mod ops;
 mod plaid;
