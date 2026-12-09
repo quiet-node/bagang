@@ -4,9 +4,11 @@ mod accounts;
 mod backup;
 mod categories;
 mod categories_and_rules;
+mod find;
 mod history;
 mod keys;
 mod restore;
+mod sync_status;
 
 pub(crate) use accounts::{
     CloseAccountRequest, CreateAccountRequest, ListAccountsRequest, close_account, create_account,
@@ -15,12 +17,14 @@ pub(crate) use accounts::{
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
+pub(crate) use find::{FindRequest, find_transactions};
 pub(crate) use history::{HistoryRequest, history};
 pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
 };
 pub(crate) use restore::{RestoreRequest, restore};
+pub(crate) use sync_status::{SyncStatusRequest, accounts_and_sync_status};
 
 use crate::import::csv::CsvError;
 use crate::storage::{
@@ -146,17 +150,10 @@ pub(crate) async fn status(
             },
         });
     }
-    let record = database
-        .read(|reader| reader.job(Job::Backup))
-        .await
-        .map_err(gone)??;
-    let (last_backup_at, last_failure) = record.map_or((None, None), |record| {
-        let failure = record.last_failure.map(|failure| BackupFailure {
-            at: failure.at,
-            reason: failure.reason,
-        });
-        (record.last_ok_at, failure)
-    });
+    let BackupState {
+        last_backup_at,
+        last_failure,
+    } = backup_state(database).await?;
     Ok(Status {
         version: VERSION,
         database_newer: None,
@@ -166,6 +163,30 @@ pub(crate) async fn status(
             before_upgrade,
         },
     })
+}
+
+/// The last backup that passed its check, and the last backup that failed (ADR-0017 decisions 9 and 14).
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct BackupState {
+    pub(crate) last_backup_at: Option<jiff::Timestamp>,
+    pub(crate) last_failure: Option<BackupFailure>,
+}
+
+/// Reads the state of the backups from the backup job's record.
+async fn backup_state(database: &Database) -> Result<BackupState, OpError> {
+    let record = database
+        .read(|reader| reader.job(Job::Backup))
+        .await
+        .map_err(gone)??;
+    Ok(
+        record.map_or_else(BackupState::default, |record| BackupState {
+            last_backup_at: record.last_ok_at,
+            last_failure: record.last_failure.map(|failure| BackupFailure {
+                at: failure.at,
+                reason: failure.reason,
+            }),
+        }),
+    )
 }
 
 /// An operation's error. Its code is returned in the response envelope, and a released code is never renamed (ADR-0025 decision 8).

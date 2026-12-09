@@ -1,0 +1,59 @@
+//! Accounts and sync status (ADR-0025 decision 1): each account with the state of its bank connection, and the state of the backups. It carries no bank text (ADR-0008 decision 4). Each read is a line in the log (ADR-0003 decision 7).
+
+use super::{BackupState, Caller, OpError, PAGE, backup_state, gone};
+use crate::storage::{AccountId, AccountStatus, Database, KeyKind, StorageError};
+
+/// The request of `accounts_and_sync_status`. Without a cursor the list starts at the first account.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SyncStatusRequest {
+    /// The cursor the previous page gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cursor: Option<AccountId>,
+}
+
+/// The answer of `accounts_and_sync_status`: one page of accounts, the cursor of the next page if there is one, how many accounts exist (ADR-0025 decision 10), and the state of the backups.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SyncStatus {
+    pub(crate) accounts: Vec<AccountStatus>,
+    pub(crate) cursor: Option<AccountId>,
+    pub(crate) total: u64,
+    pub(crate) backups: BackupState,
+}
+
+/// Lists each account, closed ones included, 50 at a time, with its connection's last successful update, error, need for repair, and initial import, and gives the last backup and the last backup failure. A read-only or full key may read it (ADR-0025 decision 1).
+pub(crate) async fn accounts_and_sync_status(
+    database: &Database,
+    caller: Caller,
+    request: SyncStatusRequest,
+) -> Result<SyncStatus, OpError> {
+    let agent = match caller {
+        Caller::Agent(agent) if matches!(agent.kind, KeyKind::ReadOnly | KeyKind::Full) => agent,
+        Caller::Agent(_) | Caller::Owner => return Err(OpError::NotAllowed),
+    };
+    let (mut accounts, total) = database
+        .read(move |reader| {
+            // One more than a page tells whether a next page exists.
+            let accounts = reader.account_statuses(request.cursor, PAGE + 1)?;
+            Ok::<_, StorageError>((accounts, reader.accounts_total()?))
+        })
+        .await
+        .map_err(gone)??;
+    let cursor = if accounts.len() > PAGE {
+        accounts.pop().map(|next| next.account.id)
+    } else {
+        None
+    };
+    let backups = backup_state(database).await?;
+    tracing::info!(agent = %agent.name, op = "accounts_and_sync_status", count = accounts.len(), "read");
+    Ok(SyncStatus {
+        accounts,
+        cursor,
+        total,
+        backups,
+    })
+}
+
+#[cfg(test)]
+mod tests;

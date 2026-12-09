@@ -14,7 +14,20 @@ use serde_json::json;
 pub(crate) struct ConnectionId(pub(crate) i64);
 
 /// A transaction's identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(transparent)]
 pub(crate) struct TransactionId(pub(crate) i64);
 

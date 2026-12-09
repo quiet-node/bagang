@@ -7,6 +7,7 @@ use super::{
     close_account, create_account, create_key, edit_categories, history, list_accounts, list_keys,
     remove_key, restore, status,
 };
+use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
 use crate::storage::{
@@ -547,6 +548,8 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("list_accounts", [false, false, false, true]),
     ("create_account", [false, false, false, true]),
     ("close_account", [false, false, false, true]),
+    ("find_transactions", [true, false, true, false]),
+    ("accounts_and_sync_status", [true, false, true, false]),
 ];
 
 /// Runs the operation named `name` as `caller` with a valid request.
@@ -645,6 +648,14 @@ async fn run(
             )
             .await
             .map(drop)
+        }
+        "find_transactions" => find_transactions(database, caller, FindRequest::default())
+            .await
+            .map(drop),
+        "accounts_and_sync_status" => {
+            accounts_and_sync_status(database, caller, SyncStatusRequest::default())
+                .await
+                .map(drop)
         }
         _ => panic!("the authorization table has a row for {name} but no call"),
     }

@@ -1,0 +1,326 @@
+use super::{BackupState, SyncStatus, SyncStatusRequest, accounts_and_sync_status};
+use crate::bank_text::BankText;
+use crate::money::Cents;
+use crate::ops::{
+    Agent, BackupFailure, BackupRequest, Caller, CloseAccountRequest, CreateAccountRequest,
+    OpError, PAGE, backup, close_account, create_account,
+};
+use crate::plaid::{Changes, History, PlaidError, Skipped, Transaction};
+use crate::storage::testing::{add_account, add_connection, connection};
+use crate::storage::{
+    self, AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, Opened,
+};
+use std::path::PathBuf;
+
+fn now() -> jiff::Timestamp {
+    jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap()
+}
+
+fn later(hours: i64) -> jiff::Timestamp {
+    now() + jiff::SignedDuration::from_hours(hours)
+}
+
+fn agent(kind: KeyKind) -> Caller {
+    Caller::Agent(Agent {
+        id: KeyId(1),
+        name: "agent".to_owned(),
+        kind,
+    })
+}
+
+struct Setup {
+    dir: tempfile::TempDir,
+    path: PathBuf,
+    database: Database,
+}
+
+fn setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    Setup {
+        dir,
+        path,
+        database,
+    }
+}
+
+impl Setup {
+    async fn status(&self, request: SyncStatusRequest) -> SyncStatus {
+        accounts_and_sync_status(&self.database, agent(KeyKind::ReadOnly), request)
+            .await
+            .unwrap()
+    }
+
+    /// The status of the account `id`, on the first page.
+    async fn account(&self, id: AccountId) -> serde_json::Value {
+        let status = self.status(SyncStatusRequest::default()).await;
+        let answer = serde_json::to_value(&status).unwrap();
+        answer["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|account| account["id"] == id.0)
+            .unwrap()
+            .clone()
+    }
+
+    async fn create(&self, name: &str) -> AccountId {
+        let request = CreateAccountRequest {
+            name: name.to_owned(),
+        };
+        create_account(&self.database, Caller::Owner, request, now())
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// Applies one provider update to `connection` that adds `added`, and reports `history`.
+    async fn sync(
+        &self,
+        connection_id: ConnectionId,
+        added: Vec<Transaction>,
+        history: History,
+        at: jiff::Timestamp,
+    ) {
+        let from = connection(&self.path, connection_id).cursor;
+        let changes = Changes {
+            added,
+            modified: Vec::new(),
+            removed: Vec::new(),
+            skipped: Skipped::default(),
+            cursor: format!("{from}+"),
+            history,
+        };
+        self.database
+            .apply_changes(connection_id, from, changes, at)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn fail(&self, connection_id: ConnectionId, reason: String) {
+        self.database
+            .record_sync_error(connection_id, reason)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn status_pages_50_accounts_with_a_cursor_and_a_total() {
+    let s = setup();
+    for n in 0..PAGE + 2 {
+        s.create(&format!("Account {n}")).await;
+    }
+    let first = s.status(SyncStatusRequest::default()).await;
+    assert_eq!(first.accounts.len(), PAGE);
+    assert_eq!(first.total, 52);
+    assert_eq!(first.accounts[0].account.id, AccountId(1));
+    assert_eq!(first.cursor, Some(AccountId(51)));
+    let second = s
+        .status(SyncStatusRequest {
+            cursor: first.cursor,
+        })
+        .await;
+    let ids: Vec<i64> = second
+        .accounts
+        .iter()
+        .map(|status| status.account.id.0)
+        .collect();
+    assert_eq!(ids, [51, 52]);
+    assert_eq!(second.cursor, None);
+    assert_eq!(second.total, 52);
+}
+
+#[tokio::test]
+async fn an_account_with_no_connection_shows_its_name_whether_it_is_closed_and_no_connection() {
+    let s = setup();
+    let open = s.create("Credit union checking").await;
+    let closed = s.create("Old savings").await;
+    close_account(
+        &s.database,
+        Caller::Owner,
+        CloseAccountRequest { id: closed },
+        now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.account(open).await,
+        serde_json::json!({
+            "id": open.0,
+            "name": "Credit union checking",
+            "institution": null,
+            "last_four": null,
+            "closed": false,
+            "connection": null,
+        })
+    );
+    assert_eq!(s.account(closed).await["closed"], true);
+}
+
+#[tokio::test]
+async fn a_connected_account_shows_its_last_update_and_whether_its_initial_import_still_runs() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let account = add_account(&s.path, link, "checking");
+    let before = s.account(account).await;
+    assert_eq!(
+        before["connection"],
+        serde_json::json!({
+            "id": link.0,
+            "last_ok_at": null,
+            "error": null,
+            "needs_repair": false,
+            "initial_import_running": true,
+            "removed_at": null,
+        })
+    );
+    s.sync(link, Vec::new(), History::Loading, later(1)).await;
+    let loading = s.account(account).await;
+    assert_eq!(loading["connection"]["last_ok_at"], later(1).to_string());
+    assert_eq!(loading["connection"]["initial_import_running"], true);
+    s.sync(link, Vec::new(), History::Complete, later(2)).await;
+    let complete = s.account(account).await;
+    assert_eq!(complete["connection"]["last_ok_at"], later(2).to_string());
+    assert_eq!(complete["connection"]["initial_import_running"], false);
+}
+
+#[tokio::test]
+async fn a_failed_sync_shows_its_error_and_a_login_error_shows_the_need_for_repair() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let account = add_account(&s.path, link, "checking");
+    s.sync(link, Vec::new(), History::Complete, later(1)).await;
+    let unreadable = PlaidError::Unreadable.to_string();
+    s.fail(link, unreadable.clone()).await;
+    let failed = s.account(account).await;
+    assert_eq!(failed["connection"]["error"], unreadable.as_str());
+    assert_eq!(failed["connection"]["needs_repair"], false);
+    assert_eq!(failed["connection"]["last_ok_at"], later(1).to_string());
+    let login = PlaidError::LoginRequired.to_string();
+    s.fail(link, login.clone()).await;
+    let repair = s.account(account).await;
+    assert_eq!(repair["connection"]["error"], login.as_str());
+    assert_eq!(repair["connection"]["needs_repair"], true);
+    s.sync(link, Vec::new(), History::Complete, later(2)).await;
+    let repaired = s.account(account).await;
+    assert_eq!(repaired["connection"]["error"], serde_json::Value::Null);
+    assert_eq!(repaired["connection"]["needs_repair"], false);
+}
+
+#[tokio::test]
+async fn a_removed_connection_shows_when_it_was_removed_and_its_closed_accounts() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let account = add_account(&s.path, link, "checking");
+    s.database
+        .remove_gone_connection(link, later(3))
+        .await
+        .unwrap()
+        .unwrap();
+    let removed = s.account(account).await;
+    assert_eq!(removed["closed"], true);
+    assert_eq!(removed["connection"]["removed_at"], later(3).to_string());
+    assert_eq!(
+        removed["connection"]["initial_import_running"], false,
+        "a removed connection is no longer polled"
+    );
+}
+
+#[tokio::test]
+async fn status_gives_the_last_backup_and_the_last_backup_failure() {
+    let s = setup();
+    assert_eq!(
+        s.status(SyncStatusRequest::default()).await.backups,
+        BackupState {
+            last_backup_at: None,
+            last_failure: None,
+        }
+    );
+    let backups = s.dir.path().join("backups");
+    backup(
+        &s.database,
+        Caller::Owner,
+        BackupRequest {},
+        &backups,
+        now(),
+    )
+    .await
+    .unwrap();
+    let unreachable = s.dir.path().join("Volumes/backup-disk/bagang");
+    backup(
+        &s.database,
+        Caller::Owner,
+        BackupRequest {},
+        &unreachable,
+        later(1),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        s.status(SyncStatusRequest::default()).await.backups,
+        BackupState {
+            last_backup_at: Some(now()),
+            last_failure: Some(BackupFailure {
+                at: later(1),
+                reason: format!(
+                    "the backups folder {} cannot be reached",
+                    unreachable.display()
+                ),
+            }),
+        }
+    );
+}
+
+#[tokio::test]
+async fn status_carries_no_bank_text() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    add_account(&s.path, link, "checking");
+    let sentinel = Transaction {
+        transaction_id: "t1".to_owned(),
+        account_id: "checking".to_owned(),
+        amount: Cents::new(1250),
+        date: "2026-03-01".parse().unwrap(),
+        authorized_date: None,
+        description: BankText::new("ZEBRA-MERCHANT-SENTINEL".to_owned()),
+        pending: false,
+        pending_transaction_id: None,
+    };
+    s.sync(link, vec![sentinel], History::Complete, later(1))
+        .await;
+    let answer = serde_json::to_string(&s.status(SyncStatusRequest::default()).await).unwrap();
+    assert!(!answer.contains("ZEBRA"), "{answer}");
+    assert!(!answer.contains("bank_text"), "{answer}");
+    assert!(!answer.contains("sentinel-access-token"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_sorter_key_and_the_owner_are_refused() {
+    let s = setup();
+    for caller in [agent(KeyKind::Sorter), Caller::Owner] {
+        let refused =
+            accounts_and_sync_status(&s.database, caller, SyncStatusRequest::default()).await;
+        assert!(matches!(refused, Err(OpError::NotAllowed)), "{refused:?}");
+    }
+    let full = accounts_and_sync_status(
+        &s.database,
+        agent(KeyKind::Full),
+        SyncStatusRequest::default(),
+    )
+    .await;
+    assert!(full.is_ok());
+}
+
+#[test]
+fn the_request_takes_only_a_cursor() {
+    let request: SyncStatusRequest = serde_json::from_str(r#"{"cursor": 4}"#).unwrap();
+    assert_eq!(request.cursor, Some(AccountId(4)));
+    assert!(serde_json::from_str::<SyncStatusRequest>("{}").is_ok());
+    assert!(serde_json::from_str::<SyncStatusRequest>(r#"{"extra": 1}"#).is_err());
+}

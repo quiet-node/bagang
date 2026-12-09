@@ -389,3 +389,120 @@ fn an_operation_sent_with_another_method_is_answered_with_the_envelope() {
     );
     assert_code(&http(&e.server.address, &request), 404, "unknown_operation");
 }
+
+#[test]
+fn a_read_only_or_full_key_finds_transactions_and_reads_accounts_and_sync_status() {
+    let e = engine();
+    let created = e
+        .folders
+        .run(&["account", "create", "Credit union checking"]);
+    assert!(created.status.success(), "{created:?}");
+    for key in [&e.read_only, &e.full] {
+        let found = agent(
+            &e.folders,
+            key,
+            &[
+                "find",
+                "--account",
+                "1",
+                "--state",
+                "posted",
+                "--from",
+                "2026-03-01",
+                "--to",
+                "2026-03-31",
+                "--min-amount",
+                "-500",
+                "--max-amount",
+                "1250",
+                "--text",
+                "deli",
+                "--counted",
+                "true",
+            ],
+        );
+        assert!(found.status.success(), "{found:?}");
+        let found = printed(&found);
+        assert_eq!(found["data"]["total"], 0);
+        assert_eq!(found["data"]["transactions"], serde_json::json!([]));
+        let status = agent(&e.folders, key, &["sync-status"]);
+        assert!(status.status.success(), "{status:?}");
+        let status = printed(&status);
+        assert_eq!(status["data"]["total"], 1);
+        assert_eq!(
+            status["data"]["accounts"][0]["name"],
+            "Credit union checking"
+        );
+        assert_eq!(status["data"]["accounts"][0]["connection"], Value::Null);
+        assert_eq!(status["data"]["cursor"], Value::Null);
+    }
+}
+
+#[test]
+fn a_find_with_a_date_that_is_not_a_date_is_a_usage_error() {
+    let folders = Folders::new();
+    let output = folders.run(&["find", "--from", "2026-13-01"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn a_sorter_key_is_refused_both_and_the_log_holds_no_key_and_no_search_text() {
+    let e = engine();
+    let search = ["find", "--text", "ZEBRA-SEARCH-SENTINEL"];
+    refused(&agent(&e.folders, &e.sorter, &search), "not_allowed");
+    refused(
+        &agent(&e.folders, &e.sorter, &["sync-status"]),
+        "not_allowed",
+    );
+    let headers = format!(
+        "Authorization: Bearer {}\r\nBagang-Version: {VERSION}\r\n",
+        e.read_only
+    );
+    let bad = raw(
+        &e.server,
+        "/op/find_transactions",
+        &headers,
+        r#"{"text": "ZEBRA-SEARCH-SENTINEL", "min_amount": 12.5}"#,
+    );
+    assert_code(&bad, 400, "invalid_request");
+    assert!(!bad.body.contains("ZEBRA"), "{bad:?}");
+    assert!(agent(&e.folders, &e.read_only, &search).status.success());
+    let Engine {
+        folders,
+        server,
+        full,
+        read_only,
+        sorter,
+    } = e;
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    let lines = |words: &[&str]| {
+        log.lines()
+            .filter(|line| words.iter().all(|word| line.contains(word)))
+            .count()
+    };
+    assert_eq!(
+        lines(&["refused", "agent=sorter", "not_allowed"]),
+        2,
+        "{log}"
+    );
+    assert_eq!(
+        lines(&["refused", "agent=reader", "invalid_request"]),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        lines(&[
+            "read",
+            "agent=reader",
+            "op=\"find_transactions\"",
+            "count=0"
+        ]),
+        1,
+        "{log}"
+    );
+    for secret in [full.as_str(), read_only.as_str(), sorter.as_str(), "ZEBRA"] {
+        assert!(!log.contains(secret), "the log holds {secret}: {log}");
+    }
+}
