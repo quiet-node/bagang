@@ -398,23 +398,23 @@ impl Journal<'_> {
         Ok(Classified::Rule { id: rule })
     }
 
-    /// Gives each transaction left in the work queue that one of the rules `made` matches the category of that rule, the longest text first and on a tie the older rule, in date order (ADR-0004 decision 10). Returns how many transactions each rule classified, in the order of `made`.
+    /// Classifies each transaction left in the work queue that one of the rules `made` matches, in date order (ADR-0004 decision 10). Among every rule in force that matches it, the longest text wins and on a tie the older rule, as for a new transaction (ADR-0004 decision 1). Returns how many transactions each rule of `made` classified, in its order.
     pub(crate) fn sweep_queue(&mut self, made: &[RuleId]) -> Result<Vec<u64>, StorageError> {
-        let rules: Vec<_> = self
-            .rules_by_precedence()?
-            .into_iter()
-            .filter(|(rule, _, _)| made.contains(rule))
-            .collect();
         let mut counts = vec![0_u64; made.len()];
-        if rules.is_empty() {
+        if made.is_empty() {
             return Ok(counts);
         }
+        let rules = self.rules_by_precedence()?;
         for (transaction, description) in self.queue()? {
-            let Some((rule, category, _)) =
-                rules.iter().find(|(_, _, text)| description.matches(text))
-            else {
+            let mut matching = rules
+                .iter()
+                .filter(|(_, _, text)| description.matches(text));
+            let Some((rule, category, _)) = matching.clone().next() else {
                 continue;
             };
+            if !matching.any(|(id, _, _)| made.contains(id)) {
+                continue;
+            }
             self.set_category(transaction, *category, Setter::Rule(*rule), None)?;
             if let Some(count) = made
                 .iter()

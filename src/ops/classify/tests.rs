@@ -731,3 +731,21 @@ async fn bagang_classify_of_several_transactions_with_one_merchant_text_makes_on
     assert_eq!(again.batch, None);
     assert_eq!(again.skipped.len(), 2, "a repeat skips both");
 }
+
+#[tokio::test]
+async fn a_new_rule_leaves_a_waiting_transaction_to_a_longer_rule_in_force_that_matches_it() {
+    let engine = engine();
+    let trip = engine.add("UBER TRIP 1");
+    // A transaction whose link came back after the rule was made, so no rule ran on it.
+    engine.add("UBER EATS 9");
+    let older = testing::add_rule(&engine.path, "UBER EATS", DINING.0);
+    let caller = engine.agent(KeyKind::Full).await;
+    let answer = engine
+        .classify(&caller, vec![merchant(trip, GROCERIES, "UBER")], false)
+        .await
+        .unwrap();
+    assert_eq!(answer.rules[0].classified, 1);
+    let categories = engine.categories();
+    assert_eq!(categories[1], (Some(DINING.0), None, Some(older.0)));
+    assert_eq!(categories[0].0, Some(GROCERIES.0));
+}
