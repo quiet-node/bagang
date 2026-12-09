@@ -293,7 +293,9 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::BackupNewer { .. } => StatusCode::CONFLICT,
         OpError::CategoryNameInvalid
         | OpError::BackupInvalid { .. }
-        | OpError::AccountNameInvalid => StatusCode::BAD_REQUEST,
+        | OpError::AccountNameInvalid
+        | OpError::CurrencyNotUsd
+        | OpError::UnreadableRows { .. } => StatusCode::BAD_REQUEST,
         OpError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         OpError::TimedOut | OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {
             StatusCode::SERVICE_UNAVAILABLE

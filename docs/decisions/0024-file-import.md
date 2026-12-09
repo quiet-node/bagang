@@ -4,6 +4,7 @@
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-08, the CSV command states the currency, which must be US dollars, and a negative number in a debit or credit column makes its row unreadable; both open items closed (readiness audit, finding DEP-01)
 - **Amended:** 2026-12-09, the OFX and QFX parser is a small reader written in the project (decision 17); its open item closed (#37)
+- **Amended:** 2026-12-09, the form of a CSV file and the date formats its command accepts (decision 18); the open item on date formats closed
 
 ## Context
 
@@ -46,6 +47,18 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
     - The description is `NAME`, or `MEMO` when there is no `NAME`. Text that is not UTF-8 cannot be read; it is never decoded with a guessed encoding.
     - A field given twice in one transaction makes it unreadable.
 
+### Reading a CSV file
+
+18. **A CSV file is read in one fixed form, and the command names its columns by their header.** The first line that is not blank is the header. Each column the command names is found there by its exact name; a header with no column of that name, or with two, refuses the file with `unreadable_rows`, naming the header's line. A UTF-8 byte order mark before the header is skipped, and so are blank lines. Each other line is one row, and a row with a different number of fields from the header cannot be read. Fields are separated by commas and may be quoted as RFC 4180 sets out, so a quoted field can hold commas and doubled quotes, but it closes on its own line. A quote anywhere else, or a line end inside quotes, makes its row unreadable, and reading goes on from the next line. A stray quote, such as an inch mark in a description, therefore never joins rows. The report names a row by its line in the file. Fields are read as they stand, with no trimming: the amount as plain decimal text (decision 7), and the description exactly as received, which must be UTF-8 text. The command names one of three date formats:
+
+    | Format | Example | Rule |
+    |---|---|---|
+    | `YYYY-MM-DD` | `2026-12-09` | A four-digit year, a two-digit month, and a two-digit day |
+    | `MM/DD/YYYY` | `12/09/2026` or `12/9/2026` | A month and a day of one or two digits, and a four-digit year |
+    | `DD/MM/YYYY` | `09/12/2026` or `9/12/2026` | A day and a month of one or two digits, and a four-digit year |
+
+    A date that does not exist, such as `2026-02-30`, makes its row unreadable. A two-digit year is not accepted, because its century would be a guess.
+
 ## Alternatives considered
 
 - **An OFX package from crates.io** (checked on 2026-12-09). `ofxy` is GPL-3.0-or-later, which [ADR-0020](0020-code-layout-and-rust-tools.md) decision 4 does not allow. `ofx-rs` (MIT, first released 2026-03-19) and `ofx-kit` (MIT, first released 2026-11-06) have two releases each and bring `rust_decimal`, `time`, and `quick-xml`: a decimal type beside the engine's one cents type ([ADR-0023](0023-data-model-and-money-rules.md) decision 26), a second date library beside jiff, and an XML reader. The engine needs five fields of one aggregate, so its own reader is smaller to check than any of them.
@@ -55,6 +68,9 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 - **Saving a large file in small batches.** An interrupted import would leave part of the file in, and the owner could not tell which part. One transaction per file keeps the result whole. The word "batch" means only a journal batch.
 - **Treating every CSV file as US dollars.** Accounts hold US dollars only, but a file exported in another currency would then be stored as dollars without any error. Stating the currency turns that mistake into a refusal.
 - **Reading a negative number in a debit or credit column by its sign.** Some banks write every debit as a negative number, meaning money left the account; others write a refund as a negative debit, meaning money entered it. Either reading is a guess that can flip an amount without any error.
+- **Naming CSV columns by position.** A bank that adds or moves a column would shift every value read from the file without any error. A column named by its header is either found or refused.
+- **A quoted field that holds a line end, as RFC 4180 allows.** One stray quote, paired with a later one such as an inch mark, would join the rows between them into one row that looks valid, and their amounts would be lost without any error. Bank files rarely break a description across lines.
+- **A two-digit year, or a date format the command spells out freely.** A two-digit year leaves the century to a guess, and a free format string can name a format that reads some dates wrongly. Three named formats cover the files of US banks.
 - **Reading the account from the file.** A CSV file names none, and one rule for both formats is simpler.
 - **Import as an agent operation.** Imported bank facts are frozen and never erased, so an agent misled into importing a wrong file would add facts the owner can only exclude. Agents cannot reach imports ([ADR-0008](0008-untrusted-bank-text.md) decision 1).
 - **Closing an account that a provider connection still feeds.** The provider would keep sending its transactions. Skipping them would lose them, because a sync covers the whole connection and moves its bookmark past a skipped transaction. Storing them would leave a closed account that still changes. The connection is removed first, and removing it closes its accounts.
@@ -65,6 +81,8 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 
 - The owner states the CSV layout of each bank once per command. A mistake in the layout shows as a refusal or as amounts with the wrong sign, which exclusion repairs.
 - One bad row blocks the whole file until the file is fixed.
+- A bank file with a line end inside a quoted field is refused, and the owner edits it.
+- A bank file whose rows have more fields than its header, whose amounts carry a currency sign or a thousands separator, or whose dates have a two-digit year is refused, and the owner edits it before importing it.
 - A bank file whose debit or credit column holds negative numbers is refused, and the owner edits it before importing it.
 - Two files that overlap, or a file and a provider sync, are matched by amount and date. When they report different dates, a visible duplicate results and the owner marks it ([ADR-0006](0006-duplicate-removal.md) decision 9).
 - An excluded import stays in the database. Its size is small next to the transactions.
@@ -73,4 +91,3 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 ## Open items
 
 - Whether the bank's identifier in an OFX file is used to recognize a transaction already imported from an earlier file of the same account. Identifiers are matched within one source today, so a second file is matched by amount and date.
-- The date formats the CSV command accepts.
