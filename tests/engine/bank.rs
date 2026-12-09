@@ -1,6 +1,8 @@
 //! Runs `bagang bank` against `bagang serve`: the guided prompt that stores the Plaid keys, over the owner socket only (ADR-0007 decisions 1 to 3 and 6, ADR-0025 decision 3). No test here reaches Plaid; the engine's own tests check the keys against a local stand-in.
 
-use crate::common::{Folders, Server, create_key, http, logs, post, stderr, stdout};
+use crate::common::{
+    Folders, Server, VERSION, create_key, http, logs, owner, post, stderr, stdout,
+};
 use std::io::Write;
 use std::process::{Output, Stdio};
 
@@ -118,4 +120,40 @@ fn cancelling_a_sign_in_that_does_not_exist_is_refused_with_its_code() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(answer["error"]["code"], "sign_in_not_found");
+}
+
+/// A `POST` of `body` over the owner socket to `/owner/<command>`, stating the tool's version.
+fn owner_post(folders: &Folders, command: &str, body: &str) -> crate::common::Response {
+    let request = format!(
+        "POST /owner/{command} HTTP/1.1\r\nBagang-Version: {VERSION}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    owner(&folders.socket(), &request)
+}
+
+#[test]
+fn the_owner_socket_answers_each_connect_command_with_its_code() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    for (command, body, code) in [
+        ("connect_bank", "{}", "plaid_keys_missing"),
+        ("connect_bank", r#"{"x": 1}"#, "invalid_request"),
+        ("sign_in", r#"{"id": 1}"#, "sign_in_not_found"),
+        ("sign_in", "{}", "invalid_request"),
+        (
+            "answer_sign_in",
+            r#"{"id": 1, "answers": []}"#,
+            "sign_in_not_found",
+        ),
+        ("answer_sign_in", "{}", "invalid_request"),
+        ("cancel_sign_in", r#"{"id": 1}"#, "sign_in_not_found"),
+        ("cancel_sign_in", "{}", "invalid_request"),
+    ] {
+        let response = owner_post(&folders, command, body);
+        let answer: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(
+            answer["error"]["code"], code,
+            "{command} {body}: {response:?}"
+        );
+    }
 }
