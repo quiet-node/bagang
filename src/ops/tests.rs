@@ -815,7 +815,8 @@ async fn each_caller_may_run_exactly_what_the_authorization_table_allows() {
             let label = format!("{name} as {caller:?}");
             match run(name, &database, caller, &backups).await {
                 Ok(()) => assert!(allowed, "{label} ran"),
-                Err(OpError::NotAllowed | OpError::TransferNeedsFullKey { .. }) => {
+                Err(OpError::NotAllowed) => assert!(!allowed, "{label} was refused"),
+                Err(OpError::TransferNeedsFullKey { .. }) if *name == "classify:transfer" => {
                     assert!(!allowed, "{label} was refused");
                 }
                 Err(error) => panic!("{label}: {error}"),

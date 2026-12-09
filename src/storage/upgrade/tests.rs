@@ -285,3 +285,49 @@ fn step_4_joins_accounts_to_provider_connections_without_rebuilding_the_table() 
         assert!(conn.execute_batch(refused).is_err(), "{refused}");
     }
 }
+
+#[test]
+fn the_rules_step_keeps_a_classified_transaction_counted_and_out_of_the_queue() {
+    let (_dir, mut conn) = database();
+    let rules_step = STEPS
+        .iter()
+        .position(|step| step.sql.contains("CREATE TABLE rules"))
+        .unwrap();
+    run(&mut conn, &STEPS[..rules_step]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id)
+             VALUES ('sandbox', 'item-1', 'token', 1);
+         INSERT INTO accounts (name, provider_connection_id, provider_account) VALUES ('Checking', 1, 'a-1');
+         INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (1, 500, '2026-12-01', 'SHOP', 'posted');
+         INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (1, 700, '2026-12-02', 'CAFE', 'posted');
+         INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-1');
+         INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (2, 1, 't-2');
+         UPDATE transactions SET category_id = 1, category_set_by_batch_id = 1 WHERE id = 1;",
+    )
+    .unwrap();
+    run(&mut conn, STEPS).unwrap();
+    let row: (Option<i64>, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT category_id, category_set_by_batch_id, category_set_by_rule_id FROM transactions WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (Some(1), Some(1), None));
+    let ids = |sql: &str| -> Vec<i64> {
+        let mut statement = conn.prepare(sql).unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        ids("SELECT id FROM counted_transactions ORDER BY id"),
+        [1, 2]
+    );
+    assert_eq!(ids("SELECT id FROM work_queue ORDER BY id"), [2]);
+    conn.execute_batch("UPDATE transactions SET amount = 510 WHERE id = 1")
+        .unwrap();
+}

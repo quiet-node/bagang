@@ -54,12 +54,44 @@ fn the_matching_form_ignores_case_repeated_spaces_and_hidden_characters() {
     assert_eq!(matching_form("a\t\tb"), "ab");
 }
 
+/// Characters agents must never receive, listed here apart from the code under test: controls, zero-width and joining characters, direction marks and overrides, separators, the byte order mark, a variation selector, a tag, the soft hyphen, and a Hangul filler.
+const KNOWN_HIDDEN: [char; 16] = [
+    '\u{0}',
+    '\u{7}',
+    '\t',
+    '\n',
+    '\r',
+    '\u{7f}',
+    '\u{9f}',
+    '\u{200b}',
+    '\u{200d}',
+    '\u{202e}',
+    '\u{2028}',
+    '\u{feff}',
+    '\u{fe0f}',
+    '\u{e0041}',
+    '\u{ad}',
+    '\u{3164}',
+];
+
+/// Text of up to 400 characters, mixing any character, the known hidden ones, and spaces.
+fn text() -> impl Strategy<Value = String> {
+    let c = prop_oneof![
+        any::<char>(),
+        prop::sample::select(KNOWN_HIDDEN.to_vec()),
+        Just(' '),
+        Just('\u{a0}'),
+    ];
+    prop::collection::vec(c, 0..400).prop_map(|chars| chars.into_iter().collect())
+}
+
 proptest! {
     /// ADR-0026 decision 5: no invisible or control character survives cleaning, the text handed to agents is at most 200 characters, and the stored text is unchanged.
     #[test]
-    fn cleaning_removes_every_hidden_character_cuts_at_200_and_keeps_the_stored_text(received in any::<String>()) {
+    fn cleaning_removes_every_hidden_character_cuts_at_200_and_keeps_the_stored_text(received in text()) {
         let text = BankText::new(received.clone());
         let cleaned = text.cleaned();
+        prop_assert!(!cleaned.chars().any(|c| KNOWN_HIDDEN.contains(&c) || c.is_control()));
         prop_assert!(!cleaned.chars().any(hidden));
         prop_assert!(cleaned.chars().count() <= AGENT_LIMIT);
         let kept: String = received.chars().filter(|c| !hidden(*c)).take(AGENT_LIMIT).collect();
@@ -68,10 +100,18 @@ proptest! {
     }
 
     #[test]
-    fn the_matching_form_holds_no_hidden_character_and_no_repeated_space(text in any::<String>()) {
+    fn the_matching_form_holds_no_hidden_character_and_no_repeated_space(text in text()) {
         let form = matching_form(&text);
-        prop_assert!(!form.chars().any(hidden));
+        prop_assert!(!form.chars().any(|c| KNOWN_HIDDEN.contains(&c) || c.is_control()));
         prop_assert!(!form.contains("  "));
         prop_assert_eq!(matching_form(&form), form.clone());
+    }
+
+    /// Hidden characters and runs of spaces inserted anywhere in merchant text change nothing it matches.
+    #[test]
+    fn hidden_characters_and_repeated_spaces_change_no_match(words in prop::collection::vec("[A-Za-z]{1,6}", 1..5), noise in prop::sample::select(KNOWN_HIDDEN.to_vec())) {
+        let plain = words.join(" ");
+        let noisy = words.join(&format!(" {noise}  "));
+        prop_assert_eq!(matching_form(&noisy), matching_form(&plain));
     }
 }
