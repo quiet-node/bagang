@@ -819,6 +819,15 @@ fn written(format: DateFormat, date: Date) -> String {
     }
 }
 
+/// The lines of a file that are not blank, after a byte order mark; a line ends at `\n`, `\r\n`, or a lone `\r`.
+fn lines_not_blank(bytes: &[u8]) -> usize {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    bytes
+        .split(|byte| *byte == b'\n' || *byte == b'\r')
+        .filter(|line| !line.is_empty())
+        .count()
+}
+
 proptest! {
     #[test]
     fn arbitrary_bytes_give_rows_or_a_refusal(bytes in prop::collection::vec(any::<u8>(), 0..400), layout in any_layout()) {
@@ -828,6 +837,26 @@ proptest! {
     #[test]
     fn csv_like_bytes_give_rows_or_a_refusal(bytes in csv_like_bytes(), layout in any_layout()) {
         let _ = parse(&bytes, &layout);
+    }
+
+    #[test]
+    fn every_line_after_the_header_is_one_row_when_the_file_is_read(bytes in csv_like_bytes(), layout in any_layout()) {
+        if let Ok(rows) = parse(&bytes, &layout) {
+            prop_assert_eq!(rows.len() + 1, lines_not_blank(&bytes));
+        }
+    }
+
+    #[test]
+    fn stray_quotes_in_descriptions_never_lose_a_row(
+        rows in prop::collection::vec(("[a-z \",]{0,8}", 0_i64..100_000), 1..12),
+    ) {
+        let mut file = String::from("Date,Description,Amount\n");
+        for (description, cents) in &rows {
+            file.push_str(&format!("2026-12-01,{description},{}\n", two_places(*cents)));
+        }
+        if let Ok(read) = parse(file.as_bytes(), &signed(SignRule::PositiveLeft)) {
+            prop_assert_eq!(read.len(), rows.len());
+        }
     }
 
     #[test]
