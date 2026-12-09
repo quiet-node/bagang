@@ -65,6 +65,7 @@ fn every_error() -> Vec<OpError> {
         OpError::FileRefused {
             reason: "the file is not an OFX or QFX file".to_owned(),
         },
+        OpError::AccountConnected,
         OpError::CurrencyNotUsd,
         OpError::UnreadableRows {
             rows: vec![UnreadableRow {
@@ -102,7 +103,10 @@ fn every_error() -> Vec<OpError> {
             | OpError::FileUnreadable { .. }
             | OpError::FileRefused { .. }
             | OpError::UnreadableRows { .. } => {}
-            OpError::AccountNameInvalid | OpError::AccountNotFound | OpError::AccountClosed => {}
+            OpError::AccountNameInvalid
+            | OpError::AccountNotFound
+            | OpError::AccountClosed
+            | OpError::AccountConnected => {}
         }
     }
     all
@@ -116,6 +120,7 @@ fn codes_are_stable() {
         codes,
         [
             "account_closed",
+            "account_connected",
             "account_name_invalid",
             "account_not_found",
             "backup_invalid",

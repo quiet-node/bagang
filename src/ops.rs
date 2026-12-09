@@ -243,7 +243,7 @@ pub(crate) enum OpError {
     /// The request ran past its time limit and runs on to completion (ADR-0025 decision 16).
     #[error("the request ran longer than 30 seconds, and its outcome is unknown")]
     TimedOut,
-    /// The account name is empty, too long, or holds a control character.
+    /// The account name, once cleaned, is empty or too long.
     #[error("an account name is 1 to 40 characters on one line")]
     AccountNameInvalid,
     /// No account has this identifier.
@@ -258,6 +258,9 @@ pub(crate) enum OpError {
     /// The whole file is refused before any row is read, such as a file that is not OFX (ADR-0024 decisions 11 and 17).
     #[error("the file cannot be imported: {reason}")]
     FileRefused { reason: String },
+    /// The account belongs to a bank connection that is not removed, so only removing the connection closes it (ADR-0024 decision 13).
+    #[error("the account belongs to a bank connection that exists, so it cannot be closed")]
+    AccountConnected,
     /// A CSV import states a currency other than US dollars (ADR-0024 decision 5).
     #[error("the file's stated currency is not USD, and only US dollars are stored")]
     CurrencyNotUsd,
@@ -324,6 +327,7 @@ impl OpError {
             Self::AccountClosed => "account_closed",
             Self::FileUnreadable { .. } => "file_unreadable",
             Self::FileRefused { .. } => "file_refused",
+            Self::AccountConnected => "account_connected",
             Self::CurrencyNotUsd => "currency_not_usd",
             Self::UnreadableRows { .. } => "unreadable_rows",
         }
@@ -392,6 +396,9 @@ impl OpError {
             Self::FileRefused { .. } => {
                 "nothing was stored; download the statement from the bank again as an OFX or QFX file that holds one account"
             }
+            Self::AccountConnected => {
+                "remove the bank connection instead: removing a connection closes its accounts"
+            }
             Self::CurrencyNotUsd => {
                 "state the currency as USD; a file in another currency cannot be imported"
             }
@@ -413,6 +420,7 @@ impl From<StorageError> for OpError {
             StorageError::CategoryRequestWaiting(id) => Self::CategoryRequestWaiting { id },
             StorageError::AccountNotFound => Self::AccountNotFound,
             StorageError::AccountClosed => Self::AccountClosed,
+            StorageError::AccountConnected => Self::AccountConnected,
         }
     }
 }

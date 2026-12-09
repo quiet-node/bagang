@@ -114,7 +114,7 @@ pub enum AccountCommand {
         /// The account's name: 1 to 40 characters on one line.
         name: String,
     },
-    /// Close an account, by the identifier the list shows. It keeps its history, its transactions stay counted, and it accepts no import.
+    /// Close an account, by the identifier the list shows. It keeps its history, its transactions stay counted, and it accepts no import. An account of a bank connection closes when the connection is removed.
     Close {
         /// The account's identifier.
         id: i64,

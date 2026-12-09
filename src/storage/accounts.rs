@@ -38,19 +38,24 @@ impl Journal<'_> {
         Ok(account)
     }
 
-    /// Marks an account closed, and journals the change. The row is kept. Closing a closed account changes nothing and returns false.
+    /// Marks an account closed, and journals the change. The row is kept. Closing a closed account changes nothing and returns false. An account whose provider connection exists, not removed, is refused: removing the connection closes it (ADR-0024 decision 13).
     pub(crate) fn close_account(&mut self, account: AccountId) -> Result<bool, StorageError> {
-        let closed: bool = self
+        let (closed, connected): (bool, bool) = self
             .tx
             .query_row(
-                "SELECT closed FROM accounts WHERE id = ?1",
+                "SELECT accounts.closed, provider_connections.removed_at IS NULL AND provider_connections.id IS NOT NULL
+                 FROM accounts LEFT JOIN provider_connections ON provider_connections.id = accounts.provider_connection_id
+                 WHERE accounts.id = ?1",
                 params![account.0],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .ok_or(StorageError::AccountNotFound)?;
         if closed {
             return Ok(false);
+        }
+        if connected {
+            return Err(StorageError::AccountConnected);
         }
         self.tx.execute(
             "UPDATE accounts SET closed = 1 WHERE id = ?1",
