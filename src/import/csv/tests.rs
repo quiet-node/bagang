@@ -344,12 +344,54 @@ fn reads_quoted_fields_and_crlf_line_ends() {
 #[test]
 fn names_a_row_by_the_line_it_starts_on() {
     let file = b"Date,Description,Amount\n\
-        2026-12-01,\"Two\nlines\",1.00\n\
+        2026-12-01,Coffee,1.00\n\
         \n\
-        2026-12-02,After a blank line,1.001\n";
+        \r\n\
+        2026-12-02,After blank lines,1.001\n";
     assert_eq!(
         parse(file, &signed(SignRule::PositiveLeft)),
         unreadable([(5, Problem::Amount(ParseAmountError::TooManyDecimals))])
+    );
+}
+
+#[test]
+fn refuses_a_line_end_inside_a_quoted_field() {
+    let file = b"Date,Description,Amount\n\
+        2026-12-01,\"Two\nlines\",1.00\n\
+        2026-12-02,Cake,2.00\n";
+    assert_eq!(
+        parse(file, &signed(SignRule::PositiveLeft)),
+        unreadable([(2, Problem::Quoting), (3, Problem::Quoting)])
+    );
+    let file = b"Date,Description,Amount\r\n2026-12-01,\"Two\r\nlines\",1.00\r\n";
+    assert_eq!(
+        parse(file, &signed(SignRule::PositiveLeft)),
+        unreadable([(2, Problem::Quoting), (3, Problem::Quoting)])
+    );
+}
+
+#[test]
+fn a_stray_quote_never_joins_rows_with_a_later_quote() {
+    let file = b"Date,Description,Amount\n\
+        2026-12-01,\"BEST DINER,4.50\n\
+        2026-12-02,TV 55\",3.00\n";
+    assert_eq!(
+        parse(file, &signed(SignRule::PositiveLeft)),
+        unreadable([(2, Problem::Quoting), (3, Problem::Quoting)])
+    );
+}
+
+#[test]
+fn reads_on_from_the_next_line_after_a_quoted_field_left_open() {
+    let file = b"Date,Description,Amount\n\
+        2026-12-01,\"Tea,3.00\n\
+        2026-12-02,Cake,2.001\n";
+    assert_eq!(
+        parse(file, &signed(SignRule::PositiveLeft)),
+        unreadable([
+            (2, Problem::Quoting),
+            (3, Problem::Amount(ParseAmountError::TooManyDecimals)),
+        ])
     );
 }
 
@@ -382,7 +424,7 @@ fn refuses_a_stray_quote_instead_of_joining_rows() {
         2026-12-03,\"12 PIPE,2.00\n";
     assert_eq!(
         parse(file, &signed(SignRule::PositiveLeft)),
-        unreadable([(2, Problem::Quoting)])
+        unreadable([(2, Problem::Quoting), (4, Problem::Quoting)])
     );
 }
 
@@ -799,7 +841,7 @@ proptest! {
 
     #[test]
     fn written_rows_read_back_exactly_under_each_layout(
-        rows in prop::collection::vec((any_date(), any::<String>(), (i64::MIN + 1)..=i64::MAX), 0..20),
+        rows in prop::collection::vec((any_date(), "[^\\r\\n]*", (i64::MIN + 1)..=i64::MAX), 0..20),
         format in prop::sample::select(vec![DateFormat::YearMonthDay, DateFormat::MonthDayYear, DateFormat::DayMonthYear]),
     ) {
         let expected: Vec<Row> = rows

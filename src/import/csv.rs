@@ -89,7 +89,7 @@ pub(crate) struct Unreadable {
 pub(crate) enum Problem {
     /// The file has no header line.
     NoHeader,
-    /// A quote is where RFC 4180 allows none, or a quoted field is never closed.
+    /// A quote is where RFC 4180 allows none, or a quoted field does not close on its line.
     Quoting,
     /// The header has no column with a name the command states.
     ColumnMissing,
@@ -116,7 +116,9 @@ impl Problem {
     pub(crate) fn reason(&self) -> &'static str {
         match self {
             Self::NoHeader => "the file has no header line",
-            Self::Quoting => "a quote is where CSV allows none, or a quoted field is never closed",
+            Self::Quoting => {
+                "a quote is where CSV allows none, or a quoted field does not close on its line"
+            }
             Self::ColumnMissing => "the header has no column with a name the command states",
             Self::ColumnRepeated => "the header names a column the command states more than once",
             Self::FieldCount => "the row has a different number of fields from the header",
@@ -141,7 +143,7 @@ impl Problem {
 
 /// Reads a CSV file by its stated layout. Either every row is read, or the file is refused.
 ///
-/// The currency is checked first. The first line that is not blank is the header, and each stated column is found by its exact name there. Every other line that is not blank starts a row with as many fields as the header. Quoting follows RFC 4180, and a quote anywhere else makes its row unreadable. A UTF-8 byte order mark before the header is skipped.
+/// The currency is checked first. The first line that is not blank is the header, and each stated column is found by its exact name there. Every other line that is not blank is a row with as many fields as the header. A field may be quoted as RFC 4180 sets out, closing on its own line; a quote anywhere else, or a line end inside quotes, makes its row unreadable. A UTF-8 byte order mark before the header is skipped.
 pub(crate) fn parse(bytes: &[u8], layout: &Layout) -> Result<Vec<Row>, CsvError> {
     if layout.currency != "USD" {
         return Err(CsvError::CurrencyNotUsd);
@@ -319,13 +321,13 @@ fn number(text: &str, fewest: usize, most: usize) -> Option<u16> {
     digits.then(|| text.parse().ok()).flatten()
 }
 
-/// A record of the file: the line on which it starts, and its fields, or `None` when its quoting breaks RFC 4180.
+/// A record of the file: its line, and its fields, or `None` when its quoting is broken.
 struct Record {
     line: u64,
     fields: Option<Vec<Vec<u8>>>,
 }
 
-/// Splits a file into records as RFC 4180 sets out, with commas between fields. A record ends at `\n`, `\r\n`, or a lone `\r`, and blank lines are skipped. After a record whose quoting is broken, reading goes on from the next line, so one stray quote never joins rows.
+/// Splits a file into records by RFC 4180 quoting, with commas between fields, and one record to a line. A record ends at `\n`, `\r\n`, or a lone `\r`, and blank lines are skipped. A quoted field must close on its own line: a line end inside quotes breaks the record, so no quote, stray or not, can join rows. After a broken record, reading goes on from the next line.
 struct Records<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -376,6 +378,7 @@ impl<'a> Records<'a> {
                             self.step();
                             break;
                         }
+                        (b'\r' | b'\n', _) => return None,
                         (byte, _) => {
                             field.push(byte);
                             self.step();
