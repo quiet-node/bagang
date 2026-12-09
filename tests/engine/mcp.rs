@@ -455,7 +455,10 @@ fn a_read_only_key_finds_transactions_and_reads_the_sync_status_and_a_sorter_is_
     let (status, is_error) = client.call("accounts_and_sync_status", json!({}));
     assert!(!is_error, "{status}");
     assert_eq!(status["data"]["total"], 0);
-    assert_eq!(status["data"]["backups"]["last_backup_at"], Value::Null);
+    // The scheduler may have made the first backup already, so only the fields are checked.
+    let backups = status["data"]["backups"].as_object().unwrap();
+    assert!(backups.contains_key("last_backup_at"), "{status}");
+    assert!(backups.contains_key("last_failure"), "{status}");
 
     for (tool, arguments) in [
         ("find_transactions", search),
