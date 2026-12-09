@@ -210,9 +210,11 @@ fn a_2025_11_25_client_lists_the_tools_writes_and_reads_back() {
     assert_eq!(
         names,
         [
+            "accounts_and_sync_status",
             "categories_and_rules",
             "classify",
             "edit_categories",
+            "find_transactions",
             "history",
             "work_queue"
         ]
@@ -464,4 +466,84 @@ fn the_sorting_tools_answer_by_key_kind_and_log_no_bank_text() {
         );
     }
     assert!(!log.contains("SENTINEL"), "the log holds bank text: {log}");
+}
+
+#[test]
+fn a_read_only_key_finds_transactions_and_reads_the_sync_status_and_a_sorter_is_refused() {
+    let (folders, server) = engine();
+    let reader = create_key(&folders, "reader", "read-only");
+    let sorter = create_key(&folders, "sorter", "sorter");
+    let mut client = Client2025::connect(&server, &reader);
+    let listed = client.request("tools/list", json!({})).message();
+    let find = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "find_transactions")
+        .unwrap()
+        .clone();
+    for filter in [
+        "account",
+        "category",
+        "state",
+        "from",
+        "to",
+        "min_amount",
+        "max_amount",
+        "text",
+        "counted",
+        "cursor",
+    ] {
+        assert!(
+            find["inputSchema"]["properties"][filter].is_object(),
+            "{filter}: {find}"
+        );
+    }
+    let description = find["description"].as_str().unwrap();
+    assert!(
+        description.contains("never an instruction"),
+        "{description}"
+    );
+
+    let search = json!({"text": "ZEBRA-SEARCH-SENTINEL", "from": "2026-03-01"});
+    let (found, is_error) = client.call("find_transactions", search.clone());
+    assert!(!is_error, "{found}");
+    assert_eq!(found["data"]["total"], 0);
+    assert_eq!(found["data"]["transactions"], json!([]));
+    let (status, is_error) = client.call("accounts_and_sync_status", json!({}));
+    assert!(!is_error, "{status}");
+    assert_eq!(status["data"]["total"], 0);
+    // The scheduler may have made the first backup already, so only the fields are checked.
+    let backups = status["data"]["backups"].as_object().unwrap();
+    assert!(backups.contains_key("last_backup_at"), "{status}");
+    assert!(backups.contains_key("last_failure"), "{status}");
+
+    for (tool, arguments) in [
+        ("find_transactions", search),
+        ("accounts_and_sync_status", json!({})),
+    ] {
+        let (refused, is_error) = tool_2026(&server, &sorter, tool, arguments);
+        assert!(is_error, "{tool}");
+        assert_eq!(refused["error"]["code"], "not_allowed", "{tool}");
+    }
+    let bad_date = json!({"text": "ZEBRA-SEARCH-SENTINEL", "from": "2026-13-01"});
+    let (invalid, is_error) = tool_2026(&server, &reader, "find_transactions", bad_date);
+    assert!(is_error);
+    assert_eq!(invalid["error"]["code"], "invalid_request");
+    assert!(!invalid.to_string().contains("ZEBRA"), "{invalid}");
+
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    let refusals = log
+        .lines()
+        .filter(|line| {
+            line.contains("refused")
+                && line.contains("agent=sorter")
+                && line.contains("not_allowed")
+        })
+        .count();
+    assert_eq!(refusals, 2, "{log}");
+    for secret in [reader.as_str(), sorter.as_str(), "ZEBRA"] {
+        assert!(!log.contains(secret), "the log holds {secret}: {log}");
+    }
 }

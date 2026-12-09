@@ -307,7 +307,8 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::AccountNotFound
         | OpError::TransactionNotInQueue { .. }
         | OpError::TransactionNotFound { .. }
-        | OpError::CategoryNotFound { .. } => StatusCode::NOT_FOUND,
+        | OpError::CategoryNotFound { .. }
+        | OpError::ImportNotFound => StatusCode::NOT_FOUND,
         OpError::KeyMissing | OpError::KeyUnknown | OpError::KeyRemoved { .. } => {
             StatusCode::UNAUTHORIZED
         }

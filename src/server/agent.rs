@@ -51,6 +51,14 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Durati
             "/op/categories_and_rules",
             post(categories_and_rules).fallback(unknown),
         )
+        .route(
+            "/op/find_transactions",
+            post(find_transactions).fallback(unknown),
+        )
+        .route(
+            "/op/accounts_and_sync_status",
+            post(accounts_and_sync_status).fallback(unknown),
+        )
         .route("/op/work_queue", post(work_queue).fallback(unknown))
         .route("/op/classify", post(classify).fallback(unknown))
         .route_layer(middleware::from_fn(same_version))
@@ -101,6 +109,28 @@ async fn categories_and_rules(
 ) -> Response {
     run(engine, body, move |database, request| async move {
         ops::categories_and_rules(&database, caller, request).await
+    })
+    .await
+}
+
+async fn find_transactions(
+    State(engine): State<Engine>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    run(engine, body, move |database, request| async move {
+        ops::find_transactions(&database, caller, request).await
+    })
+    .await
+}
+
+async fn accounts_and_sync_status(
+    State(engine): State<Engine>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    run(engine, body, move |database, request| async move {
+        ops::accounts_and_sync_status(&database, caller, request).await
     })
     .await
 }

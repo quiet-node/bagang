@@ -7,6 +7,7 @@ mod backup;
 mod categories;
 mod category_requests;
 mod connection;
+mod find;
 mod history;
 mod imports;
 mod jobs;
@@ -15,6 +16,7 @@ mod keys;
 mod restore;
 mod rules;
 mod sync;
+mod sync_status;
 #[cfg(test)]
 pub(crate) mod testing;
 mod upgrade;
@@ -24,6 +26,7 @@ pub(crate) use accounts::{Account, AccountId};
 pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
 pub(crate) use categories::{Category, CategoryId};
 pub(crate) use category_requests::{CategoryKind, CategoryRequestId};
+pub(crate) use find::{Filter, FoundTransaction, TransactionState};
 pub(crate) use history::{Entry, EntryId};
 pub(crate) use imports::{Format, ImportId, ImportedRow};
 #[cfg(test)]
@@ -36,6 +39,7 @@ pub(crate) use restore::RestoreError;
 pub(crate) use rules::SetBy;
 pub(crate) use rules::{Classified, Explanation, QueueItem, Rule, RuleId};
 pub(crate) use sync::{Applied, ConnectionId, LinkId, PolledConnection, TransactionId};
+pub(crate) use sync_status::AccountStatus;
 pub(crate) use upgrade::SCHEMA_VERSION;
 
 use connection::Role;
@@ -92,6 +96,9 @@ pub(crate) enum StorageError {
     /// A rule in force holds the same merchant text.
     #[error("a rule holds this merchant text")]
     RuleExists(RuleId),
+    /// No file import has this identifier.
+    #[error("no file import has this identifier")]
+    ImportNotFound,
     /// The account is closed, and accepts no import (ADR-0024 decision 13).
     #[error("the account is closed")]
     AccountClosed,

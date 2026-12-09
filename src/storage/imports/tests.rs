@@ -444,3 +444,156 @@ fn a_transaction_only_an_excluded_import_supplied_leaves_the_work_queue() {
     assert_eq!(queued(&setup.path), 0);
     assert!(!transactions(&setup.path)[0].counted);
 }
+
+impl Setup {
+    fn exclude(
+        &self,
+        import: ImportId,
+    ) -> Result<(Option<crate::storage::BatchId>, bool), StorageError> {
+        self.database
+            .write(
+                owner(Operation::ExcludeImport),
+                Mode::Save,
+                move |journal| journal.exclude_import(import),
+            )
+            .blocking_recv()
+            .unwrap()
+    }
+}
+
+#[test]
+fn an_excluded_import_keeps_its_links_and_transactions_and_they_stop_being_counted() {
+    let setup = setup();
+    let imported = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![
+                row(None, 1234, "2026-12-01", "COFFEE"),
+                row(None, 500, "2026-12-02", "BUS"),
+            ],
+        )
+        .unwrap();
+    let (batch, excluded) = setup.exclude(imported.import).unwrap();
+    assert!(excluded);
+    assert!(batch.is_some());
+    assert!(file_imports(path(&setup))[0].excluded);
+    assert_eq!(file_links(path(&setup)).len(), 2, "the links are kept");
+    let stored = transactions(path(&setup));
+    assert_eq!(stored.len(), 2, "the transactions are kept");
+    assert!(stored.iter().all(|transaction| !transaction.counted));
+}
+
+#[test]
+fn an_exclusion_is_one_owner_batch_whose_one_entry_holds_what_an_undo_restores() {
+    let setup = setup();
+    let imported = setup
+        .import(
+            setup.account,
+            Format::Ofx,
+            vec![row(Some("F-1"), 1234, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    let (Some(batch), true) = setup.exclude(imported.import).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    let made = batches(path(&setup));
+    assert_eq!(
+        (made[2].actor.as_str(), made[2].operation.as_str()),
+        ("owner", "exclude_import")
+    );
+    let journal: Vec<_> = entries(path(&setup))
+        .into_iter()
+        .filter(|entry| entry.batch == batch.0)
+        .map(|entry| (entry.record, entry.field, entry.old, entry.new))
+        .collect();
+    // An undo writes the old value back to the field of the record: `excluded` false.
+    assert_eq!(
+        journal,
+        [(
+            ("file_import_id", imported.import.0),
+            Some("excluded".to_owned()),
+            Some("false".to_owned()),
+            Some("true".to_owned())
+        )]
+    );
+}
+
+#[test]
+fn excluding_an_excluded_import_changes_nothing_and_writes_no_batch() {
+    let setup = setup();
+    let imported = setup.import(setup.account, Format::Csv, vec![]).unwrap();
+    setup.exclude(imported.import).unwrap();
+    assert_eq!(setup.exclude(imported.import).unwrap(), (None, false));
+    assert_eq!(batches(path(&setup)).len(), 3);
+}
+
+#[test]
+fn an_import_that_does_not_exist_cannot_be_excluded() {
+    let setup = setup();
+    assert!(matches!(
+        setup.exclude(ImportId(9)),
+        Err(StorageError::ImportNotFound)
+    ));
+    assert_eq!(batches(path(&setup)).len(), 1);
+}
+
+#[test]
+fn an_import_into_a_closed_account_can_still_be_excluded() {
+    let setup = setup();
+    let imported = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 1234, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    setup.close(setup.account);
+    assert!(setup.exclude(imported.import).unwrap().1);
+    assert!(!transactions(path(&setup))[0].counted);
+}
+
+#[test]
+fn a_file_excluded_from_the_wrong_account_is_imported_again_into_the_right_one_as_a_new_source() {
+    let setup = setup();
+    let (_, right) = setup
+        .database
+        .write(owner(Operation::CreateAccount), Mode::Save, |journal| {
+            journal.create_account("Savings")
+        })
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let rows = || vec![row(None, 1234, "2026-12-01", "COFFEE")];
+    let wrong = setup.import(setup.account, Format::Csv, rows()).unwrap();
+    setup.exclude(wrong.import).unwrap();
+    let again = setup.import(right, Format::Csv, rows()).unwrap();
+    assert_eq!(again.import, ImportId(2));
+    let stored = transactions(path(&setup));
+    assert_eq!(
+        stored
+            .iter()
+            .map(|transaction| (transaction.account, transaction.counted))
+            .collect::<Vec<_>>(),
+        [(setup.account, false), (right, true)]
+    );
+}
+
+#[test]
+fn a_csv_row_takes_the_category_of_the_rule_it_matches() {
+    let setup = setup();
+    let coffee = crate::storage::testing::add_spending_category(&setup.path, "Test coffee");
+    let rule = crate::storage::testing::add_rule(&setup.path, "starbucks", coffee);
+    setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "STARBUCKS   STORE 12")],
+        )
+        .unwrap();
+    let stored = &transactions(&setup.path)[0];
+    assert_eq!(
+        (stored.category, stored.category_set_by_rule),
+        (Some(coffee), Some(rule))
+    );
+}

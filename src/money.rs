@@ -5,7 +5,19 @@ use std::str::FromStr;
 /// An amount: an `i64` count of cents. Positive means money left the account; negative means money entered it.
 ///
 /// It offers only checked arithmetic and implements no arithmetic operator, so `+` on two amounts does not compile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+    rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(transparent)]
 pub(crate) struct Cents(i64);
 

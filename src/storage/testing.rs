@@ -455,20 +455,6 @@ pub(crate) fn end_links(path: &Path, transaction: super::TransactionId) {
     .unwrap();
 }
 
-/// Marks `transaction` as a duplicate of `original`.
-pub(crate) fn mark_duplicate(
-    path: &Path,
-    transaction: super::TransactionId,
-    original: super::TransactionId,
-) {
-    let conn = Connection::open(path).unwrap();
-    conn.execute(
-        "UPDATE transactions SET duplicate_of_id = ?2 WHERE id = ?1",
-        [transaction.0, original.0],
-    )
-    .unwrap();
-}
-
 /// Adds a rule of `text` and `category`, made by a batch of its own, and returns it.
 pub(crate) fn add_rule(path: &Path, text: &str, category: i64) -> super::RuleId {
     let conn = Connection::open(path).unwrap();
@@ -529,6 +515,21 @@ pub(crate) fn rules(path: &Path) -> Vec<StoredRule> {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap()
+}
+
+/// Marks the transaction `transaction` as a duplicate of `of`, as the owner's mark-duplicate command will.
+pub(crate) fn mark_duplicate(
+    path: &Path,
+    transaction: super::TransactionId,
+    of: super::TransactionId,
+) {
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE transactions SET duplicate_of_id = ?1 WHERE id = ?2",
+            rusqlite::params![of.0, transaction.0],
+        )
+        .unwrap();
 }
 
 /// A stored file import.
