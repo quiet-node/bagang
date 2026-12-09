@@ -130,6 +130,7 @@ fn opening_a_new_file_creates_the_current_schema() {
         [
             "accounts",
             "batches",
+            "categories",
             "category_requests",
             "journal_entries",
             "keys",
@@ -409,6 +410,7 @@ fn every_reference_is_a_foreign_key_and_none_cascades() {
     let expected: BTreeSet<String> = [
         "batches.agent_key_id -> keys.id",
         "batches.undone_by_batch_id -> batches.id",
+        "categories.merged_into_category_id -> categories.id",
         "category_requests.applied_batch_id -> batches.id",
         "category_requests.created_batch_id -> batches.id",
         "category_requests.key_id -> keys.id",
@@ -740,4 +742,30 @@ fn a_category_request_holds_a_known_change_kind_and_state_and_keeps_its_facts() 
         &conn,
         "UPDATE category_requests SET state = 'declined', applied_batch_id = NULL",
     );
+}
+
+#[test]
+fn a_category_holds_a_known_kind_and_a_plain_name_unique_ignoring_case_and_is_never_deleted() {
+    let (_dir, conn) = fresh_schema();
+    let insert = |values: &str| {
+        format!(
+            "INSERT INTO categories (name, folded_name, kind, merged_into_category_id) VALUES ({values})"
+        )
+    };
+    for refused in [
+        "'Tea', 'tea', 'savings', NULL",
+        "'Tea', 'tea', NULL, NULL",
+        "NULL, 'tea', 'spending', NULL",
+        "'Tea', NULL, 'spending', NULL",
+        "'', '', 'spending', NULL",
+        "'12345678901234567890123456789012345678901', '12345678901234567890123456789012345678901', 'spending', NULL",
+        "'GROCERIES', 'groceries', 'spending', NULL",
+        "'Tea', 'tea', 'spending', 999",
+    ] {
+        assert_refused(&conn, &insert(refused));
+    }
+    conn.execute_batch(&insert("'Tea', 'tea', 'spending', 1"))
+        .unwrap();
+    assert_refused(&conn, "DELETE FROM categories");
+    assert_refused(&conn, "DELETE FROM categories WHERE name = 'Tea'");
 }

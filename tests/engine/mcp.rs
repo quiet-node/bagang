@@ -207,7 +207,10 @@ fn a_2025_11_25_client_lists_the_tools_writes_and_reads_back() {
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["edit_categories", "history"]);
+    assert_eq!(
+        names,
+        ["categories_and_rules", "edit_categories", "history"]
+    );
     let schema = &listed["result"]["tools"]
         .as_array()
         .unwrap()
@@ -253,6 +256,11 @@ fn a_2026_07_28_client_writes_previews_and_reads_back_without_a_session() {
     let (again, is_error) = tool_2026(&server, &full, "edit_categories", create);
     assert!(is_error);
     assert_eq!(again["error"]["code"], "category_request_waiting");
+
+    let (listed, is_error) = tool_2026(&server, &full, "categories_and_rules", json!({}));
+    assert!(!is_error, "{listed}");
+    assert_eq!(listed["data"]["total"], 22);
+    assert_eq!(listed["data"]["categories"][0]["kind"], "spending");
 
     let (history, is_error) = tool_2026(&server, &full, "history", json!({}));
     assert!(!is_error, "{history}");

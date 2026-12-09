@@ -2,13 +2,13 @@
 
 use crate::app::{self, CategoryCommand, KeyCommand, Kind};
 use crate::ops::{
-    BackupRequest, Change, CreateKeyRequest, EditCategoriesRequest, HistoryRequest,
-    ListKeysRequest, RemoveKeyRequest, RestoreRequest, StatusRequest, VERSION,
+    BackupRequest, CategoriesRequest, Change, CreateKeyRequest, EditCategoriesRequest,
+    HistoryRequest, ListKeysRequest, RemoveKeyRequest, RestoreRequest, StatusRequest, VERSION,
 };
 use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
-use crate::storage::{CategoryKind, EntryId, KeyId, KeyKind};
+use crate::storage::{CategoryId, CategoryKind, EntryId, KeyId, KeyKind};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::path::Path;
 use std::process::ExitCode;
@@ -65,7 +65,7 @@ pub(crate) async fn key(settings: &Settings, command: KeyCommand) -> anyhow::Res
     }
 }
 
-/// Runs `bagang category create`, the agent operation `edit_categories`, as [`agent_operation`] does.
+/// Runs `bagang category create`, the agent operation `edit_categories`, and `bagang category list`, the agent operation `categories_and_rules`, as [`agent_operation`] does.
 pub(crate) async fn category(
     settings: &Settings,
     key: Option<&Secret>,
@@ -89,6 +89,12 @@ pub(crate) async fn category(
                 preview,
             };
             agent_operation(settings, key, "edit_categories", &request).await
+        }
+        CategoryCommand::List { cursor } => {
+            let request = CategoriesRequest {
+                cursor: cursor.map(CategoryId),
+            };
+            agent_operation(settings, key, "categories_and_rules", &request).await
         }
     }
 }

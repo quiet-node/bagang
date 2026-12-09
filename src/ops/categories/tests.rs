@@ -157,3 +157,52 @@ fn the_request_names_its_fields_and_refuses_others() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_create_request_for_a_name_a_category_holds_is_refused_ignoring_case_with_nothing_written()
+ {
+    let (_dir, path, database, caller) = setup().await;
+    testing::add_category(&path, "Café Crème", "spending");
+    for name in [
+        "Groceries",
+        "GROCERIES",
+        " groceries\u{200B} ",
+        "CAFÉ CRÈME",
+    ] {
+        for preview in [false, true] {
+            let refused =
+                edit_categories(&database, caller.clone(), create(name, preview), now()).await;
+            assert!(
+                matches!(refused, Err(OpError::CategoryNameTaken)),
+                "{name}: {refused:?}"
+            );
+        }
+    }
+    drop(database);
+    assert_eq!(testing::batches(&path).len(), 1);
+    assert!(testing::category_requests(&path).is_empty());
+}
+
+#[tokio::test]
+async fn a_merged_category_s_name_stays_taken() {
+    let (_dir, path, database, caller) = setup().await;
+    testing::merge_category(&path, 2, 1);
+    let name = testing::categories(&path)[1].1.clone();
+    let refused = edit_categories(&database, caller, create(&name, false), now()).await;
+    assert!(
+        matches!(refused, Err(OpError::CategoryNameTaken)),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn every_starter_category_name_is_already_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    drop(storage::open(&path).unwrap());
+    let names = testing::categories(&path);
+    assert!(!names.is_empty());
+    for (_, name, _) in names {
+        assert_eq!(clean_name(&name).unwrap(), name);
+    }
+}

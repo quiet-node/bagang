@@ -5,7 +5,7 @@
 //! A tool answers with the response envelope as its result: an `ok:false` envelope is a tool result with `isError: true` (ADR-0025 decision 7). Each refusal is a line in the log, as on the HTTP path.
 
 use super::{REQUEST_LIMIT, within};
-use crate::ops::{self, Caller, EditCategoriesRequest, HistoryRequest, OpError};
+use crate::ops::{self, Caller, CategoriesRequest, EditCategoriesRequest, HistoryRequest, OpError};
 use crate::server::{ErrorBody, Failure, INTERNAL_ANSWER, Success, answer};
 use crate::storage::Database;
 use axum::Router;
@@ -139,6 +139,23 @@ impl Tools {
         let database = Arc::clone(&self.database);
         self.run(&parts, async move |caller| {
             ops::history(&database, caller, request?).await
+        })
+        .await
+    }
+
+    /// Categories and rules (ADR-0025 decision 1).
+    #[tool(
+        name = "categories_and_rules",
+        description = "List the categories with their kinds (spending, income, or transfer), 50 a page with a cursor and a total. Needs a read-only, sorter, or full key."
+    )]
+    async fn categories_and_rules(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(Arguments(request)): Parameters<Arguments<CategoriesRequest>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let database = Arc::clone(&self.database);
+        self.run(&parts, async move |caller| {
+            ops::categories_and_rules(&database, caller, request?).await
         })
         .await
     }
