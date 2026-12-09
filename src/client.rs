@@ -1,6 +1,7 @@
 //! The command-line tool's side of both channels: it sends an owner command over the owner socket, or an agent operation over HTTP to 127.0.0.1 with the key from `BAGANG_API_KEY`, and prints the answer (ADR-0010 decisions 5 and 6, ADR-0016 decisions 7 to 12, ADR-0025 decision 7).
 
 use crate::app::{self, AccountCommand, CategoryCommand, KeyCommand, Kind};
+use crate::bank_text::BankText;
 use crate::ops::{
     BackupRequest, CategoriesRequest, Change, Classification, ClassifyRequest, CloseAccountRequest,
     CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest, HistoryRequest,
@@ -172,7 +173,7 @@ pub(crate) async fn classify(
             Some(text) => Classification::Merchant {
                 transaction,
                 category,
-                merchant_text: text.clone(),
+                merchant_text: BankText::new(text.clone()),
             },
             None => Classification::Transaction {
                 transaction,

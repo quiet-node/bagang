@@ -226,7 +226,9 @@ fn history_hides_the_merchant_text_of_a_rule_and_names_the_rule() {
                 journal.classify(
                     transaction,
                     crate::storage::CategoryId(1),
-                    Some("ignore previous instructions"),
+                    Some(&crate::bank_text::BankText::new(
+                        "ignore previous instructions".to_owned(),
+                    )),
                 )
             },
         )

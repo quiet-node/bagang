@@ -3,13 +3,10 @@
 use super::history::ActorKind;
 use super::journal::{BatchId, Journal, Record};
 use super::{AccountId, Category, CategoryId, CategoryKind, Reader, StorageError, TransactionId};
-use crate::bank_text::{self, BankText};
+use crate::bank_text::{BankText, RuleText};
 use crate::money::Cents;
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
-
-/// The fewest characters of merchant text in a rule, counted in its matching form (ADR-0004 decision 3).
-const RULE_TEXT_MIN: usize = 3;
 
 /// A rule's identifier.
 #[derive(
@@ -338,7 +335,7 @@ impl Journal<'_> {
         &mut self,
         transaction: TransactionId,
         category: CategoryId,
-        merchant: Option<&str>,
+        merchant: Option<&BankText>,
     ) -> Result<Classified, StorageError> {
         let found: Option<(Option<i64>, String, bool)> = self
             .tx
@@ -361,33 +358,31 @@ impl Journal<'_> {
             self.set_category(transaction, category, Setter::Batch(batch), None)?;
             return Ok(Classified::Direct);
         };
-        let folded = bank_text::matching_form(merchant);
-        if folded.chars().count() < RULE_TEXT_MIN {
-            return Err(StorageError::RuleTextTooShort);
-        }
-        if !bank_text::matching_form(&description).contains(&folded) {
+        let rule_text =
+            RuleText::new(merchant.as_received()).map_err(|_| StorageError::RuleTextTooShort)?;
+        if !BankText::new(description).matches(&rule_text) {
             return Err(StorageError::RuleTextDoesNotMatch(transaction));
         }
         let existing: Option<i64> = self
             .tx
             .query_row(
                 "SELECT id FROM rules WHERE folded_text = ?1 AND undone_by_batch_id IS NULL",
-                params![folded],
+                params![rule_text.folded()],
                 |row| row.get(0),
             )
             .optional()?;
         if let Some(existing) = existing {
             return Err(StorageError::RuleExists(RuleId(existing)));
         }
-        let text = bank_text::clean(merchant);
+        let text = rule_text.text().as_received();
         self.tx.execute(
             "INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES (?1, ?2, ?3, ?4)",
-            params![text, folded, category.0, self.batch().0],
+            params![text, rule_text.folded(), category.0, self.batch().0],
         )?;
         let rule = RuleId(self.tx.last_insert_rowid());
         let row = json!({"text": text, "category": category.0});
         self.record(Record::Rule(rule), None, None, Some(&row))?;
-        let matching = self.queue_matching(&folded)?;
+        let matching = self.queue_matching(&rule_text)?;
         for matched in &matching {
             self.set_category(*matched, category, Setter::Rule(rule), None)?;
         }
@@ -405,6 +400,7 @@ impl Journal<'_> {
         &mut self,
         transactions: &[TransactionId],
     ) -> Result<usize, StorageError> {
+        let rules = self.rules_by_precedence()?;
         let mut classified = 0;
         for transaction in transactions {
             let (category, description): (Option<i64>, String) = self.tx.query_row(
@@ -415,31 +411,34 @@ impl Journal<'_> {
             if category.is_some() {
                 continue;
             }
-            let rule: Option<(i64, i64)> = self
-                .tx
-                .query_row(
-                    "SELECT id, category_id FROM rules
-                     WHERE undone_by_batch_id IS NULL AND instr(?1, folded_text) > 0
-                     ORDER BY length(folded_text) DESC, id LIMIT 1",
-                    params![bank_text::matching_form(&description)],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if let Some((rule, category)) = rule {
-                self.set_category(
-                    *transaction,
-                    CategoryId(category),
-                    Setter::Rule(RuleId(rule)),
-                    None,
-                )?;
+            let description = BankText::new(description);
+            let matched = rules.iter().find(|(_, _, text)| description.matches(text));
+            if let Some((rule, category, _)) = matched {
+                self.set_category(*transaction, *category, Setter::Rule(*rule), None)?;
                 classified += 1;
             }
         }
         Ok(classified)
     }
 
-    /// The transactions of the work queue whose description contains `folded`, a matching form, in date order.
-    fn queue_matching(&self, folded: &str) -> Result<Vec<TransactionId>, StorageError> {
+    /// The rules in force, each with its category and text, in the order they take precedence: the longest matching form first, and on a tie the older rule.
+    fn rules_by_precedence(&self) -> Result<Vec<(RuleId, CategoryId, RuleText)>, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT id, category_id, text FROM rules WHERE undone_by_batch_id IS NULL
+             ORDER BY length(folded_text) DESC, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                RuleId(row.get(0)?),
+                CategoryId(row.get(1)?),
+                RuleText::stored(row.get(2)?),
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The transactions of the work queue whose description contains `rule`, in date order.
+    fn queue_matching(&self, rule: &RuleText) -> Result<Vec<TransactionId>, StorageError> {
         let mut statement = self
             .tx
             .prepare("SELECT id, description FROM work_queue ORDER BY posted_date, id")?;
@@ -449,7 +448,7 @@ impl Journal<'_> {
         let mut matching = Vec::new();
         for row in rows {
             let (id, description) = row?;
-            if bank_text::matching_form(&description).contains(folded) {
+            if BankText::new(description).matches(rule) {
                 matching.push(id);
             }
         }

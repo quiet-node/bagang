@@ -19,8 +19,13 @@ impl BankText {
         &self.0
     }
 
+    /// Whether this text contains the merchant text of `rule`, ignoring case, repeated spaces, and control and invisible characters (ADR-0004 decision 1).
+    pub(crate) fn matches(&self, rule: &RuleText) -> bool {
+        matching_form(&self.0).contains(&rule.folded)
+    }
+
     /// The copy an agent receives: control and invisible characters removed, cut at 200 characters (ADR-0008 decisions 2 and 4).
-    pub(crate) fn cleaned(&self) -> String {
+    fn cleaned(&self) -> String {
         self.0
             .chars()
             .filter(|c| shown(*c))
@@ -35,22 +40,85 @@ impl fmt::Debug for BankText {
     }
 }
 
+/// Bank text an agent sends, such as the merchant text of a rule: read as given, and held as bank text from then on.
+impl<'de> serde::Deserialize<'de> for BankText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self)
+    }
+}
+
+impl rmcp::schemars::JsonSchema for BankText {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        String::schema_name()
+    }
+
+    fn json_schema(generator: &mut rmcp::schemars::SchemaGenerator) -> rmcp::schemars::Schema {
+        String::json_schema(generator)
+    }
+}
+
 impl serde::Serialize for BankText {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.cleaned())
     }
 }
 
-/// `text` with control and invisible characters removed, not cut.
-pub(crate) fn clean(text: &str) -> String {
-    text.chars().filter(|c| shown(*c)).collect()
+/// The fewest characters of merchant text in a rule, counted in its matching form (ADR-0004 decision 3).
+const RULE_TEXT_MIN: usize = 3;
+
+/// The merchant text of a rule: bank text an agent named, held cleaned of control and invisible characters, with its matching form. Like [`BankText`], its `Debug` prints `[bank text]` and it has no `Display`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RuleText {
+    text: BankText,
+    folded: String,
+}
+
+/// Merchant text whose matching form is under 3 characters.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RuleTextTooShort;
+
+impl RuleText {
+    /// The rule text an agent named: cleaned, and at least 3 characters in its matching form, with repeated spaces counted as one (ADR-0004 decision 3).
+    pub(crate) fn new(merchant: &str) -> Result<Self, RuleTextTooShort> {
+        let cleaned: String = merchant.chars().filter(|c| shown(*c)).collect();
+        let rule = Self::stored(cleaned);
+        if rule.folded.chars().count() < RULE_TEXT_MIN {
+            return Err(RuleTextTooShort);
+        }
+        Ok(rule)
+    }
+
+    /// A rule's text as the `storage` module wrote it, already cleaned.
+    pub(crate) fn stored(text: String) -> Self {
+        let folded = matching_form(&text);
+        Self {
+            text: BankText::new(text),
+            folded,
+        }
+    }
+
+    /// The cleaned text, as agents receive it in `bank_text`, and for the `storage` module to write.
+    pub(crate) fn text(&self) -> &BankText {
+        &self.text
+    }
+
+    /// The matching form, for the `storage` module to write and compare: two rules have the same text when these are equal.
+    pub(crate) fn folded(&self) -> &str {
+        &self.folded
+    }
+}
+
+impl fmt::Debug for RuleText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[bank text]")
+    }
 }
 
 /// The form in which merchant text is matched and compared (ADR-0004 decisions 1 and 3): cleaned, each run of spaces made one space, and upper and lower case folded beyond ASCII, upper case first so that a letter such as ß folds with its upper-case spelling.
-pub(crate) fn matching_form(text: &str) -> String {
+fn matching_form(text: &str) -> String {
     let mut spaced = String::with_capacity(text.len());
     let mut after_space = false;
-    for c in clean(text).chars() {
+    for c in text.chars().filter(|c| shown(*c)) {
         if c.is_whitespace() {
             if !after_space {
                 spaced.push(' ');

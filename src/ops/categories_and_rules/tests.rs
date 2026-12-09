@@ -1,4 +1,5 @@
 use super::{Answer, Categories, CategoriesRequest, categories_and_rules};
+use crate::bank_text::BankText;
 use crate::ops::{
     Agent, Caller, Classification, ClassifyRequest, CreateKeyRequest, OpError, PAGE, classify,
     create_key,
@@ -215,7 +216,7 @@ async fn rules_are_listed_with_their_merchant_text_only_in_bank_text() {
     let merchant = Classification::Merchant {
         transaction,
         category: DINING,
-        merchant_text: "Star\u{200b}bucks".to_owned(),
+        merchant_text: BankText::new("Star\u{200b}bucks".to_owned()),
     };
     classify_one(&database, &full, merchant).await;
     let caller = sorter(&database).await;
@@ -277,7 +278,7 @@ async fn the_explanation_names_the_rule_with_its_text_and_who_set_it_and_when() 
     let merchant = Classification::Merchant {
         transaction,
         category: DINING,
-        merchant_text: "STARBUCKS".to_owned(),
+        merchant_text: BankText::new("STARBUCKS".to_owned()),
     };
     let batch = classify_one(&database, &full, merchant).await;
     let reader = agent(&database, KeyKind::ReadOnly).await;
@@ -302,7 +303,7 @@ async fn the_explanation_names_the_rule_with_its_text_and_who_set_it_and_when() 
         panic!("{explanation:?}");
     };
     assert_eq!(*rule, RuleId(1));
-    assert_eq!(bank_text.cleaned(), "STARBUCKS");
+    assert_eq!(serde_json::to_value(bank_text).unwrap(), "STARBUCKS");
     assert_eq!(
         (*rule_batch, agent.as_deref(), *at),
         (batch, Some("full"), now())

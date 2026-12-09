@@ -478,7 +478,7 @@ pub(crate) fn add_rule(path: &Path, text: &str, category: i64) -> super::RuleId 
     .unwrap();
     conn.execute(
         "INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES (?1, ?2, ?3, last_insert_rowid())",
-        rusqlite::params![text, crate::bank_text::matching_form(text), category],
+        rusqlite::params![text, crate::bank_text::RuleText::stored(text.to_owned()).folded(), category],
     )
     .unwrap();
     super::RuleId(conn.last_insert_rowid())

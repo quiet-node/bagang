@@ -1,4 +1,5 @@
 use super::{Classification, Classified, ClassifyRequest, CreatedRule, Skipped, classify};
+use crate::bank_text::BankText;
 use crate::ops::{Agent, Caller, CreateKeyRequest, OpError, create_key};
 use crate::storage::{
     self, AccountId, CategoryId, DATABASE_FILE, Database, KeyKind, Opened, TransactionId, testing,
@@ -103,7 +104,7 @@ fn merchant(transaction: TransactionId, category: CategoryId, text: &str) -> Cla
     Classification::Merchant {
         transaction,
         category,
-        merchant_text: text.to_owned(),
+        merchant_text: BankText::new(text.to_owned()),
     }
 }
 

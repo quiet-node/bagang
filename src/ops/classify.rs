@@ -1,6 +1,7 @@
 //! Classify (ADR-0025 decision 1, ADR-0004 decisions 3, 4, 8 and 10): an agent assigns categories to transactions in the work queue, each for this transaction only or for the merchant from now on.
 
 use super::{Caller, OpError, gone};
+use crate::bank_text::BankText;
 use crate::storage::{
     Actor, BatchId, CategoryId, CategoryKind, Classified as Done, Database, KeyKind, Mode,
     NewBatch, Operation, RuleId, TransactionId,
@@ -35,12 +36,12 @@ pub(crate) enum Classification {
     Merchant {
         transaction: TransactionId,
         category: CategoryId,
-        merchant_text: String,
+        merchant_text: BankText,
     },
 }
 
 impl Classification {
-    fn parts(&self) -> (TransactionId, CategoryId, Option<&str>) {
+    fn parts(&self) -> (TransactionId, CategoryId, Option<&BankText>) {
         match self {
             Self::Transaction {
                 transaction,

@@ -189,7 +189,7 @@ proptest! {
                     let id = TransactionId(i64::try_from(transaction % held).unwrap() + 1);
                     let mode = if preview { Mode::Preview } else { Mode::Save };
                     let ok = write(&database, Operation::Classify, mode, move |journal| {
-                        journal.classify(id, CategoryId(category), Some(TEXTS[text])).map(drop)
+                        journal.classify(id, CategoryId(category), Some(&crate::bank_text::BankText::new(TEXTS[text].to_owned()))).map(drop)
                     });
                     ok && !preview
                 }
