@@ -88,8 +88,8 @@ pub(crate) enum Classified {
     Skipped,
     /// The transaction took the category, set by this batch.
     Direct,
-    /// The rule was made and classified `classified` transactions of the queue, this one among them.
-    Rule { id: RuleId, classified: u64 },
+    /// The rule was made, and the transaction took its category, set by the rule. [`Journal::sweep_queue`] then gives it the rest of the queue it matches.
+    Rule { id: RuleId },
 }
 
 /// What sets a category: the batch of a direct change, or a rule.
@@ -330,7 +330,7 @@ impl Journal<'_> {
         }
     }
 
-    /// Classifies `transaction` of the work queue into `category`, an offered category, with its journal entry (ADR-0004 decisions 3, 4 and 10). With `merchant`, it makes a rule of that text and the category, and the rule classifies every transaction of the queue it matches, this one among them. A transaction that has a category is skipped, with its rule. A transaction that is not in the queue is refused.
+    /// Classifies `transaction` of the work queue into `category`, an offered category, with its journal entry (ADR-0004 decisions 3 and 4). With `merchant`, it makes a rule of that text and the category, and the transaction takes the category set by the rule; the caller sweeps the rest of the queue with [`Journal::sweep_queue`] once every transaction of the call has its own classification. A transaction that has a category is skipped, with its rule. A transaction that is not in the queue is refused.
     pub(crate) fn classify(
         &mut self,
         transaction: TransactionId,
@@ -382,15 +382,39 @@ impl Journal<'_> {
         let rule = RuleId(self.tx.last_insert_rowid());
         let row = json!({"text": text, "category": category.0});
         self.record(Record::Rule(rule), None, None, Some(&row))?;
-        let matching = self.queue_matching(&rule_text)?;
-        for matched in &matching {
-            self.set_category(*matched, category, Setter::Rule(rule), None)?;
+        self.set_category(transaction, category, Setter::Rule(rule), None)?;
+        Ok(Classified::Rule { id: rule })
+    }
+
+    /// Gives each transaction left in the work queue that one of the rules `made` matches the category of that rule, the longest text first and on a tie the older rule, in date order (ADR-0004 decision 10). Returns how many transactions each rule classified, in the order of `made`.
+    pub(crate) fn sweep_queue(&mut self, made: &[RuleId]) -> Result<Vec<u64>, StorageError> {
+        let rules: Vec<_> = self
+            .rules_by_precedence()?
+            .into_iter()
+            .filter(|(rule, _, _)| made.contains(rule))
+            .collect();
+        let mut counts = vec![0_u64; made.len()];
+        if rules.is_empty() {
+            return Ok(counts);
         }
-        Ok(Classified::Rule {
-            id: rule,
-            classified: u64::try_from(matching.len())
-                .map_err(|error| StorageError::Internal(Box::new(error)))?,
-        })
+        for (transaction, description) in self.queue()? {
+            let Some((rule, category, _)) =
+                rules.iter().find(|(_, _, text)| description.matches(text))
+            else {
+                continue;
+            };
+            self.set_category(transaction, *category, Setter::Rule(*rule), None)?;
+            if let Some(count) = made
+                .iter()
+                .position(|id| id == rule)
+                .and_then(|at| counts.get_mut(at))
+            {
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| StorageError::Internal("a rule's count overflowed".into()))?;
+            }
+        }
+        Ok(counts)
     }
 
     /// Gives each of `transactions` that has no category the category of the rule in force it matches, with the rule as what set it: the longest text wins, and on a tie the older rule (ADR-0004 decision 1). Returns how many it classified.
@@ -437,22 +461,15 @@ impl Journal<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The transactions of the work queue whose description contains `rule`, in date order.
-    fn queue_matching(&self, rule: &RuleText) -> Result<Vec<TransactionId>, StorageError> {
+    /// Every transaction of the work queue with its description, in date order.
+    fn queue(&self) -> Result<Vec<(TransactionId, BankText)>, StorageError> {
         let mut statement = self
             .tx
             .prepare("SELECT id, description FROM work_queue ORDER BY posted_date, id")?;
         let rows = statement.query_map([], |row| {
-            Ok((TransactionId(row.get(0)?), row.get::<_, String>(1)?))
+            Ok((TransactionId(row.get(0)?), BankText::new(row.get(1)?)))
         })?;
-        let mut matching = Vec::new();
-        for row in rows {
-            let (id, description) = row?;
-            if BankText::new(description).matches(rule) {
-                matching.push(id);
-            }
-        }
-        Ok(matching)
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Gives `transaction`, which has no category, the category `category` set by `setter`, with its journal entry. A category carried over from the pending transaction `carried_from` names it (ADR-0023 decision 28).

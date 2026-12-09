@@ -1,12 +1,10 @@
 //! The command-line tool's side of both channels: it sends an owner command over the owner socket, or an agent operation over HTTP to 127.0.0.1 with the key from `BAGANG_API_KEY`, and prints the answer (ADR-0010 decisions 5 and 6, ADR-0016 decisions 7 to 12, ADR-0025 decision 7).
 
 use crate::app::{self, AccountCommand, CategoryCommand, ImportCommand, KeyCommand, Kind};
-use crate::bank_text::BankText;
 use crate::ops::{
-    BackupRequest, CategoriesRequest, Change, Classification, ClassifyRequest, CloseAccountRequest,
-    CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest, HistoryRequest,
-    ImportOfxRequest, ListAccountsRequest, ListKeysRequest, RemoveKeyRequest, RestoreRequest,
-    StatusRequest, VERSION, WorkQueueRequest,
+    BackupRequest, CategoriesRequest, Change, CloseAccountRequest, CreateAccountRequest,
+    CreateKeyRequest, EditCategoriesRequest, HistoryRequest, ImportOfxRequest, ListAccountsRequest,
+    ListKeysRequest, RemoveKeyRequest, RestoreRequest, StatusRequest, VERSION, WorkQueueRequest,
 };
 use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
@@ -180,27 +178,28 @@ pub(crate) async fn classify(
     key: Option<&Secret>,
     command: Classify,
 ) -> anyhow::Result<ExitCode> {
-    let category = CategoryId(command.category);
-    let transactions = command
+    // The request is written as JSON here, not through `ClassifyRequest`: `BankText` serializes only the cleaned copy that agents receive, cut at 200 characters, and the merchant text the owner typed goes to the engine whole.
+    let transactions: Vec<serde_json::Value> = command
         .transactions
         .into_iter()
-        .map(TransactionId)
         .map(|transaction| match &command.merchant {
-            Some(text) => Classification::Merchant {
-                transaction,
-                category,
-                merchant_text: BankText::new(text.clone()),
-            },
-            None => Classification::Transaction {
-                transaction,
-                category,
-            },
+            Some(text) => serde_json::json!({
+                "scope": "merchant",
+                "transaction": transaction,
+                "category": command.category,
+                "merchant_text": text,
+            }),
+            None => serde_json::json!({
+                "scope": "transaction",
+                "transaction": transaction,
+                "category": command.category,
+            }),
         })
         .collect();
-    let request = ClassifyRequest {
-        transactions,
-        preview: command.preview,
-    };
+    let request = serde_json::json!({
+        "transactions": transactions,
+        "preview": command.preview,
+    });
     agent_operation(settings, key, "classify", &request).await
 }
 

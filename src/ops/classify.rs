@@ -127,13 +127,21 @@ pub(crate) async fn classify(
                         rule_skipped: merchant.is_some(),
                     }),
                     Done::Direct => answer.classified.push(transaction),
-                    Done::Rule { id, classified } => answer.rules.push(CreatedRule {
+                    Done::Rule { id } => answer.rules.push(CreatedRule {
                         id,
                         transaction,
                         category,
-                        classified,
+                        classified: 1,
                     }),
                 }
+            }
+            // Each transaction of the call has taken its own classification; the new rules then sort the rest of the queue.
+            let made: Vec<RuleId> = answer.rules.iter().map(|rule| rule.id).collect();
+            for (rule, swept) in answer.rules.iter_mut().zip(journal.sweep_queue(&made)?) {
+                rule.classified = rule
+                    .classified
+                    .checked_add(swept)
+                    .ok_or_else(|| OpError::Internal("a rule's count overflowed".into()))?;
             }
             Ok::<_, OpError>(answer)
         })

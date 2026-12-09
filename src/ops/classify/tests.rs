@@ -548,3 +548,77 @@ fn every_classification_states_its_scope_and_there_is_no_default() {
         assert!(parse(refused).is_err(), "{refused}");
     }
 }
+
+#[tokio::test]
+async fn each_transaction_of_a_call_keeps_its_own_classification_before_a_new_rule_sweeps_the_queue()
+ {
+    let engine = engine();
+    let cafe = engine.add("BLUE COFFEE CO");
+    let beans = engine.add("FARM MARKET COFFEE BEANS");
+    let other = engine.add("COFFEE CART");
+    let caller = engine.agent(KeyKind::Full).await;
+    let answer = engine
+        .classify(
+            &caller,
+            vec![merchant(cafe, DINING, "COFFEE"), only(beans, GROCERIES)],
+            false,
+        )
+        .await
+        .unwrap();
+    let rule = testing::rules(&engine.path)[0].id;
+    let batch = answer.batch.unwrap();
+    assert!(answer.skipped.is_empty(), "{answer:?}");
+    assert_eq!(answer.classified, [beans]);
+    assert_eq!(
+        answer.rules,
+        [CreatedRule {
+            id: rule,
+            transaction: cafe,
+            category: DINING,
+            classified: 2
+        }]
+    );
+    assert_eq!(
+        engine.categories(),
+        [
+            (Some(DINING.0), None, Some(rule.0)),
+            (Some(GROCERIES.0), Some(batch.0), None),
+            (Some(DINING.0), None, Some(rule.0)),
+        ]
+    );
+    let _ = other;
+}
+
+#[tokio::test]
+async fn rules_made_in_one_call_sweep_the_queue_longest_text_first() {
+    let engine = engine();
+    let trip = engine.add("UBER TRIP 1");
+    let eats = engine.add("UBER EATS 1");
+    let more_eats = engine.add("UBER EATS 2");
+    let pool = engine.add("UBER POOL");
+    let caller = engine.agent(KeyKind::Full).await;
+    let answer = engine
+        .classify(
+            &caller,
+            vec![
+                merchant(trip, GROCERIES, "UBER"),
+                merchant(eats, DINING, "UBER EATS"),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+    let counts: Vec<u64> = answer.rules.iter().map(|rule| rule.classified).collect();
+    assert_eq!(counts, [2, 2], "{answer:?}");
+    let categories: Vec<Option<i64>> = engine.categories().into_iter().map(|c| c.0).collect();
+    assert_eq!(
+        categories,
+        [
+            Some(GROCERIES.0),
+            Some(DINING.0),
+            Some(DINING.0),
+            Some(GROCERIES.0)
+        ]
+    );
+    let _ = (more_eats, pool);
+}

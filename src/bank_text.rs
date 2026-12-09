@@ -121,7 +121,12 @@ fn matching_form(text: &str) -> String {
             after_space = false;
         }
     }
-    spaced.to_uppercase().to_lowercase()
+    // Each character on its own: a whole-string lower case writes a final sigma at the end of a word, so a rule that ends in Σ would not match the same letters inside a longer word.
+    spaced
+        .chars()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// True for a character an agent receives: neither a control character nor an invisible one.

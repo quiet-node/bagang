@@ -208,6 +208,12 @@ fn the_matching_form_ignores_case_repeated_spaces_and_hidden_characters() {
     );
     assert_eq!(matching_form("STRASSE"), matching_form("stra\u{df}e"));
     assert_eq!(matching_form("a\t\tb"), "ab");
+    let rule = RuleText::new("\u{39c}\u{391}\u{3a1}\u{399}\u{39f}\u{3a3}").unwrap();
+    assert!(
+        BankText::new("\u{39c}\u{391}\u{3a1}\u{399}\u{39f}\u{3a3}\u{391}\u{395} 12".to_owned())
+            .matches(&rule),
+        "a rule that ends in a sigma matches it inside a longer word"
+    );
 }
 
 #[test]

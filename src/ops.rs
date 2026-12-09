@@ -18,7 +18,9 @@ pub(crate) use accounts::{
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
-pub(crate) use classify::{Classification, ClassifyRequest, classify};
+#[cfg(test)]
+pub(crate) use classify::Classification;
+pub(crate) use classify::{ClassifyRequest, classify};
 pub(crate) use history::{HistoryRequest, history};
 pub(crate) use imports::{ImportOfxRequest, import_ofx};
 pub(crate) use keys::{
