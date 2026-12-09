@@ -137,6 +137,7 @@ fn opening_a_new_file_creates_the_current_schema() {
             "keys",
             "provider_connections",
             "scheduled_jobs",
+            "sign_in_sessions",
             "transaction_links",
             "transactions"
         ]
@@ -428,6 +429,7 @@ fn every_reference_is_a_foreign_key_and_none_cascades() {
         "journal_entries.transaction_id -> transactions.id",
         "journal_entries.transaction_link_id -> transaction_links.id",
         "provider_connections.created_batch_id -> batches.id",
+        "sign_in_sessions.provider_connection_id -> provider_connections.id",
         "transaction_links.provider_connection_id -> provider_connections.id",
         "transaction_links.transaction_id -> transactions.id",
         "transactions.account_id -> accounts.id",

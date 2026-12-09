@@ -20,7 +20,7 @@ macro_rules! step {
 }
 
 /// Every upgrade step, in order. The first schema may change until `v0.0.1` is tagged; after the tag, every change is a new step.
-pub(super) const STEPS: &[Step] = &[step!(1), step!(2), step!(3), step!(4), step!(5)];
+pub(super) const STEPS: &[Step] = &[step!(1), step!(2), step!(3), step!(4), step!(5), step!(6)];
 
 /// The newest schema version this engine knows.
 pub(crate) const SCHEMA_VERSION: u32 = STEPS[STEPS.len() - 1].version;
