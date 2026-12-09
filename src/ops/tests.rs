@@ -12,7 +12,7 @@ use crate::money::ParseAmountError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
     self, BackupError, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyId, KeyKind,
-    NewerDatabase, Opened, RestoreError, SafetyBackup, StorageError,
+    NewerDatabase, Opened, RestoreError, SafetyBackup, SignInId, SignInState, StorageError,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -81,6 +81,14 @@ fn every_error() -> Vec<OpError> {
         OpError::PlaidEnvironmentMismatch {
             held: Environment::Sandbox,
         },
+        OpError::PlaidKeysMissing,
+        OpError::SignInWaiting { id: SignInId(1) },
+        OpError::SignInNotFound,
+        OpError::SignInNotWaiting {
+            id: SignInId(1),
+            state: SignInState::Expired,
+        },
+        OpError::SignInAnswersInvalid,
     ];
     for error in &all {
         match error {
@@ -118,6 +126,11 @@ fn every_error() -> Vec<OpError> {
             OpError::PlaidKeysRefused { .. }
             | OpError::PlaidUnreachable
             | OpError::PlaidEnvironmentMismatch { .. } => {}
+            OpError::PlaidKeysMissing
+            | OpError::SignInWaiting { .. }
+            | OpError::SignInNotFound
+            | OpError::SignInNotWaiting { .. }
+            | OpError::SignInAnswersInvalid => {}
         }
     }
     all
@@ -156,9 +169,14 @@ fn codes_are_stable() {
             "not_allowed",
             "origin_refused",
             "plaid_environment_mismatch",
+            "plaid_keys_missing",
             "plaid_keys_refused",
             "plaid_unreachable",
             "request_too_large",
+            "sign_in_answers_invalid",
+            "sign_in_not_found",
+            "sign_in_not_waiting",
+            "sign_in_waiting",
             "timed_out",
             "unknown_operation",
             "unreadable_rows",

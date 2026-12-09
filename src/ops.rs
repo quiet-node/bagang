@@ -30,7 +30,7 @@ use crate::import::csv::CsvError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
     BackupError, CategoryRequestId, Database, Job, KeyId, KeyKind, NewerDatabase, RestoreError,
-    SafetyBackup, StorageError,
+    SafetyBackup, SignInId, SignInState, StorageError,
 };
 use std::path::PathBuf;
 
@@ -285,6 +285,21 @@ pub(crate) enum OpError {
         held.as_str()
     )]
     PlaidEnvironmentMismatch { held: Environment },
+    /// No Plaid keys are stored, so no bank can be connected (ADR-0007 decision 1).
+    #[error("no Plaid keys are stored")]
+    PlaidKeysMissing,
+    /// A bank sign-in is open: one runs at a time, and a restore waits for it (ADR-0017 decision 15).
+    #[error("bank sign-in {} is open and waits for its result or the owner's answers", id.0)]
+    SignInWaiting { id: SignInId },
+    /// No bank sign-in has this identifier.
+    #[error("no bank sign-in has this identifier")]
+    SignInNotFound,
+    /// The bank sign-in is not in the state the command needs.
+    #[error("bank sign-in {} is {}", id.0, state.as_str())]
+    SignInNotWaiting { id: SignInId, state: SignInState },
+    /// The answers do not name, for each new account with a closed match, one of its matches or none, each closed account once.
+    #[error("the answers do not fit the sign-in's questions")]
+    SignInAnswersInvalid,
 }
 
 /// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
@@ -351,6 +366,11 @@ impl OpError {
             Self::PlaidKeysRefused { .. } => "plaid_keys_refused",
             Self::PlaidUnreachable => "plaid_unreachable",
             Self::PlaidEnvironmentMismatch { .. } => "plaid_environment_mismatch",
+            Self::PlaidKeysMissing => "plaid_keys_missing",
+            Self::SignInWaiting { .. } => "sign_in_waiting",
+            Self::SignInNotFound => "sign_in_not_found",
+            Self::SignInNotWaiting { .. } => "sign_in_not_waiting",
+            Self::SignInAnswersInvalid => "sign_in_answers_invalid",
         }
     }
 
@@ -435,6 +455,19 @@ impl OpError {
             Self::PlaidEnvironmentMismatch { .. } => {
                 "enter keys of that environment, or keep the other environment's data in a data folder of its own, named by BAGANG_DATA_DIR"
             }
+            Self::PlaidKeysMissing => "enter the Plaid keys first: bagang bank keys",
+            Self::SignInWaiting { .. } => {
+                "finish the sign-in, answer its questions with bagang bank connect, or cancel it with bagang bank cancel <id>"
+            }
+            Self::SignInNotFound => {
+                "run bagang bank connect to start a sign-in or see the open one"
+            }
+            Self::SignInNotWaiting { .. } => {
+                "run bagang bank connect to see the open sign-in, or start a new one"
+            }
+            Self::SignInAnswersInvalid => {
+                "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
+            }
         }
     }
 }
@@ -451,6 +484,7 @@ impl From<StorageError> for OpError {
             StorageError::AccountNotFound => Self::AccountNotFound,
             StorageError::AccountClosed => Self::AccountClosed,
             StorageError::AccountConnected => Self::AccountConnected,
+            StorageError::SignInAnswersInvalid => Self::SignInAnswersInvalid,
         }
     }
 }

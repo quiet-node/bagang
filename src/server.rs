@@ -326,7 +326,12 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::CurrencyNotUsd
         | OpError::UnreadableRows { .. }
         | OpError::PlaidKeysRefused { .. } => StatusCode::BAD_REQUEST,
-        OpError::PlaidEnvironmentMismatch { .. } => StatusCode::CONFLICT,
+        OpError::PlaidEnvironmentMismatch { .. }
+        | OpError::PlaidKeysMissing
+        | OpError::SignInWaiting { .. }
+        | OpError::SignInNotWaiting { .. } => StatusCode::CONFLICT,
+        OpError::SignInNotFound => StatusCode::NOT_FOUND,
+        OpError::SignInAnswersInvalid => StatusCode::BAD_REQUEST,
         OpError::PlaidUnreachable => StatusCode::BAD_GATEWAY,
         OpError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         OpError::TimedOut | OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {

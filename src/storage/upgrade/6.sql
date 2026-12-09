@@ -23,6 +23,10 @@ CREATE TABLE sign_in_sessions (
     CHECK ((state IN ('finished', 'cancelled', 'expired')) = (ended_at IS NOT NULL))
 ) STRICT;
 
+-- One sign-in is open at a time: waiting or answering.
+CREATE UNIQUE INDEX sign_in_sessions_one_open ON sign_in_sessions ((1))
+WHERE state IN ('waiting', 'answering');
+
 -- `repair_needed_at` is when the engine learned that the connection needs the owner to sign in again: from a fetch that returned ITEM_LOGIN_REQUIRED, or from the state read during the poll (ADR-0013 decision 6). It is the engine's bookkeeping, like `last_error`, and is cleared by a finished repair or a successful update. `repaired_at` is the time of the last finished repair, journaled by its batch.
 ALTER TABLE provider_connections ADD COLUMN repair_needed_at INTEGER;
 ALTER TABLE provider_connections ADD COLUMN repaired_at INTEGER;

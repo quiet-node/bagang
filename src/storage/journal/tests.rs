@@ -308,7 +308,8 @@ fn operation_names_are_stable() {
         | Operation::CreateAccount
         | Operation::CloseAccount
         | Operation::ProviderSync
-        | Operation::ImportFile => operation.name(),
+        | Operation::ImportFile
+        | Operation::ConnectBank => operation.name(),
     };
     let mut listed = [
         names(Operation::CreateKey),
@@ -319,12 +320,14 @@ fn operation_names_are_stable() {
         names(Operation::CloseAccount),
         names(Operation::ProviderSync),
         names(Operation::ImportFile),
+        names(Operation::ConnectBank),
     ];
     listed.sort_unstable();
     assert_eq!(
         listed,
         [
             "close_account",
+            "connect_bank",
             "create_account",
             "create_key",
             "edit_categories",

@@ -31,6 +31,8 @@ pub(crate) enum Operation {
     ProviderSync,
     /// The owner's batch that stores one file import (ADR-0024 decision 6).
     ImportFile,
+    /// The owner's batch that stores a new bank connection and its accounts (ADR-0013 decision 5). It is never undone (ADR-0013 decision 13).
+    ConnectBank,
 }
 
 impl Operation {
@@ -45,6 +47,7 @@ impl Operation {
             Self::CloseAccount => "close_account",
             Self::ProviderSync => "provider_sync",
             Self::ImportFile => "import_file",
+            Self::ConnectBank => "connect_bank",
         }
     }
 }
@@ -130,7 +133,6 @@ pub(crate) struct Journal<'t> {
 
 impl Journal<'_> {
     /// The batch being written.
-    #[expect(dead_code, reason = "called from #13")]
     pub(crate) fn batch(&self) -> BatchId {
         self.batch
     }
