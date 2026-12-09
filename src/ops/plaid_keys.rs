@@ -68,9 +68,12 @@ pub(crate) async fn set_plaid_keys(
     })
 }
 
-/// The error for keys whose check failed: refused when Plaid or the request refused them, unreachable otherwise.
+/// The error for keys whose check failed: refused when Plaid or the request refused them, unreachable otherwise. A rate limit (429) or a failure on Plaid's side (5xx) says nothing about the keys, so it is unreachable.
 fn refused(error: PlaidError) -> OpError {
     match error {
+        PlaidError::Refused { status, .. } if status == 429 || status >= 500 => {
+            OpError::PlaidUnreachable
+        }
         PlaidError::Refused { code, .. } => OpError::PlaidKeysRefused { code },
         PlaidError::InvalidKeys | PlaidError::LoginRequired | PlaidError::ConnectionGone => {
             OpError::PlaidKeysRefused { code: None }

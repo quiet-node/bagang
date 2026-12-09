@@ -290,3 +290,25 @@ fn the_request_is_read_from_json_and_prints_no_key() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn an_outage_or_a_rate_limit_at_plaid_is_unreachable_and_keeps_the_stored_keys() {
+    for status in [429, 500, 503] {
+        let held = setup();
+        store_old_keys(&held);
+        let fake = serve(vec![Reply::status(
+            status,
+            fixture("error_rate_limit.json"),
+        )])
+        .await;
+        let error = set(&held, Caller::Owner, request(Environment::Sandbox), &fake)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "plaid_unreachable", "status {status}");
+        assert_eq!(
+            stored_keys(&held).map(|(_, id, _)| id),
+            Some(OLD_ID.to_owned())
+        );
+        assert!(held.bank.client().is_none());
+    }
+}

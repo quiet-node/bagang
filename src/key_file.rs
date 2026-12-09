@@ -23,7 +23,7 @@ pub(crate) struct PlaidKeys {
 pub(crate) enum KeyFileError {
     /// The file is not a key file: not JSON, a missing or empty key, an unknown environment, or a field the file does not have.
     #[error(
-        "{} is not a Plaid key file; store the keys again with bagang bank keys, or remove the file",
+        "{} is not a Plaid key file; remove it, start the server, and store the keys again with bagang bank keys",
         path.display()
     )]
     Unreadable { path: PathBuf },
