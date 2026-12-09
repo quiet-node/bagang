@@ -278,15 +278,19 @@ fn http_status(error: &OpError) -> StatusCode {
     match error {
         OpError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         OpError::KeyNameTaken | OpError::CategoryNameTaken => StatusCode::CONFLICT,
-        OpError::KeyNotFound | OpError::UnknownOperation | OpError::AccountNotFound => {
-            StatusCode::NOT_FOUND
-        }
+        OpError::KeyNotFound
+        | OpError::UnknownOperation
+        | OpError::AccountNotFound
+        | OpError::TransactionNotInQueue { .. }
+        | OpError::TransactionNotFound { .. }
+        | OpError::CategoryNotFound { .. } => StatusCode::NOT_FOUND,
         OpError::KeyMissing | OpError::KeyUnknown | OpError::KeyRemoved { .. } => {
             StatusCode::UNAUTHORIZED
         }
-        OpError::HostRefused | OpError::OriginRefused | OpError::NotAllowed => {
-            StatusCode::FORBIDDEN
-        }
+        OpError::HostRefused
+        | OpError::OriginRefused
+        | OpError::NotAllowed
+        | OpError::TransferNeedsFullKey { .. } => StatusCode::FORBIDDEN,
         OpError::InvalidRequest | OpError::KeyNameInvalid | OpError::VersionMissing { .. } => {
             StatusCode::BAD_REQUEST
         }
@@ -297,7 +301,11 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::BackupInvalid { .. }
         | OpError::AccountNameInvalid
         | OpError::CurrencyNotUsd
-        | OpError::UnreadableRows { .. } => StatusCode::BAD_REQUEST,
+        | OpError::UnreadableRows { .. }
+        | OpError::TooManyTransactions
+        | OpError::RuleTextTooShort
+        | OpError::RuleTextDoesNotMatch { .. } => StatusCode::BAD_REQUEST,
+        OpError::RuleExists { .. } => StatusCode::CONFLICT,
         OpError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         OpError::TimedOut | OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {
             StatusCode::SERVICE_UNAVAILABLE

@@ -5,7 +5,8 @@ use std::str::FromStr;
 /// An amount: an `i64` count of cents. Positive means money left the account; negative means money entered it.
 ///
 /// It offers only checked arithmetic and implements no arithmetic operator, so `+` on two amounts does not compile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
 pub(crate) struct Cents(i64);
 
 /// A result that does not fit in an `i64` count of cents.
@@ -30,7 +31,6 @@ impl Cents {
     #[cfg_attr(not(test), expect(dead_code, reason = "called from #19"))]
     pub(crate) const ZERO: Self = Self(0);
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #19"))]
     pub(crate) const fn new(count: i64) -> Self {
         Self(count)
     }

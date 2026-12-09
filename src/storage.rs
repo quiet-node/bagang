@@ -12,6 +12,7 @@ mod jobs;
 mod journal;
 mod keys;
 mod restore;
+mod rules;
 mod sync;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -29,6 +30,9 @@ pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
 pub(crate) use keys::{Key, KeyId, KeyKind};
 pub(crate) use restore::RestoreError;
+#[cfg(test)]
+pub(crate) use rules::SetBy;
+pub(crate) use rules::{Classified, Explanation, QueueItem, Rule, RuleId};
 pub(crate) use sync::{Applied, ConnectionId, LinkId, PolledConnection, TransactionId};
 pub(crate) use upgrade::SCHEMA_VERSION;
 
@@ -71,6 +75,21 @@ pub(crate) enum StorageError {
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,
+    /// The transaction is not in the work queue, or does not exist.
+    #[error("the transaction is not in the work queue")]
+    TransactionNotInQueue(TransactionId),
+    /// The category does not exist, or is merged into another.
+    #[error("the category is not offered")]
+    CategoryNotFound(CategoryId),
+    /// A rule's merchant text is under 3 characters in its matching form.
+    #[error("the rule's merchant text is too short")]
+    RuleTextTooShort,
+    /// A rule's merchant text is not in the description of the transaction it classifies.
+    #[error("the rule's merchant text does not match the transaction")]
+    RuleTextDoesNotMatch(TransactionId),
+    /// A rule in force holds the same merchant text.
+    #[error("a rule holds this merchant text")]
+    RuleExists(RuleId),
 }
 
 impl From<rusqlite::Error> for StorageError {
@@ -214,6 +233,12 @@ impl Database {
             let _ = reply.send(journal::write_batch(conn, &batch, mode, change));
         }));
         receiver
+    }
+
+    /// The database file.
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Runs `query` on one of the read-only connections.

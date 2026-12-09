@@ -1,7 +1,8 @@
 //! Provider connections, transactions, and their links as stored, and one provider update applied whole (ADR-0013 decisions 3, 10, 11 and 13, ADR-0023 decisions 2, 4, 5 and 28).
 
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
-use super::{AccountId, BatchId, Database, Reader, Reply, StorageError};
+use super::rules::Setter;
+use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageError};
 use crate::plaid::{Changes, History};
 use crate::secret::Secret;
 use jiff::Timestamp;
@@ -14,7 +15,20 @@ use serde_json::json;
 pub(crate) struct ConnectionId(pub(crate) i64);
 
 /// A transaction's identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(transparent)]
 pub(crate) struct TransactionId(pub(crate) i64);
 
@@ -276,7 +290,7 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies the added, modified and removed transactions of one update, in that order, then links each posted transaction to the pending one it replaced (ADR-0023 decision 28).
+    /// Applies the added, modified and removed transactions of one update, in that order, then links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each new transaction that still has no category (ADR-0004 decision 1).
     fn apply(
         &mut self,
         connection: ConnectionId,
@@ -284,6 +298,7 @@ impl Journal<'_> {
     ) -> Result<Applied, StorageError> {
         let mut applied = Applied::default();
         let mut replacing = Vec::new();
+        let mut added = Vec::new();
         for transaction in changes.added.iter().chain(&changes.modified) {
             let Some(account) = self.account_of(connection, &transaction.account_id)? else {
                 applied.unknown_account += 1;
@@ -293,7 +308,9 @@ impl Journal<'_> {
             let id = match self.held(connection, &transaction.transaction_id)? {
                 None => {
                     applied.added += 1;
-                    self.add(connection, &transaction.transaction_id, &reported)?
+                    let id = self.add(connection, &transaction.transaction_id, &reported)?;
+                    added.push(id);
+                    id
                 }
                 Some(held) => {
                     if self.update(&held, &reported)? {
@@ -320,6 +337,7 @@ impl Journal<'_> {
                 applied.replaced_pending += 1;
             }
         }
+        self.apply_rules(&added)?;
         Ok(applied)
     }
 
@@ -483,7 +501,7 @@ impl Journal<'_> {
         Ok(true)
     }
 
-    /// Links the posted transaction `posted` to the pending one this connection supplied under `pending_id`, whatever the state of that link, and carries the pending category to it when it has none (ADR-0023 decision 28). A pending transaction the engine does not hold, or one already replaced, links nothing. Returns whether a link was made.
+    /// Links the posted transaction `posted` to the pending one this connection supplied under `pending_id`, whatever the state of that link, and carries the pending category to it when it has none, with the batch or the rule that set it (ADR-0023 decision 28). A pending transaction the engine does not hold, or one already replaced, links nothing. Returns whether a link was made.
     fn replace_pending(
         &mut self,
         connection: ConnectionId,
@@ -493,7 +511,7 @@ impl Journal<'_> {
         let pending = self
             .tx
             .query_row(
-                "SELECT transactions.id, category_id, category_set_by_batch_id
+                "SELECT transactions.id, category_id, category_set_by_batch_id, category_set_by_rule_id
                  FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
                  WHERE provider_connection_id = ?1 AND source_identifier = ?2 AND state = 'pending'
                      AND transactions.id <> ?3
@@ -503,7 +521,7 @@ impl Journal<'_> {
                     Ok((
                         TransactionId(row.get(0)?),
                         row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
+                        Setter::stored(row.get(2)?, row.get(3)?),
                     ))
                 },
             )
@@ -530,17 +548,7 @@ impl Journal<'_> {
             Some(&json!(pending.0)),
         )?;
         if let (None, Some(category), Some(set_by)) = (held_category, category, set_by) {
-            self.tx.execute(
-                "UPDATE transactions SET category_id = ?1, category_set_by_batch_id = ?2 WHERE id = ?3",
-                params![category, set_by, posted.0],
-            )?;
-            let carried = json!({"category": category, "set_by": {"batch": set_by}, "carried_from": pending.0});
-            self.record(
-                Record::Transaction(posted),
-                Some("category"),
-                None,
-                Some(&carried),
-            )?;
+            self.set_category(posted, CategoryId(category), set_by, Some(pending))?;
         }
         Ok(true)
     }

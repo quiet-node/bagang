@@ -2,14 +2,17 @@
 
 use crate::app::{self, AccountCommand, CategoryCommand, KeyCommand, Kind};
 use crate::ops::{
-    BackupRequest, CategoriesRequest, Change, CloseAccountRequest, CreateAccountRequest,
-    CreateKeyRequest, EditCategoriesRequest, HistoryRequest, ListAccountsRequest, ListKeysRequest,
-    RemoveKeyRequest, RestoreRequest, StatusRequest, VERSION,
+    BackupRequest, CategoriesRequest, Change, Classification, ClassifyRequest, CloseAccountRequest,
+    CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest, HistoryRequest,
+    ListAccountsRequest, ListKeysRequest, RemoveKeyRequest, RestoreRequest, StatusRequest, VERSION,
+    WorkQueueRequest,
 };
 use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
-use crate::storage::{AccountId, CategoryId, CategoryKind, EntryId, KeyId, KeyKind};
+use crate::storage::{
+    AccountId, CategoryId, CategoryKind, EntryId, KeyId, KeyKind, RuleId, TransactionId,
+};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::path::Path;
 use std::process::ExitCode;
@@ -88,7 +91,7 @@ pub(crate) async fn account(
     }
 }
 
-/// Runs `bagang category create`, the agent operation `edit_categories`, and `bagang category list`, the agent operation `categories_and_rules`, as [`agent_operation`] does.
+/// Runs `bagang category create`, the agent operation `edit_categories`, and `bagang category list` and `bagang category explain`, the agent operation `categories_and_rules`, as [`agent_operation`] does.
 pub(crate) async fn category(
     settings: &Settings,
     key: Option<&Secret>,
@@ -113,13 +116,75 @@ pub(crate) async fn category(
             };
             agent_operation(settings, key, "edit_categories", &request).await
         }
-        CategoryCommand::List { cursor } => {
+        CategoryCommand::List {
+            cursor,
+            rules_cursor,
+        } => {
             let request = CategoriesRequest {
                 cursor: cursor.map(CategoryId),
+                rules_cursor: rules_cursor.map(RuleId),
+                explain: None,
+            };
+            agent_operation(settings, key, "categories_and_rules", &request).await
+        }
+        CategoryCommand::Explain { transaction } => {
+            let request = CategoriesRequest {
+                explain: Some(TransactionId(transaction)),
+                ..CategoriesRequest::default()
             };
             agent_operation(settings, key, "categories_and_rules", &request).await
         }
     }
+}
+
+/// Runs `bagang queue`, the agent operation `work_queue`, as [`agent_operation`] does.
+pub(crate) async fn queue(
+    settings: &Settings,
+    key: Option<&Secret>,
+    cursor: Option<i64>,
+) -> anyhow::Result<ExitCode> {
+    let request = WorkQueueRequest {
+        cursor: cursor.map(TransactionId),
+    };
+    agent_operation(settings, key, "work_queue", &request).await
+}
+
+/// What `bagang classify` asks: one category for each transaction, with a rule of `merchant` when it is given, and for these transactions only otherwise.
+pub(crate) struct Classify {
+    pub(crate) transactions: Vec<i64>,
+    pub(crate) category: i64,
+    pub(crate) merchant: Option<String>,
+    pub(crate) preview: bool,
+}
+
+/// Runs `bagang classify`, the agent operation `classify`, as [`agent_operation`] does.
+pub(crate) async fn classify(
+    settings: &Settings,
+    key: Option<&Secret>,
+    command: Classify,
+) -> anyhow::Result<ExitCode> {
+    let category = CategoryId(command.category);
+    let transactions = command
+        .transactions
+        .into_iter()
+        .map(TransactionId)
+        .map(|transaction| match &command.merchant {
+            Some(text) => Classification::Merchant {
+                transaction,
+                category,
+                merchant_text: text.clone(),
+            },
+            None => Classification::Transaction {
+                transaction,
+                category,
+            },
+        })
+        .collect();
+    let request = ClassifyRequest {
+        transactions,
+        preview: command.preview,
+    };
+    agent_operation(settings, key, "classify", &request).await
 }
 
 /// Runs `bagang history`, the agent operation `history`, as [`agent_operation`] does.

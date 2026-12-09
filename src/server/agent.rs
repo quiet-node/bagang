@@ -51,6 +51,8 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Durati
             "/op/categories_and_rules",
             post(categories_and_rules).fallback(unknown),
         )
+        .route("/op/work_queue", post(work_queue).fallback(unknown))
+        .route("/op/classify", post(classify).fallback(unknown))
         .route_layer(middleware::from_fn(same_version))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(engine)
@@ -99,6 +101,29 @@ async fn categories_and_rules(
 ) -> Response {
     run(engine, body, move |database, request| async move {
         ops::categories_and_rules(&database, caller, request).await
+    })
+    .await
+}
+
+async fn work_queue(
+    State(engine): State<Engine>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    run(engine, body, move |database, request| async move {
+        ops::work_queue(&database, caller, request).await
+    })
+    .await
+}
+
+async fn classify(
+    State(engine): State<Engine>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let now = jiff::Timestamp::now();
+    run(engine, body, move |database, request| async move {
+        ops::classify(&database, caller, request, now).await
     })
     .await
 }

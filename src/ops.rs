@@ -4,9 +4,11 @@ mod accounts;
 mod backup;
 mod categories;
 mod categories_and_rules;
+mod classify;
 mod history;
 mod keys;
 mod restore;
+mod work_queue;
 
 pub(crate) use accounts::{
     CloseAccountRequest, CreateAccountRequest, ListAccountsRequest, close_account, create_account,
@@ -15,17 +17,19 @@ pub(crate) use accounts::{
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
+pub(crate) use classify::{Classification, ClassifyRequest, classify};
 pub(crate) use history::{HistoryRequest, history};
 pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
 };
 pub(crate) use restore::{RestoreRequest, restore};
+pub(crate) use work_queue::{WorkQueueRequest, work_queue};
 
 use crate::import::csv::CsvError;
 use crate::storage::{
-    BackupError, CategoryRequestId, Database, Job, KeyId, KeyKind, NewerDatabase, RestoreError,
-    SafetyBackup, StorageError,
+    BackupError, CategoryId, CategoryRequestId, Database, Job, KeyId, KeyKind, NewerDatabase,
+    RestoreError, RuleId, SafetyBackup, StorageError, TransactionId,
 };
 use std::path::PathBuf;
 
@@ -253,6 +257,30 @@ pub(crate) enum OpError {
     /// Rows of a bank file cannot be read, so the whole file is refused and nothing is stored (ADR-0024 decision 6).
     #[error("{}", unreadable_message(rows))]
     UnreadableRows { rows: Vec<UnreadableRow> },
+    /// A classify call carries more than 50 transactions (ADR-0025 decision 11).
+    #[error("one classify call carries at most 50 transactions")]
+    TooManyTransactions,
+    /// The transaction to classify is not in the work queue (ADR-0004 decision 2).
+    #[error("transaction {} is not in the work queue", transaction.0)]
+    TransactionNotInQueue { transaction: TransactionId },
+    /// No transaction has this identifier.
+    #[error("no transaction has the identifier {}", transaction.0)]
+    TransactionNotFound { transaction: TransactionId },
+    /// The category does not exist or is no longer offered (ADR-0004 decision 4).
+    #[error("category {} is not offered", category.0)]
+    CategoryNotFound { category: CategoryId },
+    /// A sorter key classifies into a category of the transfer kind (ADR-0004 decision 8).
+    #[error("category {} is a transfer category, and a sorter key classifies into spending and income categories only", category.0)]
+    TransferNeedsFullKey { category: CategoryId },
+    /// A rule's merchant text is under 3 characters, with repeated spaces counted as one (ADR-0004 decision 3).
+    #[error("a rule's merchant text is at least 3 characters, with repeated spaces counted as one")]
+    RuleTextTooShort,
+    /// A rule's merchant text is not in the description of the transaction it classifies (ADR-0004 decision 3).
+    #[error("the rule's merchant text is not in the description of transaction {}", transaction.0)]
+    RuleTextDoesNotMatch { transaction: TransactionId },
+    /// A rule in force holds the same merchant text, ignoring case and repeated spaces (ADR-0004 decision 3).
+    #[error("rule {} already holds this merchant text", rule.0)]
+    RuleExists { rule: RuleId },
 }
 
 /// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
@@ -312,6 +340,14 @@ impl OpError {
             Self::AccountNotFound => "account_not_found",
             Self::CurrencyNotUsd => "currency_not_usd",
             Self::UnreadableRows { .. } => "unreadable_rows",
+            Self::TooManyTransactions => "too_many_transactions",
+            Self::TransactionNotInQueue { .. } => "transaction_not_in_queue",
+            Self::TransactionNotFound { .. } => "transaction_not_found",
+            Self::CategoryNotFound { .. } => "category_not_found",
+            Self::TransferNeedsFullKey { .. } => "transfer_needs_full_key",
+            Self::RuleTextTooShort => "rule_text_too_short",
+            Self::RuleTextDoesNotMatch { .. } => "rule_text_does_not_match",
+            Self::RuleExists { .. } => "rule_exists",
         }
     }
 
@@ -375,6 +411,24 @@ impl OpError {
             Self::UnreadableRows { .. } => {
                 "nothing was stored; fix those rows in the file, or the layout the command states, and import the file again"
             }
+            Self::TooManyTransactions => "send the transactions in calls of 50 or fewer",
+            Self::TransactionNotInQueue { .. } => {
+                "read the work queue for the transactions waiting for a category"
+            }
+            Self::TransactionNotFound { .. } => "find the transaction to read its identifier",
+            Self::CategoryNotFound { .. } => {
+                "list the categories and rules to find a category that is offered"
+            }
+            Self::TransferNeedsFullKey { .. } => {
+                "leave the transaction in the work queue for an agent with a full key, or choose a spending or income category"
+            }
+            Self::RuleTextTooShort => "name at least 3 characters of the merchant's text",
+            Self::RuleTextDoesNotMatch { .. } => {
+                "name text that the transaction's bank_text contains, ignoring case and repeated spaces"
+            }
+            Self::RuleExists { .. } => {
+                "classify this transaction only, or change that rule's category with the correct operation"
+            }
         }
     }
 }
@@ -389,6 +443,15 @@ impl From<StorageError> for OpError {
             StorageError::CategoryNameTaken => Self::CategoryNameTaken,
             StorageError::CategoryRequestWaiting(id) => Self::CategoryRequestWaiting { id },
             StorageError::AccountNotFound => Self::AccountNotFound,
+            StorageError::TransactionNotInQueue(transaction) => {
+                Self::TransactionNotInQueue { transaction }
+            }
+            StorageError::CategoryNotFound(category) => Self::CategoryNotFound { category },
+            StorageError::RuleTextTooShort => Self::RuleTextTooShort,
+            StorageError::RuleTextDoesNotMatch(transaction) => {
+                Self::RuleTextDoesNotMatch { transaction }
+            }
+            StorageError::RuleExists(rule) => Self::RuleExists { rule },
         }
     }
 }
