@@ -7,6 +7,7 @@ mod backup;
 mod categories;
 mod category_requests;
 mod connection;
+mod find;
 mod history;
 mod imports;
 mod jobs;
@@ -14,6 +15,7 @@ mod journal;
 mod keys;
 mod restore;
 mod sync;
+mod sync_status;
 #[cfg(test)]
 pub(crate) mod testing;
 mod upgrade;
@@ -23,6 +25,7 @@ pub(crate) use accounts::{Account, AccountId};
 pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
 pub(crate) use categories::{Category, CategoryId};
 pub(crate) use category_requests::{CategoryKind, CategoryRequestId};
+pub(crate) use find::{Filter, FoundTransaction, TransactionState};
 pub(crate) use history::{Entry, EntryId};
 pub(crate) use imports::{Format, ImportId, ImportedRow};
 #[cfg(test)]
@@ -32,6 +35,7 @@ pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Rec
 pub(crate) use keys::{Key, KeyId, KeyKind};
 pub(crate) use restore::RestoreError;
 pub(crate) use sync::{Applied, ConnectionId, LinkId, PolledConnection, TransactionId};
+pub(crate) use sync_status::AccountStatus;
 pub(crate) use upgrade::SCHEMA_VERSION;
 
 use connection::Role;
