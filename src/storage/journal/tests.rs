@@ -311,7 +311,8 @@ fn operation_names_are_stable() {
         | Operation::Classify
         | Operation::ImportFile
         | Operation::ConnectBank
-        | Operation::ExcludeImport => operation.name(),
+        | Operation::ExcludeImport
+        | Operation::Undo => operation.name(),
     };
     let mut listed = [
         names(Operation::CreateKey),
@@ -325,6 +326,7 @@ fn operation_names_are_stable() {
         names(Operation::ImportFile),
         names(Operation::ConnectBank),
         names(Operation::ExcludeImport),
+        names(Operation::Undo),
     ];
     listed.sort_unstable();
     assert_eq!(
@@ -340,7 +342,8 @@ fn operation_names_are_stable() {
             "import_file",
             "provider_sync",
             "remove_key",
-            "restore"
+            "restore",
+            "undo"
         ]
     );
 }

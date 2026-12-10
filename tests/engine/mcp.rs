@@ -216,6 +216,7 @@ fn a_2025_11_25_client_lists_the_tools_writes_and_reads_back() {
             "edit_categories",
             "find_transactions",
             "history",
+            "undo",
             "work_queue"
         ]
     );
@@ -451,6 +452,19 @@ fn the_sorting_tools_answer_by_key_kind_and_log_no_bank_text() {
     let (listed, is_error) = tool_2026(&server, &sorter, "categories_and_rules", json!({}));
     assert!(!is_error, "{listed}");
     assert_eq!(listed["data"]["rules_total"], 0);
+    let (refused, is_error) = tool_2026(&server, &sorter, "undo", json!({"batch": 1}));
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "not_allowed");
+    let (refused, is_error) = tool_2026(&server, &full, "undo", json!({"batch": 1}));
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "batch_not_undoable");
+    let (refused, _) = tool_2026(
+        &server,
+        &full,
+        "undo",
+        json!({"batch": 999, "preview": true}),
+    );
+    assert_eq!(refused["error"]["code"], "batch_not_found");
     assert!(server.stop().success());
     let log = logs(&folders);
     for code in [

@@ -356,6 +356,9 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::SignInNotWaiting { .. } => StatusCode::CONFLICT,
         OpError::SignInNotFound => StatusCode::NOT_FOUND,
         OpError::SignInAnswersInvalid => StatusCode::BAD_REQUEST,
+        OpError::BatchNotFound { .. } => StatusCode::NOT_FOUND,
+        OpError::BatchNotUndoable { .. } => StatusCode::FORBIDDEN,
+        OpError::AlreadyUndone { .. } => StatusCode::CONFLICT,
         OpError::PlaidUnreachable => StatusCode::BAD_GATEWAY,
         OpError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         OpError::TimedOut | OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {

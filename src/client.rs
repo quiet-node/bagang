@@ -619,6 +619,20 @@ pub(crate) async fn history(
     agent_operation(settings, key, "history", &request).await
 }
 
+/// Runs `bagang undo`, the agent operation `undo`, as [`agent_operation`] does.
+pub(crate) async fn undo(
+    settings: &Settings,
+    key: Option<&Secret>,
+    batch: i64,
+    preview: bool,
+) -> anyhow::Result<ExitCode> {
+    let request = crate::ops::UndoRequest {
+        batch: crate::storage::BatchId(batch),
+        preview,
+    };
+    agent_operation(settings, key, "undo", &request).await
+}
+
 /// Runs `bagang find`, the agent operation `find_transactions`, as [`agent_operation`] does.
 pub(crate) async fn find(
     settings: &Settings,

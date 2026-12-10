@@ -10,13 +10,14 @@ use super::{
     status, work_queue,
 };
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
+use super::{UndoRequest, undo};
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
-    self, BackupError, CategoryId, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyId,
-    KeyKind, NewerDatabase, Opened, RestoreError, RuleId, SafetyBackup, SignInId, SignInState,
-    StorageError, TransactionId,
+    self, BackupError, BatchId, CategoryId, CategoryKind, CategoryRequestId, DATABASE_FILE,
+    Database, KeyId, KeyKind, NewerDatabase, Opened, RestoreError, RuleId, SafetyBackup, SignInId,
+    SignInState, StorageError, TransactionId,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -116,6 +117,15 @@ fn every_error() -> Vec<OpError> {
             state: SignInState::Expired,
         },
         OpError::SignInAnswersInvalid,
+        OpError::BatchNotFound { batch: BatchId(9) },
+        OpError::BatchNotUndoable {
+            batch: BatchId(2),
+            reason: "an agent undoes only a batch that an agent made with classify, correct, or undo",
+        },
+        OpError::AlreadyUndone {
+            batch: BatchId(2),
+            by: BatchId(3),
+        },
     ];
     for error in &all {
         match error {
@@ -168,6 +178,9 @@ fn every_error() -> Vec<OpError> {
             | OpError::SignInNotFound
             | OpError::SignInNotWaiting { .. }
             | OpError::SignInAnswersInvalid => {}
+            OpError::BatchNotFound { .. }
+            | OpError::BatchNotUndoable { .. }
+            | OpError::AlreadyUndone { .. } => {}
         }
     }
     all
@@ -184,9 +197,12 @@ fn codes_are_stable() {
             "account_connected",
             "account_name_invalid",
             "account_not_found",
+            "already_undone",
             "backup_invalid",
             "backup_newer",
             "backups_unreachable",
+            "batch_not_found",
+            "batch_not_undoable",
             "category_name_invalid",
             "category_name_taken",
             "category_not_found",
@@ -661,6 +677,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("cancel_sign_in", [false, false, false, true]),
     ("import_csv", [false, false, false, true]),
     ("exclude_import", [false, false, false, true]),
+    ("undo", [false, false, true, false]),
 ];
 
 /// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
@@ -980,6 +997,31 @@ async fn run(
             exclude_import(database, caller, request, now)
                 .await
                 .map(drop)
+        }
+        "undo" => {
+            // Key 1, a full key, classifies; the caller undoes that batch.
+            let full = Caller::Agent(Agent {
+                id: KeyId(1),
+                name: "agent".to_owned(),
+                kind: KeyKind::Full,
+            });
+            let request = ClassifyRequest {
+                transactions: vec![Classification::Transaction {
+                    transaction: queued(database).await,
+                    category: CategoryId(1),
+                }],
+                preview: false,
+            };
+            let batch = classify(database, full, request, now)
+                .await
+                .unwrap()
+                .batch
+                .unwrap();
+            let request = UndoRequest {
+                batch,
+                preview: false,
+            };
+            undo(database, caller, request, now).await.map(drop)
         }
         _ => panic!("the authorization table has a row for {name} but no call"),
     }

@@ -450,6 +450,94 @@ fn the_queue_classify_and_explain_commands_run_by_key_kind_and_log_no_bank_text(
     assert!(!log.contains("SENTINEL"), "the log holds bank text: {log}");
 }
 
+/// An OFX file with one purchase in US dollars.
+const ONE_PURCHASE: &str = "OFXHEADER:100\nDATA:OFXSGML\nVERSION:102\n\n<OFX>\n<BANKMSGSRSV1>\n<STMTTRNRS>\n<STMTRS>\n<CURDEF>USD\n<BANKTRANLIST>\n<STMTTRN>\n<TRNTYPE>DEBIT\n<DTPOSTED>20261201\n<TRNAMT>-12.34\n<FITID>F-1\n<NAME>SENTINEL COFFEE\n</STMTTRN>\n</BANKTRANLIST>\n</STMTRS>\n</STMTTRNRS>\n</BANKMSGSRSV1>\n</OFX>\n";
+
+#[test]
+fn a_full_key_undoes_a_classify_batch_once_and_other_batches_and_keys_are_refused() {
+    let e = engine();
+    let account = printed(&e.folders.run(&["account", "create", "Checking"]));
+    let account = account["data"]["id"].to_string();
+    let work = tempfile::tempdir().unwrap();
+    let file = work.path().join("december.ofx");
+    std::fs::write(&file, ONE_PURCHASE).unwrap();
+    let imported = e.folders.run(&[
+        "import",
+        "ofx",
+        file.to_str().unwrap(),
+        "--account",
+        &account,
+    ]);
+    assert!(imported.status.success(), "{imported:?}");
+    let classified = agent(
+        &e.folders,
+        &e.full,
+        &["classify", "1", "--category", "1", "--only-this"],
+    );
+    assert!(classified.status.success(), "{classified:?}");
+    let batch = printed(&classified)["data"]["batch"].to_string();
+
+    let preview = agent(&e.folders, &e.full, &["undo", &batch, "--preview"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(printed(&preview)["data"]["batch"], Value::Null);
+    assert_eq!(printed(&preview)["data"]["restored"], 1);
+    refused(
+        &agent(&e.folders, &e.read_only, &["undo", &batch]),
+        "not_allowed",
+    );
+    refused(
+        &agent(&e.folders, &e.sorter, &["undo", &batch]),
+        "not_allowed",
+    );
+    let undone = agent(&e.folders, &e.full, &["undo", &batch]);
+    assert!(undone.status.success(), "{undone:?}");
+    let undone = printed(&undone);
+    assert_eq!(undone["data"]["undid"].to_string(), batch);
+    assert_eq!(undone["data"]["restored"], 1);
+    let again = agent(&e.folders, &e.full, &["undo", &batch]);
+    refused(&again, "already_undone");
+    let message = printed(&again)["error"]["message"].to_string();
+    assert!(
+        message.contains(&format!("by batch {}", undone["data"]["batch"])),
+        "{message}"
+    );
+    assert_eq!(
+        printed(&agent(&e.folders, &e.full, &["queue"]))["data"]["total"],
+        1
+    );
+
+    // Batch 1 created the first key: an owner command.
+    refused(
+        &agent(&e.folders, &e.full, &["undo", "1"]),
+        "batch_not_undoable",
+    );
+    refused(
+        &agent(&e.folders, &e.full, &["undo", "999"]),
+        "batch_not_found",
+    );
+    assert_eq!(agent(&e.folders, &e.full, &["undo"]).status.code(), Some(2));
+
+    let Engine {
+        folders, server, ..
+    } = e;
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    for (agent, code) in [
+        ("reader", "not_allowed"),
+        ("claude", "already_undone"),
+        ("claude", "batch_not_undoable"),
+        ("claude", "batch_not_found"),
+    ] {
+        let found = log.lines().any(|line| {
+            line.contains("refused")
+                && line.contains(&format!("agent={agent}"))
+                && line.contains(code)
+        });
+        assert!(found, "{agent} {code}: {log}");
+    }
+    assert!(!log.contains("SENTINEL"), "the log holds bank text: {log}");
+}
+
 #[test]
 fn classify_states_its_scope_on_the_command_line() {
     let e = engine();
