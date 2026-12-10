@@ -51,6 +51,10 @@ pub(crate) enum Operation {
     ConnectBank,
     /// The owner's batch that excludes one file import (ADR-0024 decision 14). The owner undo command undoes it (#35).
     ExcludeImport,
+    /// The owner's batch that records a finished repair of a connection in Plaid's update mode (ADR-0013 decision 6). It is never undone (ADR-0013 decision 13).
+    RepairConnection,
+    /// The owner's batch that marks a connection removed and closes its accounts (ADR-0013 decision 13). It is never undone.
+    RemoveConnection,
     /// An agent's undo of one named batch (ADR-0003 decisions 5 and 8).
     Undo,
     /// The owner's batch that applies an approved category request (ADR-0009 decision 5). Only an owner command undoes it.
@@ -74,6 +78,8 @@ impl Operation {
             Self::ImportFile => "import_file",
             Self::ConnectBank => "connect_bank",
             Self::ExcludeImport => "exclude_import",
+            Self::RepairConnection => "repair_connection",
+            Self::RemoveConnection => "remove_connection",
             Self::Undo => "undo",
             Self::ApproveCategoryRequest => "approve_category_request",
             Self::DeclineCategoryRequest => "decline_category_request",

@@ -10,16 +10,17 @@ use crate::ops::{
     AnswerSignInRequest, BackupRequest, CategoriesRequest, Change, CloseAccountRequest,
     ConnectBankRequest, CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest,
     ExcludeImportRequest, FindRequest, HistoryRequest, ImportCsvRequest, ImportOfxRequest,
-    ListAccountsRequest, ListKeysRequest, RemoveKeyRequest, RestoreRequest, SetPlaidKeysRequest,
-    SignInAnswer, SignInRequest, StatusRequest, SyncStatusRequest, VERSION, WorkQueueRequest,
+    ListAccountsRequest, ListKeysRequest, RemoveConnectionRequest, RemoveKeyRequest,
+    RepairConnectionRequest, RestoreRequest, SetPlaidKeysRequest, SignInAnswer, SignInRequest,
+    StatusRequest, SyncStatusRequest, VERSION, WorkQueueRequest,
 };
 use crate::plaid::Environment;
 use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
 use crate::storage::{
-    AccountId, CategoryId, CategoryKind, CategoryRequestId, EntryId, ImportId, KeyId, KeyKind,
-    RuleId, SignInId, TransactionId, TransactionState,
+    AccountId, CategoryId, CategoryKind, CategoryRequestId, ConnectionId, EntryId, ImportId, KeyId,
+    KeyKind, RuleId, SignInId, TransactionId, TransactionState,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::io::{BufRead, Write};
@@ -104,9 +105,9 @@ pub(crate) async fn account(
     }
 }
 
-/// Runs `bagang bank keys`, `connect`, or `cancel`, owner commands, as [`status`] does.
+/// Runs `bagang bank keys`, `connect`, `cancel`, `repair`, or `remove`, owner commands, as [`status`] does.
 ///
-/// `keys` asks for the environment and the two keys on the terminal, without showing the keys as they are typed, and sends them to the server, which checks them with Plaid and stores them only when they work (ADR-0007 decisions 1 and 3). `connect` runs as [`connect`] says.
+/// `keys` asks for the environment and the two keys on the terminal, without showing the keys as they are typed, and sends them to the server, which checks them with Plaid and stores them only when they work (ADR-0007 decisions 1 and 3). `connect` runs as [`connect`] says, and `repair` as [`repair`] says.
 pub(crate) async fn bank(settings: &Settings, command: BankCommand) -> anyhow::Result<ExitCode> {
     match command {
         BankCommand::Keys => {
@@ -117,6 +118,13 @@ pub(crate) async fn bank(settings: &Settings, command: BankCommand) -> anyhow::R
         BankCommand::Cancel { id } => {
             let request = SignInRequest { id: SignInId(id) };
             owner_command(settings, "cancel_sign_in", &request).await
+        }
+        BankCommand::Repair { connection } => repair(settings, connection).await,
+        BankCommand::Remove { connection } => {
+            let request = RemoveConnectionRequest {
+                connection: ConnectionId(connection),
+            };
+            owner_command(settings, "remove_connection", &request).await
         }
     }
 }
@@ -203,8 +211,32 @@ async fn connect(settings: &Settings) -> anyhow::Result<ExitCode> {
     if !started.ok {
         return Ok(started.print());
     }
+    follow(settings, &started, "bagang bank connect").await
+}
+
+/// Runs `bagang bank repair` (ADR-0013 decision 6). It asks the server to start a sign-in in Plaid's update mode for the connection, or to resume the open one, prints the address on standard error, and waits as [`connect`] does. The server holds the sign-in, so a command that is closed is resumed by running it again.
+async fn repair(settings: &Settings, connection: i64) -> anyhow::Result<ExitCode> {
+    let request = RepairConnectionRequest {
+        connection: ConnectionId(connection),
+    };
+    let Some(started) = ask_owner(settings, "repair_connection", &request).await? else {
+        return Ok(ExitCode::from(UNREACHABLE));
+    };
+    if !started.ok {
+        return Ok(started.print());
+    }
+    follow(
+        settings,
+        &started,
+        &format!("bagang bank repair {connection}"),
+    )
+    .await
+}
+
+/// Follows the sign-in a command started: prints its address, naming `resume` as the command that resumes it, then asks the server every 5 seconds where it stands, answering a connect's questions on the terminal. The final answer is printed on standard output.
+async fn follow(settings: &Settings, started: &Answered, resume: &str) -> anyhow::Result<ExitCode> {
     let started: Started = serde_json::from_value(started.body["data"].clone())?;
-    eprintln!("{}", address_notice(&started));
+    eprintln!("{}", address_notice(&started, resume));
     let request = SignInRequest { id: started.id };
     loop {
         let Some(answered) = ask_owner(settings, "sign_in", &request).await? else {
@@ -275,10 +307,10 @@ struct ClosedMatch {
     name: String,
 }
 
-/// What the command says before it waits: the address to open, until when it is valid, and how to resume or cancel.
-fn address_notice(started: &Started) -> String {
+/// What the command says before it waits: the address to open, until when it is valid, and how to resume, by running `resume` again, or cancel.
+fn address_notice(started: &Started, resume: &str) -> String {
     format!(
-        "Open this address in a browser, on any device, and sign in to your bank:\n{}\nIt is valid until {}. This command waits for the result. If it is closed, run bagang bank connect again to resume; bagang bank cancel {} cancels the sign-in.",
+        "Open this address in a browser, on any device, and sign in to your bank:\n{}\nIt is valid until {}. This command waits for the result. If it is closed, run {resume} again to resume; bagang bank cancel {} cancels the sign-in.",
         started.url, started.expires_at, started.id.0
     )
 }

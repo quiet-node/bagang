@@ -4,8 +4,8 @@ use crate::money::Cents;
 use crate::plaid::{Changes, History, Removed, Skipped, Transaction};
 use crate::storage::testing::{
     StoredLink, account_closed, add_account, add_connection, add_rule, add_spending_category,
-    batches, classify, connection, entries, fail_links_to, links, stop_failing_links, transactions,
-    undo_rule,
+    batches, classify, connection, entries, fail_links_to, links, repair_times, stop_failing_links,
+    transactions, undo_rule,
 };
 use crate::storage::{AccountId, BatchId, DATABASE_FILE, Database, Opened, open};
 use jiff::Timestamp;
@@ -1348,4 +1348,194 @@ fn a_category_names_exactly_one_of_a_batch_or_a_rule() {
         rule.0
     ))
     .unwrap();
+}
+
+const LOGIN_REQUIRED: &str = "the bank connection needs the owner to sign in again";
+
+#[test]
+fn a_connection_that_needs_repair_keeps_when_that_was_first_learned_until_an_update_succeeds() {
+    let setup = setup();
+    for minute in [1, 2] {
+        setup
+            .database
+            .record_repair_needed(setup.connection, LOGIN_REQUIRED.to_owned(), now(minute))
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        repair_times(path(&setup), setup.connection),
+        (Some(now(1).as_millisecond()), None)
+    );
+    assert_eq!(
+        connection(path(&setup), setup.connection)
+            .last_error
+            .as_deref(),
+        Some(LOGIN_REQUIRED)
+    );
+    assert_eq!(
+        batches(path(&setup)).len(),
+        1,
+        "bookkeeping writes no batch"
+    );
+    setup.apply(update(vec![], vec![], &[], "c1"), 3);
+    assert_eq!(repair_times(path(&setup), setup.connection), (None, None));
+    assert_eq!(connection(path(&setup), setup.connection).last_error, None);
+}
+
+#[test]
+fn the_owner_removes_a_connection_in_one_owner_batch_that_closes_its_accounts_and_keeps_its_links_live()
+ {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let removed = setup
+        .database
+        .remove_connection(setup.connection, now(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(removed);
+    assert_eq!(
+        connection(path(&setup), setup.connection).removed_at,
+        Some(now(1).as_millisecond())
+    );
+    assert!(account_closed(path(&setup), setup.account));
+    assert!(!links(path(&setup))[0].removed, "its links stay live");
+    assert!(transactions(path(&setup))[0].counted);
+    let made = batches(path(&setup));
+    let last = made.last().unwrap();
+    assert_eq!(
+        (last.actor.as_str(), last.operation.as_str()),
+        ("owner", "remove_connection")
+    );
+    let batch = i64::try_from(made.len()).unwrap();
+    let records: Vec<_> = entries(path(&setup))
+        .into_iter()
+        .filter(|entry| entry.batch == batch)
+        .map(|entry| (entry.record, entry.field.unwrap()))
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (
+                ("provider_connection_id", setup.connection.0),
+                "removed_at".to_owned()
+            ),
+            (("account_id", setup.account.0), "closed".to_owned()),
+        ]
+    );
+    for entry in entries(path(&setup)) {
+        let text = format!("{:?} {:?} {:?}", entry.field, entry.old, entry.new);
+        assert!(!text.contains("sentinel"), "{text}");
+    }
+
+    let again = setup
+        .database
+        .remove_connection(setup.connection, now(2))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(!again, "a second remove changes nothing");
+    assert_eq!(batches(path(&setup)).len(), made.len());
+    assert!(
+        setup
+            .database
+            .read(|reader| reader.connections_to_poll())
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+            .is_empty(),
+        "polling stops"
+    );
+}
+
+#[test]
+fn removing_a_connection_ends_its_waiting_repair_so_a_connect_can_start() {
+    let setup = setup();
+    let new = |kind| crate::storage::NewSignIn {
+        kind,
+        link_token: crate::secret::Secret::new("sentinel-link-token".to_owned()),
+        url: crate::secret::Secret::new("https://hosted.plaid.example/link/1".to_owned()),
+        expires_at: now(30),
+        now: now(0),
+    };
+    let (repair, made) = setup
+        .database
+        .start_sign_in(new(crate::storage::SignInKind::Repair(setup.connection)))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(made);
+    assert!(
+        setup
+            .database
+            .remove_connection(setup.connection, now(1))
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    );
+    let read = setup
+        .database
+        .read(move |reader| reader.sign_in(repair.id))
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.state, crate::storage::SignInState::Cancelled);
+    let (_, made) = setup
+        .database
+        .start_sign_in(new(crate::storage::SignInKind::Connect))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(made, "no open sign-in blocks a connect");
+}
+
+#[test]
+fn removing_a_connection_that_does_not_exist_is_refused_and_saves_nothing() {
+    let setup = setup();
+    let error = setup
+        .database
+        .remove_connection(ConnectionId(99), now(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::storage::StorageError::ConnectionNotFound),
+        "{error}"
+    );
+    assert_eq!(batches(path(&setup)).len(), 1);
+}
+
+#[test]
+fn a_connection_s_token_is_read_with_whether_it_was_removed() {
+    let setup = setup();
+    let read = |id: ConnectionId| {
+        setup
+            .database
+            .read(move |reader| reader.connection_token(id))
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    };
+    let held = read(setup.connection).unwrap();
+    assert_eq!(held.access_token.expose(), TOKEN);
+    assert!(!held.removed);
+    assert!(!format!("{held:?}").contains("sentinel"));
+    setup
+        .database
+        .remove_gone_connection(setup.connection, now(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(read(setup.connection).unwrap().removed);
+    assert!(read(ConnectionId(99)).is_none());
 }

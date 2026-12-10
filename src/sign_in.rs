@@ -1,11 +1,13 @@
 //! The server's watch over bank sign-ins (ADR-0013 decision 5, ADR-0023 decision 3): a task per open sign-in asks Plaid for its result until it finishes or its address expires, so a command that is closed does not strand a finished sign-in.
 //!
-//! A finished connect's public token is exchanged once, and the connection it gives is held in the sign-in until the owner's answers finish it, or at once when no new account matches a closed one. The server resumes the open sign-in at its start, and waits for each task to end its step at a stop.
+//! A finished connect's public token is exchanged once, and the connection it gives is held in the sign-in until the owner's answers finish it, or at once when no new account matches a closed one. A finished repair is recorded in one owner batch, with no exchange, and its connection keeps its stored token. The server resumes the open sign-in at its start, and waits for each task to end its step at a stop.
 
 use crate::ops::{Settled, settle};
 use crate::plaid::{Bank, PlaidClient, SessionResult};
 use crate::scheduler::sources;
-use crate::storage::{Database, Ending, HeldConnection, SignIn, SignInKind, SignInState};
+use crate::storage::{
+    Database, Ending, HeldConnection, RepairEnd, SignIn, SignInKind, SignInState,
+};
 use jiff::Timestamp;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -155,12 +157,22 @@ async fn waiting(
             Err(error) => failed(&error, Watch::Waiting),
         };
     }
-    let public_token = match client.session_result(&session.link_token).await {
-        Ok(SessionResult::Finished {
-            public_token: Some(public_token),
-        }) if session.kind == SignInKind::Connect => public_token,
-        Ok(_) => return Watch::Waiting,
-        Err(error) => return failed(&error, Watch::Waiting),
+    let public_token = match (
+        client.session_result(&session.link_token).await,
+        session.kind,
+    ) {
+        (
+            Ok(SessionResult::Finished {
+                public_token: Some(public_token),
+            }),
+            SignInKind::Connect,
+        ) => public_token,
+        // Update mode keeps the stored token: a public token it may carry is never exchanged.
+        (Ok(SessionResult::Finished { .. }), SignInKind::Repair(_)) => {
+            return repaired(database, session, now).await;
+        }
+        (Ok(_), _) => return Watch::Waiting,
+        (Err(error), _) => return failed(&error, Watch::Waiting),
     };
     match client.exchange(&public_token).await {
         Ok(connection) => {
@@ -170,6 +182,32 @@ async fn waiting(
             };
             store(database, client, session, held, now).await
         }
+        Err(error) => failed(&error, Watch::Waiting),
+    }
+}
+
+/// Finishes a repair that Plaid reports finished: one owner batch, or, when its connection was removed meanwhile, the sign-in ends as expired with no batch.
+async fn repaired(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
+    match database.finish_repair(session.id, now).await {
+        Ok(Ok(RepairEnd::Finished)) => {
+            tracing::info!(op = "repair_connection", "a bank connection was repaired");
+            Watch::Done
+        }
+        Ok(Ok(RepairEnd::NotWaiting)) => Watch::Done,
+        Ok(Ok(RepairEnd::ConnectionRemoved)) => {
+            match database.end_sign_in(session.id, Ending::Expired, now).await {
+                Ok(Ok(_)) => {
+                    tracing::warn!(
+                        op = "repair_connection",
+                        "a bank connection was removed while it was repaired; the repair ended"
+                    );
+                    Watch::Done
+                }
+                Ok(Err(error)) => failed(&error, Watch::Waiting),
+                Err(error) => failed(&error, Watch::Waiting),
+            }
+        }
+        Ok(Err(error)) => failed(&error, Watch::Waiting),
         Err(error) => failed(&error, Watch::Waiting),
     }
 }

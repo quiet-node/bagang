@@ -1,6 +1,6 @@
-//! Sign-in sessions as stored, and the one batch that finishes a connect (ADR-0023 decisions 1 to 3, ADR-0013 decision 5).
+//! Sign-in sessions as stored, and the one batch that finishes a connect or a repair (ADR-0023 decisions 1 to 3, ADR-0013 decisions 5 and 6).
 //!
-//! A session's own rows are the engine's bookkeeping and write no batch. Finishing a connect is one owner batch that cannot be undone (ADR-0013 decision 13): the new connection, journaled without its access token, and each of its accounts, created or reopened.
+//! A session's own rows are the engine's bookkeeping and write no batch. Finishing a connect is one owner batch that cannot be undone (ADR-0013 decision 13): the new connection, journaled without its access token, and each of its accounts, created or reopened. Finishing a repair is one owner batch too: the time of the repair, journaled on the connection, whose access token is kept.
 
 use super::journal::{self, Actor, Mode, NewBatch, Operation, Record};
 use super::{AccountId, ConnectionId, Database, Reader, Reply, StorageError};
@@ -111,6 +111,17 @@ pub(crate) struct Connected {
     pub(crate) connection: ConnectionId,
     /// The connection's accounts, in the order Plaid reported them: created or reopened.
     pub(crate) accounts: Vec<AccountId>,
+}
+
+/// What finishing a repair session did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RepairEnd {
+    /// The repair is journaled and the session finished.
+    Finished,
+    /// The session is not a waiting repair, so nothing changed.
+    NotWaiting,
+    /// The connection was removed while the owner signed in again, so nothing changed and the session is left open for its caller to end.
+    ConnectionRemoved,
 }
 
 /// How a session ended without finishing.
@@ -343,7 +354,67 @@ impl Database {
     }
 }
 
+impl Database {
+    /// Finishes the waiting repair session `id`, which Plaid reports finished in update mode, in one owner batch that cannot be undone (ADR-0013 decisions 6 and 13): journals the time of the repair on its connection, clears the connection's need of repair and its error, and marks the session finished. The connection's access token is kept, and no connection is made.
+    pub(crate) fn finish_repair(
+        &self,
+        id: SignInId,
+        now: Timestamp,
+    ) -> Reply<Result<RepairEnd, StorageError>> {
+        let batch = NewBatch {
+            actor: Actor::Owner,
+            operation: Operation::RepairConnection,
+            now,
+        };
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let written = journal::write_batch(conn, &batch, Mode::Save, |journal| {
+                journal.finish_repair(id)
+            });
+            let _ = reply.send(written.map(|(_, end)| end));
+        }));
+        receiver
+    }
+}
+
 impl super::Journal<'_> {
+    fn finish_repair(&mut self, id: SignInId) -> Result<RepairEnd, StorageError> {
+        let Some(connection) = self
+            .tx
+            .query_row(
+                "SELECT provider_connection_id FROM sign_in_sessions WHERE id = ?1 AND kind = 'repair' AND state = 'waiting'",
+                [id.0],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(RepairEnd::NotWaiting);
+        };
+        let (removed, repaired_at): (bool, Option<i64>) = self.tx.query_row(
+            "SELECT removed_at IS NOT NULL, repaired_at FROM provider_connections WHERE id = ?1",
+            [connection],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if removed {
+            return Ok(RepairEnd::ConnectionRemoved);
+        }
+        self.tx.execute(
+            "UPDATE provider_connections SET repaired_at = ?1, repair_needed_at = NULL, last_error = NULL WHERE id = ?2",
+            params![self.now, connection],
+        )?;
+        self.record(
+            Record::ProviderConnection(ConnectionId(connection)),
+            Some("repaired_at"),
+            repaired_at.map(|at| json!(at)).as_ref(),
+            Some(&json!(self.now)),
+        )?;
+        self.tx.execute(
+            "UPDATE sign_in_sessions SET state = 'finished', ended_at = ?1 WHERE id = ?2",
+            params![self.now, id.0],
+        )?;
+        Ok(RepairEnd::Finished)
+    }
+
     fn finish_connect(
         &mut self,
         id: SignInId,

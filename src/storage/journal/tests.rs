@@ -312,6 +312,8 @@ fn operation_names_are_stable() {
         | Operation::ImportFile
         | Operation::ConnectBank
         | Operation::ExcludeImport
+        | Operation::RepairConnection
+        | Operation::RemoveConnection
         | Operation::Undo
         | Operation::ApproveCategoryRequest
         | Operation::DeclineCategoryRequest => operation.name(),
@@ -328,6 +330,8 @@ fn operation_names_are_stable() {
         names(Operation::ImportFile),
         names(Operation::ConnectBank),
         names(Operation::ExcludeImport),
+        names(Operation::RepairConnection),
+        names(Operation::RemoveConnection),
         names(Operation::Undo),
         names(Operation::ApproveCategoryRequest),
         names(Operation::DeclineCategoryRequest),
@@ -347,7 +351,9 @@ fn operation_names_are_stable() {
             "exclude_import",
             "import_file",
             "provider_sync",
+            "remove_connection",
             "remove_key",
+            "repair_connection",
             "restore",
             "undo"
         ]
