@@ -6,7 +6,7 @@ use crate::ops::{
     OpError, PAGE, backup, close_account, create_account,
 };
 use crate::plaid::{Changes, History, PlaidError, Skipped, Transaction};
-use crate::storage::testing::{add_account, add_connection, connection};
+use crate::storage::testing::{add_account, add_connection, connection, set_repair_needed};
 use crate::storage::{
     self, AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, Opened,
 };
@@ -176,6 +176,7 @@ async fn a_connected_account_shows_its_last_update_and_whether_its_initial_impor
             "last_ok_at": null,
             "error": null,
             "initial_import_running": true,
+            "needs_repair": false,
             "removed_at": null,
         })
     );
@@ -207,6 +208,24 @@ async fn a_failed_sync_shows_its_error_until_an_update_succeeds() {
     s.sync(link, Vec::new(), History::Complete, later(2)).await;
     let repaired = s.account(account).await;
     assert_eq!(repaired["connection"]["error"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn a_connection_that_needs_repair_says_so_until_it_is_cleared() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let account = add_account(&s.path, link, "checking");
+    assert_eq!(
+        s.account(account).await["connection"]["needs_repair"],
+        false
+    );
+    set_repair_needed(&s.path, link, Some(later(1)));
+    assert_eq!(s.account(account).await["connection"]["needs_repair"], true);
+    set_repair_needed(&s.path, link, None);
+    assert_eq!(
+        s.account(account).await["connection"]["needs_repair"],
+        false
+    );
 }
 
 #[tokio::test]
