@@ -27,8 +27,10 @@ mod worker;
 pub(crate) use accounts::{Account, AccountId};
 pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
 pub(crate) use categories::{Category, CategoryId};
+#[cfg(test)]
+pub(crate) use category_requests::AnsweredBy;
 pub(crate) use category_requests::{
-    AnsweredBy, CategoryChange, CategoryKind, CategoryRequest, CategoryRequestId, RequestState,
+    CategoryChange, CategoryKind, CategoryRequest, CategoryRequestId, RequestState,
 };
 pub(crate) use find::{Filter, FoundTransaction, TransactionState};
 pub(crate) use history::{Entry, EntryId};
