@@ -6,7 +6,20 @@ use super::{AccountId, CategoryRequestId, ImportId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 /// A batch identifier. It only grows, and is never reused (ADR-0003 decision 4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(transparent)]
 pub(crate) struct BatchId(pub(crate) i64);
 
@@ -42,6 +55,8 @@ pub(crate) enum Operation {
     RepairConnection,
     /// The owner's batch that marks a connection removed and closes its accounts (ADR-0013 decision 13). It is never undone.
     RemoveConnection,
+    /// An agent's undo of one named batch (ADR-0003 decisions 5 and 8).
+    Undo,
 }
 
 impl Operation {
@@ -61,6 +76,7 @@ impl Operation {
             Self::ExcludeImport => "exclude_import",
             Self::RepairConnection => "repair_connection",
             Self::RemoveConnection => "remove_connection",
+            Self::Undo => "undo",
         }
     }
 }

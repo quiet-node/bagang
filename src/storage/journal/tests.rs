@@ -313,7 +313,8 @@ fn operation_names_are_stable() {
         | Operation::ConnectBank
         | Operation::ExcludeImport
         | Operation::RepairConnection
-        | Operation::RemoveConnection => operation.name(),
+        | Operation::RemoveConnection
+        | Operation::Undo => operation.name(),
     };
     let mut listed = [
         names(Operation::CreateKey),
@@ -329,6 +330,7 @@ fn operation_names_are_stable() {
         names(Operation::ExcludeImport),
         names(Operation::RepairConnection),
         names(Operation::RemoveConnection),
+        names(Operation::Undo),
     ];
     listed.sort_unstable();
     assert_eq!(
@@ -346,7 +348,8 @@ fn operation_names_are_stable() {
             "remove_connection",
             "remove_key",
             "repair_connection",
-            "restore"
+            "restore",
+            "undo"
         ]
     );
 }
