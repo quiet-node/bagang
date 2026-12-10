@@ -1,6 +1,7 @@
 use super::{
-    AnswerSignInRequest, ConnectBankRequest, SignInAnswer, SignInRequest, account_name,
-    answer_sign_in, cancel_sign_in, connect_bank, sign_in,
+    AnswerSignInRequest, ConnectBankRequest, RemoveConnectionRequest, RepairConnectionRequest,
+    SignInAnswer, SignInRequest, account_name, answer_sign_in, cancel_sign_in, connect_bank,
+    remove_connection, repair_connection, sign_in,
 };
 use crate::ops::{Caller, OpError};
 use crate::plaid::Bank;
@@ -8,11 +9,12 @@ use crate::plaid::tests::{Fake, Reply, fixture, serve};
 use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::testing::{
-    StoredBatch, account_rows, add_closed_account, add_connection, batches, entries, sign_ins,
+    StoredBatch, account_rows, add_account, add_closed_account, add_connection, batches,
+    connection as stored_connection, entries, sign_ins, stored_token,
 };
 use crate::storage::{
-    self, AccountId, DATABASE_FILE, Database, HeldConnection, NewSignIn, Opened, SignInId,
-    SignInKind, SignInState,
+    self, AccountId, ConnectionId, DATABASE_FILE, Database, HeldConnection, NewSignIn, Opened,
+    SignInId, SignInKind, SignInState,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -555,6 +557,29 @@ async fn agents_may_run_none_of_the_connect_commands() {
         cancel_sign_in(&setup.database, agent(), SignInRequest { id }, now())
             .await
             .map(drop),
+        repair_connection(
+            &setup.database,
+            agent(),
+            RepairConnectionRequest {
+                connection: ConnectionId(1),
+            },
+            &bank,
+            &setup.sign_ins,
+            now(),
+        )
+        .await
+        .map(drop),
+        remove_connection(
+            &setup.database,
+            agent(),
+            RemoveConnectionRequest {
+                connection: ConnectionId(1),
+            },
+            &bank,
+            now(),
+        )
+        .await
+        .map(drop),
     ];
     for error in errors {
         assert!(matches!(error, Err(OpError::NotAllowed)), "{error:?}");
@@ -602,4 +627,257 @@ fn the_requests_refuse_unknown_fields() {
         )
         .is_err()
     );
+    let request = r#"{"connection": 1}"#;
+    assert!(serde_json::from_str::<RepairConnectionRequest>(request).is_ok());
+    assert!(serde_json::from_str::<RemoveConnectionRequest>(request).is_ok());
+    for request in [r#"{}"#, r#"{"connection": 1, "x": 1}"#] {
+        assert!(serde_json::from_str::<RepairConnectionRequest>(request).is_err());
+        assert!(serde_json::from_str::<RemoveConnectionRequest>(request).is_err());
+    }
+}
+
+impl Setup {
+    async fn repair(
+        &self,
+        bank: &Bank,
+        connection: ConnectionId,
+    ) -> Result<super::SignInStarted, OpError> {
+        repair_connection(
+            &self.database,
+            Caller::Owner,
+            RepairConnectionRequest { connection },
+            bank,
+            &self.sign_ins,
+            now(),
+        )
+        .await
+    }
+
+    async fn remove(
+        &self,
+        bank: &Bank,
+        connection: ConnectionId,
+    ) -> Result<super::RemovedConnection, OpError> {
+        remove_connection(
+            &self.database,
+            Caller::Owner,
+            RemoveConnectionRequest { connection },
+            bank,
+            now(),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn repair_opens_an_update_mode_sign_in_from_the_stored_token_and_makes_no_connection() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let fake = serve(vec![created()]).await;
+    let bank = bank_of(&fake);
+    let started = setup.repair(&bank, connection).await.unwrap();
+    assert_eq!(started.state, SignInState::Waiting);
+    assert_eq!(started.url.expose(), URL);
+    let shown = serde_json::to_value(&started).unwrap();
+    assert!(!shown.to_string().contains("sentinel"), "{shown}");
+    let again = setup.repair(&bank, connection).await.unwrap();
+    assert_eq!(again, started, "run again, it resumes the open repair");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/link/token/create");
+    assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
+    assert!(requests[0].body.get("products").is_none());
+    assert!(requests[0].body.get("transactions").is_none());
+    assert!(requests[0].body["hosted_link"].is_object());
+    let session = setup
+        .database
+        .read(move |reader| reader.sign_in(started.id))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.kind, SignInKind::Repair(connection));
+    assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+    assert_eq!(
+        batches(&setup.path).len(),
+        1,
+        "starting a repair writes no batch"
+    );
+    assert_eq!(
+        stored_token(&setup.path, connection),
+        (ACCESS_TOKEN.to_owned(), "item-old".to_owned(), 1)
+    );
+    setup.sign_ins.stop().await;
+}
+
+#[tokio::test]
+async fn repair_while_another_sign_in_is_open_is_refused() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let other = add_connection(&setup.path, "item-other", "sentinel-other-token");
+    let fake = serve(vec![created()]).await;
+    let open = setup.repair(&bank_of(&fake), other).await.unwrap();
+    let fake = serve(vec![]).await;
+    let error = setup.repair(&bank_of(&fake), connection).await.unwrap_err();
+    assert!(
+        matches!(error, OpError::SignInWaiting { id } if id == open.id),
+        "{error}"
+    );
+    setup.cancel(open.id).await.unwrap();
+    let id = setup.answering().await;
+    let error = setup.repair(&bank_of(&fake), connection).await.unwrap_err();
+    assert!(
+        matches!(error, OpError::SignInWaiting { id: open } if open == id),
+        "{error}"
+    );
+    assert!(fake.requests().is_empty());
+    setup.sign_ins.stop().await;
+}
+
+#[tokio::test]
+async fn repair_needs_a_connection_that_exists_and_is_not_removed_and_the_plaid_keys() {
+    let setup = setup();
+    let fake = serve(vec![]).await;
+    let bank = bank_of(&fake);
+    let error = setup.repair(&bank, ConnectionId(99)).await.unwrap_err();
+    assert!(matches!(error, OpError::ConnectionNotFound), "{error}");
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let error = setup
+        .repair(&Bank::default(), connection)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, OpError::PlaidKeysMissing), "{error}");
+    setup
+        .database
+        .remove_gone_connection(connection, now())
+        .await
+        .unwrap()
+        .unwrap();
+    let error = setup.repair(&bank, connection).await.unwrap_err();
+    assert!(matches!(error, OpError::ConnectionRemoved), "{error}");
+    assert!(fake.requests().is_empty());
+    assert!(sign_ins(&setup.path).is_empty());
+}
+
+#[tokio::test]
+async fn repair_when_plaid_cannot_be_reached_stores_nothing() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let fake = Fake::unreachable().await;
+    let error = setup.repair(&bank_of(&fake), connection).await.unwrap_err();
+    assert!(matches!(error, OpError::PlaidUnreachable), "{error}");
+    assert!(sign_ins(&setup.path).is_empty());
+}
+
+#[tokio::test]
+async fn repair_of_a_connection_plaid_no_longer_knows_says_it_was_removed_and_stores_nothing() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let fake = serve(vec![Reply::status(
+        400,
+        fixture("error_item_not_found.json"),
+    )])
+    .await;
+    let error = setup.repair(&bank_of(&fake), connection).await.unwrap_err();
+    assert!(matches!(error, OpError::ConnectionRemoved), "{error}");
+    assert!(sign_ins(&setup.path).is_empty());
+    assert_eq!(
+        batches(&setup.path).len(),
+        1,
+        "the next sync marks it removed"
+    );
+}
+
+#[tokio::test]
+async fn remove_calls_plaid_then_closes_the_accounts_in_one_owner_batch_and_a_second_remove_changes_nothing()
+ {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    add_account(&setup.path, connection, "account-checking-1");
+    let fake = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
+    let removed = setup.remove(&bank_of(&fake), connection).await.unwrap();
+    assert!(removed.removed);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/item/remove");
+    assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
+    assert_eq!(
+        batches(&setup.path)[1],
+        StoredBatch {
+            actor: "owner".to_owned(),
+            operation: "remove_connection".to_owned()
+        }
+    );
+    assert_eq!(
+        stored_connection(&setup.path, connection).removed_at,
+        Some(now().as_millisecond())
+    );
+    assert!(account_rows(&setup.path)[0].3, "its account is closed");
+    assert_eq!(account_rows(&setup.path)[0].4, Some(connection.0));
+    assert!(!setup.journal_text().contains("sentinel"));
+    let shown = serde_json::to_value(&removed).unwrap();
+    assert_eq!(shown, serde_json::json!({"removed": true}));
+
+    let fake = serve(vec![]).await;
+    let again = setup.remove(&bank_of(&fake), connection).await.unwrap();
+    assert!(!again.removed);
+    assert!(fake.requests().is_empty(), "no second call to Plaid");
+    assert_eq!(batches(&setup.path).len(), 2);
+    let again = setup.remove(&Bank::default(), connection).await.unwrap();
+    assert!(!again.removed, "a removed connection needs no keys");
+}
+
+#[tokio::test]
+async fn remove_of_a_connection_plaid_no_longer_knows_still_marks_it_removed() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let fake = serve(vec![Reply::status(
+        400,
+        fixture("error_item_not_found.json"),
+    )])
+    .await;
+    let removed = setup.remove(&bank_of(&fake), connection).await.unwrap();
+    assert!(removed.removed);
+    assert_eq!(
+        stored_connection(&setup.path, connection).removed_at,
+        Some(now().as_millisecond())
+    );
+}
+
+#[tokio::test]
+async fn remove_when_plaid_fails_changes_nothing() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    add_account(&setup.path, connection, "account-checking-1");
+    let fake = Fake::unreachable().await;
+    let error = setup.remove(&bank_of(&fake), connection).await.unwrap_err();
+    assert!(matches!(error, OpError::PlaidUnreachable), "{error}");
+    let fake = serve(vec![Reply::status(
+        400,
+        fixture("error_invalid_api_keys.json"),
+    )])
+    .await;
+    let error = setup.remove(&bank_of(&fake), connection).await.unwrap_err();
+    assert_eq!(error.code(), "internal");
+    assert!(!format!("{error:?}").contains("sentinel"));
+    assert_eq!(stored_connection(&setup.path, connection).removed_at, None);
+    assert!(!account_rows(&setup.path)[0].3);
+    assert_eq!(batches(&setup.path).len(), 1);
+}
+
+#[tokio::test]
+async fn remove_needs_a_connection_that_exists_and_the_plaid_keys() {
+    let setup = setup();
+    let error = setup
+        .remove(&Bank::default(), ConnectionId(99))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, OpError::ConnectionNotFound), "{error}");
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let error = setup
+        .remove(&Bank::default(), connection)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, OpError::PlaidKeysMissing), "{error}");
+    assert_eq!(batches(&setup.path).len(), 1);
 }

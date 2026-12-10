@@ -1,5 +1,7 @@
 use crate::bank_text::BankText;
-use crate::storage::testing::{add_account, add_connection, add_transaction, rules, transactions};
+use crate::storage::testing::{
+    add_account, add_connection, add_transaction, batch_ids, batches, rules, transactions,
+};
 use crate::storage::{
     Actor, BatchId, CategoryId, DATABASE_FILE, Database, KeyId, Mode, NewBatch, Opened, Operation,
     RuleId, StorageError, TransactionId, open,
@@ -277,4 +279,58 @@ fn an_entry_that_an_agent_change_never_writes_is_an_internal_error() {
     let error = setup.undo(batch).unwrap_err();
 
     assert!(matches!(error, StorageError::Internal(_)), "{error:?}");
+}
+
+#[test]
+fn a_repair_or_a_removal_of_a_connection_is_never_undone() {
+    let setup = setup(&[]);
+    let at = jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap();
+    let repaired = add_connection(&setup.path, "item-repaired", "token-repaired");
+    let new = crate::storage::NewSignIn {
+        kind: crate::storage::SignInKind::Repair(repaired),
+        link_token: crate::secret::Secret::new("link".to_owned()),
+        url: crate::secret::Secret::new("https://hosted.plaid.example/link/1".to_owned()),
+        expires_at: at,
+        now: at,
+    };
+    let (session, _) = setup
+        .database
+        .start_sign_in(new)
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    setup
+        .database
+        .finish_repair(session.id, at)
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let repair_batch = BatchId(*batch_ids(&setup.path).last().unwrap());
+    let removed = add_connection(&setup.path, "item-removed", "token-removed");
+    assert!(
+        setup
+            .database
+            .remove_connection(removed, at)
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    );
+    let remove_batch = BatchId(*batch_ids(&setup.path).last().unwrap());
+    let stored = batches(&setup.path);
+    let operation = |batch: BatchId| {
+        stored[usize::try_from(batch.0 - 1).unwrap()]
+            .operation
+            .clone()
+    };
+    assert_eq!(operation(repair_batch), "repair_connection");
+    assert_eq!(operation(remove_batch), "remove_connection");
+    let before = batch_ids(&setup.path).len();
+    for refused in [repair_batch, remove_batch] {
+        let error = setup.undo(refused).unwrap_err();
+        assert!(
+            matches!(error, StorageError::BatchNotUndoable { batch, .. } if batch == refused),
+            "{error:?}"
+        );
+    }
+    assert_eq!(batch_ids(&setup.path).len(), before);
 }
