@@ -209,6 +209,43 @@ fn an_undo_that_would_restore_a_category_set_by_a_rule_out_of_force_is_refused()
 }
 
 #[test]
+fn a_rule_whose_category_changed_since_is_left_with_its_transactions_and_reported() {
+    let setup = setup(&["COFFEE SHOP 1", "COFFEE SHOP 2"]);
+    let (made, rule) = setup
+        .write(Operation::Classify, |journal| {
+            let text = BankText::new("coffee shop".to_owned());
+            let super::super::Classified::Rule { id } =
+                journal.classify(TransactionId(1), CategoryId(2), Some(&text))?
+            else {
+                panic!("the rule is made");
+            };
+            journal.sweep_queue(&[id])?;
+            Ok(id)
+        })
+        .unwrap();
+    // A later change to the rule's category, as a correction will make.
+    setup
+        .raw()
+        .execute("UPDATE rules SET category_id = 3 WHERE id = ?1", [rule.0])
+        .unwrap();
+    let before = state(&setup.path);
+
+    let (undone, answer) = setup.undo(made.unwrap()).unwrap();
+
+    assert_eq!(undone, None, "nothing was restored, so nothing is saved");
+    assert_eq!(answer.restored, 0);
+    assert_eq!(
+        answer.left,
+        vec![
+            crate::storage::Record::Rule(rule),
+            crate::storage::Record::Transaction(TransactionId(1)),
+            crate::storage::Record::Transaction(TransactionId(2)),
+        ]
+    );
+    assert_eq!(state(&setup.path), before);
+}
+
+#[test]
 fn an_entry_that_an_agent_change_never_writes_is_an_internal_error() {
     let setup = setup(&["COFFEE SHOP"]);
     let conn = setup.raw();
