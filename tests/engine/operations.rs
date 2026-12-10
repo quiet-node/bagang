@@ -707,7 +707,7 @@ fn the_owner_lists_and_answers_requests_by_command_and_the_agent_reads_their_sta
         "category_request_not_waiting",
     );
 
-    let read = agent(&e.folders, &e.sorter, &["category", "list"]);
+    let read = agent(&e.folders, &e.full, &["category", "list"]);
     assert!(read.status.success(), "{read:?}");
     let read = printed(&read);
     assert_eq!(read["data"]["requests"][0]["state"], "approved");
@@ -723,7 +723,15 @@ fn the_owner_lists_and_answers_requests_by_command_and_the_agent_reads_their_sta
 
     let history = agent(&e.folders, &e.read_only, &["history"]);
     let history = printed(&history);
-    let entry = &history["data"]["entries"][0];
-    assert_eq!(entry["actor"], "owner");
-    assert_eq!(entry["operation"], "decline_category_request");
+    let entries = history["data"]["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["actor"], "owner");
+    assert_eq!(entries[0]["operation"], "decline_category_request");
+    let made = entries
+        .iter()
+        .find(|entry| entry["record"]["category"] == approved["data"]["category"]["id"])
+        .unwrap();
+    assert_eq!(made["actor"], "owner");
+    assert_eq!(made["operation"], "approve_category_request");
+    assert_eq!(made["batch"], approved["data"]["batch"]);
+    assert_eq!(made["new"]["name"], "Zebracafe");
 }

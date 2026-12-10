@@ -529,3 +529,96 @@ fn an_approved_category_is_offered() {
         kind: CategoryKind::Income,
     }));
 }
+
+/// One step of a generated sequence of requests and answers, each a number of days after the first request.
+#[derive(Clone, Debug)]
+enum Step {
+    Ask(usize),
+    Approve(usize),
+    Decline(usize),
+}
+
+fn step() -> impl proptest::strategy::Strategy<Value = (Step, i64)> {
+    use proptest::prelude::Strategy;
+    let step = proptest::prop_oneof![
+        (0_usize..3).prop_map(Step::Ask),
+        (0_usize..4).prop_map(Step::Approve),
+        (0_usize..4).prop_map(Step::Decline),
+    ];
+    (step, 0_i64..3)
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn every_answer_and_every_category_an_approval_made_has_its_journal_entry(
+        steps in proptest::collection::vec(step(), 1..16)
+    ) {
+        let (_dir, path, database, key) = database();
+        let names = ["Coffee", "Rent", "Salary"];
+        let mut ms = NOW;
+        let mut made = Vec::new();
+        let mut approved = Vec::new();
+        for (step, days) in steps {
+            ms += days * 3 * DAY;
+            match step {
+                Step::Ask(name) => {
+                    let batch = NewBatch {
+                        actor: Actor::Agent(key),
+                        operation: Operation::EditCategories,
+                        now: at(ms),
+                    };
+                    let asked = database
+                        .write(batch, Mode::Save, move |journal| {
+                            journal.request_category(key, names[name], CategoryKind::Spending)
+                        })
+                        .blocking_recv()
+                        .unwrap();
+                    if let Ok((_, id)) = asked {
+                        made.push(id);
+                    }
+                }
+                Step::Approve(index) | Step::Decline(index) => {
+                    let Some(&id) = made.get(index) else {
+                        continue;
+                    };
+                    let approve = matches!(step, Step::Approve(_));
+                    if let Ok((_, Some(category))) = answer(&database, id, approve, ms) {
+                        approved.push(category);
+                    }
+                }
+            }
+        }
+        drop(database);
+        proptest::prop_assert_eq!(rebuilt(&path), rows(&path));
+        let entries = testing::entries(&path);
+        let journaled: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.record.0 == "category_id")
+            .collect();
+        proptest::prop_assert_eq!(journaled.len(), approved.len());
+        for category in &approved {
+            let entry = journaled
+                .iter()
+                .find(|entry| entry.record.1 == category.id.0)
+                .unwrap();
+            let row: serde_json::Value =
+                serde_json::from_str(entry.new.as_deref().unwrap()).unwrap();
+            proptest::prop_assert_eq!(&row["name"], &serde_json::json!(category.name));
+            proptest::prop_assert!(testing::categories(&path).contains(&(
+                category.id.0,
+                category.name.clone(),
+                "spending".to_owned()
+            )));
+        }
+        let applied: Vec<i64> = rows(&path)
+            .values()
+            .filter_map(|row| row["applied_batch_id"].as_i64())
+            .collect();
+        proptest::prop_assert_eq!(applied.len(), approved.len());
+        for batch in applied {
+            proptest::prop_assert!(journaled.iter().any(|entry| entry.batch == batch));
+        }
+    }
+}
