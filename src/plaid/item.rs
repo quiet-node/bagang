@@ -102,7 +102,6 @@ impl PlaidClient {
     }
 
     /// Removes a connection at Plaid. Its access token stops working.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
     pub(crate) async fn remove(&self, access_token: &Secret) -> Result<(), PlaidError> {
         let request = ForConnection {
             access_token: access_token.expose(),

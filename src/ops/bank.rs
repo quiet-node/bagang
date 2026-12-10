@@ -1,6 +1,6 @@
-//! Connecting a bank (ADR-0013 decision 5, ADR-0023 decisions 1 to 3): the owner commands that start a sign-in on Plaid's hosted page, show where it stands, answer its questions, and cancel it.
+//! Connecting a bank (ADR-0013 decisions 5, 6 and 13, ADR-0023 decisions 1 to 3): the owner commands that start a sign-in on Plaid's hosted page, show where it stands, answer its questions, and cancel it; repair a connection in Plaid's update mode; and remove a connection.
 //!
-//! The server holds the sign-in and asks Plaid for its result (`crate::sign_in`), so a command that is closed does not strand it. A connect whose new accounts match no closed account finishes there; otherwise the owner says, for each match, whether it is the same account. Finishing is one owner batch that cannot be undone (ADR-0013 decision 13).
+//! The server holds the sign-in and asks Plaid for its result (`crate::sign_in`), so a command that is closed does not strand it. A connect whose new accounts match no closed account finishes there; otherwise the owner says, for each match, whether it is the same account. A repair finishes once Plaid reports its session finished. Finishing a connect or a repair, and removing a connection, are each one owner batch that cannot be undone (ADR-0013 decision 13).
 
 use super::{Caller, OpError, gone, owner_only};
 use crate::bank_text::invisible;
@@ -8,8 +8,8 @@ use crate::plaid::{Bank, PlaidClient, PlaidError, SessionKind};
 use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::{
-    Account, AccountId, Connected, ConnectionId, Database, Ending, NewAccount, NewSignIn, SignIn,
-    SignInId, SignInKind, SignInState, StorageError,
+    Account, AccountId, Connected, ConnectionId, ConnectionToken, Database, Ending, NewAccount,
+    NewSignIn, SignIn, SignInId, SignInKind, SignInState, StorageError,
 };
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,26 @@ const UNNAMED: &str = "Bank account";
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConnectBankRequest {}
+
+/// The request of `repair_connection`: the connection to repair, by its identifier.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RepairConnectionRequest {
+    pub(crate) connection: ConnectionId,
+}
+
+/// The request of `remove_connection`: the connection to remove, by its identifier.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveConnectionRequest {
+    pub(crate) connection: ConnectionId,
+}
+
+/// The answer of `remove_connection`: false when the connection was already removed, and nothing changed.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RemovedConnection {
+    pub(crate) removed: bool,
+}
 
 /// The request of `sign_in` and `cancel_sign_in`: the sign-in, by its identifier.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -120,7 +140,7 @@ pub(crate) async fn connect_bank(
     let session = client
         .create_session(SessionKind::Connect)
         .await
-        .map_err(plaid_failure)?;
+        .map_err(|error| plaid_failure(error, "connect_bank"))?;
     let new = NewSignIn {
         kind: SignInKind::Connect,
         link_token: session.link_token,
@@ -143,6 +163,100 @@ fn resumed(open: SignIn) -> Result<SignInStarted, OpError> {
         SignInKind::Connect => Ok(open.into()),
         SignInKind::Repair(_) => Err(OpError::SignInWaiting { id: open.id }),
     }
+}
+
+/// Starts a sign-in on Plaid's hosted page that repairs `request.connection` in Plaid's update mode, from its stored access token, and has the server watch it (ADR-0013 decision 6). No exchange takes place, the stored token is kept, and no connection is made. An open repair of the same connection is returned as it is, so a command run again resumes it; any other open sign-in is refused. A removed connection, or one Plaid no longer knows, is not repaired. An owner command.
+pub(crate) async fn repair_connection(
+    database: &Database,
+    caller: Caller,
+    request: RepairConnectionRequest,
+    bank: &Bank,
+    sign_ins: &SignIns,
+    now: Timestamp,
+) -> Result<SignInStarted, OpError> {
+    owner_only(&caller)?;
+    let connection = request.connection;
+    let held = token(database, connection).await?;
+    if held.removed {
+        return Err(OpError::ConnectionRemoved);
+    }
+    let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
+    let open = database
+        .read(|reader| reader.open_sign_in())
+        .await
+        .map_err(gone)??;
+    if let Some(open) = open {
+        return repair_resumed(open, connection);
+    }
+    let session = match client
+        .create_session(SessionKind::Repair {
+            access_token: &held.access_token,
+        })
+        .await
+    {
+        Ok(session) => session,
+        // Plaid no longer knows it; the next sync marks it removed (ADR-0013 decision 13).
+        Err(PlaidError::ConnectionGone) => return Err(OpError::ConnectionRemoved),
+        Err(error) => return Err(plaid_failure(error, "repair_connection")),
+    };
+    let new = NewSignIn {
+        kind: SignInKind::Repair(connection),
+        link_token: session.link_token,
+        url: session.url,
+        expires_at: session.expires_at,
+        now,
+    };
+    let (stored, made) = database.start_sign_in(new).await.map_err(gone)??;
+    if !made {
+        // Another command opened a sign-in meanwhile; the session just made at Plaid is left to expire.
+        return repair_resumed(stored, connection);
+    }
+    sign_ins.watch(stored.clone());
+    Ok(stored.into())
+}
+
+/// The open sign-in a repair of `connection` resumes: a repair of the same connection, never another sign-in.
+fn repair_resumed(open: SignIn, connection: ConnectionId) -> Result<SignInStarted, OpError> {
+    if open.kind == SignInKind::Repair(connection) {
+        Ok(open.into())
+    } else {
+        Err(OpError::SignInWaiting { id: open.id })
+    }
+}
+
+/// Removes `request.connection`: Plaid's remove call first, then one owner batch that marks the connection removed at `now`, so polling it stops, and closes its accounts, whose links stay live (ADR-0013 decision 13). A connection Plaid no longer knows is still marked removed; any other failure at Plaid changes nothing. Removing a removed connection calls nothing and changes nothing. An owner command; it cannot be undone.
+pub(crate) async fn remove_connection(
+    database: &Database,
+    caller: Caller,
+    request: RemoveConnectionRequest,
+    bank: &Bank,
+    now: Timestamp,
+) -> Result<RemovedConnection, OpError> {
+    owner_only(&caller)?;
+    let connection = request.connection;
+    let held = token(database, connection).await?;
+    if held.removed {
+        return Ok(RemovedConnection { removed: false });
+    }
+    let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
+    match client.remove(&held.access_token).await {
+        Ok(()) | Err(PlaidError::ConnectionGone) => {}
+        Err(error) => return Err(plaid_failure(error, "remove_connection")),
+    }
+    let removed = database
+        .remove_connection(connection, now)
+        .await
+        .map_err(gone)??;
+    Ok(RemovedConnection { removed })
+}
+
+/// The stored access token of `connection`, and whether it was removed.
+async fn token(database: &Database, connection: ConnectionId) -> Result<ConnectionToken, OpError> {
+    database
+        .read(move |reader| reader.connection_token(connection))
+        .await
+        .map_err(gone)??
+        .ok_or(OpError::ConnectionNotFound)
 }
 
 /// Shows where a sign-in stands. While it is answering, its questions are read again from Plaid with the connection it holds. An owner command.
@@ -298,7 +412,7 @@ async fn questions(
                 .map_err(gone)??;
             return Ok(None);
         }
-        Err(error) => return Err(plaid_failure(error)),
+        Err(error) => return Err(plaid_failure(error, "connect_bank")),
     };
     if reported.item_id != held.provider_item {
         return Err(OpError::Internal(
@@ -390,11 +504,11 @@ fn account_name(reported: &str) -> String {
     }
 }
 
-/// The error for a failed call to Plaid during a connect: unreachable when Plaid could not be reached, sent an answer the engine could not read, or failed on its side; internal otherwise, with Plaid's error code in the log.
-fn plaid_failure(error: PlaidError) -> OpError {
+/// The error for a failed call to Plaid during the owner command `op`: unreachable when Plaid could not be reached, sent an answer the engine could not read, or failed on its side; internal otherwise, with Plaid's error code in the log.
+fn plaid_failure(error: PlaidError, op: &'static str) -> OpError {
     match error {
         PlaidError::Transport(source) => {
-            tracing::warn!(reason = %source, op = "connect_bank", "Plaid could not be reached");
+            tracing::warn!(reason = %source, op, "Plaid could not be reached");
             OpError::PlaidUnreachable
         }
         PlaidError::Unreadable => OpError::PlaidUnreachable,
