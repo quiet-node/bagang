@@ -432,7 +432,7 @@ async fn a_repair_of_a_connection_removed_meanwhile_ends_with_no_batch() {
     let session = setup.repairing(connection, LATER).await;
     setup
         .database
-        .remove_connection(connection, jiff::Timestamp::now())
+        .remove_gone_connection(connection, jiff::Timestamp::now())
         .await
         .unwrap()
         .unwrap();

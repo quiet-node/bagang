@@ -1458,6 +1458,48 @@ fn the_owner_removes_a_connection_in_one_owner_batch_that_closes_its_accounts_an
 }
 
 #[test]
+fn removing_a_connection_ends_its_waiting_repair_so_a_connect_can_start() {
+    let setup = setup();
+    let new = |kind| crate::storage::NewSignIn {
+        kind,
+        link_token: crate::secret::Secret::new("sentinel-link-token".to_owned()),
+        url: crate::secret::Secret::new("https://hosted.plaid.example/link/1".to_owned()),
+        expires_at: now(30),
+        now: now(0),
+    };
+    let (repair, made) = setup
+        .database
+        .start_sign_in(new(crate::storage::SignInKind::Repair(setup.connection)))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(made);
+    assert!(
+        setup
+            .database
+            .remove_connection(setup.connection, now(1))
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    );
+    let read = setup
+        .database
+        .read(move |reader| reader.sign_in(repair.id))
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.state, crate::storage::SignInState::Cancelled);
+    let (_, made) = setup
+        .database
+        .start_sign_in(new(crate::storage::SignInKind::Connect))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(made, "no open sign-in blocks a connect");
+}
+
+#[test]
 fn removing_a_connection_that_does_not_exist_is_refused_and_saves_nothing() {
     let setup = setup();
     let error = setup

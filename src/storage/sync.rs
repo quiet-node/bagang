@@ -204,7 +204,7 @@ impl Database {
         receiver
     }
 
-    /// Removes a connection at the owner's command, in one owner batch that cannot be undone: marks it removed at `now`, so polling it stops, and closes its accounts. Its links stay live, so its transactions stay counted (ADR-0013 decision 13). Returns false, and writes no batch, when it was already removed.
+    /// Removes a connection at the owner's command, in one owner batch that cannot be undone: marks it removed at `now`, so polling it stops, and closes its accounts. Its links stay live, so its transactions stay counted (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. Returns false, and writes no batch, when it was already removed.
     pub(crate) fn remove_connection(
         &self,
         connection: ConnectionId,
@@ -229,7 +229,14 @@ impl Database {
                 if exists.is_none() {
                     return Err(StorageError::ConnectionNotFound);
                 }
-                journal.remove_connection(connection)
+                journal.remove_connection(connection)?;
+                // A waiting repair of the connection ends with it, so it blocks no later sign-in.
+                journal.tx.execute(
+                    "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1
+                     WHERE kind = 'repair' AND state = 'waiting' AND provider_connection_id = ?2",
+                    params![journal.now, connection.0],
+                )?;
+                Ok(())
             });
             let _ = reply.send(written.map(|(batch, ())| batch.is_some()));
         }));

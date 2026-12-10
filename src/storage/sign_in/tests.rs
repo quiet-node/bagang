@@ -707,7 +707,7 @@ fn a_repair_of_a_connection_removed_meanwhile_writes_no_batch() {
     let id = setup.repairing(connection);
     setup
         .database
-        .remove_connection(connection, at(2))
+        .remove_gone_connection(connection, at(2))
         .blocking_recv()
         .unwrap()
         .unwrap();
