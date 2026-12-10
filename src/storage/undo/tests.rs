@@ -125,32 +125,45 @@ const DESCRIPTIONS: [&str; 6] = [
     "AIR CANADA",
     "BOOK SHOP",
 ];
-const TEXTS: [&str; 5] = ["starbucks", "COSTA", "air", "airport cafe", "book shop"];
+/// The merchant texts that match each description, in its place: a rule's text is always one its transaction holds.
+const TEXTS: [&[&str]; 6] = [
+    &["starbucks", "sq *starbucks"],
+    &["starbucks"],
+    &["COSTA"],
+    &["air", "airport cafe"],
+    &["air", "air canada"],
+    &["book shop"],
+];
 
-/// One classification: a transaction by its place, a category, and the place of a merchant text, or none for this transaction only.
+/// One classification: a transaction by its place, a category, and a choice among the texts that match it, or none for this transaction only.
 type Item = (usize, i64, Option<usize>);
 
 fn items() -> impl Strategy<Value = Vec<Item>> {
     prop::collection::vec(
-        (
-            0..DESCRIPTIONS.len(),
-            1..4i64,
-            prop::option::of(0..TEXTS.len()),
-        ),
+        (0..DESCRIPTIONS.len(), 1..4i64, prop::option::of(0..2usize)),
         1..6,
     )
 }
 
-/// Classifies `items` in one agent batch, as the classify operation does: each item first, then the new rules sweep the queue. A refusal saves nothing and gives no batch.
+/// Classifies `items` in one agent batch, as the classify operation does: each item first, then the new rules sweep the queue. A rule's category follows its text, so one call never names a text with two categories, and an item whose text a rule in force holds classifies its transaction only. A refusal saves nothing and gives no batch.
 fn classify(setup: &Setup, items: Vec<Item>) -> Option<BatchId> {
     let result = setup.write(Operation::Classify, move |journal| {
         let mut made = Vec::new();
         for (transaction, category, text) in items {
             let id = TransactionId(i64::try_from(transaction).unwrap() + 1);
-            let merchant = text.map(|text| BankText::new(TEXTS[text].to_owned()));
-            if let super::super::Classified::Rule { id } =
-                journal.classify(id, CategoryId(category), merchant.as_ref())?
-            {
+            let choices = TEXTS[transaction];
+            let merchant = text.map(|text| choices[text % choices.len()]);
+            let done = match merchant {
+                Some(text) => {
+                    let category = CategoryId(i64::try_from(text.len() % 3).unwrap() + 1);
+                    match journal.classify(id, category, Some(&BankText::new(text.to_owned()))) {
+                        Err(StorageError::RuleExists(_)) => journal.classify(id, category, None)?,
+                        done => done?,
+                    }
+                }
+                None => journal.classify(id, CategoryId(category), None)?,
+            };
+            if let super::super::Classified::Rule { id } = done {
                 made.push(id);
             }
         }
