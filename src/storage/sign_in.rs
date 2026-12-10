@@ -355,7 +355,7 @@ impl Database {
 }
 
 impl Database {
-    /// Finishes the waiting repair session `id`, which Plaid reports finished in update mode, in one owner batch that cannot be undone (ADR-0013 decisions 6 and 13): journals the time of the repair on its connection, clears the connection's need of repair, and marks the session finished. The connection's access token is kept, and no connection is made.
+    /// Finishes the waiting repair session `id`, which Plaid reports finished in update mode, in one owner batch that cannot be undone (ADR-0013 decisions 6 and 13): journals the time of the repair on its connection, clears the connection's need of repair and its error, and marks the session finished. The connection's access token is kept, and no connection is made.
     pub(crate) fn finish_repair(
         &self,
         id: SignInId,
@@ -399,7 +399,7 @@ impl super::Journal<'_> {
             return Ok(RepairEnd::ConnectionRemoved);
         }
         self.tx.execute(
-            "UPDATE provider_connections SET repaired_at = ?1, repair_needed_at = NULL WHERE id = ?2",
+            "UPDATE provider_connections SET repaired_at = ?1, repair_needed_at = NULL, last_error = NULL WHERE id = ?2",
             params![self.now, connection],
         )?;
         self.record(

@@ -662,6 +662,11 @@ fn a_finished_repair_is_one_owner_batch_that_journals_it_and_keeps_the_token() {
     let id = setup.repairing(connection);
     assert_eq!(setup.finish_repair(id), RepairEnd::Finished);
     assert_eq!(
+        crate::storage::testing::connection(&setup.path, connection).last_error,
+        None,
+        "a finished repair clears the connection's error"
+    );
+    assert_eq!(
         batches(&setup.path)[1],
         StoredBatch {
             actor: "owner".to_owned(),
