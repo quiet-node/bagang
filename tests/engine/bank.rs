@@ -84,6 +84,8 @@ fn the_http_port_does_not_offer_the_connect_commands() {
         "sign_in",
         "answer_sign_in",
         "cancel_sign_in",
+        "repair_connection",
+        "remove_connection",
     ] {
         for path in [format!("/op/{command}"), format!("/owner/{command}")] {
             let response = http(&server.address, &post(&path, &headers));
@@ -148,6 +150,18 @@ fn the_owner_socket_answers_each_connect_command_with_its_code() {
         ("answer_sign_in", "{}", "invalid_request"),
         ("cancel_sign_in", r#"{"id": 1}"#, "sign_in_not_found"),
         ("cancel_sign_in", "{}", "invalid_request"),
+        (
+            "repair_connection",
+            r#"{"connection": 1}"#,
+            "connection_not_found",
+        ),
+        ("repair_connection", "{}", "invalid_request"),
+        (
+            "remove_connection",
+            r#"{"connection": 1}"#,
+            "connection_not_found",
+        ),
+        ("remove_connection", "{}", "invalid_request"),
     ] {
         let response = owner_post(&folders, command, body);
         let answer: serde_json::Value = serde_json::from_str(&response.body).unwrap();

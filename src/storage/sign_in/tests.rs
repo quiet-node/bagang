@@ -1,10 +1,12 @@
 use super::{
-    Connected, Ending, HeldConnection, NewAccount, NewSignIn, SignIn, SignInId, SignInKind,
-    SignInState,
+    Connected, Ending, HeldConnection, NewAccount, NewSignIn, RepairEnd, SignIn, SignInId,
+    SignInKind, SignInState,
 };
 use crate::plaid::Environment;
 use crate::secret::Secret;
-use crate::storage::testing::{StoredBatch, add_connection, batches, entries};
+use crate::storage::testing::{
+    StoredBatch, add_connection, batches, entries, repair_times, stored_token,
+};
 use crate::storage::{
     AccountId, ConnectionId, DATABASE_FILE, Database, Opened, StorageError, open,
 };
@@ -619,4 +621,117 @@ fn a_session_s_debug_prints_no_token_or_address() {
     let (session, _) = setup.start();
     let printed = format!("{session:?} {:?} {:?}", held(), new_connect());
     assert!(!printed.contains("sentinel"), "{printed}");
+}
+
+impl Setup {
+    /// A waiting repair session of `connection`.
+    fn repairing(&self, connection: ConnectionId) -> SignInId {
+        let new = NewSignIn {
+            kind: SignInKind::Repair(connection),
+            ..new_connect()
+        };
+        let (session, made) = self
+            .database
+            .start_sign_in(new)
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        assert!(made);
+        session.id
+    }
+
+    fn finish_repair(&self, id: SignInId) -> RepairEnd {
+        self.database
+            .finish_repair(id, at(7))
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_finished_repair_is_one_owner_batch_that_journals_it_and_keeps_the_token() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    setup
+        .database
+        .record_repair_needed(connection, "needs repair".to_owned(), at(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let id = setup.repairing(connection);
+    assert_eq!(setup.finish_repair(id), RepairEnd::Finished);
+    assert_eq!(
+        batches(&setup.path)[1],
+        StoredBatch {
+            actor: "owner".to_owned(),
+            operation: "repair_connection".to_owned()
+        }
+    );
+    let journal = entries(&setup.path);
+    let repaired: Vec<_> = journal.iter().filter(|entry| entry.batch == 2).collect();
+    assert_eq!(repaired.len(), 1);
+    assert_eq!(repaired[0].record, ("provider_connection_id", connection.0));
+    assert_eq!(repaired[0].field.as_deref(), Some("repaired_at"));
+    assert_eq!(repaired[0].old, None);
+    assert_eq!(repaired[0].new, Some(at(7).as_millisecond().to_string()));
+    assert_eq!(
+        repair_times(&setup.path, connection),
+        (None, Some(at(7).as_millisecond()))
+    );
+    assert_eq!(
+        stored_token(&setup.path, connection),
+        (ACCESS_TOKEN.to_owned(), "item-old".to_owned(), 1),
+        "the token is kept and no connection is made"
+    );
+    let session = setup.read(id).unwrap();
+    assert_eq!(session.state, SignInState::Finished);
+    assert_eq!(session.connection, Some(connection));
+    assert_eq!(setup.held_columns(id), (None, None));
+    for entry in journal {
+        let text = format!("{:?} {:?} {:?}", entry.field, entry.old, entry.new);
+        assert!(!text.contains("sentinel"), "{text}");
+    }
+    assert_eq!(setup.finish_repair(id), RepairEnd::NotWaiting);
+    assert_eq!(
+        batches(&setup.path).len(),
+        2,
+        "a second finish changes nothing"
+    );
+}
+
+#[test]
+fn a_repair_of_a_connection_removed_meanwhile_writes_no_batch() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let id = setup.repairing(connection);
+    setup
+        .database
+        .remove_connection(connection, at(2))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let before = batches(&setup.path).len();
+    assert_eq!(setup.finish_repair(id), RepairEnd::ConnectionRemoved);
+    assert_eq!(batches(&setup.path).len(), before);
+    assert_eq!(repair_times(&setup.path, connection), (None, None));
+    assert_eq!(setup.read(id).unwrap().state, SignInState::Waiting);
+}
+
+#[test]
+fn only_a_waiting_repair_finishes_as_a_repair() {
+    let setup = setup();
+    let (connect, _) = setup.start();
+    assert_eq!(setup.finish_repair(connect.id), RepairEnd::NotWaiting);
+    assert_eq!(setup.read(connect.id).unwrap().state, SignInState::Waiting);
+    assert_eq!(
+        setup.end(connect.id, Ending::Cancelled),
+        Some(SignInState::Waiting)
+    );
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let id = setup.repairing(connection);
+    setup.end(id, Ending::Expired);
+    assert_eq!(setup.finish_repair(id), RepairEnd::NotWaiting);
+    assert_eq!(setup.finish_repair(SignInId(99)), RepairEnd::NotWaiting);
+    assert_eq!(batches(&setup.path).len(), 1);
 }

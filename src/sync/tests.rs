@@ -5,7 +5,7 @@ use crate::plaid::tests::{Fake, Reply, fixture, serve};
 use crate::plaid::{History, Skipped};
 use crate::storage::testing::{
     account_closed, add_account, add_connection, add_spending_category, batches, classify,
-    connection, entries, links, transactions,
+    connection, entries, links, repair_times, transactions,
 };
 use crate::storage::{AccountId, ConnectionId, DATABASE_FILE, Database, Opened, open};
 use jiff::Timestamp;
@@ -392,4 +392,35 @@ async fn a_database_failure_while_applying_saves_nothing_and_is_recorded_on_the_
     let stored = connection(setup.path(), setup.connection);
     assert_eq!(stored.cursor, "");
     assert_eq!(stored.last_error.as_deref(), Some("the database failed"));
+}
+
+#[tokio::test]
+async fn a_login_the_bank_requires_again_marks_the_connection_for_repair_until_an_update_succeeds()
+{
+    let setup = setup();
+    let login_required = || Reply::status(400, fixture("error_item_login_required.json"));
+    for minute in [1, 2] {
+        let (report, _) = setup.sync(vec![login_required()], minute).await;
+        assert!(report.failed(), "{report:?}");
+        assert_eq!(
+            report.outcome,
+            Outcome::Failed {
+                reason: "the bank connection needs the owner to sign in again".to_owned()
+            }
+        );
+    }
+    assert_eq!(
+        repair_times(setup.path(), setup.connection),
+        (Some(at(1).as_millisecond()), None),
+        "the time it was first learned is kept"
+    );
+    assert_eq!(
+        connection(setup.path(), setup.connection)
+            .last_error
+            .as_deref(),
+        Some("the bank connection needs the owner to sign in again")
+    );
+    assert_eq!(batches(setup.path()).len(), 1, "no batch is written");
+    setup.sync(vec![page("first_loading.json")], 3).await;
+    assert_eq!(repair_times(setup.path(), setup.connection), (None, None));
 }

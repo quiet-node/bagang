@@ -4,8 +4,8 @@ use crate::plaid::Bank;
 use crate::plaid::tests::{Fake, Reply, fixture, serve};
 use crate::secret::Secret;
 use crate::storage::testing::{
-    StoredBatch, add_closed_account, batches, entries, fail_sign_in_answers, sign_ins,
-    stop_failing_sign_in_answers,
+    StoredBatch, add_closed_account, add_connection, batches, entries, fail_sign_in_answers,
+    repair_times, sign_ins, stop_failing_sign_in_answers, stored_token,
 };
 use crate::storage::{self, DATABASE_FILE, Database, NewSignIn, Opened, SignIn, SignInKind};
 use std::io::Write;
@@ -370,4 +370,78 @@ async fn a_server_with_no_open_sign_in_watches_nothing() {
     watcher.resume().await;
     watcher.stop().await;
     assert!(fake.requests().is_empty());
+}
+
+impl Setup {
+    /// Stores a waiting repair sign-in of `connection` that expires at `expires_at`.
+    async fn repairing(&self, connection: storage::ConnectionId, expires_at: &str) -> SignIn {
+        let new = NewSignIn {
+            kind: SignInKind::Repair(connection),
+            link_token: Secret::new(LINK_TOKEN.to_owned()),
+            url: Secret::new("https://hosted.plaid.example/link/placeholder-1".to_owned()),
+            expires_at: expires_at.parse().unwrap(),
+            now: jiff::Timestamp::now(),
+        };
+        self.database.start_sign_in(new).await.unwrap().unwrap().0
+    }
+}
+
+#[tokio::test]
+async fn a_repair_finishes_on_the_server_with_no_exchange_and_keeps_the_token() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    setup
+        .database
+        .record_repair_needed(
+            connection,
+            "needs repair".to_owned(),
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // A finished update-mode session may still carry a public token; it is never exchanged.
+    let fake = serve(vec![waiting(), connected()]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.repairing(connection, LATER).await;
+    watcher.watch(session);
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake), ["/link/token/get", "/link/token/get"]);
+    assert_eq!(
+        batches(&setup.path)[1],
+        StoredBatch {
+            actor: "owner".to_owned(),
+            operation: "repair_connection".to_owned()
+        }
+    );
+    let (needed, repaired) = repair_times(&setup.path, connection);
+    assert_eq!(needed, None);
+    assert!(repaired.is_some());
+    assert_eq!(
+        stored_token(&setup.path, connection),
+        (ACCESS_TOKEN.to_owned(), "item-old".to_owned(), 1)
+    );
+    assert!(!format!("{:?}", entries(&setup.path)).contains("sentinel"));
+}
+
+#[tokio::test]
+async fn a_repair_of_a_connection_removed_meanwhile_ends_with_no_batch() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let session = setup.repairing(connection, LATER).await;
+    setup
+        .database
+        .remove_connection(connection, jiff::Timestamp::now())
+        .await
+        .unwrap()
+        .unwrap();
+    let before = batches(&setup.path).len();
+    let fake = serve(vec![Reply::ok(fixture("link_token_get_repaired.json"))]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.watch(session);
+    setup.until(&[("expired", false)]).await;
+    watcher.stop().await;
+    assert_eq!(batches(&setup.path).len(), before);
+    assert_eq!(repair_times(&setup.path, connection), (None, None));
 }

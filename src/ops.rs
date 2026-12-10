@@ -21,8 +21,9 @@ pub(crate) use accounts::{
 };
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use bank::{
-    AnswerSignInRequest, ConnectBankRequest, Settled, SignInAnswer, SignInRequest, answer_sign_in,
-    cancel_sign_in, connect_bank, settle, sign_in,
+    AnswerSignInRequest, ConnectBankRequest, RemoveConnectionRequest, RepairConnectionRequest,
+    Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in, connect_bank,
+    remove_connection, repair_connection, settle, sign_in,
 };
 pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
@@ -368,6 +369,12 @@ pub(crate) enum OpError {
     /// The answers do not name, for each new account with a closed match, one of its matches or none, each closed account once.
     #[error("the answers do not fit the sign-in's questions")]
     SignInAnswersInvalid,
+    /// No bank connection has this identifier.
+    #[error("no bank connection has this identifier")]
+    ConnectionNotFound,
+    /// The bank connection was removed, so it cannot be repaired (ADR-0013 decision 13).
+    #[error("the bank connection was removed")]
+    ConnectionRemoved,
 }
 
 /// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
@@ -449,6 +456,8 @@ impl OpError {
             Self::SignInNotFound => "sign_in_not_found",
             Self::SignInNotWaiting { .. } => "sign_in_not_waiting",
             Self::SignInAnswersInvalid => "sign_in_answers_invalid",
+            Self::ConnectionNotFound => "connection_not_found",
+            Self::ConnectionRemoved => "connection_removed",
         }
     }
 
@@ -568,6 +577,12 @@ impl OpError {
             Self::SignInAnswersInvalid => {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
             }
+            Self::ConnectionNotFound => {
+                "name a bank connection by the identifier bagang sync-status shows for it"
+            }
+            Self::ConnectionRemoved => {
+                "a removed connection is not repaired; run bagang bank connect to connect the bank again"
+            }
         }
     }
 }
@@ -596,6 +611,7 @@ impl From<StorageError> for OpError {
             StorageError::ImportNotFound => Self::ImportNotFound,
             StorageError::AccountConnected => Self::AccountConnected,
             StorageError::SignInAnswersInvalid => Self::SignInAnswersInvalid,
+            StorageError::ConnectionNotFound => Self::ConnectionNotFound,
         }
     }
 }
