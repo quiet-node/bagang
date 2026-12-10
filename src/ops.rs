@@ -13,6 +13,7 @@ mod keys;
 mod plaid_keys;
 mod restore;
 mod sync_status;
+mod undo;
 mod work_queue;
 
 pub(crate) use accounts::{
@@ -42,13 +43,15 @@ pub(crate) use keys::{
 pub(crate) use plaid_keys::{SetPlaidKeysRequest, set_plaid_keys};
 pub(crate) use restore::{RestoreRequest, restore};
 pub(crate) use sync_status::{SyncStatusRequest, accounts_and_sync_status};
+pub(crate) use undo::{UndoRequest, undo};
 pub(crate) use work_queue::{WorkQueueRequest, work_queue};
 
 use crate::import::csv::CsvError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
-    BackupError, CategoryId, CategoryRequestId, Database, Job, KeyId, KeyKind, NewerDatabase,
-    RestoreError, RuleId, SafetyBackup, SignInId, SignInState, StorageError, TransactionId,
+    BackupError, BatchId, CategoryId, CategoryRequestId, Database, Job, KeyId, KeyKind,
+    NewerDatabase, RestoreError, RuleId, SafetyBackup, SignInId, SignInState, StorageError,
+    TransactionId,
 };
 use std::path::PathBuf;
 
@@ -368,6 +371,18 @@ pub(crate) enum OpError {
     /// The answers do not name, for each new account with a closed match, one of its matches or none, each closed account once.
     #[error("the answers do not fit the sign-in's questions")]
     SignInAnswersInvalid,
+    /// No batch has this identifier.
+    #[error("no batch has the identifier {}", batch.0)]
+    BatchNotFound { batch: BatchId },
+    /// An agent's undo does not accept the batch (ADR-0003 decision 8).
+    #[error("batch {} cannot be undone: {reason}", batch.0)]
+    BatchNotUndoable {
+        batch: BatchId,
+        reason: &'static str,
+    },
+    /// The batch was undone already (ADR-0025 decision 15).
+    #[error("batch {} was undone already, by batch {}", batch.0, by.0)]
+    AlreadyUndone { batch: BatchId, by: BatchId },
 }
 
 /// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
@@ -449,6 +464,9 @@ impl OpError {
             Self::SignInNotFound => "sign_in_not_found",
             Self::SignInNotWaiting { .. } => "sign_in_not_waiting",
             Self::SignInAnswersInvalid => "sign_in_answers_invalid",
+            Self::BatchNotFound { .. } => "batch_not_found",
+            Self::BatchNotUndoable { .. } => "batch_not_undoable",
+            Self::AlreadyUndone { .. } => "already_undone",
         }
     }
 
@@ -568,6 +586,13 @@ impl OpError {
             Self::SignInAnswersInvalid => {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
             }
+            Self::BatchNotFound { .. } => "read the history to find the batch's identifier",
+            Self::BatchNotUndoable { .. } => {
+                "read the history: each entry names its batch, actor, and operation; ask the owner about a batch an agent cannot undo"
+            }
+            Self::AlreadyUndone { .. } => {
+                "nothing more to undo; to reverse the undo, undo the batch it names"
+            }
         }
     }
 }
@@ -596,6 +621,11 @@ impl From<StorageError> for OpError {
             StorageError::ImportNotFound => Self::ImportNotFound,
             StorageError::AccountConnected => Self::AccountConnected,
             StorageError::SignInAnswersInvalid => Self::SignInAnswersInvalid,
+            StorageError::BatchNotFound(batch) => Self::BatchNotFound { batch },
+            StorageError::BatchNotUndoable { batch, reason } => {
+                Self::BatchNotUndoable { batch, reason }
+            }
+            StorageError::AlreadyUndone { batch, by } => Self::AlreadyUndone { batch, by },
         }
     }
 }

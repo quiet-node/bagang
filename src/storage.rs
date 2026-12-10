@@ -20,6 +20,7 @@ mod sync;
 mod sync_status;
 #[cfg(test)]
 pub(crate) mod testing;
+mod undo;
 mod upgrade;
 mod worker;
 
@@ -113,6 +114,18 @@ pub(crate) enum StorageError {
     /// The account belongs to a provider connection that is not removed (ADR-0024 decision 13).
     #[error("the account belongs to a bank connection that exists")]
     AccountConnected,
+    /// No batch has this identifier.
+    #[error("no batch has this identifier")]
+    BatchNotFound(BatchId),
+    /// An agent's undo does not accept the batch, for `reason` (ADR-0003 decision 8).
+    #[error("the batch cannot be undone: {reason}")]
+    BatchNotUndoable {
+        batch: BatchId,
+        reason: &'static str,
+    },
+    /// The batch was undone already, by the batch `by` (ADR-0025 decision 15).
+    #[error("the batch was undone already")]
+    AlreadyUndone { batch: BatchId, by: BatchId },
     /// The sign-in is not answering, or an account named to reopen is not a closed account of the same institution and last four digits that no connection holds.
     #[error("the answers do not fit the sign-in")]
     SignInAnswersInvalid,

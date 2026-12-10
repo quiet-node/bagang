@@ -1,0 +1,625 @@
+use super::{UndoRequest, Undone, undo};
+use crate::bank_text::BankText;
+use crate::money::Cents;
+use crate::ops::{
+    Agent, Caller, Change, Classification, ClassifyRequest, CreateKeyRequest,
+    EditCategoriesRequest, OpError, classify, create_key, edit_categories,
+};
+use crate::plaid::{Changes, History, Removed, Skipped, Transaction};
+use crate::storage::{
+    self, AccountId, BatchId, CategoryId, CategoryKind, ConnectionId, DATABASE_FILE, Database,
+    KeyKind, Opened, Record, RuleId, TransactionId, testing,
+};
+use serde_json::json;
+use std::path::PathBuf;
+
+/// Starter categories (step 3).
+const GROCERIES: CategoryId = CategoryId(1);
+const DINING: CategoryId = CategoryId(2);
+
+fn now() -> jiff::Timestamp {
+    jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap()
+}
+
+struct Engine {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    database: Database,
+    connection: ConnectionId,
+    account: AccountId,
+}
+
+fn engine() -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let connection = testing::add_connection(&path, "item-1", "token");
+    let account = testing::add_account(&path, connection, "account-1");
+    Engine {
+        _dir: dir,
+        path,
+        database,
+        connection,
+        account,
+    }
+}
+
+fn direct(transaction: TransactionId, category: CategoryId) -> Classification {
+    Classification::Transaction {
+        transaction,
+        category,
+    }
+}
+
+fn merchant(transaction: TransactionId, category: CategoryId, text: &str) -> Classification {
+    Classification::Merchant {
+        transaction,
+        category,
+        merchant_text: BankText::new(text.to_owned()),
+    }
+}
+
+/// A transaction of the provider's account `account-1`.
+fn provided(id: &str, description: &str, pending: bool) -> Transaction {
+    Transaction {
+        transaction_id: id.to_owned(),
+        account_id: "account-1".to_owned(),
+        amount: Cents::new(1234),
+        date: "2026-12-02".parse().unwrap(),
+        authorized_date: None,
+        description: BankText::new(description.to_owned()),
+        pending,
+        pending_transaction_id: None,
+    }
+}
+
+/// What set each transaction's category, in the order stored: the category, the batch, and the rule.
+type Categories = Vec<(Option<i64>, Option<BatchId>, Option<RuleId>)>;
+
+impl Engine {
+    fn add(&self, description: &str) -> TransactionId {
+        testing::add_transaction(
+            &self.path,
+            self.account,
+            "2026-12-01",
+            description,
+            "posted",
+        )
+    }
+
+    async fn agent(&self, name: &str, kind: KeyKind) -> Caller {
+        let request = CreateKeyRequest {
+            name: name.to_owned(),
+            kind,
+        };
+        let key = create_key(&self.database, Caller::Owner, request, now())
+            .await
+            .unwrap();
+        Caller::Agent(Agent {
+            id: key.id,
+            name: key.name,
+            kind,
+        })
+    }
+
+    async fn classify(&self, caller: &Caller, transactions: Vec<Classification>) -> BatchId {
+        let request = ClassifyRequest {
+            transactions,
+            preview: false,
+        };
+        classify(&self.database, caller.clone(), request, now())
+            .await
+            .unwrap()
+            .batch
+            .unwrap()
+    }
+
+    async fn undo(
+        &self,
+        caller: &Caller,
+        batch: BatchId,
+        preview: bool,
+    ) -> Result<Undone, OpError> {
+        undo(
+            &self.database,
+            caller.clone(),
+            UndoRequest { batch, preview },
+            now(),
+        )
+        .await
+    }
+
+    /// Applies one update from the provider with `added` and `removed`, and returns its batch.
+    async fn sync(&self, added: Vec<Transaction>, removed: &[&str]) -> Option<BatchId> {
+        let from = testing::connection(&self.path, self.connection).cursor;
+        let changes = Changes {
+            added,
+            modified: vec![],
+            removed: removed
+                .iter()
+                .map(|id| Removed {
+                    transaction_id: (*id).to_owned(),
+                })
+                .collect(),
+            skipped: Skipped::default(),
+            cursor: format!("{from}+"),
+            history: History::Complete,
+        };
+        self.database
+            .apply_changes(self.connection, "item-1".to_owned(), from, changes, now())
+            .await
+            .unwrap()
+            .unwrap()
+            .batch
+    }
+
+    fn categories(&self) -> Categories {
+        testing::transactions(&self.path)
+            .into_iter()
+            .map(|stored| {
+                (
+                    stored.category,
+                    stored.category_set_by,
+                    stored.category_set_by_rule,
+                )
+            })
+            .collect()
+    }
+
+    fn id_of(&self, description: &str) -> TransactionId {
+        testing::transactions(&self.path)
+            .into_iter()
+            .find(|stored| stored.description == description)
+            .unwrap()
+            .id
+    }
+}
+
+fn parsed(text: Option<&String>) -> Option<serde_json::Value> {
+    text.map(|text| serde_json::from_str(text).unwrap())
+}
+
+#[tokio::test]
+async fn undo_restores_each_old_value_in_a_new_agent_batch_with_its_journal_entries() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let (grocer, diner) = (e.add("GROCER"), e.add("DINER"));
+    let classified = e
+        .classify(
+            &full,
+            vec![direct(grocer, GROCERIES), direct(diner, DINING)],
+        )
+        .await;
+    let written = testing::entries(&e.path).len();
+
+    let undone = e.undo(&full, classified, false).await.unwrap();
+
+    let made = undone.batch.unwrap();
+    assert!(made > classified);
+    assert_eq!(
+        undone,
+        Undone {
+            batch: Some(made),
+            preview: false,
+            undid: classified,
+            restored: 2,
+            left: vec![],
+        }
+    );
+    assert_eq!(e.categories(), vec![(None, None, None); 2]);
+    let batch = testing::batches(&e.path).pop().unwrap();
+    assert_eq!(
+        (batch.actor.as_str(), batch.operation.as_str()),
+        ("agent", "undo")
+    );
+    let entries = testing::entries(&e.path);
+    assert_eq!(entries.len(), written + 2);
+    for (entry, (transaction, category)) in entries[written..]
+        .iter()
+        .zip([(grocer, GROCERIES), (diner, DINING)])
+    {
+        assert_eq!(entry.batch, made.0);
+        assert_eq!(entry.record, ("transaction_id", transaction.0));
+        assert_eq!(entry.field.as_deref(), Some("category"));
+        assert_eq!(
+            parsed(entry.old.as_ref()),
+            Some(json!({"category": category.0, "set_by": {"batch": classified.0}}))
+        );
+        assert_eq!(entry.new, None);
+    }
+}
+
+#[tokio::test]
+async fn undo_sent_twice_is_refused_the_second_time_naming_the_batch_that_undid_it() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let grocer = e.add("GROCER");
+    let classified = e.classify(&full, vec![direct(grocer, GROCERIES)]).await;
+    let first = e.undo(&full, classified, false).await.unwrap();
+    let written = testing::entries(&e.path).len();
+    let batches = testing::batches(&e.path).len();
+
+    let error = e.undo(&full, classified, false).await.unwrap_err();
+
+    assert!(
+        matches!(error, OpError::AlreadyUndone { batch, by } if batch == classified && Some(by) == first.batch),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "already_undone");
+    assert_eq!(testing::entries(&e.path).len(), written);
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
+#[tokio::test]
+async fn a_preview_sent_twice_answers_as_the_undo_would_and_saves_nothing() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let grocer = e.add("GROCER");
+    let classified = e.classify(&full, vec![direct(grocer, GROCERIES)]).await;
+    let categories = e.categories();
+    let written = testing::entries(&e.path).len();
+    let batches = testing::batches(&e.path).len();
+
+    for _ in 0..2 {
+        let preview = e.undo(&full, classified, true).await.unwrap();
+        assert_eq!(
+            preview,
+            Undone {
+                batch: None,
+                preview: true,
+                undid: classified,
+                restored: 1,
+                left: vec![],
+            }
+        );
+        assert_eq!(e.categories(), categories);
+        assert_eq!(testing::entries(&e.path).len(), written);
+        assert_eq!(testing::batches(&e.path).len(), batches);
+    }
+    assert!(
+        e.undo(&full, classified, false)
+            .await
+            .unwrap()
+            .batch
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn undoing_a_batch_that_made_a_rule_returns_every_transaction_the_rule_set_to_the_queue() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let first = e.add("COFFEE SHOP 1");
+    let swept = e.add("COFFEE SHOP 2");
+    let tea = e.add("TEA HOUSE");
+    let made = e
+        .classify(&full, vec![merchant(first, DINING, "COFFEE SHOP")])
+        .await;
+    let direct_batch = e.classify(&full, vec![direct(tea, GROCERIES)]).await;
+    // A later sync adds a transaction the rule classifies as it arrives.
+    e.sync(vec![provided("t-1", "COFFEE SHOP 3", false)], &[])
+        .await
+        .unwrap();
+    let later = e.id_of("COFFEE SHOP 3");
+    let rule = testing::rules(&e.path)[0].id;
+    assert_eq!(
+        e.categories()[2],
+        (Some(GROCERIES.0), Some(direct_batch), None)
+    );
+    assert_eq!(e.categories()[3], (Some(DINING.0), None, Some(rule)));
+
+    let undone = e.undo(&full, made, false).await.unwrap();
+
+    assert_eq!(undone.restored, 4, "the rule and its three transactions");
+    assert!(undone.left.is_empty());
+    assert!(!testing::rules(&e.path)[0].in_force);
+    for transaction in [first, swept, later] {
+        let stored = testing::transactions(&e.path)
+            .into_iter()
+            .find(|stored| stored.id == transaction)
+            .unwrap();
+        assert_eq!(stored.category, None, "{transaction:?}");
+    }
+    assert_eq!(
+        e.categories()[2],
+        (Some(GROCERIES.0), Some(direct_batch), None)
+    );
+    let rule_entry = testing::entries(&e.path)
+        .into_iter()
+        .find(|entry| entry.batch == undone.batch.unwrap().0 && entry.record.0 == "rule_id")
+        .unwrap();
+    assert_eq!(rule_entry.field.as_deref(), Some("in_force"));
+    assert_eq!(parsed(rule_entry.old.as_ref()), Some(json!(true)));
+    assert_eq!(parsed(rule_entry.new.as_ref()), Some(json!(false)));
+}
+
+#[tokio::test]
+async fn undo_of_an_undo_restores_the_batch_and_leaves_and_reports_a_record_changed_since() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let (grocer, diner) = (e.add("GROCER"), e.add("DINER"));
+    let classified = e
+        .classify(
+            &full,
+            vec![direct(grocer, GROCERIES), direct(diner, DINING)],
+        )
+        .await;
+    let first_undo = e
+        .undo(&full, classified, false)
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    let again = e.classify(&full, vec![direct(grocer, DINING)]).await;
+
+    let undone = e.undo(&full, first_undo, false).await.unwrap();
+
+    assert_eq!(undone.restored, 1);
+    assert_eq!(undone.left, vec![Record::Transaction(grocer)]);
+    assert_eq!(
+        e.categories(),
+        vec![
+            (Some(DINING.0), Some(again), None),
+            (Some(DINING.0), Some(classified), None),
+        ]
+    );
+    let error = e.undo(&full, first_undo, false).await.unwrap_err();
+    assert!(
+        matches!(error, OpError::AlreadyUndone { by, .. } if Some(by) == undone.batch),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_undo_that_finds_every_record_changed_since_saves_nothing_and_reports_them() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let grocer = e.add("GROCER");
+    let classified = e.classify(&full, vec![direct(grocer, GROCERIES)]).await;
+    let first_undo = e
+        .undo(&full, classified, false)
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    let again = e.classify(&full, vec![direct(grocer, DINING)]).await;
+    let batches = testing::batches(&e.path).len();
+
+    let undone = e.undo(&full, first_undo, false).await.unwrap();
+
+    assert_eq!(
+        undone,
+        Undone {
+            batch: None,
+            preview: false,
+            undid: first_undo,
+            restored: 0,
+            left: vec![Record::Transaction(grocer)],
+        }
+    );
+    assert_eq!(e.categories(), vec![(Some(DINING.0), Some(again), None)]);
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
+#[tokio::test]
+async fn an_agent_undoes_only_a_batch_an_agent_made_by_classify_or_undo() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let synced = e
+        .sync(vec![provided("t-1", "GROCER", false)], &[])
+        .await
+        .unwrap();
+    let owner_batch = testing::classify(&e.path, e.id_of("GROCER"), GROCERIES.0);
+    let request = EditCategoriesRequest {
+        change: Change::Create,
+        name: "Pets".to_owned(),
+        kind: CategoryKind::Spending,
+        preview: false,
+    };
+    let edit = edit_categories(&e.database, full.clone(), request, now())
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    // Batch 1 created the agent's key, an owner command.
+    let key_batch = BatchId(1);
+    let categories = e.categories();
+    let batches = testing::batches(&e.path).len();
+
+    for refused in [synced, owner_batch, edit, key_batch] {
+        let error = e.undo(&full, refused, false).await.unwrap_err();
+        assert!(
+            matches!(error, OpError::BatchNotUndoable { batch, .. } if batch == refused),
+            "{refused:?}: {error:?}"
+        );
+        assert_eq!(error.code(), "batch_not_undoable");
+    }
+    let error = e.undo(&full, BatchId(999), false).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            OpError::BatchNotFound {
+                batch: BatchId(999)
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(e.categories(), categories);
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
+#[tokio::test]
+async fn only_a_full_key_undoes() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let grocer = e.add("GROCER");
+    let classified = e.classify(&full, vec![direct(grocer, GROCERIES)]).await;
+    let reader = e.agent("reader", KeyKind::ReadOnly).await;
+    let sorter = e.agent("sorter", KeyKind::Sorter).await;
+    for caller in [reader, sorter, Caller::Owner] {
+        let error = e.undo(&caller, classified, false).await.unwrap_err();
+        assert!(
+            matches!(error, OpError::NotAllowed),
+            "{caller:?}: {error:?}"
+        );
+        // Refused before the batch is read: an unknown batch answers the same.
+        let error = e.undo(&caller, BatchId(999), false).await.unwrap_err();
+        assert!(
+            matches!(error, OpError::NotAllowed),
+            "{caller:?}: {error:?}"
+        );
+    }
+    assert_eq!(e.categories()[0].0, Some(GROCERIES.0));
+}
+
+#[tokio::test]
+async fn one_full_key_undoes_a_batch_another_full_key_made() {
+    let e = engine();
+    let first = e.agent("claude", KeyKind::Full).await;
+    let second = e.agent("codex", KeyKind::Full).await;
+    let grocer = e.add("GROCER");
+    let classified = e.classify(&first, vec![direct(grocer, GROCERIES)]).await;
+    assert_eq!(
+        e.undo(&second, classified, false).await.unwrap().restored,
+        1
+    );
+}
+
+#[tokio::test]
+async fn the_undo_of_an_undo_that_took_a_rule_out_of_force_is_refused_and_changes_nothing() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let first = e.add("COFFEE SHOP 1");
+    let made = e
+        .classify(&full, vec![merchant(first, DINING, "COFFEE SHOP")])
+        .await;
+    let first_undo = e.undo(&full, made, false).await.unwrap().batch.unwrap();
+    let categories = e.categories();
+    let batches = testing::batches(&e.path).len();
+
+    let error = e.undo(&full, first_undo, false).await.unwrap_err();
+
+    assert!(
+        matches!(error, OpError::BatchNotUndoable { batch, .. } if batch == first_undo),
+        "{error:?}"
+    );
+    assert!(!testing::rules(&e.path)[0].in_force);
+    assert_eq!(e.categories(), categories);
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
+#[tokio::test]
+async fn an_undo_that_would_restore_a_category_no_longer_offered_is_refused() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let pets = testing::add_spending_category(&e.path, "Pets");
+    let grocer = e.add("PET STORE");
+    let classified = e
+        .classify(&full, vec![direct(grocer, CategoryId(pets))])
+        .await;
+    let first_undo = e
+        .undo(&full, classified, false)
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    testing::merge_category(&e.path, pets, GROCERIES.0);
+    let batches = testing::batches(&e.path).len();
+
+    let error = e.undo(&full, first_undo, false).await.unwrap_err();
+
+    assert!(
+        matches!(error, OpError::CategoryNotFound { category } if category == CategoryId(pets)),
+        "{error:?}"
+    );
+    assert_eq!(e.categories(), vec![(None, None, None)]);
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
+#[tokio::test]
+async fn undo_follows_a_pending_transaction_to_its_posted_version() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    e.sync(vec![provided("p-1", "CAFE", true)], &[])
+        .await
+        .unwrap();
+    let pending = e.id_of("CAFE");
+    let classified = e.classify(&full, vec![direct(pending, DINING)]).await;
+    let mut posted = provided("t-1", "CAFE POSTED", false);
+    posted.pending_transaction_id = Some("p-1".to_owned());
+    e.sync(vec![posted], &["p-1"]).await.unwrap();
+    let posted = e.id_of("CAFE POSTED");
+    assert_eq!(e.categories()[1], (Some(DINING.0), Some(classified), None));
+
+    let undone = e.undo(&full, classified, false).await.unwrap();
+
+    assert_eq!(undone.restored, 2);
+    assert!(undone.left.is_empty());
+    assert_eq!(e.categories(), vec![(None, None, None); 2]);
+    let entry = testing::entries(&e.path)
+        .into_iter()
+        .rfind(|entry| entry.record == ("transaction_id", posted.0))
+        .unwrap();
+    assert_eq!(entry.batch, undone.batch.unwrap().0);
+    assert_eq!(entry.new, None);
+}
+
+#[tokio::test]
+async fn a_posted_version_whose_category_changed_since_is_left_and_reported() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    e.sync(vec![provided("p-1", "CAFE", true)], &[])
+        .await
+        .unwrap();
+    let pending = e.id_of("CAFE");
+    let classified = e.classify(&full, vec![direct(pending, DINING)]).await;
+    let mut posted = provided("t-1", "CAFE POSTED", false);
+    posted.pending_transaction_id = Some("p-1".to_owned());
+    e.sync(vec![posted], &["p-1"]).await.unwrap();
+    let posted = e.id_of("CAFE POSTED");
+    let changed = testing::classify(&e.path, posted, GROCERIES.0);
+
+    let undone = e.undo(&full, classified, false).await.unwrap();
+
+    assert_eq!(undone.restored, 1);
+    assert_eq!(undone.left, vec![Record::Transaction(posted)]);
+    assert_eq!(
+        e.categories(),
+        vec![(None, None, None), (Some(GROCERIES.0), Some(changed), None)]
+    );
+}
+
+#[test]
+fn the_undo_request_names_one_batch_and_refuses_an_unknown_field() {
+    let request: UndoRequest = serde_json::from_value(json!({"batch": 4})).unwrap();
+    assert_eq!(request.batch, BatchId(4));
+    assert!(!request.preview);
+    assert!(serde_json::from_value::<UndoRequest>(json!({})).is_err());
+    assert!(serde_json::from_value::<UndoRequest>(json!({"batch": 4, "last": true})).is_err());
+}
+
+#[test]
+fn the_answer_names_each_left_record_by_its_identifier() {
+    let answer = Undone {
+        batch: Some(BatchId(7)),
+        preview: false,
+        undid: BatchId(5),
+        restored: 1,
+        left: vec![
+            Record::Transaction(TransactionId(3)),
+            Record::Rule(RuleId(2)),
+        ],
+    };
+    assert_eq!(
+        serde_json::to_value(answer).unwrap(),
+        json!({
+            "batch": 7,
+            "preview": false,
+            "undid": 5,
+            "restored": 1,
+            "left": [{"transaction": 3}, {"rule": 2}],
+        })
+    );
+}

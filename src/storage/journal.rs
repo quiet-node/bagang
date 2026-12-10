@@ -6,7 +6,20 @@ use super::{AccountId, CategoryRequestId, ImportId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 /// A batch identifier. It only grows, and is never reused (ADR-0003 decision 4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(transparent)]
 pub(crate) struct BatchId(pub(crate) i64);
 
@@ -38,6 +51,8 @@ pub(crate) enum Operation {
     ConnectBank,
     /// The owner's batch that excludes one file import (ADR-0024 decision 14). The owner undo command undoes it (#35).
     ExcludeImport,
+    /// An agent's undo of one named batch (ADR-0003 decisions 5 and 8).
+    Undo,
 }
 
 impl Operation {
@@ -55,6 +70,7 @@ impl Operation {
             Self::ImportFile => "import_file",
             Self::ConnectBank => "connect_bank",
             Self::ExcludeImport => "exclude_import",
+            Self::Undo => "undo",
         }
     }
 }

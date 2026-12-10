@@ -1,0 +1,227 @@
+use crate::bank_text::BankText;
+use crate::storage::testing::{add_account, add_connection, add_transaction, rules, transactions};
+use crate::storage::{
+    Actor, BatchId, CategoryId, DATABASE_FILE, Database, KeyId, Mode, NewBatch, Opened, Operation,
+    RuleId, StorageError, TransactionId, open,
+};
+use proptest::prelude::*;
+use rusqlite::{Connection, params};
+use std::path::{Path, PathBuf};
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    database: Database,
+    key: KeyId,
+}
+
+/// A database with one full key, made directly, and `descriptions` as transactions in the work queue.
+fn setup(descriptions: &[&str]) -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (1, 'owner', 'create_key')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO keys (name, kind, hash, created_batch_id) VALUES ('claude', 'full', zeroblob(32), last_insert_rowid())",
+        [],
+    )
+    .unwrap();
+    let key = KeyId(conn.last_insert_rowid());
+    let connection = add_connection(&path, "item-1", "token");
+    let account = add_account(&path, connection, "account-1");
+    for description in descriptions {
+        add_transaction(&path, account, "2026-12-01", description, "posted");
+    }
+    Setup {
+        _dir: dir,
+        path,
+        database,
+        key,
+    }
+}
+
+impl Setup {
+    fn write<T: Send + 'static>(
+        &self,
+        operation: Operation,
+        change: impl FnOnce(&mut crate::storage::Journal<'_>) -> Result<T, StorageError>
+        + Send
+        + 'static,
+    ) -> Result<(Option<BatchId>, T), StorageError> {
+        let batch = NewBatch {
+            actor: Actor::Agent(self.key),
+            operation,
+            now: jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap(),
+        };
+        self.database
+            .write(batch, Mode::Save, change)
+            .blocking_recv()
+            .unwrap()
+    }
+
+    fn undo(&self, target: BatchId) -> Result<(Option<BatchId>, super::Undone), StorageError> {
+        self.write(Operation::Undo, move |journal| journal.undo(target))
+    }
+
+    fn raw(&self) -> Connection {
+        Connection::open(&self.path).unwrap()
+    }
+}
+
+/// What the owner sees of the categories: each transaction's category and what set it, the rules in force, and the work queue.
+#[derive(Debug, PartialEq, Eq)]
+struct State {
+    categories: Vec<(TransactionId, Option<i64>, Option<BatchId>, Option<RuleId>)>,
+    rules_in_force: Vec<(RuleId, i64)>,
+    queue: Vec<i64>,
+}
+
+fn state(path: &Path) -> State {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT id FROM work_queue ORDER BY id")
+        .unwrap();
+    let queue = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    State {
+        categories: transactions(path)
+            .into_iter()
+            .map(|stored| {
+                (
+                    stored.id,
+                    stored.category,
+                    stored.category_set_by,
+                    stored.category_set_by_rule,
+                )
+            })
+            .collect(),
+        rules_in_force: rules(path)
+            .into_iter()
+            .filter(|rule| rule.in_force)
+            .map(|rule| (rule.id, rule.category))
+            .collect(),
+        queue,
+    }
+}
+
+const DESCRIPTIONS: [&str; 6] = [
+    "SQ *STARBUCKS 1",
+    "starbucks   2",
+    "COSTA 3",
+    "AIRPORT CAFE",
+    "AIR CANADA",
+    "BOOK SHOP",
+];
+const TEXTS: [&str; 5] = ["starbucks", "COSTA", "air", "airport cafe", "book shop"];
+
+/// One classification: a transaction by its place, a category, and the place of a merchant text, or none for this transaction only.
+type Item = (usize, i64, Option<usize>);
+
+fn items() -> impl Strategy<Value = Vec<Item>> {
+    prop::collection::vec(
+        (
+            0..DESCRIPTIONS.len(),
+            1..4i64,
+            prop::option::of(0..TEXTS.len()),
+        ),
+        1..6,
+    )
+}
+
+/// Classifies `items` in one agent batch, as the classify operation does: each item first, then the new rules sweep the queue. A refusal saves nothing and gives no batch.
+fn classify(setup: &Setup, items: Vec<Item>) -> Option<BatchId> {
+    let result = setup.write(Operation::Classify, move |journal| {
+        let mut made = Vec::new();
+        for (transaction, category, text) in items {
+            let id = TransactionId(i64::try_from(transaction).unwrap() + 1);
+            let merchant = text.map(|text| BankText::new(TEXTS[text].to_owned()));
+            if let super::super::Classified::Rule { id } =
+                journal.classify(id, CategoryId(category), merchant.as_ref())?
+            {
+                made.push(id);
+            }
+        }
+        journal.sweep_queue(&made)?;
+        Ok(())
+    });
+    result.ok().and_then(|(batch, ())| batch)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// The undo property of ADR-0026 decision 2: a batch applied and then undone leaves the state as it was before the batch.
+    #[test]
+    fn a_batch_applied_and_undone_leaves_the_state_as_it_was(earlier in items(), tested in items()) {
+        let setup = setup(&DESCRIPTIONS);
+        classify(&setup, earlier);
+        let before = state(&setup.path);
+        if let Some(batch) = classify(&setup, tested) {
+            prop_assert_ne!(&state(&setup.path), &before);
+            let (undone, answer) = setup.undo(batch).unwrap();
+            prop_assert!(undone.is_some());
+            prop_assert!(answer.left.is_empty());
+            prop_assert_eq!(state(&setup.path), before);
+        }
+    }
+}
+
+#[test]
+fn an_undo_that_would_restore_a_category_set_by_a_rule_out_of_force_is_refused() {
+    let setup = setup(&["COFFEE SHOP"]);
+    let conn = setup.raw();
+    let rule = crate::storage::testing::add_rule(&setup.path, "COFFEE", 2);
+    // An agent's undo that cleared the transaction's category, which the rule had set.
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, agent_key_id, operation) VALUES (5, 'agent', ?1, 'undo')",
+        [setup.key.0],
+    )
+    .unwrap();
+    let undo = BatchId(conn.last_insert_rowid());
+    conn.execute(
+        "INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value) VALUES (?1, 1, 'category', ?2, NULL)",
+        params![undo.0, format!(r#"{{"category":2,"set_by":{{"rule":{}}}}}"#, rule.0)],
+    )
+    .unwrap();
+    crate::storage::testing::undo_rule(&setup.path, rule);
+    let before = state(&setup.path);
+
+    let error = setup.undo(undo).unwrap_err();
+
+    assert!(
+        matches!(error, StorageError::BatchNotUndoable { batch, .. } if batch == undo),
+        "{error:?}"
+    );
+    assert_eq!(state(&setup.path), before);
+}
+
+#[test]
+fn an_entry_that_an_agent_change_never_writes_is_an_internal_error() {
+    let setup = setup(&["COFFEE SHOP"]);
+    let conn = setup.raw();
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, agent_key_id, operation) VALUES (5, 'agent', ?1, 'classify')",
+        [setup.key.0],
+    )
+    .unwrap();
+    let batch = BatchId(conn.last_insert_rowid());
+    conn.execute(
+        "INSERT INTO journal_entries (batch_id, account_id, field, old_value, new_value) VALUES (?1, 1, 'closed', 'false', 'true')",
+        [batch.0],
+    )
+    .unwrap();
+
+    let error = setup.undo(batch).unwrap_err();
+
+    assert!(matches!(error, StorageError::Internal(_)), "{error:?}");
+}
