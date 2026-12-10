@@ -29,7 +29,7 @@ pub(crate) enum Answer {
     Explanation(Explanation),
 }
 
-/// One page of categories, one of rules, and one of category requests, each with the cursor of its next page if there is one and how many it holds (ADR-0025 decision 10).
+/// One page of categories, one of rules, and, for a read-only or full key, one of category requests, each with the cursor of its next page if there is one and how many it holds (ADR-0025 decision 10).
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Categories {
     pub(crate) categories: Vec<Category>,
@@ -38,6 +38,14 @@ pub(crate) struct Categories {
     pub(crate) rules: Vec<Rule>,
     pub(crate) rules_cursor: Option<RuleId>,
     pub(crate) rules_total: u64,
+    /// None for a sorter key, whose listing holds no category request (ADR-0005 decision 5); the answer then has none of its fields.
+    #[serde(flatten)]
+    pub(crate) request_page: Option<RequestPage>,
+}
+
+/// One page of category requests.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RequestPage {
     pub(crate) requests: Vec<RequestStatus>,
     pub(crate) requests_cursor: Option<CategoryRequestId>,
     pub(crate) requests_total: u64,
@@ -65,7 +73,7 @@ impl From<CategoryRequest> for RequestStatus {
     }
 }
 
-/// Lists the categories that are offered, the rules in force, and the category requests with their states at `now`, 50 of each at a time, in the order made. A read-only, sorter, or full key may list them; only a read-only or full key may ask for an explanation (ADR-0025 decisions 1 and 23).
+/// Lists the categories that are offered, the rules in force, and the category requests with their states at `now`, 50 of each at a time, in the order made. A read-only, sorter, or full key may list the categories and rules; only a read-only or full key reads the category requests or asks for an explanation (ADR-0025 decisions 1 and 23, ADR-0005 decision 5).
 pub(crate) async fn categories_and_rules(
     database: &Database,
     caller: Caller,
@@ -94,19 +102,29 @@ pub(crate) async fn categories_and_rules(
         tracing::info!(agent = %agent.name, op = "categories_and_rules", count = 1, "read");
         return Ok(Answer::Explanation(explanation));
     }
-    let (mut categories, total, mut rules, rules_total, mut requests, requests_total) = database
+    let with_requests = agent.kind != KeyKind::Sorter;
+    if !with_requests && request.requests_cursor.is_some() {
+        return Err(OpError::NotAllowed);
+    }
+    let (mut categories, total, mut rules, rules_total, requests) = database
         .read(move |reader| {
             // One more than a page tells whether a next page exists.
             let categories = reader.categories(request.cursor, PAGE + 1)?;
             let rules = reader.rules(request.rules_cursor, PAGE + 1)?;
-            let requests = reader.category_requests(request.requests_cursor, PAGE + 1, now)?;
+            let requests = if with_requests {
+                Some((
+                    reader.category_requests(request.requests_cursor, PAGE + 1, now)?,
+                    reader.category_requests_total()?,
+                ))
+            } else {
+                None
+            };
             Ok::<_, StorageError>((
                 categories,
                 reader.categories_total()?,
                 rules,
                 reader.rules_total()?,
                 requests,
-                reader.category_requests_total()?,
             ))
         })
         .await
@@ -121,15 +139,22 @@ pub(crate) async fn categories_and_rules(
     } else {
         None
     };
-    let requests_cursor = if requests.len() > PAGE {
-        requests.pop().map(|next| next.id)
-    } else {
-        None
-    };
+    let request_page = requests.map(|(mut requests, requests_total)| {
+        let requests_cursor = if requests.len() > PAGE {
+            requests.pop().map(|next| next.id)
+        } else {
+            None
+        };
+        RequestPage {
+            requests: requests.into_iter().map(RequestStatus::from).collect(),
+            requests_cursor,
+            requests_total,
+        }
+    });
     let count = categories
         .len()
         .saturating_add(rules.len())
-        .saturating_add(requests.len());
+        .saturating_add(request_page.as_ref().map_or(0, |page| page.requests.len()));
     tracing::info!(agent = %agent.name, op = "categories_and_rules", count, "read");
     Ok(Answer::Listing(Categories {
         categories,
@@ -138,9 +163,7 @@ pub(crate) async fn categories_and_rules(
         rules,
         rules_cursor,
         rules_total,
-        requests: requests.into_iter().map(RequestStatus::from).collect(),
-        requests_cursor,
-        requests_total,
+        request_page,
     }))
 }
 

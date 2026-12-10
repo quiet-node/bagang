@@ -683,6 +683,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("classify", [false, true, true, false]),
     ("classify:transfer", [false, false, true, false]),
     ("categories_and_rules:explain", [true, false, true, false]),
+    ("categories_and_rules:requests", [true, false, true, false]),
     ("find_transactions", [true, false, true, false]),
     ("accounts_and_sync_status", [true, false, true, false]),
     ("set_plaid_keys", [false, false, false, true]),
@@ -836,6 +837,15 @@ async fn run(
             .map(drop),
         "categories_and_rules" => {
             categories_and_rules(database, caller, CategoriesRequest::default(), now)
+                .await
+                .map(drop)
+        }
+        "categories_and_rules:requests" => {
+            let request = CategoriesRequest {
+                requests_cursor: Some(CategoryRequestId(1)),
+                ..CategoriesRequest::default()
+            };
+            categories_and_rules(database, caller, request, now)
                 .await
                 .map(drop)
         }

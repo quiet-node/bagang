@@ -363,7 +363,7 @@ fn the_log_holds_reads_and_refusals_and_never_a_key_or_a_category_name() {
             "read",
             "agent=sorter",
             "op=\"categories_and_rules\"",
-            "count=23"
+            "count=22"
         ]),
         1,
         "{log}"

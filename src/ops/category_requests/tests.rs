@@ -292,7 +292,8 @@ async fn an_agent_reads_each_request_s_state_through_categories_and_rules() {
     .unwrap() else {
         panic!("a listing");
     };
-    let states: Vec<_> = listing
+    let page = listing.request_page.unwrap();
+    let states: Vec<_> = page
         .requests
         .iter()
         .map(|request| (request.id, request.state))
@@ -306,15 +307,15 @@ async fn an_agent_reads_each_request_s_state_through_categories_and_rules() {
             (waiting, RequestState::Waiting),
         ]
     );
-    assert_eq!(listing.requests_total, 4);
-    assert_eq!(listing.requests_cursor, None);
+    assert_eq!(page.requests_total, 4);
+    assert_eq!(page.requests_cursor, None);
     assert!(
         listing
             .categories
             .iter()
             .any(|category| category.name == "Coffee")
     );
-    let shown = serde_json::to_value(&listing.requests[0]).unwrap();
+    let shown = serde_json::to_value(&page.requests[0]).unwrap();
     assert_eq!(
         shown,
         serde_json::json!({
@@ -343,13 +344,79 @@ async fn categories_and_rules_pages_the_requests_by_their_own_cursor() {
     let Answer::Listing(first) = read(None).await.unwrap() else {
         panic!("a listing");
     };
+    let first = first.request_page.unwrap();
     assert_eq!(first.requests.len(), 50);
     assert_eq!(first.requests_total, 51);
     assert_eq!(first.requests_cursor, Some(CategoryRequestId(51)));
     let Answer::Listing(second) = read(first.requests_cursor).await.unwrap() else {
         panic!("a listing");
     };
+    let second = second.request_page.unwrap();
     assert_eq!(second.requests.len(), 1);
     assert_eq!(second.requests[0].name, "Category 50");
     assert_eq!(second.requests_cursor, None);
+}
+
+#[tokio::test]
+async fn a_sorter_key_lists_categories_and_rules_without_the_category_requests() {
+    let (_dir, _path, database, agent) = setup().await;
+    ask(&database, &agent, "Coffee", NOW).await;
+    let sorter = CreateKeyRequest {
+        name: "sorter".to_owned(),
+        kind: KeyKind::Sorter,
+    };
+    let sorter = create_key(&database, Caller::Owner, sorter, at(NOW))
+        .await
+        .unwrap();
+    let sorter = Caller::Agent(Agent {
+        id: sorter.id,
+        name: sorter.name,
+        kind: KeyKind::Sorter,
+    });
+    let reader = CreateKeyRequest {
+        name: "reader".to_owned(),
+        kind: KeyKind::ReadOnly,
+    };
+    let reader = create_key(&database, Caller::Owner, reader, at(NOW))
+        .await
+        .unwrap();
+    let reader = Caller::Agent(Agent {
+        id: reader.id,
+        name: reader.name,
+        kind: KeyKind::ReadOnly,
+    });
+    let shown = |answer: Answer| serde_json::to_value(answer).unwrap();
+    let listed = shown(
+        categories_and_rules(
+            &database,
+            sorter.clone(),
+            CategoriesRequest::default(),
+            at(NOW),
+        )
+        .await
+        .unwrap(),
+    );
+    for field in ["requests", "requests_cursor", "requests_total"] {
+        assert!(listed.get(field).is_none(), "{field}: {listed}");
+    }
+    assert!(!listed.to_string().contains("Coffee"), "{listed}");
+    assert!(listed["categories"].is_array(), "{listed}");
+    for caller in [reader, agent] {
+        let listed = shown(
+            categories_and_rules(&database, caller, CategoriesRequest::default(), at(NOW))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(listed["requests_total"], 1, "{listed}");
+        assert_eq!(listed["requests"][0]["name"], "Coffee", "{listed}");
+        assert!(listed["requests_cursor"].is_null(), "{listed}");
+    }
+    let paged = CategoriesRequest {
+        requests_cursor: Some(CategoryRequestId(1)),
+        ..CategoriesRequest::default()
+    };
+    assert!(matches!(
+        categories_and_rules(&database, sorter, paged, at(NOW)).await,
+        Err(OpError::NotAllowed)
+    ));
 }
