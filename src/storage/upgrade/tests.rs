@@ -385,11 +385,12 @@ fn before_step(version: u32) -> Vec<Step> {
         .collect()
 }
 
-/// Step 8 writes each rule's matching form as the engine now folds it: a capital sharp S folds to "ss", as its lower-case spelling already did (issue #133).
+/// Step 9 writes each rule's matching form as the engine now folds it: a capital sharp S folds to "ss", as its lower-case spelling already did (issue #133).
 #[test]
-fn step_8_refolds_the_matching_form_of_rules_that_hold_a_capital_sharp_s() {
+fn step_9_refolds_the_matching_form_of_rules_that_hold_a_capital_sharp_s() {
     let (_dir, mut conn) = database();
-    run(&mut conn, &before_step(8)).unwrap();
+    run(&mut conn, &before_step(9)).unwrap();
+    let prior = user_version(&conn).unwrap();
     conn.execute_batch(
         "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'classify');
          INSERT INTO batches (id, created_at, actor, operation) VALUES (2, 2, 'owner', 'undo');
@@ -401,7 +402,7 @@ fn step_8_refolds_the_matching_form_of_rules_that_hold_a_capital_sharp_s() {
     assert_eq!(
         run(&mut conn, STEPS).unwrap(),
         Outcome::Upgraded {
-            from: 7,
+            from: prior,
             to: SCHEMA_VERSION
         }
     );
@@ -435,9 +436,10 @@ fn step_8_refolds_the_matching_form_of_rules_that_hold_a_capital_sharp_s() {
 
 /// Two rules in force whose matching forms become equal stop the upgrade, and the database stays as it was.
 #[test]
-fn step_8_cancels_the_upgrade_when_two_rules_in_force_would_share_a_matching_form() {
+fn step_9_cancels_the_upgrade_when_two_rules_in_force_would_share_a_matching_form() {
     let (_dir, mut conn) = database();
-    run(&mut conn, &before_step(8)).unwrap();
+    run(&mut conn, &before_step(9)).unwrap();
+    let prior = user_version(&conn).unwrap();
     conn.execute_batch(
         "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'classify');
          INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES ('STRA\u{1e9e}E', 'stra\u{df}e', 1, 1);
@@ -445,7 +447,7 @@ fn step_8_cancels_the_upgrade_when_two_rules_in_force_would_share_a_matching_for
     )
     .unwrap();
     assert!(run(&mut conn, STEPS).is_err());
-    assert_eq!(user_version(&conn).unwrap(), 7);
+    assert_eq!(user_version(&conn).unwrap(), prior);
     let folded: String = conn
         .query_row("SELECT folded_text FROM rules WHERE id = 1", [], |row| {
             row.get(0)
