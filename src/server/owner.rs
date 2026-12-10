@@ -42,6 +42,18 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/cancel_sign_in", post(cancel_sign_in))
         .route("/owner/import_csv", post(import_csv))
         .route("/owner/exclude_import", post(exclude_import))
+        .route(
+            "/owner/list_category_requests",
+            post(list_category_requests),
+        )
+        .route(
+            "/owner/approve_category_request",
+            post(approve_category_request),
+        )
+        .route(
+            "/owner/decline_category_request",
+            post(decline_category_request),
+        )
         // Every command above is refused while the database is newer than this engine; the two below still run (ADR-0017 decision 10).
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&database),
@@ -295,6 +307,39 @@ async fn exclude_import(State(database): State<Arc<Database>>, body: Bytes) -> R
     let result = match request(&body) {
         Ok(request) => {
             ops::exclude_import(&database, Caller::Owner, request, jiff::Timestamp::now()).await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn list_category_requests(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::list_category_requests(&database, Caller::Owner, request, jiff::Timestamp::now())
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn approve_category_request(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::approve_category_request(&database, Caller::Owner, request, jiff::Timestamp::now())
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn decline_category_request(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::decline_category_request(&database, Caller::Owner, request, jiff::Timestamp::now())
+                .await
         }
         Err(error) => Err(error),
     };

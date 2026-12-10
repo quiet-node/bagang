@@ -1,0 +1,355 @@
+use super::{
+    AnswerCategoryRequest, ListCategoryRequests, approve_category_request,
+    decline_category_request, list_category_requests,
+};
+use crate::ops::categories_and_rules::Answer;
+use crate::ops::{
+    Agent, Caller, CategoriesRequest, Change, CreateKeyRequest, EditCategoriesRequest, OpError,
+    UndoRequest, categories_and_rules, create_key, edit_categories, undo,
+};
+use crate::storage::{
+    self, AnsweredBy, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyKind, Opened,
+    RequestState, testing,
+};
+use std::path::PathBuf;
+
+const NOW: i64 = 1_765_000_000_000;
+const DAY: i64 = 24 * 60 * 60 * 1000;
+
+fn at(ms: i64) -> jiff::Timestamp {
+    jiff::Timestamp::from_millisecond(ms).unwrap()
+}
+
+/// A database and a full key's caller.
+async fn setup() -> (tempfile::TempDir, PathBuf, Database, Caller) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let request = CreateKeyRequest {
+        name: "claude".to_owned(),
+        kind: KeyKind::Full,
+    };
+    let key = create_key(&database, Caller::Owner, request, at(NOW))
+        .await
+        .unwrap();
+    let caller = Caller::Agent(Agent {
+        id: key.id,
+        name: key.name,
+        kind: KeyKind::Full,
+    });
+    (dir, path, database, caller)
+}
+
+/// Holds a request from `caller` to create the spending category `name`, at the time `ms`.
+async fn ask(database: &Database, caller: &Caller, name: &str, ms: i64) -> CategoryRequestId {
+    let request = EditCategoriesRequest {
+        change: Change::Create,
+        name: name.to_owned(),
+        kind: CategoryKind::Spending,
+        preview: false,
+    };
+    edit_categories(database, caller.clone(), request, at(ms))
+        .await
+        .unwrap()
+        .id
+}
+
+fn id(id: CategoryRequestId) -> AnswerCategoryRequest {
+    AnswerCategoryRequest { id }
+}
+
+#[tokio::test]
+async fn the_owner_approves_a_request_and_its_category_is_created_in_an_owner_batch() {
+    let (_dir, path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    let approved = approve_category_request(&database, Caller::Owner, id(request), at(NOW))
+        .await
+        .unwrap();
+    assert_eq!(approved.id, request);
+    assert_eq!(approved.category.name, "Coffee");
+    assert_eq!(approved.category.kind, CategoryKind::Spending);
+    let listed = list_category_requests(
+        &database,
+        Caller::Owner,
+        ListCategoryRequests::default(),
+        at(NOW),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.total, 1);
+    assert_eq!(listed.cursor, None);
+    assert_eq!(listed.requests[0].state, RequestState::Approved);
+    assert_eq!(
+        listed.requests[0].answered_by,
+        Some(AnsweredBy::OwnerCommand)
+    );
+    assert_eq!(listed.requests[0].applied_by, Some(approved.batch));
+    drop(database);
+    let batches = testing::batches(&path);
+    assert_eq!(
+        (batches[2].actor.as_str(), batches[2].operation.as_str()),
+        ("owner", "approve_category_request")
+    );
+}
+
+#[tokio::test]
+async fn the_owner_declines_a_request_and_no_category_is_created() {
+    let (_dir, path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    let categories = testing::categories(&path).len();
+    let declined = decline_category_request(&database, Caller::Owner, id(request), at(NOW))
+        .await
+        .unwrap();
+    assert_eq!(declined.id, request);
+    drop(database);
+    assert_eq!(testing::categories(&path).len(), categories);
+    let batches = testing::batches(&path);
+    assert_eq!(
+        (batches[2].actor.as_str(), batches[2].operation.as_str()),
+        ("owner", "decline_category_request")
+    );
+}
+
+#[tokio::test]
+async fn an_answer_sent_twice_is_refused_with_the_state_and_changes_nothing_more() {
+    let (_dir, path, database, agent) = setup().await;
+    let first = ask(&database, &agent, "Coffee", NOW).await;
+    let second = ask(&database, &agent, "Rent", NOW).await;
+    approve_category_request(&database, Caller::Owner, id(first), at(NOW))
+        .await
+        .unwrap();
+    decline_category_request(&database, Caller::Owner, id(second), at(NOW))
+        .await
+        .unwrap();
+    for (request, state) in [
+        (first, RequestState::Approved),
+        (second, RequestState::Declined),
+    ] {
+        let approve =
+            approve_category_request(&database, Caller::Owner, id(request), at(NOW)).await;
+        let decline =
+            decline_category_request(&database, Caller::Owner, id(request), at(NOW)).await;
+        for refused in [approve.map(drop), decline.map(drop)] {
+            match refused {
+                Err(OpError::CategoryRequestNotWaiting { id, state: found }) => {
+                    assert_eq!((id, found), (request, state));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    drop(database);
+    assert_eq!(testing::batches(&path).len(), 5);
+}
+
+#[tokio::test]
+async fn an_unknown_request_is_refused_with_its_code() {
+    let (_dir, _path, database, _) = setup().await;
+    let unknown = CategoryRequestId(7);
+    assert!(matches!(
+        approve_category_request(&database, Caller::Owner, id(unknown), at(NOW)).await,
+        Err(OpError::CategoryRequestNotFound { id }) if id == unknown
+    ));
+    assert!(matches!(
+        decline_category_request(&database, Caller::Owner, id(unknown), at(NOW)).await,
+        Err(OpError::CategoryRequestNotFound { id }) if id == unknown
+    ));
+}
+
+#[tokio::test]
+async fn a_lapsed_request_takes_no_answer() {
+    let (_dir, _path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    let refused =
+        approve_category_request(&database, Caller::Owner, id(request), at(NOW + 7 * DAY)).await;
+    assert!(matches!(
+        refused,
+        Err(OpError::CategoryRequestNotWaiting {
+            state: RequestState::Lapsed,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn no_agent_key_lists_approves_or_declines_a_request() {
+    let (_dir, _path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    for kind in [KeyKind::ReadOnly, KeyKind::Sorter, KeyKind::Full] {
+        let caller = || {
+            Caller::Agent(Agent {
+                id: storage::KeyId(1),
+                name: "claude".to_owned(),
+                kind,
+            })
+        };
+        assert!(matches!(
+            list_category_requests(
+                &database,
+                caller(),
+                ListCategoryRequests::default(),
+                at(NOW)
+            )
+            .await,
+            Err(OpError::NotAllowed)
+        ));
+        assert!(matches!(
+            approve_category_request(&database, caller(), id(request), at(NOW)).await,
+            Err(OpError::NotAllowed)
+        ));
+        assert!(matches!(
+            decline_category_request(&database, caller(), id(request), at(NOW)).await,
+            Err(OpError::NotAllowed)
+        ));
+    }
+    let listed = list_category_requests(
+        &database,
+        Caller::Owner,
+        ListCategoryRequests::default(),
+        at(NOW),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.requests[0].state, RequestState::Waiting);
+}
+
+#[tokio::test]
+async fn an_agent_cannot_undo_the_batch_that_applied_or_declined_a_request() {
+    let (_dir, _path, database, agent) = setup().await;
+    let first = ask(&database, &agent, "Coffee", NOW).await;
+    let second = ask(&database, &agent, "Rent", NOW).await;
+    let approved = approve_category_request(&database, Caller::Owner, id(first), at(NOW))
+        .await
+        .unwrap();
+    let declined = decline_category_request(&database, Caller::Owner, id(second), at(NOW))
+        .await
+        .unwrap();
+    for batch in [approved.batch, declined.batch] {
+        for preview in [false, true] {
+            let request = UndoRequest { batch, preview };
+            assert!(matches!(
+                undo(&database, agent.clone(), request, at(NOW)).await,
+                Err(OpError::BatchNotUndoable { .. })
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn requests_are_listed_50_at_a_time_with_the_cursor_of_the_next_page() {
+    let (_dir, _path, database, agent) = setup().await;
+    for number in 0..51 {
+        ask(&database, &agent, &format!("Category {number}"), NOW).await;
+    }
+    let first = list_category_requests(
+        &database,
+        Caller::Owner,
+        ListCategoryRequests::default(),
+        at(NOW),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.requests.len(), 50);
+    assert_eq!(first.total, 51);
+    assert_eq!(first.cursor, Some(CategoryRequestId(51)));
+    let second = list_category_requests(
+        &database,
+        Caller::Owner,
+        ListCategoryRequests {
+            cursor: first.cursor,
+        },
+        at(NOW),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.requests.len(), 1);
+    assert_eq!(second.requests[0].name, "Category 50");
+    assert_eq!(second.cursor, None);
+}
+
+#[tokio::test]
+async fn an_agent_reads_each_request_s_state_through_categories_and_rules() {
+    let (_dir, _path, database, agent) = setup().await;
+    let approved = ask(&database, &agent, "Coffee", NOW).await;
+    let declined = ask(&database, &agent, "Rent", NOW).await;
+    let lapsed = ask(&database, &agent, "Salary", NOW).await;
+    let waiting = ask(&database, &agent, "Gifts", NOW + DAY).await;
+    approve_category_request(&database, Caller::Owner, id(approved), at(NOW))
+        .await
+        .unwrap();
+    decline_category_request(&database, Caller::Owner, id(declined), at(NOW))
+        .await
+        .unwrap();
+    let Answer::Listing(listing) = categories_and_rules(
+        &database,
+        agent,
+        CategoriesRequest::default(),
+        at(NOW + 7 * DAY),
+    )
+    .await
+    .unwrap() else {
+        panic!("a listing");
+    };
+    let states: Vec<_> = listing
+        .requests
+        .iter()
+        .map(|request| (request.id, request.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (approved, RequestState::Approved),
+            (declined, RequestState::Declined),
+            (lapsed, RequestState::Lapsed),
+            (waiting, RequestState::Waiting),
+        ]
+    );
+    assert_eq!(listing.requests_total, 4);
+    assert_eq!(listing.requests_cursor, None);
+    assert!(
+        listing
+            .categories
+            .iter()
+            .any(|category| category.name == "Coffee")
+    );
+    let shown = serde_json::to_value(&listing.requests[0]).unwrap();
+    assert_eq!(
+        shown,
+        serde_json::json!({
+            "id": approved.0,
+            "change": "create",
+            "name": "Coffee",
+            "kind": "spending",
+            "state": "approved",
+        })
+    );
+}
+
+#[tokio::test]
+async fn categories_and_rules_pages_the_requests_by_their_own_cursor() {
+    let (_dir, _path, database, agent) = setup().await;
+    for number in 0..51 {
+        ask(&database, &agent, &format!("Category {number}"), NOW).await;
+    }
+    let read = |requests_cursor| {
+        let request = CategoriesRequest {
+            requests_cursor,
+            ..CategoriesRequest::default()
+        };
+        categories_and_rules(&database, agent.clone(), request, at(NOW))
+    };
+    let Answer::Listing(first) = read(None).await.unwrap() else {
+        panic!("a listing");
+    };
+    assert_eq!(first.requests.len(), 50);
+    assert_eq!(first.requests_total, 51);
+    assert_eq!(first.requests_cursor, Some(CategoryRequestId(51)));
+    let Answer::Listing(second) = read(first.requests_cursor).await.unwrap() else {
+        panic!("a listing");
+    };
+    assert_eq!(second.requests.len(), 1);
+    assert_eq!(second.requests[0].name, "Category 50");
+    assert_eq!(second.requests_cursor, None);
+}

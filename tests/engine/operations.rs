@@ -363,7 +363,7 @@ fn the_log_holds_reads_and_refusals_and_never_a_key_or_a_category_name() {
             "read",
             "agent=sorter",
             "op=\"categories_and_rules\"",
-            "count=22"
+            "count=23"
         ]),
         1,
         "{log}"
@@ -672,4 +672,58 @@ fn a_sorter_key_is_refused_both_and_the_log_holds_no_key_and_no_search_text() {
     for secret in [full.as_str(), read_only.as_str(), sorter.as_str(), "ZEBRA"] {
         assert!(!log.contains(secret), "the log holds {secret}: {log}");
     }
+}
+
+#[test]
+fn the_owner_lists_and_answers_requests_by_command_and_the_agent_reads_their_states() {
+    let e = engine();
+    let created = agent(
+        &e.folders,
+        &e.full,
+        &["category", "create", "Zebracafe", "--kind", "spending"],
+    );
+    let id = printed(&created)["data"]["id"].to_string();
+    let other = agent(
+        &e.folders,
+        &e.full,
+        &["category", "create", "Yakshop", "--kind", "spending"],
+    );
+    let other = printed(&other)["data"]["id"].to_string();
+
+    let listed = e.folders.run(&["request", "list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let listed = printed(&listed);
+    assert_eq!(listed["data"]["total"], 2);
+    assert_eq!(listed["data"]["requests"][0]["state"], "waiting");
+
+    let approved = e.folders.run(&["request", "approve", &id]);
+    assert!(approved.status.success(), "{approved:?}");
+    let approved = printed(&approved);
+    assert_eq!(approved["data"]["category"]["name"], "Zebracafe");
+    let declined = e.folders.run(&["request", "decline", &other]);
+    assert!(declined.status.success(), "{declined:?}");
+    refused(
+        &e.folders.run(&["request", "approve", &id]),
+        "category_request_not_waiting",
+    );
+
+    let read = agent(&e.folders, &e.sorter, &["category", "list"]);
+    assert!(read.status.success(), "{read:?}");
+    let read = printed(&read);
+    assert_eq!(read["data"]["requests"][0]["state"], "approved");
+    assert_eq!(read["data"]["requests"][1]["state"], "declined");
+    let names: Vec<&str> = read["data"]["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|category| category["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"Zebracafe"), "{read}");
+    assert!(!names.contains(&"Yakshop"), "{read}");
+
+    let history = agent(&e.folders, &e.read_only, &["history"]);
+    let history = printed(&history);
+    let entry = &history["data"]["entries"][0];
+    assert_eq!(entry["actor"], "owner");
+    assert_eq!(entry["operation"], "decline_category_request");
 }

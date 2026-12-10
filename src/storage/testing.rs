@@ -437,7 +437,7 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
     let mut statement = conn
         .prepare(
             "SELECT batch_id, key_id, category_request_id, account_id, provider_connection_id, transaction_id,
-                    transaction_link_id, file_import_id, rule_id, field, old_value, new_value
+                    transaction_link_id, file_import_id, rule_id, category_id, field, old_value, new_value
              FROM journal_entries ORDER BY id",
         )
         .unwrap();
@@ -452,6 +452,7 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
                 "transaction_link_id",
                 "file_import_id",
                 "rule_id",
+                "category_id",
             ];
             let mut record = None;
             for (index, column) in columns.into_iter().enumerate() {
@@ -462,9 +463,9 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
             Ok(StoredEntry {
                 batch: row.get(0)?,
                 record: record.unwrap(),
-                field: row.get(9)?,
-                old: row.get(10)?,
-                new: row.get(11)?,
+                field: row.get(10)?,
+                old: row.get(11)?,
+                new: row.get(12)?,
             })
         })
         .unwrap()

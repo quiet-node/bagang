@@ -27,7 +27,9 @@ mod worker;
 pub(crate) use accounts::{Account, AccountId};
 pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
 pub(crate) use categories::{Category, CategoryId};
-pub(crate) use category_requests::{CategoryKind, CategoryRequestId};
+pub(crate) use category_requests::{
+    AnsweredBy, CategoryChange, CategoryKind, CategoryRequest, CategoryRequestId, RequestState,
+};
 pub(crate) use find::{Filter, FoundTransaction, TransactionState};
 pub(crate) use history::{Entry, EntryId};
 pub(crate) use imports::{Format, ImportId, ImportedRow};
@@ -84,6 +86,12 @@ pub(crate) enum StorageError {
     /// An identical category request is waiting (ADR-0009 decision 7).
     #[error("an identical category request is waiting")]
     CategoryRequestWaiting(CategoryRequestId),
+    /// No category request has this identifier.
+    #[error("no category request has this identifier")]
+    CategoryRequestNotFound(CategoryRequestId),
+    /// The category request is answered or lapsed, so it is no longer waiting (ADR-0009 decision 4).
+    #[error("the category request is no longer waiting")]
+    CategoryRequestNotWaiting(CategoryRequestId, RequestState),
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,

@@ -159,6 +159,19 @@ async fn each_code_has_its_status() {
             StatusCode::BAD_REQUEST,
         ),
         (OpError::KeyNotFound, StatusCode::NOT_FOUND),
+        (
+            OpError::CategoryRequestNotFound {
+                id: crate::storage::CategoryRequestId(3),
+            },
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            OpError::CategoryRequestNotWaiting {
+                id: crate::storage::CategoryRequestId(3),
+                state: crate::storage::RequestState::Approved,
+            },
+            StatusCode::CONFLICT,
+        ),
         (OpError::UnknownOperation, StatusCode::NOT_FOUND),
         (OpError::HostRefused, StatusCode::FORBIDDEN),
         (OpError::OriginRefused, StatusCode::FORBIDDEN),

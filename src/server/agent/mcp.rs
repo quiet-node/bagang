@@ -158,7 +158,7 @@ impl Tools {
     ) -> Result<CallToolResult, ErrorData> {
         let database = Arc::clone(&self.database);
         self.run(&parts, async move |caller| {
-            ops::categories_and_rules(&database, caller, request?).await
+            ops::categories_and_rules(&database, caller, request?, jiff::Timestamp::now()).await
         })
         .await
     }

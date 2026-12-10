@@ -60,6 +60,13 @@ fn every_error() -> Vec<OpError> {
         OpError::CategoryRequestWaiting {
             id: CategoryRequestId(3),
         },
+        OpError::CategoryRequestNotFound {
+            id: CategoryRequestId(3),
+        },
+        OpError::CategoryRequestNotWaiting {
+            id: CategoryRequestId(3),
+            state: crate::storage::RequestState::Lapsed,
+        },
         OpError::RequestTooLarge,
         OpError::TimedOut,
         OpError::AccountNameInvalid,
@@ -150,6 +157,8 @@ fn every_error() -> Vec<OpError> {
             OpError::CategoryNameInvalid
             | OpError::CategoryNameTaken
             | OpError::CategoryRequestWaiting { .. }
+            | OpError::CategoryRequestNotFound { .. }
+            | OpError::CategoryRequestNotWaiting { .. }
             | OpError::RequestTooLarge
             | OpError::TimedOut
             | OpError::CurrencyNotUsd
@@ -206,6 +215,8 @@ fn codes_are_stable() {
             "category_name_invalid",
             "category_name_taken",
             "category_not_found",
+            "category_request_not_found",
+            "category_request_not_waiting",
             "category_request_waiting",
             "currency_not_usd",
             "database_newer",
@@ -678,6 +689,9 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("import_csv", [false, false, false, true]),
     ("exclude_import", [false, false, false, true]),
     ("undo", [false, false, true, false]),
+    ("list_category_requests", [false, false, false, true]),
+    ("approve_category_request", [false, false, false, true]),
+    ("decline_category_request", [false, false, false, true]),
 ];
 
 /// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
@@ -814,7 +828,7 @@ async fn run(
             .await
             .map(drop),
         "categories_and_rules" => {
-            categories_and_rules(database, caller, CategoriesRequest::default())
+            categories_and_rules(database, caller, CategoriesRequest::default(), now)
                 .await
                 .map(drop)
         }
@@ -823,7 +837,7 @@ async fn run(
                 explain: Some(queued(database).await),
                 ..CategoriesRequest::default()
             };
-            categories_and_rules(database, caller, request)
+            categories_and_rules(database, caller, request, now)
                 .await
                 .map(drop)
         }
@@ -1022,6 +1036,39 @@ async fn run(
                 preview: false,
             };
             undo(database, caller, request, now).await.map(drop)
+        }
+        "list_category_requests" => super::list_category_requests(
+            database,
+            caller,
+            super::ListCategoryRequests::default(),
+            now,
+        )
+        .await
+        .map(drop),
+        "approve_category_request" | "decline_category_request" => {
+            // Key 1, a full key, asks; the caller answers that request.
+            let full = Caller::Agent(Agent {
+                id: KeyId(1),
+                name: "agent".to_owned(),
+                kind: KeyKind::Full,
+            });
+            let request = EditCategoriesRequest {
+                change: Change::Create,
+                name: format!("{} {}", &name[..7], caller_name(&caller)),
+                kind: CategoryKind::Spending,
+                preview: false,
+            };
+            let held = edit_categories(database, full, request, now).await.unwrap();
+            let request = super::AnswerCategoryRequest { id: held.id };
+            if name == "approve_category_request" {
+                super::approve_category_request(database, caller, request, now)
+                    .await
+                    .map(drop)
+            } else {
+                super::decline_category_request(database, caller, request, now)
+                    .await
+                    .map(drop)
+            }
         }
         _ => panic!("the authorization table has a row for {name} but no call"),
     }

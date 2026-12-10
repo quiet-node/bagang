@@ -2,7 +2,7 @@
 
 use super::rules::RuleId;
 use super::sync::{ConnectionId, LinkId, TransactionId};
-use super::{AccountId, CategoryRequestId, ImportId, KeyId, StorageError};
+use super::{AccountId, CategoryId, CategoryRequestId, ImportId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 /// A batch identifier. It only grows, and is never reused (ADR-0003 decision 4).
@@ -53,6 +53,10 @@ pub(crate) enum Operation {
     ExcludeImport,
     /// An agent's undo of one named batch (ADR-0003 decisions 5 and 8).
     Undo,
+    /// The owner's batch that applies an approved category request (ADR-0009 decision 5). Only an owner command undoes it.
+    ApproveCategoryRequest,
+    /// The owner's batch that declines a category request (ADR-0009 decision 5).
+    DeclineCategoryRequest,
 }
 
 impl Operation {
@@ -71,6 +75,8 @@ impl Operation {
             Self::ConnectBank => "connect_bank",
             Self::ExcludeImport => "exclude_import",
             Self::Undo => "undo",
+            Self::ApproveCategoryRequest => "approve_category_request",
+            Self::DeclineCategoryRequest => "decline_category_request",
         }
     }
 }
@@ -90,7 +96,7 @@ pub(crate) struct NewBatch {
     pub(crate) now: jiff::Timestamp,
 }
 
-/// The record a journal entry names. Each kind of record has its own column, a foreign key. History shows it as `{"key": 3}`, `{"category_request": 1}`, `{"account": 2}`, or `{"rule": 4}`.
+/// The record a journal entry names. Each kind of record has its own column, a foreign key. History shows it as `{"key": 3}`, `{"category_request": 1}`, `{"account": 2}`, `{"rule": 4}`, or `{"category": 5}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Record {
@@ -102,6 +108,7 @@ pub(crate) enum Record {
     TransactionLink(LinkId),
     Rule(RuleId),
     FileImport(ImportId),
+    Category(CategoryId),
 }
 
 impl Record {
@@ -147,6 +154,11 @@ impl Record {
                 "INSERT INTO journal_entries (batch_id, file_import_id, field, old_value, new_value)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 import.0,
+            ),
+            Self::Category(category) => (
+                "INSERT INTO journal_entries (batch_id, category_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                category.0,
             ),
         }
     }
