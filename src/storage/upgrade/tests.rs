@@ -373,3 +373,83 @@ fn step_5_adds_file_imports_and_a_provider_s_transaction_stays_counted() {
     )
     .unwrap();
 }
+
+fn before_step(version: u32) -> Vec<Step> {
+    STEPS
+        .iter()
+        .filter(|step| step.version < version)
+        .map(|step| Step {
+            version: step.version,
+            sql: step.sql,
+        })
+        .collect()
+}
+
+/// Step 8 writes each rule's matching form as the engine now folds it: a capital sharp S folds to "ss", as its lower-case spelling already did (issue #133).
+#[test]
+fn step_8_refolds_the_matching_form_of_rules_that_hold_a_capital_sharp_s() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(8)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'classify');
+         INSERT INTO batches (id, created_at, actor, operation) VALUES (2, 2, 'owner', 'undo');
+         INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES ('STRA\u{1e9e}E', 'stra\u{df}e', 1, 1);
+         INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES ('Cafe  Roma', 'cafe roma', 1, 1);
+         INSERT INTO rules (text, folded_text, category_id, created_batch_id, undone_by_batch_id) VALUES ('B\u{c4}\u{1e9e}', 'b\u{e4}\u{df}', 1, 1, 2);",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: 7,
+            to: SCHEMA_VERSION
+        }
+    );
+    let mut statement = conn
+        .prepare("SELECT text, folded_text FROM rules ORDER BY id")
+        .unwrap();
+    let rows: Vec<(String, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let folded: Vec<&str> = rows.iter().map(|(_, folded)| folded.as_str()).collect();
+    assert_eq!(folded, ["strasse", "cafe roma", "b\u{e4}ss"]);
+    for (text, folded) in &rows {
+        assert_eq!(
+            crate::bank_text::RuleText::stored(text.clone()).folded(),
+            folded
+        );
+    }
+    assert!(
+        conn.execute_batch("UPDATE rules SET folded_text = 'other' WHERE id = 2")
+            .is_err()
+    );
+    assert!(
+        conn.execute_batch(
+            "INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES ('STRASSE', 'strasse', 1, 1)"
+        )
+        .is_err()
+    );
+}
+
+/// Two rules in force whose matching forms become equal stop the upgrade, and the database stays as it was.
+#[test]
+fn step_8_cancels_the_upgrade_when_two_rules_in_force_would_share_a_matching_form() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(8)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'classify');
+         INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES ('STRA\u{1e9e}E', 'stra\u{df}e', 1, 1);
+         INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES ('strasse', 'strasse', 1, 1);",
+    )
+    .unwrap();
+    assert!(run(&mut conn, STEPS).is_err());
+    assert_eq!(user_version(&conn).unwrap(), 7);
+    let folded: String = conn
+        .query_row("SELECT folded_text FROM rules WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(folded, "stra\u{df}e");
+}
