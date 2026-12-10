@@ -75,10 +75,13 @@ impl Setup {
     }
 }
 
+/// A transaction's category and the batch or the rule that set it.
+type Categorized = (TransactionId, Option<i64>, Option<BatchId>, Option<RuleId>);
+
 /// What the owner sees of the categories: each transaction's category and what set it, the rules in force, and the work queue.
 #[derive(Debug, PartialEq, Eq)]
 struct State {
-    categories: Vec<(TransactionId, Option<i64>, Option<BatchId>, Option<RuleId>)>,
+    categories: Vec<Categorized>,
     rules_in_force: Vec<(RuleId, i64)>,
     queue: Vec<i64>,
 }
