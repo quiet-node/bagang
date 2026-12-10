@@ -10,7 +10,9 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 /// A provider connection's identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(transparent)]
 pub(crate) struct ConnectionId(pub(crate) i64);
 
@@ -48,6 +50,13 @@ pub(crate) struct PolledConnection {
     pub(crate) cursor: String,
 }
 
+/// A connection's access token, read for an owner command, and whether the connection was removed. Its `Debug` prints the token as `[redacted]`.
+#[derive(Debug)]
+pub(crate) struct ConnectionToken {
+    pub(crate) access_token: Secret,
+    pub(crate) removed: bool,
+}
+
 /// What applying one update changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Applied {
@@ -80,6 +89,26 @@ impl Reader<'_> {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The access token of connection `id`, and whether it was removed, or `None` when no connection has this identifier.
+    pub(crate) fn connection_token(
+        &self,
+        id: ConnectionId,
+    ) -> Result<Option<ConnectionToken>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT access_token, removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
+                [id.0],
+                |row| {
+                    Ok(ConnectionToken {
+                        access_token: Secret::new(row.get(0)?),
+                        removed: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// The Plaid environment of each stored provider connection, removed ones included, each named once. An environment the schema does not allow is an error.
@@ -151,6 +180,69 @@ impl Database {
         receiver
     }
 
+    /// Records `reason` as the connection's current error, and that it needs the owner to sign in again (ADR-0013 decision 6). The time it was first learned, `now`, is kept until a finished repair or a successful update clears it. It is the engine's own bookkeeping and writes no batch.
+    pub(crate) fn record_repair_needed(
+        &self,
+        connection: ConnectionId,
+        reason: String,
+        now: Timestamp,
+    ) -> Reply<Result<(), StorageError>> {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let recorded = (|| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let changed = tx.execute(
+                    "UPDATE provider_connections SET last_error = ?1, repair_needed_at = coalesce(repair_needed_at, ?2) WHERE id = ?3",
+                    params![reason, now.as_millisecond(), connection.0],
+                )?;
+                one_row(changed)?;
+                tx.commit()?;
+                Ok(())
+            })();
+            let _ = reply.send(recorded);
+        }));
+        receiver
+    }
+
+    /// Removes a connection at the owner's command, in one owner batch that cannot be undone: marks it removed at `now`, so polling it stops, and closes its accounts. Its links stay live, so its transactions stay counted (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. Returns false, and writes no batch, when it was already removed.
+    pub(crate) fn remove_connection(
+        &self,
+        connection: ConnectionId,
+        now: Timestamp,
+    ) -> Reply<Result<bool, StorageError>> {
+        let batch = NewBatch {
+            actor: Actor::Owner,
+            operation: Operation::RemoveConnection,
+            now,
+        };
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let written = journal::write_batch(conn, &batch, Mode::Save, |journal| {
+                let exists = journal
+                    .tx
+                    .query_row(
+                        "SELECT 1 FROM provider_connections WHERE id = ?1",
+                        [connection.0],
+                        |_| Ok(()),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(StorageError::ConnectionNotFound);
+                }
+                journal.remove_connection(connection)?;
+                // A waiting repair of the connection ends with it, so it blocks no later sign-in.
+                journal.tx.execute(
+                    "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1
+                     WHERE kind = 'repair' AND state = 'waiting' AND provider_connection_id = ?2",
+                    params![journal.now, connection.0],
+                )?;
+                Ok(())
+            });
+            let _ = reply.send(written.map(|(batch, ())| batch.is_some()));
+        }));
+        receiver
+    }
+
     /// Marks a connection the provider no longer knows as removed and closes its accounts, in one batch with the engine as actor. Its links stay live (ADR-0013 decision 13). A connection already removed changes nothing.
     pub(crate) fn remove_gone_connection(
         &self,
@@ -173,7 +265,7 @@ impl Database {
     }
 }
 
-/// Saves the bookmark, the history status and the time of this successful update, and clears the connection's error (ADR-0023 decision 2), only while the connection stored under `connection` is still the provider's `provider_item` and its bookmark is still `from`. Once the history is complete it stays complete.
+/// Saves the bookmark, the history status and the time of this successful update, and clears the connection's error and its need of repair (ADR-0023 decision 2), only while the connection stored under `connection` is still the provider's `provider_item` and its bookmark is still `from`. Once the history is complete it stays complete.
 fn keep(
     tx: &Transaction<'_>,
     connection: ConnectionId,
@@ -184,7 +276,7 @@ fn keep(
 ) -> Result<(), StorageError> {
     let changed = tx.execute(
         "UPDATE provider_connections
-         SET cursor = ?1, history_complete = max(history_complete, ?2), last_ok_at = ?3, last_error = NULL
+         SET cursor = ?1, history_complete = max(history_complete, ?2), last_ok_at = ?3, last_error = NULL, repair_needed_at = NULL
          WHERE id = ?4 AND provider_item = ?5 AND cursor = ?6",
         params![
             changes.cursor,
