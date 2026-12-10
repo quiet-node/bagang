@@ -398,9 +398,12 @@ impl Journal<'_> {
         Ok(Classified::Rule { id: rule })
     }
 
-    /// Classifies each transaction left in the work queue that one of the rules `made` matches, in date order (ADR-0004 decision 10). Among every rule in force that matches it, the longest text wins and on a tie the older rule, as for a new transaction (ADR-0004 decision 1). Returns how many transactions each rule of `made` classified, in its order.
-    pub(crate) fn sweep_queue(&mut self, made: &[RuleId]) -> Result<Vec<u64>, StorageError> {
-        let mut counts = vec![0_u64; made.len()];
+    /// Classifies each transaction left in the work queue that one of the rules `made` matches, in date order (ADR-0004 decision 10). Among every rule in force that matches it, the longest text wins and on a tie the older rule, as for a new transaction (ADR-0004 decision 1). Returns each rule that classified a transaction, whether of `made` or older, with its category and how many it classified, in the order each first classified one.
+    pub(crate) fn sweep_queue(
+        &mut self,
+        made: &[RuleId],
+    ) -> Result<Vec<(RuleId, CategoryId, u64)>, StorageError> {
+        let mut counts: Vec<(RuleId, CategoryId, u64)> = Vec::new();
         if made.is_empty() {
             return Ok(counts);
         }
@@ -416,14 +419,13 @@ impl Journal<'_> {
                 continue;
             }
             self.set_category(transaction, *category, Setter::Rule(*rule), None)?;
-            if let Some(count) = made
-                .iter()
-                .position(|id| id == rule)
-                .and_then(|at| counts.get_mut(at))
-            {
-                *count = count
-                    .checked_add(1)
-                    .ok_or_else(|| StorageError::Internal("a rule's count overflowed".into()))?;
+            match counts.iter_mut().find(|(id, _, _)| id == rule) {
+                Some((_, _, count)) => {
+                    *count = count.checked_add(1).ok_or_else(|| {
+                        StorageError::Internal("a rule's count overflowed".into())
+                    })?;
+                }
+                None => counts.push((*rule, *category, 1)),
             }
         }
         Ok(counts)
