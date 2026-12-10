@@ -605,7 +605,7 @@ impl OpError {
             }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {
-                "read the record's current category and send it as expected; a correction already made is not made twice"
+                "read the record's current category and send it as expected; a transaction with no category is classified, not corrected; a correction already made is not made twice"
             }
         }
     }

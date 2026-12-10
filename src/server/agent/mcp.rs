@@ -235,7 +235,7 @@ impl Tools {
     /// Undo (ADR-0025 decision 1).
     #[tool(
         name = "undo",
-        description = "Undo one batch, named by its identifier from the history; there is no default batch. Only a batch an agent made with classify or undo can be undone. Each record that still holds the value the batch gave it gets its old value back, in a new batch; a record changed since is left as it is and listed in left. Undoing a batch that made a rule takes the rule out of force and returns every transaction it set to the work queue. A batch already undone is refused with the batch that undid it, so sending the call again is safe. With preview, nothing is saved. Needs a full key."
+        description = "Undo one batch, named by its identifier from the history; there is no default batch. Only a batch an agent made with classify, correct, or undo can be undone. Each record that still holds the value the batch gave it gets its old value back, in a new batch; a record changed since is left as it is and listed in left. Undoing a batch that made a rule takes the rule out of force and returns every transaction it set to the work queue; while a later batch has corrected that rule, the undo is refused, and the correction is undone first. Undoing a rule correction gives the rule back its category and moves every transaction the rule still sets with it. A batch already undone is refused with the batch that undid it, so sending the call again is safe. With preview, nothing is saved. Needs a full key."
     )]
     async fn undo(
         &self,

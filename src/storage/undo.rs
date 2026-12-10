@@ -102,7 +102,7 @@ fn one_more(count: &mut u64) -> Result<(), StorageError> {
 }
 
 impl Journal<'_> {
-    /// Undoes `target`, a batch an agent made with classify or undo, in this batch (ADR-0003 decisions 5 and 8). Each record still holding the value the batch gave it gets its old value back with its journal entry; a record changed since is left as it is and reported.
+    /// Undoes `target`, a batch an agent made with classify, correct, or undo, in this batch (ADR-0003 decisions 5 and 8). Each record still holding the value the batch gave it gets its old value back with its journal entry; a record changed since is left as it is and reported.
     ///
     /// A rule the batch made leaves force, and every transaction whose current category it set returns to the work queue, a later one included (ADR-0004 decision 7). A posted transaction whose category carried over from a pending one the batch set follows it (ADR-0023 decision 28). An undo that would bring back a rule out of force, or a category no longer offered, is refused, and the caller's error rolls the whole batch back.
     pub(crate) fn undo(&mut self, target: BatchId) -> Result<Undone, StorageError> {

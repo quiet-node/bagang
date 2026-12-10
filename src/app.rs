@@ -96,7 +96,7 @@ pub enum Command {
         #[arg(long)]
         cursor: Option<i64>,
     },
-    /// Undo one batch an agent made with classify or undo, named by its identifier from the history. A record changed since the batch is left as it is and reported. A batch already undone is refused with the batch that undid it. Needs a full key in BAGANG_API_KEY.
+    /// Undo one batch an agent made with classify, correct, or undo, named by its identifier from the history. A record changed since the batch is left as it is and reported. Undoing a rule correction moves back every transaction the rule still sets. A batch that made a rule whose category was corrected since is refused until that correction is undone. A batch already undone is refused with the batch that undid it. Needs a full key in BAGANG_API_KEY.
     Undo {
         /// The batch's identifier.
         batch: i64,

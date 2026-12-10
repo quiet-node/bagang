@@ -977,3 +977,26 @@ fn the_already_undone_hint_asks_for_nothing_an_undo_refuses() {
     };
     assert!(!error.hint().contains("undo the batch"), "{}", error.hint());
 }
+
+#[tokio::test]
+async fn the_batch_that_made_a_rule_corrected_away_and_back_since_is_undone() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let first = e.add("COFFEE SHOP 1");
+    let made = e
+        .classify(&full, vec![merchant(first, GROCERIES, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let away = e.correct_rule(&full, rule, GROCERIES, DINING).await;
+    e.correct_rule(&full, rule, DINING, GROCERIES).await;
+
+    // The rule holds the category it was made with, so taking it out of force undoes no later value.
+    let undone = e.undo(&full, made, false).await.unwrap();
+
+    assert_eq!(undone.restored, 2);
+    assert_eq!(e.rules(), vec![(GROCERIES.0, false)]);
+    assert_eq!(e.categories(), vec![(None, None, None)]);
+    let later = e.undo(&full, away, false).await.unwrap();
+    assert_eq!(later.batch, None);
+    assert_eq!(later.left[0], Record::Rule(rule));
+}

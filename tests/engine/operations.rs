@@ -586,6 +586,13 @@ fn a_full_key_corrects_a_category_it_expects_once_and_other_keys_are_refused() {
     let corrected = printed(&corrected);
     assert_eq!(corrected["data"]["record"]["transaction"], 1);
     assert_eq!(corrected["data"]["from"], 1);
+    let history = printed(&agent(&e.folders, &e.full, &["history"]));
+    let newest = &history["data"]["entries"][0];
+    assert_eq!(newest["batch"], corrected["data"]["batch"]);
+    assert_eq!(newest["operation"], "correct");
+    assert_eq!(newest["record"]["transaction"], 1);
+    assert_eq!(newest["field"], "category");
+    assert_eq!(newest["new"]["category"], 2);
     let again = agent(&e.folders, &e.full, &correction);
     refused(&again, "category_differs");
     refused(
