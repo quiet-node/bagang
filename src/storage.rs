@@ -7,6 +7,7 @@ mod backup;
 mod categories;
 mod category_requests;
 mod connection;
+mod correct;
 mod find;
 mod history;
 mod imports;
@@ -126,6 +127,15 @@ pub(crate) enum StorageError {
     /// The batch was undone already, by the batch `by` (ADR-0025 decision 15).
     #[error("the batch was undone already")]
     AlreadyUndone { batch: BatchId, by: BatchId },
+    /// No transaction has this identifier.
+    #[error("no transaction has this identifier")]
+    TransactionNotFound(TransactionId),
+    /// No rule in force has this identifier.
+    #[error("no rule in force has this identifier")]
+    RuleNotFound(RuleId),
+    /// A correction's expected category is not the current one, which is `current`, or none (ADR-0004 decision 4).
+    #[error("the current category is not the expected one")]
+    CategoryDiffers { current: Option<CategoryId> },
     /// The sign-in is not answering, or an account named to reopen is not a closed account of the same institution and last four digits that no connection holds.
     #[error("the answers do not fit the sign-in")]
     SignInAnswersInvalid,

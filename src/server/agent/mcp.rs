@@ -6,8 +6,8 @@
 
 use super::{REQUEST_LIMIT, within};
 use crate::ops::{
-    self, Caller, CategoriesRequest, ClassifyRequest, EditCategoriesRequest, FindRequest,
-    HistoryRequest, OpError, SyncStatusRequest, UndoRequest, WorkQueueRequest,
+    self, Caller, CategoriesRequest, ClassifyRequest, CorrectRequest, EditCategoriesRequest,
+    FindRequest, HistoryRequest, OpError, SyncStatusRequest, UndoRequest, WorkQueueRequest,
 };
 use crate::server::{ErrorBody, Failure, INTERNAL_ANSWER, Success, answer};
 use crate::storage::Database;
@@ -246,6 +246,24 @@ impl Tools {
         let database = Arc::clone(&self.database);
         self.run(&parts, async move |caller| {
             ops::undo(&database, caller, request?, now).await
+        })
+        .await
+    }
+
+    /// Correct (ADR-0025 decision 1).
+    #[tool(
+        name = "correct",
+        description = "Change a category that is already set: a transaction's, with scope transaction, or a rule's, with scope rule. State the category the correction replaces as expected; a record that holds another category is refused with category_differs and its current one, so sending the call again is safe. Correcting a rule also moves every transaction whose current category the rule set; a transaction classified directly is left alone. Read the current category first with categories_and_rules or find_transactions. It never changes the category list. With preview, nothing is saved. Needs a full key."
+    )]
+    async fn correct(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(Arguments(request)): Parameters<Arguments<CorrectRequest>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let now = jiff::Timestamp::now();
+        let database = Arc::clone(&self.database);
+        self.run(&parts, async move |caller| {
+            ops::correct(&database, caller, request?, now).await
         })
         .await
     }

@@ -312,7 +312,8 @@ fn operation_names_are_stable() {
         | Operation::ImportFile
         | Operation::ConnectBank
         | Operation::ExcludeImport
-        | Operation::Undo => operation.name(),
+        | Operation::Undo
+        | Operation::Correct => operation.name(),
     };
     let mut listed = [
         names(Operation::CreateKey),
@@ -327,6 +328,7 @@ fn operation_names_are_stable() {
         names(Operation::ConnectBank),
         names(Operation::ExcludeImport),
         names(Operation::Undo),
+        names(Operation::Correct),
     ];
     listed.sort_unstable();
     assert_eq!(
@@ -335,6 +337,7 @@ fn operation_names_are_stable() {
             "classify",
             "close_account",
             "connect_bank",
+            "correct",
             "create_account",
             "create_key",
             "edit_categories",

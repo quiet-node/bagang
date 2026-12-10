@@ -14,8 +14,8 @@ pub(crate) struct Undone {
     pub(crate) left: Vec<Record>,
 }
 
-/// The operations whose batches an agent's undo accepts, when an agent made them (ADR-0003 decision 8). Correct joins them when it lands (#35).
-const AGENT_CHANGES: [Operation; 2] = [Operation::Classify, Operation::Undo];
+/// The operations whose batches an agent's undo accepts, when an agent made them (ADR-0003 decision 8).
+const AGENT_CHANGES: [Operation; 3] = [Operation::Classify, Operation::Correct, Operation::Undo];
 
 /// Why an agent's undo refuses a batch that is not an agent change.
 pub(crate) const NOT_AN_AGENT_CHANGE: &str =
@@ -25,8 +25,12 @@ pub(crate) const NOT_AN_AGENT_CHANGE: &str =
 pub(crate) const RULE_OUT_OF_FORCE: &str =
     "it would bring back a rule that is no longer in force, and a rule leaves force for good";
 
+/// Why an undo of the batch that made a rule is refused while a later batch has changed the rule's category: the correction depends on the rule, so it is undone first (ADR-0003 decision 5, ADR-0004 decision 5).
+pub(crate) const RULE_CHANGED: &str =
+    "a later batch changed the category of a rule this batch made; undo that batch first";
+
 /// A transaction's category and what set it, or none.
-type Category = Option<(CategoryId, Setter)>;
+pub(super) type Category = Option<(CategoryId, Setter)>;
 
 /// One journal entry of the batch being undone.
 enum Change {
@@ -34,6 +38,12 @@ enum Change {
     RuleMade { rule: RuleId, category: CategoryId },
     /// The batch, an undo, took this rule out of force.
     RuleLeftForce,
+    /// The batch changed this rule's category from `old` to `new`.
+    RuleCategory {
+        rule: RuleId,
+        old: CategoryId,
+        new: CategoryId,
+    },
     /// The batch changed this transaction's category from `old` to `new`.
     Category {
         transaction: TransactionId,
@@ -71,6 +81,16 @@ fn parse_category(text: Option<&str>) -> Result<Category, StorageError> {
             "a category entry has no category or setter".into(),
         )),
     }
+}
+
+/// The category a rule's category entry holds as JSON text: `{"category": 2}`.
+fn rule_category(text: Option<&str>) -> Result<CategoryId, StorageError> {
+    let value: Value = serde_json::from_str(text.unwrap_or("null"))
+        .map_err(|error| StorageError::Internal(Box::new(error)))?;
+    value["category"]
+        .as_i64()
+        .map(CategoryId)
+        .ok_or_else(|| StorageError::Internal("a rule's category entry has no category".into()))
 }
 
 /// Adds one to a count.
@@ -123,8 +143,14 @@ impl Journal<'_> {
         // Transactions already restored or left, so each is reached once.
         let mut reached = BTreeSet::new();
         for change in &changes {
-            if let Change::RuleMade { rule, category } = change {
-                self.undo_rule(*rule, *category, &mut undone, &mut reached)?;
+            match change {
+                Change::RuleMade { rule, category } => {
+                    self.undo_rule(target, *rule, *category, &mut undone, &mut reached)?;
+                }
+                Change::RuleCategory { rule, old, new } => {
+                    self.undo_rule_category(target, *rule, *old, *new, &mut undone, &mut reached)?;
+                }
+                Change::RuleLeftForce | Change::Category { .. } => {}
             }
         }
         for change in &changes {
@@ -186,6 +212,11 @@ impl Journal<'_> {
                     })
                 }
                 (None, Some(_), Some("in_force")) => Ok(Change::RuleLeftForce),
+                (None, Some(rule), Some("category")) => Ok(Change::RuleCategory {
+                    rule: RuleId(rule),
+                    old: rule_category(old.as_deref())?,
+                    new: rule_category(new.as_deref())?,
+                }),
                 _ => Err(StorageError::Internal(
                     "the batch holds a journal entry that no agent change writes".into(),
                 )),
@@ -194,57 +225,89 @@ impl Journal<'_> {
         .collect()
     }
 
-    /// Takes `rule`, made with `category`, out of force, and returns to the work queue every transaction whose current category it set. A rule whose category changed since is left with its transactions, and all are reported.
+    /// Takes `rule`, made with `category`, out of force, and returns to the work queue every transaction whose current category it set. A rule whose category a later batch changed refuses the undo of `target`: the rule would stay in force with no batch left to take it out, so that later batch is undone first (ADR-0003 decision 5, ADR-0004 decision 5).
     fn undo_rule(
         &mut self,
+        target: BatchId,
         rule: RuleId,
         category: CategoryId,
         undone: &mut Undone,
         reached: &mut BTreeSet<TransactionId>,
     ) -> Result<(), StorageError> {
-        let (held, in_force): (i64, bool) = self.tx.query_row(
-            "SELECT category_id, undone_by_batch_id IS NULL FROM rules WHERE id = ?1",
-            params![rule.0],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let set: Vec<(TransactionId, CategoryId)> = {
-            let mut statement = self.tx.prepare(
-                "SELECT id, category_id FROM transactions WHERE category_set_by_rule_id = ?1 ORDER BY id",
-            )?;
-            let rows = statement.query_map(params![rule.0], |row| {
-                Ok((TransactionId(row.get(0)?), CategoryId(row.get(1)?)))
-            })?;
-            rows.collect::<Result<_, _>>()?
-        };
-        let unchanged = in_force && held == category.0;
-        if unchanged {
-            self.tx.execute(
-                "UPDATE rules SET undone_by_batch_id = ?1 WHERE id = ?2",
-                params![self.batch.0, rule.0],
-            )?;
-            self.record(
-                Record::Rule(rule),
-                Some("in_force"),
-                Some(&json!(true)),
-                Some(&json!(false)),
-            )?;
-            one_more(&mut undone.restored)?;
-        } else {
-            undone.left.push(Record::Rule(rule));
+        let (held, in_force) = self.rule_state(rule)?;
+        if !in_force || held != category {
+            return Err(StorageError::BatchNotUndoable {
+                batch: target,
+                reason: RULE_CHANGED,
+            });
         }
-        for (transaction, held) in set {
+        self.tx.execute(
+            "UPDATE rules SET undone_by_batch_id = ?1 WHERE id = ?2",
+            params![self.batch.0, rule.0],
+        )?;
+        self.record(
+            Record::Rule(rule),
+            Some("in_force"),
+            Some(&json!(true)),
+            Some(&json!(false)),
+        )?;
+        one_more(&mut undone.restored)?;
+        for (transaction, held) in self.set_by_rule(rule)? {
             reached.insert(transaction);
-            if unchanged {
-                self.put_category(transaction, Some((held, Setter::Rule(rule))), None)?;
-                one_more(&mut undone.restored)?;
-            } else {
-                undone.left.push(Record::Transaction(transaction));
-            }
+            self.put_category(transaction, Some((held, Setter::Rule(rule))), None)?;
+            one_more(&mut undone.restored)?;
         }
         Ok(())
     }
 
-    /// Gives `transaction` the category `old` when it still holds `new`, and otherwise leaves it and reports it. A category no longer offered, or a rule out of force, refuses the undo of `target`.
+    /// Gives `rule` back the category `old` that `target` changed to `new`, and moves every transaction whose current category the rule set to `old` with it, a later one included (ADR-0004 decision 11). A rule out of force, or whose category a batch after `target` changed, is left with its transactions, and all are reported. A category no longer offered refuses the undo.
+    fn undo_rule_category(
+        &mut self,
+        target: BatchId,
+        rule: RuleId,
+        old: CategoryId,
+        new: CategoryId,
+        undone: &mut Undone,
+        reached: &mut BTreeSet<TransactionId>,
+    ) -> Result<(), StorageError> {
+        let (held, in_force) = self.rule_state(rule)?;
+        // The batch that last changed the rule's category: a rule changed away and back since `target` still counts as changed.
+        let last: i64 = self.tx.query_row(
+            "SELECT batch_id FROM journal_entries WHERE rule_id = ?1 AND field = 'category'
+             ORDER BY id DESC LIMIT 1",
+            params![rule.0],
+            |row| row.get(0),
+        )?;
+        let set = self.set_by_rule(rule)?;
+        reached.extend(set.iter().map(|(transaction, _)| *transaction));
+        if !in_force || held != new || last != target.0 {
+            undone.left.push(Record::Rule(rule));
+            undone.left.extend(
+                set.into_iter()
+                    .map(|(transaction, _)| Record::Transaction(transaction)),
+            );
+            return Ok(());
+        }
+        self.offered_category(old)?;
+        let moved = self.set_rule_category(rule, new, old)?;
+        undone.restored = undone
+            .restored
+            .checked_add(moved)
+            .and_then(|restored| restored.checked_add(1))
+            .ok_or_else(|| StorageError::Internal("a count overflowed".into()))?;
+        Ok(())
+    }
+
+    /// The category of `rule`, and whether it is in force.
+    fn rule_state(&self, rule: RuleId) -> Result<(CategoryId, bool), StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT category_id, undone_by_batch_id IS NULL FROM rules WHERE id = ?1",
+            params![rule.0],
+            |row| Ok((CategoryId(row.get(0)?), row.get(1)?)),
+        )?)
+    }
+
+    /// Gives `transaction` the category `old` when it still holds `new`, and otherwise leaves it and reports it. A transaction whose old category was set by a rule that holds another category since is left and reported too. A category no longer offered, or a rule out of force, refuses the undo of `target`.
     fn restore(
         &mut self,
         target: BatchId,
@@ -260,16 +323,16 @@ impl Journal<'_> {
         if let Some((category, setter)) = old {
             self.offered_category(category)?;
             if let Setter::Rule(rule) = setter {
-                let in_force: bool = self.tx.query_row(
-                    "SELECT undone_by_batch_id IS NULL FROM rules WHERE id = ?1",
-                    params![rule.0],
-                    |row| row.get(0),
-                )?;
+                let (held, in_force) = self.rule_state(rule)?;
                 if !in_force {
                     return Err(StorageError::BatchNotUndoable {
                         batch: target,
                         reason: RULE_OUT_OF_FORCE,
                     });
+                }
+                if held != category {
+                    undone.left.push(Record::Transaction(transaction));
+                    return Ok(());
                 }
             }
         }
@@ -304,7 +367,7 @@ impl Journal<'_> {
     }
 
     /// The category of `transaction` and what set it.
-    fn category_of(&self, transaction: TransactionId) -> Result<Category, StorageError> {
+    pub(super) fn category_of(&self, transaction: TransactionId) -> Result<Category, StorageError> {
         let (category, batch, rule): (Option<i64>, Option<i64>, Option<i64>) = self.tx.query_row(
             "SELECT category_id, category_set_by_batch_id, category_set_by_rule_id FROM transactions WHERE id = ?1",
             params![transaction.0],
@@ -314,7 +377,7 @@ impl Journal<'_> {
     }
 
     /// Changes the category of `transaction` from `from` to `to`, with its journal entry.
-    fn put_category(
+    pub(super) fn put_category(
         &mut self,
         transaction: TransactionId,
         from: Category,

@@ -222,8 +222,8 @@ fn an_undo_that_would_restore_a_category_set_by_a_rule_out_of_force_is_refused()
 }
 
 #[test]
-fn a_rule_whose_category_changed_since_is_left_with_its_transactions_and_reported() {
-    let setup = setup(&["COFFEE SHOP 1", "COFFEE SHOP 2"]);
+fn the_undo_of_a_batch_that_made_a_rule_whose_category_changed_since_is_refused() {
+    let setup = setup(&["COFFEE SHOP 1", "COFFEE SHOP 2", "GROCER"]);
     let (made, rule) = setup
         .write(Operation::Classify, |journal| {
             let text = BankText::new("coffee shop".to_owned());
@@ -233,29 +233,88 @@ fn a_rule_whose_category_changed_since_is_left_with_its_transactions_and_reporte
                 panic!("the rule is made");
             };
             journal.sweep_queue(&[id])?;
+            journal.classify(TransactionId(3), CategoryId(1), None)?;
             Ok(id)
         })
         .unwrap();
-    // A later change to the rule's category, as a correction will make.
     setup
-        .raw()
-        .execute("UPDATE rules SET category_id = 3 WHERE id = ?1", [rule.0])
+        .write(Operation::Correct, move |journal| {
+            journal.correct_rule(rule, CategoryId(2), CategoryId(3))
+        })
         .unwrap();
     let before = state(&setup.path);
 
-    let (undone, answer) = setup.undo(made.unwrap()).unwrap();
+    let error = setup.undo(made.unwrap()).unwrap_err();
 
-    assert_eq!(undone, None, "nothing was restored, so nothing is saved");
-    assert_eq!(answer.restored, 0);
-    assert_eq!(
-        answer.left,
-        vec![
-            crate::storage::Record::Rule(rule),
-            crate::storage::Record::Transaction(TransactionId(1)),
-            crate::storage::Record::Transaction(TransactionId(2)),
-        ]
+    assert!(
+        matches!(error, StorageError::BatchNotUndoable { batch, reason } if Some(batch) == made && reason == super::RULE_CHANGED),
+        "{error:?}"
     );
     assert_eq!(state(&setup.path), before);
+}
+
+/// One correction: a transaction by its place, or the rule made first, and a category.
+type Fix = (Option<usize>, i64);
+
+fn fix() -> impl Strategy<Value = Fix> {
+    (prop::option::of(0..DESCRIPTIONS.len()), 1..4i64)
+}
+
+/// Makes `fix` in one agent batch, expecting the category its record holds, as the correct operation does. A record with no category, or no rule in force, is passed over. Returns the batch when anything changed.
+fn correct(setup: &Setup, fix: Fix) -> Option<BatchId> {
+    let result = setup.write(Operation::Correct, move |journal| {
+        {
+            let (transaction, category) = fix;
+            let category = CategoryId(category);
+            match transaction {
+                Some(place) => {
+                    let id = TransactionId(i64::try_from(place).unwrap() + 1);
+                    let held: Option<i64> = journal.tx.query_row(
+                        "SELECT category_id FROM transactions WHERE id = ?1",
+                        [id.0],
+                        |row| row.get(0),
+                    )?;
+                    if let Some(held) = held {
+                        journal.correct_transaction(id, CategoryId(held), category)?;
+                    }
+                }
+                None => {
+                    let held: Option<(i64, i64)> = journal
+                        .tx
+                        .query_row(
+                            "SELECT id, category_id FROM rules WHERE undone_by_batch_id IS NULL ORDER BY id LIMIT 1",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .ok();
+                    if let Some((rule, held)) = held {
+                        journal.correct_rule(RuleId(rule), CategoryId(held), category)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    result.ok().and_then(|(batch, ())| batch)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// The undo property of ADR-0026 decision 2 for a correction: a correction batch applied and then undone leaves the state as it was before the batch.
+    #[test]
+    fn a_correction_applied_and_undone_leaves_the_state_as_it_was(earlier in items(), tested in fix()) {
+        let setup = setup(&DESCRIPTIONS);
+        classify(&setup, earlier);
+        let before = state(&setup.path);
+        if let Some(batch) = correct(&setup, tested) {
+            prop_assert_ne!(&state(&setup.path), &before);
+            let (undone, answer) = setup.undo(batch).unwrap();
+            prop_assert!(undone.is_some());
+            prop_assert!(answer.left.is_empty());
+            prop_assert_eq!(state(&setup.path), before);
+        }
+    }
 }
 
 #[test]

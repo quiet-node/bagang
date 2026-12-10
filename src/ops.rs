@@ -6,6 +6,7 @@ mod bank;
 mod categories;
 mod categories_and_rules;
 mod classify;
+mod correct;
 mod find;
 mod history;
 mod imports;
@@ -30,6 +31,7 @@ pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
 #[cfg(test)]
 pub(crate) use classify::Classification;
 pub(crate) use classify::{ClassifyRequest, classify};
+pub(crate) use correct::{CorrectRequest, Correction, correct};
 pub(crate) use find::{FindRequest, find_transactions, parse_day};
 pub(crate) use history::{HistoryRequest, history};
 pub(crate) use imports::{
@@ -383,6 +385,12 @@ pub(crate) enum OpError {
     /// The batch was undone already (ADR-0025 decision 15).
     #[error("batch {} was undone already, by batch {}", batch.0, by.0)]
     AlreadyUndone { batch: BatchId, by: BatchId },
+    /// No rule in force has this identifier.
+    #[error("no rule in force has the identifier {}", rule.0)]
+    RuleNotFound { rule: RuleId },
+    /// A correction's expected category is not the record's current one (ADR-0025 decision 15).
+    #[error("the current category is {}, not the category the correction expects", current.map_or_else(|| "none".to_owned(), |current| current.0.to_string()))]
+    CategoryDiffers { current: Option<CategoryId> },
 }
 
 /// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
@@ -467,6 +475,8 @@ impl OpError {
             Self::BatchNotFound { .. } => "batch_not_found",
             Self::BatchNotUndoable { .. } => "batch_not_undoable",
             Self::AlreadyUndone { .. } => "already_undone",
+            Self::RuleNotFound { .. } => "rule_not_found",
+            Self::CategoryDiffers { .. } => "category_differs",
         }
     }
 
@@ -591,7 +601,11 @@ impl OpError {
                 "read the history: each entry names its batch, actor, and operation; ask the owner about a batch an agent cannot undo"
             }
             Self::AlreadyUndone { .. } => {
-                "nothing more to undo; to reverse the undo, undo the batch it names"
+                "nothing more to undo: the batch is reversed already, and sending the undo again changes nothing"
+            }
+            Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
+            Self::CategoryDiffers { .. } => {
+                "read the record's current category and send it as expected; a correction already made is not made twice"
             }
         }
     }
@@ -626,6 +640,11 @@ impl From<StorageError> for OpError {
                 Self::BatchNotUndoable { batch, reason }
             }
             StorageError::AlreadyUndone { batch, by } => Self::AlreadyUndone { batch, by },
+            StorageError::TransactionNotFound(transaction) => {
+                Self::TransactionNotFound { transaction }
+            }
+            StorageError::RuleNotFound(rule) => Self::RuleNotFound { rule },
+            StorageError::CategoryDiffers { current } => Self::CategoryDiffers { current },
         }
     }
 }
