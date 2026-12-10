@@ -7,7 +7,7 @@ use super::connection::{self, Role};
 use super::journal::{self, Actor, Mode, NewBatch, Operation};
 use super::keys::CarriedKey;
 use super::{
-    Account, AccountId, ConnectionId, Database, NewerDatabase, SafetyBackup, SignInId,
+    Account, AccountId, ConnectionId, Database, NewerDatabase, Reader, SafetyBackup, SignInId,
     StorageError, upgrade, worker,
 };
 use crate::plaid::Environment;
@@ -259,19 +259,7 @@ fn environments(conn: &Connection) -> Result<Vec<Environment>, StorageError> {
     if !holds_table(conn, "provider_connections")? {
         return Ok(Vec::new());
     }
-    let mut statement =
-        conn.prepare("SELECT DISTINCT environment FROM provider_connections ORDER BY environment")?;
-    let names = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    names
-        .iter()
-        .map(|name| {
-            Environment::parse(name).ok_or_else(|| {
-                StorageError::Internal("a provider connection names an unknown environment".into())
-            })
-        })
-        .collect()
+    Reader { conn }.connection_environments()
 }
 
 /// Every provider connection of the database on `current`, removed ones included, whose provider item the database on `backup` lacks, oldest first, each with its accounts. The provider item tells them apart, not the identifier: an identifier can name another connection after an earlier restore.
