@@ -37,11 +37,12 @@ pub(crate) struct ExcludedImport {
     pub(crate) excluded: bool,
 }
 
-/// The report of an import: the import, which is its own source, how many transactions were added, and how many were skipped because they were not in US dollars (ADR-0024 decision 9).
+/// The report of an import: the import, which is its own source, how many transactions were added, how many were linked to transactions already held (ADR-0006 decision 8), and how many were skipped because they were not in US dollars (ADR-0024 decision 9).
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ImportReport {
     pub(crate) import: ImportId,
     pub(crate) added: usize,
+    pub(crate) linked: usize,
     pub(crate) skipped: usize,
 }
 
@@ -180,6 +181,7 @@ async fn store(
     Ok(ImportReport {
         import: imported.import,
         added: imported.added,
+        linked: imported.linked,
         skipped: 0,
     })
 }
