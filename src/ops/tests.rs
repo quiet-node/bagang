@@ -121,6 +121,8 @@ fn every_error() -> Vec<OpError> {
             state: SignInState::Expired,
         },
         OpError::SignInAnswersInvalid,
+        OpError::ConnectionNotFound,
+        OpError::ConnectionRemoved,
         OpError::BatchNotFound { batch: BatchId(9) },
         OpError::BatchNotUndoable {
             batch: BatchId(2),
@@ -183,6 +185,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::SignInNotFound
             | OpError::SignInNotWaiting { .. }
             | OpError::SignInAnswersInvalid => {}
+            OpError::ConnectionNotFound | OpError::ConnectionRemoved => {}
             OpError::BatchNotFound { .. }
             | OpError::BatchNotUndoable { .. }
             | OpError::AlreadyUndone { .. } => {}
@@ -213,6 +216,8 @@ fn codes_are_stable() {
             "category_name_taken",
             "category_not_found",
             "category_request_waiting",
+            "connection_not_found",
+            "connection_removed",
             "currency_not_usd",
             "database_newer",
             "file_refused",
@@ -686,6 +691,8 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("cancel_sign_in", [false, false, false, true]),
     ("import_csv", [false, false, false, true]),
     ("exclude_import", [false, false, false, true]),
+    ("repair_connection", [false, false, false, true]),
+    ("remove_connection", [false, false, false, true]),
     ("undo", [false, false, true, false]),
 ];
 
@@ -1025,6 +1032,59 @@ async fn run(
             exclude_import(database, caller, request, now)
                 .await
                 .map(drop)
+        }
+        "repair_connection" => {
+            let path = database.path().to_path_buf();
+            let connection = storage::testing::add_connection(
+                &path,
+                &format!("item-repair-{}", caller_name(&caller)),
+                "token",
+            );
+            let fake = crate::plaid::tests::serve(vec![crate::plaid::tests::Reply::ok(
+                crate::plaid::tests::fixture("link_token_create.json"),
+            )])
+            .await;
+            let bank = crate::plaid::Bank::new(Some(fake.client()));
+            let watcher = crate::sign_in::SignIns::new(
+                Arc::clone(database),
+                Arc::new(crate::plaid::Bank::default()),
+                std::time::Duration::from_secs(60),
+            );
+            let result = super::repair_connection(
+                database,
+                caller,
+                super::RepairConnectionRequest { connection },
+                &bank,
+                &watcher,
+                now,
+            )
+            .await
+            .map(drop);
+            watcher.stop().await;
+            end_open_sign_in(database).await;
+            result
+        }
+        "remove_connection" => {
+            let path = database.path().to_path_buf();
+            let connection = storage::testing::add_connection(
+                &path,
+                &format!("item-remove-{}", caller_name(&caller)),
+                "token",
+            );
+            let fake = crate::plaid::tests::serve(vec![crate::plaid::tests::Reply::ok(
+                crate::plaid::tests::fixture("item_remove.json"),
+            )])
+            .await;
+            let bank = crate::plaid::Bank::new(Some(fake.client()));
+            super::remove_connection(
+                database,
+                caller,
+                super::RemoveConnectionRequest { connection },
+                &bank,
+                now,
+            )
+            .await
+            .map(drop)
         }
         "undo" => {
             // Key 1, a full key, classifies; the caller undoes that batch.

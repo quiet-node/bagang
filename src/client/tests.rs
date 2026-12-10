@@ -134,7 +134,7 @@ fn the_address_notice_names_the_address_and_how_to_resume_or_cancel() {
         url: "https://hosted.plaid.example/link/1".to_owned(),
         expires_at: "2026-12-08T10:30:00Z".to_owned(),
     };
-    let notice = super::address_notice(&started);
+    let notice = super::address_notice(&started, "bagang bank connect");
     assert!(
         notice.contains("https://hosted.plaid.example/link/1"),
         "{notice}"
@@ -142,6 +142,11 @@ fn the_address_notice_names_the_address_and_how_to_resume_or_cancel() {
     assert!(notice.contains("2026-12-08T10:30:00Z"), "{notice}");
     assert!(notice.contains("bagang bank connect again"), "{notice}");
     assert!(notice.contains("bagang bank cancel 7"), "{notice}");
+    let notice = super::address_notice(&started, "bagang bank repair 3");
+    assert!(
+        notice.contains("run bagang bank repair 3 again"),
+        "{notice}"
+    );
 }
 
 /// The notice of the `check_restore` answers below.

@@ -84,6 +84,8 @@ fn the_http_port_does_not_offer_the_connect_commands() {
         "sign_in",
         "answer_sign_in",
         "cancel_sign_in",
+        "repair_connection",
+        "remove_connection",
     ] {
         for path in [format!("/op/{command}"), format!("/owner/{command}")] {
             let response = http(&server.address, &post(&path, &headers));
@@ -122,6 +124,18 @@ fn cancelling_a_sign_in_that_does_not_exist_is_refused_with_its_code() {
     assert_eq!(answer["error"]["code"], "sign_in_not_found");
 }
 
+#[test]
+fn repairing_or_removing_a_connection_that_does_not_exist_is_refused_with_its_code() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    for command in ["repair", "remove"] {
+        let output = folders.command(&["bank", command, "5"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
+        let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(answer["error"]["code"], "connection_not_found", "{command}");
+    }
+}
+
 /// A `POST` of `body` over the owner socket to `/owner/<command>`, stating the tool's version.
 fn owner_post(folders: &Folders, command: &str, body: &str) -> crate::common::Response {
     let request = format!(
@@ -148,6 +162,18 @@ fn the_owner_socket_answers_each_connect_command_with_its_code() {
         ("answer_sign_in", "{}", "invalid_request"),
         ("cancel_sign_in", r#"{"id": 1}"#, "sign_in_not_found"),
         ("cancel_sign_in", "{}", "invalid_request"),
+        (
+            "repair_connection",
+            r#"{"connection": 1}"#,
+            "connection_not_found",
+        ),
+        ("repair_connection", "{}", "invalid_request"),
+        (
+            "remove_connection",
+            r#"{"connection": 1}"#,
+            "connection_not_found",
+        ),
+        ("remove_connection", "{}", "invalid_request"),
     ] {
         let response = owner_post(&folders, command, body);
         let answer: serde_json::Value = serde_json::from_str(&response.body).unwrap();

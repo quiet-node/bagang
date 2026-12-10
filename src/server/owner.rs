@@ -40,6 +40,8 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/sign_in", post(sign_in))
         .route("/owner/answer_sign_in", post(answer_sign_in))
         .route("/owner/cancel_sign_in", post(cancel_sign_in))
+        .route("/owner/repair_connection", post(repair_connection))
+        .route("/owner/remove_connection", post(remove_connection))
         .route("/owner/import_csv", post(import_csv))
         .route("/owner/exclude_import", post(exclude_import))
         // Every command above is refused while the database is newer than this engine; the three below still run, the restore's check with the restore (ADR-0017 decision 10).
@@ -309,6 +311,49 @@ async fn exclude_import(State(database): State<Arc<Database>>, body: Bytes) -> R
     let result = match request(&body) {
         Ok(request) => {
             ops::exclude_import(&database, Caller::Owner, request, jiff::Timestamp::now()).await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn repair_connection(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::repair_connection(
+                &database,
+                Caller::Owner,
+                request,
+                &facts.bank,
+                &facts.sign_ins,
+                jiff::Timestamp::now(),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn remove_connection(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::remove_connection(
+                &database,
+                Caller::Owner,
+                request,
+                &facts.bank,
+                jiff::Timestamp::now(),
+            )
+            .await
         }
         Err(error) => Err(error),
     };

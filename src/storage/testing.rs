@@ -412,6 +412,35 @@ pub(crate) fn connection(path: &Path, id: super::ConnectionId) -> StoredConnecti
     .unwrap()
 }
 
+/// When a connection was learned to need repair, and when it was last repaired.
+pub(crate) fn repair_times(path: &Path, id: super::ConnectionId) -> (Option<i64>, Option<i64>) {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT repair_needed_at, repaired_at FROM provider_connections WHERE id = ?1",
+        [id.0],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+/// A connection's access token and Plaid identifier as stored, and how many connections are stored.
+pub(crate) fn stored_token(path: &Path, id: super::ConnectionId) -> (String, String, i64) {
+    let conn = Connection::open(path).unwrap();
+    let (token, item) = conn
+        .query_row(
+            "SELECT access_token, provider_item FROM provider_connections WHERE id = ?1",
+            [id.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let count = conn
+        .query_row("SELECT count(*) FROM provider_connections", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    (token, item, count)
+}
+
 /// Whether the account `id` is closed.
 pub(crate) fn account_closed(path: &Path, id: super::AccountId) -> bool {
     let conn = Connection::open(path).unwrap();
