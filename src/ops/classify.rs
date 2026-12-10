@@ -177,13 +177,29 @@ pub(crate) async fn classify(
                     }
                 }
             }
-            // Each transaction of the call has taken its own classification; the new rules then sort the rest of the queue.
+            // Each transaction of the call has taken its own classification; the new rules then sort the rest of the queue, where an older rule in force can take precedence.
             let made: Vec<RuleId> = answer.rules.iter().map(|rule| rule.id).collect();
-            for (rule, swept) in answer.rules.iter_mut().zip(journal.sweep_queue(&made)?) {
-                rule.classified = rule
-                    .classified
-                    .checked_add(swept)
-                    .ok_or_else(|| OpError::Internal("a rule's count overflowed".into()))?;
+            for (id, category, swept) in journal.sweep_queue(&made)? {
+                match answer.rules.iter_mut().find(|rule| rule.id == id) {
+                    Some(rule) => {
+                        rule.classified = rule
+                            .classified
+                            .checked_add(swept)
+                            .ok_or_else(|| OpError::Internal("a rule's count overflowed".into()))?;
+                    }
+                    None => {
+                        if kind == KeyKind::Sorter
+                            && journal.offered_category(category)? == CategoryKind::Transfer
+                        {
+                            return Err(OpError::TransferNeedsFullKey { category });
+                        }
+                        answer.rules_in_force.push(RuleInForce {
+                            id,
+                            category,
+                            classified: swept,
+                        });
+                    }
+                }
             }
             Ok::<_, OpError>(answer)
         })
