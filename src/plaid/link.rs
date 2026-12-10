@@ -16,7 +16,6 @@ const CLIENT_USER_ID: &str = "owner";
 
 /// What a sign-in session is for.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "called from #31"))]
 pub(crate) enum SessionKind<'a> {
     /// Connect a new bank.
     Connect,
