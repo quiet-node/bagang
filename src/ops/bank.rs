@@ -165,7 +165,7 @@ fn resumed(open: SignIn) -> Result<SignInStarted, OpError> {
     }
 }
 
-/// Starts a sign-in on Plaid's hosted page that repairs `request.connection` in Plaid's update mode, from its stored access token, and has the server watch it (ADR-0013 decision 6). No exchange takes place, the stored token is kept, and no connection is made. An open repair of the same connection is returned as it is, so a command run again resumes it; any other open sign-in is refused. A removed connection is not repaired. An owner command.
+/// Starts a sign-in on Plaid's hosted page that repairs `request.connection` in Plaid's update mode, from its stored access token, and has the server watch it (ADR-0013 decision 6). No exchange takes place, the stored token is kept, and no connection is made. An open repair of the same connection is returned as it is, so a command run again resumes it; any other open sign-in is refused. A removed connection, or one Plaid no longer knows, is not repaired. An owner command.
 pub(crate) async fn repair_connection(
     database: &Database,
     caller: Caller,
@@ -188,12 +188,17 @@ pub(crate) async fn repair_connection(
     if let Some(open) = open {
         return repair_resumed(open, connection);
     }
-    let session = client
+    let session = match client
         .create_session(SessionKind::Repair {
             access_token: &held.access_token,
         })
         .await
-        .map_err(|error| plaid_failure(error, "repair_connection"))?;
+    {
+        Ok(session) => session,
+        // Plaid no longer knows it; the next sync marks it removed (ADR-0013 decision 13).
+        Err(PlaidError::ConnectionGone) => return Err(OpError::ConnectionRemoved),
+        Err(error) => return Err(plaid_failure(error, "repair_connection")),
+    };
     let new = NewSignIn {
         kind: SignInKind::Repair(connection),
         link_token: session.link_token,

@@ -372,7 +372,7 @@ pub(crate) enum OpError {
     /// No bank connection has this identifier.
     #[error("no bank connection has this identifier")]
     ConnectionNotFound,
-    /// The bank connection was removed, so it cannot be repaired (ADR-0013 decision 13).
+    /// The bank connection was removed, or Plaid no longer knows it, so it cannot be repaired (ADR-0013 decision 13).
     #[error("the bank connection was removed")]
     ConnectionRemoved,
 }

@@ -770,6 +770,25 @@ async fn repair_when_plaid_cannot_be_reached_stores_nothing() {
 }
 
 #[tokio::test]
+async fn repair_of_a_connection_plaid_no_longer_knows_says_it_was_removed_and_stores_nothing() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let fake = serve(vec![Reply::status(
+        400,
+        fixture("error_item_not_found.json"),
+    )])
+    .await;
+    let error = setup.repair(&bank_of(&fake), connection).await.unwrap_err();
+    assert!(matches!(error, OpError::ConnectionRemoved), "{error}");
+    assert!(sign_ins(&setup.path).is_empty());
+    assert_eq!(
+        batches(&setup.path).len(),
+        1,
+        "the next sync marks it removed"
+    );
+}
+
+#[tokio::test]
 async fn remove_calls_plaid_then_closes_the_accounts_in_one_owner_batch_and_a_second_remove_changes_nothing()
  {
     let setup = setup();

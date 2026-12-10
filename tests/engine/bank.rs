@@ -124,6 +124,18 @@ fn cancelling_a_sign_in_that_does_not_exist_is_refused_with_its_code() {
     assert_eq!(answer["error"]["code"], "sign_in_not_found");
 }
 
+#[test]
+fn repairing_or_removing_a_connection_that_does_not_exist_is_refused_with_its_code() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    for command in ["repair", "remove"] {
+        let output = folders.command(&["bank", command, "5"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
+        let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(answer["error"]["code"], "connection_not_found", "{command}");
+    }
+}
+
 /// A `POST` of `body` over the owner socket to `/owner/<command>`, stating the tool's version.
 fn owner_post(folders: &Folders, command: &str, body: &str) -> crate::common::Response {
     let request = format!(

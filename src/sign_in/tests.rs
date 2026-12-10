@@ -445,3 +445,83 @@ async fn a_repair_of_a_connection_removed_meanwhile_ends_with_no_batch() {
     assert_eq!(batches(&setup.path).len(), before);
     assert_eq!(repair_times(&setup.path, connection), (None, None));
 }
+
+#[tokio::test]
+async fn no_token_or_key_appears_in_a_log_line_answer_or_error_of_a_repair_or_a_removal() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let request = || crate::ops::RepairConnectionRequest { connection };
+    let mut printed = Vec::new();
+    let unreachable = Fake::unreachable().await;
+    let watcher = setup.watcher(&unreachable);
+    let error = crate::ops::repair_connection(
+        &setup.database,
+        Caller::Owner,
+        request(),
+        &Bank::new(Some(unreachable.client())),
+        &watcher,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap_err();
+    printed.push(format!("{error} {error:?}"));
+    watcher.stop().await;
+
+    let fake = serve(vec![created(), Reply::status(500, "{}"), connected()]).await;
+    let watcher = setup.watcher(&fake);
+    let started = crate::ops::repair_connection(
+        &setup.database,
+        Caller::Owner,
+        request(),
+        &Bank::new(Some(fake.client())),
+        &watcher,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    printed.push(format!("{started:?}"));
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    assert_eq!(fake.requests().len(), 3);
+
+    let fake = serve(vec![
+        Reply::status(400, fixture("error_invalid_api_keys.json")),
+        Reply::ok(fixture("item_remove.json")),
+    ])
+    .await;
+    let bank = Bank::new(Some(fake.client()));
+    let remove = || crate::ops::RemoveConnectionRequest { connection };
+    let error = crate::ops::remove_connection(
+        &setup.database,
+        Caller::Owner,
+        remove(),
+        &bank,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap_err();
+    printed.push(format!("{error} {error:?}"));
+    let removed = crate::ops::remove_connection(
+        &setup.database,
+        Caller::Owner,
+        remove(),
+        &bank,
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    printed.push(format!("{removed:?}"));
+    printed.push(String::from_utf8(captured.0.lock().unwrap().clone()).unwrap());
+    printed.push(format!("{:?}", entries(&setup.path)));
+    for printed in printed {
+        assert!(!printed.contains("sentinel"), "{printed}");
+    }
+}
