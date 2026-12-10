@@ -173,20 +173,6 @@ pub(crate) fn add_connection(
     super::ConnectionId(conn.last_insert_rowid())
 }
 
-/// Sets when the engine learned that `connection` needs the owner to sign in again, or clears it with `None`.
-pub(crate) fn set_repair_needed(
-    path: &Path,
-    connection: super::ConnectionId,
-    at: Option<jiff::Timestamp>,
-) {
-    let conn = Connection::open(path).unwrap();
-    conn.execute(
-        "UPDATE provider_connections SET repair_needed_at = ?1 WHERE id = ?2",
-        rusqlite::params![at.map(|at| at.as_millisecond()), connection.0],
-    )
-    .unwrap();
-}
-
 /// Adds an account of `connection` whose provider identifier is `provider_account`.
 pub(crate) fn add_account(
     path: &Path,

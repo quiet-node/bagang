@@ -6,9 +6,11 @@ use crate::ops::{
     OpError, PAGE, backup, close_account, create_account,
 };
 use crate::plaid::{Changes, History, PlaidError, Skipped, Transaction};
-use crate::storage::testing::{add_account, add_connection, connection, set_repair_needed};
+use crate::secret::Secret;
+use crate::storage::testing::{add_account, add_connection, connection};
 use crate::storage::{
-    self, AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, Opened,
+    self, AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
+    RepairEnd, SignInKind,
 };
 use std::path::PathBuf;
 
@@ -211,7 +213,7 @@ async fn a_failed_sync_shows_its_error_until_an_update_succeeds() {
 }
 
 #[tokio::test]
-async fn a_connection_that_needs_repair_says_so_until_it_is_cleared() {
+async fn a_connection_that_needs_repair_says_so_until_an_update_succeeds() {
     let s = setup();
     let link = add_connection(&s.path, "item-1", "sentinel-access-token");
     let account = add_account(&s.path, link, "checking");
@@ -219,12 +221,75 @@ async fn a_connection_that_needs_repair_says_so_until_it_is_cleared() {
         s.account(account).await["connection"]["needs_repair"],
         false
     );
-    set_repair_needed(&s.path, link, Some(later(1)));
+    let login = PlaidError::LoginRequired.to_string();
+    s.database
+        .record_repair_needed(link, login, later(1))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(s.account(account).await["connection"]["needs_repair"], true);
-    set_repair_needed(&s.path, link, None);
+    s.sync(link, Vec::new(), History::Complete, later(2)).await;
     assert_eq!(
         s.account(account).await["connection"]["needs_repair"],
         false
+    );
+}
+
+#[tokio::test]
+async fn a_finished_repair_clears_the_need_for_repair() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let account = add_account(&s.path, link, "checking");
+    let login = PlaidError::LoginRequired.to_string();
+    s.database
+        .record_repair_needed(link, login, later(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.account(account).await["connection"]["needs_repair"], true);
+    let repair = NewSignIn {
+        kind: SignInKind::Repair(link),
+        link_token: Secret::new("sentinel-link-token".to_owned()),
+        url: Secret::new("https://example.test/sign-in".to_owned()),
+        expires_at: later(3),
+        now: later(2),
+    };
+    let (session, made) = s.database.start_sign_in(repair).await.unwrap().unwrap();
+    assert!(made);
+    let ended = s
+        .database
+        .finish_repair(session.id, later(2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended, RepairEnd::Finished);
+    assert_eq!(
+        s.account(account).await["connection"]["needs_repair"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn a_removed_connection_does_not_need_repair() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let account = add_account(&s.path, link, "checking");
+    let login = PlaidError::LoginRequired.to_string();
+    s.database
+        .record_repair_needed(link, login, later(1))
+        .await
+        .unwrap()
+        .unwrap();
+    s.database
+        .remove_gone_connection(link, later(2))
+        .await
+        .unwrap()
+        .unwrap();
+    let removed = s.account(account).await;
+    assert_eq!(removed["connection"]["removed_at"], later(2).to_string());
+    assert_eq!(
+        removed["connection"]["needs_repair"], false,
+        "a removed connection is no longer polled or repaired"
     );
 }
 

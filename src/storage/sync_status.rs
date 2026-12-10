@@ -22,7 +22,7 @@ pub(crate) struct ConnectionStatus {
     pub(crate) error: Option<String>,
     /// Whether the provider has not yet sent the whole history, so counts are not yet complete (ADR-0013 decision 9). A removed connection is no longer polled, so its import is not running.
     pub(crate) initial_import_running: bool,
-    /// Whether the owner must sign in to the bank again before the connection can update (ADR-0013 decision 6).
+    /// Whether the owner must sign in to the bank again before the connection can update (ADR-0013 decision 6). A removed connection is no longer polled or repaired, so it never needs repair.
     pub(crate) needs_repair: bool,
     /// When the connection was removed.
     pub(crate) removed_at: Option<Timestamp>,
@@ -100,7 +100,7 @@ impl Reader<'_> {
             "SELECT accounts.id, accounts.name, accounts.institution, accounts.last_four, accounts.closed,
                     provider_connections.id, provider_connections.last_ok_at, provider_connections.last_error,
                     provider_connections.history_complete, provider_connections.removed_at,
-                    provider_connections.repair_needed_at IS NOT NULL
+                    provider_connections.repair_needed_at IS NOT NULL AND provider_connections.removed_at IS NULL
              FROM accounts LEFT JOIN provider_connections ON provider_connections.id = accounts.provider_connection_id
              WHERE accounts.id >= ?1 ORDER BY accounts.id LIMIT ?2",
         )?;
