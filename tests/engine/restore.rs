@@ -161,7 +161,7 @@ fn a_backup_with_no_bank_connection_is_restored_under_stored_keys_with_no_lost_c
 }
 
 #[test]
-fn a_refused_check_runs_no_restore() {
+fn an_unreadable_key_file_refuses_a_restore_and_a_key_made_after_the_backup_stays_active() {
     let folders = Folders::new();
     let server = Server::start(&folders);
     let file = backup(&folders);

@@ -862,10 +862,14 @@ async fn the_check_names_each_connection_made_after_the_backup_and_changes_nothi
 #[tokio::test]
 async fn a_connection_whose_identifier_the_backup_gives_another_provider_item_is_named() {
     let setup = Setup::new().await;
-    connect(&setup.database, "item-x", Environment::Sandbox, "Checking").await;
+    let (x, _) = connect(&setup.database, "item-x", Environment::Sandbox, "Checking").await;
     let with_x = setup.back_up_now("with-x", 3);
     setup.restore(&setup.backup).await.unwrap();
     let (y, y_account) = connect(&setup.database, "item-y", Environment::Sandbox, "Savings").await;
+    assert_eq!(
+        y, x,
+        "the restored database gives item-y the identifier item-x has in the backup"
+    );
     let named = setup.lost_connections(&with_x, None).await.unwrap();
     assert_eq!(named, [lost(y, y_account, "Savings")]);
 }
