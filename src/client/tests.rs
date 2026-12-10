@@ -143,3 +143,50 @@ fn the_address_notice_names_the_address_and_how_to_resume_or_cancel() {
     assert!(notice.contains("bagang bank connect again"), "{notice}");
     assert!(notice.contains("bagang bank cancel 7"), "{notice}");
 }
+
+/// The notice of the `check_restore` answers below.
+const SENT_NOTICE: &str = "Each one is lost with its Plaid Trial slot.";
+
+/// The data of a `check_restore` answer naming `lost`, as the server sends it.
+fn checked(lost: Vec<crate::storage::LostConnection>) -> serde_json::Value {
+    serde_json::json!({"lost_connections": lost, "notice": SENT_NOTICE})
+}
+
+#[test]
+fn the_lost_notice_names_each_connection_made_after_the_backup_and_its_trial_slot() {
+    let account = |id, name: &str, last_four: Option<&str>| crate::storage::Account {
+        id: crate::storage::AccountId(id),
+        name: name.to_owned(),
+        institution: Some("First Platypus Bank".to_owned()),
+        last_four: last_four.map(str::to_owned),
+        closed: false,
+    };
+    let data = checked(vec![
+        crate::storage::LostConnection {
+            id: crate::storage::ConnectionId(2),
+            accounts: vec![
+                account(3, "Savings", Some("1234")),
+                account(4, "Card\u{1b}[2J", None),
+            ],
+        },
+        crate::storage::LostConnection {
+            id: crate::storage::ConnectionId(5),
+            accounts: vec![],
+        },
+    ]);
+    let notice = super::lost_notice(&data).unwrap().unwrap();
+    assert!(
+        notice.contains(
+            "connection 2: account 3, Savings ending in 1234 at First Platypus Bank; account 4, Card[2J at First Platypus Bank"
+        ),
+        "{notice}"
+    );
+    assert!(notice.contains("connection 5: no account"), "{notice}");
+    assert!(notice.contains(SENT_NOTICE), "{notice}");
+    assert!(!notice.contains('\u{1b}'), "{notice}");
+}
+
+#[test]
+fn no_lost_connection_means_no_notice() {
+    assert_eq!(super::lost_notice(&checked(vec![])).unwrap(), None);
+}

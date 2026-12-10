@@ -6,9 +6,14 @@ use super::backup::{BackupError, Kind, Temporary, passes_quick_check, safety_bac
 use super::connection::{self, Role};
 use super::journal::{self, Actor, Mode, NewBatch, Operation};
 use super::keys::CarriedKey;
-use super::{Database, NewerDatabase, SafetyBackup, SignInId, StorageError, upgrade, worker};
+use super::{
+    Account, AccountId, ConnectionId, Database, NewerDatabase, SafetyBackup, SignInId,
+    StorageError, upgrade, worker,
+};
+use crate::plaid::Environment;
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -34,8 +39,25 @@ pub(crate) enum RestoreError {
     /// A bank sign-in is open, so its token could be written into a database about to be replaced (ADR-0017 decision 15).
     #[error("bank sign-in {} is open; finish or cancel it before a restore", id.0)]
     SignInWaiting { id: SignInId },
+    /// Plaid keys are stored, and the backup holds a provider connection made in another Plaid environment (ADR-0017 decision 15, ADR-0013 decision 12).
+    #[error(
+        "the backup holds bank connections made in Plaid's {} environment, and the stored Plaid keys belong to the {} environment",
+        backup.as_str(),
+        keys.as_str()
+    )]
+    EnvironmentMismatch {
+        backup: Environment,
+        keys: Environment,
+    },
     #[error(transparent)]
     Storage(#[from] StorageError),
+}
+
+/// A provider connection the database holds and a backup lacks: it was made after the backup, and a restore of the backup loses it with its Trial slot (ADR-0017 decision 15). It is named by its identifier and its accounts, never by its token or the provider's identifier.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct LostConnection {
+    pub(crate) id: ConnectionId,
+    pub(crate) accounts: Vec<Account>,
 }
 
 /// What a restore did.
@@ -72,19 +94,56 @@ impl Database {
         *self.newer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Restores the backup at `backup`, made by this engine. The backup of the current database goes to `backups`, or to the data folder when `backups` cannot be reached. One restore or backup runs at a time. A restore cannot be undone.
+    /// Checks the backup at `backup` as a restore of it would, with `keys` the environment of the stored Plaid keys, and names every provider connection the restore would lose. It reads both databases on connections of its own, so it runs while the database waits for a restore too, and it changes nothing.
+    pub(crate) async fn lost_connections(
+        self: &Arc<Self>,
+        backup: &Path,
+        keys: Option<Environment>,
+    ) -> Result<Vec<LostConnection>, RestoreError> {
+        let database = Arc::clone(self);
+        let backup = backup.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let checked = database.check(&backup, keys)?;
+            if database.newer().is_none()
+                && let Some(id) = carried(&database.path)?.open_sign_in
+            {
+                return Err(RestoreError::SignInWaiting { id });
+            }
+            let current = connection::open(&database.path, Role::Reader)?;
+            Ok(lost_connections(&current, &checked)?)
+        })
+        .await
+        .map_err(|error| StorageError::Internal(Box::new(error)))?
+    }
+
+    /// Restores the backup at `backup`, made by this engine, with `keys` the environment of the stored Plaid keys, if any. The backup of the current database goes to `backups`, or to the data folder when `backups` cannot be reached. One restore or backup runs at a time. A restore cannot be undone.
     pub(crate) async fn restore(
         self: &Arc<Self>,
         backup: &Path,
         backups: &Path,
+        keys: Option<Environment>,
         now: Timestamp,
     ) -> Result<Restored, RestoreError> {
         let _one_at_a_time = self.maintenance.lock().await;
         let database = Arc::clone(self);
         let (backup, backups) = (backup.to_path_buf(), backups.to_path_buf());
-        tokio::task::spawn_blocking(move || database.restore_now(&backup, &backups, now))
+        tokio::task::spawn_blocking(move || database.restore_now(&backup, &backups, keys, now))
             .await
             .map_err(|error| StorageError::Internal(Box::new(error)))?
+    }
+
+    /// Checks the backup at `backup` and, when Plaid keys of the environment `keys` are stored, refuses one holding a provider connection made in another environment. Returns a read-only connection to the backup.
+    fn check(&self, backup: &Path, keys: Option<Environment>) -> Result<Connection, RestoreError> {
+        let checked = check_backup(backup, upgrade::newest(self.steps))?;
+        if let Some(keys) = keys
+            && let Some(&other) = environments(&checked)?.iter().find(|held| **held != keys)
+        {
+            return Err(RestoreError::EnvironmentMismatch {
+                backup: other,
+                keys,
+            });
+        }
+        Ok(checked)
     }
 
     /// The restore's steps, on a thread that may block.
@@ -92,9 +151,10 @@ impl Database {
         &self,
         backup: &Path,
         backups: &Path,
+        keys: Option<Environment>,
         now: Timestamp,
     ) -> Result<Restored, RestoreError> {
-        check_backup(backup, upgrade::newest(self.steps))?;
+        drop(self.check(backup, keys)?);
         let was_ready = self.newer().is_none();
         if was_ready {
             // The readers close first and the writer last: the last connection to close checkpoints the write-ahead file, which a read-only connection cannot do.
@@ -161,8 +221,8 @@ impl Database {
     }
 }
 
-/// Refuses a file that is not a backup this engine made: one named by a relative path, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than schema version `known`, and one that fails its check.
-fn check_backup(file: &Path, known: u32) -> Result<(), RestoreError> {
+/// Refuses a file that is not a backup this engine made: one named by a relative path, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than schema version `known`, and one that fails its check. Returns the read-only connection it checked the backup on.
+fn check_backup(file: &Path, known: u32) -> Result<Connection, RestoreError> {
     let refuse = |reason| RestoreError::NotABackup {
         file: file.to_path_buf(),
         reason,
@@ -191,7 +251,77 @@ fn check_backup(file: &Path, known: u32) -> Result<(), RestoreError> {
     if !passes_quick_check(&conn).map_err(|_| refuse("it failed its check"))? {
         return Err(refuse("it failed its check"));
     }
-    Ok(())
+    Ok(conn)
+}
+
+/// The Plaid environment of each provider connection the database on `conn` holds, removed ones included, each named once. A database older than provider connections holds none.
+fn environments(conn: &Connection) -> Result<Vec<Environment>, StorageError> {
+    if !holds_table(conn, "provider_connections")? {
+        return Ok(Vec::new());
+    }
+    let mut statement =
+        conn.prepare("SELECT DISTINCT environment FROM provider_connections ORDER BY environment")?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    names
+        .iter()
+        .map(|name| {
+            Environment::parse(name).ok_or_else(|| {
+                StorageError::Internal("a provider connection names an unknown environment".into())
+            })
+        })
+        .collect()
+}
+
+/// Every provider connection of the database on `current`, removed ones included, whose provider item the database on `backup` lacks, oldest first, each with its accounts. The provider item tells them apart, not the identifier: an identifier can name another connection after an earlier restore.
+fn lost_connections(
+    current: &Connection,
+    backup: &Connection,
+) -> Result<Vec<LostConnection>, StorageError> {
+    if !holds_table(current, "provider_connections")? {
+        return Ok(Vec::new());
+    }
+    let kept: HashSet<String> = if holds_table(backup, "provider_connections")? {
+        let mut statement = backup.prepare("SELECT provider_item FROM provider_connections")?;
+        statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?
+    } else {
+        HashSet::new()
+    };
+    let mut statement =
+        current.prepare("SELECT id, provider_item FROM provider_connections ORDER BY id")?;
+    let connections = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut accounts = current.prepare(
+        "SELECT id, name, institution, last_four, closed FROM accounts WHERE provider_connection_id = ?1 ORDER BY id",
+    )?;
+    let mut lost = Vec::new();
+    for (id, item) in connections {
+        if kept.contains(&item) {
+            continue;
+        }
+        let held = accounts
+            .query_map(params![id], |row| {
+                Ok(Account {
+                    id: AccountId(row.get(0)?),
+                    name: row.get(1)?,
+                    institution: row.get(2)?,
+                    last_four: row.get(3)?,
+                    closed: row.get(4)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        lost.push(LostConnection {
+            id: ConnectionId(id),
+            accounts: held,
+        });
+    }
+    Ok(lost)
 }
 
 /// What the database being replaced holds that a restore carries forward.
@@ -203,11 +333,11 @@ struct Carried {
     open_sign_in: Option<SignInId>,
 }
 
-/// Whether the database on `conn` holds the sign-in sessions table, which a test that plays an older engine lacks.
-fn holds_sign_ins(conn: &Connection) -> Result<bool, StorageError> {
+/// Whether the database on `conn` holds the table `name`, which a database of an older engine can lack.
+fn holds_table(conn: &Connection, name: &str) -> Result<bool, StorageError> {
     Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sign_in_sessions')",
-        [],
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+        [name],
         |row| row.get(0),
     )?)
 }
@@ -235,7 +365,7 @@ fn carried(path: &Path) -> Result<Carried, StorageError> {
         [],
         |row| row.get(0),
     )?;
-    let open_sign_in = if holds_sign_ins(&conn)? {
+    let open_sign_in = if holds_table(&conn, "sign_in_sessions")? {
         conn.query_row(
             "SELECT id FROM sign_in_sessions WHERE state IN ('waiting', 'answering')",
             [],
@@ -276,7 +406,7 @@ fn prepare(
          WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'batches')",
         params![carried.last_batch],
     )?;
-    if holds_sign_ins(&tx)? {
+    if holds_table(&tx, "sign_in_sessions")? {
         tx.execute(
             "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1, access_token = NULL, provider_item = NULL
              WHERE state IN ('waiting', 'answering')",
