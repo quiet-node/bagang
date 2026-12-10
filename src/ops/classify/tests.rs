@@ -1,4 +1,6 @@
-use super::{Classification, Classified, ClassifyRequest, CreatedRule, Skipped, classify};
+use super::{
+    Classification, Classified, ClassifyRequest, CreatedRule, RuleInForce, Skipped, classify,
+};
 use crate::bank_text::BankText;
 use crate::ops::{Agent, Caller, CreateKeyRequest, OpError, create_key};
 use crate::storage::{
@@ -740,12 +742,122 @@ async fn a_new_rule_leaves_a_waiting_transaction_to_a_longer_rule_in_force_that_
     engine.add("UBER EATS 9");
     let older = testing::add_rule(&engine.path, "UBER EATS", DINING.0);
     let caller = engine.agent(KeyKind::Full).await;
+    let preview = engine
+        .classify(&caller, vec![merchant(trip, GROCERIES, "UBER")], true)
+        .await
+        .unwrap();
     let answer = engine
         .classify(&caller, vec![merchant(trip, GROCERIES, "UBER")], false)
         .await
         .unwrap();
     assert_eq!(answer.rules[0].classified, 1);
+    let swept = [RuleInForce {
+        id: older,
+        category: DINING,
+        classified: 1,
+    }];
+    assert_eq!(
+        answer.rules_in_force, swept,
+        "the older rule's sweep is reported"
+    );
+    assert_eq!(
+        (preview.rules, preview.rules_in_force),
+        (answer.rules, answer.rules_in_force),
+        "a preview reports the same sweep"
+    );
     let categories = engine.categories();
     assert_eq!(categories[1], (Some(DINING.0), None, Some(older.0)));
     assert_eq!(categories[0].0, Some(GROCERIES.0));
+}
+
+#[tokio::test]
+async fn the_answer_counts_every_transaction_the_call_gave_a_category() {
+    let engine = engine();
+    let trip = engine.add("UBER TRIP 1");
+    let ride = engine.add("UBER TRIP 2");
+    engine.add("UBER EATS 9");
+    engine.add("UBER EATS 10");
+    let cafe = engine.add("COSTA COFFEE");
+    testing::add_rule(&engine.path, "UBER EATS", DINING.0);
+    let caller = engine.agent(KeyKind::Full).await;
+    let answer = engine
+        .classify(
+            &caller,
+            vec![merchant(trip, GROCERIES, "UBER"), only(cafe, DINING)],
+            false,
+        )
+        .await
+        .unwrap();
+    let batch = answer.batch.unwrap();
+    let set = testing::entries(&engine.path)
+        .into_iter()
+        .filter(|entry| entry.batch == batch.0 && entry.field.as_deref() == Some("category"))
+        .count();
+    let reported = answer.classified.len() as u64
+        + answer.rules.iter().map(|rule| rule.classified).sum::<u64>()
+        + answer
+            .rules_in_force
+            .iter()
+            .map(|rule| rule.classified)
+            .sum::<u64>();
+    assert_eq!(set, 5);
+    assert_eq!(reported, 5, "{answer:?}");
+    let _ = ride;
+}
+
+#[tokio::test]
+async fn a_sorter_call_whose_rule_would_sweep_a_transaction_into_an_older_transfer_rule_is_refused()
+{
+    let engine = engine();
+    let shop = engine.add("CARD SHOP 12");
+    let payment = engine.add("CARD PAYMENT 9");
+    let older = testing::add_rule(&engine.path, "CARD PAYMENT", CARD_PAYMENT.0);
+    let sorter = engine.agent(KeyKind::Sorter).await;
+    let before = (
+        testing::entries(&engine.path),
+        testing::batches(&engine.path),
+    );
+    for preview in [true, false] {
+        let refused = engine
+            .classify(&sorter, vec![merchant(shop, GROCERIES, "CARD")], preview)
+            .await;
+        assert!(
+            matches!(refused, Err(OpError::TransferNeedsFullKey { category }) if category == CARD_PAYMENT),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        (
+            testing::entries(&engine.path),
+            testing::batches(&engine.path)
+        ),
+        before
+    );
+    assert_eq!(testing::rules(&engine.path).len(), 1);
+    assert_eq!(
+        engine.categories(),
+        [(None, None, None), (None, None, None)]
+    );
+
+    let full = engine.agent(KeyKind::Full).await;
+    let answer = engine
+        .classify(&full, vec![merchant(shop, GROCERIES, "CARD")], false)
+        .await
+        .unwrap();
+    assert_eq!(
+        answer.rules_in_force,
+        [RuleInForce {
+            id: older,
+            category: CARD_PAYMENT,
+            classified: 1,
+        }]
+    );
+    assert_eq!(engine.categories()[1].0, Some(CARD_PAYMENT.0));
+    let again = engine
+        .classify(&full, vec![merchant(shop, GROCERIES, "CARD")], false)
+        .await
+        .unwrap();
+    assert_eq!(again.batch, None);
+    assert!(again.rules_in_force.is_empty());
+    let _ = payment;
 }

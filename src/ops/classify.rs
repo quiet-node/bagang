@@ -56,13 +56,14 @@ impl Classification {
     }
 }
 
-/// The answer of `classify`: the batch, the transactions classified for themselves only, the rules made with how many transactions each classified, and the transactions skipped because they already had a category. A preview gives the same answer with no batch.
+/// The answer of `classify`: the batch, the transactions classified for themselves only, the rules made with how many transactions each classified, the rules already in force with how many transactions each classified in the call's sweep, and the transactions skipped because they already had a category. A preview gives the same answer with no batch.
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Classified {
     pub(crate) batch: Option<BatchId>,
     pub(crate) preview: bool,
     pub(crate) classified: Vec<TransactionId>,
     pub(crate) rules: Vec<CreatedRule>,
+    pub(crate) rules_in_force: Vec<RuleInForce>,
     pub(crate) skipped: Vec<Skipped>,
 }
 
@@ -71,6 +72,14 @@ pub(crate) struct Classified {
 pub(crate) struct CreatedRule {
     pub(crate) id: RuleId,
     pub(crate) transactions: Vec<TransactionId>,
+    pub(crate) category: CategoryId,
+    pub(crate) classified: u64,
+}
+
+/// A rule in force before the call, with its category and how many transactions of the work queue it classified when a rule of the call swept the queue: those transactions match a rule of the call, and this rule's longer text, or older rule on a tie, takes precedence (ADR-0004 decisions 1 and 10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RuleInForce {
+    pub(crate) id: RuleId,
     pub(crate) category: CategoryId,
     pub(crate) classified: u64,
 }
