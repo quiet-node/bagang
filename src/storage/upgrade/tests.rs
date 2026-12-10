@@ -167,15 +167,16 @@ fn a_foreign_key_violation_cancels_the_upgrade() {
 #[test]
 fn a_newer_database_is_found_inside_the_transaction_and_left_as_it_was() {
     let (_dir, mut conn) = database();
-    conn.pragma_update(None, "user_version", 9).unwrap();
+    let newer = SCHEMA_VERSION + 1;
+    conn.pragma_update(None, "user_version", newer).unwrap();
     assert_eq!(
         run(&mut conn, STEPS).unwrap(),
         Outcome::Newer(NewerDatabase {
-            found: 9,
+            found: newer,
             known: SCHEMA_VERSION
         })
     );
-    assert_eq!(user_version(&conn).unwrap(), 9);
+    assert_eq!(user_version(&conn).unwrap(), newer);
     assert!(!table_exists(&conn, "keys"));
     assert_eq!(foreign_keys(&conn), 1);
 }
