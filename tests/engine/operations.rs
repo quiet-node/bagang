@@ -310,6 +310,16 @@ fn history_lists_the_changes_of_a_time_range_on_the_command_line_and_over_http()
 }
 
 #[test]
+fn the_history_help_says_from_is_included_and_to_excluded() {
+    let output = Folders::new().run(&["history", "--help"]);
+    assert!(output.status.success(), "{output:?}");
+    let help = stdout(&output);
+    for named in ["from included, to excluded", "(included)", "(excluded)"] {
+        assert!(help.contains(named), "{named}: {help}");
+    }
+}
+
+#[test]
 fn a_history_time_that_is_not_a_utc_time_to_the_millisecond_is_a_usage_error() {
     let folders = Folders::new();
     for time in [

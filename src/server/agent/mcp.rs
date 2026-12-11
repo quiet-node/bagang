@@ -132,7 +132,7 @@ impl Tools {
     /// History (ADR-0025 decision 1).
     #[tool(
         name = "history",
-        description = "List the change journal, newest first, 50 entries a page with a cursor and a total. Every filter is optional and all are combined: agent (only the changes of the key with this name), from and to (only the entries whose at is at or after from and before to; a time is written as at shows it, in UTC as YYYY-MM-DDTHH:MM:SSZ with at most 3 decimal places of a second, such as 2026-03-01T00:00:00Z or 2026-03-01T00:00:00.5Z). A range whose to is not after its from lists nothing. Needs a read-only or full key."
+        description = "List the change journal, newest first, 50 entries a page with a cursor and a total. Every filter is optional and all are combined: agent (only the changes of the key with this name), from and to (from included, to excluded: only the entries whose at is at or after from and before to; a time is written as at shows it, in UTC as YYYY-MM-DDTHH:MM:SSZ with at most 3 decimal places of a second, such as 2026-03-01T00:00:00Z or 2026-03-01T00:00:00.5Z). A range whose to is not after its from lists nothing. Needs a read-only or full key."
     )]
     async fn history(
         &self,
