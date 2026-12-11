@@ -145,6 +145,9 @@ pub(crate) enum StorageError {
     /// No provider connection has this identifier.
     #[error("no bank connection has this identifier")]
     ConnectionNotFound,
+    /// The provider connection was removed (ADR-0013 decision 13).
+    #[error("the bank connection was removed")]
+    ConnectionRemoved,
 }
 
 impl From<rusqlite::Error> for StorageError {
