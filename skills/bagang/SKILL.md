@@ -51,7 +51,7 @@ A list returns at most 50 items, with a `total` and a `cursor`. The `cursor` is 
 3. Classify. Each call states its scope; there is no default.
    - These transactions only: `bagang classify 101 102 --category 7 --only-this`
    - A rule for the merchant, applied to every waiting transaction whose `bank_text` holds the text and to each new one: `bagang classify 101 --category 7 --merchant "EXAMPLE CAFE"`. The text is at least 3 characters and must be in each named transaction's `bank_text`.
-4. The answer lists `classified` (transactions classified for themselves only), `rules` (rules this call made, each with its `id`, `category`, and how many queue transactions it classified), `rules_in_force` (older rules that took precedence in the sweep, each with its `category` and count), any `skipped` transactions, and the `batch` identifier. After a timeout, read `rules` and `rules_in_force` before repeating a `--merchant` call.
+4. The answer lists `classified` (transactions classified for themselves only), `rules` (rules this call made, each with its `id`, `category`, and how many queue transactions it classified), `rules_in_force` (older rules that took precedence in the sweep, each with its `category` and count), any `skipped` transactions, and the `batch` identifier.
 
 A transaction that fits no category stays in the queue. A transfer category needs a full key (`transfer_needs_full_key`).
 
