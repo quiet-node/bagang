@@ -757,7 +757,7 @@ impl OpError {
                 "nothing changed; only the owner undoes the merge, with bagang undo <merge batch> --owner, and then this undo can be sent again"
             }
             Self::OldNameTaken { .. } => {
-                "nothing changed; the category that holds the name now is renamed, or merged into another, on an approved request; then undo again"
+                "nothing changed; rename the category that holds the name now, on an approved request, then undo again"
             }
         }
     }
