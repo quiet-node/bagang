@@ -502,8 +502,10 @@ async fn an_agent_undoes_only_a_batch_an_agent_made_by_classify_or_undo() {
     let owner_batch = testing::classify(&e.path, e.id_of("GROCER"), GROCERIES.0);
     let request = EditCategoriesRequest {
         change: Change::Create,
-        name: "Pets".to_owned(),
-        kind: CategoryKind::Spending,
+        category: None,
+        into: None,
+        name: Some("Pets".to_owned()),
+        kind: Some(CategoryKind::Spending),
         preview: false,
     };
     let edit = edit_categories(&e.database, full.clone(), request, now())

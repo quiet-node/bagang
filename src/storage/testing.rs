@@ -552,6 +552,67 @@ pub(crate) fn add_transaction(
     super::TransactionId(id)
 }
 
+/// Adds a transaction of `amount` cents to `account` as [`add_transaction`] does, and returns it.
+pub(crate) fn add_amount(
+    path: &Path,
+    account: super::AccountId,
+    amount: i64,
+    state: &str,
+) -> super::TransactionId {
+    let transaction = add_transaction(path, account, "2026-12-01", "Purchase", state);
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "UPDATE transactions SET amount = ?1 WHERE id = ?2",
+        rusqlite::params![amount, transaction.0],
+    )
+    .unwrap();
+    transaction
+}
+
+/// Gives `transaction` the category of `rule`, set by that rule, as a sweep of the rule would.
+pub(crate) fn set_by_rule(path: &Path, transaction: super::TransactionId, rule: super::RuleId) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "UPDATE transactions SET category_id = (SELECT category_id FROM rules WHERE id = ?1),
+             category_set_by_batch_id = NULL, category_set_by_rule_id = ?1
+         WHERE id = ?2",
+        rusqlite::params![rule.0, transaction.0],
+    )
+    .unwrap();
+}
+
+/// The counted total in cents of each category that has counted transactions, and of each kind, read through the one counted predicate (ADR-0023 decision 29) as every total is.
+pub(crate) fn counted_totals(
+    path: &Path,
+) -> (
+    std::collections::BTreeMap<i64, i64>,
+    std::collections::BTreeMap<String, i64>,
+) {
+    let conn = Connection::open(path).unwrap();
+    let by_category = conn
+        .prepare(
+            "SELECT category_id, sum(amount) FROM counted_transactions
+             WHERE category_id IS NOT NULL GROUP BY category_id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let by_kind = conn
+        .prepare(
+            "SELECT categories.kind, sum(amount) FROM counted_transactions
+             JOIN categories ON categories.id = counted_transactions.category_id
+             GROUP BY categories.kind",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    (by_category, by_kind)
+}
+
 /// The identifier of every account of a provider connection, in the order made.
 pub(crate) fn provider_accounts(path: &Path) -> Vec<super::AccountId> {
     let conn = Connection::open(path).unwrap();

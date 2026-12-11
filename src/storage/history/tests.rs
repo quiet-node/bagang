@@ -1,7 +1,7 @@
 use super::{ActorKind, HistoryFilter};
 use crate::storage::{
-    AccountId, Actor, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, EntryId, KeyId,
-    KeyKind, Mode, NewBatch, Opened, Operation, Record, open,
+    AccountId, Actor, CategoryChange, CategoryKind, CategoryRequestId, DATABASE_FILE, Database,
+    EntryId, KeyId, KeyKind, Mode, NewBatch, Opened, Operation, Record, open,
 };
 use serde_json::json;
 
@@ -53,7 +53,13 @@ fn request_at(database: &Database, key: KeyId, name: &'static str, at: i64) -> C
         .write(
             batch_at(Actor::Agent(key), Operation::EditCategories, at),
             Mode::Save,
-            move |journal| journal.request_category(key, name, CategoryKind::Spending),
+            move |journal| {
+                let change = CategoryChange::Create {
+                    name: name.to_owned(),
+                    kind: CategoryKind::Spending,
+                };
+                journal.request_category(key, &change)
+            },
         )
         .blocking_recv()
         .unwrap()

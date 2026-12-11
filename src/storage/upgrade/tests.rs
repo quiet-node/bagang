@@ -785,3 +785,133 @@ fn step_13_keeps_the_counted_set_and_reads_the_pending_line_from_the_same_predic
         Vec::<i64>::new()
     );
 }
+
+/// Every category request's row, in the order made: its identifier, change, categories, name, kind, state, and the batch that applied it.
+type RequestRow = (
+    i64,
+    String,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<i64>,
+);
+
+fn request_rows(conn: &Connection) -> Vec<RequestRow> {
+    conn.prepare(
+        "SELECT id, change, category_id, into_category_id, name, kind, state, applied_batch_id
+         FROM category_requests ORDER BY id",
+    )
+    .unwrap()
+    .query_map([], |row| {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+        ))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+/// Step 14 lets a category request rename or merge a category or change its kind (ADR-0023 decision 11). The table is rebuilt, because its checks cannot be widened in place: every request keeps its identifier and facts, the journal still names it, and a request still keeps its facts and is never deleted.
+#[test]
+fn step_14_holds_rename_merge_and_change_of_kind_requests_and_keeps_every_request() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(14)).unwrap();
+    let prior = user_version(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'create_key');
+         INSERT INTO keys (id, name, kind, hash, created_batch_id) VALUES (1, 'agent', 'full', zeroblob(32), 1);
+         INSERT INTO batches (id, created_at, actor, agent_key_id, operation) VALUES (2, 2, 'agent', 1, 'edit_categories');
+         INSERT INTO category_requests (id, change, name, kind, key_id, state, created_batch_id) VALUES (4, 'create', 'Coffee', 'spending', 1, 'waiting', 2);
+         INSERT INTO journal_entries (batch_id, category_request_id, new_value) VALUES (2, 4, '{}');
+         INSERT INTO batches (id, created_at, actor, agent_key_id, operation) VALUES (3, 3, 'agent', 1, 'edit_categories');
+         INSERT INTO category_requests (id, change, name, kind, key_id, state, created_batch_id) VALUES (7, 'create', 'Rent', 'spending', 1, 'waiting', 3);
+         INSERT INTO batches (id, created_at, actor, operation) VALUES (4, 4, 'owner', 'approve_category_request');
+         UPDATE category_requests SET state = 'approved', answered_by = 'owner_command', applied_batch_id = 4 WHERE id = 7;
+         INSERT INTO journal_entries (batch_id, category_request_id, field, old_value, new_value) VALUES (4, 7, 'state', '\"waiting\"', '\"approved\"');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: prior,
+            to: SCHEMA_VERSION
+        }
+    );
+    assert_eq!(
+        request_rows(&conn),
+        [
+            (
+                4,
+                "create".to_owned(),
+                None,
+                None,
+                Some("Coffee".to_owned()),
+                Some("spending".to_owned()),
+                "waiting".to_owned(),
+                None
+            ),
+            (
+                7,
+                "create".to_owned(),
+                None,
+                None,
+                Some("Rent".to_owned()),
+                Some("spending".to_owned()),
+                "approved".to_owned(),
+                Some(4)
+            ),
+        ]
+    );
+    let named: Vec<i64> = conn
+        .prepare("SELECT category_request_id FROM journal_entries WHERE category_request_id IS NOT NULL ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(named, [4, 7]);
+
+    conn.execute_batch(
+        "INSERT INTO category_requests (change, category_id, name, key_id, state, created_batch_id) VALUES ('rename', 1, 'Food', 1, 'waiting', 2);
+         INSERT INTO category_requests (change, category_id, into_category_id, key_id, state, created_batch_id) VALUES ('merge', 2, 1, 1, 'waiting', 2);
+         INSERT INTO category_requests (change, category_id, kind, key_id, state, created_batch_id) VALUES ('change_kind', 16, 'transfer', 1, 'waiting', 2);",
+    )
+    .unwrap();
+    for refused in [
+        "INSERT INTO category_requests (change, name, key_id, state, created_batch_id) VALUES ('create', 'Tea', 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, name, kind, key_id, state, created_batch_id) VALUES ('create', 1, 'Tea', 'spending', 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, name, key_id, state, created_batch_id) VALUES ('rename', 'Food', 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, key_id, state, created_batch_id) VALUES ('rename', 1, 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, name, kind, key_id, state, created_batch_id) VALUES ('rename', 1, 'Food', 'income', 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, key_id, state, created_batch_id) VALUES ('merge', 2, 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, into_category_id, key_id, state, created_batch_id) VALUES ('merge', 2, 2, 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, into_category_id, name, key_id, state, created_batch_id) VALUES ('merge', 2, 1, 'Food', 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, key_id, state, created_batch_id) VALUES ('change_kind', 16, 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, kind, key_id, state, created_batch_id) VALUES ('change_kind', 16, 'savings', 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, into_category_id, kind, key_id, state, created_batch_id) VALUES ('change_kind', 16, 1, 'transfer', 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, name, key_id, state, created_batch_id) VALUES ('delete', 1, 'Food', 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, name, key_id, state, created_batch_id) VALUES ('rename', 999, 'Food', 1, 'waiting', 2)",
+        "INSERT INTO category_requests (change, category_id, into_category_id, key_id, state, created_batch_id) VALUES ('merge', 2, 999, 1, 'waiting', 2)",
+        "UPDATE category_requests SET category_id = 3 WHERE change = 'rename'",
+        "UPDATE category_requests SET into_category_id = 3 WHERE change = 'merge'",
+        "UPDATE category_requests SET name = 'Tea' WHERE id = 4",
+        "UPDATE category_requests SET state = 'declined', answered_by = 'owner_command' WHERE id = 7",
+        "DELETE FROM category_requests WHERE id = 4",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
+    }
+    conn.execute_batch(
+        "UPDATE category_requests SET state = 'declined', answered_by = 'owner_command' WHERE change = 'merge'",
+    )
+    .unwrap();
+}
