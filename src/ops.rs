@@ -31,11 +31,11 @@ pub(crate) use bank::{
     Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in, connect_bank,
     remove_connection, repair_connection, settle, sign_in,
 };
-pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
+pub(crate) use categories::{Change, EditCategoriesRequest, HeldRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
 pub(crate) use category_requests::{
-    AnswerCategoryRequest, ListCategoryRequests, approve_category_request,
-    decline_category_request, list_category_requests,
+    AnswerCategoryRequest, DialogAnswer, ListCategoryRequests, answer_in_client,
+    approve_category_request, ask_in_client, decline_category_request, list_category_requests,
 };
 #[cfg(test)]
 pub(crate) use classify::Classification;

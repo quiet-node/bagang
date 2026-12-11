@@ -288,6 +288,25 @@ pub(crate) fn stop_failing_sign_in_answers(path: &Path) {
         .unwrap();
 }
 
+/// Makes every later answer to a category request fail, as a write that fails would.
+pub(crate) fn fail_category_request_answers(path: &Path) {
+    Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER test_fail_request_answer BEFORE UPDATE OF state ON category_requests
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+}
+
+/// Removes the failure [`fail_category_request_answers`] made.
+pub(crate) fn stop_failing_category_request_answers(path: &Path) {
+    Connection::open(path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER test_fail_request_answer")
+        .unwrap();
+}
+
 /// Adds a spending category and returns its identifier.
 pub(crate) fn add_spending_category(path: &Path, name: &str) -> i64 {
     add_category(path, name, "spending");

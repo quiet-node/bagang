@@ -835,6 +835,8 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("list_category_requests", [false, false, false, true]),
     ("approve_category_request", [false, false, false, true]),
     ("decline_category_request", [false, false, false, true]),
+    ("ask_in_client", [false, false, true, false]),
+    ("answer_in_client", [false, false, true, false]),
     ("correct", [false, false, true, false]),
     ("owner_undo", [false, false, false, true]),
     ("mark_duplicate", [false, false, false, true]),
@@ -1341,6 +1343,38 @@ async fn run(
                 super::decline_category_request(database, caller, request, now)
                     .await
                     .map(drop)
+            }
+        }
+        "ask_in_client" | "answer_in_client" => {
+            // Key 1, a full key, asks; only that key is asked in its client's dialog and passes on the answer.
+            let full = Caller::Agent(Agent {
+                id: KeyId(1),
+                name: "agent".to_owned(),
+                kind: KeyKind::Full,
+            });
+            let request = EditCategoriesRequest {
+                change: Change::Create,
+                category: None,
+                into: None,
+                name: Some(format!("{} {}", &name[..7], caller_name(&caller))),
+                kind: Some(CategoryKind::Spending),
+                preview: false,
+            };
+            let held = edit_categories(database, full, request, now).await.unwrap();
+            if name == "ask_in_client" {
+                super::ask_in_client(database, caller, held.id, now)
+                    .await
+                    .map(drop)
+            } else {
+                super::answer_in_client(
+                    database,
+                    caller,
+                    held.id,
+                    Some(super::DialogAnswer::Accept),
+                    now,
+                )
+                .await
+                .map(drop)
             }
         }
         "correct" => {

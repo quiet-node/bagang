@@ -6,9 +6,9 @@ use crate::storage::testing::{
 };
 use crate::storage::undo::Undone;
 use crate::storage::{
-    AccountId, Actor, BatchId, CategoryChange, CategoryId, CategoryKind, DATABASE_FILE, Database,
-    Format, ImportId, ImportedRow, KeyId, KeyKind, Mode, NewBatch, Opened, Operation, Record,
-    StorageError, TransactionId, open,
+    AccountId, Actor, AnsweredBy, BatchId, CategoryChange, CategoryId, CategoryKind, DATABASE_FILE,
+    Database, Format, ImportId, ImportedRow, KeyId, KeyKind, Mode, NewBatch, Opened, Operation,
+    Record, StorageError, TransactionId, open,
 };
 use proptest::prelude::*;
 use rusqlite::{Connection, params};
@@ -610,6 +610,16 @@ impl Setup {
 
     /// Holds `change` from `key`, and approves it by owner command, returning the batch that applied it.
     fn approved(&self, key: KeyId, change: CategoryChange) -> Result<BatchId, StorageError> {
+        self.approved_by(key, change, AnsweredBy::OwnerCommand)
+    }
+
+    /// Holds `change` from `key`, and approves it by the path `by`, returning the batch that applied it.
+    fn approved_by(
+        &self,
+        key: KeyId,
+        change: CategoryChange,
+        by: AnsweredBy,
+    ) -> Result<BatchId, StorageError> {
         let (_, id) = self.write(
             Actor::Agent(key),
             Operation::EditCategories,
@@ -618,7 +628,7 @@ impl Setup {
         self.write(
             Actor::Owner,
             Operation::ApproveCategoryRequest,
-            move |journal| journal.approve_category_request(id),
+            move |journal| journal.approve_category_request(id, by),
         )
         .map(|(batch, _)| batch.unwrap())
     }
@@ -802,7 +812,7 @@ fn the_batch_that_declined_a_request_is_refused() {
         .write(
             Actor::Owner,
             Operation::DeclineCategoryRequest,
-            move |journal| journal.decline_category_request(id),
+            move |journal| journal.decline_category_request(id, AnsweredBy::OwnerCommand),
         )
         .unwrap();
     let declined = declined.unwrap();
@@ -883,11 +893,12 @@ fn approved_change() -> impl Strategy<Value = CategoryChange> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// ADR-0026 decision 2: an approved rename, merge, or change of kind applied and then undone by the owner leaves the categories, the rules, each transaction's category and what set it, and every counted total as they were.
+    /// ADR-0026 decision 2: an approved rename, merge, or change of kind, approved by owner command or through the client's dialog, applied and then undone by the owner leaves the categories, the rules, each transaction's category and what set it, and every counted total as they were.
     #[test]
     fn an_approved_category_change_applied_and_undone_leaves_the_ledger_as_it_was(
         earlier in prop::collection::vec(approved_change(), 0..4),
         tested in approved_change(),
+        through_the_client in any::<bool>(),
     ) {
         let setup = setup(0);
         let key = setup.key();
@@ -906,7 +917,8 @@ proptest! {
             let _ = setup.approved(key, change);
         }
         let before = ledger(&setup.path);
-        if let Ok(batch) = setup.approved(key, tested) {
+        let by = if through_the_client { AnsweredBy::Client } else { AnsweredBy::OwnerCommand };
+        if let Ok(batch) = setup.approved_by(key, tested, by) {
             prop_assert_ne!(&ledger(&setup.path), &before);
             let (_, undone) = setup.undo(batch).unwrap();
             prop_assert!(undone.left.is_empty(), "{:?}", undone.left);
