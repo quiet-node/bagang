@@ -102,6 +102,7 @@ fn the_http_port_offers_no_owner_command() {
         "list_keys",
         "remove_key",
         "backup",
+        "check_restore",
         "restore",
         "list_accounts",
         "create_account",

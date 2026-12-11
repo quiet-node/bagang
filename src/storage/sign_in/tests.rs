@@ -710,17 +710,56 @@ fn a_repair_of_a_connection_removed_meanwhile_writes_no_batch() {
     let setup = setup();
     let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
     let id = setup.repairing(connection);
-    setup
-        .database
-        .remove_gone_connection(connection, at(2))
-        .blocking_recv()
+    // Every removal path ends a waiting repair, so only a database brought back in this state, as by a restore, holds a waiting repair of a removed connection.
+    Connection::open(&setup.path)
         .unwrap()
+        .execute(
+            "UPDATE provider_connections SET removed_at = ?1 WHERE id = ?2",
+            rusqlite::params![at(2).as_millisecond(), connection.0],
+        )
         .unwrap();
     let before = batches(&setup.path).len();
     assert_eq!(setup.finish_repair(id), RepairEnd::ConnectionRemoved);
     assert_eq!(batches(&setup.path).len(), before);
     assert_eq!(repair_times(&setup.path, connection), (None, None));
     assert_eq!(setup.read(id).unwrap().state, SignInState::Waiting);
+}
+
+#[test]
+fn a_repair_of_a_removed_or_unknown_connection_does_not_start() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    setup
+        .database
+        .remove_gone_connection(connection, at(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let start = |connection| {
+        setup
+            .database
+            .start_sign_in(NewSignIn {
+                kind: SignInKind::Repair(connection),
+                ..new_connect()
+            })
+            .blocking_recv()
+            .unwrap()
+    };
+    assert!(matches!(
+        start(connection),
+        Err(StorageError::ConnectionRemoved)
+    ));
+    assert!(matches!(
+        start(ConnectionId(99)),
+        Err(StorageError::ConnectionNotFound)
+    ));
+    let sessions: i64 = Connection::open(&setup.path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM sign_in_sessions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(sessions, 0);
 }
 
 #[test]

@@ -55,9 +55,77 @@ pub(crate) async fn backup(settings: &Settings) -> anyhow::Result<ExitCode> {
 }
 
 /// Runs `bagang restore`, an owner command, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
+///
+/// Before the restore runs, the server checks the backup, and the command prints on standard error every provider connection made after the backup, which the restore loses with its Trial slot (ADR-0017 decision 15). A refused check is printed as the answer, and no restore runs.
 pub(crate) async fn restore(settings: &Settings, file: &Path) -> anyhow::Result<ExitCode> {
-    let file = std::path::absolute(file)?;
-    owner_command(settings, "restore", &RestoreRequest { file }).await
+    let request = RestoreRequest {
+        file: std::path::absolute(file)?,
+    };
+    let Some(checked) = ask_owner(settings, "check_restore", &request).await? else {
+        return Ok(ExitCode::from(UNREACHABLE));
+    };
+    if !checked.ok {
+        return Ok(checked.print());
+    }
+    if let Some(notice) = lost_notice(&checked.body["data"])? {
+        eprintln!("{notice}");
+    }
+    owner_command(settings, "restore", &request).await
+}
+
+/// The fields of `check_restore`'s answer the command reads.
+#[derive(serde::Deserialize)]
+struct Checked {
+    lost_connections: Vec<Lost>,
+    notice: String,
+}
+
+/// A provider connection the restore loses, as the command reads it.
+#[derive(serde::Deserialize)]
+struct Lost {
+    id: i64,
+    accounts: Vec<LostAccount>,
+}
+
+#[derive(serde::Deserialize)]
+struct LostAccount {
+    id: AccountId,
+    name: String,
+    institution: Option<String>,
+    last_four: Option<String>,
+}
+
+/// What the command says before a restore that loses provider connections: each one with its accounts, then the server's notice. `None` when the restore loses none.
+fn lost_notice(data: &serde_json::Value) -> anyhow::Result<Option<String>> {
+    let checked: Checked = serde_json::from_value(data.clone())?;
+    if checked.lost_connections.is_empty() {
+        return Ok(None);
+    }
+    let mut notice = String::from("This restore loses these provider connections:\n");
+    for lost in &checked.lost_connections {
+        let accounts: Vec<String> = lost
+            .accounts
+            .iter()
+            .map(|account| {
+                let mut named = format!("account {}, {}", account.id.0, shown(&account.name));
+                if let Some(last_four) = &account.last_four {
+                    named.push_str(&format!(" ending in {}", shown(last_four)));
+                }
+                if let Some(institution) = &account.institution {
+                    named.push_str(&format!(" at {}", shown(institution)));
+                }
+                named
+            })
+            .collect();
+        let accounts = if accounts.is_empty() {
+            "no account".to_owned()
+        } else {
+            accounts.join("; ")
+        };
+        notice.push_str(&format!("connection {}: {accounts}\n", lost.id));
+    }
+    notice.push_str(&shown(&checked.notice));
+    Ok(Some(notice))
 }
 
 /// Runs `bagang key create`, `list`, or `remove`, owner commands, as [`status`] does.

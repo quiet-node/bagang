@@ -47,7 +47,7 @@ pub(crate) use keys::{
     remove_key,
 };
 pub(crate) use plaid_keys::{SetPlaidKeysRequest, set_plaid_keys};
-pub(crate) use restore::{RestoreRequest, restore};
+pub(crate) use restore::{RestoreRequest, check_restore, restore};
 pub(crate) use sync_status::{SyncStatusRequest, accounts_and_sync_status};
 pub(crate) use undo::{UndoRequest, undo};
 pub(crate) use work_queue::{WorkQueueRequest, work_queue};
@@ -270,6 +270,16 @@ pub(crate) enum OpError {
         "the backup is at schema version {found}, newer than version {known}, the newest this engine knows"
     )]
     BackupNewer { found: u32, known: u32 },
+    /// Plaid keys are stored, and the backup named for a restore holds bank connections made in another Plaid environment (ADR-0017 decision 15).
+    #[error(
+        "the backup holds bank connections made in Plaid's {} environment, and the stored Plaid keys belong to the {} environment",
+        backup.as_str(),
+        keys.as_str()
+    )]
+    BackupEnvironmentMismatch {
+        backup: Environment,
+        keys: Environment,
+    },
     /// The database is newer than this engine knows, so only status and restore run (ADR-0017 decision 10).
     #[error(
         "the database is at schema version {found}, newer than version {known}, the newest this engine knows; only status and restore run"
@@ -453,6 +463,7 @@ impl OpError {
             Self::BackupsUnreachable { .. } => "backups_unreachable",
             Self::BackupInvalid { .. } => "backup_invalid",
             Self::BackupNewer { .. } => "backup_newer",
+            Self::BackupEnvironmentMismatch { .. } => "backup_environment_mismatch",
             Self::DatabaseNewer { .. } => "database_newer",
             Self::CategoryNameInvalid => "category_name_invalid",
             Self::CategoryNameTaken => "category_name_taken",
@@ -533,6 +544,9 @@ impl OpError {
                 "name a backup file the engine made, by its full path: one in the backups folder"
             }
             Self::BackupNewer { .. } => "install the engine that made the backup to restore it",
+            Self::BackupEnvironmentMismatch { .. } => {
+                "one data folder holds one environment: restore this backup into a data folder of its own, named by BAGANG_DATA_DIR, with keys of its environment"
+            }
             Self::DatabaseNewer { .. } => {
                 "install the newer engine, or restore the backup made before the upgrade: bagang restore <file>"
             }
@@ -663,6 +677,7 @@ impl From<StorageError> for OpError {
             StorageError::AccountConnected => Self::AccountConnected,
             StorageError::SignInAnswersInvalid => Self::SignInAnswersInvalid,
             StorageError::ConnectionNotFound => Self::ConnectionNotFound,
+            StorageError::ConnectionRemoved => Self::ConnectionRemoved,
             StorageError::BatchNotFound(batch) => Self::BatchNotFound { batch },
             StorageError::BatchNotUndoable { batch, reason } => {
                 Self::BatchNotUndoable { batch, reason }
@@ -689,6 +704,9 @@ impl From<RestoreError> for OpError {
             RestoreError::Newer { found, known } => Self::BackupNewer { found, known },
             RestoreError::Backup(error) => error.into(),
             RestoreError::SignInWaiting { id } => Self::SignInWaiting { id },
+            RestoreError::EnvironmentMismatch { backup, keys } => {
+                Self::BackupEnvironmentMismatch { backup, keys }
+            }
             RestoreError::Storage(error) => error.into(),
         }
     }

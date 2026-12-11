@@ -337,6 +337,7 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::CategoryRequestWaiting { .. }
         | OpError::CategoryRequestNotWaiting { .. }
         | OpError::BackupNewer { .. }
+        | OpError::BackupEnvironmentMismatch { .. }
         | OpError::AccountConnected => StatusCode::CONFLICT,
         OpError::CategoryNameInvalid
         | OpError::BackupInvalid { .. }

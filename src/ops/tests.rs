@@ -5,9 +5,9 @@ use super::{
     EditCategoriesRequest, ExcludeImportRequest, HistoryRequest, ImportCsvRequest,
     ImportOfxRequest, ListAccountsRequest, ListKeysRequest, NewerReport, OpError, RemoveKeyRequest,
     RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, WorkQueueRequest, backup,
-    categories_and_rules, classify, close_account, create_account, create_key, edit_categories,
-    exclude_import, history, import_csv, import_ofx, list_accounts, list_keys, remove_key, restore,
-    status, work_queue,
+    categories_and_rules, check_restore, classify, close_account, create_account, create_key,
+    edit_categories, exclude_import, history, import_csv, import_ofx, list_accounts, list_keys,
+    remove_key, restore, status, work_queue,
 };
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
 use super::{UndoRequest, undo};
@@ -54,6 +54,10 @@ fn every_error() -> Vec<OpError> {
             reason: "it is not a database",
         },
         OpError::BackupNewer { found: 2, known: 1 },
+        OpError::BackupEnvironmentMismatch {
+            backup: Environment::Sandbox,
+            keys: Environment::Production,
+        },
         OpError::DatabaseNewer { found: 2, known: 1 },
         OpError::CategoryNameInvalid,
         OpError::CategoryNameTaken,
@@ -155,6 +159,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::BackupsUnreachable { .. }
             | OpError::BackupInvalid { .. }
             | OpError::BackupNewer { .. }
+            | OpError::BackupEnvironmentMismatch { .. }
             | OpError::DatabaseNewer { .. } => {}
             OpError::CategoryNameInvalid
             | OpError::CategoryNameTaken
@@ -210,6 +215,7 @@ fn codes_are_stable() {
             "account_name_invalid",
             "account_not_found",
             "already_undone",
+            "backup_environment_mismatch",
             "backup_invalid",
             "backup_newer",
             "backups_unreachable",
@@ -560,6 +566,7 @@ async fn the_restore_command_names_the_backup_it_made_and_lists_every_active_key
         &database,
         Caller::Owner,
         RestoreRequest { file: made.file },
+        dir.path(),
         &backups,
         later,
     )
@@ -588,6 +595,7 @@ async fn a_restore_of_a_file_that_is_not_a_backup_is_refused_with_its_code() {
         &database,
         Caller::Owner,
         RestoreRequest { file: notes },
+        dir.path(),
         &backups,
         now(),
     )
@@ -672,6 +680,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("list_keys", [false, false, false, true]),
     ("remove_key", [false, false, false, true]),
     ("backup", [false, false, false, true]),
+    ("check_restore", [false, false, false, true]),
     ("restore", [false, false, false, true]),
     ("edit_categories", [false, false, true, false]),
     ("history", [true, false, true, false]),
@@ -749,6 +758,11 @@ fn operation_of(row: &str) -> &str {
     row.split_once(':').map_or(row, |(operation, _)| operation)
 }
 
+/// The data folder of the table's database: the folder that holds `backups`.
+fn data_dir(backups: &std::path::Path) -> &std::path::Path {
+    backups.parent().unwrap()
+}
+
 /// Runs the operation named `name` as `caller` with a valid request.
 async fn run(
     name: &str,
@@ -793,8 +807,22 @@ async fn run(
                 database,
                 caller,
                 RestoreRequest { file: made.file },
+                data_dir(backups),
                 backups,
                 now,
+            )
+            .await
+            .map(drop)
+        }
+        "check_restore" => {
+            let made = backup(database, Caller::Owner, BackupRequest {}, backups, now)
+                .await
+                .unwrap();
+            check_restore(
+                database,
+                caller,
+                RestoreRequest { file: made.file },
+                data_dir(backups),
             )
             .await
             .map(drop)

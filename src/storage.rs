@@ -40,7 +40,7 @@ pub(crate) use jobs::JobRecord;
 pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
 pub(crate) use keys::{Key, KeyId, KeyKind};
-pub(crate) use restore::RestoreError;
+pub(crate) use restore::{LostConnection, RestoreError};
 #[cfg(test)]
 pub(crate) use rules::SetBy;
 pub(crate) use rules::{Classified, Explanation, QueueItem, Rule, RuleId};
@@ -144,6 +144,9 @@ pub(crate) enum StorageError {
     /// No provider connection has this identifier.
     #[error("no bank connection has this identifier")]
     ConnectionNotFound,
+    /// The provider connection was removed (ADR-0013 decision 13).
+    #[error("the bank connection was removed")]
+    ConnectionRemoved,
 }
 
 impl From<rusqlite::Error> for StorageError {

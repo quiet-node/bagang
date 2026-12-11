@@ -1,13 +1,16 @@
 //! Syncs on the hand-written responses in `tests/fixtures/plaid/sync/`, through a local stand-in for Plaid: a first sync, a pending transaction that posts, a correction, a removal, a failure partway, and a connection the provider no longer knows (#32).
 
 use super::{Outcome, poll, sync};
+use crate::ops::{Agent, Caller, SyncStatusRequest, accounts_and_sync_status};
 use crate::plaid::tests::{Fake, Reply, fixture, serve};
 use crate::plaid::{History, Skipped};
 use crate::storage::testing::{
     account_closed, add_account, add_connection, add_spending_category, batches, classify,
     connection, entries, links, repair_times, transactions,
 };
-use crate::storage::{AccountId, ConnectionId, DATABASE_FILE, Database, Opened, open};
+use crate::storage::{
+    AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, Opened, open,
+};
 use jiff::Timestamp;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -274,6 +277,45 @@ async fn a_connection_the_provider_no_longer_knows_is_marked_removed_and_named_i
 }
 
 #[tokio::test]
+async fn an_update_fetched_before_the_owner_removed_the_connection_saves_nothing_and_is_no_failure()
+{
+    let setup = setup();
+    let fake = serve(vec![page("first_loading.json")]).await;
+    let polled = setup
+        .database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap()
+        .remove(0);
+    assert!(
+        setup
+            .database
+            .remove_connection(setup.connection, at(0))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let before = batches(setup.path()).len();
+    let report = sync(&setup.database, &fake.client(), polled, at(1)).await;
+    assert_eq!(report.outcome, Outcome::RemovedMeanwhile);
+    assert!(!report.failed());
+    assert_eq!(
+        report.summary(),
+        format!(
+            "bank connection {} was removed while its update was fetched; nothing was saved",
+            setup.connection.0
+        )
+    );
+    assert!(transactions(setup.path()).is_empty());
+    assert_eq!(batches(setup.path()).len(), before);
+    let stored = connection(setup.path(), setup.connection);
+    assert_eq!(stored.cursor, "");
+    assert_eq!(stored.last_ok_at, None);
+    assert_eq!(stored.last_error, None);
+}
+
+#[tokio::test]
 async fn a_poll_syncs_every_connection_and_one_failure_never_stops_the_others() {
     let setup = setup();
     let second = add_connection(setup.path(), "item-2", "sentinel-second-token");
@@ -423,4 +465,30 @@ async fn a_login_the_bank_requires_again_marks_the_connection_for_repair_until_a
     assert_eq!(batches(setup.path()).len(), 1, "no batch is written");
     setup.sync(vec![page("first_loading.json")], 3).await;
     assert_eq!(repair_times(setup.path(), setup.connection), (None, None));
+}
+
+#[tokio::test]
+async fn a_connection_that_needs_repair_is_shown_in_accounts_and_sync_status_until_an_update_succeeds()
+ {
+    let setup = setup();
+    let needs_repair = async || {
+        let caller = Caller::Agent(Agent {
+            id: KeyId(1),
+            name: "agent".to_owned(),
+            kind: KeyKind::ReadOnly,
+        });
+        let status =
+            accounts_and_sync_status(&setup.database, caller, SyncStatusRequest::default())
+                .await
+                .unwrap();
+        let answer = serde_json::to_value(&status).unwrap();
+        assert_eq!(answer["accounts"][0]["id"], setup.account.0);
+        answer["accounts"][0]["connection"]["needs_repair"].clone()
+    };
+    assert_eq!(needs_repair().await, false);
+    let login_required = Reply::status(400, fixture("error_item_login_required.json"));
+    setup.sync(vec![login_required], 1).await;
+    assert_eq!(needs_repair().await, true);
+    setup.sync(vec![page("first_loading.json")], 2).await;
+    assert_eq!(needs_repair().await, false);
 }

@@ -167,15 +167,16 @@ fn a_foreign_key_violation_cancels_the_upgrade() {
 #[test]
 fn a_newer_database_is_found_inside_the_transaction_and_left_as_it_was() {
     let (_dir, mut conn) = database();
-    conn.pragma_update(None, "user_version", 9).unwrap();
+    let newer = SCHEMA_VERSION + 1;
+    conn.pragma_update(None, "user_version", newer).unwrap();
     assert_eq!(
         run(&mut conn, STEPS).unwrap(),
         Outcome::Newer(NewerDatabase {
-            found: 9,
+            found: newer,
             known: SCHEMA_VERSION
         })
     );
-    assert_eq!(user_version(&conn).unwrap(), 9);
+    assert_eq!(user_version(&conn).unwrap(), newer);
     assert!(!table_exists(&conn, "keys"));
     assert_eq!(foreign_keys(&conn), 1);
 }
@@ -374,12 +375,132 @@ fn step_5_adds_file_imports_and_a_provider_s_transaction_stays_counted() {
     .unwrap();
 }
 
-/// Step 8 lets the journal name a category, so an approved category request journals the category it creates. Entries written before it are kept, and an entry still names exactly one record.
 #[test]
-fn step_8_lets_the_journal_name_a_category_and_keeps_every_entry() {
+fn step_8_indexes_transactions_for_matching_across_sources_and_keeps_every_row() {
     let before: Vec<Step> = STEPS
         .iter()
         .filter(|step| step.version < 8)
+        .map(|step| Step {
+            version: step.version,
+            sql: step.sql,
+        })
+        .collect();
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (name) VALUES ('Checking');
+         INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (1, 500, '2026-12-01', 'A', 'posted');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: 7,
+            to: SCHEMA_VERSION
+        }
+    );
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_index_info('transactions_by_match') ORDER BY seqno")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(columns, ["account_id", "posted_date", "amount"]);
+    let kept: i64 = conn
+        .query_row("SELECT count(*) FROM transactions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(kept, 1);
+}
+
+fn before_step(version: u32) -> Vec<Step> {
+    STEPS
+        .iter()
+        .filter(|step| step.version < version)
+        .map(|step| Step {
+            version: step.version,
+            sql: step.sql,
+        })
+        .collect()
+}
+
+/// Step 9 writes each rule's matching form as the engine now folds it: a capital sharp S folds to "ss", as its lower-case spelling already did (issue #133).
+#[test]
+fn step_9_refolds_the_matching_form_of_rules_that_hold_a_capital_sharp_s() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(9)).unwrap();
+    let prior = user_version(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'classify');
+         INSERT INTO batches (id, created_at, actor, operation) VALUES (2, 2, 'owner', 'undo');
+         INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES ('STRA\u{1e9e}E', 'stra\u{df}e', 1, 1);
+         INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES ('Cafe  Roma', 'cafe roma', 1, 1);
+         INSERT INTO rules (text, folded_text, category_id, created_batch_id, undone_by_batch_id) VALUES ('B\u{c4}\u{1e9e}', 'b\u{e4}\u{df}', 1, 1, 2);",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: prior,
+            to: SCHEMA_VERSION
+        }
+    );
+    let mut statement = conn
+        .prepare("SELECT text, folded_text FROM rules ORDER BY id")
+        .unwrap();
+    let rows: Vec<(String, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let folded: Vec<&str> = rows.iter().map(|(_, folded)| folded.as_str()).collect();
+    assert_eq!(folded, ["strasse", "cafe roma", "b\u{e4}ss"]);
+    for (text, folded) in &rows {
+        assert_eq!(
+            crate::bank_text::RuleText::stored(text.clone()).folded(),
+            folded
+        );
+    }
+    assert!(
+        conn.execute_batch("UPDATE rules SET folded_text = 'other' WHERE id = 2")
+            .is_err()
+    );
+    assert!(
+        conn.execute_batch(
+            "INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES ('STRASSE', 'strasse', 1, 1)"
+        )
+        .is_err()
+    );
+}
+
+/// Two rules in force whose matching forms become equal stop the upgrade, and the database stays as it was.
+#[test]
+fn step_9_cancels_the_upgrade_when_two_rules_in_force_would_share_a_matching_form() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(9)).unwrap();
+    let prior = user_version(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'classify');
+         INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES ('STRA\u{1e9e}E', 'stra\u{df}e', 1, 1);
+         INSERT INTO rules (text, folded_text, category_id, created_batch_id) VALUES ('strasse', 'strasse', 1, 1);",
+    )
+    .unwrap();
+    assert!(run(&mut conn, STEPS).is_err());
+    assert_eq!(user_version(&conn).unwrap(), prior);
+    let folded: String = conn
+        .query_row("SELECT folded_text FROM rules WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(folded, "stra\u{df}e");
+}
+
+/// Step 10 lets the journal name a category, so an approved category request journals the category it creates. Entries written before it are kept, and an entry still names exactly one record.
+#[test]
+fn step_10_lets_the_journal_name_a_category_and_keeps_every_entry() {
+    let before: Vec<Step> = STEPS
+        .iter()
+        .filter(|step| step.version < 10)
         .map(|step| Step {
             version: step.version,
             sql: step.sql,
@@ -396,7 +517,7 @@ fn step_8_lets_the_journal_name_a_category_and_keeps_every_entry() {
     assert_eq!(
         run(&mut conn, STEPS).unwrap(),
         Outcome::Upgraded {
-            from: 7,
+            from: 9,
             to: SCHEMA_VERSION
         }
     );
