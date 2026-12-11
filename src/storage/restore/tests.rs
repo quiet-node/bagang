@@ -1039,3 +1039,44 @@ async fn a_restore_that_loses_no_connection_needs_no_acceptance_and_ignores_one_
         .await
         .unwrap();
 }
+
+/// Removes the connection `connection` at the owner's command, as `bagang bank remove` does once Plaid removed its item.
+async fn remove_connection(database: &Database, connection: ConnectionId, minute: i64) {
+    assert!(
+        database
+            .remove_connection(connection, at(minute))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_connection_already_removed_is_not_lost_and_its_restore_needs_no_acceptance() {
+    let setup = Setup::new().await;
+    let (a, _) = connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    remove_connection(&setup.database, a, 3).await;
+    assert_eq!(
+        setup.lost_connections(&setup.backup, None).await.unwrap(),
+        []
+    );
+    setup.restore(&setup.backup).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_connection_not_removed_is_lost_and_must_be_accepted() {
+    let setup = Setup::new().await;
+    let (a, _) = connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    let (b, b_account) = connect(&setup.database, "item-b", Environment::Sandbox, "Savings").await;
+    remove_connection(&setup.database, a, 3).await;
+    assert_eq!(
+        setup.lost_connections(&setup.backup, None).await.unwrap(),
+        [lost(b, b_account, "Savings")]
+    );
+    let error = setup.restore(&setup.backup).await.unwrap_err();
+    assert!(
+        matches!(&error, RestoreError::LosesConnections { connections } if *connections == [b]),
+        "{error}"
+    );
+    setup.restore_accepting(&setup.backup, &[b]).await.unwrap();
+}

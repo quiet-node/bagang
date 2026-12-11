@@ -68,7 +68,7 @@ pub(crate) fn named_connections(connections: &[ConnectionId]) -> String {
     }
 }
 
-/// A provider connection the database holds and a backup lacks: it was made after the backup, and a restore of the backup loses it with its Trial slot (ADR-0017 decision 15). It is named by its identifier and its accounts, never by its token or the provider's identifier.
+/// A provider connection the database holds, not removed, and a backup lacks: it was made after the backup, and a restore of the backup loses it with its Trial slot (ADR-0017 decision 15). It is named by its identifier and its accounts, never by its token or the provider's identifier.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct LostConnection {
     pub(crate) id: ConnectionId,
@@ -300,7 +300,7 @@ fn environments(conn: &Connection) -> Result<Vec<Environment>, StorageError> {
     Reader { conn }.connection_environments()
 }
 
-/// Every provider connection of the database on `current`, removed ones included, whose provider item the database on `backup` lacks, oldest first, each with its accounts. The provider item tells them apart, not the identifier: an identifier can name another connection after an earlier restore.
+/// Every provider connection of the database on `current` not yet removed, whose provider item the database on `backup` lacks, oldest first, each with its accounts. A removed connection's item was already removed at Plaid, or Plaid no longer knows it, so a restore loses nothing live with it. The provider item tells them apart, not the identifier: an identifier can name another connection after an earlier restore.
 fn lost_connections(
     current: &Connection,
     backup: &Connection,
@@ -316,8 +316,9 @@ fn lost_connections(
     } else {
         HashSet::new()
     };
-    let mut statement =
-        current.prepare("SELECT id, provider_item FROM provider_connections ORDER BY id")?;
+    let mut statement = current.prepare(
+        "SELECT id, provider_item FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
+    )?;
     let connections = statement
         .query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))

@@ -392,6 +392,11 @@ impl Served {
         crate::storage::testing::add_connection(&self.database(), "item-b", "sentinel-token-b");
     }
 
+    /// Removes the provider connection made after the backup, as `bagang bank remove` does.
+    fn remove_the_connection(&self) {
+        crate::storage::testing::remove_connection(&self.database(), "item-b");
+    }
+
     /// The database file and its write-ahead file, byte for byte.
     fn bytes(&self) -> (Vec<u8>, Option<Vec<u8>>) {
         let mut wal = self.database().into_os_string();
@@ -560,4 +565,19 @@ async fn a_restore_that_loses_no_connection_asks_nothing_with_or_without_the_yes
         assert_eq!(prompts, "", "{yes}");
     }
     served.stop().await;
+}
+
+#[tokio::test]
+async fn a_restore_whose_only_lost_connection_was_already_removed_asks_nothing_with_or_without_the_yes_flag()
+ {
+    for yes in [false, true] {
+        let served = Served::start().await;
+        served.connect_after_the_backup();
+        served.remove_the_connection();
+        assert_eq!(served.lost().await, 0);
+        let (code, prompts) = served.restore(yes, NOT_TERMINALS[0], &mut Unread).await;
+        assert_eq!(code, std::process::ExitCode::SUCCESS, "{yes}: {prompts}");
+        assert_eq!(prompts, "", "{yes}");
+        served.stop().await;
+    }
 }
