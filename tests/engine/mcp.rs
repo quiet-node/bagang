@@ -305,6 +305,75 @@ fn a_2026_07_28_client_writes_previews_and_reads_back_without_a_session() {
 }
 
 #[test]
+fn the_history_tool_lists_the_changes_of_a_time_range() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let reader = create_key(&folders, "reader", "read-only");
+    let sorter = create_key(&folders, "sorter", "sorter");
+    let mut client = Client2025::connect(&server, &reader);
+    let listed = client.request("tools/list", json!({})).message();
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "history")
+        .unwrap()
+        .clone();
+    for filter in ["agent", "from", "to", "cursor"] {
+        assert!(
+            tool["inputSchema"]["properties"][filter].is_object(),
+            "{filter}: {tool}"
+        );
+    }
+    let description = tool["description"].as_str().unwrap();
+    for named in [
+        "at or after from and before to",
+        "in UTC such as 2026-03-01T00:00:00Z",
+        "at most 3 decimal places of a second",
+        "whose to is not after its from lists nothing",
+    ] {
+        assert!(description.contains(named), "{named}: {description}");
+    }
+
+    let create = json!({"change": "create", "name": "Zebracafe", "kind": "spending"});
+    let (created, is_error) = tool_2026(&server, &full, "edit_categories", create);
+    assert!(!is_error, "{created}");
+    let (all, is_error) = client.call("history", json!({}));
+    assert!(!is_error, "{all}");
+    let newest = all["data"]["entries"][0].clone();
+    let at = newest["at"].as_str().unwrap();
+    let (from, is_error) = client.call("history", json!({"from": at, "agent": "claude"}));
+    assert!(!is_error, "{from}");
+    assert_eq!(from["data"]["total"], 1, "{from}");
+    assert_eq!(from["data"]["entries"][0]["id"], newest["id"]);
+    let (to, is_error) = client.call("history", json!({"to": at, "agent": "claude"}));
+    assert!(!is_error, "{to}");
+    assert_eq!(to["data"]["total"], 0, "{to}");
+    let (inverted, is_error) = tool_2026(
+        &server,
+        &full,
+        "history",
+        json!({"from": at, "to": "2026-01-01T00:00:00Z"}),
+    );
+    assert!(!is_error, "{inverted}");
+    assert_eq!(inverted["data"]["total"], 0, "{inverted}");
+
+    let (bad, is_error) = client.call("history", json!({"to": "ZEBRA-TIME-SENTINEL"}));
+    assert!(is_error);
+    assert_eq!(bad["error"]["code"], "invalid_request", "{bad}");
+    assert!(!bad.to_string().contains("ZEBRA"), "{bad}");
+    let (refused, is_error) = tool_2026(&server, &sorter, "history", json!({"from": at}));
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "not_allowed");
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    assert!(
+        !log.contains("ZEBRA"),
+        "the log holds the refused time: {log}"
+    );
+}
+
+#[test]
 fn a_refused_tool_call_is_an_error_result_and_a_log_line() {
     let (folders, server) = engine();
     let reader = create_key(&folders, "reader", "read-only");

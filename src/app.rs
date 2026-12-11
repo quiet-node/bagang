@@ -95,6 +95,12 @@ pub enum Command {
         /// Only the changes made by the agent with this key name.
         #[arg(long)]
         agent: Option<String>,
+        /// Only the changes made at or after this time, in UTC, such as 2026-03-01T00:00:00Z, with at most 3 decimal places of a second.
+        #[arg(long, value_parser = crate::ops::parse_time)]
+        from: Option<jiff::Timestamp>,
+        /// Only the changes made before this time, in UTC, such as 2026-04-01T00:00:00Z, with at most 3 decimal places of a second.
+        #[arg(long, value_parser = crate::ops::parse_time)]
+        to: Option<jiff::Timestamp>,
         /// Start at this entry identifier, the cursor the previous page gave.
         #[arg(long)]
         cursor: Option<i64>,
@@ -442,10 +448,17 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
                 preview,
             },
         )),
-        Command::History { agent, cursor } => client_runtime()?.block_on(client::history(
+        Command::History {
+            agent,
+            from,
+            to,
+            cursor,
+        } => client_runtime()?.block_on(client::history(
             &settings,
             startup.api_key.as_ref(),
             agent,
+            from,
+            to,
             cursor,
         )),
         Command::Undo {

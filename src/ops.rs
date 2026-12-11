@@ -40,7 +40,7 @@ pub(crate) use classify::Classification;
 pub(crate) use classify::{ClassifyRequest, classify};
 pub(crate) use correct::{CorrectRequest, Correction, correct};
 pub(crate) use find::{FindRequest, find_transactions, parse_day};
-pub(crate) use history::{HistoryRequest, history};
+pub(crate) use history::{HistoryRequest, history, parse_time};
 pub(crate) use imports::{
     ExcludeImportRequest, ImportCsvRequest, ImportOfxRequest, exclude_import, import_csv,
     import_ofx,

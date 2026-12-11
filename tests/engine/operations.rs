@@ -236,6 +236,97 @@ fn a_category_command_with_an_unknown_kind_is_a_usage_error() {
     assert!(stdout(&output).is_empty());
 }
 
+#[test]
+fn history_lists_the_changes_of_a_time_range_on_the_command_line_and_over_http() {
+    let e = engine();
+    let created = agent(
+        &e.folders,
+        &e.full,
+        &["category", "create", "Zebracafe", "--kind", "spending"],
+    );
+    assert!(created.status.success(), "{created:?}");
+    let all = printed(&agent(&e.folders, &e.read_only, &["history"]));
+    let entries = all["data"]["entries"].as_array().unwrap();
+    let newest = &entries[0];
+    assert_eq!(newest["operation"], "edit_categories");
+    let at = newest["at"].as_str().unwrap();
+    let made_at = entries.iter().filter(|entry| entry["at"] == at).count();
+    let before = all["data"]["total"].as_u64().unwrap() - u64::try_from(made_at).unwrap();
+
+    let from = printed(&agent(&e.folders, &e.read_only, &["history", "--from", at]));
+    assert_eq!(from["data"]["entries"][0]["id"], newest["id"], "{from}");
+    assert_eq!(from["data"]["total"], made_at, "{from}");
+    let to = agent(&e.folders, &e.full, &["history", "--to", at]);
+    assert!(to.status.success(), "{to:?}");
+    let to = printed(&to);
+    assert_eq!(to["data"]["total"], before, "{to}");
+    let listed = to["data"]["entries"].as_array().unwrap();
+    assert!(listed.iter().all(|entry| entry["at"] != at), "{to}");
+    let range = ["history", "--from", at, "--to", at, "--agent", "claude"];
+    let empty = printed(&agent(&e.folders, &e.full, &range));
+    assert_eq!(empty["data"]["total"], 0, "{empty}");
+    assert_eq!(empty["data"]["entries"], serde_json::json!([]));
+    refused(
+        &agent(&e.folders, &e.sorter, &["history", "--from", at]),
+        "not_allowed",
+    );
+
+    let headers = format!(
+        "Authorization: Bearer {}\r\nBagang-Version: {VERSION}\r\n",
+        e.read_only
+    );
+    let body = format!(r#"{{"from": "{at}", "agent": "claude"}}"#);
+    let answered = raw(&e.server, "/op/history", &headers, &body);
+    assert_eq!(answered.status, 200, "{answered:?}");
+    let answered: Value = serde_json::from_str(&answered.body).unwrap();
+    assert_eq!(answered["data"]["total"], 1, "{answered}");
+    assert_eq!(answered["data"]["entries"][0]["id"], newest["id"]);
+    let bad = raw(
+        &e.server,
+        "/op/history",
+        &headers,
+        r#"{"from": "ZEBRA-TIME-SENTINEL"}"#,
+    );
+    assert_code(&bad, 400, "invalid_request");
+    assert!(!bad.body.contains("ZEBRA"), "{bad:?}");
+    let Engine {
+        folders, server, ..
+    } = e;
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    let refusals = log
+        .lines()
+        .filter(|line| {
+            line.contains("refused")
+                && line.contains("agent=reader")
+                && line.contains("invalid_request")
+        })
+        .count();
+    assert_eq!(refusals, 1, "{log}");
+    assert!(
+        !log.contains("ZEBRA"),
+        "the log holds the refused time: {log}"
+    );
+}
+
+#[test]
+fn a_history_time_that_is_not_a_utc_time_to_the_millisecond_is_a_usage_error() {
+    let folders = Folders::new();
+    for time in [
+        "2026-03-01",
+        "2026-03-01T00:00:00",
+        "2026-03-01T00:00:00+07:00",
+        "2026-03-01 00:00:00Z",
+        "2026-03-01T00:00:00.1234Z",
+    ] {
+        for flag in ["--from", "--to"] {
+            let output = folders.run(&["history", flag, time]);
+            assert_eq!(output.status.code(), Some(2), "{flag} {time}: {output:?}");
+            assert!(stdout(&output).is_empty());
+        }
+    }
+}
+
 /// A raw `POST` to `path` with `body`, the server's Host, and the given extra header lines.
 fn raw(server: &Server, path: &str, headers: &str, body: &str) -> Response {
     http(

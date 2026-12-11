@@ -716,10 +716,14 @@ pub(crate) async fn history(
     settings: &Settings,
     key: Option<&Secret>,
     agent: Option<String>,
+    from: Option<jiff::Timestamp>,
+    to: Option<jiff::Timestamp>,
     cursor: Option<i64>,
 ) -> anyhow::Result<ExitCode> {
     let request = HistoryRequest {
         agent,
+        from,
+        to,
         cursor: cursor.map(EntryId),
     };
     agent_operation(settings, key, "history", &request).await
