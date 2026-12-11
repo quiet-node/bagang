@@ -6,6 +6,7 @@
 - **Amended:** 2026-12-09, the OFX and QFX parser is a small reader written in the project (decision 17); its open item closed (#37)
 - **Amended:** 2026-12-09, the form of a CSV file and the date formats its command accepts (decision 18); the open item on date formats closed
 - **Amended:** 2026-12-09, the bank's identifier in an OFX file is at most 255 bytes of printable ASCII, and an identifier that more than one transaction of a file carries makes each of them unreadable (decision 17, #37)
+- **Amended:** 2026-12-11, the owner's undo of an exclusion is refused when it would count a purchase twice (decision 14, [ADR-0006](0006-duplicate-removal.md) decision 13, [#156](https://github.com/quiet-node/bagang/pull/156))
 
 ## Context
 
@@ -36,7 +37,7 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 
 ### Excluding an import
 
-14. **The owner can exclude one import.** The command names the import, and the import is marked excluded. Its links are kept and are no longer live. A transaction is counted only while it has at least one live link to a source ([ADR-0023](0023-data-model-and-money-rules.md) decisions 5 and 29). A transaction that no other live source supplies is kept and stops being counted. A transaction that another live source also supplies, before or after the import, stays counted. The exclusion is one journaled batch, and the owner can undo it.
+14. **The owner can exclude one import.** The command names the import, and the import is marked excluded. Its links are kept and are no longer live. A transaction is counted only while it has at least one live link to a source ([ADR-0023](0023-data-model-and-money-rules.md) decisions 5 and 29). A transaction that no other live source supplies is kept and stops being counted. A transaction that another live source also supplies, before or after the import, stays counted. The exclusion is one journaled batch, and the owner can undo it, unless including the import again would count a purchase twice that no link move counts once; that undo is refused with `undo_would_count_twice` and changes nothing ([ADR-0006](0006-duplicate-removal.md) decision 13).
 15. **Withdrawn.** It said that a later source is never linked to an excluded transaction. A later source now links to a transaction that has no live link, as [ADR-0006](0006-duplicate-removal.md) matches it, and the transaction is counted again. Undoing an exclusion therefore never creates a duplicate. The number stays so that other records can still cite it.
 16. **An import is not undone; it is excluded.** Undo restores old values, and an import has none to restore, because nothing is erased. An excluded import can be imported again into the right account as a new source.
 

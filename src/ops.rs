@@ -428,6 +428,12 @@ pub(crate) enum OpError {
     /// The batch was undone already (ADR-0025 decision 15).
     #[error("batch {} was undone already, by batch {}", batch.0, by.0)]
     AlreadyUndone { batch: BatchId, by: BatchId },
+    /// Undoing the exclusion would count one purchase twice, on the transactions named, and no link move repairs it (ADR-0006 decision 13).
+    #[error("undoing batch {} would count one purchase twice, on transactions {}", batch.0, transactions.iter().map(|transaction| transaction.0.to_string()).collect::<Vec<_>>().join(", "))]
+    UndoWouldCountTwice {
+        batch: BatchId,
+        transactions: Vec<TransactionId>,
+    },
     /// A duplicate mark names one transaction on both sides.
     #[error("transaction {} cannot be a duplicate of itself", transaction.0)]
     DuplicateOfItself { transaction: TransactionId },
@@ -554,6 +560,7 @@ impl OpError {
             Self::BatchNotFound { .. } => "batch_not_found",
             Self::BatchNotUndoable { .. } => "batch_not_undoable",
             Self::AlreadyUndone { .. } => "already_undone",
+            Self::UndoWouldCountTwice { .. } => "undo_would_count_twice",
             Self::DuplicateOfItself { .. } => "duplicate_of_itself",
             Self::KeptNotCounted { .. } => "kept_not_counted",
             Self::TransactionPending { .. } => "transaction_pending",
@@ -707,6 +714,9 @@ impl OpError {
             Self::AlreadyUndone { .. } => {
                 "nothing more to undo: the batch is reversed already, and sending the undo again changes nothing"
             }
+            Self::UndoWouldCountTwice { .. } => {
+                "nothing changed; exclude the other import that reports one of the transactions named, then undo again"
+            }
             Self::DuplicateOfItself { .. } => {
                 "name the copy to mark and, with --of, the other transaction to keep"
             }
@@ -780,6 +790,13 @@ impl From<StorageError> for OpError {
                 Self::BatchNotUndoable { batch, reason }
             }
             StorageError::AlreadyUndone { batch, by } => Self::AlreadyUndone { batch, by },
+            StorageError::UndoWouldCountTwice {
+                batch,
+                transactions,
+            } => Self::UndoWouldCountTwice {
+                batch,
+                transactions,
+            },
             StorageError::DuplicateOfItself(transaction) => Self::DuplicateOfItself { transaction },
             StorageError::KeptNotCounted(of) => Self::KeptNotCounted { of },
             StorageError::TransactionPending(transaction) => {
