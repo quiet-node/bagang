@@ -250,10 +250,15 @@ impl Journal<'_> {
                 carried_from,
             } = change
             {
-                // The value to give back is settled once, on the transaction the entry names, so each transaction the category carried over to gets the same value.
-                let old = self.standing(target, *transaction, *old)?;
+                // The value to give back is settled once, on the transaction the entry names, so each transaction the category carried over to gets the same value. A value read on another transaction, through a carry, is given back as carried from it, so undoing the batch that set it reaches this transaction too.
+                let (old, read_on) = self.standing(target, *transaction, *old)?;
+                let source = if read_on == *transaction {
+                    *carried_from
+                } else {
+                    Some(read_on)
+                };
                 if reached.insert(*transaction) {
-                    self.restore(target, *transaction, old, *new, *carried_from, &mut undone)?;
+                    self.restore(target, *transaction, old, *new, source, &mut undone)?;
                 }
                 for (carried, from) in carried_to(&carries, *transaction, *new) {
                     if reached.insert(carried) {
@@ -444,29 +449,30 @@ impl Journal<'_> {
         one_more(&mut undone.restored)
     }
 
-    /// The value `old` of `transaction`, with each setter batch whose undo stands replaced by what that batch's own entry on the transaction replaced, as its undo gave back or would have: an undo never gives back a category from a batch whose undo stands (ADR-0003 decision 5). A value the batch's category reached the transaction with by a carry is the one its entry on the transaction it carried from replaced, as [`Journal::replaced_by`] says. `target`, the batch this undo undoes, counts as undone.
+    /// The value `old` of `transaction`, with each setter batch whose undo stands replaced by what that batch's own entry on the transaction replaced, as its undo gave back or would have: an undo never gives back a category from a batch whose undo stands (ADR-0003 decision 5). A value the batch's category reached the transaction with by a carry is the one its entry on the transaction it carried from replaced, as [`Journal::replaced_by`] says. `target`, the batch this undo undoes, counts as undone. Returns the value with the transaction it was read on: `transaction`, or the one a carry brought it from.
     fn standing(
         &self,
         target: BatchId,
         transaction: TransactionId,
         mut old: Category,
-    ) -> Result<Category, StorageError> {
+    ) -> Result<(Category, TransactionId), StorageError> {
         let mut seen = BTreeSet::new();
+        let mut read_on = transaction;
         while let Some((_, Setter::Batch(batch))) = old {
             if !seen.insert(batch) || !self.undo_stands(target, batch)? {
                 break;
             }
-            old = self.replaced_by(batch, transaction)?;
+            (old, read_on) = self.replaced_by(batch, read_on)?;
         }
-        Ok(old)
+        Ok((old, read_on))
     }
 
-    /// The category `batch` replaced on `transaction`: the old value of the batch's first entry on it, or, when the batch's category reached the transaction by a carry, the one it replaced on the transaction the category carried from, through every carry. With neither, no category.
+    /// The category `batch` replaced on `transaction`, with the transaction it was read on: the old value of the batch's first entry on it, or, when the batch's category reached the transaction by a carry, the one it replaced on the transaction the category carried from, through every carry. With neither, no category.
     fn replaced_by(
         &self,
         batch: BatchId,
         mut transaction: TransactionId,
-    ) -> Result<Category, StorageError> {
+    ) -> Result<(Category, TransactionId), StorageError> {
         let mut seen = BTreeSet::new();
         while seen.insert(transaction) {
             let replaced: Option<Option<String>> = self
@@ -480,7 +486,7 @@ impl Journal<'_> {
                 )
                 .optional()?;
             if let Some(text) = replaced {
-                return parse_category(text.as_deref());
+                return Ok((parse_category(text.as_deref())?, transaction));
             }
             let from: Option<i64> = self
                 .tx
@@ -495,11 +501,11 @@ impl Journal<'_> {
                 )
                 .optional()?;
             let Some(from) = from else {
-                return Ok(None);
+                return Ok((None, transaction));
             };
             transaction = TransactionId(from);
         }
-        Ok(None)
+        Ok((None, transaction))
     }
 
     /// Whether the undo of `batch` stands once this undo of `target` is done: following the batches that undid it, each undo reverses the one before, and `target` is undone by this batch.
