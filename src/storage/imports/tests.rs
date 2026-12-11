@@ -2718,8 +2718,11 @@ fn every_order_drops_a_removed_connection_s_pending_transactions_and_counts_a_re
     .unwrap();
 }
 
+/// One provider transaction of the property test: its identifier, its (amount, day), whether it is posted, whether the provider still reports it, and the number of the connection that sent it, counted from 0.
+type Provided = (String, (i64, u8), bool, bool, usize);
+
 /// The places in `provided` of the transactions the connection numbered `connection` sent.
-fn sent_by(provided: &[(String, (i64, u8), bool, bool, usize)], connection: usize) -> Vec<usize> {
+fn sent_by(provided: &[Provided], connection: usize) -> Vec<usize> {
     (0..provided.len())
         .filter(|place| provided[*place].4 == connection)
         .collect()
@@ -2730,8 +2733,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let setup = setup();
     let mut bank = setup.bank();
     let key = agent_key(&setup.path);
-    // Each provider transaction: its identifier, its (amount, day), whether it is posted, whether the provider still reports it, and the number of the connection that sent it, counted from 0.
-    let mut provided: Vec<(String, (i64, u8), bool, bool, usize)> = Vec::new();
+    let mut provided: Vec<Provided> = Vec::new();
     // The number of the connection not removed.
     let mut current = 0;
     // Each import, what it reports, and whether it is live.
