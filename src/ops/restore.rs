@@ -4,7 +4,7 @@ use super::keys::KeyEntry;
 use super::{BeforeChange, Caller, OpError, gone, owner_only};
 use crate::key_file;
 use crate::plaid::Environment;
-use crate::storage::{ConnectionId, Database, LostConnection};
+use crate::storage::{BEFORE_RESTORE_KEPT, ConnectionId, Database, LostConnection};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,7 +12,11 @@ use std::sync::Arc;
 pub(crate) const NOTICE: &str = "The restore cannot be undone. The database as it was before the restore is in the file named in before_restore. Every key listed is active; remove any key that should not be.";
 
 /// What the restore command states, before it runs, about the provider connections it lists.
-pub(crate) const LOST_NOTICE: &str = "Each provider connection listed was made after the backup. The restore loses it, with its Plaid Trial slot, which Plaid does not give back. The restore does not remove it at Plaid: a listed connection not removed with bagang bank remove stays live at Plaid, and may keep being billed. To end one at Plaid for good, run bagang bank remove <id> before the restore. The backup the restore makes first still holds each listed connection, so restoring that file brings it back.";
+pub(crate) fn lost_notice() -> String {
+    format!(
+        "Each provider connection listed was made after the backup and is not removed. The restore loses it, with its Plaid Trial slot, which Plaid does not give back. The restore does not remove it at Plaid: it stays live at Plaid, and may keep being billed. To end one at Plaid for good, run bagang bank remove <id> before the restore. The backup the restore makes first still holds each listed connection, so restoring that file brings it back, but that file is kept only until {BEFORE_RESTORE_KEPT} newer backups made by later restores replace it. Once it is gone, the engine can neither bring a listed connection back nor remove it at Plaid."
+    )
+}
 
 /// The request of `check_restore` and `restore`: the backup file, by its full path, and the provider connections made after the backup that the owner accepts to lose, as `check_restore` named them. `check_restore` reads only the file.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -27,7 +31,7 @@ pub(crate) struct RestoreRequest {
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct RestoreCheck {
     pub(crate) lost_connections: Vec<LostConnection>,
-    pub(crate) notice: &'static str,
+    pub(crate) notice: String,
 }
 
 /// The answer of `restore`.
@@ -52,7 +56,7 @@ pub(crate) async fn check_restore(
     let lost_connections = database.lost_connections(&request.file, keys).await?;
     Ok(RestoreCheck {
         lost_connections,
-        notice: LOST_NOTICE,
+        notice: lost_notice(),
     })
 }
 

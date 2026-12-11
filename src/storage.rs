@@ -28,7 +28,9 @@ mod upgrade;
 mod worker;
 
 pub(crate) use accounts::{Account, AccountId};
-pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
+pub(crate) use backup::{
+    BEFORE_RESTORE_KEPT, BackupError, SafetyBackup, before_upgrade, remove_temporary,
+};
 pub(crate) use categories::{Category, CategoryId};
 #[cfg(test)]
 pub(crate) use category_requests::{AnsweredBy, Approval};

@@ -1,4 +1,4 @@
-use super::{LOST_NOTICE, RestoreRequest, check_restore, restore};
+use super::{RestoreRequest, check_restore, restore};
 use crate::key_file::{self, PlaidKeys};
 use crate::ops::{Agent, Caller, OpError};
 use crate::plaid::Environment;
@@ -113,21 +113,29 @@ async fn the_check_names_each_connection_made_after_the_backup_and_says_it_is_lo
         .map(|account| account.id)
         .collect();
     assert_eq!(accounts, [fixture.later_account]);
-    assert_eq!(checked.notice, LOST_NOTICE);
-    assert!(LOST_NOTICE.contains("Trial slot"), "{LOST_NOTICE}");
+    let notice = super::lost_notice();
+    assert_eq!(checked.notice, notice);
+    assert!(notice.contains("Trial slot"), "{notice}");
     assert!(
-        LOST_NOTICE.contains("stays live at Plaid, and may keep being billed"),
-        "{LOST_NOTICE}"
+        notice.contains("stays live at Plaid, and may keep being billed"),
+        "{notice}"
     );
     assert!(
-        LOST_NOTICE.contains("run bagang bank remove <id> before the restore"),
-        "{LOST_NOTICE}"
+        notice.contains("run bagang bank remove <id> before the restore"),
+        "{notice}"
     );
     assert!(
-        LOST_NOTICE.contains(
-            "The backup the restore makes first still holds each listed connection, so restoring that file brings it back."
+        notice.contains(&format!(
+            "The backup the restore makes first still holds each listed connection, so restoring that file brings it back, but that file is kept only until {} newer backups made by later restores replace it.",
+            storage::BEFORE_RESTORE_KEPT
+        )),
+        "{notice}"
+    );
+    assert!(
+        notice.contains(
+            "Once it is gone, the engine can neither bring a listed connection back nor remove it at Plaid."
         ),
-        "{LOST_NOTICE}"
+        "{notice}"
     );
     let json = serde_json::to_string(&checked).unwrap();
     assert!(!json.contains("sentinel"), "{json}");
