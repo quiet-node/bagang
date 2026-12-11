@@ -893,7 +893,13 @@ fn a_connection_the_provider_no_longer_knows_ends_its_links_to_pending_transacti
         ),
         0,
     );
-    assert_eq!(pending_line(&setup), 1);
+    let work_queue = |setup: &Setup| -> i64 {
+        setup
+            .raw()
+            .query_row("SELECT count(*) FROM work_queue", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!((pending_line(&setup), work_queue(&setup)), (1, 1));
     let batch = setup
         .database
         .remove_gone_connection(setup.connection, now(1))
@@ -901,7 +907,11 @@ fn a_connection_the_provider_no_longer_knows_ends_its_links_to_pending_transacti
         .unwrap()
         .unwrap();
     assert!(batch.is_some());
-    assert_eq!(pending_line(&setup), 0);
+    assert_eq!(
+        (pending_line(&setup), work_queue(&setup)),
+        (0, 0),
+        "it leaves the pending line and the work queue"
+    );
     assert!(links(path(&setup))[0].removed);
     assert!(
         latest_entries(&setup).contains(&(("transaction_link_id", 1), "removed_at".to_owned()))
