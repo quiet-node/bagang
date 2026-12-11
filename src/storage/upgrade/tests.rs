@@ -431,7 +431,41 @@ fn step_11_refolds_the_folded_name_of_every_category() {
     }
 }
 
-/// Step 11 turns what the earlier fold stored into the current fold for every character, alone and around a sigma.
+/// Each character in the names the step 11 tests fold: alone and after a cased letter, then next to a sigma.
+fn names_around(c: char) -> [String; 4] {
+    [
+        c.to_string(),
+        format!("Α{c}"),
+        format!("Α{c}Σ"),
+        format!("ΑΣ{c}"),
+    ]
+}
+
+/// The characters whose earlier fold differs from the current fold in a name without a sigma: the ones step 11 rewrites.
+const REFOLDED: [char; 4] = ['Σ', 'ς', 'σ', '\u{1e9e}'];
+
+/// For every character, alone and around a sigma, replacing ß with ss and ς with σ in the earlier fold gives the current fold, and only the characters in `REFOLDED` fold differently in a name without a sigma.
+#[test]
+fn replacing_sharp_s_and_final_sigma_turns_every_earlier_fold_into_the_current_fold() {
+    let mut refolded_characters = Vec::new();
+    for c in (0..=0x10_ffff_u32).filter_map(char::from_u32) {
+        for (i, name) in names_around(c).iter().enumerate() {
+            let earlier = earlier_fold(name);
+            let current = crate::storage::categories::fold(name);
+            if earlier == current {
+                continue;
+            }
+            if i < 2 && refolded_characters.last() != Some(&c) {
+                refolded_characters.push(c);
+            }
+            let refolded = earlier.replace('ß', "ss").replace('ς', "σ");
+            assert_eq!(refolded, current, "{name:?}");
+        }
+    }
+    assert_eq!(refolded_characters, REFOLDED);
+}
+
+/// Step 11 turns what the earlier fold stored into the current fold for each character it rewrites, and leaves other names as they were.
 #[test]
 fn step_11_turns_every_earlier_fold_into_the_current_fold() {
     let (_dir, mut conn) = database();
@@ -440,17 +474,13 @@ fn step_11_turns_every_earlier_fold_into_the_current_fold() {
     )
     .unwrap();
     let tx = conn.transaction().unwrap();
+    let controls = ['a', 'Z', '7', ' ', 'ß', '\u{130}', '\u{fb00}', 'É'];
     {
         let mut insert = tx
             .prepare("INSERT INTO categories (name, folded_name) VALUES (?1, ?2)")
             .unwrap();
-        for c in (0..=0x10_ffff_u32).filter_map(char::from_u32) {
-            for name in [
-                c.to_string(),
-                format!("Α{c}"),
-                format!("Α{c}Σ"),
-                format!("ΑΣ{c}"),
-            ] {
+        for c in REFOLDED.into_iter().chain(controls) {
+            for name in names_around(c) {
                 insert.execute([&name, &earlier_fold(&name)]).unwrap();
             }
         }
