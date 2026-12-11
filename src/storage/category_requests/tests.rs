@@ -1540,7 +1540,7 @@ type Rebuilt = std::collections::BTreeMap<i64, (String, String, Option<i64>)>;
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
 
-    /// ADR-0026 decision 3: every change an approval makes has its journal entry, so the categories and each transaction's category are rebuilt from the starting state and the journal, and no approval changes the counted grand total. A category merged into another keeps that category's kind (ADR-0009 decision 7).
+    /// ADR-0026 decision 3: every change an approval makes has its journal entry, so the categories and each transaction's category are rebuilt from the starting state and the journal, and no approval changes the counted grand total. Through requests and approvals, a category merged into another keeps that category's kind (ADR-0009 decision 7). No owner undo runs here: the owner's undo of a change of kind of a category merged away since is accepted and leaves the two kinds apart, and the owner_undo tests pin it.
     #[test]
     fn every_change_an_approval_makes_has_its_journal_entry_and_the_grand_total_stays(
         steps in proptest::collection::vec((change(), proptest::bool::ANY), 1..12)
