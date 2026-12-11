@@ -425,8 +425,8 @@ enum Refresh {
 
 /// What the provider's correction of a transaction another source also links did (ADR-0006 decision 14).
 enum Corrected {
-    /// It rewrote the transaction; true when a fact changed.
-    Rewritten(bool),
+    /// It rewrote the transaction's facts.
+    Rewritten,
     /// It moved the connection's link to a copy of the corrected purchase that another source reports.
     Moved,
 }
@@ -450,9 +450,9 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies one update in three passes (ADR-0006 decision 6). First the bank facts of each added or modified transaction the connection still links, so a link a removal moves is decided on the facts as they are after the update and never rewrites a transaction another live source reports. A change of the amount or posted date of a transaction another source also links waits for the third pass, and no removal moves the connection's link off that transaction (ADR-0006 decision 14). Then the removals, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates. Then the matches: each transaction sent that the connection does not link live is matched or stored, and each one whose amount or posted date the first pass changed is matched again as a newly reported one would be. A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
+    /// Applies one update in three passes (ADR-0006 decision 6). First the bank facts of each added or modified transaction the connection still links, so a link a removal moves is decided on the facts as they are after the update and never rewrites a transaction another live source reports. A change of the amount or posted date of a transaction another source also links waits for the third pass, and no removal moves the connection's link off that transaction (ADR-0006 decision 14). Then the removals, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates. Then the matches: each transaction sent that the connection does not link live is matched or stored, each one whose amount or posted date the first pass changed is matched again as a newly reported one would be, and each correction the first pass left is decided. A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
     ///
-    /// Last, each transaction a removal or a match again moved a link to that has no category takes the category of the copy the link left, when that copy is no longer counted, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
+    /// Last, each transaction a removal, a match again, or a correction moved a link to that has no category takes the category of the copy the link left, when that copy is no longer counted, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(
         &mut self,
         connection: ConnectionId,
@@ -533,8 +533,7 @@ impl Journal<'_> {
                     &mut moved,
                 )?;
                 match corrected {
-                    Corrected::Rewritten(true) => applied.updated += 1,
-                    Corrected::Rewritten(false) => {}
+                    Corrected::Rewritten => applied.updated += 1,
                     Corrected::Moved => applied.linked += 1,
                 }
                 id
@@ -837,8 +836,8 @@ impl Journal<'_> {
         let copy = match self.matching(connection, reported)? {
             Some(copy) if self.is_counted(copy)? => copy,
             _ => {
-                let changed = self.update(&held, reported)?;
-                return Ok((held.transaction, Corrected::Rewritten(changed)));
+                self.update(&held, reported)?;
+                return Ok((held.transaction, Corrected::Rewritten));
             }
         };
         self.end(held.link)?;

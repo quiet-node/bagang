@@ -2410,6 +2410,66 @@ fn a_provider_update_that_corrects_a_transaction_a_file_also_reports_is_never_un
     assert_eq!(setup.counted(), (1, 450));
 }
 
+#[test]
+fn excluding_the_file_after_a_provider_correction_of_its_row_keeps_the_purchase_counted_once_at_the_corrected_amount()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let import = a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    correct_p1(&setup, &bank, &[]);
+    setup.exclude(import).unwrap();
+    assert_eq!(amounts(&setup), [(450, true)]);
+}
+
+#[test]
+fn a_provider_removal_after_its_correction_of_a_file_s_row_keeps_the_purchase_counted_on_the_file_s_link_at_the_corrected_amount()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    correct_p1(&setup, &bank, &[]);
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    assert_eq!(
+        amounts(&setup),
+        [(450, true)],
+        "the file's report of the purchase followed the correction"
+    );
+    assert_eq!(provider_links(path(&setup)), [(1, "p-1".to_owned(), false)]);
+}
+
+#[test]
+fn undoing_the_exclusion_of_a_file_whose_copy_a_correction_rewrote_another_transaction_onto_is_refused_until_the_owner_marks_it()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    let second = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    let (Some(exclusion), true) = setup.exclude(second.import).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        amounts(&setup),
+        [(450, true), (450, false)],
+        "the excluded file's copy is not counted, so the correction rewrites the shared transaction"
+    );
+    let error = setup.undo_exclusion(exclusion).unwrap_err();
+    assert!(
+        matches!(error, StorageError::UndoWouldCountTwice { batch, .. } if batch == exclusion),
+        "{error:?}"
+    );
+    assert_eq!(amounts(&setup), [(450, true), (450, false)]);
+    mark(&setup, 2, 1);
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(setup.counted(), (1, 450));
+}
+
 /// The purchase at 400 that the provider and a first file report, and a copy at 450 that a second file reports, imported before the provider's correction: the sources disagree on the amount, so two are counted. Returns the first file's import.
 fn a_shared_purchase_beside_a_copy_at_450(setup: &Setup, bank: &Bank) -> ImportId {
     let first = a_purchase_the_provider_and_a_file_report(setup, bank, Format::Csv);
@@ -3053,6 +3113,25 @@ fn other_sources(
     (files, connections)
 }
 
+/// Whether `connection` links `transaction` live, and whether any link to it is not removed.
+fn corrected_sources(
+    path: &Path,
+    transaction: i64,
+    connection: crate::storage::ConnectionId,
+) -> (bool, bool) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT
+                 EXISTS (SELECT 1 FROM transaction_links
+                         WHERE transaction_id = ?1 AND provider_connection_id = ?2 AND removed_at IS NULL),
+                 EXISTS (SELECT 1 FROM transaction_links WHERE transaction_id = ?1 AND removed_at IS NULL)",
+            rusqlite::params![transaction, connection.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
 /// The one count a query of the database returns.
 fn count(path: &Path, sql: &str) -> i64 {
     rusqlite::Connection::open(path)
@@ -3244,6 +3323,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             step,
             Step::Remove(_) | Step::Replace(..) | Step::Include(_) | Step::Modify(..)
         );
+        let corrects = matches!(step, Step::Modify(..));
         let links_before = provider_links(&setup.path).len();
         let categories_before = categories(&setup.path);
         let counted_before = counted_by_id(&setup.path);
@@ -3568,6 +3648,33 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
         );
         let categories_after = categories(&setup.path);
         let counted_after = counted_by_id(&setup.path);
+        if corrects {
+            // A correction alone never raises the count, and a transaction it rewrites stays reported by the connection, or by no source at all (ADR-0006 decision 14).
+            let counted = |transactions: &std::collections::BTreeMap<i64, ((i64, u8), bool)>| {
+                transactions
+                    .values()
+                    .filter(|(_, counted)| *counted)
+                    .count()
+            };
+            prop_assert!(
+                counted(&counted_after) <= counted(&counted_before),
+                "the correction raised the count"
+            );
+            for (transaction, (key, _)) in &counted_after {
+                if counted_before
+                    .get(transaction)
+                    .is_some_and(|(before, _)| before != key)
+                {
+                    let (reported, sourced) =
+                        corrected_sources(&setup.path, *transaction, bank.connection);
+                    prop_assert!(
+                        reported || !sourced,
+                        "{} holds facts none of its sources reports",
+                        transaction
+                    );
+                }
+            }
+        }
         let links = provider_links(&setup.path);
         for (place, (transaction, identifier, live)) in links.iter().enumerate().skip(links_before)
         {
