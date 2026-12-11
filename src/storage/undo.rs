@@ -5,7 +5,7 @@ use super::rules::{RuleId, Setter};
 use super::{CategoryId, StorageError, TransactionId};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What an undo did: how many records it restored, and each record it left as it is because it changed after the batch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,6 +93,32 @@ fn rule_category(text: Option<&str>) -> Result<CategoryId, StorageError> {
         .ok_or_else(|| StorageError::Internal("a rule's category entry has no category".into()))
 }
 
+/// The categories carried over after a batch: for each transaction a category carried from, each transaction it carried to with the value carried, in the order written.
+type Carries = BTreeMap<TransactionId, Vec<(TransactionId, Category)>>;
+
+/// Every transaction the category `new` carried over to from `from` in `carries`, directly or through another transaction it carried over to, in the order reached, each with the transaction it carried from: a posted transaction that replaced a pending one (ADR-0023 decision 28), or the copy of a purchase that a provider's link moved to (ADR-0006 decision 11). Each transaction is visited once, so a cycle ends the walk.
+fn carried_to(
+    carries: &Carries,
+    from: TransactionId,
+    new: Category,
+) -> Vec<(TransactionId, TransactionId)> {
+    let mut carried = Vec::new();
+    if new.is_none() {
+        return carried;
+    }
+    let mut visited = BTreeSet::from([from]);
+    let mut next = vec![from];
+    while let Some(source) = next.pop() {
+        for (to, value) in carries.get(&source).into_iter().flatten() {
+            if *value == new && visited.insert(*to) {
+                carried.push((*to, source));
+                next.push(*to);
+            }
+        }
+    }
+    carried
+}
+
 /// Adds one to a count.
 fn one_more(count: &mut u64) -> Result<(), StorageError> {
     *count = count
@@ -153,6 +179,7 @@ impl Journal<'_> {
                 Change::RuleLeftForce | Change::Category { .. } => {}
             }
         }
+        let carries = self.carries_after(target)?;
         for change in &changes {
             if let Change::Category {
                 transaction,
@@ -161,11 +188,11 @@ impl Journal<'_> {
             } = change
             {
                 if reached.insert(*transaction) {
-                    self.restore(target, *transaction, *old, *new, &mut undone)?;
+                    self.restore(target, *transaction, *old, *new, None, &mut undone)?;
                 }
-                for carried in self.carried_to(*transaction, *new)? {
+                for (carried, from) in carried_to(&carries, *transaction, *new) {
                     if reached.insert(carried) {
-                        self.restore(target, carried, *old, *new, &mut undone)?;
+                        self.restore(target, carried, *old, *new, Some(from), &mut undone)?;
                     }
                 }
             }
@@ -254,7 +281,7 @@ impl Journal<'_> {
         one_more(&mut undone.restored)?;
         for (transaction, held) in self.set_by_rule(rule)? {
             reached.insert(transaction);
-            self.put_category(transaction, Some((held, Setter::Rule(rule))), None)?;
+            self.put_category(transaction, Some((held, Setter::Rule(rule))), None, None)?;
             one_more(&mut undone.restored)?;
         }
         Ok(())
@@ -313,12 +340,15 @@ impl Journal<'_> {
     }
 
     /// Gives `transaction` the category `old` when it still holds `new`, and otherwise leaves it and reports it. A transaction whose old category was set by a rule that holds another category since is left and reported too. A category no longer offered, or a rule out of force, refuses the undo of `target`.
+    ///
+    /// A transaction the category carried over to from `carried_from` gets the category the undo restores there, journaled as carried from it, so that undoing the batch or rule that set that category reaches it too (ADR-0003 decision 5, ADR-0023 decision 28).
     fn restore(
         &mut self,
         target: BatchId,
         transaction: TransactionId,
         old: Category,
         new: Category,
+        carried_from: Option<TransactionId>,
         undone: &mut Undone,
     ) -> Result<(), StorageError> {
         if self.category_of(transaction)? != new {
@@ -341,40 +371,35 @@ impl Journal<'_> {
                 }
             }
         }
-        self.put_category(transaction, new, old)?;
+        self.put_category(transaction, new, old, carried_from)?;
         one_more(&mut undone.restored)
     }
 
-    /// Every transaction the category `new` carried over to from `from`, directly or through another transaction it carried over to, in the order reached: a posted transaction that replaced a pending one (ADR-0023 decision 28), or the copy of a purchase that a provider's link moved to (ADR-0006 decision 11). Each transaction is visited once, so a cycle ends the walk, and each visit reads the journal once.
-    fn carried_to(
-        &self,
-        from: TransactionId,
-        new: Category,
-    ) -> Result<Vec<TransactionId>, StorageError> {
-        let mut carried = Vec::new();
-        if new.is_none() {
-            return Ok(carried);
-        }
+    /// Every category carried over after `target` by a batch not undone since, read in one pass over the journal: for each transaction a category carried from, each transaction it carried to with the value carried, in the order written. A carry before `target` cannot hold the value `target` left, so an earlier carry of the same value is never followed, nor one an undo reversed.
+    fn carries_after(&self, target: BatchId) -> Result<Carries, StorageError> {
         let mut statement = self.tx.prepare(
-            "SELECT transaction_id, new_value FROM journal_entries
-             WHERE field = 'category' AND json_extract(new_value, '$.carried_from') = ?1
-             ORDER BY id",
+            "SELECT json_extract(new_value, '$.carried_from'), transaction_id, new_value FROM journal_entries
+             JOIN batches ON batches.id = journal_entries.batch_id
+             WHERE journal_entries.batch_id > ?1 AND batches.undone_by_batch_id IS NULL
+                 AND field = 'category' AND json_extract(new_value, '$.carried_from') IS NOT NULL
+             ORDER BY journal_entries.id",
         )?;
-        let mut visited = BTreeSet::from([from]);
-        let mut next = vec![from];
-        while let Some(source) = next.pop() {
-            let entries = statement.query_map(params![source.0], |row| {
-                Ok((TransactionId(row.get(0)?), row.get::<_, String>(1)?))
-            })?;
-            for entry in entries {
-                let (to, value) = entry?;
-                if parse_category(Some(&value))? == new && visited.insert(to) {
-                    carried.push(to);
-                    next.push(to);
-                }
-            }
+        let rows = statement.query_map(params![target.0], |row| {
+            Ok((
+                TransactionId(row.get(0)?),
+                TransactionId(row.get(1)?),
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut carries = Carries::new();
+        for row in rows {
+            let (from, to, value) = row?;
+            carries
+                .entry(from)
+                .or_default()
+                .push((to, parse_category(Some(&value))?));
         }
-        Ok(carried)
+        Ok(carries)
     }
 
     /// The category of `transaction` and what set it.
@@ -387,12 +412,13 @@ impl Journal<'_> {
         Ok(category.map(CategoryId).zip(Setter::stored(batch, rule)))
     }
 
-    /// Changes the category of `transaction` from `from` to `to`, with its journal entry.
+    /// Changes the category of `transaction` from `from` to `to`, with its journal entry. A category carried over from the transaction `carried_from` names it in the entry.
     pub(super) fn put_category(
         &mut self,
         transaction: TransactionId,
         from: Category,
         to: Category,
+        carried_from: Option<TransactionId>,
     ) -> Result<(), StorageError> {
         let (category, batch, rule) = match to {
             None => (None, None, None),
@@ -404,11 +430,15 @@ impl Journal<'_> {
              WHERE id = ?4",
             params![category, batch, rule, transaction.0],
         )?;
+        let mut new = category_json(to);
+        if let (Some(value), Some(source)) = (new.as_mut(), carried_from) {
+            value["carried_from"] = json!(source.0);
+        }
         self.record(
             Record::Transaction(transaction),
             Some("category"),
             category_json(from).as_ref(),
-            category_json(to).as_ref(),
+            new.as_ref(),
         )
     }
 }

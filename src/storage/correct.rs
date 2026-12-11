@@ -35,7 +35,12 @@ impl Journal<'_> {
             return Ok(false);
         }
         let batch = self.batch();
-        self.put_category(transaction, current, Some((category, Setter::Batch(batch))))?;
+        self.put_category(
+            transaction,
+            current,
+            Some((category, Setter::Batch(batch))),
+            None,
+        )?;
         Ok(true)
     }
 
@@ -92,6 +97,7 @@ impl Journal<'_> {
                 transaction,
                 Some((held, Setter::Rule(rule))),
                 Some((to, Setter::Rule(rule))),
+                None,
             )?;
             moved = moved
                 .checked_add(1)
