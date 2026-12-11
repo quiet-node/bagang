@@ -42,10 +42,12 @@ pub(crate) use restore::RestoreError;
 pub(crate) use rules::SetBy;
 pub(crate) use rules::{Classified, Explanation, QueueItem, Rule, RuleId};
 pub(crate) use sign_in::{
-    Connected, Ending, HeldConnection, NewAccount, NewSignIn, SignIn, SignInId, SignInKind,
-    SignInState,
+    Connected, Ending, HeldConnection, NewAccount, NewSignIn, RepairEnd, SignIn, SignInId,
+    SignInKind, SignInState,
 };
-pub(crate) use sync::{Applied, ConnectionId, LinkId, PolledConnection, TransactionId};
+pub(crate) use sync::{
+    Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, TransactionId,
+};
 pub(crate) use sync_status::AccountStatus;
 pub(crate) use upgrade::SCHEMA_VERSION;
 
@@ -139,6 +141,9 @@ pub(crate) enum StorageError {
     /// The sign-in is not answering, or an account named to reopen is not a closed account of the same institution and last four digits that no connection holds.
     #[error("the answers do not fit the sign-in")]
     SignInAnswersInvalid,
+    /// No provider connection has this identifier.
+    #[error("no bank connection has this identifier")]
+    ConnectionNotFound,
 }
 
 impl From<rusqlite::Error> for StorageError {
