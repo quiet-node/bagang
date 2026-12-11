@@ -6,6 +6,7 @@
 - **Amended:** 2026-12-06, two routers, owner socket location, status and connecting a bank on the owner channel, setup rule for unattended agents, only a release build uses the default folder and port ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-08, what counts as an agent with no terminal or a confined agent defined as a test of each agent; an agent not shown to pass it has the owner's power (readiness audit, finding SEC-3)
 - **Amended:** 2026-12-08, the test of an agent also covers other agents' keys and the files the owner's account runs or loads, and states what it cannot cover (decision 9; readiness audit, finding SEC-3)
+- **Amended:** 2026-12-11, the question restore asks before it loses a bank connection guards against a mistake and is not an access control (Alternatives; #151)
 
 ## Context
 
@@ -46,7 +47,7 @@ The product is built for AI agents of any kind. That aim, and not the bank polli
 - **An owner secret kept in a file and sent over the HTTP port.** One listener instead of two. The owner commands would sit on the port that web pages and stolen keys can try, guarded only by the correctness of the checking code, and a secret would exist that can leak.
 - **A second local port for owner commands.** A web page can still reach it.
 - **Owner commands that open the database themselves.** The most common pattern among self-hosted applications, but it makes a second writer.
-- **An owner password, a typed confirmation, or a check for a real terminal on owner commands.** A program running as the owner can copy the database file directly, so each of these is bypassed. Red Hat removed a similar terminal check from its default sudo configuration.
+- **An owner password, a typed confirmation, or a check for a real terminal on owner commands.** A program running as the owner can copy the database file directly, so each of these is bypassed. Red Hat removed a similar terminal check from its default sudo configuration. This stays rejected as a security measure. The yes or no question that `bagang restore` asks, at a terminal, before it loses a bank connection made after the backup ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 15) is not an access control: it guards the owner against a mistake, and `--yes`, or any program running as the owner, passes it.
 
 ## Consequences
 
