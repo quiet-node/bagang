@@ -2669,6 +2669,46 @@ fn a_removal_in_the_update_never_moves_the_link_of_a_shared_copy_the_update_corr
     );
 }
 
+/// Two provider purchases at 400 and 450, each also reported by a file of its own, then the provider's correction of the first to 450 and its removal of the second, in one update when `together`, or else in two. Returns each transaction's amount and whether it is counted, and the provider's links.
+fn a_correction_then_a_removal(together: bool) -> (Vec<(i64, bool)>, Vec<(i64, String, bool)>) {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 450, "2026-12-01", "BUS", false),
+        ],
+    );
+    for amount in [400, 450] {
+        setup
+            .import(
+                bank.account,
+                Format::Csv,
+                vec![row(None, amount, "2026-12-01", "BUS")],
+            )
+            .unwrap();
+    }
+    if together {
+        correct_p1(&setup, &bank, &["p-2"]);
+    } else {
+        correct_p1(&setup, &bank, &[]);
+        setup.provider_update(&bank, vec![], &["p-2"]);
+    }
+    (amounts(&setup), provider_links(path(&setup)))
+}
+
+#[test]
+fn a_correction_and_a_removal_of_the_copy_it_lands_on_end_the_same_in_one_update_or_two() {
+    let together = a_correction_then_a_removal(true);
+    assert_eq!(
+        together.0,
+        [(400, true), (450, true)],
+        "the first file reports 400, and the second file and the provider 450"
+    );
+    assert_eq!(a_correction_then_a_removal(false), together);
+}
+
 #[test]
 fn a_correction_that_moves_the_provider_s_link_off_a_shared_copy_moves_its_other_copy_of_the_purchase_onto_it()
  {
@@ -3333,6 +3373,29 @@ fn every_order_moves_a_correction_onto_a_copy_another_file_reports() {
         Step::Import(vec![(1, 1)]),
         Step::Classify(1, false),
         Step::Modify(0, (1, 1), None),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_counts_once_a_correction_onto_a_copy_the_provider_removes_in_a_later_update() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Modify(0, (1, 1), None),
+        Step::Remove(1),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_counts_once_a_correction_onto_a_copy_the_provider_removes_in_the_same_update() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Modify(0, (1, 1), Some(0)),
     ])
     .unwrap();
 }
