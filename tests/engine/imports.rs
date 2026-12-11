@@ -1,6 +1,6 @@
 //! Runs `bagang import` against `bagang serve`: the owner commands that import a bank file into an account over the owner socket (ADR-0024).
 
-use crate::common::{Folders, Server, stdout};
+use crate::common::{Folders, Server, create_key, point_at, stdout};
 use serde_json::Value;
 
 /// The answer printed by a `bagang` command.
@@ -165,4 +165,72 @@ fn a_csv_import_that_leaves_out_part_of_the_layout_is_a_usage_error() {
     let mut two_digit_year = full;
     two_digit_year[10] = "MM/DD/YY";
     assert_eq!(folders.run(&two_digit_year).status.code(), Some(2));
+}
+
+#[test]
+fn the_owner_marks_a_copy_from_a_second_file_as_a_duplicate_and_undoes_the_mark() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    point_at(&folders, &server);
+    let account =
+        printed(&folders.run(&["account", "create", "Checking"]))["data"]["id"].to_string();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("april.csv"), APRIL).unwrap();
+    let run = |args: &[&str]| {
+        folders
+            .command(args)
+            .current_dir(work.path())
+            .output()
+            .unwrap()
+    };
+    assert!(run(&csv_args(&account, "USD")).status.success());
+    // The same coffee, posted two days later by the second file: the engine does not match it.
+    std::fs::write(
+        work.path().join("april.csv"),
+        "Date,Description,Debit,Credit\n12/3/2026,COFFEE SHOP,12.34,\n",
+    )
+    .unwrap();
+    let second = printed(&run(&csv_args(&account, "USD")));
+    assert_eq!(second["data"]["added"], 1, "{second}");
+    let key = create_key(&folders, "reader", "read-only");
+    let uncategorized = || {
+        let output = folders
+            .command(&["overview", "--from", "2026-12-01", "--to", "2026-12-31"])
+            .env("BAGANG_API_KEY", &key)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        printed(&output)["data"]["uncategorized"]["count"].clone()
+    };
+    assert_eq!(uncategorized(), 3);
+
+    let marked = run(&["duplicate", "3", "--of", "1"]);
+    assert!(marked.status.success(), "{marked:?}");
+    assert_eq!(printed(&marked)["data"]["marked"], true);
+    assert_eq!(uncategorized(), 2);
+    let again = run(&["duplicate", "3", "--of", "1"]);
+    assert_eq!(printed(&again)["data"]["marked"], false);
+    let itself = run(&["duplicate", "1", "--of", "1"]);
+    assert_eq!(itself.status.code(), Some(1), "{itself:?}");
+    assert_eq!(printed(&itself)["error"]["code"], "duplicate_of_itself");
+    let unnamed = run(&["duplicate", "3"]);
+    assert_eq!(unnamed.status.code(), Some(2), "{unnamed:?}");
+
+    let history = folders
+        .command(&["history"])
+        .env("BAGANG_API_KEY", &key)
+        .output()
+        .unwrap();
+    let history = printed(&history);
+    let batch = history["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["operation"] == "mark_duplicate")
+        .unwrap()["batch"]
+        .to_string();
+    let undone = run(&["undo", &batch, "--owner"]);
+    assert!(undone.status.success(), "{undone:?}");
+    assert_eq!(printed(&undone)["data"]["restored"], 1);
+    assert_eq!(uncategorized(), 3);
 }
