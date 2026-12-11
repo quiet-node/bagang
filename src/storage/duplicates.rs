@@ -7,13 +7,13 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
 impl Journal<'_> {
-    /// Marks `transaction` as a duplicate of `of`, and journals the mark on `transaction`. Its category and links are kept. The same mark made again changes nothing and returns false. A transaction marked as a duplicate of another transaction, a transaction named as a duplicate of itself, and a kept transaction that is not counted are refused.
+    /// Marks `transaction` as a duplicate of `of`, and journals the mark on `transaction`. Its category and links are kept. The same mark made again changes nothing and returns false. A transaction marked as a duplicate of another transaction, a transaction named as a duplicate of itself, a pending transaction, whose mark would not pass to its posted version, and a kept transaction that is not counted are refused. The two may be in different accounts and of different amounts.
     pub(crate) fn mark_duplicate(
         &mut self,
         transaction: TransactionId,
         of: TransactionId,
     ) -> Result<bool, StorageError> {
-        let marked = self.duplicate_of(transaction)?;
+        let (marked, pending) = self.marking(transaction)?;
         let kept_counted = self.counted(of)?;
         if transaction == of {
             return Err(StorageError::DuplicateOfItself(transaction));
@@ -27,6 +27,9 @@ impl Journal<'_> {
                 });
             }
             None => {}
+        }
+        if pending {
+            return Err(StorageError::TransactionPending(transaction));
         }
         if !kept_counted {
             return Err(StorageError::KeptNotCounted(of));
@@ -44,21 +47,21 @@ impl Journal<'_> {
         Ok(true)
     }
 
-    /// The transaction `transaction` is marked as a duplicate of, if any.
-    fn duplicate_of(
+    /// The transaction `transaction` is marked as a duplicate of, if any, and whether it is pending.
+    fn marking(
         &self,
         transaction: TransactionId,
-    ) -> Result<Option<TransactionId>, StorageError> {
-        let found: Option<Option<i64>> = self
+    ) -> Result<(Option<TransactionId>, bool), StorageError> {
+        let found: Option<(Option<i64>, bool)> = self
             .tx
             .query_row(
-                "SELECT duplicate_of_id FROM transactions WHERE id = ?1",
+                "SELECT duplicate_of_id, state = 'pending' FROM transactions WHERE id = ?1",
                 params![transaction.0],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let marked = found.ok_or(StorageError::TransactionNotFound(transaction))?;
-        Ok(marked.map(TransactionId))
+        let (marked, pending) = found.ok_or(StorageError::TransactionNotFound(transaction))?;
+        Ok((marked.map(TransactionId), pending))
     }
 
     /// Whether `transaction` is in the counted set, read from the one counted predicate (ADR-0023 decision 29).

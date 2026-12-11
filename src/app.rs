@@ -49,7 +49,7 @@ pub enum Command {
     /// Import a bank file into an account. Owner commands: they need no key and run over the owner socket. An import is not undone; it is excluded.
     #[command(subcommand)]
     Import(ImportCommand),
-    /// Mark a transaction as a duplicate of another that the engine did not match, such as one purchase that two sources report on different dates. The duplicate is kept and is no longer counted; the transaction kept must be counted. An owner command: it needs no key and runs over the owner socket. Undo it with bagang undo <batch> --owner.
+    /// Mark a transaction as a duplicate of another that the engine did not match, such as one purchase that two sources report on different dates. The duplicate must be posted, and may be in another account or of another amount; it is kept and is no longer counted. The transaction kept must be counted. An owner command: it needs no key and runs over the owner socket. Undo it with bagang undo <batch> --owner.
     Duplicate {
         /// The identifier of the transaction to mark as a duplicate.
         transaction: i64,

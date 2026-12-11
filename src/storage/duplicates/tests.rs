@@ -1,6 +1,6 @@
 use crate::storage::testing::{
-    StoredBatch, StoredEntry, add_account, add_connection, add_spending_category, add_transaction,
-    batches, classify, duplicates, end_links, entries, links, transactions,
+    StoredBatch, StoredEntry, add_account, add_amount, add_connection, add_spending_category,
+    add_transaction, batches, classify, duplicates, end_links, entries, links, transactions,
 };
 use crate::storage::{
     AccountId, Actor, BatchId, DATABASE_FILE, Database, Mode, NewBatch, Opened, Operation,
@@ -147,6 +147,47 @@ fn the_kept_transaction_must_be_counted_and_nothing_is_written_otherwise() {
     assert_eq!(setup.written(), before);
     assert_eq!(duplicates(&setup.path)[0], None);
     assert!(transactions(&setup.path)[0].counted);
+}
+
+#[test]
+fn a_pending_transaction_is_never_marked_and_no_batch_is_written() {
+    let setup = setup();
+    let kept = setup.posted("2026-12-01");
+    let pending = add_transaction(
+        &setup.path,
+        setup.account,
+        "2026-12-01",
+        "COFFEE",
+        "pending",
+    );
+    let before = setup.written();
+    let error = setup.mark(pending, kept).unwrap_err();
+    assert!(
+        matches!(error, StorageError::TransactionPending(transaction) if transaction == pending),
+        "{error:?}"
+    );
+    assert_eq!(setup.written(), before);
+    assert_eq!(duplicates(&setup.path), [None, None]);
+}
+
+#[test]
+fn a_copy_in_another_account_of_another_amount_is_marked_and_the_purchase_is_counted_once() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-2", "token-2");
+    let other = add_account(&setup.path, connection, "account-2");
+    let kept = setup.posted("2026-12-01");
+    let copy = add_amount(&setup.path, other, 1250, "posted");
+    let counted_total = |setup: &Setup| -> i64 {
+        transactions(&setup.path)
+            .iter()
+            .filter(|transaction| transaction.counted)
+            .map(|transaction| transaction.amount)
+            .sum()
+    };
+    assert_eq!(counted_total(&setup), 1234 + 1250);
+    assert!(setup.mark(copy, kept).unwrap().1);
+    assert_eq!(counted_total(&setup), 1234);
+    assert_eq!(duplicates(&setup.path), [None, Some(kept)]);
 }
 
 #[test]

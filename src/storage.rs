@@ -164,6 +164,9 @@ pub(crate) enum StorageError {
     /// A transaction is named as a duplicate of itself.
     #[error("a transaction is not a duplicate of itself")]
     DuplicateOfItself(TransactionId),
+    /// The transaction to mark as a duplicate is pending (ADR-0006 decision 9).
+    #[error("a pending transaction is not marked as a duplicate")]
+    TransactionPending(TransactionId),
     /// The transaction a duplicate mark keeps is not counted (ADR-0006 decision 9).
     #[error("the transaction kept is not counted")]
     KeptNotCounted(TransactionId),

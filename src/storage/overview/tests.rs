@@ -235,31 +235,27 @@ fn a_period_with_no_transaction_has_every_line_at_zero() {
 }
 
 #[test]
-fn a_copy_the_owner_marks_as_a_duplicate_leaves_its_line_and_the_pending_line() {
+fn a_copy_the_owner_marks_as_a_duplicate_leaves_its_line() {
     let setup = setup();
     let kept = setup.add(1234, "2026-03-01", "posted", Some(DINING), Sources::Live);
     let copy = setup.add(1234, "2026-03-03", "posted", Some(DINING), Sources::Live);
-    let pending_kept = setup.add(500, "2026-03-04", "posted", None, Sources::Live);
-    let pending_copy = setup.add(500, "2026-03-04", "pending", None, Sources::Live);
+    setup.add(500, "2026-03-04", "pending", None, Sources::Live);
     let before = setup.overview("2026-03-01", "2026-03-31").unwrap();
     assert_eq!(before.spending[0].total, Cents::new(2468));
-    assert_eq!(before.pending, line(500, 1));
-    for (transaction, of) in [(copy, kept), (pending_copy, pending_kept)] {
-        let batch = crate::storage::NewBatch {
-            actor: crate::storage::Actor::Owner,
-            operation: crate::storage::Operation::MarkDuplicate,
-            now: jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap(),
-        };
-        let (_, marked) = setup
-            .database
-            .write(batch, crate::storage::Mode::Save, move |journal| {
-                journal.mark_duplicate(TransactionId(transaction), TransactionId(of))
-            })
-            .blocking_recv()
-            .unwrap()
-            .unwrap();
-        assert!(marked);
-    }
+    let batch = crate::storage::NewBatch {
+        actor: crate::storage::Actor::Owner,
+        operation: crate::storage::Operation::MarkDuplicate,
+        now: jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap(),
+    };
+    let (_, marked) = setup
+        .database
+        .write(batch, crate::storage::Mode::Save, move |journal| {
+            journal.mark_duplicate(TransactionId(copy), TransactionId(kept))
+        })
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(marked);
     let after = setup.overview("2026-03-01", "2026-03-31").unwrap();
     assert_eq!(
         after,
@@ -269,7 +265,6 @@ fn a_copy_the_owner_marks_as_a_duplicate_leaves_its_line_and_the_pending_line() 
                 name: "Dining out".to_owned(),
                 total: Cents::new(1234),
             }],
-            pending: line(0, 0),
             ..before
         }
     );

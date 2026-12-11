@@ -17,7 +17,7 @@ pub(crate) struct MarkedDuplicate {
     pub(crate) marked: bool,
 }
 
-/// Marks one transaction as a duplicate of another in one owner batch: its row, category, and links are kept, and it is no longer counted (ADR-0006 decision 9). The transaction kept must be counted. Marking it again as a duplicate of the same transaction changes nothing and writes no batch. The owner undo command undoes the batch. An owner command.
+/// Marks one transaction as a duplicate of another in one owner batch: its row, category, and links are kept, and it is no longer counted (ADR-0006 decision 9). The transaction marked must be posted, and the transaction kept must be counted; they may be in different accounts and of different amounts. Marking it again as a duplicate of the same transaction changes nothing and writes no batch. The owner undo command undoes the batch. An owner command.
 pub(crate) async fn mark_duplicate(
     database: &Database,
     caller: Caller,

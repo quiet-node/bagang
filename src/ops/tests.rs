@@ -149,6 +149,9 @@ fn every_error() -> Vec<OpError> {
         OpError::KeptNotCounted {
             of: TransactionId(4),
         },
+        OpError::TransactionPending {
+            transaction: TransactionId(5),
+        },
         OpError::AlreadyMarked {
             transaction: TransactionId(5),
             of: TransactionId(4),
@@ -229,6 +232,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::AlreadyUndone { .. } => {}
             OpError::DuplicateOfItself { .. }
             | OpError::KeptNotCounted { .. }
+            | OpError::TransactionPending { .. }
             | OpError::AlreadyMarked { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
@@ -306,6 +310,7 @@ fn codes_are_stable() {
             "too_many_transactions",
             "transaction_not_found",
             "transaction_not_in_queue",
+            "transaction_pending",
             "transfer_needs_full_key",
             "unknown_operation",
             "unreadable_rows",
@@ -385,6 +390,10 @@ fn a_storage_error_maps_to_its_code() {
     assert_eq!(
         code(StorageError::KeptNotCounted(TransactionId(4))),
         "kept_not_counted"
+    );
+    assert_eq!(
+        code(StorageError::TransactionPending(TransactionId(5))),
+        "transaction_pending"
     );
     assert_eq!(
         code(StorageError::AlreadyMarked {

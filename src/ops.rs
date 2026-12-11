@@ -425,6 +425,9 @@ pub(crate) enum OpError {
     /// A duplicate mark names one transaction on both sides.
     #[error("transaction {} cannot be a duplicate of itself", transaction.0)]
     DuplicateOfItself { transaction: TransactionId },
+    /// The transaction to mark as a duplicate is pending, and its mark would not pass to its posted version (ADR-0006 decision 9).
+    #[error("transaction {} is pending, and only a posted transaction is marked as a duplicate", transaction.0)]
+    TransactionPending { transaction: TransactionId },
     /// The transaction a duplicate mark keeps is not counted (ADR-0006 decision 9).
     #[error("transaction {} is not counted, so it cannot be kept as the original of a duplicate", of.0)]
     KeptNotCounted { of: TransactionId },
@@ -546,6 +549,7 @@ impl OpError {
             Self::AlreadyUndone { .. } => "already_undone",
             Self::DuplicateOfItself { .. } => "duplicate_of_itself",
             Self::KeptNotCounted { .. } => "kept_not_counted",
+            Self::TransactionPending { .. } => "transaction_pending",
             Self::AlreadyMarked { .. } => "already_marked",
             Self::RuleNotFound { .. } => "rule_not_found",
             Self::CategoryDiffers { .. } => "category_differs",
@@ -699,6 +703,9 @@ impl OpError {
             Self::KeptNotCounted { .. } => {
                 "keep a posted transaction that is not marked as a duplicate and that a live source reports; find transactions shows which are counted"
             }
+            Self::TransactionPending { .. } => {
+                "wait until the transaction posts, then mark its posted version"
+            }
             Self::AlreadyMarked { .. } => {
                 "nothing to mark: to mark it as a duplicate of another transaction, undo the batch that marked it with bagang undo <batch> --owner first"
             }
@@ -765,6 +772,9 @@ impl From<StorageError> for OpError {
             StorageError::AlreadyUndone { batch, by } => Self::AlreadyUndone { batch, by },
             StorageError::DuplicateOfItself(transaction) => Self::DuplicateOfItself { transaction },
             StorageError::KeptNotCounted(of) => Self::KeptNotCounted { of },
+            StorageError::TransactionPending(transaction) => {
+                Self::TransactionPending { transaction }
+            }
             StorageError::AlreadyMarked { transaction, of } => {
                 Self::AlreadyMarked { transaction, of }
             }

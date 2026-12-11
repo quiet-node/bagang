@@ -274,6 +274,12 @@ async fn each_code_has_its_status() {
             StatusCode::CONFLICT,
         ),
         (
+            OpError::TransactionPending {
+                transaction: TransactionId(5),
+            },
+            StatusCode::CONFLICT,
+        ),
+        (
             OpError::AlreadyMarked {
                 transaction: TransactionId(5),
                 of: TransactionId(4),

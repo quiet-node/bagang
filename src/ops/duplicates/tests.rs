@@ -104,12 +104,20 @@ async fn each_refusal_answers_with_its_code() {
     let copy = fixture.posted("2026-12-03");
     let other = fixture.posted("2026-12-04");
     let unlinked = fixture.posted("2026-12-05");
+    let pending = add_transaction(
+        &fixture.path,
+        fixture.account,
+        "2026-12-06",
+        "COFFEE",
+        "pending",
+    );
     end_links(&fixture.path, unlinked);
     fixture.mark(Caller::Owner, copy, kept).await.unwrap();
     for (transaction, of, code) in [
         (other, unlinked, "kept_not_counted"),
         (other, copy, "kept_not_counted"),
         (kept, kept, "duplicate_of_itself"),
+        (pending, kept, "transaction_pending"),
         (copy, other, "already_marked"),
         (TransactionId(99), kept, "transaction_not_found"),
         (other, TransactionId(99), "transaction_not_found"),
