@@ -10,6 +10,7 @@ mod find;
 mod history;
 mod imports;
 mod keys;
+mod overview;
 mod plaid_keys;
 mod restore;
 mod sync_status;
@@ -41,6 +42,7 @@ pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
 };
+pub(crate) use overview::{OverviewRequest, overview};
 pub(crate) use plaid_keys::{SetPlaidKeysRequest, set_plaid_keys};
 pub(crate) use restore::{RestoreRequest, check_restore, restore};
 pub(crate) use sync_status::{SyncStatusRequest, accounts_and_sync_status};

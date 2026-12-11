@@ -10,9 +10,9 @@ use crate::ops::{
     AnswerSignInRequest, BackupRequest, CategoriesRequest, Change, CloseAccountRequest,
     ConnectBankRequest, CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest,
     ExcludeImportRequest, FindRequest, HistoryRequest, ImportCsvRequest, ImportOfxRequest,
-    ListAccountsRequest, ListKeysRequest, RemoveConnectionRequest, RemoveKeyRequest,
-    RepairConnectionRequest, RestoreRequest, SetPlaidKeysRequest, SignInAnswer, SignInRequest,
-    StatusRequest, SyncStatusRequest, VERSION, WorkQueueRequest,
+    ListAccountsRequest, ListKeysRequest, OverviewRequest, RemoveConnectionRequest,
+    RemoveKeyRequest, RepairConnectionRequest, RestoreRequest, SetPlaidKeysRequest, SignInAnswer,
+    SignInRequest, StatusRequest, SyncStatusRequest, VERSION, WorkQueueRequest,
 };
 use crate::plaid::Environment;
 use crate::secret::Secret;
@@ -755,6 +755,22 @@ pub(crate) async fn find(
         cursor: args.cursor.map(TransactionId),
     };
     agent_operation(settings, key, "find_transactions", &request).await
+}
+
+/// Runs `bagang overview`, the agent operation `overview`, as [`agent_operation`] does.
+pub(crate) async fn overview(
+    settings: &Settings,
+    key: Option<&Secret>,
+    from: jiff::civil::Date,
+    to: jiff::civil::Date,
+    cursor: Option<i64>,
+) -> anyhow::Result<ExitCode> {
+    let request = OverviewRequest {
+        from,
+        to,
+        cursor: cursor.map(CategoryId),
+    };
+    agent_operation(settings, key, "overview", &request).await
 }
 
 /// Runs `bagang sync-status`, the agent operation `accounts_and_sync_status`, as [`agent_operation`] does.

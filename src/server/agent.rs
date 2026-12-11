@@ -55,6 +55,7 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Durati
             "/op/find_transactions",
             post(find_transactions).fallback(unknown),
         )
+        .route("/op/overview", post(overview).fallback(unknown))
         .route(
             "/op/accounts_and_sync_status",
             post(accounts_and_sync_status).fallback(unknown),
@@ -121,6 +122,17 @@ async fn find_transactions(
 ) -> Response {
     run(engine, body, move |database, request| async move {
         ops::find_transactions(&database, caller, request).await
+    })
+    .await
+}
+
+async fn overview(
+    State(engine): State<Engine>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    run(engine, body, move |database, request| async move {
+        ops::overview(&database, caller, request).await
     })
     .await
 }

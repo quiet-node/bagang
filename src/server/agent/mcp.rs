@@ -7,7 +7,7 @@
 use super::{REQUEST_LIMIT, within};
 use crate::ops::{
     self, Caller, CategoriesRequest, ClassifyRequest, EditCategoriesRequest, FindRequest,
-    HistoryRequest, OpError, SyncStatusRequest, UndoRequest, WorkQueueRequest,
+    HistoryRequest, OpError, OverviewRequest, SyncStatusRequest, UndoRequest, WorkQueueRequest,
 };
 use crate::server::{ErrorBody, Failure, INTERNAL_ANSWER, Success, answer};
 use crate::storage::Database;
@@ -176,6 +176,23 @@ impl Tools {
         let database = Arc::clone(&self.database);
         self.run(&parts, async move |caller| {
             ops::find_transactions(&database, caller, request?).await
+        })
+        .await
+    }
+
+    /// Overview (ADR-0025 decision 1).
+    #[tool(
+        name = "overview",
+        description = "Where the money went in a period of posted dates, from and to (YYYY-MM-DD, both included). Spending per spending category, 50 categories a page with a cursor and a total, and on every page income (total), transfers, pending, and uncategorized (each a total and a count). Amounts are cents; positive is money that left the account, so a refund reduces its category and money received, such as a salary, is negative. Pending counts pending transactions; every other line counts only posted transactions that are not marked as a duplicate and that a source still reports. Needs a read-only or full key."
+    )]
+    async fn overview(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(Arguments(request)): Parameters<Arguments<OverviewRequest>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let database = Arc::clone(&self.database);
+        self.run(&parts, async move |caller| {
+            ops::overview(&database, caller, request?).await
         })
         .await
     }

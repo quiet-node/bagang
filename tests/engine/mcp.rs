@@ -216,6 +216,7 @@ fn a_2025_11_25_client_lists_the_tools_writes_and_reads_back() {
             "edit_categories",
             "find_transactions",
             "history",
+            "overview",
             "undo",
             "work_queue"
         ]
@@ -558,6 +559,55 @@ fn a_read_only_key_finds_transactions_and_reads_the_sync_status_and_a_sorter_is_
         .count();
     assert_eq!(refusals, 2, "{log}");
     for secret in [reader.as_str(), sorter.as_str(), "ZEBRA"] {
+        assert!(!log.contains(secret), "the log holds {secret}: {log}");
+    }
+}
+
+#[test]
+fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
+    let (folders, server) = engine();
+    let reader = create_key(&folders, "reader", "read-only");
+    let sorter = create_key(&folders, "sorter", "sorter");
+    let mut client = Client2025::connect(&server, &reader);
+    let listed = client.request("tools/list", json!({})).message();
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "overview")
+        .unwrap()
+        .clone();
+    for field in ["from", "to", "cursor"] {
+        assert!(
+            tool["inputSchema"]["properties"][field].is_object(),
+            "{field}: {tool}"
+        );
+    }
+    let period = json!({"from": "2026-03-01", "to": "2026-03-31"});
+    let (read, is_error) = client.call("overview", period.clone());
+    assert!(!is_error, "{read}");
+    assert_eq!(read["data"]["spending"], json!([]));
+    assert_eq!(read["data"]["pending"], json!({"total": 0, "count": 0}));
+    let (refused, is_error) = tool_2026(&server, &sorter, "overview", period);
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "not_allowed");
+    let (invalid, is_error) =
+        tool_2026(&server, &reader, "overview", json!({"from": "2026-03-01"}));
+    assert!(is_error);
+    assert_eq!(invalid["error"]["code"], "invalid_request");
+
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    let refusals = log
+        .lines()
+        .filter(|line| {
+            line.contains("refused")
+                && line.contains("agent=sorter")
+                && line.contains("not_allowed")
+        })
+        .count();
+    assert_eq!(refusals, 1, "{log}");
+    for secret in [reader.as_str(), sorter.as_str()] {
         assert!(!log.contains(secret), "the log holds {secret}: {log}");
     }
 }

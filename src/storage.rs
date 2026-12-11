@@ -13,6 +13,7 @@ mod imports;
 mod jobs;
 mod journal;
 mod keys;
+mod overview;
 mod restore;
 mod rules;
 mod sign_in;
@@ -36,6 +37,7 @@ pub(crate) use jobs::JobRecord;
 pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
 pub(crate) use keys::{Key, KeyId, KeyKind};
+pub(crate) use overview::{CategorySpending, Line};
 pub(crate) use restore::{LostConnection, RestoreError};
 #[cfg(test)]
 pub(crate) use rules::SetBy;

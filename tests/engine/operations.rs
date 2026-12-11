@@ -673,3 +673,67 @@ fn a_sorter_key_is_refused_both_and_the_log_holds_no_key_and_no_search_text() {
         assert!(!log.contains(secret), "the log holds {secret}: {log}");
     }
 }
+
+#[test]
+fn an_overview_without_both_days_of_its_period_is_a_usage_error() {
+    let folders = Folders::new();
+    for args in [
+        &["overview", "--from", "2026-03-01"][..],
+        &["overview", "--to", "2026-03-31"],
+        &["overview", "--from", "20260301", "--to", "2026-03-31"],
+    ] {
+        let output = folders.run(args);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(stdout(&output).is_empty());
+    }
+}
+
+#[test]
+fn the_overview_answers_a_read_only_or_full_key_and_a_sorter_s_refusal_is_logged_with_no_key() {
+    let e = engine();
+    let period = ["overview", "--from", "2026-03-01", "--to", "2026-03-31"];
+    for key in [&e.read_only, &e.full] {
+        let output = agent(&e.folders, key, &period);
+        assert!(output.status.success(), "{output:?}");
+        let answer = printed(&output);
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(answer["data"]["spending"], serde_json::json!([]));
+        assert_eq!(answer["data"]["total"], 0);
+        assert_eq!(answer["data"]["income"], 0);
+        for line in ["transfers", "pending", "uncategorized"] {
+            assert_eq!(
+                answer["data"][line],
+                serde_json::json!({"total": 0, "count": 0}),
+                "{line}"
+            );
+        }
+    }
+    refused(&agent(&e.folders, &e.sorter, &period), "not_allowed");
+    let Engine {
+        folders,
+        server,
+        full,
+        read_only,
+        sorter,
+    } = e;
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    let lines = |words: &[&str]| {
+        log.lines()
+            .filter(|line| words.iter().all(|word| line.contains(word)))
+            .count()
+    };
+    assert_eq!(
+        lines(&["refused", "agent=sorter", "not_allowed"]),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        lines(&["read", "agent=reader", "op=\"overview\"", "count=0"]),
+        1,
+        "{log}"
+    );
+    for secret in [full.as_str(), read_only.as_str(), sorter.as_str()] {
+        assert!(!log.contains(secret), "the log holds {secret}: {log}");
+    }
+}
