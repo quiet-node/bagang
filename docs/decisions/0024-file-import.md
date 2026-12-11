@@ -7,6 +7,7 @@
 - **Amended:** 2026-12-09, the form of a CSV file and the date formats its command accepts (decision 18); the open item on date formats closed
 - **Amended:** 2026-12-09, the bank's identifier in an OFX file is at most 255 bytes of printable ASCII, and an identifier that more than one transaction of a file carries makes each of them unreadable (decision 17, #37)
 - **Amended:** 2026-12-11, the owner's undo of an exclusion is refused when it would count a purchase twice (decision 14, [ADR-0006](0006-duplicate-removal.md) decision 13, [#156](https://github.com/quiet-node/bagang/pull/156))
+- **Amended:** 2026-12-11, a removed connection's links to posted transactions stay live, and its links to pending transactions end ([#155](https://github.com/quiet-node/bagang/issues/155))
 
 ## Context
 
@@ -33,7 +34,7 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 ### Accounts for file import
 
 12. **The owner can create an account with no provider.** The command names the account. Such an account receives transactions only from file import.
-13. **The owner can list accounts and close an account.** An account that belongs to a provider connection cannot be closed while the connection exists. Removing the connection closes its accounts. The removed connection is kept, and its links stay live ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 13). A closed account keeps its history, and its transactions stay counted. It accepts no import. A closed account is also reopened when the owner confirms, while connecting a bank, that an account the new connection supplies is the same account; it then belongs to the new connection ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5). Closing an account is journaled, and the owner can undo it. Creating an account is journaled and is not undone; an account created by mistake is closed.
+13. **The owner can list accounts and close an account.** An account that belongs to a provider connection cannot be closed while the connection exists. Removing the connection closes its accounts. The removed connection is kept, and its links to posted transactions stay live ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 13). A closed account keeps its history, and its transactions stay counted. It accepts no import. A closed account is also reopened when the owner confirms, while connecting a bank, that an account the new connection supplies is the same account; it then belongs to the new connection ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5). Closing an account is journaled, and the owner can undo it. Creating an account is journaled and is not undone; an account created by mistake is closed.
 
 ### Excluding an import
 
