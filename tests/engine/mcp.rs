@@ -328,8 +328,7 @@ fn the_history_tool_lists_the_changes_of_a_time_range() {
     let description = tool["description"].as_str().unwrap();
     for named in [
         "at or after from and before to",
-        "in UTC such as 2026-03-01T00:00:00Z",
-        "at most 3 decimal places of a second",
+        "in UTC as YYYY-MM-DDTHH:MM:SSZ with at most 3 decimal places of a second",
         "whose to is not after its from lists nothing",
     ] {
         assert!(description.contains(named), "{named}: {description}");

@@ -11,7 +11,7 @@ use jiff::Timestamp;
 pub(crate) struct HistoryRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) agent: Option<String>,
-    /// Only entries made at or after this time, in UTC, such as 2026-03-01T00:00:00Z.
+    /// Only entries made at or after this time, in UTC as YYYY-MM-DDTHH:MM:SSZ with at most 3 decimal places of a second, such as 2026-03-01T00:00:00Z.
     #[serde(
         default,
         deserialize_with = "time",
@@ -19,7 +19,7 @@ pub(crate) struct HistoryRequest {
     )]
     #[schemars(with = "Option<String>")]
     pub(crate) from: Option<Timestamp>,
-    /// Only entries made before this time, in UTC, such as 2026-04-01T00:00:00Z.
+    /// Only entries made before this time, in UTC as YYYY-MM-DDTHH:MM:SSZ with at most 3 decimal places of a second, such as 2026-04-01T00:00:00Z.
     #[serde(
         default,
         deserialize_with = "time",
