@@ -825,6 +825,38 @@ async fn undoing_a_correction_keeps_the_restored_category_following_its_pending_
 }
 
 #[tokio::test]
+async fn after_a_chain_of_three_undos_undoing_the_first_batch_still_reaches_the_posted_version() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    e.sync(vec![provided("p-1", "CAFE", true)], &[])
+        .await
+        .unwrap();
+    let pending = e.id_of("CAFE");
+    let classified = e.classify(&full, vec![direct(pending, DINING)]).await;
+    let corrected = e
+        .correct_transaction(&full, pending, DINING, GROCERIES)
+        .await;
+    post_the_pending_purchase(&e).await;
+    let mut target = corrected;
+    for expected in [DINING, GROCERIES, DINING] {
+        let undone = e.undo(&full, target, false).await.unwrap();
+        assert_eq!((undone.restored, undone.left.len()), (2, 0));
+        assert_eq!(e.categories()[0].0, e.categories()[1].0);
+        assert_eq!(e.categories()[1].0, Some(expected.0));
+        target = undone.batch.unwrap();
+    }
+
+    let undone = e.undo(&full, classified, false).await.unwrap();
+
+    assert_eq!((undone.restored, undone.left.len()), (2, 0));
+    assert_eq!(
+        e.categories(),
+        vec![(None, None, None); 2],
+        "the posted version holds no category the undone first batch set"
+    );
+}
+
+#[tokio::test]
 async fn undoing_an_undo_never_reaches_a_posted_version_the_undone_batch_never_set() {
     let e = engine();
     let full = e.agent("claude", KeyKind::Full).await;

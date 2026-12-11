@@ -44,11 +44,12 @@ enum Change {
         old: CategoryId,
         new: CategoryId,
     },
-    /// The batch changed this transaction's category from `old` to `new`.
+    /// The batch changed this transaction's category from `old` to `new`, carried over from `carried_from` when the entry names one.
     Category {
         transaction: TransactionId,
         old: Category,
         new: Category,
+        carried_from: Option<TransactionId>,
     },
 }
 
@@ -81,6 +82,16 @@ fn parse_category(text: Option<&str>) -> Result<Category, StorageError> {
             "a category entry has no category or setter".into(),
         )),
     }
+}
+
+/// The transaction a category entry, as JSON text, names as the one its value carried over from, or `None`.
+fn carried_from(text: Option<&str>) -> Result<Option<TransactionId>, StorageError> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let value: Value =
+        serde_json::from_str(text).map_err(|error| StorageError::Internal(Box::new(error)))?;
+    Ok(value["carried_from"].as_i64().map(TransactionId))
 }
 
 /// The category a rule's category entry holds as JSON text: `{"category": 2}`.
@@ -185,10 +196,11 @@ impl Journal<'_> {
                 transaction,
                 old,
                 new,
+                carried_from,
             } = change
             {
                 if reached.insert(*transaction) {
-                    self.restore(target, *transaction, *old, *new, None, &mut undone)?;
+                    self.restore(target, *transaction, *old, *new, *carried_from, &mut undone)?;
                 }
                 for (carried, from) in carried_to(&carries, *transaction, *new) {
                     if reached.insert(carried) {
@@ -226,6 +238,7 @@ impl Journal<'_> {
                     transaction: TransactionId(transaction),
                     old: parse_category(old.as_deref())?,
                     new: parse_category(new.as_deref())?,
+                    carried_from: carried_from(new.as_deref())?,
                 }),
                 (None, Some(rule), None) => {
                     let made: Value = serde_json::from_str(new.as_deref().unwrap_or("null"))

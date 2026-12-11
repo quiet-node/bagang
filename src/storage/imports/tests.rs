@@ -2265,8 +2265,10 @@ enum Step {
     Exclude(usize),
     /// An agent's classify of one transaction of the work queue, a pending one when true, in a batch of its own.
     Classify(usize, bool),
-    /// The agent's undo of its latest classify or correct batch that is not undone.
+    /// The agent's undo of its latest classify, correct, or redo batch that is not undone.
     Undo,
+    /// The agent's undo of its latest undo that is not undone, which applies the batch that undo reversed again.
+    Redo,
     /// A rule that matches every transaction, made once.
     Rule,
     /// An agent's correction of one transaction that has a category, in a batch of its own.
@@ -2291,6 +2293,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (any::<usize>(), any::<bool>())
             .prop_map(|(chosen, pending)| Step::Classify(chosen, pending)),
         1 => Just(Step::Undo),
+        1 => Just(Step::Redo),
         1 => Just(Step::Rule),
         2 => any::<usize>().prop_map(Step::Include),
         2 => (any::<usize>(), (0_i64..2, 1_u8..3), prop::option::of(any::<usize>()))
@@ -2364,6 +2367,47 @@ fn counted_by_id(path: &Path) -> std::collections::BTreeMap<i64, ((i64, u8), boo
             (stored.id.0, ((stored.amount - 100, day), stored.counted))
         })
         .collect()
+}
+
+/// The agent's undo of `target`, and the batch it wrote.
+fn agent_undo(
+    setup: &Setup,
+    key: crate::storage::KeyId,
+    target: crate::storage::BatchId,
+) -> (crate::storage::BatchId, crate::storage::undo::Undone) {
+    let batch = NewBatch {
+        actor: Actor::Agent(key),
+        operation: Operation::Undo,
+        now: now(),
+    };
+    let (batch, undone) = setup
+        .database
+        .write(batch, Mode::Save, move |journal| journal.undo(target))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    (batch.unwrap(), undone)
+}
+
+/// Each batch whose undo stands: undone by a batch whose own undo does not stand.
+fn standing_undone(path: &Path) -> std::collections::BTreeSet<crate::storage::BatchId> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT id, undone_by_batch_id FROM batches ORDER BY id DESC")
+        .unwrap();
+    let batches: Vec<(i64, Option<i64>)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    // An undo is always newer than the batch it undoes, so newest first each undo's own state is known.
+    let mut undone = std::collections::BTreeSet::new();
+    for (batch, by) in batches {
+        if by.is_some_and(|by| !undone.contains(&crate::storage::BatchId(by))) {
+            undone.insert(crate::storage::BatchId(batch));
+        }
+    }
+    undone
 }
 
 /// The identifiers of the provider's transactions that a file links, live or not.
@@ -2457,6 +2501,21 @@ fn every_order_keeps_an_import_excluded_when_its_undo_would_count_a_purchase_twi
 }
 
 #[test]
+fn every_order_undoes_the_first_batch_after_a_chain_of_three_undos() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, true)]),
+        Step::Classify(0, true),
+        Step::Correct(0),
+        Step::Replace(0, 0),
+        Step::Undo,
+        Step::Redo,
+        Step::Undo,
+        Step::Undo,
+    ])
+    .unwrap();
+}
+
+#[test]
 fn every_order_matches_again_a_copy_modified_beside_a_removal() {
     every_order(vec![
         Step::Sync(vec![(0, 1, false), (1, 1, false)]),
@@ -2486,8 +2545,10 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let mut provided: Vec<(String, (i64, u8), bool, bool)> = Vec::new();
     // Each import, what it reports, and whether it is live.
     let mut imports: Vec<(ImportId, Counts, bool)> = Vec::new();
-    // The agent's classify and correct batches not undone, oldest first.
+    // The agent's classify, correct, and redo batches not undone, oldest first.
     let mut classified: Vec<crate::storage::BatchId> = Vec::new();
+    // The agent's undo batches not undone since the last classify or correct, oldest first.
+    let mut undos: Vec<crate::storage::BatchId> = Vec::new();
     // Each exclusion not undone yet, with the place of its import.
     let mut exclusions: Vec<(crate::storage::BatchId, usize)> = Vec::new();
     let mut rule_made = false;
@@ -2675,6 +2736,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                         .unwrap();
                     prop_assert!(changed);
                     classified.push(batch.unwrap());
+                    undos.clear();
                 }
             }
             Step::Classify(chosen, pending) => {
@@ -2695,22 +2757,21 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                         .unwrap()
                         .unwrap();
                     classified.push(batch.unwrap());
+                    undos.clear();
                 }
             }
             Step::Undo => {
                 if let Some(target) = classified.pop() {
-                    let batch = NewBatch {
-                        actor: Actor::Agent(key),
-                        operation: Operation::Undo,
-                        now: now(),
-                    };
-                    let (_, undone) = setup
-                        .database
-                        .write(batch, Mode::Save, move |journal| journal.undo(target))
-                        .blocking_recv()
-                        .unwrap()
-                        .unwrap();
+                    let (batch, undone) = agent_undo(&setup, key, target);
                     prop_assert!(undone.left.is_empty(), "{:?}", undone.left);
+                    undos.push(batch);
+                }
+            }
+            Step::Redo => {
+                if let Some(target) = undos.pop() {
+                    let (batch, undone) = agent_undo(&setup, key, target);
+                    prop_assert!(undone.left.is_empty(), "{:?}", undone.left);
+                    classified.push(batch);
                 }
             }
             Step::Rule => {
@@ -2753,15 +2814,15 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 );
             }
         }
-        prop_assert_eq!(
-                count(
-                    &setup.path,
-                    "SELECT count(*) FROM transactions JOIN batches ON batches.id = transactions.category_set_by_batch_id
-                     WHERE batches.undone_by_batch_id IS NOT NULL",
-                ),
-                0,
-                "no transaction holds a category set by an undone batch"
+        let undone = standing_undone(&setup.path);
+        for (transaction, (_, set_by, _)) in &categories_after {
+            prop_assert!(
+                !set_by.is_some_and(|batch| undone.contains(&batch)),
+                "{} holds a category set by {:?}, whose undo stands",
+                transaction,
+                set_by
             );
+        }
         // The counted copy holds the category: a step never stops counting a transaction with a category while it starts counting one with none of the same amount and day.
         for (transaction, (key, counted)) in &counted_after {
             let started = *counted
