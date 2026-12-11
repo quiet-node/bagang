@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
-/// The transaction held that a posted transaction of account `?1`, with amount `?2` on posted date `?3`, matches for provider connection `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and with no live link to the connection, whatever its other links. The one the most live sources report is taken first, then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
+/// The transaction held that a posted transaction of account `?1`, with amount `?2` on posted date `?3`, matches for provider connection `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and with no live link to the connection, whatever its other links. The one the most live sources report is taken first; among those no live source reports, one that holds a category is taken before one that holds none, so a purchase sent again is counted on the copy that holds its category; then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
 pub(super) const MATCH: &str = "SELECT id FROM transactions
      WHERE account_id = ?1 AND amount = ?2 AND posted_date = ?3
          AND state = 'posted' AND duplicate_of_id IS NULL
@@ -20,7 +20,11 @@ pub(super) const MATCH: &str = "SELECT id FROM transactions
          )
      ORDER BY (
              SELECT count(*) FROM live_transaction_links WHERE live_transaction_links.transaction_id = transactions.id
-         ) DESC, id
+         ) DESC,
+         category_id IS NULL AND NOT EXISTS (
+             SELECT 1 FROM live_transaction_links WHERE live_transaction_links.transaction_id = transactions.id
+         ),
+         id
      LIMIT 1";
 
 /// A provider connection's identifier.

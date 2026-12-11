@@ -1830,7 +1830,8 @@ fn a_purchase_the_provider_removes_and_sends_again_under_a_new_identifier_in_one
 }
 
 #[test]
-fn a_purchase_sent_again_links_the_oldest_of_two_copies_no_live_source_reports() {
+fn a_purchase_sent_again_links_the_copy_no_live_source_reports_that_holds_a_category_before_an_older_one()
+ {
     let setup = setup();
     let bank = setup.bank();
     setup.sync(
@@ -1854,8 +1855,70 @@ fn a_purchase_sent_again_links_the_oldest_of_two_copies_no_live_source_reports()
         .collect();
     assert_eq!(
         copies,
-        [((None, None), true), ((Some(category), Some(batch)), false)],
-        "the oldest candidate is taken (ADR-0006 decision 2), so the category stays on the copy no longer counted"
+        [((None, None), false), ((Some(category), Some(batch)), true)],
+        "the candidate that holds a category is taken before the oldest (ADR-0006 decision 2), so the counted copy holds the category"
+    );
+}
+
+#[test]
+fn a_purchase_sent_again_links_the_oldest_copy_no_live_source_reports_when_none_holds_a_category() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup.provider_update(
+        &bank,
+        vec![provider("p-3", 400, "2026-12-01", "BUS", false)],
+        &["p-2"],
+    );
+    assert_eq!(setup.counted(), (1, 400), "the purchase is counted once");
+    assert_eq!(
+        provider_links(path(&setup)),
+        [
+            (1, "p-1".to_owned(), false),
+            (2, "p-2".to_owned(), false),
+            (1, "p-3".to_owned(), true),
+        ],
+        "the oldest candidate is taken"
+    );
+}
+
+#[test]
+fn a_file_row_links_the_copy_no_live_source_reports_that_holds_a_category_before_an_older_one() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    let category = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
+    crate::storage::testing::classify(&setup.path, TransactionId(2), category);
+    setup.provider_update(&bank, vec![], &["p-1", "p-2"]);
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    assert_eq!((imported.added, imported.linked), (0, 1));
+    let counted: Vec<bool> = transactions(path(&setup))
+        .into_iter()
+        .map(|stored| stored.counted)
+        .collect();
+    assert_eq!(
+        counted,
+        [false, true],
+        "the row links the copy that holds the category"
     );
 }
 
@@ -2087,6 +2150,18 @@ fn every_order_carries_no_category_from_a_copy_another_live_source_keeps_counted
         Step::Import(vec![(0, 1)]),
         Step::Classify(1, false),
         Step::Remove(0),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_counts_the_categorized_copy_when_a_purchase_is_sent_again_after_both_copies_were_removed()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false)]),
+        Step::Classify(1, false),
+        Step::Remove(0),
+        Step::Replace(0, 0),
     ])
     .unwrap();
 }
