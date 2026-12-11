@@ -306,7 +306,7 @@ fn bank_text_is_stored_exactly_as_received_and_history_never_shows_it() {
     assert_eq!(transactions(path(&setup))[0].description, text);
     let history = setup
         .database
-        .read(|reader| reader.history(None, None, 100))
+        .read(|reader| reader.history(&crate::storage::HistoryFilter::default(), None, 100))
         .blocking_recv()
         .unwrap()
         .unwrap();

@@ -35,7 +35,7 @@ pub(crate) use category_requests::{
     CategoryChange, CategoryKind, CategoryRequest, CategoryRequestId, RequestState,
 };
 pub(crate) use find::{Filter, FoundTransaction, TransactionState};
-pub(crate) use history::{Entry, EntryId};
+pub(crate) use history::{Entry, EntryId, HistoryFilter};
 pub(crate) use imports::{Format, ImportId, ImportedRow};
 #[cfg(test)]
 pub(crate) use jobs::JobRecord;
