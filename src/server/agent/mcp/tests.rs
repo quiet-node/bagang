@@ -443,6 +443,112 @@ impl Session {
             .status()
             .as_u16()
     }
+
+    /// Cancels the open call with `notifications/cancelled`.
+    async fn cancel(&self) {
+        let cancel = serde_json::json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": 1, "reason": "the user stopped the call"}
+        });
+        let status = Self::send(&self.client, self.address, Some(&self.session), cancel)
+            .await
+            .status();
+        assert_eq!(status.as_u16(), 202);
+    }
+
+    /// Opens the session's standalone stream, where the engine's requests go once their call is over.
+    async fn standalone(&self) -> reqwest::Response {
+        let stream = self
+            .client
+            .get(format!("http://{}/mcp", self.address))
+            .header("Accept", "text/event-stream")
+            .header("Mcp-Session-Id", &self.session)
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .send()
+            .await
+            .unwrap();
+        assert!(stream.status().is_success(), "{}", stream.status());
+        stream
+    }
+
+    /// Answers every ping on `stream` until the stream ends with the session, and gives how many it answered. Fails when the session lives on past `wait`.
+    async fn until_the_session_ends(&self, mut stream: reqwest::Response, wait: Duration) -> usize {
+        let mut pending = String::new();
+        let mut pings = 0;
+        let ended = tokio::time::timeout(wait, async {
+            loop {
+                while let Some(end) = pending.find('\n') {
+                    let line: String = pending.drain(..=end).collect();
+                    if let Some(data) = line.trim_end().strip_prefix("data:")
+                        && let Ok(message) = serde_json::from_str::<serde_json::Value>(data.trim())
+                        && message["method"] == "ping"
+                    {
+                        self.respond(&message["id"], serde_json::json!({})).await;
+                        pings += 1;
+                    }
+                }
+                match stream.chunk().await {
+                    Ok(Some(chunk)) => pending.push_str(std::str::from_utf8(&chunk).unwrap()),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the session lives on after {pings} pings");
+        pings
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_2025_11_25_call_ends_the_wait_and_the_request_waits_for_the_owner() {
+    let (_dir, _path, database, caller) = with_full_key().await;
+    let keep_alive = Duration::from_secs(1);
+    let app = router_with(
+        std::sync::Arc::clone(&database),
+        Duration::from_secs(5),
+        keep_alive,
+    )
+    .layer(axum::Extension(caller));
+    let mut session = Session::start(app).await;
+    let question = session.next(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    let standalone = session.standalone().await;
+    session.cancel().await;
+    // The client answers every ping it gets: the session ends idle only because the engine stopped pinging.
+    session
+        .until_the_session_ends(standalone, keep_alive * 30)
+        .await;
+    assert_eq!(
+        only_state(&database).await,
+        crate::storage::RequestState::Waiting
+    );
+}
+
+#[tokio::test]
+async fn an_answer_sent_after_the_call_was_cancelled_applies_nothing() {
+    let (_dir, _path, database, caller) = with_full_key().await;
+    let keep_alive = Duration::from_secs(1);
+    let app = router_with(
+        std::sync::Arc::clone(&database),
+        Duration::from_secs(5),
+        keep_alive,
+    )
+    .layer(axum::Extension(caller));
+    let mut session = Session::start(app).await;
+    let question = session.next(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    let standalone = session.standalone().await;
+    session.cancel().await;
+    session
+        .respond(&question["id"], serde_json::json!({"action": "accept"}))
+        .await;
+    session
+        .until_the_session_ends(standalone, keep_alive * 30)
+        .await;
+    assert_eq!(
+        only_state(&database).await,
+        crate::storage::RequestState::Waiting
+    );
 }
 
 #[tokio::test]
@@ -568,6 +674,122 @@ async fn an_accept_whose_write_failed_is_applied_when_sent_again_and_never_twice
 }
 
 #[tokio::test]
+async fn a_new_call_with_no_answer_leaves_the_handle_and_the_first_written_answer_spends_it() {
+    let (_dir, path, database, caller) = with_full_key().await;
+    let tools = tools(&database);
+    let held = hold(&database, &caller, "Coffee").await;
+    let crate::ops::Caller::Agent(agent) = &caller else {
+        panic!("an agent");
+    };
+    tools.asked.lock().unwrap().insert(
+        "handle".to_owned(),
+        Asked {
+            key: agent.id,
+            held,
+            until: std::time::Instant::now() + Duration::from_secs(60),
+            spent: None,
+        },
+    );
+    let batches = crate::storage::testing::batch_ids(&path).len();
+    for no_answer in [
+        None,
+        responses(serde_json::json!({"action": "cancel"})),
+        responses(serde_json::json!({"action": "yes"})),
+    ] {
+        let waiting = tools
+            .answered(caller.clone(), "handle", no_answer, Ok(create("Coffee")))
+            .await
+            .unwrap();
+        assert_eq!(waiting.state, crate::storage::RequestState::Waiting);
+    }
+    assert!(tools.asked.lock().unwrap()["handle"].spent.is_none());
+    let applied = tools
+        .answered(
+            caller.clone(),
+            "handle",
+            responses(serde_json::json!({"action": "accept"})),
+            Ok(create("Coffee")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied.state, crate::storage::RequestState::Approved);
+    let batches = batches + 1;
+    assert_eq!(crate::storage::testing::batch_ids(&path).len(), batches);
+    for after in [
+        responses(serde_json::json!({"action": "decline"})),
+        responses(serde_json::json!({"action": "accept"})),
+        None,
+    ] {
+        let again = tools
+            .answered(caller.clone(), "handle", after, Ok(create("Coffee")))
+            .await
+            .unwrap();
+        assert_eq!(again.state, crate::storage::RequestState::Approved);
+        assert_eq!(crate::storage::testing::batch_ids(&path).len(), batches);
+    }
+}
+
+#[tokio::test]
+async fn the_answered_handles_kept_stay_within_the_cap_after_a_burst() {
+    let (_dir, _path, database, caller) = with_full_key().await;
+    let tools = tools(&database);
+    let crate::ops::Caller::Agent(agent) = &caller else {
+        panic!("an agent");
+    };
+    let filler = hold(&database, &caller, "Filler").await;
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    {
+        let mut asked = tools.asked.lock().unwrap();
+        for index in 0..ASKED_LIMIT {
+            let question = Asked {
+                key: agent.id,
+                held: filler.clone(),
+                until,
+                spent: Some(std::time::Instant::now()),
+            };
+            asked.insert(format!("filler-{index}"), question);
+        }
+    }
+    let names = ["Coffee", "Tea", "Bakery", "Books", "Garden"];
+    for name in names {
+        let held = hold(&database, &caller, name).await;
+        let question = Asked {
+            key: agent.id,
+            held,
+            until,
+            spent: None,
+        };
+        tools
+            .asked
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), question);
+    }
+    for name in names {
+        let answered = tools
+            .answered(
+                caller.clone(),
+                name,
+                responses(serde_json::json!({"action": "decline"})),
+                Ok(create(name)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answered.state, crate::storage::RequestState::Declined);
+        let asked = tools.asked.lock().unwrap();
+        let spent = asked
+            .values()
+            .filter(|question| question.spent.is_some())
+            .count();
+        assert!(spent <= ASKED_LIMIT, "{spent} answered handles kept");
+        assert!(
+            asked[name].spent.is_some(),
+            "the handle just answered is kept"
+        );
+    }
+}
+
+#[tokio::test]
 async fn only_questions_that_still_wait_count_against_the_cap() {
     let (_dir, _path, database, caller) = with_full_key().await;
     let tools = tools(&database);
@@ -625,19 +847,19 @@ fn the_session_table_forgets_ended_sessions_and_stops_at_its_cap() {
     let key = crate::storage::KeyId(1);
     let mut table = SessionTable::default();
     for index in 0..SESSIONS_LIMIT {
-        assert!(table.open(|_| true, format!("s{index}"), key));
+        let session = format!("s{index}");
+        table.open(|_| true, session.clone(), key);
+        assert_eq!(table.opener(&session), Some(key));
     }
-    assert!(
-        !table.open(|_| true, "late".to_owned(), key),
-        "a full table keeps no more"
-    );
-    assert_eq!(table.opener("late"), None);
+    table.open(|_| true, "late".to_owned(), key);
+    assert_eq!(table.opener("late"), None, "a full table keeps no more");
     assert!(table.warned);
-    assert!(!table.open(|_| true, "later".to_owned(), key));
+    table.open(|_| true, "later".to_owned(), key);
+    assert_eq!(table.opener("later"), None);
     table.forget(|session| session != "s0");
     assert_eq!(table.opener("s0"), None, "an ended session is forgotten");
     assert_eq!(table.opener("s1"), Some(key));
-    assert!(table.open(|_| true, "late".to_owned(), key));
+    table.open(|_| true, "late".to_owned(), key);
     assert_eq!(table.opener("late"), Some(key));
     assert!(!table.warned);
 }
