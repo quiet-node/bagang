@@ -174,7 +174,7 @@ fn raw(actor: &str, key: Option<i64>, request: Option<i64>, new: Option<&str>) -
         actor: actor.to_owned(),
         agent: None,
         operation: "sync".to_owned(),
-        records: [key, request, None, None, None, None, None, None],
+        records: [key, request, None, None, None, None, None, None, None],
         field: None,
         old: None,
         new: new.map(str::to_owned),
@@ -192,7 +192,7 @@ fn an_entry_row_is_checked_before_it_is_shown() {
         raw("owner", None, None, None),
         raw("owner", Some(1), Some(1), None),
         super::RawEntry {
-            records: [Some(1), None, Some(1), None, None, None, None, None],
+            records: [Some(1), None, Some(1), None, None, None, None, None, None],
             ..raw("owner", Some(1), None, None)
         },
         raw("owner", Some(1), None, Some("not json")),

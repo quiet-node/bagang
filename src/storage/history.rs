@@ -1,8 +1,8 @@
 //! The change journal as read for History (ADR-0025 decision 1): each entry with its batch's time, actor, and operation, newest first.
 
 use super::{
-    AccountId, BatchId, CategoryRequestId, ConnectionId, ImportId, KeyId, LinkId, Reader, Record,
-    RuleId, StorageError, TransactionId,
+    AccountId, BatchId, CategoryId, CategoryRequestId, ConnectionId, ImportId, KeyId, LinkId,
+    Reader, Record, RuleId, StorageError, TransactionId,
 };
 use rusqlite::params;
 
@@ -74,7 +74,8 @@ impl Reader<'_> {
             "SELECT journal_entries.id, batch_id, batches.created_at, batches.actor, keys.name, batches.operation,
                     journal_entries.key_id, category_request_id, journal_entries.account_id,
                     journal_entries.provider_connection_id, journal_entries.transaction_id, transaction_link_id,
-                    journal_entries.file_import_id, journal_entries.rule_id, field, old_value, new_value
+                    journal_entries.file_import_id, journal_entries.rule_id, journal_entries.category_id,
+                    field, old_value, new_value
              FROM journal_entries
              JOIN batches ON batches.id = journal_entries.batch_id
              LEFT JOIN keys ON keys.id = batches.agent_key_id
@@ -101,10 +102,11 @@ impl Reader<'_> {
                     row.get(11)?,
                     row.get(12)?,
                     row.get(13)?,
+                    row.get(14)?,
                 ],
-                field: row.get(14)?,
-                old: row.get(15)?,
-                new: row.get(16)?,
+                field: row.get(15)?,
+                old: row.get(16)?,
+                new: row.get(17)?,
             })
         })?;
         rows.map(|row| row?.into_entry()).collect()
@@ -134,7 +136,7 @@ struct RawEntry {
     agent: Option<String>,
     operation: String,
     /// The record columns, in the order of [`Record`]'s variants; exactly one is set.
-    records: [Option<i64>; 8],
+    records: [Option<i64>; 9],
     field: Option<String>,
     old: Option<String>,
     new: Option<String>,
@@ -145,24 +147,29 @@ impl RawEntry {
         let internal = |error: &'static str| StorageError::Internal(error.into());
         let actor = ActorKind::stored(&self.actor)?;
         let record = match self.records {
-            [Some(id), None, None, None, None, None, None, None] => Record::Key(KeyId(id)),
-            [None, Some(id), None, None, None, None, None, None] => {
+            [Some(id), None, None, None, None, None, None, None, None] => Record::Key(KeyId(id)),
+            [None, Some(id), None, None, None, None, None, None, None] => {
                 Record::CategoryRequest(CategoryRequestId(id))
             }
-            [None, None, Some(id), None, None, None, None, None] => Record::Account(AccountId(id)),
-            [None, None, None, Some(id), None, None, None, None] => {
+            [None, None, Some(id), None, None, None, None, None, None] => {
+                Record::Account(AccountId(id))
+            }
+            [None, None, None, Some(id), None, None, None, None, None] => {
                 Record::ProviderConnection(ConnectionId(id))
             }
-            [None, None, None, None, Some(id), None, None, None] => {
+            [None, None, None, None, Some(id), None, None, None, None] => {
                 Record::Transaction(TransactionId(id))
             }
-            [None, None, None, None, None, Some(id), None, None] => {
+            [None, None, None, None, None, Some(id), None, None, None] => {
                 Record::TransactionLink(LinkId(id))
             }
-            [None, None, None, None, None, None, Some(id), None] => {
+            [None, None, None, None, None, None, Some(id), None, None] => {
                 Record::FileImport(ImportId(id))
             }
-            [None, None, None, None, None, None, None, Some(id)] => Record::Rule(RuleId(id)),
+            [None, None, None, None, None, None, None, Some(id), None] => Record::Rule(RuleId(id)),
+            [None, None, None, None, None, None, None, None, Some(id)] => {
+                Record::Category(CategoryId(id))
+            }
             _ => return Err(internal("a journal entry names no single record")),
         };
         let value = |text: Option<String>| {

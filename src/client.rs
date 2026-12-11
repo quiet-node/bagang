@@ -19,13 +19,17 @@ use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
 use crate::storage::{
-    AccountId, CategoryId, CategoryKind, ConnectionId, EntryId, ImportId, KeyId, KeyKind, RuleId,
-    SignInId, TransactionId, TransactionState,
+    AccountId, CategoryId, CategoryKind, CategoryRequestId, ConnectionId, EntryId, ImportId, KeyId,
+    KeyKind, RuleId, SignInId, TransactionId, TransactionState,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
+
+mod category_requests;
+
+pub(crate) use category_requests::request;
 
 /// The exit code for an answer that is an engine error.
 const ENGINE_ERROR: u8 = 1;
@@ -636,10 +640,12 @@ pub(crate) async fn category(
         CategoryCommand::List {
             cursor,
             rules_cursor,
+            requests_cursor,
         } => {
             let request = CategoriesRequest {
                 cursor: cursor.map(CategoryId),
                 rules_cursor: rules_cursor.map(RuleId),
+                requests_cursor: requests_cursor.map(CategoryRequestId),
                 explain: None,
             };
             agent_operation(settings, key, "categories_and_rules", &request).await

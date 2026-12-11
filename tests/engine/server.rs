@@ -110,6 +110,9 @@ fn the_http_port_offers_no_owner_command() {
         "import_ofx",
         "import_csv",
         "exclude_import",
+        "list_category_requests",
+        "approve_category_request",
+        "decline_category_request",
         "owner_undo",
     ] {
         for path in [format!("/owner/{command}"), format!("/op/{command}")] {

@@ -494,3 +494,50 @@ fn step_9_cancels_the_upgrade_when_two_rules_in_force_would_share_a_matching_for
         .unwrap();
     assert_eq!(folded, "stra\u{df}e");
 }
+
+/// Step 10 lets the journal name a category, so an approved category request journals the category it creates. Entries written before it are kept, and an entry still names exactly one record.
+#[test]
+fn step_10_lets_the_journal_name_a_category_and_keeps_every_entry() {
+    let before: Vec<Step> = STEPS
+        .iter()
+        .filter(|step| step.version < 10)
+        .map(|step| Step {
+            version: step.version,
+            sql: step.sql,
+        })
+        .collect();
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'create_key');
+         INSERT INTO keys (id, name, kind, hash, created_batch_id) VALUES (1, 'agent', 'full', zeroblob(32), 1);
+         INSERT INTO journal_entries (batch_id, key_id, new_value) VALUES (1, 1, '{}');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: 9,
+            to: SCHEMA_VERSION
+        }
+    );
+    let kept: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM journal_entries WHERE key_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 1);
+    conn.execute_batch(
+        "INSERT INTO journal_entries (batch_id, category_id, new_value) VALUES (1, 1, '{}');",
+    )
+    .unwrap();
+    for refused in [
+        "INSERT INTO journal_entries (batch_id, key_id, category_id, new_value) VALUES (1, 1, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, rule_id, category_id, new_value) VALUES (1, 1, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, category_id, new_value) VALUES (1, 999, '{}')",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
+    }
+}

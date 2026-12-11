@@ -5,6 +5,7 @@ mod backup;
 mod bank;
 mod categories;
 mod categories_and_rules;
+mod category_requests;
 mod classify;
 mod correct;
 mod find;
@@ -30,6 +31,10 @@ pub(crate) use bank::{
 };
 pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
+pub(crate) use category_requests::{
+    AnswerCategoryRequest, ListCategoryRequests, approve_category_request,
+    decline_category_request, list_category_requests,
+};
 #[cfg(test)]
 pub(crate) use classify::Classification;
 pub(crate) use classify::{ClassifyRequest, classify};
@@ -55,8 +60,8 @@ use crate::import::csv::CsvError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
     BackupError, BatchId, CategoryId, CategoryRequestId, Database, Job, KeyId, KeyKind,
-    NewerDatabase, RestoreError, RuleId, SafetyBackup, SignInId, SignInState, StorageError,
-    TransactionId,
+    NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup, SignInId, SignInState,
+    StorageError, TransactionId,
 };
 use std::path::PathBuf;
 
@@ -293,6 +298,15 @@ pub(crate) enum OpError {
     /// An identical category request is waiting for the owner (ADR-0025 decision 15).
     #[error("an identical category request, {}, is already waiting for the owner", id.0)]
     CategoryRequestWaiting { id: CategoryRequestId },
+    /// No category request has this identifier.
+    #[error("no category request has the identifier {}", id.0)]
+    CategoryRequestNotFound { id: CategoryRequestId },
+    /// The category request is answered or lapsed, so it takes no answer (ADR-0009 decision 4).
+    #[error("category request {} is {}, and takes no answer", id.0, state.name())]
+    CategoryRequestNotWaiting {
+        id: CategoryRequestId,
+        state: RequestState,
+    },
     /// The request is larger than 1 MiB (ADR-0025 decision 12).
     #[error("the request is larger than 1 MiB")]
     RequestTooLarge,
@@ -464,6 +478,8 @@ impl OpError {
             Self::CategoryNameInvalid => "category_name_invalid",
             Self::CategoryNameTaken => "category_name_taken",
             Self::CategoryRequestWaiting { .. } => "category_request_waiting",
+            Self::CategoryRequestNotFound { .. } => "category_request_not_found",
+            Self::CategoryRequestNotWaiting { .. } => "category_request_not_waiting",
             Self::RequestTooLarge => "request_too_large",
             Self::TimedOut => "timed_out",
             Self::AccountNameInvalid => "account_name_invalid",
@@ -552,6 +568,12 @@ impl OpError {
             }
             Self::CategoryRequestWaiting { .. } => {
                 "wait for the owner to approve or decline the waiting request; sending it again changes nothing"
+            }
+            Self::CategoryRequestNotFound { .. } => {
+                "list the requests to find the identifier: bagang request list"
+            }
+            Self::CategoryRequestNotWaiting { .. } => {
+                "nothing more to answer; list the requests to see each one's state: bagang request list"
             }
             Self::RequestTooLarge => "send a request of at most 1 MiB",
             Self::TimedOut => {
@@ -651,6 +673,10 @@ impl From<StorageError> for OpError {
             StorageError::KeyNotFound => Self::KeyNotFound,
             StorageError::CategoryNameTaken => Self::CategoryNameTaken,
             StorageError::CategoryRequestWaiting(id) => Self::CategoryRequestWaiting { id },
+            StorageError::CategoryRequestNotFound(id) => Self::CategoryRequestNotFound { id },
+            StorageError::CategoryRequestNotWaiting(id, state) => {
+                Self::CategoryRequestNotWaiting { id, state }
+            }
             StorageError::AccountNotFound => Self::AccountNotFound,
             StorageError::TransactionNotInQueue(transaction) => {
                 Self::TransactionNotInQueue { transaction }
