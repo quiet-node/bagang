@@ -1,4 +1,4 @@
-//! Transactions as Find transactions reads them (ADR-0025 decisions 1, 9 and 10, open item): filtered, newest posted date first, with whether each is counted.
+//! Transactions as Find transactions reads them (ADR-0025 decisions 1, 9, 10, and 24 to 27): filtered, newest posted date first, with whether each is counted.
 
 use super::{AccountId, CategoryId, Reader, StorageError, TransactionId};
 use crate::bank_text::BankText;
