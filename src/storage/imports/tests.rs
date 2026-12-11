@@ -635,10 +635,21 @@ impl Setup {
         added: Vec<crate::plaid::Transaction>,
         removed: &[&str],
     ) -> Applied {
+        self.provider_changes(bank, added, vec![], removed)
+    }
+
+    /// Applies one provider update that adds `added`, sends `modified` again, and removes the transactions it supplied under `removed`.
+    fn provider_changes(
+        &self,
+        bank: &Bank,
+        added: Vec<crate::plaid::Transaction>,
+        modified: Vec<crate::plaid::Transaction>,
+        removed: &[&str],
+    ) -> Applied {
         let from = crate::storage::testing::connection(&self.path, bank.connection).cursor;
         let changes = crate::plaid::Changes {
             added,
-            modified: vec![],
+            modified,
             removed: removed
                 .iter()
                 .map(|id| crate::plaid::Removed {
@@ -1638,29 +1649,26 @@ fn a_file_row_a_sync_linked_that_the_provider_sends_again_under_a_new_identifier
         vec![provider("p-2", 400, "2026-12-01", "BUS", false)],
         &["p-1"],
     );
-    assert_eq!((applied.added, applied.removed), (1, 1));
+    assert_eq!(
+        (applied.added, applied.linked, applied.removed),
+        (0, 1, 1),
+        "the removal ends the old link first, so the new identifier links to the row and no new transaction is added"
+    );
     assert_eq!(setup.counted(), (1, 400), "the purchase is counted once");
     let copies: Vec<(SetCategory, bool)> = transactions(path(&setup))
         .into_iter()
         .map(|stored| ((stored.category, stored.category_set_by), stored.counted))
         .collect();
-    assert_eq!(
-        copies,
-        [(set, true), ((None, None), false)],
-        "the counted copy keeps its category"
-    );
+    assert_eq!(copies, [(set, true)], "the counted copy keeps its category");
     assert_eq!(
         provider_links(path(&setup)),
-        [
-            (1, "p-1".to_owned(), false),
-            (2, "p-2".to_owned(), false),
-            (1, "p-2".to_owned(), true),
-        ]
+        [(1, "p-1".to_owned(), false), (1, "p-2".to_owned(), true)]
     );
 }
 
 #[test]
-fn a_rule_category_given_in_the_update_that_moves_the_link_reaches_the_copy_that_stays_counted() {
+fn a_rule_category_given_in_the_update_that_removes_and_sends_the_purchase_again_reaches_the_counted_copy()
+ {
     let setup = setup();
     let bank = setup.bank();
     setup
@@ -1688,11 +1696,8 @@ fn a_rule_category_given_in_the_update_that_moves_the_link_reaches_the_copy_that
         .collect();
     assert_eq!(
         copies,
-        [
-            (Some(bus), Some(rule), true),
-            (Some(bus), Some(rule), false)
-        ],
-        "the counted copy holds the category the rule gave the copy whose link moved"
+        [(Some(bus), Some(rule), true)],
+        "the new identifier links to the row, which the rule classifies in the same update"
     );
 }
 
@@ -1755,6 +1760,246 @@ fn a_removed_copy_the_provider_sends_again_with_no_other_copy_is_live_again() {
     assert_eq!(provider_links(path(&setup)), [(1, "p-1".to_owned(), true)]);
 }
 
+#[test]
+fn a_moved_link_carries_no_category_from_a_copy_another_live_source_keeps_counted() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    let two_rows = vec![
+        row(None, 400, "2026-12-01", "BUS"),
+        row(None, 400, "2026-12-01", "BUS"),
+    ];
+    setup.import(bank.account, Format::Csv, two_rows).unwrap();
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    let category = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
+    let batch = crate::storage::testing::classify(&setup.path, TransactionId(2), category);
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    assert_eq!(setup.counted(), (2, 800), "two real purchases stay two");
+    let copies: Vec<(SetCategory, bool)> = transactions(path(&setup))
+        .into_iter()
+        .map(|stored| ((stored.category, stored.category_set_by), stored.counted))
+        .collect();
+    assert_eq!(
+        copies,
+        [((None, None), true), ((Some(category), Some(batch)), true)],
+        "the copy the link left is still counted, so its category stays its own"
+    );
+}
+
+#[test]
+fn a_purchase_the_provider_removes_and_sends_again_under_a_new_identifier_in_one_update_keeps_its_category()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let category = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
+    let batch = crate::storage::testing::classify(&setup.path, TransactionId(1), category);
+    let applied = setup.provider_update(
+        &bank,
+        vec![provider("p-2", 400, "2026-12-01", "BUS", false)],
+        &["p-1"],
+    );
+    assert_eq!((applied.added, applied.linked, applied.removed), (0, 1, 1));
+    assert_eq!(setup.counted(), (1, 400), "the purchase is counted once");
+    let stored = transactions(path(&setup));
+    assert_eq!(stored.len(), 1, "no new transaction is added");
+    assert_eq!(
+        (stored[0].category, stored[0].category_set_by),
+        (Some(category), Some(batch)),
+        "it keeps its category, as in two separate updates"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [(1, "p-1".to_owned(), false), (1, "p-2".to_owned(), true)]
+    );
+}
+
+#[test]
+fn a_purchase_sent_again_links_the_copy_no_live_source_reports_that_holds_a_category_before_an_older_one()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    let category = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
+    let batch = crate::storage::testing::classify(&setup.path, TransactionId(2), category);
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup.provider_update(
+        &bank,
+        vec![provider("p-3", 400, "2026-12-01", "BUS", false)],
+        &["p-2"],
+    );
+    let copies: Vec<(SetCategory, bool)> = transactions(path(&setup))
+        .into_iter()
+        .map(|stored| ((stored.category, stored.category_set_by), stored.counted))
+        .collect();
+    assert_eq!(
+        copies,
+        [((None, None), false), ((Some(category), Some(batch)), true)],
+        "the candidate that holds a category is taken before the oldest (ADR-0006 decision 2), so the counted copy holds the category"
+    );
+}
+
+#[test]
+fn a_purchase_sent_again_links_the_oldest_copy_no_live_source_reports_when_none_holds_a_category() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup.provider_update(
+        &bank,
+        vec![provider("p-3", 400, "2026-12-01", "BUS", false)],
+        &["p-2"],
+    );
+    assert_eq!(setup.counted(), (1, 400), "the purchase is counted once");
+    assert_eq!(
+        provider_links(path(&setup)),
+        [
+            (1, "p-1".to_owned(), false),
+            (2, "p-2".to_owned(), false),
+            (1, "p-3".to_owned(), true),
+        ],
+        "the oldest candidate is taken"
+    );
+}
+
+#[test]
+fn a_file_row_links_the_copy_no_live_source_reports_that_holds_a_category_before_an_older_one() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    let category = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
+    crate::storage::testing::classify(&setup.path, TransactionId(2), category);
+    setup.provider_update(&bank, vec![], &["p-1", "p-2"]);
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    assert_eq!((imported.added, imported.linked), (0, 1));
+    let counted: Vec<bool> = transactions(path(&setup))
+        .into_iter()
+        .map(|stored| stored.counted)
+        .collect();
+    assert_eq!(
+        counted,
+        [false, true],
+        "the row links the copy that holds the category"
+    );
+}
+
+#[test]
+fn an_identifier_one_update_both_adds_and_removes_is_not_stored_live() {
+    let setup = setup();
+    let bank = setup.bank();
+    let applied = setup.provider_update(
+        &bank,
+        vec![
+            provider("t-1", 400, "2026-12-01", "BUS", false),
+            provider("t-2", 400, "2026-12-01", "BUS", false),
+        ],
+        &["t-1"],
+    );
+    assert_eq!(
+        (applied.added, applied.linked, applied.removed),
+        (1, 0, 0),
+        "the removal wins, and no link of t-1 existed to end"
+    );
+    assert_eq!(setup.counted(), (1, 400), "only t-2 is counted");
+}
+
+#[test]
+fn a_held_transaction_one_update_both_modifies_and_removes_ends_removed() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let applied = setup.provider_changes(
+        &bank,
+        vec![],
+        vec![provider("p-1", 450, "2026-12-01", "BUS", false)],
+        &["p-1"],
+    );
+    assert_eq!(
+        (
+            applied.added,
+            applied.linked,
+            applied.updated,
+            applied.removed
+        ),
+        (0, 0, 0, 1)
+    );
+    assert_eq!(setup.counted(), (0, 0), "the removal wins");
+    assert_eq!(provider_links(path(&setup)), [(1, "p-1".to_owned(), false)]);
+    assert_eq!(
+        transactions(path(&setup))[0].amount,
+        400,
+        "the bank facts of a removed transaction are not changed"
+    );
+}
+
+#[test]
+fn a_pending_transaction_one_update_adds_and_removes_is_not_kept_by_its_posted_version() {
+    let setup = setup();
+    let bank = setup.bank();
+    let mut posted = provider("p-2", 400, "2026-12-01", "BUS", false);
+    posted.pending_transaction_id = Some("p-1".to_owned());
+    let applied = setup.provider_update(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", true), posted],
+        &["p-1"],
+    );
+    assert_eq!(
+        (applied.added, applied.removed, applied.replaced_pending),
+        (1, 0, 0)
+    );
+    assert_eq!(setup.counted(), (1, 400));
+    assert_eq!(
+        count(
+            &setup.path,
+            "SELECT count(*) FROM live_pending_transactions"
+        ),
+        0,
+        "the pending line does not hold the removed pending transaction"
+    );
+}
+
 /// How many transactions of each (amount, day) a source reports.
 type Counts = std::collections::BTreeMap<(i64, u8), usize>;
 
@@ -1766,40 +2011,43 @@ fn tally(rows: &[(i64, u8)]) -> Counts {
     counts
 }
 
-/// One step of the property test.
+/// One step of the property test. A number chooses an entry of a list by its place, taken modulo the list's length.
 #[derive(Clone, Debug)]
 enum Step {
     /// A provider update that adds transactions of (amount, day, pending) under new identifiers.
     Sync(Vec<(i64, u8, bool)>),
     /// A provider update that removes one transaction it supplied before.
-    Remove(prop::sample::Index),
+    Remove(usize),
     /// A provider update that sends again, as modified, one transaction it supplied before.
-    Resend(prop::sample::Index),
+    Resend(usize),
     /// One provider update that removes one transaction it still reports and sends the same purchase, posted, under a new identifier that names one of its pending transactions, the second one chosen, as its pending version.
-    Replace(prop::sample::Index, prop::sample::Index),
+    Replace(usize, usize),
     /// A file import of rows of (amount, day).
     Import(Vec<(i64, u8)>),
     /// The exclusion of one import.
-    Exclude(prop::sample::Index),
+    Exclude(usize),
     /// An agent's classify of one transaction of the work queue, a pending one when true, in a batch of its own.
-    Classify(prop::sample::Index, bool),
-    /// The agent's undo of its latest classify batch that is not undone.
+    Classify(usize, bool),
+    /// The agent's undo of its latest classify or correct batch that is not undone.
     Undo,
     /// A rule that matches every transaction, made once.
     Rule,
+    /// An agent's correction of one transaction that has a category, in a batch of its own.
+    Correct(usize),
 }
 
 fn step() -> impl Strategy<Value = Step> {
     // Syncs, imports, removals and classifications weigh more, so that runs often reach a link that moves from a copy with a category to one without.
     prop_oneof![
+        1 => any::<usize>().prop_map(Step::Correct),
         2 => prop::collection::vec((0_i64..2, 1_u8..3, any::<bool>()), 0..4).prop_map(Step::Sync),
-        2 => any::<prop::sample::Index>().prop_map(Step::Remove),
-        1 => any::<prop::sample::Index>().prop_map(Step::Resend),
-        2 => (any::<prop::sample::Index>(), any::<prop::sample::Index>())
+        2 => any::<usize>().prop_map(Step::Remove),
+        1 => any::<usize>().prop_map(Step::Resend),
+        2 => (any::<usize>(), any::<usize>())
             .prop_map(|(removed, pending)| Step::Replace(removed, pending)),
         2 => prop::collection::vec((0_i64..2, 1_u8..3), 0..4).prop_map(Step::Import),
-        1 => any::<prop::sample::Index>().prop_map(Step::Exclude),
-        2 => (any::<prop::sample::Index>(), any::<bool>())
+        1 => any::<usize>().prop_map(Step::Exclude),
+        2 => (any::<usize>(), any::<bool>())
             .prop_map(|(chosen, pending)| Step::Classify(chosen, pending)),
         1 => Just(Step::Undo),
         1 => Just(Step::Rule),
@@ -1862,6 +2110,18 @@ fn work_queue(path: &Path, pending: bool) -> Vec<i64> {
         .unwrap()
 }
 
+/// Each posted transaction, by its identifier, with its (amount, day) and whether it is counted.
+fn counted_by_id(path: &Path) -> std::collections::BTreeMap<i64, ((i64, u8), bool)> {
+    transactions(path)
+        .into_iter()
+        .filter(|stored| stored.state == "posted")
+        .map(|stored| {
+            let day: u8 = stored.posted_date[8..].parse().unwrap();
+            (stored.id.0, ((stored.amount - 100, day), stored.counted))
+        })
+        .collect()
+}
+
 /// The one count a query of the database returns.
 fn count(path: &Path, sql: &str) -> i64 {
     rusqlite::Connection::open(path)
@@ -1873,144 +2133,257 @@ fn count(path: &Path, sql: &str) -> i64 {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
-    /// Syncs, removals by the provider, transactions the provider sends again or under a new identifier, imports, exclusions, classifications, their undo, and a rule, in every order (ADR-0026 decision 1). After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11). A transaction a provider's link moved to in the step keeps its own category, or else holds the one the copy it moved from ends the update with, and no transaction holds a category set by an undone batch (ADR-0006 decision 11, ADR-0023 decision 28). No transaction has two live links to one source, and no pending transaction has a link from a file.
+    /// Syncs, removals by the provider, transactions the provider sends again or under a new identifier, imports, exclusions, classifications, corrections, their undo, and a rule, in every order (ADR-0026 decision 1), as [`every_order`] checks them.
     #[test]
     fn syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once(
         steps in prop::collection::vec(step(), 1..12),
     ) {
-        let setup = setup();
-        let bank = setup.bank();
-        let key = agent_key(&setup.path);
-        // Each provider transaction: its identifier, its (amount, day), whether it is posted, and whether the provider still reports it.
-        let mut provided: Vec<(String, (i64, u8), bool, bool)> = Vec::new();
-        // Each import, what it reports, and whether it is live.
-        let mut imports: Vec<(ImportId, Counts, bool)> = Vec::new();
-        // The agent's classify batches not undone, oldest first.
-        let mut classified: Vec<crate::storage::BatchId> = Vec::new();
-        let mut rule_made = false;
-        for step in steps {
-            // Only a removal moves a provider's link, and only these steps remove.
-            let removes = matches!(step, Step::Remove(_) | Step::Replace(..));
-            let links_before = provider_links(&setup.path).len();
-            let categories_before = categories(&setup.path);
-            match step {
-                Step::Sync(added) => {
-                    let added: Vec<_> = added
-                        .into_iter()
-                        .map(|(amount, day, pending)| {
-                            let id = format!("p-{}", provided.len());
-                            provided.push((id.clone(), (amount, day), !pending, true));
-                            provider(&id, 100 + amount, &format!("2026-12-0{day}"), "SHOP", pending)
-                        })
-                        .collect();
-                    let sent = added.len();
-                    let posted = added.iter().filter(|transaction| !transaction.pending).count();
-                    let applied = setup.sync(&bank, added);
-                    prop_assert_eq!(applied.added + applied.linked, sent);
-                    prop_assert!(applied.linked <= posted);
-                }
-                Step::Remove(chosen) => {
-                    if !provided.is_empty() {
-                        let place = chosen.index(provided.len());
-                        let transaction = &mut provided[place];
-                        setup.provider_update(&bank, vec![], &[transaction.0.as_str()]);
-                        transaction.3 = false;
-                    }
-                }
-                Step::Resend(chosen) => {
-                    if !provided.is_empty() {
-                        let place = chosen.index(provided.len());
-                        let transaction = &mut provided[place];
-                        let (amount, day) = transaction.1;
-                        let sent = provider(&transaction.0, 100 + amount, &format!("2026-12-0{day}"), "SHOP", !transaction.2);
-                        setup.resend(&bank, sent);
-                        transaction.3 = true;
-                    }
-                }
-                Step::Replace(removed, pending) => {
-                    let reported: Vec<usize> = (0..provided.len()).filter(|place| provided[*place].3).collect();
-                    let pendings: Vec<&String> = provided.iter().filter(|transaction| !transaction.2).map(|transaction| &transaction.0).collect();
-                    if !reported.is_empty() {
-                        let pending_id = (!pendings.is_empty()).then(|| pendings[pending.index(pendings.len())].clone());
-                        let place = reported[removed.index(reported.len())];
-                        let old = provided[place].0.clone();
-                        let (amount, day) = provided[place].1;
-                        provided[place].3 = false;
+        every_order(steps)?;
+    }
+}
+
+#[test]
+fn every_order_carries_no_category_from_a_copy_another_live_source_keeps_counted() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false)]),
+        Step::Import(vec![(0, 1), (0, 1)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Classify(1, false),
+        Step::Remove(0),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_counts_the_categorized_copy_when_a_purchase_is_sent_again_after_both_copies_were_removed()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false)]),
+        Step::Classify(1, false),
+        Step::Remove(0),
+        Step::Replace(0, 0),
+    ])
+    .unwrap();
+}
+
+/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11). A transaction a provider's link moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
+fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
+    let setup = setup();
+    let bank = setup.bank();
+    let key = agent_key(&setup.path);
+    // Each provider transaction: its identifier, its (amount, day), whether it is posted, and whether the provider still reports it.
+    let mut provided: Vec<(String, (i64, u8), bool, bool)> = Vec::new();
+    // Each import, what it reports, and whether it is live.
+    let mut imports: Vec<(ImportId, Counts, bool)> = Vec::new();
+    // The agent's classify and correct batches not undone, oldest first.
+    let mut classified: Vec<crate::storage::BatchId> = Vec::new();
+    let mut rule_made = false;
+    for step in steps {
+        // Only a removal moves a provider's link, and only these steps remove.
+        let removes = matches!(step, Step::Remove(_) | Step::Replace(..));
+        let links_before = provider_links(&setup.path).len();
+        let categories_before = categories(&setup.path);
+        let counted_before = counted_by_id(&setup.path);
+        match step {
+            Step::Sync(added) => {
+                let added: Vec<_> = added
+                    .into_iter()
+                    .map(|(amount, day, pending)| {
                         let id = format!("p-{}", provided.len());
-                        provided.push((id.clone(), (amount, day), true, true));
-                        let mut sent = provider(&id, 100 + amount, &format!("2026-12-0{day}"), "SHOP", false);
-                        sent.pending_transaction_id = pending_id;
-                        setup.provider_update(&bank, vec![sent], &[old.as_str()]);
-                    }
-                }
-                Step::Import(rows) => {
-                    let file = rows
-                        .iter()
-                        .map(|(amount, day)| row(None, 100 + amount, &format!("2026-12-0{day}"), "SHOP"))
-                        .collect();
-                    let imported = setup.import(bank.account, Format::Csv, file).unwrap();
-                    prop_assert_eq!(imported.added + imported.linked, rows.len());
-                    imports.push((imported.import, tally(&rows), true));
-                }
-                Step::Exclude(chosen) => {
-                    if !imports.is_empty() {
-                        let place = chosen.index(imports.len());
-                        let import = &mut imports[place];
-                        setup.exclude(import.0).unwrap();
-                        import.2 = false;
-                    }
-                }
-                Step::Classify(chosen, pending) => {
-                    let queue = work_queue(&setup.path, pending);
-                    if !queue.is_empty() {
-                        let transaction = TransactionId(queue[chosen.index(queue.len())]);
-                        let batch = NewBatch { actor: Actor::Agent(key), operation: Operation::Classify, now: now() };
-                        let (batch, _) = setup
-                            .database
-                            .write(batch, Mode::Save, move |journal| {
-                                journal.classify(transaction, crate::storage::CategoryId(1), None)
-                            })
-                            .blocking_recv()
-                            .unwrap()
-                            .unwrap();
-                        classified.push(batch.unwrap());
-                    }
-                }
-                Step::Undo => {
-                    if let Some(target) = classified.pop() {
-                        let batch = NewBatch { actor: Actor::Agent(key), operation: Operation::Undo, now: now() };
-                        let (_, undone) = setup
-                            .database
-                            .write(batch, Mode::Save, move |journal| journal.undo(target))
-                            .blocking_recv()
-                            .unwrap()
-                            .unwrap();
-                        prop_assert!(undone.left.is_empty(), "{:?}", undone.left);
-                    }
-                }
-                Step::Rule => {
-                    if !rule_made {
-                        let shop = crate::storage::testing::add_spending_category(&setup.path, "Test shop");
-                        crate::storage::testing::add_rule(&setup.path, "shop", shop);
-                        rule_made = true;
-                    }
+                        provided.push((id.clone(), (amount, day), !pending, true));
+                        provider(
+                            &id,
+                            100 + amount,
+                            &format!("2026-12-0{day}"),
+                            "SHOP",
+                            pending,
+                        )
+                    })
+                    .collect();
+                let sent = added.len();
+                let posted = added
+                    .iter()
+                    .filter(|transaction| !transaction.pending)
+                    .count();
+                let applied = setup.sync(&bank, added);
+                prop_assert_eq!(applied.added + applied.linked, sent);
+                prop_assert!(applied.linked <= posted);
+            }
+            Step::Remove(chosen) => {
+                if !provided.is_empty() {
+                    let place = chosen % provided.len();
+                    let transaction = &mut provided[place];
+                    setup.provider_update(&bank, vec![], &[transaction.0.as_str()]);
+                    transaction.3 = false;
                 }
             }
-            let categories_after = categories(&setup.path);
-            let links = provider_links(&setup.path);
-            for (place, (transaction, identifier, live)) in links.iter().enumerate().skip(links_before) {
-                // A live link the step added under an identifier another transaction held before it is a moved link.
-                let copy = links[..place].iter().rev().find(|(other, held, _)| held == identifier && other != transaction);
-                if let (true, true, Some((copy, _, _))) = (removes, *live, copy) {
-                    let own = categories_before.get(transaction).copied().unwrap_or_default();
-                    let expected = if own.0.is_some() { own } else { categories_after[copy] };
-                    prop_assert_eq!(
-                        categories_after[transaction], expected,
-                        "the link {} moved from {} to {}", identifier, copy, transaction
+            Step::Resend(chosen) => {
+                if !provided.is_empty() {
+                    let place = chosen % provided.len();
+                    let transaction = &mut provided[place];
+                    let (amount, day) = transaction.1;
+                    let sent = provider(
+                        &transaction.0,
+                        100 + amount,
+                        &format!("2026-12-0{day}"),
+                        "SHOP",
+                        !transaction.2,
                     );
+                    setup.resend(&bank, sent);
+                    transaction.3 = true;
                 }
             }
-            prop_assert_eq!(
+            Step::Replace(removed, pending) => {
+                let reported: Vec<usize> = (0..provided.len())
+                    .filter(|place| provided[*place].3)
+                    .collect();
+                let pendings: Vec<&String> = provided
+                    .iter()
+                    .filter(|transaction| !transaction.2)
+                    .map(|transaction| &transaction.0)
+                    .collect();
+                if !reported.is_empty() {
+                    let pending_id =
+                        (!pendings.is_empty()).then(|| pendings[pending % pendings.len()].clone());
+                    let place = reported[removed % reported.len()];
+                    let old = provided[place].0.clone();
+                    let (amount, day) = provided[place].1;
+                    provided[place].3 = false;
+                    let id = format!("p-{}", provided.len());
+                    provided.push((id.clone(), (amount, day), true, true));
+                    let mut sent =
+                        provider(&id, 100 + amount, &format!("2026-12-0{day}"), "SHOP", false);
+                    sent.pending_transaction_id = pending_id;
+                    setup.provider_update(&bank, vec![sent], &[old.as_str()]);
+                }
+            }
+            Step::Import(rows) => {
+                let file = rows
+                    .iter()
+                    .map(|(amount, day)| {
+                        row(None, 100 + amount, &format!("2026-12-0{day}"), "SHOP")
+                    })
+                    .collect();
+                let imported = setup.import(bank.account, Format::Csv, file).unwrap();
+                prop_assert_eq!(imported.added + imported.linked, rows.len());
+                imports.push((imported.import, tally(&rows), true));
+            }
+            Step::Exclude(chosen) => {
+                if !imports.is_empty() {
+                    let place = chosen % imports.len();
+                    let import = &mut imports[place];
+                    setup.exclude(import.0).unwrap();
+                    import.2 = false;
+                }
+            }
+            Step::Correct(chosen) => {
+                let held: Vec<(i64, i64)> = categories(&setup.path)
+                    .into_iter()
+                    .filter_map(|(transaction, (category, _, _))| {
+                        category.map(|category| (transaction, category))
+                    })
+                    .collect();
+                if !held.is_empty() {
+                    let (transaction, expected) = held[chosen % held.len()];
+                    let category = if expected == 1 { 2 } else { 1 };
+                    let batch = NewBatch {
+                        actor: Actor::Agent(key),
+                        operation: Operation::Correct,
+                        now: now(),
+                    };
+                    let (batch, changed) = setup
+                        .database
+                        .write(batch, Mode::Save, move |journal| {
+                            journal.correct_transaction(
+                                TransactionId(transaction),
+                                crate::storage::CategoryId(expected),
+                                crate::storage::CategoryId(category),
+                            )
+                        })
+                        .blocking_recv()
+                        .unwrap()
+                        .unwrap();
+                    prop_assert!(changed);
+                    classified.push(batch.unwrap());
+                }
+            }
+            Step::Classify(chosen, pending) => {
+                let queue = work_queue(&setup.path, pending);
+                if !queue.is_empty() {
+                    let transaction = TransactionId(queue[chosen % queue.len()]);
+                    let batch = NewBatch {
+                        actor: Actor::Agent(key),
+                        operation: Operation::Classify,
+                        now: now(),
+                    };
+                    let (batch, _) = setup
+                        .database
+                        .write(batch, Mode::Save, move |journal| {
+                            journal.classify(transaction, crate::storage::CategoryId(1), None)
+                        })
+                        .blocking_recv()
+                        .unwrap()
+                        .unwrap();
+                    classified.push(batch.unwrap());
+                }
+            }
+            Step::Undo => {
+                if let Some(target) = classified.pop() {
+                    let batch = NewBatch {
+                        actor: Actor::Agent(key),
+                        operation: Operation::Undo,
+                        now: now(),
+                    };
+                    let (_, undone) = setup
+                        .database
+                        .write(batch, Mode::Save, move |journal| journal.undo(target))
+                        .blocking_recv()
+                        .unwrap()
+                        .unwrap();
+                    prop_assert!(undone.left.is_empty(), "{:?}", undone.left);
+                }
+            }
+            Step::Rule => {
+                if !rule_made {
+                    let shop =
+                        crate::storage::testing::add_spending_category(&setup.path, "Test shop");
+                    crate::storage::testing::add_rule(&setup.path, "shop", shop);
+                    rule_made = true;
+                }
+            }
+        }
+        let categories_after = categories(&setup.path);
+        let counted_after = counted_by_id(&setup.path);
+        let links = provider_links(&setup.path);
+        for (place, (transaction, identifier, live)) in links.iter().enumerate().skip(links_before)
+        {
+            // A live link the step added under an identifier another transaction held before it is a moved link.
+            let copy = links[..place]
+                .iter()
+                .rev()
+                .find(|(other, held, _)| held == identifier && other != transaction);
+            if let (true, true, Some((copy, _, _))) = (removes, *live, copy) {
+                let own = categories_before
+                    .get(transaction)
+                    .copied()
+                    .unwrap_or_default();
+                let copy_counted = counted_after.get(copy).is_some_and(|after| after.1);
+                let expected = if own.0.is_some() || copy_counted {
+                    own
+                } else {
+                    categories_after[copy]
+                };
+                prop_assert_eq!(
+                    categories_after[transaction],
+                    expected,
+                    "the link {} moved from {} to {}",
+                    identifier,
+                    copy,
+                    transaction
+                );
+            }
+        }
+        prop_assert_eq!(
                 count(
                     &setup.path,
                     "SELECT count(*) FROM transactions JOIN batches ON batches.id = transactions.category_set_by_batch_id
@@ -2019,31 +2392,63 @@ proptest! {
                 0,
                 "no transaction holds a category set by an undone batch"
             );
-            let synced: Vec<(i64, u8)> = provided
-                .iter()
-                .filter(|transaction| transaction.2 && transaction.3)
-                .map(|transaction| transaction.1)
-                .collect();
-            let mut expected = tally(&synced);
-            for (_, counts, _) in imports.iter().filter(|import| import.2) {
-                for (key, count) in counts {
-                    let most = expected.entry(*key).or_default();
-                    *most = (*most).max(*count);
-                }
-            }
-            let mut counted = Counts::new();
-            for transaction in transactions(path(&setup)).into_iter().filter(|transaction| transaction.counted) {
-                let day: u8 = transaction.posted_date[8..].parse().unwrap();
-                *counted.entry((transaction.amount - 100, day)).or_default() += 1;
-            }
-            let keys: std::collections::BTreeSet<_> = expected.keys().chain(counted.keys()).copied().collect();
-            for key in keys {
-                let most = expected.get(&key).copied().unwrap_or_default();
-                let held = counted.get(&key).copied().unwrap_or_default();
-                prop_assert_eq!(held, most, "{:?}: {} counted, a live source reports {}", key, held, most);
+        // The counted copy holds the category: a step never stops counting a transaction with a category while it starts counting one with none of the same amount and day.
+        for (transaction, (key, counted)) in &counted_after {
+            let started = *counted
+                && !counted_before
+                    .get(transaction)
+                    .is_some_and(|before| before.1);
+            if started && categories_after[transaction].0.is_none() {
+                let lost = counted_before.iter().find(|(other, (other_key, before))| {
+                    *before
+                        && other_key == key
+                        && !counted_after[*other].1
+                        && categories_after[*other].0.is_some()
+                });
+                prop_assert!(
+                    lost.is_none(),
+                    "{} started being counted with no category while {:?} stopped with one",
+                    transaction,
+                    lost
+                );
             }
         }
-        prop_assert_eq!(
+        let synced: Vec<(i64, u8)> = provided
+            .iter()
+            .filter(|transaction| transaction.2 && transaction.3)
+            .map(|transaction| transaction.1)
+            .collect();
+        let mut expected = tally(&synced);
+        for (_, counts, _) in imports.iter().filter(|import| import.2) {
+            for (key, count) in counts {
+                let most = expected.entry(*key).or_default();
+                *most = (*most).max(*count);
+            }
+        }
+        let mut counted = Counts::new();
+        for transaction in transactions(path(&setup))
+            .into_iter()
+            .filter(|transaction| transaction.counted)
+        {
+            let day: u8 = transaction.posted_date[8..].parse().unwrap();
+            *counted.entry((transaction.amount - 100, day)).or_default() += 1;
+        }
+        let keys: std::collections::BTreeSet<_> =
+            expected.keys().chain(counted.keys()).copied().collect();
+        for key in keys {
+            let most = expected.get(&key).copied().unwrap_or_default();
+            let held = counted.get(&key).copied().unwrap_or_default();
+            prop_assert_eq!(
+                held,
+                most,
+                "{:?}: {} counted, a live source reports {}",
+                key,
+                held,
+                most
+            );
+        }
+    }
+    prop_assert_eq!(
             count(
                 &setup.path,
                 "SELECT count(*) FROM (
@@ -2054,7 +2459,7 @@ proptest! {
             0,
             "no transaction has two live links to one source"
         );
-        prop_assert_eq!(
+    prop_assert_eq!(
             count(
                 &setup.path,
                 "SELECT count(*) FROM transaction_links JOIN transactions ON transactions.id = transaction_id
@@ -2063,7 +2468,7 @@ proptest! {
             0,
             "a pending transaction is never matched"
         );
-    }
+    Ok(())
 }
 
 #[test]

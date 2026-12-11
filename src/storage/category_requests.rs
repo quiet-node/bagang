@@ -617,7 +617,7 @@ impl Journal<'_> {
         let batch = self.batch();
         for transaction in direct {
             let held = self.category_of(transaction)?;
-            self.put_category(transaction, held, Some((into, Setter::Batch(batch))))?;
+            self.put_category(transaction, held, Some((into, Setter::Batch(batch))), None)?;
             transactions = transactions.checked_add(1).ok_or_else(overflow)?;
         }
         self.tx.execute(

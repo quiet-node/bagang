@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
-/// The transaction held that a posted transaction of account `?1`, with amount `?2` on posted date `?3`, matches for provider connection `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and with no live link to the connection, whatever its other links. The one the most live sources report is taken first, then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
+/// The transaction held that a posted transaction of account `?1`, with amount `?2` on posted date `?3`, matches for provider connection `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and with no live link to the connection, whatever its other links. The one the most live sources report is taken first; among those no live source reports, one that holds a category is taken before one that holds none, so a purchase sent again is counted on the copy that holds its category; then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
 pub(super) const MATCH: &str = "SELECT id FROM transactions
      WHERE account_id = ?1 AND amount = ?2 AND posted_date = ?3
          AND state = 'posted' AND duplicate_of_id IS NULL
@@ -20,7 +20,11 @@ pub(super) const MATCH: &str = "SELECT id FROM transactions
          )
      ORDER BY (
              SELECT count(*) FROM live_transaction_links WHERE live_transaction_links.transaction_id = transactions.id
-         ) DESC, id
+         ) DESC,
+         category_id IS NULL AND NOT EXISTS (
+             SELECT 1 FROM live_transaction_links WHERE live_transaction_links.transaction_id = transactions.id
+         ),
+         id
      LIMIT 1";
 
 /// A provider connection's identifier.
@@ -429,9 +433,9 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies the added, modified and removed transactions of one update, in that order, then links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
+    /// Applies the removed, added and modified transactions of one update, in that order, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates (ADR-0006 decision 6). A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
     ///
-    /// Last, each transaction a removal moved a link to that has no category takes the category of the copy the link left, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
+    /// Last, each transaction a removal moved a link to that has no category takes the category of the copy the link left, when that copy is no longer counted, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(
         &mut self,
         connection: ConnectionId,
@@ -441,7 +445,20 @@ impl Journal<'_> {
         let mut replacing = Vec::new();
         let mut supplied = Vec::new();
         let mut moved = Vec::new();
+        for removed in &changes.removed {
+            if self.end_link(connection, &removed.transaction_id, &mut moved)? {
+                applied.removed += 1;
+            }
+        }
+        let removed: std::collections::HashSet<&str> = changes
+            .removed
+            .iter()
+            .map(|removed| removed.transaction_id.as_str())
+            .collect();
         for transaction in changes.added.iter().chain(&changes.modified) {
+            if removed.contains(transaction.transaction_id.as_str()) {
+                continue;
+            }
             let Some(account) = self.account_of(connection, &transaction.account_id)? else {
                 applied.unknown_account += 1;
                 continue;
@@ -487,11 +504,6 @@ impl Journal<'_> {
                 .filter(|id| !id.is_empty());
             if let (false, Some(pending_id)) = (transaction.pending, pending_id) {
                 replacing.push((id, pending_id));
-            }
-        }
-        for removed in &changes.removed {
-            if self.end_link(connection, &removed.transaction_id, &mut moved)? {
-                applied.removed += 1;
             }
         }
         for (posted, pending_id) in replacing {
@@ -763,15 +775,16 @@ impl Journal<'_> {
             .optional()?)
     }
 
-    /// Gives `to`, when it has no category, the category of `from` with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to`.
+    /// Gives `to`, when it has no category and `from` is no longer counted, the category of `from` with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to`. A copy another live source still reports stays a purchase of its own and keeps its category to itself (ADR-0006 decision 11).
     fn carry_category(
         &mut self,
         from: TransactionId,
         to: TransactionId,
     ) -> Result<(), StorageError> {
-        let (category, set_by, held): (Option<i64>, Option<Setter>, Option<i64>) =
+        let (category, set_by, held, live): (Option<i64>, Option<Setter>, Option<i64>, bool) =
             self.tx.query_row(
-                "SELECT source.category_id, source.category_set_by_batch_id, source.category_set_by_rule_id, kept.category_id
+                "SELECT source.category_id, source.category_set_by_batch_id, source.category_set_by_rule_id, kept.category_id,
+                        EXISTS (SELECT 1 FROM live_transaction_links WHERE live_transaction_links.transaction_id = source.id)
                  FROM transactions AS source, transactions AS kept WHERE source.id = ?1 AND kept.id = ?2",
                 params![from.0, to.0],
                 |row| {
@@ -779,9 +792,13 @@ impl Journal<'_> {
                         row.get(0)?,
                         Setter::stored(row.get(1)?, row.get(2)?),
                         row.get(3)?,
+                        row.get(4)?,
                     ))
                 },
             )?;
+        if live {
+            return Ok(());
+        }
         if let (None, Some(category), Some(set_by)) = (held, category, set_by) {
             self.set_category(to, CategoryId(category), set_by, Some(from))?;
         }

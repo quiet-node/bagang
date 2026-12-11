@@ -8,6 +8,7 @@ mod categories_and_rules;
 mod category_requests;
 mod classify;
 mod correct;
+mod duplicates;
 mod find;
 mod history;
 mod imports;
@@ -40,6 +41,7 @@ pub(crate) use category_requests::{
 pub(crate) use classify::Classification;
 pub(crate) use classify::{ClassifyRequest, classify};
 pub(crate) use correct::{CorrectRequest, Correction, correct};
+pub(crate) use duplicates::{MarkDuplicateRequest, mark_duplicate};
 pub(crate) use find::{FindRequest, find_transactions, parse_day};
 pub(crate) use history::{HistoryRequest, history, parse_time};
 pub(crate) use imports::{
@@ -426,6 +428,21 @@ pub(crate) enum OpError {
     /// The batch was undone already (ADR-0025 decision 15).
     #[error("batch {} was undone already, by batch {}", batch.0, by.0)]
     AlreadyUndone { batch: BatchId, by: BatchId },
+    /// A duplicate mark names one transaction on both sides.
+    #[error("transaction {} cannot be a duplicate of itself", transaction.0)]
+    DuplicateOfItself { transaction: TransactionId },
+    /// The transaction to mark as a duplicate is pending, and its mark would not pass to its posted version (ADR-0006 decision 9).
+    #[error("transaction {} is pending, and only a posted transaction is marked as a duplicate", transaction.0)]
+    TransactionPending { transaction: TransactionId },
+    /// The transaction a duplicate mark keeps is not counted (ADR-0006 decision 9).
+    #[error("transaction {} is not counted, so it cannot be kept as the original of a duplicate", of.0)]
+    KeptNotCounted { of: TransactionId },
+    /// The transaction is marked as a duplicate of another transaction already.
+    #[error("transaction {} is marked already as a duplicate of transaction {}", transaction.0, of.0)]
+    AlreadyMarked {
+        transaction: TransactionId,
+        of: TransactionId,
+    },
     /// No rule in force has this identifier.
     #[error("no rule in force has the identifier {}", rule.0)]
     RuleNotFound { rule: RuleId },
@@ -537,6 +554,10 @@ impl OpError {
             Self::BatchNotFound { .. } => "batch_not_found",
             Self::BatchNotUndoable { .. } => "batch_not_undoable",
             Self::AlreadyUndone { .. } => "already_undone",
+            Self::DuplicateOfItself { .. } => "duplicate_of_itself",
+            Self::KeptNotCounted { .. } => "kept_not_counted",
+            Self::TransactionPending { .. } => "transaction_pending",
+            Self::AlreadyMarked { .. } => "already_marked",
             Self::RuleNotFound { .. } => "rule_not_found",
             Self::CategoryDiffers { .. } => "category_differs",
             Self::CategoryKindsDiffer { .. } => "category_kinds_differ",
@@ -686,6 +707,18 @@ impl OpError {
             Self::AlreadyUndone { .. } => {
                 "nothing more to undo: the batch is reversed already, and sending the undo again changes nothing"
             }
+            Self::DuplicateOfItself { .. } => {
+                "name the copy to mark and, with --of, the other transaction to keep"
+            }
+            Self::KeptNotCounted { .. } => {
+                "keep a posted transaction that is not marked as a duplicate and that a live source reports; find transactions shows which are counted"
+            }
+            Self::TransactionPending { .. } => {
+                "wait until the transaction posts, then mark its posted version"
+            }
+            Self::AlreadyMarked { .. } => {
+                "nothing to mark: to mark it as a duplicate of another transaction, undo the batch that marked it with bagang undo <batch> --owner first"
+            }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {
                 "read the record's current category and send it as expected; a transaction with no category is classified, not corrected; a correction already made is not made twice"
@@ -747,6 +780,14 @@ impl From<StorageError> for OpError {
                 Self::BatchNotUndoable { batch, reason }
             }
             StorageError::AlreadyUndone { batch, by } => Self::AlreadyUndone { batch, by },
+            StorageError::DuplicateOfItself(transaction) => Self::DuplicateOfItself { transaction },
+            StorageError::KeptNotCounted(of) => Self::KeptNotCounted { of },
+            StorageError::TransactionPending(transaction) => {
+                Self::TransactionPending { transaction }
+            }
+            StorageError::AlreadyMarked { transaction, of } => {
+                Self::AlreadyMarked { transaction, of }
+            }
             StorageError::TransactionNotFound(transaction) => {
                 Self::TransactionNotFound { transaction }
             }

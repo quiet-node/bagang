@@ -11,8 +11,10 @@ use super::{
 };
 use super::{CorrectRequest, Correction, correct};
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
+use super::{
+    MarkDuplicateRequest, OwnerUndoRequest, UndoRequest, mark_duplicate, owner_undo, undo,
+};
 use super::{OverviewRequest, overview};
-use super::{OwnerUndoRequest, UndoRequest, owner_undo, undo};
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
 use crate::plaid::{Environment, PlaidCode};
@@ -144,6 +146,19 @@ fn every_error() -> Vec<OpError> {
             batch: BatchId(2),
             by: BatchId(3),
         },
+        OpError::DuplicateOfItself {
+            transaction: TransactionId(5),
+        },
+        OpError::KeptNotCounted {
+            of: TransactionId(4),
+        },
+        OpError::TransactionPending {
+            transaction: TransactionId(5),
+        },
+        OpError::AlreadyMarked {
+            transaction: TransactionId(5),
+            of: TransactionId(4),
+        },
         OpError::RuleNotFound { rule: RuleId(4) },
         OpError::CategoryDiffers {
             current: Some(CategoryId(2)),
@@ -219,6 +234,10 @@ fn every_error() -> Vec<OpError> {
             OpError::BatchNotFound { .. }
             | OpError::BatchNotUndoable { .. }
             | OpError::AlreadyUndone { .. } => {}
+            OpError::DuplicateOfItself { .. }
+            | OpError::KeptNotCounted { .. }
+            | OpError::TransactionPending { .. }
+            | OpError::AlreadyMarked { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
             | OpError::CategoryKindUnchanged { .. }
@@ -239,6 +258,7 @@ fn codes_are_stable() {
             "account_connected",
             "account_name_invalid",
             "account_not_found",
+            "already_marked",
             "already_undone",
             "backup_environment_mismatch",
             "backup_invalid",
@@ -260,12 +280,14 @@ fn codes_are_stable() {
             "connection_removed",
             "currency_not_usd",
             "database_newer",
+            "duplicate_of_itself",
             "file_refused",
             "file_unreadable",
             "host_refused",
             "import_not_found",
             "internal",
             "invalid_request",
+            "kept_not_counted",
             "key_missing",
             "key_name_invalid",
             "key_name_taken",
@@ -293,6 +315,7 @@ fn codes_are_stable() {
             "too_many_transactions",
             "transaction_not_found",
             "transaction_not_in_queue",
+            "transaction_pending",
             "transfer_needs_full_key",
             "unknown_operation",
             "unreadable_rows",
@@ -365,6 +388,25 @@ fn a_storage_error_maps_to_its_code() {
         "category_request_waiting"
     );
     assert_eq!(code(StorageError::CategoryNameTaken), "category_name_taken");
+    assert_eq!(
+        code(StorageError::DuplicateOfItself(TransactionId(5))),
+        "duplicate_of_itself"
+    );
+    assert_eq!(
+        code(StorageError::KeptNotCounted(TransactionId(4))),
+        "kept_not_counted"
+    );
+    assert_eq!(
+        code(StorageError::TransactionPending(TransactionId(5))),
+        "transaction_pending"
+    );
+    assert_eq!(
+        code(StorageError::AlreadyMarked {
+            transaction: TransactionId(5),
+            of: TransactionId(4),
+        }),
+        "already_marked"
+    );
 }
 
 #[test]
@@ -760,6 +802,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("decline_category_request", [false, false, false, true]),
     ("correct", [false, false, true, false]),
     ("owner_undo", [false, false, false, true]),
+    ("mark_duplicate", [false, false, false, true]),
 ];
 
 /// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
@@ -985,6 +1028,17 @@ async fn run(
             let path = database.path().to_path_buf();
             let batch = BatchId(*storage::testing::batch_ids(&path).last().unwrap());
             owner_undo(database, caller, OwnerUndoRequest { batch }, now)
+                .await
+                .map(drop)
+        }
+        "mark_duplicate" => {
+            let kept = queued(database).await;
+            let copy = queued(database).await;
+            let request = MarkDuplicateRequest {
+                transaction: copy,
+                of: kept,
+            };
+            mark_duplicate(database, caller, request, now)
                 .await
                 .map(drop)
         }

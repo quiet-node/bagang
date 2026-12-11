@@ -723,6 +723,21 @@ pub(crate) fn mark_duplicate(
         .unwrap();
 }
 
+/// The transaction each transaction is marked as a duplicate of, if any, in the order stored.
+pub(crate) fn duplicates(path: &Path) -> Vec<Option<super::TransactionId>> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT duplicate_of_id FROM transactions ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok(row.get::<_, Option<i64>>(0)?.map(super::TransactionId))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 /// A stored file import.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredImport {

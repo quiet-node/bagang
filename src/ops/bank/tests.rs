@@ -10,7 +10,7 @@ use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::testing::{
     StoredBatch, account_rows, add_account, add_closed_account, add_connection, batches,
-    connection as stored_connection, entries, sign_ins, stored_token,
+    connection as stored_connection, entries, links, sign_ins, stored_token, transactions,
 };
 use crate::storage::{
     self, AccountId, ConnectionId, DATABASE_FILE, Database, HeldConnection, NewSignIn, Opened,
@@ -880,4 +880,176 @@ async fn remove_needs_a_connection_that_exists_and_the_plaid_keys() {
         .unwrap_err();
     assert!(matches!(error, OpError::PlaidKeysMissing), "{error}");
     assert_eq!(batches(&setup.path).len(), 1);
+}
+
+/// The accounts of `accounts_get.json` for the connection Plaid names `item`, with a last four digits on the card too, so the owner can name each closed account again.
+fn accounts_with_masks(item: &str) -> Reply {
+    Reply::ok(
+        fixture("accounts_get.json")
+            .replace(r#""mask": null"#, r#""mask": "1111""#)
+            .replace("item-placeholder-1", item),
+    )
+}
+
+/// One Plaid transaction of `amount` dollars, as `/transactions/sync` reports it.
+fn plaid_transaction(
+    id: &str,
+    account: &str,
+    amount: &str,
+    date: &str,
+    pending: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "account_id": account,
+        "amount": amount.parse::<serde_json::Number>().unwrap(),
+        "iso_currency_code": "USD",
+        "unofficial_currency_code": null,
+        "date": date,
+        "datetime": null,
+        "authorized_date": null,
+        "authorized_datetime": null,
+        "name": "PURCHASE",
+        "merchant_name": null,
+        "payment_channel": "in store",
+        "pending": pending,
+        "pending_transaction_id": null,
+        "transaction_id": id,
+        "personal_finance_category": null
+    })
+}
+
+/// One complete page of the purchases both connections report, each under an identifier that starts with `prefix`: two coffees of the same amount on the same day, a paycheck, and a card purchase, all posted.
+fn purchases(prefix: &str) -> Reply {
+    let id = |n: u8| format!("{prefix}-{n}");
+    let page = serde_json::json!({
+        "accounts": [],
+        "added": [
+            plaid_transaction(&id(1), "account-checking-1", "4.50", "2026-12-01", false),
+            plaid_transaction(&id(2), "account-checking-1", "4.50", "2026-12-01", false),
+            plaid_transaction(&id(3), "account-checking-1", "-1500", "2026-12-02", false),
+            plaid_transaction(&id(4), "account-card-1", "30.25", "2026-12-02", false),
+        ],
+        "modified": [],
+        "removed": [],
+        "next_cursor": format!("{prefix}-cursor"),
+        "has_more": false,
+        "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE",
+        "request_id": "request-placeholder"
+    });
+    Reply::ok(page.to_string())
+}
+
+impl Setup {
+    /// A connect sign-in that finished at Plaid, holding a connection Plaid names `item`.
+    async fn answering_for(&self, item: &str) -> SignInId {
+        let new = NewSignIn {
+            kind: SignInKind::Connect,
+            link_token: Secret::new(LINK_TOKEN.to_owned()),
+            url: Secret::new(URL.to_owned()),
+            expires_at: now(),
+            now: now(),
+        };
+        let (session, _) = self.database.start_sign_in(new).await.unwrap().unwrap();
+        let held = HeldConnection {
+            access_token: Secret::new(ACCESS_TOKEN.to_owned()),
+            provider_item: item.to_owned(),
+        };
+        assert!(
+            self.database
+                .sign_in_answered(session.id, held)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        session.id
+    }
+
+    /// Syncs the one connection that is not removed once, against a stand-in that answers with `page`.
+    async fn sync(&self, page: Reply) {
+        let fake = serve(vec![page]).await;
+        let mut polled = self
+            .database
+            .read(|reader| reader.connections_to_poll())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(polled.len(), 1);
+        let report =
+            crate::sync::sync(&self.database, &fake.client(), polled.remove(0), now()).await;
+        assert!(!report.failed(), "{}", report.summary());
+    }
+
+    /// Every line of the overview of December 2026, and the count of counted transactions and their total in cents.
+    async fn counted(&self) -> (impl PartialEq + std::fmt::Debug, usize, i64) {
+        let (from, to) = ("2026-12-01".parse().unwrap(), "2026-12-31".parse().unwrap());
+        let totals = self
+            .database
+            .read(move |reader| reader.overview(from, to))
+            .await
+            .unwrap()
+            .unwrap();
+        let counted: Vec<i64> = transactions(&self.path)
+            .iter()
+            .filter(|transaction| transaction.counted)
+            .map(|transaction| transaction.amount)
+            .collect();
+        (totals, counted.len(), counted.iter().sum())
+    }
+}
+
+#[tokio::test]
+async fn a_reopened_account_s_transactions_link_to_the_new_connection_and_leave_every_total_and_the_count_unchanged()
+ {
+    let setup = setup();
+    let first = setup.answering_for("item-placeholder-1").await;
+    let fake = serve(vec![accounts_with_masks("item-placeholder-1")]).await;
+    let connected = setup
+        .answer(
+            &bank_of(&fake),
+            first,
+            vec![
+                answer("account-checking-1", None),
+                answer("account-card-1", None),
+            ],
+        )
+        .await
+        .unwrap();
+    setup.sync(purchases("first")).await;
+    let synced = setup.counted().await;
+    assert_eq!(synced.1, 4, "two coffees of one amount on one day stay two");
+    let held = transactions(&setup.path).len();
+
+    let fake = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
+    assert!(
+        setup
+            .remove(&bank_of(&fake), connected.connection)
+            .await
+            .unwrap()
+            .removed
+    );
+    let second = setup.answering_for("item-placeholder-2").await;
+    let fake = serve(vec![accounts_with_masks("item-placeholder-2")]).await;
+    let reconnected = setup
+        .answer(
+            &bank_of(&fake),
+            second,
+            vec![
+                answer("account-checking-1", Some(connected.accounts[0])),
+                answer("account-card-1", Some(connected.accounts[1])),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(reconnected.accounts, connected.accounts);
+    setup.sync(purchases("second")).await;
+
+    assert_eq!(setup.counted().await, synced);
+    assert_eq!(transactions(&setup.path).len(), held);
+    let stored = links(&setup.path);
+    assert_eq!(
+        stored.len(),
+        8,
+        "each purchase holds a link to each connection"
+    );
+    assert!(stored.iter().all(|link| !link.removed));
 }
