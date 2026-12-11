@@ -352,7 +352,7 @@ fn the_history_tool_lists_the_changes_of_a_time_range() {
         &server,
         &full,
         "history",
-        json!({"from": at, "to": "2026-01-01T00:00:00Z"}),
+        json!({"from": at, "to": "1970-01-01T00:00:00Z"}),
     );
     assert!(!is_error, "{inverted}");
     assert_eq!(inverted["data"]["total"], 0, "{inverted}");
