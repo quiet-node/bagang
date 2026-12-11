@@ -217,6 +217,56 @@ fn the_matching_form_ignores_case_repeated_spaces_and_hidden_characters() {
 }
 
 #[test]
+fn the_capital_sharp_s_folds_with_its_lower_case_and_upper_case_spellings() {
+    assert_eq!(matching_form("\u{1e9e}"), "ss");
+    for spelling in ["STRA\u{1e9e}E", "stra\u{df}e", "STRASSE"] {
+        assert_eq!(matching_form(spelling), "strasse", "{spelling:?}");
+    }
+    let rule = RuleText::new("stra\u{df}e").unwrap();
+    assert!(BankText::new("HAUPTSTRA\u{1e9e}E 12".to_owned()).matches(&rule));
+    let rule = RuleText::new("STRA\u{1e9e}E").unwrap();
+    assert_eq!(rule.folded(), "strasse");
+    assert!(BankText::new("Hauptstrasse 12".to_owned()).matches(&rule));
+}
+
+#[test]
+fn letters_whose_case_changes_their_length_or_their_form_keep_a_stable_matching_form() {
+    for (text, form) in [
+        ("\u{1e9e}", "ss"),
+        ("\u{df}", "ss"),
+        ("\u{3a3}", "\u{3c3}"),
+        ("\u{3c2}", "\u{3c3}"),
+        ("\u{130}", "i\u{307}"),
+        ("\u{fb00}", "ff"),
+        ("\u{17f}", "s"),
+        ("\u{212a}", "k"),
+        ("\u{1c5}", "\u{1c6}"),
+        ("\u{345}", "\u{3b9}"),
+        ("\u{390}", "\u{3b9}\u{308}\u{301}"),
+    ] {
+        assert_eq!(matching_form(text), form, "{text:?}");
+        assert_eq!(matching_form(form), form, "{text:?}");
+    }
+}
+
+/// Every Unicode scalar value on its own: a second pass changes nothing, and the form holds no hidden character and no space but the one a space folds to.
+#[test]
+fn the_matching_form_of_every_character_is_stable() {
+    for c in (0..=0x10_ffff_u32).filter_map(char::from_u32) {
+        let form = matching_form(&c.to_string());
+        assert_eq!(matching_form(&form), form, "{c:?}");
+        assert!(
+            !form.chars().any(|f| f.is_control() || super::invisible(f)),
+            "{c:?}"
+        );
+        assert!(
+            form == " " || !form.chars().any(char::is_whitespace),
+            "{c:?}"
+        );
+    }
+}
+
+#[test]
 fn rule_text_is_at_least_3_characters_once_repeated_spaces_count_as_one() {
     for short in ["AB", "A\u{200b}B", "B  ", "  ", ""] {
         assert_eq!(
