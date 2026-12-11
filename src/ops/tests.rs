@@ -5,12 +5,13 @@ use super::{
     EditCategoriesRequest, ExcludeImportRequest, HistoryRequest, ImportCsvRequest,
     ImportOfxRequest, ListAccountsRequest, ListKeysRequest, NewerReport, OpError, RemoveKeyRequest,
     RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, WorkQueueRequest, backup,
-    categories_and_rules, classify, close_account, create_account, create_key, edit_categories,
-    exclude_import, history, import_csv, import_ofx, list_accounts, list_keys, remove_key, restore,
-    status, work_queue,
+    categories_and_rules, check_restore, classify, close_account, create_account, create_key,
+    edit_categories, exclude_import, history, import_csv, import_ofx, list_accounts, list_keys,
+    remove_key, restore, status, work_queue,
 };
+use super::{CorrectRequest, Correction, correct};
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
-use super::{UndoRequest, undo};
+use super::{OwnerUndoRequest, UndoRequest, owner_undo, undo};
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
 use crate::plaid::{Environment, PlaidCode};
@@ -54,11 +55,22 @@ fn every_error() -> Vec<OpError> {
             reason: "it is not a database",
         },
         OpError::BackupNewer { found: 2, known: 1 },
+        OpError::BackupEnvironmentMismatch {
+            backup: Environment::Sandbox,
+            keys: Environment::Production,
+        },
         OpError::DatabaseNewer { found: 2, known: 1 },
         OpError::CategoryNameInvalid,
         OpError::CategoryNameTaken,
         OpError::CategoryRequestWaiting {
             id: CategoryRequestId(3),
+        },
+        OpError::CategoryRequestNotFound {
+            id: CategoryRequestId(3),
+        },
+        OpError::CategoryRequestNotWaiting {
+            id: CategoryRequestId(3),
+            state: crate::storage::RequestState::Lapsed,
         },
         OpError::RequestTooLarge,
         OpError::TimedOut,
@@ -128,6 +140,10 @@ fn every_error() -> Vec<OpError> {
             batch: BatchId(2),
             by: BatchId(3),
         },
+        OpError::RuleNotFound { rule: RuleId(4) },
+        OpError::CategoryDiffers {
+            current: Some(CategoryId(2)),
+        },
     ];
     for error in &all {
         match error {
@@ -148,10 +164,13 @@ fn every_error() -> Vec<OpError> {
             | OpError::BackupsUnreachable { .. }
             | OpError::BackupInvalid { .. }
             | OpError::BackupNewer { .. }
+            | OpError::BackupEnvironmentMismatch { .. }
             | OpError::DatabaseNewer { .. } => {}
             OpError::CategoryNameInvalid
             | OpError::CategoryNameTaken
             | OpError::CategoryRequestWaiting { .. }
+            | OpError::CategoryRequestNotFound { .. }
+            | OpError::CategoryRequestNotWaiting { .. }
             | OpError::RequestTooLarge
             | OpError::TimedOut
             | OpError::CurrencyNotUsd
@@ -184,6 +203,7 @@ fn every_error() -> Vec<OpError> {
             OpError::BatchNotFound { .. }
             | OpError::BatchNotUndoable { .. }
             | OpError::AlreadyUndone { .. } => {}
+            OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
         }
     }
     all
@@ -201,14 +221,18 @@ fn codes_are_stable() {
             "account_name_invalid",
             "account_not_found",
             "already_undone",
+            "backup_environment_mismatch",
             "backup_invalid",
             "backup_newer",
             "backups_unreachable",
             "batch_not_found",
             "batch_not_undoable",
+            "category_differs",
             "category_name_invalid",
             "category_name_taken",
             "category_not_found",
+            "category_request_not_found",
+            "category_request_not_waiting",
             "category_request_waiting",
             "connection_not_found",
             "connection_removed",
@@ -235,6 +259,7 @@ fn codes_are_stable() {
             "plaid_unreachable",
             "request_too_large",
             "rule_exists",
+            "rule_not_found",
             "rule_text_does_not_match",
             "rule_text_too_short",
             "sign_in_answers_invalid",
@@ -549,6 +574,7 @@ async fn the_restore_command_names_the_backup_it_made_and_lists_every_active_key
         &database,
         Caller::Owner,
         RestoreRequest { file: made.file },
+        dir.path(),
         &backups,
         later,
     )
@@ -577,6 +603,7 @@ async fn a_restore_of_a_file_that_is_not_a_backup_is_refused_with_its_code() {
         &database,
         Caller::Owner,
         RestoreRequest { file: notes },
+        dir.path(),
         &backups,
         now(),
     )
@@ -661,6 +688,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("list_keys", [false, false, false, true]),
     ("remove_key", [false, false, false, true]),
     ("backup", [false, false, false, true]),
+    ("check_restore", [false, false, false, true]),
     ("restore", [false, false, false, true]),
     ("edit_categories", [false, false, true, false]),
     ("history", [true, false, true, false]),
@@ -672,6 +700,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("classify", [false, true, true, false]),
     ("classify:transfer", [false, false, true, false]),
     ("categories_and_rules:explain", [true, false, true, false]),
+    ("categories_and_rules:requests", [true, false, true, false]),
     ("find_transactions", [true, false, true, false]),
     ("accounts_and_sync_status", [true, false, true, false]),
     ("set_plaid_keys", [false, false, false, true]),
@@ -685,6 +714,11 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("repair_connection", [false, false, false, true]),
     ("remove_connection", [false, false, false, true]),
     ("undo", [false, false, true, false]),
+    ("list_category_requests", [false, false, false, true]),
+    ("approve_category_request", [false, false, false, true]),
+    ("decline_category_request", [false, false, false, true]),
+    ("correct", [false, false, true, false]),
+    ("owner_undo", [false, false, false, true]),
 ];
 
 /// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
@@ -734,6 +768,11 @@ fn operation_of(row: &str) -> &str {
     row.split_once(':').map_or(row, |(operation, _)| operation)
 }
 
+/// The data folder of the table's database: the folder that holds `backups`.
+fn data_dir(backups: &std::path::Path) -> &std::path::Path {
+    backups.parent().unwrap()
+}
+
 /// Runs the operation named `name` as `caller` with a valid request.
 async fn run(
     name: &str,
@@ -778,8 +817,22 @@ async fn run(
                 database,
                 caller,
                 RestoreRequest { file: made.file },
+                data_dir(backups),
                 backups,
                 now,
+            )
+            .await
+            .map(drop)
+        }
+        "check_restore" => {
+            let made = backup(database, Caller::Owner, BackupRequest {}, backups, now)
+                .await
+                .unwrap();
+            check_restore(
+                database,
+                caller,
+                RestoreRequest { file: made.file },
+                data_dir(backups),
             )
             .await
             .map(drop)
@@ -821,7 +874,16 @@ async fn run(
             .await
             .map(drop),
         "categories_and_rules" => {
-            categories_and_rules(database, caller, CategoriesRequest::default())
+            categories_and_rules(database, caller, CategoriesRequest::default(), now)
+                .await
+                .map(drop)
+        }
+        "categories_and_rules:requests" => {
+            let request = CategoriesRequest {
+                requests_cursor: Some(CategoryRequestId(1)),
+                ..CategoriesRequest::default()
+            };
+            categories_and_rules(database, caller, request, now)
                 .await
                 .map(drop)
         }
@@ -830,7 +892,7 @@ async fn run(
                 explain: Some(queued(database).await),
                 ..CategoriesRequest::default()
             };
-            categories_and_rules(database, caller, request)
+            categories_and_rules(database, caller, request, now)
                 .await
                 .map(drop)
         }
@@ -857,6 +919,23 @@ async fn run(
                 name: format!("Made by {}", caller_name(&caller)),
             };
             create_account(database, caller, request, now)
+                .await
+                .map(drop)
+        }
+        "owner_undo" => {
+            let request = CreateAccountRequest {
+                name: format!("Reopened by {}", caller_name(&caller)),
+            };
+            let account = create_account(database, Caller::Owner, request, now)
+                .await
+                .unwrap();
+            let request = CloseAccountRequest { id: account.id };
+            close_account(database, Caller::Owner, request, now)
+                .await
+                .unwrap();
+            let path = database.path().to_path_buf();
+            let batch = BatchId(*storage::testing::batch_ids(&path).last().unwrap());
+            owner_undo(database, caller, OwnerUndoRequest { batch }, now)
                 .await
                 .map(drop)
         }
@@ -1082,6 +1161,65 @@ async fn run(
                 preview: false,
             };
             undo(database, caller, request, now).await.map(drop)
+        }
+        "list_category_requests" => super::list_category_requests(
+            database,
+            caller,
+            super::ListCategoryRequests::default(),
+            now,
+        )
+        .await
+        .map(drop),
+        "approve_category_request" | "decline_category_request" => {
+            // Key 1, a full key, asks; the caller answers that request.
+            let full = Caller::Agent(Agent {
+                id: KeyId(1),
+                name: "agent".to_owned(),
+                kind: KeyKind::Full,
+            });
+            let request = EditCategoriesRequest {
+                change: Change::Create,
+                name: format!("{} {}", &name[..7], caller_name(&caller)),
+                kind: CategoryKind::Spending,
+                preview: false,
+            };
+            let held = edit_categories(database, full, request, now).await.unwrap();
+            let request = super::AnswerCategoryRequest { id: held.id };
+            if name == "approve_category_request" {
+                super::approve_category_request(database, caller, request, now)
+                    .await
+                    .map(drop)
+            } else {
+                super::decline_category_request(database, caller, request, now)
+                    .await
+                    .map(drop)
+            }
+        }
+        "correct" => {
+            // Key 1, a full key, classifies; the caller corrects that category.
+            let full = Caller::Agent(Agent {
+                id: KeyId(1),
+                name: "agent".to_owned(),
+                kind: KeyKind::Full,
+            });
+            let transaction = queued(database).await;
+            let request = ClassifyRequest {
+                transactions: vec![Classification::Transaction {
+                    transaction,
+                    category: CategoryId(1),
+                }],
+                preview: false,
+            };
+            classify(database, full, request, now).await.unwrap();
+            let request = CorrectRequest {
+                correction: Correction::Transaction {
+                    transaction,
+                    expected: CategoryId(1),
+                    category: CategoryId(2),
+                },
+                preview: false,
+            };
+            correct(database, caller, request, now).await.map(drop)
         }
         _ => panic!("the authorization table has a row for {name} but no call"),
     }

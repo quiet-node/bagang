@@ -430,6 +430,7 @@ fn every_reference_is_a_foreign_key_and_none_cascades() {
         "journal_entries.transaction_id -> transactions.id",
         "journal_entries.transaction_link_id -> transaction_links.id",
         "journal_entries.rule_id -> rules.id",
+        "journal_entries.category_id -> categories.id",
         "rules.category_id -> categories.id",
         "rules.created_batch_id -> batches.id",
         "rules.undone_by_batch_id -> batches.id",

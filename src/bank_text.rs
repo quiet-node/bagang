@@ -106,7 +106,7 @@ impl fmt::Debug for RuleText {
     }
 }
 
-/// The form in which merchant text is matched and compared (ADR-0004 decisions 1 and 3): cleaned, each run of spaces made one space, and upper and lower case folded beyond ASCII, upper case first so that a letter such as ß folds with its upper-case spelling.
+/// The form in which merchant text is matched and compared (ADR-0004 decisions 1 and 3): cleaned, each run of spaces made one space, and upper and lower case folded beyond ASCII. Lower case, then upper case, then lower case: the upper case folds a letter such as ß with its upper-case spelling SS, and the first lower case sends a capital ẞ to ß first, so a second pass changes nothing.
 fn matching_form(text: &str) -> String {
     let mut spaced = String::with_capacity(text.len());
     let mut after_space = false;
@@ -124,6 +124,7 @@ fn matching_form(text: &str) -> String {
     // Each character on its own: a whole-string lower case writes a final sigma at the end of a word, so a rule that ends in Σ would not match the same letters inside a longer word.
     spaced
         .chars()
+        .flat_map(char::to_lowercase)
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
         .collect()

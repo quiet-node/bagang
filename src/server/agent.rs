@@ -62,6 +62,7 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Durati
         .route("/op/work_queue", post(work_queue).fallback(unknown))
         .route("/op/classify", post(classify).fallback(unknown))
         .route("/op/undo", post(undo).fallback(unknown))
+        .route("/op/correct", post(correct).fallback(unknown))
         .route_layer(middleware::from_fn(same_version))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(engine)
@@ -109,7 +110,7 @@ async fn categories_and_rules(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     run(engine, body, move |database, request| async move {
-        ops::categories_and_rules(&database, caller, request).await
+        ops::categories_and_rules(&database, caller, request, jiff::Timestamp::now()).await
     })
     .await
 }
@@ -167,6 +168,18 @@ async fn undo(
     let now = jiff::Timestamp::now();
     run(engine, body, move |database, request| async move {
         ops::undo(&database, caller, request, now).await
+    })
+    .await
+}
+
+async fn correct(
+    State(engine): State<Engine>,
+    Extension(caller): Extension<Caller>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let now = jiff::Timestamp::now();
+    run(engine, body, move |database, request| async move {
+        ops::correct(&database, caller, request, now).await
     })
     .await
 }

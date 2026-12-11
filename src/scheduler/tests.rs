@@ -183,7 +183,7 @@ async fn a_job_due_while_a_restore_runs_runs_only_after_the_restore_has_finished
     let restoring = tokio::spawn({
         let database = Arc::clone(&setup.database);
         let backups = setup.backups();
-        async move { database.restore(&backup, &backups, at(1)).await }
+        async move { database.restore(&backup, &backups, None, at(1)).await }
     });
     // The restore starts and holds the database until it has finished.
     tokio::task::yield_now().await;

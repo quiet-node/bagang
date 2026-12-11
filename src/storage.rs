@@ -7,12 +7,14 @@ mod backup;
 mod categories;
 mod category_requests;
 mod connection;
+mod correct;
 mod find;
 mod history;
 mod imports;
 mod jobs;
 mod journal;
 mod keys;
+mod owner_undo;
 mod restore;
 mod rules;
 mod sign_in;
@@ -27,7 +29,11 @@ mod worker;
 pub(crate) use accounts::{Account, AccountId};
 pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
 pub(crate) use categories::{Category, CategoryId};
-pub(crate) use category_requests::{CategoryKind, CategoryRequestId};
+#[cfg(test)]
+pub(crate) use category_requests::AnsweredBy;
+pub(crate) use category_requests::{
+    CategoryChange, CategoryKind, CategoryRequest, CategoryRequestId, RequestState,
+};
 pub(crate) use find::{Filter, FoundTransaction, TransactionState};
 pub(crate) use history::{Entry, EntryId};
 pub(crate) use imports::{Format, ImportId, ImportedRow};
@@ -36,7 +42,7 @@ pub(crate) use jobs::JobRecord;
 pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
 pub(crate) use keys::{Key, KeyId, KeyKind};
-pub(crate) use restore::RestoreError;
+pub(crate) use restore::{LostConnection, RestoreError};
 #[cfg(test)]
 pub(crate) use rules::SetBy;
 pub(crate) use rules::{Classified, Explanation, QueueItem, Rule, RuleId};
@@ -86,6 +92,12 @@ pub(crate) enum StorageError {
     /// An identical category request is waiting (ADR-0009 decision 7).
     #[error("an identical category request is waiting")]
     CategoryRequestWaiting(CategoryRequestId),
+    /// No category request has this identifier.
+    #[error("no category request has this identifier")]
+    CategoryRequestNotFound(CategoryRequestId),
+    /// The category request is answered or lapsed, so it is no longer waiting (ADR-0009 decision 4).
+    #[error("the category request is no longer waiting")]
+    CategoryRequestNotWaiting(CategoryRequestId, RequestState),
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,
@@ -119,7 +131,7 @@ pub(crate) enum StorageError {
     /// No batch has this identifier.
     #[error("no batch has this identifier")]
     BatchNotFound(BatchId),
-    /// An agent's undo does not accept the batch, for `reason` (ADR-0003 decision 8).
+    /// The undo, an agent's or the owner's, does not accept the batch, for `reason` (ADR-0003 decision 8).
     #[error("the batch cannot be undone: {reason}")]
     BatchNotUndoable {
         batch: BatchId,
@@ -128,12 +140,24 @@ pub(crate) enum StorageError {
     /// The batch was undone already, by the batch `by` (ADR-0025 decision 15).
     #[error("the batch was undone already")]
     AlreadyUndone { batch: BatchId, by: BatchId },
+    /// No transaction has this identifier.
+    #[error("no transaction has this identifier")]
+    TransactionNotFound(TransactionId),
+    /// No rule in force has this identifier.
+    #[error("no rule in force has this identifier")]
+    RuleNotFound(RuleId),
+    /// A correction's expected category is not the current one, which is `current`, or none (ADR-0004 decision 4).
+    #[error("the current category is not the expected one")]
+    CategoryDiffers { current: Option<CategoryId> },
     /// The sign-in is not answering, or an account named to reopen is not a closed account of the same institution and last four digits that no connection holds.
     #[error("the answers do not fit the sign-in")]
     SignInAnswersInvalid,
     /// No provider connection has this identifier.
     #[error("no bank connection has this identifier")]
     ConnectionNotFound,
+    /// The provider connection was removed (ADR-0013 decision 13).
+    #[error("the bank connection was removed")]
+    ConnectionRemoved,
 }
 
 impl From<rusqlite::Error> for StorageError {

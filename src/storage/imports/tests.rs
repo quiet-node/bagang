@@ -5,8 +5,8 @@ use crate::storage::testing::{
     StoredFileLink, batches, entries, file_imports, file_links, transactions,
 };
 use crate::storage::{
-    AccountId, Actor, DATABASE_FILE, Database, Mode, NewBatch, Opened, Operation, StorageError,
-    TransactionId, open,
+    AccountId, Actor, Applied, DATABASE_FILE, Database, Mode, NewBatch, Opened, Operation,
+    StorageError, TransactionId, open,
 };
 use jiff::Timestamp;
 use proptest::prelude::*;
@@ -109,7 +109,8 @@ fn an_ofx_import_stores_each_row_posted_and_counted_with_a_link_that_holds_the_b
         imported,
         Imported {
             import: ImportId(1),
-            added: 2
+            added: 2,
+            linked: 0
         }
     );
     let stored = transactions(path(&setup));
@@ -239,12 +240,14 @@ fn an_identifier_repeated_within_one_import_stores_nothing() {
 }
 
 #[test]
-fn each_import_is_its_own_source() {
+fn each_import_is_its_own_source_so_an_overlapping_file_links_to_what_the_first_supplied() {
     let setup = setup();
     let rows = || vec![row(Some("F-1"), 1234, "2026-12-01", "COFFEE")];
     let first = setup.import(setup.account, Format::Ofx, rows()).unwrap();
     let second = setup.import(setup.account, Format::Ofx, rows()).unwrap();
     assert_eq!((first.import, second.import), (ImportId(1), ImportId(2)));
+    assert_eq!((second.added, second.linked), (0, 1));
+    assert_eq!(transactions(path(&setup)).len(), 1);
     let links = file_links(path(&setup));
     assert_eq!(
         links
@@ -253,7 +256,7 @@ fn each_import_is_its_own_source() {
             .collect::<Vec<_>>(),
         [
             (ImportId(1), TransactionId(1)),
-            (ImportId(2), TransactionId(2))
+            (ImportId(2), TransactionId(1))
         ]
     );
 }
@@ -312,8 +315,8 @@ fn bank_text_is_stored_exactly_as_received_and_history_never_shows_it() {
     assert!(shown.contains("\"file_import\":1"), "{shown}");
 }
 
-/// Each transaction's row as replaying the journal of its import gives it, and the import that supplied it.
-fn replay(path: &Path) -> Vec<(serde_json::Value, i64)> {
+/// Each transaction's row as replaying the journal gives it, and the imports linked to it.
+fn replay(path: &Path) -> Vec<(serde_json::Value, Vec<i64>)> {
     let mut rows = std::collections::BTreeMap::new();
     for entry in entries(path) {
         let Some(new) = entry.new.as_deref() else {
@@ -322,11 +325,14 @@ fn replay(path: &Path) -> Vec<(serde_json::Value, i64)> {
         let new: serde_json::Value = serde_json::from_str(new).unwrap();
         match entry.record {
             ("transaction_id", id) => {
-                rows.insert(id, (new, 0));
+                rows.insert(id, (new, Vec::new()));
             }
             ("transaction_link_id", _) => {
                 let transaction = new["transaction"].as_i64().unwrap();
-                rows.get_mut(&transaction).unwrap().1 = new["file_import"].as_i64().unwrap();
+                rows.get_mut(&transaction)
+                    .unwrap()
+                    .1
+                    .push(new["file_import"].as_i64().unwrap());
             }
             _ => {}
         }
@@ -334,7 +340,7 @@ fn replay(path: &Path) -> Vec<(serde_json::Value, i64)> {
     rows.into_values().collect()
 }
 
-fn stored(path: &Path) -> Vec<(serde_json::Value, i64)> {
+fn stored(path: &Path) -> Vec<(serde_json::Value, Vec<i64>)> {
     let links = file_links(path);
     transactions(path)
         .into_iter()
@@ -347,11 +353,12 @@ fn stored(path: &Path) -> Vec<(serde_json::Value, i64)> {
                 "description": row.description,
                 "state": row.state,
             });
-            let link = links
+            let imports = links
                 .iter()
-                .find(|link| link.transaction == row.id)
-                .unwrap();
-            (value, link.import.0)
+                .filter(|link| link.transaction == row.id)
+                .map(|link| link.import.0)
+                .collect();
+            (value, imports)
         })
         .collect()
 }
@@ -362,7 +369,7 @@ proptest! {
     #[test]
     fn every_imported_transaction_and_link_has_its_journal_entry(
         files in prop::collection::vec(
-            (any::<bool>(), prop::collection::vec((0_u8..6, -500_i64..500, 1_u8..9), 0..6)),
+            (any::<bool>(), prop::collection::vec((0_u8..6, -3_i64..3, 1_u8..3), 0..6)),
             1..4,
         )
     ) {
@@ -596,4 +603,1051 @@ fn a_csv_row_takes_the_category_of_the_rule_it_matches() {
         (stored.category, stored.category_set_by_rule),
         (Some(coffee), Some(rule))
     );
+}
+
+// Matching across sources (ADR-0006 decisions 2 to 6, ADR-0024 decision 9): a file row that a transaction already held reports is linked to it, not added.
+
+/// A provider connection with one account, synced through the engine's own write path.
+struct Bank {
+    connection: crate::storage::ConnectionId,
+    account: AccountId,
+}
+
+impl Setup {
+    fn bank(&self) -> Bank {
+        let connection = crate::storage::testing::add_connection(&self.path, "item-1", "token");
+        let account = crate::storage::testing::add_account(&self.path, connection, "acct-1");
+        Bank {
+            connection,
+            account,
+        }
+    }
+
+    /// Applies one provider update that adds `added` to `bank`'s account.
+    fn sync(&self, bank: &Bank, added: Vec<crate::plaid::Transaction>) -> Applied {
+        self.provider_update(bank, added, &[])
+    }
+
+    /// Applies one provider update that adds `added` to `bank`'s account and removes the transactions it supplied under `removed`.
+    fn provider_update(
+        &self,
+        bank: &Bank,
+        added: Vec<crate::plaid::Transaction>,
+        removed: &[&str],
+    ) -> Applied {
+        let from = crate::storage::testing::connection(&self.path, bank.connection).cursor;
+        let changes = crate::plaid::Changes {
+            added,
+            modified: vec![],
+            removed: removed
+                .iter()
+                .map(|id| crate::plaid::Removed {
+                    transaction_id: (*id).to_owned(),
+                })
+                .collect(),
+            skipped: crate::plaid::Skipped::default(),
+            cursor: format!("{from}+"),
+            history: crate::plaid::History::Complete,
+        };
+        self.database
+            .apply_changes(bank.connection, "item-1".to_owned(), from, changes, now())
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The count and the total, in cents, of the counted set.
+    fn counted(&self) -> (i64, i64) {
+        rusqlite::Connection::open(&self.path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*), coalesce(sum(amount), 0) FROM counted_transactions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// Every link as (transaction, provider connection, file import), in the order stored.
+    fn all_links(&self) -> Vec<(i64, Option<i64>, Option<i64>)> {
+        let conn = rusqlite::Connection::open(&self.path).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT transaction_id, provider_connection_id, file_import_id FROM transaction_links ORDER BY id",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+}
+
+fn provider(
+    id: &str,
+    amount: i64,
+    date: &str,
+    description: &str,
+    pending: bool,
+) -> crate::plaid::Transaction {
+    crate::plaid::Transaction {
+        transaction_id: id.to_owned(),
+        account_id: "acct-1".to_owned(),
+        amount: Cents::new(amount),
+        date: date.parse().unwrap(),
+        authorized_date: None,
+        description: BankText::new(description.to_owned()),
+        pending,
+        pending_transaction_id: None,
+    }
+}
+
+#[test]
+fn a_file_after_a_sync_links_each_row_to_the_transaction_held_and_adds_none() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 645, "2026-12-01", "SQ *COFFEE", false),
+            provider("p-2", -250_000, "2026-12-02", "PAYROLL", false),
+        ],
+    );
+    let coffee = crate::storage::testing::add_spending_category(&setup.path, "Test coffee");
+    let classified = crate::storage::testing::classify(&setup.path, TransactionId(1), coffee);
+    let before = setup.counted();
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Ofx,
+            vec![
+                row(Some("F-1"), 645, "2026-12-01", "COFFEE SHOP 12"),
+                row(Some("F-2"), -250_000, "2026-12-02", "DIRECT DEP PAYROLL"),
+            ],
+        )
+        .unwrap();
+    assert_eq!((imported.added, imported.linked), (0, 2));
+    assert_eq!(setup.counted(), before, "every total is unchanged");
+    let stored = transactions(path(&setup));
+    assert_eq!(stored.len(), 2);
+    assert_eq!(
+        (stored[0].category, stored[0].category_set_by),
+        (Some(coffee), Some(classified)),
+        "the transaction held keeps its category"
+    );
+    assert_eq!(stored[0].description, "SQ *COFFEE", "bank facts are kept");
+    assert_eq!(
+        setup.all_links(),
+        [
+            (1, Some(bank.connection.0), None),
+            (2, Some(bank.connection.0), None),
+            (1, None, Some(imported.import.0)),
+            (2, None, Some(imported.import.0)),
+        ]
+    );
+    assert_eq!(
+        file_links(path(&setup))
+            .into_iter()
+            .map(|link| link.identifier)
+            .collect::<Vec<_>>(),
+        [Some("F-1".to_owned()), Some("F-2".to_owned())],
+        "the link stores the bank's identifier beside the provider's"
+    );
+}
+
+#[test]
+fn a_link_is_journaled_in_the_import_batch_and_the_transaction_held_gets_no_new_entry() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 645, "2026-12-01", "COFFEE", false)],
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    let import_batch = i64::try_from(batches(path(&setup)).len()).unwrap();
+    let journal: Vec<_> = entries(path(&setup))
+        .into_iter()
+        .filter(|entry| entry.batch == import_batch)
+        .map(|entry| {
+            (
+                entry.record.0,
+                serde_json::from_str::<serde_json::Value>(&entry.new.unwrap()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        journal,
+        [
+            (
+                "file_import_id",
+                serde_json::json!({"account": bank.account.0, "file_name": "march.ofx", "format": "csv", "imported_at": now().as_millisecond(), "excluded": false})
+            ),
+            (
+                "transaction_link_id",
+                serde_json::json!({"transaction": 1, "file_import": 1, "source_identifier": null})
+            ),
+        ]
+    );
+}
+
+#[test]
+fn matching_is_by_count_so_two_real_purchases_stay_two() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![
+                row(None, 400, "2026-12-01", "BUS"),
+                row(None, 400, "2026-12-01", "BUS"),
+            ],
+        )
+        .unwrap();
+    assert_eq!((imported.added, imported.linked), (1, 1));
+    assert_eq!(setup.counted(), (2, 800));
+    assert_eq!(
+        setup.all_links(),
+        [
+            (1, Some(bank.connection.0), None),
+            (1, None, Some(1)),
+            (2, None, Some(1)),
+        ],
+        "a transaction is never linked to a second copy from one source"
+    );
+}
+
+#[test]
+fn a_file_with_fewer_copies_links_the_oldest_and_leaves_the_rest_as_they_are() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    assert_eq!((imported.added, imported.linked), (0, 1));
+    assert_eq!(setup.counted(), (2, 800));
+    assert_eq!(setup.all_links()[2], (1, None, Some(1)));
+}
+
+#[test]
+fn a_row_is_matched_only_by_equal_signed_amount_equal_posted_date_and_the_same_account() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 645, "2026-12-01", "COFFEE", false)],
+    );
+    let other = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![
+                row(None, -645, "2026-12-01", "COFFEE REFUND"),
+                row(None, 646, "2026-12-01", "COFFEE"),
+                row(None, 645, "2026-12-02", "COFFEE"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        (other.added, other.linked),
+        (1, 0),
+        "another account is never matched"
+    );
+    assert_eq!((imported.added, imported.linked), (3, 0));
+    assert_eq!(transactions(path(&setup)).len(), 5);
+}
+
+#[test]
+fn a_pending_transaction_is_never_matched() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 645, "2026-12-01", "COFFEE", true)],
+    );
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    assert_eq!((imported.added, imported.linked), (1, 0));
+    assert_eq!(setup.counted(), (1, 645));
+}
+
+#[test]
+fn a_transaction_marked_as_a_duplicate_is_never_matched() {
+    let setup = setup();
+    let first = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    let second = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 999, "2026-12-01", "OTHER")],
+        )
+        .unwrap();
+    assert_eq!((first.added, second.added), (1, 1));
+    rusqlite::Connection::open(&setup.path)
+        .unwrap()
+        .execute_batch("UPDATE transactions SET duplicate_of_id = 2 WHERE id = 1")
+        .unwrap();
+    let third = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    assert_eq!((third.added, third.linked), (1, 0));
+}
+
+#[test]
+fn a_transaction_with_no_live_link_is_linked_by_a_later_file_and_counted_again() {
+    let setup = setup();
+    let first = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    setup.exclude(first.import).unwrap();
+    assert_eq!(setup.counted(), (0, 0));
+    let again = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    assert_eq!((again.added, again.linked), (0, 1));
+    assert_eq!(setup.counted(), (1, 645));
+    assert_eq!(transactions(path(&setup)).len(), 1);
+}
+
+#[test]
+fn excluding_a_file_that_overlaps_a_sync_leaves_every_total_as_the_sync_alone_gave_it() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 645, "2026-12-01", "COFFEE", false),
+            provider("p-2", 1200, "2026-12-03", "LUNCH", false),
+        ],
+    );
+    let after_sync = setup.counted();
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Ofx,
+            vec![
+                row(Some("F-1"), 645, "2026-12-01", "COFFEE"),
+                row(Some("F-2"), 1200, "2026-12-03", "LUNCH"),
+                row(Some("F-3"), 3000, "2026-12-04", "BOOKS"),
+            ],
+        )
+        .unwrap();
+    assert_eq!((imported.added, imported.linked), (1, 2));
+    assert_eq!(setup.counted(), (3, 4845));
+    setup.exclude(imported.import).unwrap();
+    assert_eq!(setup.counted(), after_sync);
+}
+
+#[test]
+fn a_linked_transaction_with_no_category_takes_the_category_of_the_rule_it_matches() {
+    let setup = setup();
+    let first = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "STARBUCKS 12")],
+        )
+        .unwrap();
+    setup.exclude(first.import).unwrap();
+    let coffee = crate::storage::testing::add_spending_category(&setup.path, "Test coffee");
+    let rule = crate::storage::testing::add_rule(&setup.path, "starbucks", coffee);
+    let again = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "STARBUCKS 12")],
+        )
+        .unwrap();
+    assert_eq!(again.linked, 1);
+    let stored = &transactions(path(&setup))[0];
+    assert_eq!(
+        (stored.category, stored.category_set_by_rule),
+        (Some(coffee), Some(rule))
+    );
+}
+
+// Matching a sync to what is held (ADR-0006 decisions 2 to 7 and 10): a posted transaction a provider update supplies under an identifier the connection never sent is linked to a transaction already held that it matches, not added.
+
+/// A posted provider transaction that replaces the pending one the provider sent under `pending_id`.
+fn replacing(
+    id: &str,
+    pending_id: &str,
+    amount: i64,
+    date: &str,
+    description: &str,
+) -> crate::plaid::Transaction {
+    crate::plaid::Transaction {
+        pending_transaction_id: Some(pending_id.to_owned()),
+        ..provider(id, amount, date, description, false)
+    }
+}
+
+/// The source identifier of each provider link, in the order stored.
+fn provider_identifiers(path: &Path) -> Vec<(i64, String)> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT transaction_id, source_identifier FROM transaction_links
+             WHERE provider_connection_id IS NOT NULL ORDER BY id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn a_sync_after_a_file_links_each_posted_transaction_to_the_one_held_and_adds_none() {
+    let setup = setup();
+    let bank = setup.bank();
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Ofx,
+            vec![
+                row(Some("F-1"), 645, "2026-12-01", "COFFEE SHOP 12"),
+                row(Some("F-2"), -250_000, "2026-12-02", "DIRECT DEP PAYROLL"),
+            ],
+        )
+        .unwrap();
+    let coffee = crate::storage::testing::add_spending_category(&setup.path, "Test coffee");
+    let classified = crate::storage::testing::classify(&setup.path, TransactionId(1), coffee);
+    let before = setup.counted();
+    let applied = setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 645, "2026-12-01", "SQ *COFFEE", false),
+            provider("p-2", -250_000, "2026-12-02", "PAYROLL", false),
+        ],
+    );
+    assert_eq!((applied.added, applied.linked), (0, 2));
+    assert_eq!(setup.counted(), before, "every total is unchanged");
+    let stored = transactions(path(&setup));
+    assert_eq!(stored.len(), 2);
+    assert_eq!(
+        (stored[0].category, stored[0].category_set_by),
+        (Some(coffee), Some(classified)),
+        "the transaction held keeps its category"
+    );
+    assert_eq!(
+        stored[0].description, "COFFEE SHOP 12",
+        "bank facts are kept"
+    );
+    assert_eq!(
+        setup.all_links(),
+        [
+            (1, None, Some(imported.import.0)),
+            (2, None, Some(imported.import.0)),
+            (1, Some(bank.connection.0), None),
+            (2, Some(bank.connection.0), None),
+        ]
+    );
+    assert_eq!(
+        provider_identifiers(path(&setup)),
+        [(1, "p-1".to_owned()), (2, "p-2".to_owned())],
+        "the link stores the provider's identifier beside the bank's"
+    );
+    let again = setup.sync(
+        &bank,
+        vec![provider("p-1", 645, "2026-12-01", "SQ *COFFEE SHOP", false)],
+    );
+    assert_eq!(
+        (again.added, again.linked, again.updated),
+        (0, 0, 1),
+        "a later update from the provider finds the transaction through its link"
+    );
+}
+
+#[test]
+fn a_transaction_the_provider_sends_first_as_modified_is_matched_like_an_added_one() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    let from = crate::storage::testing::connection(&setup.path, bank.connection).cursor;
+    let changes = crate::plaid::Changes {
+        added: vec![],
+        modified: vec![provider("p-1", 645, "2026-12-01", "COFFEE", false)],
+        removed: vec![],
+        skipped: crate::plaid::Skipped::default(),
+        cursor: format!("{from}+"),
+        history: crate::plaid::History::Complete,
+    };
+    let applied = setup
+        .database
+        .apply_changes(bank.connection, "item-1".to_owned(), from, changes, now())
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!((applied.added, applied.linked), (0, 1));
+    assert_eq!(transactions(path(&setup)).len(), 1);
+}
+
+#[test]
+fn a_sync_link_is_journaled_in_the_sync_batch_and_the_transaction_held_gets_no_new_entry() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    let applied = setup.sync(
+        &bank,
+        vec![provider("p-1", 645, "2026-12-01", "COFFEE", false)],
+    );
+    let batch = applied.batch.unwrap();
+    let journal: Vec<_> = entries(path(&setup))
+        .into_iter()
+        .filter(|entry| entry.batch == batch.0)
+        .map(|entry| {
+            (
+                entry.record.0,
+                serde_json::from_str::<serde_json::Value>(&entry.new.unwrap()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        journal,
+        [(
+            "transaction_link_id",
+            serde_json::json!({"transaction": 1, "provider_connection": bank.connection.0, "source_identifier": "p-1"})
+        )]
+    );
+}
+
+#[test]
+fn a_sync_matches_by_count_so_two_real_purchases_stay_two() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    let applied = setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    assert_eq!((applied.added, applied.linked), (1, 1));
+    assert_eq!(setup.counted(), (2, 800));
+    assert_eq!(
+        setup.all_links(),
+        [
+            (1, None, Some(1)),
+            (1, Some(bank.connection.0), None),
+            (2, Some(bank.connection.0), None),
+        ],
+        "a transaction is never linked to a second copy from one connection"
+    );
+}
+
+#[test]
+fn a_sync_matches_only_a_posted_transaction_of_equal_signed_amount_and_posted_date_in_its_account()
+{
+    let setup = setup();
+    let bank = setup.bank();
+    setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 700, "2026-12-05", "BOOKS")],
+        )
+        .unwrap();
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    let applied = setup.sync(
+        &bank,
+        vec![
+            provider("p-1", -645, "2026-12-01", "COFFEE REFUND", false),
+            provider("p-2", 646, "2026-12-01", "COFFEE", false),
+            provider("p-3", 645, "2026-12-02", "COFFEE", false),
+            provider("p-4", 645, "2026-12-01", "COFFEE", true),
+            provider("p-5", 700, "2026-12-05", "BOOKS", false),
+        ],
+    );
+    assert_eq!((applied.added, applied.linked), (5, 0));
+    assert_eq!(transactions(path(&setup)).len(), 7);
+    assert_eq!(
+        setup
+            .all_links()
+            .iter()
+            .filter(|link| link.1.is_some())
+            .map(|link| link.0)
+            .collect::<Vec<_>>(),
+        [3, 4, 5, 6, 7],
+        "each provider transaction is its own"
+    );
+}
+
+#[test]
+fn a_posted_transaction_that_replaces_a_pending_one_links_to_the_file_row_which_keeps_its_category()
+{
+    let setup = setup();
+    let bank = setup.bank();
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    let coffee = crate::storage::testing::add_spending_category(&setup.path, "Test coffee");
+    let lunch = crate::storage::testing::add_spending_category(&setup.path, "Test lunch");
+    let classified = crate::storage::testing::classify(&setup.path, TransactionId(1), coffee);
+    setup.sync(
+        &bank,
+        vec![provider("p-0", 645, "2026-11-30", "COFFEE", true)],
+    );
+    crate::storage::testing::classify(&setup.path, TransactionId(2), lunch);
+    let applied = setup.sync(
+        &bank,
+        vec![replacing("p-1", "p-0", 645, "2026-12-01", "COFFEE")],
+    );
+    assert_eq!(
+        (applied.added, applied.linked, applied.replaced_pending),
+        (0, 1, 1)
+    );
+    let stored = &transactions(path(&setup))[0];
+    assert_eq!(stored.replaced_pending, Some(TransactionId(2)));
+    assert_eq!(
+        (stored.category, stored.category_set_by),
+        (Some(coffee), Some(classified))
+    );
+}
+
+#[test]
+fn a_file_row_with_no_category_that_a_replacing_posted_transaction_links_takes_the_pending_category()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    setup.sync(
+        &bank,
+        vec![provider("p-0", 645, "2026-11-30", "COFFEE", true)],
+    );
+    let coffee = crate::storage::testing::add_spending_category(&setup.path, "Test coffee");
+    let classified = crate::storage::testing::classify(&setup.path, TransactionId(2), coffee);
+    setup.sync(
+        &bank,
+        vec![replacing("p-1", "p-0", 645, "2026-12-01", "COFFEE")],
+    );
+    let stored = &transactions(path(&setup))[0];
+    assert_eq!(stored.replaced_pending, Some(TransactionId(2)));
+    assert_eq!(
+        (stored.category, stored.category_set_by),
+        (Some(coffee), Some(classified))
+    );
+}
+
+#[test]
+fn a_transaction_a_sync_links_with_no_category_takes_the_category_of_the_rule_it_matches() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "STARBUCKS 12")],
+        )
+        .unwrap();
+    let coffee = crate::storage::testing::add_spending_category(&setup.path, "Test coffee");
+    let rule = crate::storage::testing::add_rule(&setup.path, "starbucks", coffee);
+    let applied = setup.sync(
+        &bank,
+        vec![provider("p-1", 645, "2026-12-01", "STARBUCKS 12", false)],
+    );
+    assert_eq!(applied.linked, 1);
+    let stored = &transactions(path(&setup))[0];
+    assert_eq!(
+        (stored.category, stored.category_set_by_rule),
+        (Some(coffee), Some(rule))
+    );
+}
+
+#[test]
+fn a_sync_that_links_a_file_row_keeps_it_counted_once_the_file_is_excluded() {
+    let setup = setup();
+    let bank = setup.bank();
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    let applied = setup.sync(
+        &bank,
+        vec![provider("p-1", 645, "2026-12-01", "COFFEE", false)],
+    );
+    assert_eq!(applied.linked, 1);
+    setup.exclude(imported.import).unwrap();
+    assert_eq!(
+        setup.counted(),
+        (1, 645),
+        "the sync still reports the transaction"
+    );
+}
+
+// Ranking (ADR-0006 decisions 2 and 6, ADR-0023 decision 29): among the candidates, one that a live source still reports is taken first, then the oldest.
+
+#[test]
+fn a_file_after_a_provider_removal_links_the_copy_the_provider_still_reports() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    assert_eq!(setup.counted(), (1, 400));
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    assert_eq!((imported.added, imported.linked), (0, 1));
+    assert_eq!(setup.counted(), (1, 400), "the purchase is counted once");
+    assert_eq!(setup.all_links()[2], (2, None, Some(imported.import.0)));
+}
+
+#[test]
+fn a_sync_links_the_copy_a_live_source_still_reports_before_an_older_one() {
+    let setup = setup();
+    let bank = setup.bank();
+    let first = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup.exclude(first.import).unwrap();
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 401, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    // No order of operations leaves an older copy with no live link beside a newer one a file still reports, so the second copy's amount is written directly to check the ranking of the sync's query.
+    rusqlite::Connection::open(&setup.path)
+        .unwrap()
+        .execute_batch("UPDATE transactions SET amount = 400 WHERE id = 2")
+        .unwrap();
+    assert_eq!(setup.counted(), (1, 400));
+    let applied = setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    assert_eq!((applied.added, applied.linked), (0, 1));
+    assert_eq!(setup.counted(), (1, 400), "the purchase is counted once");
+    assert_eq!(setup.all_links()[2], (2, Some(bank.connection.0), None));
+}
+
+// Orders the rule leaves counted twice (ADR-0006 decisions 9 and 11): a removal ends only the link of the source that removed the transaction, so a copy another source linked before it stays counted until the owner marks the duplicate.
+
+#[test]
+fn a_provider_removal_after_a_file_linked_its_copy_leaves_both_copies_counted() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    assert_eq!(setup.counted(), (2, 800));
+}
+
+#[test]
+fn a_new_provider_copy_after_a_file_linked_the_one_the_provider_removed_is_added() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    let applied = setup.sync(
+        &bank,
+        vec![provider("p-2", 400, "2026-12-01", "BUS", false)],
+    );
+    assert_eq!(
+        (applied.added, applied.linked),
+        (1, 0),
+        "a transaction is never linked to a second copy from one connection, even one it removed"
+    );
+    assert_eq!(setup.counted(), (2, 800));
+}
+
+/// How many transactions of each (amount, day) a source reports.
+type Counts = std::collections::BTreeMap<(i64, u8), usize>;
+
+fn tally(rows: &[(i64, u8)]) -> Counts {
+    let mut counts = Counts::new();
+    for key in rows {
+        *counts.entry(*key).or_default() += 1;
+    }
+    counts
+}
+
+/// One step of the property test.
+#[derive(Clone, Debug)]
+enum Step {
+    /// A provider update that adds transactions of (amount, day, pending) under new identifiers.
+    Sync(Vec<(i64, u8, bool)>),
+    /// A provider update that removes one transaction it supplied before.
+    Remove(prop::sample::Index),
+    /// A file import of rows of (amount, day).
+    Import(Vec<(i64, u8)>),
+    /// The exclusion of one import.
+    Exclude(prop::sample::Index),
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        prop::collection::vec((0_i64..3, 1_u8..3, any::<bool>()), 0..5).prop_map(Step::Sync),
+        any::<prop::sample::Index>().prop_map(Step::Remove),
+        prop::collection::vec((0_i64..3, 1_u8..3), 0..5).prop_map(Step::Import),
+        any::<prop::sample::Index>().prop_map(Step::Exclude),
+    ]
+}
+
+/// The one count a query of the database returns.
+fn count(path: &Path, sql: &str) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(sql, [], |row| row.get(0))
+        .unwrap()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Syncs, removals by the provider, imports and exclusions in every order (ADR-0026 decision 1). After each step, for each amount and date, every transaction a live source reports is counted, so two real purchases stay two, and as many are counted as the live source that reports the most of them, except where the provider removed a transaction of that amount and date (ADR-0006 decision 11). No transaction has two links to one source, and no pending transaction has a link from a file.
+    #[test]
+    fn syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once(
+        steps in prop::collection::vec(step(), 1..8),
+    ) {
+        let setup = setup();
+        let bank = setup.bank();
+        // Each provider transaction: its identifier, its (amount, day), whether it is posted, and whether the provider still reports it.
+        let mut provided: Vec<(String, (i64, u8), bool, bool)> = Vec::new();
+        // Each import, what it reports, and whether it is live.
+        let mut imports: Vec<(ImportId, Counts, bool)> = Vec::new();
+        // The (amount, day) of each posted transaction the provider removed.
+        let mut removed = std::collections::BTreeSet::new();
+        for step in steps {
+            match step {
+                Step::Sync(added) => {
+                    let added: Vec<_> = added
+                        .into_iter()
+                        .map(|(amount, day, pending)| {
+                            let id = format!("p-{}", provided.len());
+                            provided.push((id.clone(), (amount, day), !pending, true));
+                            provider(&id, 100 + amount, &format!("2026-12-0{day}"), "SHOP", pending)
+                        })
+                        .collect();
+                    let sent = added.len();
+                    let posted = added.iter().filter(|transaction| !transaction.pending).count();
+                    let applied = setup.sync(&bank, added);
+                    prop_assert_eq!(applied.added + applied.linked, sent);
+                    prop_assert!(applied.linked <= posted);
+                }
+                Step::Remove(chosen) => {
+                    if !provided.is_empty() {
+                        let place = chosen.index(provided.len());
+                        let transaction = &mut provided[place];
+                        setup.provider_update(&bank, vec![], &[transaction.0.as_str()]);
+                        if transaction.2 {
+                            removed.insert(transaction.1);
+                        }
+                        transaction.3 = false;
+                    }
+                }
+                Step::Import(rows) => {
+                    let file = rows
+                        .iter()
+                        .map(|(amount, day)| row(None, 100 + amount, &format!("2026-12-0{day}"), "SHOP"))
+                        .collect();
+                    let imported = setup.import(bank.account, Format::Csv, file).unwrap();
+                    prop_assert_eq!(imported.added + imported.linked, rows.len());
+                    imports.push((imported.import, tally(&rows), true));
+                }
+                Step::Exclude(chosen) => {
+                    if !imports.is_empty() {
+                        let place = chosen.index(imports.len());
+                        let import = &mut imports[place];
+                        setup.exclude(import.0).unwrap();
+                        import.2 = false;
+                    }
+                }
+            }
+            let synced: Vec<(i64, u8)> = provided
+                .iter()
+                .filter(|transaction| transaction.2 && transaction.3)
+                .map(|transaction| transaction.1)
+                .collect();
+            let mut expected = tally(&synced);
+            for (_, counts, _) in imports.iter().filter(|import| import.2) {
+                for (key, count) in counts {
+                    let most = expected.entry(*key).or_default();
+                    *most = (*most).max(*count);
+                }
+            }
+            let mut counted = Counts::new();
+            for transaction in transactions(path(&setup)).into_iter().filter(|transaction| transaction.counted) {
+                let day: u8 = transaction.posted_date[8..].parse().unwrap();
+                *counted.entry((transaction.amount - 100, day)).or_default() += 1;
+            }
+            let keys: std::collections::BTreeSet<_> = expected.keys().chain(counted.keys()).copied().collect();
+            for key in keys {
+                let most = expected.get(&key).copied().unwrap_or_default();
+                let held = counted.get(&key).copied().unwrap_or_default();
+                prop_assert!(held >= most, "{:?}: {} counted, a live source reports {}", key, held, most);
+                if !removed.contains(&key) {
+                    prop_assert_eq!(held, most, "{:?}", key);
+                }
+            }
+        }
+        prop_assert_eq!(
+            count(
+                &setup.path,
+                "SELECT count(*) FROM (
+                     SELECT 1 FROM transaction_links
+                     GROUP BY transaction_id, provider_connection_id, file_import_id HAVING count(*) > 1
+                 )",
+            ),
+            0,
+            "no transaction has two links to one source"
+        );
+        prop_assert_eq!(
+            count(
+                &setup.path,
+                "SELECT count(*) FROM transaction_links JOIN transactions ON transactions.id = transaction_id
+                 WHERE state = 'pending' AND file_import_id IS NOT NULL",
+            ),
+            0,
+            "a pending transaction is never matched"
+        );
+    }
+}
+
+#[test]
+fn each_match_query_reads_the_index_of_matching_across_sources() {
+    let setup = setup();
+    let conn = rusqlite::Connection::open(&setup.path).unwrap();
+    for query in [super::MATCH, crate::storage::sync::MATCH] {
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap()
+            .query_map(rusqlite::params![1, 645, "2026-12-01", 1], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING INDEX transactions_by_match")),
+            "{plan:?}"
+        );
+    }
 }

@@ -430,11 +430,13 @@ async fn a_repair_of_a_connection_removed_meanwhile_ends_with_no_batch() {
     let setup = setup();
     let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
     let session = setup.repairing(connection, LATER).await;
-    setup
-        .database
-        .remove_gone_connection(connection, jiff::Timestamp::now())
-        .await
+    // Every removal path ends a waiting repair, so only a database brought back in this state, as by a restore, holds a waiting repair of a removed connection.
+    rusqlite::Connection::open(&setup.path)
         .unwrap()
+        .execute(
+            "UPDATE provider_connections SET removed_at = ?1 WHERE id = ?2",
+            rusqlite::params![jiff::Timestamp::now().as_millisecond(), connection.0],
+        )
         .unwrap();
     let before = batches(&setup.path).len();
     let fake = serve(vec![Reply::ok(fixture("link_token_get_repaired.json"))]).await;

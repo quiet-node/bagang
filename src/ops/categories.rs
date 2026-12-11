@@ -1,27 +1,12 @@
-//! Edit categories (ADR-0025 decision 1, ADR-0009): an agent with a full key asks for a change to the category list, and the request is held for the owner. Only a create request exists so far; rename, merge, change of kind, and approval arrive with #18.
+//! Edit categories (ADR-0025 decision 1, ADR-0009): an agent with a full key asks for a change to the category list, and the request is held for the owner. Only a create request exists so far; rename, merge, and change of kind arrive with #18.
 
 use super::{Caller, OpError, gone};
 use crate::bank_text::invisible;
+pub(crate) use crate::storage::CategoryChange as Change;
 use crate::storage::{
     Actor, BatchId, CategoryKind, CategoryRequestId, Database, KeyKind, Mode, NewBatch, Operation,
+    RequestState,
 };
-
-/// The change a request asks for.
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    rmcp::schemars::JsonSchema,
-)]
-#[schemars(crate = "rmcp::schemars")]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Change {
-    Create,
-}
 
 /// The request of `edit_categories`. With `preview`, the change runs and is rolled back (ADR-0025 decision 14).
 #[derive(Debug, serde::Serialize, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -33,13 +18,6 @@ pub(crate) struct EditCategoriesRequest {
     pub(crate) kind: CategoryKind,
     #[serde(default)]
     pub(crate) preview: bool,
-}
-
-/// The state of a held request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RequestState {
-    Waiting,
 }
 
 /// The answer of `edit_categories`: the request, waiting for the owner, and the batch that holds it. A preview shows the same request, with no batch, and holds nothing.

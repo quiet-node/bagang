@@ -1,10 +1,12 @@
-use super::{RestoreError, replace};
+use super::{LostConnection, RestoreError, replace};
+use crate::plaid::Environment;
 use crate::storage::backup::{Kind, back_up, before_upgrade};
 use crate::storage::keys::Key;
 use crate::storage::testing;
 use crate::storage::{
-    Actor, DATABASE_FILE, Database, KeyId, KeyKind, Mode, NewBatch, NewerDatabase, Opened,
-    Operation, SCHEMA_VERSION, StorageError, open, open_with, upgrade,
+    Account, AccountId, Actor, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, Mode,
+    NewBatch, NewerDatabase, Opened, Operation, SCHEMA_VERSION, StorageError, open, open_with,
+    upgrade,
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
@@ -98,7 +100,9 @@ impl Setup {
     }
 
     async fn restore(&self, backup: &Path) -> Result<super::Restored, RestoreError> {
-        self.database.restore(backup, &self.backups(), at(60)).await
+        self.database
+            .restore(backup, &self.backups(), None, at(60))
+            .await
     }
 }
 
@@ -230,7 +234,7 @@ async fn the_backup_made_by_the_restore_goes_to_the_data_folder_when_the_backups
     let unreachable = setup.dir.path().join("Volumes/backup-disk/bagang");
     let restored = setup
         .database
-        .restore(&setup.backup, &unreachable, at(60))
+        .restore(&setup.backup, &unreachable, None, at(60))
         .await
         .unwrap();
     assert!(restored.before_restore.in_data_folder);
@@ -389,7 +393,7 @@ async fn a_database_newer_than_the_engine_waits_for_a_restore_and_is_backed_up_f
         "a job is dropped while the database waits"
     );
     let restored = database
-        .restore(&backup, &dir.path().join("backups"), at(60))
+        .restore(&backup, &dir.path().join("backups"), None, at(60))
         .await
         .unwrap();
     assert_eq!(database.newer(), None);
@@ -455,7 +459,7 @@ async fn the_oldest_backup_made_by_a_restore_can_itself_be_restored() {
     for minute in 1..=3 {
         setup
             .database
-            .restore(&setup.backup, &setup.backups(), at(minute))
+            .restore(&setup.backup, &setup.backups(), None, at(minute))
             .await
             .unwrap();
     }
@@ -464,7 +468,7 @@ async fn the_oldest_backup_made_by_a_restore_can_itself_be_restored() {
     let oldest = setup.backups().join(&made[0]);
     setup
         .database
-        .restore(&oldest, &setup.backups(), at(4))
+        .restore(&oldest, &setup.backups(), None, at(4))
         .await
         .unwrap();
     assert_eq!(names(&setup.backups()).len(), 3);
@@ -483,7 +487,7 @@ async fn a_restore_that_fails_removes_no_backup_made_before_an_earlier_restore()
     for minute in 1..=3 {
         setup
             .database
-            .restore(&setup.backup, &setup.backups(), at(minute))
+            .restore(&setup.backup, &setup.backups(), None, at(minute))
             .await
             .unwrap();
     }
@@ -545,7 +549,7 @@ async fn a_downgrade_restores_the_backup_made_before_the_upgrade_with_every_chan
 
     let database = Arc::new(Database::waiting(&file, newer, older_steps));
     database
-        .restore(&before.file, &backups, at(60))
+        .restore(&before.file, &backups, None, at(60))
         .await
         .unwrap();
     assert_eq!(database.newer(), None);
@@ -674,4 +678,269 @@ async fn a_sign_in_open_in_the_backup_is_cancelled_in_the_restored_database() {
             .unwrap();
         assert_eq!(open, None);
     }
+}
+
+/// Connects the provider item `item`, made in `environment`, with one account named `name`, as a finished connect sign-in stores it, and returns the connection and its account.
+async fn connect(
+    database: &Database,
+    item: &str,
+    environment: Environment,
+    name: &str,
+) -> (ConnectionId, AccountId) {
+    let session = start_sign_in(database).await;
+    let held = crate::storage::HeldConnection {
+        access_token: crate::secret::Secret::new("sentinel-access-token".to_owned()),
+        provider_item: item.to_owned(),
+    };
+    assert!(
+        database
+            .sign_in_answered(session.id, held)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let account = crate::storage::NewAccount {
+        provider_account: format!("{item}-account"),
+        name: name.to_owned(),
+        institution: Some("First Platypus Bank".to_owned()),
+        last_four: Some("1234".to_owned()),
+        reopen: None,
+    };
+    let connected = database
+        .finish_connect(session.id, environment, vec![account], at(2))
+        .await
+        .unwrap()
+        .unwrap();
+    (connected.connection, connected.accounts[0])
+}
+
+/// The connection `id` with its one open account, named `name`, as the check names it.
+fn lost(id: ConnectionId, account: AccountId, name: &str) -> LostConnection {
+    LostConnection {
+        id,
+        accounts: vec![Account {
+            id: account,
+            name: name.to_owned(),
+            institution: Some("First Platypus Bank".to_owned()),
+            last_four: Some("1234".to_owned()),
+            closed: false,
+        }],
+    }
+}
+
+impl Setup {
+    /// A checked backup of the database as it is now, in a folder of its own.
+    fn back_up_now(&self, folder: &str, minute: i64) -> PathBuf {
+        back_up(
+            &self.file(),
+            &self.dir.path().join(folder),
+            Kind::Daily,
+            at(minute),
+        )
+        .unwrap()
+    }
+
+    async fn lost_connections(
+        &self,
+        backup: &Path,
+        keys: Option<Environment>,
+    ) -> Result<Vec<LostConnection>, RestoreError> {
+        self.database.lost_connections(backup, keys).await
+    }
+}
+
+#[tokio::test]
+async fn a_backup_made_in_another_plaid_environment_is_refused_while_keys_are_stored_and_nothing_changes()
+ {
+    let setup = Setup::new().await;
+    connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    let backup = setup.back_up_now("sandbox", 3);
+    let error = setup
+        .database
+        .restore(
+            &backup,
+            &setup.backups(),
+            Some(Environment::Production),
+            at(60),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RestoreError::EnvironmentMismatch {
+                backup: Environment::Sandbox,
+                keys: Environment::Production
+            }
+        ),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("sentinel"), "{error}");
+    assert!(
+        !setup.backups().exists() || names(&setup.backups()).is_empty(),
+        "a refused restore backs nothing up"
+    );
+    let checked = setup
+        .lost_connections(&backup, Some(Environment::Production))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(checked, RestoreError::EnvironmentMismatch { .. }),
+        "{checked}"
+    );
+    create_key(&setup.database, "after-refusal", 2)
+        .await
+        .unwrap();
+    assert_eq!(keys(&setup.database).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_backup_is_restored_under_keys_of_its_own_environment_or_with_no_keys_stored() {
+    for keys_stored in [Some(Environment::Sandbox), None] {
+        let setup = Setup::new().await;
+        connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+        let backup = setup.back_up_now("sandbox", 3);
+        create_key(&setup.database, "later", 2).await.unwrap();
+        setup
+            .database
+            .restore(&backup, &setup.backups(), keys_stored, at(60))
+            .await
+            .unwrap();
+        let active = keys(&setup.database)
+            .await
+            .into_iter()
+            .filter(|key| key.removed_at.is_none())
+            .count();
+        assert_eq!(active, 1, "{keys_stored:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_backup_with_no_provider_connection_is_restored_under_keys_of_either_environment() {
+    for environment in [Environment::Sandbox, Environment::Production] {
+        let setup = Setup::new().await;
+        setup
+            .database
+            .restore(&setup.backup, &setup.backups(), Some(environment), at(60))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_check_names_each_connection_made_after_the_backup_and_changes_nothing() {
+    let setup = Setup::new().await;
+    connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    let backup = setup.back_up_now("with-a", 3);
+    let (b, b_account) = connect(&setup.database, "item-b", Environment::Sandbox, "Savings").await;
+    let (c, c_account) = connect(&setup.database, "item-c", Environment::Sandbox, "Card").await;
+    let before = fs::read(setup.file()).unwrap();
+    let named = setup
+        .lost_connections(&backup, Some(Environment::Sandbox))
+        .await
+        .unwrap();
+    assert_eq!(
+        named,
+        [lost(b, b_account, "Savings"), lost(c, c_account, "Card")]
+    );
+    let json = serde_json::to_string(&named).unwrap();
+    assert!(!json.contains("sentinel"), "{json}");
+    assert!(!json.contains("item-"), "{json}");
+    assert_eq!(fs::read(setup.file()).unwrap(), before);
+    assert!(!setup.backups().exists(), "the check backs nothing up");
+    assert_eq!(
+        setup.lost_connections(&backup, None).await.unwrap().len(),
+        2
+    );
+    let none = setup
+        .lost_connections(&setup.back_up_now("now", 4), None)
+        .await
+        .unwrap();
+    assert_eq!(none, []);
+}
+
+#[tokio::test]
+async fn a_connection_whose_identifier_the_backup_gives_another_provider_item_is_named() {
+    let setup = Setup::new().await;
+    let (x, _) = connect(&setup.database, "item-x", Environment::Sandbox, "Checking").await;
+    let with_x = setup.back_up_now("with-x", 3);
+    setup.restore(&setup.backup).await.unwrap();
+    let (y, y_account) = connect(&setup.database, "item-y", Environment::Sandbox, "Savings").await;
+    assert_eq!(
+        y, x,
+        "the restored database gives item-y the identifier item-x has in the backup"
+    );
+    let named = setup.lost_connections(&with_x, None).await.unwrap();
+    assert_eq!(named, [lost(y, y_account, "Savings")]);
+}
+
+#[tokio::test]
+async fn the_check_refuses_what_the_restore_refuses() {
+    let setup = Setup::new().await;
+    let notes = setup.dir.path().join("notes.txt");
+    fs::write(&notes, "text").unwrap();
+    let error = setup.lost_connections(&notes, None).await.unwrap_err();
+    assert!(matches!(error, RestoreError::NotABackup { .. }), "{error}");
+    let session = start_sign_in(&setup.database).await;
+    let error = setup
+        .lost_connections(&setup.backup, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, RestoreError::SignInWaiting { id } if id == session.id),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_backup_older_than_provider_connections_names_every_connection_and_passes_any_keys() {
+    let setup = Setup::new().await;
+    let (a, a_account) = connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    let stored = setup.dir.path().join("v0.0.1.sqlite3");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/upgrades/v0.0.1.sqlite3"),
+        &stored,
+    )
+    .unwrap();
+    let old = back_up(&stored, &setup.dir.path().join("old"), Kind::Daily, at(3)).unwrap();
+    let named = setup
+        .lost_connections(&old, Some(Environment::Production))
+        .await
+        .unwrap();
+    assert_eq!(named, [lost(a, a_account, "Checking")]);
+}
+
+#[tokio::test]
+async fn a_database_newer_than_the_engine_is_checked_before_its_restore() {
+    let setup = Setup::new().await;
+    let (a, a_account) = connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    let path = setup.file();
+    let Setup {
+        dir,
+        database,
+        backup,
+        ..
+    } = setup;
+    drop(Arc::into_inner(database).unwrap());
+    testing::set_user_version(&path, 99);
+    let newer = NewerDatabase {
+        found: 99,
+        known: SCHEMA_VERSION,
+    };
+    let database = Arc::new(Database::waiting_for_restore(&path, newer));
+    let named = database
+        .lost_connections(&backup, Some(Environment::Production))
+        .await
+        .unwrap();
+    assert_eq!(named, [lost(a, a_account, "Checking")]);
+    database
+        .restore(
+            &backup,
+            &dir.path().join("backups"),
+            Some(Environment::Production),
+            at(60),
+        )
+        .await
+        .unwrap();
+    assert_eq!(database.newer(), None);
 }

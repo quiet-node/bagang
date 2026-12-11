@@ -1,4 +1,4 @@
-//! Undo (ADR-0025 decisions 1 and 17 to 22, ADR-0003 decisions 5 and 8): an agent reverses one batch, named by its identifier, that an agent made with classify or undo.
+//! Undo (ADR-0025 decisions 1 and 17 to 22, ADR-0003 decisions 5 and 8): an agent reverses one batch, named by its identifier, that an agent made with classify, correct, or undo.
 
 use super::{Caller, OpError, gone};
 use crate::storage::{Actor, BatchId, Database, KeyKind, Mode, NewBatch, Operation, Record};
@@ -23,7 +23,7 @@ pub(crate) struct Undone {
     pub(crate) left: Vec<Record>,
 }
 
-/// Undoes one batch in a new batch with the key as its actor. Only a full key may undo (ADR-0025 decision 1), and only a batch an agent made with classify or undo (ADR-0025 decision 17). A batch already undone is refused with the batch that undid it, so the call is safe to repeat (ADR-0025 decision 15). Any refusal saves nothing.
+/// Undoes one batch in a new batch with the key as its actor. Only a full key may undo (ADR-0025 decision 1), and only a batch an agent made with classify, correct, or undo (ADR-0025 decision 17). A batch already undone is refused with the batch that undid it, so the call is safe to repeat (ADR-0025 decision 15). Any refusal saves nothing.
 pub(crate) async fn undo(
     database: &Database,
     caller: Caller,

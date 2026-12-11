@@ -213,6 +213,7 @@ fn a_2025_11_25_client_lists_the_tools_writes_and_reads_back() {
             "accounts_and_sync_status",
             "categories_and_rules",
             "classify",
+            "correct",
             "edit_categories",
             "find_transactions",
             "history",
@@ -229,6 +230,21 @@ fn a_2025_11_25_client_lists_the_tools_writes_and_reads_back() {
     let description = queue["description"].as_str().unwrap();
     assert!(description.contains("bank_text"), "{description}");
     assert!(description.contains("never"), "{description}");
+    let categories = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "categories_and_rules")
+        .unwrap();
+    let description = categories["description"].as_str().unwrap();
+    for named in [
+        "requests_cursor",
+        "requests_total",
+        "waiting, approved, declined, or lapsed",
+        "not a sorter key",
+    ] {
+        assert!(description.contains(named), "{named}: {description}");
+    }
     let schema = &listed["result"]["tools"]
         .as_array()
         .unwrap()
@@ -465,6 +481,14 @@ fn the_sorting_tools_answer_by_key_kind_and_log_no_bank_text() {
         json!({"batch": 999, "preview": true}),
     );
     assert_eq!(refused["error"]["code"], "batch_not_found");
+    let correction =
+        json!({"correction": {"scope": "rule", "rule": 999, "expected": 1, "category": 2}});
+    let (refused, is_error) = tool_2026(&server, &sorter, "correct", correction.clone());
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "not_allowed");
+    let (refused, is_error) = tool_2026(&server, &full, "correct", correction);
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "rule_not_found");
     assert!(server.stop().success());
     let log = logs(&folders);
     for code in [

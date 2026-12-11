@@ -61,7 +61,7 @@ async fn the_starter_set_is_listed_with_its_kinds_covering_all_three() {
     let (_dir, _path, database) = database();
     let caller = sorter(&database).await;
     let listed = listing(
-        categories_and_rules(&database, caller, CategoriesRequest::default())
+        categories_and_rules(&database, caller, CategoriesRequest::default(), now())
             .await
             .unwrap(),
     );
@@ -104,7 +104,7 @@ async fn categories_are_listed_50_a_page_with_a_cursor_and_a_total() {
     }
     let total = STARTER + 60;
     let first = listing(
-        categories_and_rules(&database, caller.clone(), from(None))
+        categories_and_rules(&database, caller.clone(), from(None), now())
             .await
             .unwrap(),
     );
@@ -114,7 +114,7 @@ async fn categories_are_listed_50_a_page_with_a_cursor_and_a_total() {
     assert_eq!(first.categories[PAGE - 1].id, CategoryId(50));
     assert_eq!(first.cursor, Some(CategoryId(51)));
     let second = listing(
-        categories_and_rules(&database, caller, from(first.cursor))
+        categories_and_rules(&database, caller, from(first.cursor), now())
             .await
             .unwrap(),
     );
@@ -130,7 +130,7 @@ async fn a_merged_category_is_kept_but_neither_listed_nor_counted() {
     let caller = sorter(&database).await;
     testing::merge_category(&path, 2, 1);
     let listed = listing(
-        categories_and_rules(&database, caller, from(None))
+        categories_and_rules(&database, caller, from(None), now())
             .await
             .unwrap(),
     );
@@ -143,7 +143,7 @@ async fn a_merged_category_is_kept_but_neither_listed_nor_counted() {
 #[tokio::test]
 async fn the_owner_is_refused_the_agent_operation() {
     let (_dir, _path, database) = database();
-    let refused = categories_and_rules(&database, Caller::Owner, from(None)).await;
+    let refused = categories_and_rules(&database, Caller::Owner, from(None), now()).await;
     assert!(matches!(refused, Err(OpError::NotAllowed)), "{refused:?}");
 }
 
@@ -221,7 +221,7 @@ async fn rules_are_listed_with_their_merchant_text_only_in_bank_text() {
     classify_one(&database, &full, merchant).await;
     let caller = sorter(&database).await;
     let listed = listing(
-        categories_and_rules(&database, caller, from(None))
+        categories_and_rules(&database, caller, from(None), now())
             .await
             .unwrap(),
     );
@@ -243,7 +243,7 @@ async fn rules_in_force_are_listed_50_a_page_with_a_cursor_and_a_total() {
     testing::undo_rule(&path, made[3]);
     let caller = sorter(&database).await;
     let first = listing(
-        categories_and_rules(&database, caller.clone(), from(None))
+        categories_and_rules(&database, caller.clone(), from(None), now())
             .await
             .unwrap(),
     );
@@ -254,7 +254,7 @@ async fn rules_in_force_are_listed_50_a_page_with_a_cursor_and_a_total() {
         ..CategoriesRequest::default()
     };
     let second = listing(
-        categories_and_rules(&database, caller, second)
+        categories_and_rules(&database, caller, second, now())
             .await
             .unwrap(),
     );
@@ -283,7 +283,7 @@ async fn the_explanation_names_the_rule_with_its_text_and_who_set_it_and_when() 
     let batch = classify_one(&database, &full, merchant).await;
     let reader = agent(&database, KeyKind::ReadOnly).await;
     let Answer::Explanation(explanation) =
-        categories_and_rules(&database, reader, explain(transaction))
+        categories_and_rules(&database, reader, explain(transaction), now())
             .await
             .unwrap()
     else {
@@ -322,7 +322,7 @@ async fn the_explanation_names_the_batch_of_a_direct_change_or_nothing_without_a
     let transaction = with_transaction(&path, "NOODLE BAR");
     let full = agent(&database, KeyKind::Full).await;
     let Answer::Explanation(none) =
-        categories_and_rules(&database, full.clone(), explain(transaction))
+        categories_and_rules(&database, full.clone(), explain(transaction), now())
             .await
             .unwrap()
     else {
@@ -335,7 +335,7 @@ async fn the_explanation_names_the_batch_of_a_direct_change_or_nothing_without_a
     };
     let batch = classify_one(&database, &full, only).await;
     let Answer::Explanation(explanation) =
-        categories_and_rules(&database, full, explain(transaction))
+        categories_and_rules(&database, full, explain(transaction), now())
             .await
             .unwrap()
     else {
@@ -357,7 +357,7 @@ async fn a_sorter_lists_rules_and_is_refused_an_explanation() {
     let (_dir, path, database) = database();
     let transaction = with_transaction(&path, "NOODLE BAR");
     let caller = sorter(&database).await;
-    let refused = categories_and_rules(&database, caller, explain(transaction)).await;
+    let refused = categories_and_rules(&database, caller, explain(transaction), now()).await;
     assert!(matches!(refused, Err(OpError::NotAllowed)), "{refused:?}");
 }
 
@@ -365,7 +365,8 @@ async fn a_sorter_lists_rules_and_is_refused_an_explanation() {
 async fn an_explanation_of_an_unknown_transaction_or_with_a_cursor_is_refused() {
     let (_dir, _path, database) = database();
     let caller = agent(&database, KeyKind::ReadOnly).await;
-    let refused = categories_and_rules(&database, caller.clone(), explain(TransactionId(9))).await;
+    let refused =
+        categories_and_rules(&database, caller.clone(), explain(TransactionId(9)), now()).await;
     assert!(
         matches!(refused, Err(OpError::TransactionNotFound { transaction }) if transaction == TransactionId(9)),
         "{refused:?}"
@@ -374,7 +375,16 @@ async fn an_explanation_of_an_unknown_transaction_or_with_a_cursor_is_refused() 
         cursor: Some(CategoryId(1)),
         ..explain(TransactionId(9))
     };
-    let refused = categories_and_rules(&database, caller, mixed).await;
+    let refused = categories_and_rules(&database, caller.clone(), mixed, now()).await;
+    assert!(
+        matches!(refused, Err(OpError::InvalidRequest)),
+        "{refused:?}"
+    );
+    let mixed = CategoriesRequest {
+        requests_cursor: Some(storage::CategoryRequestId(1)),
+        ..explain(TransactionId(9))
+    };
+    let refused = categories_and_rules(&database, caller, mixed, now()).await;
     assert!(
         matches!(refused, Err(OpError::InvalidRequest)),
         "{refused:?}"
