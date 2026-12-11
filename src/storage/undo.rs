@@ -271,16 +271,21 @@ impl Journal<'_> {
         reached: &mut BTreeSet<TransactionId>,
     ) -> Result<(), StorageError> {
         let (held, in_force) = self.rule_state(rule)?;
-        // The batch that last changed the rule's category: a rule changed away and back since `target` still counts as changed.
-        let last: i64 = self.tx.query_row(
-            "SELECT batch_id FROM journal_entries WHERE rule_id = ?1 AND field = 'category'
-             ORDER BY id DESC LIMIT 1",
-            params![rule.0],
+        // Later changes to the rule's category that still stand: a rule changed away and back since `target` still counts as changed. A later batch that was undone, and the undo of a batch later than `target`, cancel out, so corrections undone newest first each restore their step.
+        let later: i64 = self.tx.query_row(
+            "SELECT count(*) FROM journal_entries
+             JOIN batches ON batches.id = journal_entries.batch_id
+             WHERE journal_entries.rule_id = ?1 AND journal_entries.field = 'category'
+                 AND journal_entries.batch_id > ?2
+                 AND batches.undone_by_batch_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM batches AS reversed
+                     WHERE reversed.undone_by_batch_id = journal_entries.batch_id AND reversed.id > ?2)",
+            params![rule.0, target.0],
             |row| row.get(0),
         )?;
         let set = self.set_by_rule(rule)?;
         reached.extend(set.iter().map(|(transaction, _)| *transaction));
-        if !in_force || held != new || last != target.0 {
+        if !in_force || held != new || later > 0 {
             undone.left.push(Record::Rule(rule));
             undone.left.extend(
                 set.into_iter()
