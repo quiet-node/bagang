@@ -230,6 +230,21 @@ fn a_2025_11_25_client_lists_the_tools_writes_and_reads_back() {
     let description = queue["description"].as_str().unwrap();
     assert!(description.contains("bank_text"), "{description}");
     assert!(description.contains("never"), "{description}");
+    let categories = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "categories_and_rules")
+        .unwrap();
+    let description = categories["description"].as_str().unwrap();
+    for named in [
+        "requests_cursor",
+        "requests_total",
+        "waiting, approved, declined, or lapsed",
+        "not a sorter key",
+    ] {
+        assert!(description.contains(named), "{named}: {description}");
+    }
     let schema = &listed["result"]["tools"]
         .as_array()
         .unwrap()
