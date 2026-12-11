@@ -1292,6 +1292,33 @@ async fn a_transaction_whose_rule_a_merge_re_pointed_since_is_left_and_reported_
     assert_eq!(testing::batches(&e.path).len(), batches);
 }
 
+/// ADR-0004 decision 5: a transaction whose old category was set by a rule out of force refuses the undo for the rule, even where that category was merged away since, because undoing the merge would not clear the refusal.
+#[tokio::test]
+async fn a_rule_out_of_force_refuses_the_undo_before_a_category_merged_since_does() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let first = e.add("COFFEE SHOP 1");
+    let second = e.add("COFFEE SHOP 2");
+    e.classify(&full, vec![merchant(first, coffee, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e.correct_transaction(&full, second, coffee, DINING).await;
+    testing::undo_rule(&e.path, rule);
+    e.merged(&full, coffee, GROCERIES).await;
+    let categories = e.categories();
+    let batches = testing::batches(&e.path).len();
+
+    let error = e.undo(&full, corrected, false).await.unwrap_err();
+
+    assert!(
+        matches!(error, OpError::BatchNotUndoable { batch, reason } if batch == corrected && reason.contains("no longer in force")),
+        "{error:?}"
+    );
+    assert_eq!(e.categories(), categories);
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
 #[tokio::test]
 async fn the_undo_of_an_undo_of_a_rule_correction_applies_the_correction_again() {
     let e = engine();
