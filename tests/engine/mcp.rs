@@ -1421,13 +1421,23 @@ fn a_2026_07_28_answer_sent_again_gives_the_state_and_never_applies_twice() {
     let cancel = json!({"action": "cancel"});
     let (cancelled, _) = answer_2026(&server, &full, tea.clone(), &handle, cancel);
     assert_eq!(cancelled["data"]["state"], "waiting");
-    let (replayed, is_error) = answer_2026(&server, &full, tea, &handle, accept);
+    let before = batches(&server, &full);
+    let (accepted, is_error) = answer_2026(&server, &full, tea.clone(), &handle, accept.clone());
+    assert!(!is_error, "{accepted}");
+    assert_eq!(
+        accepted["data"]["state"], "approved",
+        "a cancel writes no answer, so it leaves the handle usable"
+    );
+    assert_eq!(batches(&server, &full), before + 1);
+    assert!(category_names(&server, &full).contains(&"Tea".to_owned()));
+    let decline = json!({"action": "decline"});
+    let (replayed, is_error) = answer_2026(&server, &full, tea, &handle, decline);
     assert!(!is_error, "{replayed}");
     assert_eq!(
-        replayed["data"]["state"], "waiting",
-        "a spent handle never approves"
+        replayed["data"]["state"], "approved",
+        "a spent handle answers nothing"
     );
-    assert!(!category_names(&server, &full).contains(&"Tea".to_owned()));
+    assert_eq!(batches(&server, &full), before + 1);
 }
 
 #[test]
