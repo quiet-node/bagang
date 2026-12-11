@@ -8,6 +8,7 @@ mod categories;
 mod category_requests;
 mod connection;
 mod correct;
+mod duplicates;
 mod find;
 mod history;
 mod imports;
@@ -160,6 +161,21 @@ pub(crate) enum StorageError {
     /// No transaction has this identifier.
     #[error("no transaction has this identifier")]
     TransactionNotFound(TransactionId),
+    /// A transaction is named as a duplicate of itself.
+    #[error("a transaction is not a duplicate of itself")]
+    DuplicateOfItself(TransactionId),
+    /// The transaction to mark as a duplicate is pending (ADR-0006 decision 9).
+    #[error("a pending transaction is not marked as a duplicate")]
+    TransactionPending(TransactionId),
+    /// The transaction a duplicate mark keeps is not counted (ADR-0006 decision 9).
+    #[error("the transaction kept is not counted")]
+    KeptNotCounted(TransactionId),
+    /// The transaction is marked as a duplicate of `of` already.
+    #[error("the transaction is marked as a duplicate already")]
+    AlreadyMarked {
+        transaction: TransactionId,
+        of: TransactionId,
+    },
     /// No rule in force has this identifier.
     #[error("no rule in force has this identifier")]
     RuleNotFound(RuleId),

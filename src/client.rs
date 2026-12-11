@@ -525,6 +525,19 @@ pub(crate) async fn import(
     }
 }
 
+/// Runs `bagang duplicate`: the owner command `mark_duplicate`, as [`status`] does.
+pub(crate) async fn mark_duplicate(
+    settings: &Settings,
+    transaction: i64,
+    of: i64,
+) -> anyhow::Result<ExitCode> {
+    let request = crate::ops::MarkDuplicateRequest {
+        transaction: crate::storage::TransactionId(transaction),
+        of: crate::storage::TransactionId(of),
+    };
+    owner_command(settings, "mark_duplicate", &request).await
+}
+
 /// What the prompt says before it asks for the keys.
 const KEYS_INTRODUCTION: &str = "Enter the two Plaid keys from the Keys page of the Plaid dashboard. The engine checks them with Plaid and stores them in its key file in the data folder, readable by your account only. They are not shown as you type them, and never shown again.";
 
