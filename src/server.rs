@@ -365,6 +365,7 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::BatchNotFound { .. } => StatusCode::NOT_FOUND,
         OpError::BatchNotUndoable { .. } => StatusCode::FORBIDDEN,
         OpError::AlreadyUndone { .. } => StatusCode::CONFLICT,
+        OpError::UndoWouldCountTwice { .. } => StatusCode::CONFLICT,
         OpError::DuplicateOfItself { .. } => StatusCode::BAD_REQUEST,
         OpError::KeptNotCounted { .. }
         | OpError::TransactionPending { .. }

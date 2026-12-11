@@ -146,6 +146,10 @@ fn every_error() -> Vec<OpError> {
             batch: BatchId(2),
             by: BatchId(3),
         },
+        OpError::UndoWouldCountTwice {
+            batch: BatchId(2),
+            transactions: vec![TransactionId(1), TransactionId(2)],
+        },
         OpError::DuplicateOfItself {
             transaction: TransactionId(5),
         },
@@ -233,7 +237,8 @@ fn every_error() -> Vec<OpError> {
             OpError::ConnectionNotFound | OpError::ConnectionRemoved => {}
             OpError::BatchNotFound { .. }
             | OpError::BatchNotUndoable { .. }
-            | OpError::AlreadyUndone { .. } => {}
+            | OpError::AlreadyUndone { .. }
+            | OpError::UndoWouldCountTwice { .. } => {}
             OpError::DuplicateOfItself { .. }
             | OpError::KeptNotCounted { .. }
             | OpError::TransactionPending { .. }
@@ -317,6 +322,7 @@ fn codes_are_stable() {
             "transaction_not_in_queue",
             "transaction_pending",
             "transfer_needs_full_key",
+            "undo_would_count_twice",
             "unknown_operation",
             "unreadable_rows",
             "version_mismatch",
@@ -406,6 +412,15 @@ fn a_storage_error_maps_to_its_code() {
             of: TransactionId(4),
         }),
         "already_marked"
+    );
+    let refused = OpError::from(StorageError::UndoWouldCountTwice {
+        batch: BatchId(7),
+        transactions: vec![TransactionId(1), TransactionId(2)],
+    });
+    assert_eq!(refused.code(), "undo_would_count_twice");
+    assert_eq!(
+        refused.to_string(),
+        "undoing batch 7 would count one purchase twice, on transactions 1, 2"
     );
 }
 

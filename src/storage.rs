@@ -160,6 +160,12 @@ pub(crate) enum StorageError {
     /// The batch was undone already, by the batch `by` (ADR-0025 decision 15).
     #[error("the batch was undone already")]
     AlreadyUndone { batch: BatchId, by: BatchId },
+    /// The owner's undo of the exclusion `batch` would leave the copies `transactions` of one purchase counted more often than any live source reports it, and no link move repairs it (ADR-0006 decision 13).
+    #[error("undoing the batch would count a purchase twice")]
+    UndoWouldCountTwice {
+        batch: BatchId,
+        transactions: Vec<TransactionId>,
+    },
     /// No transaction has this identifier.
     #[error("no transaction has this identifier")]
     TransactionNotFound(TransactionId),
