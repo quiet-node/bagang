@@ -224,7 +224,7 @@ fn repair_resumed(open: SignIn, connection: ConnectionId) -> Result<SignInStarte
     }
 }
 
-/// Removes `request.connection`: Plaid's remove call first, then one owner batch that marks the connection removed at `now`, so polling it stops, and closes its accounts, whose links stay live (ADR-0013 decision 13). A connection Plaid no longer knows is still marked removed; any other failure at Plaid changes nothing. Removing a removed connection calls nothing and changes nothing. An owner command; it cannot be undone.
+/// Removes `request.connection`: Plaid's remove call first, then one owner batch that marks the connection removed at `now`, so polling it stops, ends its links to pending transactions, and closes its accounts, whose links to posted transactions stay live (ADR-0013 decision 13). A connection Plaid no longer knows is still marked removed; any other failure at Plaid changes nothing. Removing a removed connection calls nothing and changes nothing. An owner command; it cannot be undone.
 pub(crate) async fn remove_connection(
     database: &Database,
     caller: Caller,

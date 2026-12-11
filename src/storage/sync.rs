@@ -224,7 +224,7 @@ impl Database {
         receiver
     }
 
-    /// Removes a connection at the owner's command, in one owner batch that cannot be undone: marks it removed at `now`, so polling it stops, and closes its accounts. Its links stay live, so its transactions stay counted (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. Returns false, and writes no batch, when it was already removed.
+    /// Removes a connection at the owner's command, in one owner batch that cannot be undone: marks it removed at `now`, so polling it stops, ends its links to pending transactions, which it can never post, and closes its accounts. Its links to posted transactions stay live, so its transactions stay counted (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. Returns false, and writes no batch, when it was already removed.
     pub(crate) fn remove_connection(
         &self,
         connection: ConnectionId,
@@ -256,7 +256,7 @@ impl Database {
         receiver
     }
 
-    /// Marks a connection the provider no longer knows as removed and closes its accounts, in one batch with the engine as actor. Its links stay live (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. A connection already removed changes nothing.
+    /// Marks a connection the provider no longer knows as removed, ends its links to pending transactions, and closes its accounts, in one batch with the engine as actor. Its links to posted transactions stay live (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. A connection already removed changes nothing.
     pub(crate) fn remove_gone_connection(
         &self,
         connection: ConnectionId,
@@ -1001,7 +1001,7 @@ impl Journal<'_> {
         Ok(true)
     }
 
-    /// Marks the connection removed and closes its open accounts, each with its journal entry, and cancels a waiting repair sign-in of it. A connection already removed changes nothing.
+    /// Marks the connection removed, ends its links to pending transactions, and closes its open accounts, each with its journal entry, and cancels a waiting repair sign-in of it. A connection already removed changes nothing.
     fn remove_connection(&mut self, connection: ConnectionId) -> Result<(), StorageError> {
         let removed_at: Option<i64> = self.tx.query_row(
             "SELECT removed_at FROM provider_connections WHERE id = ?1",
@@ -1021,6 +1021,21 @@ impl Journal<'_> {
             None,
             Some(&json!(self.now)),
         )?;
+        // A pending transaction is the provider's promise of a posting, which a removed connection can never keep, so its link ends (ADR-0013 decision 13).
+        let pending = {
+            let mut statement = self.tx.prepare(
+                "SELECT transaction_links.id
+                 FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
+                 WHERE transaction_links.provider_connection_id = ?1 AND transaction_links.removed_at IS NULL
+                     AND transactions.state = 'pending'
+                 ORDER BY transaction_links.id",
+            )?;
+            let rows = statement.query_map(params![connection.0], |row| row.get(0).map(LinkId))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for link in pending {
+            self.end(link)?;
+        }
         // A waiting repair of the connection ends with it, as bookkeeping, so it blocks no later sign-in.
         self.tx.execute(
             "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1

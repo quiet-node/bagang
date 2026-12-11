@@ -1053,3 +1053,169 @@ async fn a_reopened_account_s_transactions_link_to_the_new_connection_and_leave_
     );
     assert!(stored.iter().all(|link| !link.removed));
 }
+
+/// One complete page of `transactions`, with the bookmark `cursor`.
+fn page(cursor: &str, transactions: Vec<serde_json::Value>) -> Reply {
+    let page = serde_json::json!({
+        "accounts": [],
+        "added": transactions,
+        "modified": [],
+        "removed": [],
+        "next_cursor": cursor,
+        "has_more": false,
+        "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE",
+        "request_id": "request-placeholder"
+    });
+    Reply::ok(page.to_string())
+}
+
+impl Setup {
+    /// The overview's pending line for December 2026, as (total in cents, count).
+    async fn pending_line(&self) -> (crate::money::Cents, u64) {
+        let (from, to) = ("2026-12-01".parse().unwrap(), "2026-12-31".parse().unwrap());
+        let overview = self
+            .database
+            .read(move |reader| reader.overview(from, to))
+            .await
+            .unwrap()
+            .unwrap();
+        (overview.pending.total, overview.pending.count)
+    }
+}
+
+#[tokio::test]
+async fn a_removed_connection_s_pending_purchase_leaves_the_pending_line_and_a_reconnect_shows_it_once()
+ {
+    let setup = setup();
+    let first = setup.answering_for("item-placeholder-1").await;
+    let fake = serve(vec![accounts_with_masks("item-placeholder-1")]).await;
+    let connected = setup
+        .answer(
+            &bank_of(&fake),
+            first,
+            vec![
+                answer("account-checking-1", None),
+                answer("account-card-1", None),
+            ],
+        )
+        .await
+        .unwrap();
+    setup
+        .sync(page(
+            "first-cursor",
+            vec![
+                plaid_transaction("first-p", "account-card-1", "9.99", "2026-12-03", true),
+                plaid_transaction("first-1", "account-checking-1", "4.50", "2026-12-01", false),
+            ],
+        ))
+        .await;
+    let one = (crate::money::Cents::new(999), 1);
+    assert_eq!(setup.pending_line().await, one);
+    let synced = setup.counted().await;
+    let pending = transactions(&setup.path)
+        .into_iter()
+        .find(|transaction| transaction.state == "pending")
+        .unwrap();
+    let food = crate::storage::testing::add_spending_category(&setup.path, "Test food");
+    let classified = crate::storage::testing::classify(&setup.path, pending.id, food);
+
+    let fake = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
+    assert!(
+        setup
+            .remove(&bank_of(&fake), connected.connection)
+            .await
+            .unwrap()
+            .removed
+    );
+    let after_removal = setup.pending_line().await;
+    assert_eq!(
+        setup.counted().await.1,
+        synced.1,
+        "its posted purchase stays counted"
+    );
+    let removal = batches(&setup.path).len();
+    let ended: Vec<_> = entries(&setup.path)
+        .into_iter()
+        .filter(|entry| {
+            entry.batch == i64::try_from(removal).unwrap()
+                && entry.record.0 == "transaction_link_id"
+        })
+        .map(|entry| entry.field)
+        .collect();
+
+    let second = setup.answering_for("item-placeholder-2").await;
+    let fake = serve(vec![accounts_with_masks("item-placeholder-2")]).await;
+    setup
+        .answer(
+            &bank_of(&fake),
+            second,
+            vec![
+                answer("account-checking-1", Some(connected.accounts[0])),
+                answer("account-card-1", Some(connected.accounts[1])),
+            ],
+        )
+        .await
+        .unwrap();
+    setup
+        .sync(page(
+            "second-cursor",
+            vec![
+                plaid_transaction("second-p", "account-card-1", "9.99", "2026-12-03", true),
+                plaid_transaction(
+                    "second-1",
+                    "account-checking-1",
+                    "4.50",
+                    "2026-12-01",
+                    false,
+                ),
+            ],
+        ))
+        .await;
+    assert_eq!(
+        (after_removal, setup.pending_line().await),
+        ((crate::money::Cents::new(0), 0), one),
+        "a removed connection can never post its pending purchase, and after a reconnect the pending line equals what one connection reports"
+    );
+    assert_eq!(
+        ended,
+        [Some("removed_at".to_owned())],
+        "the removal batch ends the pending link"
+    );
+    assert_eq!(setup.counted().await, synced);
+    let kept = transactions(&setup.path)
+        .into_iter()
+        .find(|transaction| transaction.id == pending.id)
+        .unwrap();
+    assert_eq!(
+        (kept.category, kept.category_set_by),
+        (Some(food), Some(classified)),
+        "the removed connection's pending row keeps its category"
+    );
+
+    // The new connection's own pending row carries its category to its posted version.
+    let reported = transactions(&setup.path)
+        .into_iter()
+        .find(|transaction| transaction.state == "pending" && transaction.id != pending.id)
+        .unwrap();
+    let carried = crate::storage::testing::classify(&setup.path, reported.id, food);
+    let mut posted = plaid_transaction("second-2", "account-card-1", "9.99", "2026-12-04", false);
+    posted["pending_transaction_id"] = serde_json::json!("second-p");
+    let posting = serde_json::json!({
+        "accounts": [],
+        "added": [posted],
+        "modified": [],
+        "removed": [{"transaction_id": "second-p"}],
+        "next_cursor": "second-cursor-2",
+        "has_more": false,
+        "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE",
+        "request_id": "request-placeholder"
+    });
+    setup.sync(Reply::ok(posting.to_string())).await;
+    assert_eq!(setup.pending_line().await, (crate::money::Cents::new(0), 0));
+    let posted = transactions(&setup.path).pop().unwrap();
+    assert_eq!(posted.replaced_pending, Some(reported.id));
+    assert_eq!(
+        (posted.category, posted.category_set_by, posted.counted),
+        (Some(food), Some(carried), true)
+    );
+}
