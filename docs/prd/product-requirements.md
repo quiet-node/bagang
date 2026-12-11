@@ -108,7 +108,7 @@ Agents reach the engine in two ways that expose the same operations, and a Skill
 
 1. **Command-line tool (primary, for supervised use).** One command in, compact JSON out. It serves any agent that can run terminal commands, and it doubles as the owner's tool for inspection and manual edits.
 2. **MCP (second, still in version 1).** It is built into the server and reached at a local address, with the agent's key. It serves agents that have no terminal and agents whose commands are confined by a sandbox, and it lets the engine ask the owner to approve a category change through the client's own dialog. It exposes the ten agent operations listed below.
-3. **Agent Skill.** A small instruction file shipped with the project that teaches agents how to use the command-line tool.
+3. **Agent Skill.** A small instruction file shipped with the project, [`skills/bagang/SKILL.md`](../../skills/bagang/SKILL.md), that teaches agents how to use the command-line tool.
 
 Version 1 serves agents on the same machine as the engine. Agents on another machine, in a container, or in the cloud come later, as separate work.
 
