@@ -172,5 +172,14 @@ impl fmt::Debug for BankText {
     }
 }
 
+/// `text` with upper and lower case folded beyond ASCII, each character on its own, so a sigma folds to σ wherever it stands. Lower case, then upper case, then lower case: the upper case folds a letter such as ß with its upper-case spelling SS, and the first lower case sends a capital ẞ to ß first, so a second fold changes nothing.
+pub(crate) fn fold_case(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;
