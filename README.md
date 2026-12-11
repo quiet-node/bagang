@@ -53,6 +53,10 @@ systemctl --user daemon-reload
 
 This leaves the data folder, which holds the database and its backups, in place ([ADR-0017](docs/decisions/0017-data-folder-backups-and-upgrades.md)).
 
+## For agents
+
+The Agent Skill that teaches an agent to use the `bagang` command-line tool is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. Key limits hold only against an agent that cannot run programs under your account. An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under your account. The command-line tool is for you and for agents you supervise. No agent is listed as supported yet.
+
 ## Documents
 
 - [Product requirements](docs/prd/product-requirements.md): vision, scope, success metrics, operations, architecture, and roadmap.
