@@ -18,6 +18,7 @@ use std::path::PathBuf;
 /// Starter categories (step 3).
 const GROCERIES: CategoryId = CategoryId(1);
 const DINING: CategoryId = CategoryId(2);
+const HOUSING: CategoryId = CategoryId(3);
 
 fn now() -> jiff::Timestamp {
     jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap()
@@ -1682,4 +1683,202 @@ async fn the_owner_s_undo_of_a_merge_never_gives_back_a_category_from_a_batch_wh
         assert_eq!(e.category_of(transaction), (None, None, None));
     }
     assert_eq!(totals(&e), ([].into(), grand));
+}
+
+/// The category of the pending purchase and of its posted copy, which must always agree after an undo reaches both.
+fn pending_and_posted(
+    e: &Engine,
+    pending: TransactionId,
+    posted: TransactionId,
+) -> [(Option<i64>, Option<BatchId>, Option<RuleId>); 2] {
+    [e.category_of(pending), e.category_of(posted)]
+}
+
+#[tokio::test]
+async fn a_pending_purchase_corrected_twice_and_posted_keeps_its_posted_copy_beside_it_through_the_undo()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    e.sync(vec![provided("p-1", "CAFE", true)], &[])
+        .await
+        .unwrap();
+    let pending = e.id_of("CAFE");
+    e.classify(&full, vec![direct(pending, GROCERIES)]).await;
+    let first = e
+        .correct_transaction(&full, pending, GROCERIES, coffee)
+        .await;
+    let second = e.correct_transaction(&full, pending, coffee, DINING).await;
+    // Every record of the first correction changed since, so its undo saves nothing and does not stand.
+    let left = e.undo(&full, first, false).await.unwrap();
+    assert_eq!(left.batch, None);
+    let posted = post_the_pending_purchase(&e).await;
+
+    e.undo(&full, second, false).await.unwrap();
+
+    let both = (Some(coffee.0), Some(first), None);
+    assert_eq!(pending_and_posted(&e, pending, posted), [both, both]);
+}
+
+/// A pending purchase and a second transaction classified into Coffee, then merged into Dining out by the owner; returns the classify batch, the merge, the pending purchase, and the second transaction.
+async fn classified_and_merged(
+    e: &Engine,
+    full: &Caller,
+    coffee: CategoryId,
+) -> (BatchId, BatchId, TransactionId, TransactionId) {
+    e.sync(vec![provided("p-1", "CAFE", true)], &[])
+        .await
+        .unwrap();
+    let pending = e.id_of("CAFE");
+    let tea = e.add("TEA");
+    let classified = e
+        .classify(full, vec![direct(pending, coffee), direct(tea, coffee)])
+        .await;
+    let merge = e.merged(full, coffee, DINING).await;
+    (classified, merge, pending, tea)
+}
+
+#[tokio::test]
+async fn after_the_owner_s_standing_undo_of_a_merge_a_correction_carried_to_the_posted_copy_is_undone_on_both_alike()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let (classified, merge, pending, tea) = classified_and_merged(&e, &full, coffee).await;
+    let corrected = e
+        .correct_transaction(&full, pending, DINING, GROCERIES)
+        .await;
+    let first = e.owner_undo(merge).await.unwrap();
+    assert_eq!(first.left, vec![Record::Transaction(pending)]);
+    assert_eq!(e.category_of(tea), (Some(coffee.0), Some(classified), None));
+    // The posted copy takes the correction after the merge's undo, which stands.
+    let posted = post_the_pending_purchase(&e).await;
+    assert_eq!(
+        e.category_of(posted),
+        (Some(GROCERIES.0), Some(corrected), None)
+    );
+    let grand = totals(&e).1;
+
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+
+    let both = (Some(coffee.0), Some(classified), None);
+    assert_eq!(pending_and_posted(&e, pending, posted), [both, both]);
+    assert_eq!(undone.restored, 2);
+    assert_eq!(totals(&e).1, grand);
+    let entry = testing::entries(&e.path)
+        .into_iter()
+        .rfind(|entry| entry.record == ("transaction_id", posted.0))
+        .unwrap();
+    assert_eq!(entry.batch, undone.batch.unwrap().0);
+    assert_eq!(
+        parsed(entry.new.as_ref()),
+        Some(
+            json!({"category": coffee.0, "set_by": {"batch": classified.0}, "carried_from": pending.0})
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_correction_carried_before_the_owner_s_standing_undo_of_a_merge_is_undone_on_both_alike()
+{
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let (classified, merge, pending, _) = classified_and_merged(&e, &full, coffee).await;
+    let corrected = e
+        .correct_transaction(&full, pending, DINING, GROCERIES)
+        .await;
+    let posted = post_the_pending_purchase(&e).await;
+    let first = e.owner_undo(merge).await.unwrap();
+    assert_eq!(first.left, vec![Record::Transaction(pending)]);
+
+    e.undo(&full, corrected, false).await.unwrap();
+
+    let both = (Some(coffee.0), Some(classified), None);
+    assert_eq!(pending_and_posted(&e, pending, posted), [both, both]);
+}
+
+#[tokio::test]
+async fn a_correction_of_the_posted_copy_undone_after_a_standing_undo_gives_back_what_its_pending_version_got()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let (classified, merge, pending, _) = classified_and_merged(&e, &full, coffee).await;
+    // The merge's category reaches the posted copy by a carry, then an agent corrects the copy itself.
+    let posted = post_the_pending_purchase(&e).await;
+    let corrected = e
+        .correct_transaction(&full, posted, DINING, GROCERIES)
+        .await;
+    let first = e.owner_undo(merge).await.unwrap();
+    assert_eq!(first.left, vec![Record::Transaction(posted)]);
+
+    e.undo(&full, corrected, false).await.unwrap();
+
+    let both = (Some(coffee.0), Some(classified), None);
+    assert_eq!(pending_and_posted(&e, pending, posted), [both, both]);
+}
+
+#[tokio::test]
+async fn the_owner_s_undo_of_a_merge_after_the_classify_s_undo_stands_queues_the_pending_purchase_and_its_posted_copy()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    e.sync(vec![provided("p-1", "CAFE", true)], &[])
+        .await
+        .unwrap();
+    let pending = e.id_of("CAFE");
+    let rent = e.add("RENT");
+    let classified = e
+        .classify(&full, vec![direct(pending, coffee), direct(rent, HOUSING)])
+        .await;
+    let posted = post_the_pending_purchase(&e).await;
+    let merge = e.merged(&full, coffee, DINING).await;
+    let first = e.undo(&full, classified, false).await.unwrap();
+    assert_eq!(
+        first.left,
+        vec![Record::Transaction(pending), Record::Transaction(posted)]
+    );
+
+    let undone = e.owner_undo(merge).await.unwrap();
+
+    assert_eq!(undone.restored, 3, "the category and both transactions");
+    assert_eq!(
+        pending_and_posted(&e, pending, posted),
+        [(None, None, None); 2]
+    );
+}
+
+#[tokio::test]
+async fn a_walk_back_to_a_category_set_by_a_rule_out_of_force_refuses_the_undo_and_nothing_changes()
+{
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let cafe = e.add("COFFEE SHOP 1");
+    let tea = e.add("TEA");
+    e.classify(
+        &full,
+        vec![merchant(cafe, coffee, "COFFEE SHOP"), direct(tea, coffee)],
+    )
+    .await;
+    let rule = testing::rules(&e.path)[0].id;
+    // The rule leaves force while the transaction keeps the category it set, then the merge moves the transaction directly.
+    testing::undo_rule(&e.path, rule);
+    let merge = e.merged(&full, coffee, DINING).await;
+    let corrected = e.correct_transaction(&full, cafe, DINING, GROCERIES).await;
+    let first = e.owner_undo(merge).await.unwrap();
+    assert_eq!(first.left, vec![Record::Transaction(cafe)]);
+    let categories = e.categories();
+    let batches = testing::batches(&e.path).len();
+
+    let error = e.undo(&full, corrected, false).await.unwrap_err();
+
+    assert!(
+        matches!(error, OpError::BatchNotUndoable { batch, reason } if batch == corrected && reason.contains("no longer in force")),
+        "{error:?}"
+    );
+    assert_eq!(e.categories(), categories);
+    assert_eq!(testing::batches(&e.path).len(), batches);
 }

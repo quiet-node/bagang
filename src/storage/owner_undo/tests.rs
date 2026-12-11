@@ -754,7 +754,10 @@ fn undoing_a_rename_whose_old_name_a_category_took_since_is_refused_and_nothing_
     );
     let answer = crate::ops::OpError::from(error);
     assert_eq!(answer.code(), "old_name_taken");
-    assert!(answer.hint().contains("merge"), "{}", answer.hint());
+    assert_eq!(
+        answer.hint(),
+        "nothing changed; rename the category that holds the name now, on an approved request, then undo again"
+    );
     assert_eq!(
         (entries(&setup.path).len(), batches(&setup.path).len()),
         before
