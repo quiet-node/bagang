@@ -2,12 +2,13 @@ use super::NOT_AN_OWNER_UNDO;
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::storage::testing::{
-    StoredEntry, account_closed, batches, duplicates, entries, file_imports, transactions,
+    self, StoredEntry, account_closed, batches, duplicates, entries, file_imports, transactions,
 };
 use crate::storage::undo::Undone;
 use crate::storage::{
-    AccountId, Actor, BatchId, DATABASE_FILE, Database, Format, ImportId, ImportedRow, KeyId, Mode,
-    NewBatch, Opened, Operation, Record, StorageError, TransactionId, open,
+    AccountId, Actor, BatchId, CategoryChange, CategoryId, CategoryKind, DATABASE_FILE, Database,
+    Format, ImportId, ImportedRow, KeyId, KeyKind, Mode, NewBatch, Opened, Operation, Record,
+    StorageError, TransactionId, open,
 };
 use proptest::prelude::*;
 use rusqlite::{Connection, params};
@@ -511,5 +512,389 @@ proptest! {
             prop_assert!(undone.left.is_empty());
         }
         prop_assert_eq!(state(&setup.path, &setup.accounts), before);
+    }
+}
+
+#[test]
+fn the_undo_of_a_mark_whose_kept_transaction_was_marked_since_is_refused_naming_the_copies_and_nothing_changes()
+ {
+    let setup = setup(1);
+    let account = setup.accounts[0];
+    for posted in ["2026-12-01", "2026-12-02", "2026-12-03"] {
+        setup.import_on(account, 1234, posted);
+    }
+    let held = transactions(&setup.path);
+    let (a, b, c) = (held[0].id, held[1].id, held[2].id);
+    let first = setup.mark(a, b).unwrap().unwrap();
+    let second = setup.mark(b, c).unwrap().unwrap();
+    let before = (
+        state(&setup.path, &setup.accounts),
+        entries(&setup.path).len(),
+        batches(&setup.path).len(),
+    );
+
+    let error = setup.undo(first).unwrap_err();
+
+    assert!(
+        matches!(&error, StorageError::UndoWouldCountTwice { batch, transactions } if *batch == first && *transactions == vec![a, c]),
+        "{error:?}"
+    );
+    assert_eq!(
+        (
+            state(&setup.path, &setup.accounts),
+            entries(&setup.path).len(),
+            batches(&setup.path).len(),
+        ),
+        before
+    );
+    setup.undo(second).unwrap();
+    let (_, undone) = setup.undo(first).unwrap();
+    assert_eq!(undone.restored, 1);
+    assert_eq!(
+        transactions(&setup.path)
+            .iter()
+            .map(|stored| stored.counted)
+            .collect::<Vec<_>>(),
+        [true, true, true]
+    );
+}
+
+#[test]
+fn the_undo_of_a_mark_whose_kept_transaction_was_marked_of_one_no_longer_counted_counts_it_once() {
+    let setup = setup(2);
+    setup.import_on(setup.accounts[0], 1234, "2026-12-01");
+    setup.import_on(setup.accounts[0], 1234, "2026-12-02");
+    let other = setup.import_on(setup.accounts[1], 1234, "2026-12-03");
+    let held = transactions(&setup.path);
+    let (a, b, c) = (held[0].id, held[1].id, held[2].id);
+    let first = setup.mark(a, b).unwrap().unwrap();
+    setup.mark(b, c).unwrap().unwrap();
+    setup.exclude(other);
+
+    let (_, undone) = setup.undo(first).unwrap();
+
+    assert_eq!(undone.restored, 1);
+    assert_eq!(
+        transactions(&setup.path)
+            .iter()
+            .map(|stored| stored.counted)
+            .collect::<Vec<_>>(),
+        [true, false, false],
+        "the purchase is counted once, on the transaction the undo cleared"
+    );
+}
+
+// The owner's undo of an approved category change (ADR-0003 decision 5, ADR-0009 decision 5).
+
+const GROCERIES: CategoryId = CategoryId(1);
+const DINING: CategoryId = CategoryId(2);
+const HOUSING: CategoryId = CategoryId(3);
+const PAYCHECK: CategoryId = CategoryId(17);
+
+impl Setup {
+    /// A full key, made by the owner, that asks for category changes.
+    fn key(&self) -> KeyId {
+        self.write(Actor::Owner, Operation::CreateKey, |journal| {
+            journal.create_key("agent", KeyKind::Full, &[1; 32])
+        })
+        .unwrap()
+        .1
+    }
+
+    /// Holds `change` from `key`, and approves it by owner command, returning the batch that applied it.
+    fn approved(&self, key: KeyId, change: CategoryChange) -> Result<BatchId, StorageError> {
+        let (_, id) = self.write(
+            Actor::Agent(key),
+            Operation::EditCategories,
+            move |journal| journal.request_category(key, &change),
+        )?;
+        self.write(
+            Actor::Owner,
+            Operation::ApproveCategoryRequest,
+            move |journal| journal.approve_category_request(id),
+        )
+        .map(|(batch, _)| batch.unwrap())
+    }
+}
+
+fn rename(category: CategoryId, name: &str) -> CategoryChange {
+    CategoryChange::Rename {
+        category,
+        name: name.to_owned(),
+    }
+}
+
+fn change_kind(category: CategoryId, kind: CategoryKind) -> CategoryChange {
+    CategoryChange::ChangeKind { category, kind }
+}
+
+fn merge(category: CategoryId, into: CategoryId) -> CategoryChange {
+    CategoryChange::Merge { category, into }
+}
+
+/// The name, folded name, and merge of `category`, and its kind.
+fn category(path: &Path, category: CategoryId) -> ((String, String, Option<i64>), String) {
+    let index = usize::try_from(category.0 - 1).unwrap();
+    (
+        testing::folded_names(path)[index].clone(),
+        testing::categories(path)[index].2.clone(),
+    )
+}
+
+#[test]
+fn undoing_an_approved_rename_gives_the_category_its_old_name_in_a_new_owner_batch_and_the_request_stays_approved()
+ {
+    let setup = setup(0);
+    let key = setup.key();
+    let before = category(&setup.path, GROCERIES);
+    let approved = setup.approved(key, rename(GROCERIES, "Food")).unwrap();
+    assert_eq!(category(&setup.path, GROCERIES).0.0, "Food");
+
+    let (batch, undone) = setup.undo(approved).unwrap();
+
+    assert_eq!(
+        undone,
+        Undone {
+            restored: 1,
+            left: Vec::new()
+        }
+    );
+    assert_eq!(category(&setup.path, GROCERIES), before);
+    assert_eq!(
+        entries(&setup.path).last().unwrap(),
+        &StoredEntry {
+            batch: batch.unwrap().0,
+            record: ("category_id", GROCERIES.0),
+            field: Some("name".to_owned()),
+            old: Some("\"Food\"".to_owned()),
+            new: Some("\"Groceries\"".to_owned()),
+        }
+    );
+    assert_eq!(
+        testing::category_requests(&setup.path),
+        [(1, "approved".to_owned())]
+    );
+    assert_eq!(undone_batch(&setup, approved), batch);
+}
+
+#[test]
+fn undoing_an_approved_change_of_kind_gives_the_category_its_old_kind() {
+    let setup = setup(0);
+    let key = setup.key();
+    let before = category(&setup.path, DINING);
+    let approved = setup
+        .approved(key, change_kind(DINING, CategoryKind::Transfer))
+        .unwrap();
+    assert_eq!(category(&setup.path, DINING).1, "transfer");
+
+    let (_, undone) = setup.undo(approved).unwrap();
+
+    assert_eq!(undone.restored, 1);
+    assert_eq!(category(&setup.path, DINING), before);
+}
+
+#[test]
+fn a_category_renamed_again_since_is_left_as_it_is_and_reported() {
+    let setup = setup(0);
+    let key = setup.key();
+    let approved = setup.approved(key, rename(GROCERIES, "Food")).unwrap();
+    setup.approved(key, rename(GROCERIES, "Meals")).unwrap();
+
+    let (batch, undone) = setup.undo(approved).unwrap();
+
+    assert_eq!(
+        undone,
+        Undone {
+            restored: 0,
+            left: vec![Record::Category(GROCERIES)]
+        }
+    );
+    assert_eq!(batch, None, "an undo that restores nothing saves nothing");
+    assert_eq!(category(&setup.path, GROCERIES).0.0, "Meals");
+}
+
+#[test]
+fn undoing_a_rename_whose_old_name_a_category_took_since_is_refused_and_nothing_changes() {
+    let setup = setup(0);
+    let key = setup.key();
+    let approved = setup.approved(key, rename(GROCERIES, "Food")).unwrap();
+    setup
+        .approved(
+            key,
+            CategoryChange::Create {
+                name: "groceries".to_owned(),
+                kind: CategoryKind::Spending,
+            },
+        )
+        .unwrap();
+    let before = (entries(&setup.path).len(), batches(&setup.path).len());
+
+    let error = setup.undo(approved).unwrap_err();
+
+    assert!(
+        matches!(error, StorageError::CategoryNameTaken),
+        "{error:?}"
+    );
+    assert_eq!(
+        (entries(&setup.path).len(), batches(&setup.path).len()),
+        before
+    );
+    assert_eq!(category(&setup.path, GROCERIES).0.0, "Food");
+}
+
+#[test]
+fn the_undo_of_an_approved_creation_is_refused_and_nothing_changes() {
+    let setup = setup(0);
+    let key = setup.key();
+    let approved = setup
+        .approved(
+            key,
+            CategoryChange::Create {
+                name: "Coffee".to_owned(),
+                kind: CategoryKind::Spending,
+            },
+        )
+        .unwrap();
+    let before = (
+        testing::categories(&setup.path),
+        entries(&setup.path).len(),
+        batches(&setup.path).len(),
+    );
+
+    let error = setup.undo(approved).unwrap_err();
+
+    assert!(
+        matches!(error, StorageError::BatchNotUndoable { batch, reason } if batch == approved && reason == super::CATEGORY_CREATED),
+        "{error:?}"
+    );
+    assert_eq!(
+        (
+            testing::categories(&setup.path),
+            entries(&setup.path).len(),
+            batches(&setup.path).len(),
+        ),
+        before
+    );
+}
+
+#[test]
+fn the_batch_that_declined_a_request_is_refused() {
+    let setup = setup(0);
+    let key = setup.key();
+    let (_, id) = setup
+        .write(
+            Actor::Agent(key),
+            Operation::EditCategories,
+            move |journal| journal.request_category(key, &rename(GROCERIES, "Food")),
+        )
+        .unwrap();
+    let (declined, ()) = setup
+        .write(
+            Actor::Owner,
+            Operation::DeclineCategoryRequest,
+            move |journal| journal.decline_category_request(id),
+        )
+        .unwrap();
+    let declined = declined.unwrap();
+
+    let error = setup.undo(declined).unwrap_err();
+
+    assert!(
+        matches!(error, StorageError::BatchNotUndoable { batch, reason } if batch == declined && reason == NOT_AN_OWNER_UNDO),
+        "{error:?}"
+    );
+}
+
+/// What an approved change and its undo touch: each category's name, folded name, merge and kind; each rule's category and whether it is in force; each transaction's category, what set it, and whether it is counted; and the counted total of each category.
+#[derive(Debug, PartialEq, Eq)]
+struct Ledger {
+    categories: Vec<((String, String, Option<i64>), String)>,
+    rules: Vec<(i64, bool)>,
+    transactions: Vec<(
+        Option<i64>,
+        Option<BatchId>,
+        Option<crate::storage::RuleId>,
+        bool,
+    )>,
+    totals: std::collections::BTreeMap<i64, i64>,
+}
+
+fn ledger(path: &Path) -> Ledger {
+    Ledger {
+        categories: testing::folded_names(path)
+            .into_iter()
+            .zip(testing::categories(path))
+            .map(|(names, (_, _, kind))| (names, kind))
+            .collect(),
+        rules: testing::rules(path)
+            .into_iter()
+            .map(|rule| (rule.category, rule.in_force))
+            .collect(),
+        transactions: transactions(path)
+            .into_iter()
+            .map(|stored| {
+                (
+                    stored.category,
+                    stored.category_set_by,
+                    stored.category_set_by_rule,
+                    stored.counted,
+                )
+            })
+            .collect(),
+        totals: testing::counted_totals(path).0,
+    }
+}
+
+fn approved_change() -> impl Strategy<Value = CategoryChange> {
+    let category = || prop_oneof![Just(GROCERIES), Just(DINING), Just(HOUSING), Just(PAYCHECK)];
+    let kinds = [
+        CategoryKind::Spending,
+        CategoryKind::Income,
+        CategoryKind::Transfer,
+    ];
+    prop_oneof![
+        (category(), 0_usize..3)
+            .prop_map(|(category, name)| rename(category, ["Food", "Meals", "Home"][name])),
+        (category(), category())
+            .prop_filter("a merge names two categories", |(category, into)| category
+                != into)
+            .prop_map(|(category, into)| merge(category, into)),
+        (category(), 0_usize..3)
+            .prop_map(move |(category, kind)| change_kind(category, kinds[kind])),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// ADR-0026 decision 2: an approved rename, merge, or change of kind applied and then undone by the owner leaves the categories, the rules, each transaction's category and what set it, and every counted total as they were.
+    #[test]
+    fn an_approved_category_change_applied_and_undone_leaves_the_ledger_as_it_was(
+        earlier in prop::collection::vec(approved_change(), 0..4),
+        tested in approved_change(),
+    ) {
+        let setup = setup(0);
+        let key = setup.key();
+        let connection = testing::add_connection(&setup.path, "item-1", "token");
+        let account = testing::add_account(&setup.path, connection, "account-1");
+        for (category, amount) in [(GROCERIES, 1_000), (DINING, 2_000), (HOUSING, -500), (PAYCHECK, -9_000)] {
+            let direct = testing::add_amount(&setup.path, account, amount, "posted");
+            testing::classify(&setup.path, direct, category.0);
+            let pending = testing::add_amount(&setup.path, account, 300, "pending");
+            testing::classify(&setup.path, pending, category.0);
+            let rule = testing::add_rule(&setup.path, &format!("MERCHANT {}", category.0), category.0);
+            let by_rule = testing::add_amount(&setup.path, account, 100, "posted");
+            testing::set_by_rule(&setup.path, by_rule, rule);
+        }
+        for change in earlier {
+            let _ = setup.approved(key, change);
+        }
+        let before = ledger(&setup.path);
+        if let Ok(batch) = setup.approved(key, tested) {
+            prop_assert_ne!(&ledger(&setup.path), &before);
+            let (_, undone) = setup.undo(batch).unwrap();
+            prop_assert!(undone.left.is_empty(), "{:?}", undone.left);
+        }
+        prop_assert_eq!(ledger(&setup.path), before);
     }
 }

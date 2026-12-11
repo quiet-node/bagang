@@ -19,7 +19,7 @@ pub(crate) struct OwnerUndone {
     pub(crate) left: Vec<Record>,
 }
 
-/// Undoes one owner batch in a new owner batch: the exclusion of an import (ADR-0024 decision 14), the closing of an account (ADR-0024 decision 13), or a duplicate mark (ADR-0006 decision 9). Every other batch is refused, as ADR-0003 decision 8 and ADR-0025 decisions 19 and 20 set out. A batch already undone is refused with the batch that undid it, so the command is safe to repeat. An owner command.
+/// Undoes one owner batch in a new owner batch: the exclusion of an import (ADR-0024 decision 14), the closing of an account (ADR-0024 decision 13), a duplicate mark (ADR-0006 decision 9), or the approved rename, merge, or change of kind of a category (ADR-0009 decision 5). Every other batch is refused, as ADR-0003 decision 8 and ADR-0025 decisions 19 and 20 set out. A batch already undone is refused with the batch that undid it, so the command is safe to repeat. An owner command.
 pub(crate) async fn owner_undo(
     database: &Database,
     caller: Caller,

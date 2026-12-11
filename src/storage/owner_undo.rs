@@ -17,6 +17,10 @@ const OWNER_UNDOABLE: [Operation; 3] = [
 /// Why the owner's undo refuses a batch that no record lets the owner undo.
 pub(crate) const NOT_AN_OWNER_UNDO: &str = "the owner undoes only a batch that excluded an import, closed an account, or marked a duplicate";
 
+/// Why the owner's undo refuses the batch that applied an approved creation of a category: a category is never removed, and one made by mistake is merged into another (ADR-0003 decision 5, ADR-0009 decision 5).
+pub(crate) const CATEGORY_CREATED: &str =
+    "a category the owner approved is never removed; merge a category made by mistake into another";
+
 /// One journal entry of a batch the owner's undo accepts: the value it set on one record.
 enum Flag {
     /// The batch excluded this import.

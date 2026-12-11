@@ -2,8 +2,8 @@ use super::{OwnerUndoRequest, OwnerUndone, owner_undo};
 use crate::import::csv::{AmountColumns, DateFormat, Layout};
 use crate::ops::{
     Agent, Caller, CloseAccountRequest, CreateAccountRequest, CreateKeyRequest,
-    ExcludeImportRequest, ImportCsvRequest, OpError, UndoRequest, close_account, create_account,
-    create_key, exclude_import, import_csv, undo,
+    ExcludeImportRequest, ImportCsvRequest, MarkDuplicateRequest, OpError, UndoRequest,
+    close_account, create_account, create_key, exclude_import, import_csv, mark_duplicate, undo,
 };
 use crate::storage::testing::{account_closed, batch_ids, transactions};
 use crate::storage::{
@@ -51,12 +51,13 @@ impl Fixture {
 
     /// Imports a CSV file of one purchase into the fixture's account.
     async fn import(&self) -> Result<ImportId, OpError> {
+        self.import_row("12/01/2026,COFFEE,12.34,").await
+    }
+
+    /// Imports a CSV file of the one row `row` into the fixture's account.
+    async fn import_row(&self, row: &str) -> Result<ImportId, OpError> {
         let file = self.dir.path().join("april.csv");
-        std::fs::write(
-            &file,
-            "Date,Description,Debit,Credit\n12/01/2026,COFFEE,12.34,\n",
-        )
-        .unwrap();
+        std::fs::write(&file, format!("Date,Description,Debit,Credit\n{row}\n")).unwrap();
         let layout = Layout {
             currency: "USD".to_owned(),
             date_column: "Date".to_owned(),
@@ -234,4 +235,76 @@ fn the_request_names_the_batch_and_takes_no_preview_flag() {
     assert_eq!(request.batch, BatchId(4));
     assert!(serde_json::from_str::<OwnerUndoRequest>(r#"{"batch": 4, "preview": true}"#).is_err());
     assert!(serde_json::from_str::<OwnerUndoRequest>("{}").is_err());
+}
+
+#[tokio::test]
+async fn each_owner_command_that_writes_a_batch_answers_with_it_and_with_none_when_nothing_changed()
+{
+    let fixture = fixture().await;
+    let import = fixture.import().await.unwrap();
+    fixture
+        .import_row("12/03/2026,COFFEE,12.34,")
+        .await
+        .unwrap();
+    let held = transactions(&fixture.path);
+    let request = || MarkDuplicateRequest {
+        transaction: held[1].id,
+        of: held[0].id,
+    };
+    let marked = mark_duplicate(&fixture.database, Caller::Owner, request(), now())
+        .await
+        .unwrap();
+    let mark = fixture.last_batch();
+    assert_eq!(
+        serde_json::to_value(&marked).unwrap(),
+        serde_json::json!({"marked": true, "batch": mark.0})
+    );
+    let again = mark_duplicate(&fixture.database, Caller::Owner, request(), now())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&again).unwrap(),
+        serde_json::json!({"marked": false, "batch": null})
+    );
+
+    let exclude = || ExcludeImportRequest { import };
+    let excluded = exclude_import(&fixture.database, Caller::Owner, exclude(), now())
+        .await
+        .unwrap();
+    let exclusion = fixture.last_batch();
+    assert_eq!(
+        serde_json::to_value(&excluded).unwrap(),
+        serde_json::json!({"excluded": true, "batch": exclusion.0})
+    );
+    let again = exclude_import(&fixture.database, Caller::Owner, exclude(), now())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&again).unwrap(),
+        serde_json::json!({"excluded": false, "batch": null})
+    );
+
+    let close = || CloseAccountRequest {
+        id: fixture.account,
+    };
+    let closed = close_account(&fixture.database, Caller::Owner, close(), now())
+        .await
+        .unwrap();
+    let closing = fixture.last_batch();
+    assert_eq!(
+        serde_json::to_value(&closed).unwrap(),
+        serde_json::json!({"closed": true, "batch": closing.0})
+    );
+    let again = close_account(&fixture.database, Caller::Owner, close(), now())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&again).unwrap(),
+        serde_json::json!({"closed": false, "batch": null})
+    );
+
+    for batch in [closing, exclusion, mark] {
+        let undone = fixture.undo(Caller::Owner, batch).await.unwrap();
+        assert_eq!(undone.restored, 1, "{batch:?}");
+    }
 }

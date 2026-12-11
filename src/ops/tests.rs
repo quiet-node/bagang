@@ -178,6 +178,10 @@ fn every_error() -> Vec<OpError> {
             category: CategoryId(1),
             batch: BatchId(4),
         },
+        OpError::CategoryMerged {
+            category: CategoryId(18),
+            merge: BatchId(5),
+        },
     ];
     for error in &all {
         match error {
@@ -246,7 +250,8 @@ fn every_error() -> Vec<OpError> {
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
             | OpError::CategoryKindUnchanged { .. }
-            | OpError::CategoryChanged { .. } => {}
+            | OpError::CategoryChanged { .. }
+            | OpError::CategoryMerged { .. } => {}
         }
     }
     all
@@ -275,6 +280,7 @@ fn codes_are_stable() {
             "category_differs",
             "category_kind_unchanged",
             "category_kinds_differ",
+            "category_merged",
             "category_name_invalid",
             "category_name_taken",
             "category_not_found",
@@ -418,6 +424,15 @@ fn a_storage_error_maps_to_its_code() {
         transactions: vec![TransactionId(1), TransactionId(2)],
     });
     assert_eq!(refused.code(), "undo_would_count_twice");
+    let merged = OpError::from(StorageError::CategoryMerged {
+        category: CategoryId(18),
+        batch: BatchId(5),
+    });
+    assert_eq!(merged.code(), "category_merged");
+    assert_eq!(
+        merged.to_string(),
+        "undoing the batch would restore category 18, which batch 5 merged into another since"
+    );
     assert_eq!(
         refused.to_string(),
         "undoing batch 7 would count one purchase twice, on transactions 1, 2"

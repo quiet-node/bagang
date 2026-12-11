@@ -59,6 +59,8 @@ pub(crate) use sync::{
     Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, TransactionId,
 };
 pub(crate) use sync_status::AccountStatus;
+#[cfg(test)]
+pub(crate) use undo::RULE_CHANGED;
 pub(crate) use upgrade::SCHEMA_VERSION;
 
 use connection::Role;
@@ -115,6 +117,12 @@ pub(crate) enum StorageError {
     /// The batch `batch` changed `category` after the request was made, so the request is not applied (ADR-0003 decision 5).
     #[error("a category the request names changed after it was made")]
     CategoryChanged {
+        category: CategoryId,
+        batch: BatchId,
+    },
+    /// An undo would give a rule or a transaction `category`, which the batch `batch` merged into another since (ADR-0003 decision 5).
+    #[error("the category an undo would restore was merged into another since")]
+    CategoryMerged {
         category: CategoryId,
         batch: BatchId,
     },

@@ -374,7 +374,8 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::CategoryDiffers { .. }
         | OpError::CategoryKindsDiffer { .. }
         | OpError::CategoryKindUnchanged { .. }
-        | OpError::CategoryChanged { .. } => StatusCode::CONFLICT,
+        | OpError::CategoryChanged { .. }
+        | OpError::CategoryMerged { .. } => StatusCode::CONFLICT,
         OpError::PlaidUnreachable => StatusCode::BAD_GATEWAY,
         OpError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         OpError::TimedOut | OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {
