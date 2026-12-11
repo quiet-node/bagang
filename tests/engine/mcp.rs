@@ -246,13 +246,25 @@ fn a_2025_11_25_client_lists_the_tools_writes_and_reads_back() {
     ] {
         assert!(description.contains(named), "{named}: {description}");
     }
-    let schema = &listed["result"]["tools"]
+    let edit = listed["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
         .find(|tool| tool["name"] == "edit_categories")
-        .unwrap()["inputSchema"];
-    assert!(schema["properties"]["kind"].is_object(), "{schema}");
+        .unwrap();
+    let schema = &edit["inputSchema"];
+    for field in ["change", "category", "into", "name", "kind", "preview"] {
+        assert!(schema["properties"][field].is_object(), "{field}: {schema}");
+    }
+    let description = edit["description"].as_str().unwrap();
+    for named in ["create", "rename", "merge", "change_kind", "into"] {
+        assert!(description.contains(named), "{named}: {description}");
+    }
+    let merge = json!({"change": "merge", "category": 2, "into": 1});
+    let (held, is_error) = client.call("edit_categories", merge);
+    assert!(!is_error, "{held}");
+    assert_eq!(held["data"]["change"], "merge");
+    assert_eq!(held["data"]["state"], "waiting");
 
     let create = json!({"change": "create", "name": "Zebracafe", "kind": "spending"});
     let (created, is_error) = client.call("edit_categories", create.clone());
@@ -267,7 +279,10 @@ fn a_2025_11_25_client_lists_the_tools_writes_and_reads_back() {
 
     let (history, is_error) = client.call("history", json!({"agent": "claude"}));
     assert!(!is_error, "{history}");
-    assert_eq!(history["data"]["total"], 1);
+    assert_eq!(
+        history["data"]["total"], 2,
+        "the merge and the create request"
+    );
     assert_eq!(
         history["data"]["entries"][0]["record"]["category_request"],
         created["data"]["id"]

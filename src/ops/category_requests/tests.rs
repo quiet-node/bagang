@@ -8,8 +8,8 @@ use crate::ops::{
     UndoRequest, categories_and_rules, create_key, edit_categories, undo,
 };
 use crate::storage::{
-    self, AnsweredBy, CategoryKind, CategoryRequestId, DATABASE_FILE, Database, KeyKind, Opened,
-    RequestState, testing,
+    self, AnsweredBy, CategoryChange, CategoryId, CategoryKind, CategoryRequestId, DATABASE_FILE,
+    Database, KeyKind, Merged, Opened, RequestState, testing,
 };
 use std::path::PathBuf;
 
@@ -46,8 +46,54 @@ async fn setup() -> (tempfile::TempDir, PathBuf, Database, Caller) {
 async fn ask(database: &Database, caller: &Caller, name: &str, ms: i64) -> CategoryRequestId {
     let request = EditCategoriesRequest {
         change: Change::Create,
-        name: name.to_owned(),
-        kind: CategoryKind::Spending,
+        category: None,
+        into: None,
+        name: Some(name.to_owned()),
+        kind: Some(CategoryKind::Spending),
+        preview: false,
+    };
+    edit_categories(database, caller.clone(), request, at(ms))
+        .await
+        .unwrap()
+        .id
+}
+
+/// Holds a request from `caller` to merge `category` into `into`, at the time `ms`.
+async fn ask_merge(
+    database: &Database,
+    caller: &Caller,
+    category: i64,
+    into: i64,
+    ms: i64,
+) -> CategoryRequestId {
+    let request = EditCategoriesRequest {
+        change: Change::Merge,
+        category: Some(CategoryId(category)),
+        into: Some(CategoryId(into)),
+        name: None,
+        kind: None,
+        preview: false,
+    };
+    edit_categories(database, caller.clone(), request, at(ms))
+        .await
+        .unwrap()
+        .id
+}
+
+/// Holds a request from `caller` to rename `category` to `name`, at the time `ms`.
+async fn ask_rename(
+    database: &Database,
+    caller: &Caller,
+    category: i64,
+    name: &str,
+    ms: i64,
+) -> CategoryRequestId {
+    let request = EditCategoriesRequest {
+        change: Change::Rename,
+        category: Some(CategoryId(category)),
+        into: None,
+        name: Some(name.to_owned()),
+        kind: None,
         preview: false,
     };
     edit_categories(database, caller.clone(), request, at(ms))
@@ -265,7 +311,13 @@ async fn requests_are_listed_50_at_a_time_with_the_cursor_of_the_next_page() {
     .await
     .unwrap();
     assert_eq!(second.requests.len(), 1);
-    assert_eq!(second.requests[0].name, "Category 50");
+    assert_eq!(
+        second.requests[0].change,
+        CategoryChange::Create {
+            name: "Category 50".to_owned(),
+            kind: CategoryKind::Spending
+        }
+    );
     assert_eq!(second.cursor, None);
 }
 
@@ -353,7 +405,13 @@ async fn categories_and_rules_pages_the_requests_by_their_own_cursor() {
     };
     let second = second.request_page.unwrap();
     assert_eq!(second.requests.len(), 1);
-    assert_eq!(second.requests[0].name, "Category 50");
+    assert_eq!(
+        second.requests[0].change,
+        CategoryChange::Create {
+            name: "Category 50".to_owned(),
+            kind: CategoryKind::Spending
+        }
+    );
     assert_eq!(second.requests_cursor, None);
 }
 
@@ -419,4 +477,141 @@ async fn a_sorter_key_lists_categories_and_rules_without_the_category_requests()
         categories_and_rules(&database, sorter, paged, at(NOW)).await,
         Err(OpError::NotAllowed)
     ));
+}
+
+#[tokio::test]
+async fn the_owner_approves_a_merge_in_an_owner_batch_and_the_answer_names_what_moved() {
+    let (_dir, path, database, agent) = setup().await;
+    let connection = testing::add_connection(&path, "item-1", "token");
+    let account = testing::add_account(&path, connection, "account-1");
+    let rule = testing::add_rule(&path, "STARBUCKS", 2);
+    let by_rule = testing::add_amount(&path, account, 500, "posted");
+    testing::set_by_rule(&path, by_rule, rule);
+    let direct = testing::add_amount(&path, account, 700, "posted");
+    testing::classify(&path, direct, 2);
+    let request = ask_merge(&database, &agent, 2, 1, NOW).await;
+    let approved = approve_category_request(&database, Caller::Owner, id(request), at(NOW))
+        .await
+        .unwrap();
+    assert_eq!(approved.category.id, CategoryId(1));
+    assert_eq!(
+        approved.merged,
+        Some(Merged {
+            category: CategoryId(2),
+            rules: 1,
+            transactions: 2,
+        })
+    );
+    let shown = serde_json::to_value(&approved).unwrap();
+    assert_eq!(
+        shown["merged"],
+        serde_json::json!({"category": 2, "rules": 1, "transactions": 2})
+    );
+    for preview in [false, true] {
+        let request = UndoRequest {
+            batch: approved.batch,
+            preview,
+        };
+        assert!(matches!(
+            undo(&database, agent.clone(), request, at(NOW)).await,
+            Err(OpError::BatchNotUndoable { .. })
+        ));
+    }
+    drop(database);
+    let batches = testing::batches(&path);
+    let applied = &batches[usize::try_from(approved.batch.0 - 1).unwrap()];
+    assert_eq!(
+        (applied.actor.as_str(), applied.operation.as_str()),
+        ("owner", "approve_category_request")
+    );
+    assert!(
+        testing::transactions(&path)
+            .iter()
+            .all(|stored| stored.category == Some(1))
+    );
+}
+
+#[tokio::test]
+async fn an_approved_rename_answers_with_the_category_and_a_create_answer_holds_no_merge() {
+    let (_dir, _path, database, agent) = setup().await;
+    let renamed = ask_rename(&database, &agent, 1, "Food", NOW).await;
+    let created = ask(&database, &agent, "Coffee", NOW).await;
+    let approved = approve_category_request(&database, Caller::Owner, id(renamed), at(NOW))
+        .await
+        .unwrap();
+    assert_eq!(
+        (approved.category.id, approved.category.name.as_str()),
+        (CategoryId(1), "Food")
+    );
+    assert_eq!(approved.merged, None);
+    let approved = approve_category_request(&database, Caller::Owner, id(created), at(NOW))
+        .await
+        .unwrap();
+    let shown = serde_json::to_value(&approved).unwrap();
+    assert!(shown.get("merged").is_none(), "{shown}");
+}
+
+#[tokio::test]
+async fn an_approval_of_a_request_whose_category_changed_since_is_refused_with_its_code() {
+    let (_dir, _path, database, agent) = setup().await;
+    let first = ask_rename(&database, &agent, 1, "Food", NOW).await;
+    let second = ask_rename(&database, &agent, 1, "Meals", NOW).await;
+    let renamed = approve_category_request(&database, Caller::Owner, id(first), at(NOW))
+        .await
+        .unwrap();
+    let refused = approve_category_request(&database, Caller::Owner, id(second), at(NOW)).await;
+    match refused {
+        Err(error @ OpError::CategoryChanged { category, batch }) => {
+            assert_eq!((category, batch), (CategoryId(1), renamed.batch));
+            assert_eq!(error.code(), "category_changed");
+        }
+        other => panic!("{other:?}"),
+    }
+    decline_category_request(&database, Caller::Owner, id(second), at(NOW))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_owner_list_and_the_agent_read_state_each_change_with_its_categories() {
+    let (_dir, _path, database, agent) = setup().await;
+    let merged = ask_merge(&database, &agent, 2, 1, NOW).await;
+    let renamed = ask_rename(&database, &agent, 3, "Home", NOW).await;
+    approve_category_request(&database, Caller::Owner, id(merged), at(NOW))
+        .await
+        .unwrap();
+    let listed = list_category_requests(
+        &database,
+        Caller::Owner,
+        ListCategoryRequests::default(),
+        at(NOW),
+    )
+    .await
+    .unwrap();
+    let shown = serde_json::to_value(&listed).unwrap();
+    assert_eq!(shown["requests"][0]["change"], "merge");
+    assert_eq!(shown["requests"][0]["category"], 2);
+    assert_eq!(shown["requests"][0]["into"], 1);
+    assert_eq!(shown["requests"][0]["category_name"], "Dining out");
+    assert_eq!(shown["requests"][0]["into_name"], "Groceries");
+    assert_eq!(shown["requests"][0]["state"], "approved");
+    assert_eq!(shown["requests"][1]["change"], "rename");
+    assert_eq!(shown["requests"][1]["name"], "Home");
+    assert_eq!(shown["requests"][1]["category_name"], "Housing");
+    assert!(shown["requests"][1].get("into_name").is_none(), "{shown}");
+    let Answer::Listing(listing) =
+        categories_and_rules(&database, agent, CategoriesRequest::default(), at(NOW))
+            .await
+            .unwrap()
+    else {
+        panic!("a listing");
+    };
+    let page = serde_json::to_value(listing.request_page.unwrap()).unwrap();
+    assert_eq!(
+        page["requests"],
+        serde_json::json!([
+            {"id": merged.0, "change": "merge", "category": 2, "into": 1, "state": "approved"},
+            {"id": renamed.0, "change": "rename", "category": 3, "name": "Home", "state": "waiting"},
+        ])
+    );
 }

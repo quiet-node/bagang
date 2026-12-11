@@ -39,8 +39,10 @@ async fn request(database: &Database, caller: &Caller, name: String) {
 async fn request_at(database: &Database, caller: &Caller, name: String, at: jiff::Timestamp) {
     let request = EditCategoriesRequest {
         change: Change::Create,
-        name,
-        kind: CategoryKind::Spending,
+        category: None,
+        into: None,
+        name: Some(name),
+        kind: Some(CategoryKind::Spending),
         preview: false,
     };
     edit_categories(database, caller.clone(), request, at)
