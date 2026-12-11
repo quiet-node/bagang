@@ -32,9 +32,10 @@ pub(crate) use accounts::{Account, AccountId};
 pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
 pub(crate) use categories::{Category, CategoryId};
 #[cfg(test)]
-pub(crate) use category_requests::{AnsweredBy, Approval};
+pub(crate) use category_requests::Approval;
 pub(crate) use category_requests::{
-    CategoryChange, CategoryKind, CategoryRequest, CategoryRequestId, Merged, RequestState,
+    AnsweredBy, CategoryChange, CategoryKind, CategoryRequest, CategoryRequestId, Merged,
+    RequestState,
 };
 pub(crate) use find::{Filter, FoundTransaction, TransactionState};
 pub(crate) use history::{Entry, EntryId, HistoryFilter};

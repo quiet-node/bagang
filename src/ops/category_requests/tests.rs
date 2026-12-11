@@ -1,6 +1,6 @@
 use super::{
-    AnswerCategoryRequest, ListCategoryRequests, approve_category_request,
-    decline_category_request, list_category_requests,
+    AnswerCategoryRequest, DialogAnswer, ListCategoryRequests, answer_in_client,
+    approve_category_request, ask_in_client, decline_category_request, list_category_requests,
 };
 use crate::ops::categories_and_rules::Answer;
 use crate::ops::{
@@ -613,5 +613,287 @@ async fn the_owner_list_and_the_agent_read_state_each_change_with_its_categories
             {"id": merged.0, "change": "merge", "category": 2, "into": 1, "state": "approved"},
             {"id": renamed.0, "change": "rename", "category": 3, "name": "Home", "state": "waiting"},
         ])
+    );
+}
+
+/// A second key of `kind`, named `name`, as a caller.
+async fn another_key(database: &Database, name: &str, kind: KeyKind) -> Caller {
+    let request = CreateKeyRequest {
+        name: name.to_owned(),
+        kind,
+    };
+    let key = create_key(database, Caller::Owner, request, at(NOW))
+        .await
+        .unwrap();
+    Caller::Agent(Agent {
+        id: key.id,
+        name: key.name,
+        kind,
+    })
+}
+
+/// The one request, as the owner lists it at the time `ms`.
+async fn only_request(database: &Database, ms: i64) -> storage::CategoryRequest {
+    let mut listed = list_category_requests(
+        database,
+        Caller::Owner,
+        ListCategoryRequests::default(),
+        at(ms),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.requests.len(), 1);
+    listed.requests.remove(0)
+}
+
+#[tokio::test]
+async fn accept_in_the_client_applies_the_change_in_an_owner_batch_answered_through_the_client() {
+    let (_dir, path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    let state = answer_in_client(&database, agent, request, DialogAnswer::Accept, at(NOW))
+        .await
+        .unwrap();
+    assert_eq!(state, RequestState::Approved);
+    let stored = only_request(&database, NOW).await;
+    assert_eq!(stored.state, RequestState::Approved);
+    assert_eq!(stored.answered_by, Some(AnsweredBy::Client));
+    drop(database);
+    assert!(
+        testing::categories(&path)
+            .iter()
+            .any(|(_, name, kind)| name == "Coffee" && kind == "spending")
+    );
+    let batches = testing::batches(&path);
+    let applied = batches.last().unwrap();
+    assert_eq!(
+        (applied.actor.as_str(), applied.operation.as_str()),
+        ("owner", "approve_category_request")
+    );
+    let entries = testing::entries(&path);
+    let path_entry = entries
+        .iter()
+        .find(|entry| entry.field.as_deref() == Some("answered_by"))
+        .unwrap();
+    assert_eq!(path_entry.record, ("category_request_id", request.0));
+    assert_eq!(path_entry.new.as_deref(), Some("\"client\""));
+    assert_eq!(
+        stored.applied_by.map(|batch| batch.0),
+        Some(path_entry.batch)
+    );
+}
+
+#[tokio::test]
+async fn decline_in_the_client_ends_the_request_answered_through_the_client() {
+    let (_dir, path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    let categories = testing::categories(&path).len();
+    let state = answer_in_client(&database, agent, request, DialogAnswer::Decline, at(NOW))
+        .await
+        .unwrap();
+    assert_eq!(state, RequestState::Declined);
+    let stored = only_request(&database, NOW).await;
+    assert_eq!(stored.state, RequestState::Declined);
+    assert_eq!(stored.answered_by, Some(AnsweredBy::Client));
+    drop(database);
+    assert_eq!(testing::categories(&path).len(), categories);
+    let batches = testing::batches(&path);
+    let answered = batches.last().unwrap();
+    assert_eq!(
+        (answered.actor.as_str(), answered.operation.as_str()),
+        ("owner", "decline_category_request")
+    );
+}
+
+#[tokio::test]
+async fn an_answer_in_the_client_for_a_request_another_key_made_is_refused_and_changes_nothing() {
+    let (_dir, path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    let other = another_key(&database, "codex", KeyKind::Full).await;
+    let batches = testing::batch_ids(&path).len();
+    for answer in [DialogAnswer::Accept, DialogAnswer::Decline] {
+        assert!(matches!(
+            answer_in_client(&database, other.clone(), request, answer, at(NOW)).await,
+            Err(OpError::NotAllowed)
+        ));
+        assert!(matches!(
+            ask_in_client(&database, other.clone(), request, at(NOW)).await,
+            Err(OpError::NotAllowed)
+        ));
+    }
+    assert_eq!(
+        only_request(&database, NOW).await.state,
+        RequestState::Waiting
+    );
+    drop(database);
+    assert_eq!(testing::batch_ids(&path).len(), batches);
+}
+
+#[tokio::test]
+async fn only_the_full_key_that_made_the_request_answers_in_the_client() {
+    let (_dir, _path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    let Caller::Agent(made_by) = &agent else {
+        panic!("an agent");
+    };
+    let mut callers = vec![Caller::Owner];
+    for kind in [KeyKind::ReadOnly, KeyKind::Sorter] {
+        callers.push(Caller::Agent(Agent {
+            kind,
+            ..made_by.clone()
+        }));
+    }
+    for caller in callers {
+        assert!(matches!(
+            answer_in_client(
+                &database,
+                caller.clone(),
+                request,
+                DialogAnswer::Accept,
+                at(NOW)
+            )
+            .await,
+            Err(OpError::NotAllowed)
+        ));
+        assert!(matches!(
+            ask_in_client(&database, caller, request, at(NOW)).await,
+            Err(OpError::NotAllowed)
+        ));
+    }
+    assert_eq!(
+        only_request(&database, NOW).await.state,
+        RequestState::Waiting
+    );
+}
+
+#[tokio::test]
+async fn an_answer_in_the_client_for_an_unknown_request_is_refused_with_its_code() {
+    let (_dir, _path, database, agent) = setup().await;
+    let unknown = CategoryRequestId(99);
+    assert!(matches!(
+        answer_in_client(&database, agent.clone(), unknown, DialogAnswer::Accept, at(NOW)).await,
+        Err(OpError::CategoryRequestNotFound { id }) if id == unknown
+    ));
+    assert!(matches!(
+        ask_in_client(&database, agent, unknown, at(NOW)).await,
+        Err(OpError::CategoryRequestNotFound { id }) if id == unknown
+    ));
+}
+
+#[tokio::test]
+async fn an_answer_in_the_client_after_the_owner_answered_changes_nothing_and_gives_the_state() {
+    let (_dir, path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    decline_category_request(&database, Caller::Owner, id(request), at(NOW))
+        .await
+        .unwrap();
+    let batches = testing::batch_ids(&path).len();
+    let categories = testing::categories(&path).len();
+    let state = answer_in_client(
+        &database,
+        agent.clone(),
+        request,
+        DialogAnswer::Accept,
+        at(NOW),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state, RequestState::Declined);
+    assert_eq!(
+        ask_in_client(&database, agent, request, at(NOW))
+            .await
+            .unwrap(),
+        None
+    );
+    let stored = only_request(&database, NOW).await;
+    assert_eq!(stored.answered_by, Some(AnsweredBy::OwnerCommand));
+    drop(database);
+    assert_eq!(testing::batch_ids(&path).len(), batches);
+    assert_eq!(testing::categories(&path).len(), categories);
+}
+
+#[tokio::test]
+async fn an_answer_in_the_client_after_the_request_lapsed_changes_nothing() {
+    let (_dir, path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    let categories = testing::categories(&path).len();
+    let later = NOW + 7 * DAY;
+    let state = answer_in_client(
+        &database,
+        agent.clone(),
+        request,
+        DialogAnswer::Accept,
+        at(later),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state, RequestState::Lapsed);
+    assert_eq!(
+        ask_in_client(&database, agent, request, at(later))
+            .await
+            .unwrap(),
+        None
+    );
+    drop(database);
+    assert_eq!(testing::categories(&path).len(), categories);
+}
+
+#[tokio::test]
+async fn an_accept_in_the_client_that_cannot_apply_now_leaves_the_request_waiting() {
+    let (_dir, path, database, agent) = setup().await;
+    let coffee = testing::add_spending_category(&path, "Coffee");
+    let request = ask_rename(&database, &agent, coffee, "Cafes", NOW).await;
+    testing::add_spending_category(&path, "cafes");
+    let state = answer_in_client(&database, agent, request, DialogAnswer::Accept, at(NOW))
+        .await
+        .unwrap();
+    assert_eq!(state, RequestState::Waiting);
+    let stored = only_request(&database, NOW).await;
+    assert_eq!(stored.state, RequestState::Waiting);
+    assert_eq!(stored.answered_by, None);
+    let declined = decline_category_request(&database, Caller::Owner, id(request), at(NOW)).await;
+    assert!(declined.is_ok(), "{declined:?}");
+}
+
+#[tokio::test]
+async fn the_question_names_the_change_in_the_owners_words_with_each_name_quoted_as_data() {
+    let (_dir, path, database, agent) = setup().await;
+    let coffee = testing::add_spending_category(&path, "Coffee");
+    let tea = testing::add_spending_category(&path, "Tea \"hot\"");
+    let create = ask(&database, &agent, "Bakery \"new\" \\ x", NOW).await;
+    let rename = ask_rename(&database, &agent, coffee, "Cafes", NOW).await;
+    let merge = ask_merge(&database, &agent, tea, coffee, NOW).await;
+    let kind = EditCategoriesRequest {
+        change: Change::Kind,
+        category: Some(CategoryId(coffee)),
+        into: None,
+        name: None,
+        kind: Some(CategoryKind::Income),
+        preview: false,
+    };
+    let kind = edit_categories(&database, agent.clone(), kind, at(NOW))
+        .await
+        .unwrap()
+        .id;
+    let question = async |request| {
+        ask_in_client(&database, agent.clone(), request, at(NOW))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        question(create).await,
+        r#"The agent "claude" asks to create the spending category "Bakery \"new\" \\ x". Accept applies the change; decline ends the request."#
+    );
+    assert_eq!(
+        question(rename).await,
+        r#"The agent "claude" asks to rename the category "Coffee" to "Cafes". Accept applies the change; decline ends the request."#
+    );
+    assert_eq!(
+        question(merge).await,
+        r#"The agent "claude" asks to merge the category "Tea \"hot\"" into "Coffee", which takes its rules and transactions. Accept applies the change; decline ends the request."#
+    );
+    assert_eq!(
+        question(kind).await,
+        r#"The agent "claude" asks to change the kind of the category "Coffee" to income. Accept applies the change; decline ends the request."#
     );
 }
