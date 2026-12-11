@@ -1302,6 +1302,48 @@ fn an_approved_merge_re_points_every_rule_in_force_and_transaction_and_marks_the
     assert_eq!(rebuilt(&path), rows(&path));
 }
 
+/// ADR-0004 decision 12: after an approved merge, the overview shows the kept category alone, with the merged category's spending in it, and the pending line as it was.
+#[test]
+fn after_an_approved_merge_the_overview_shows_only_the_kept_category_with_the_merged_spending() {
+    let (_dir, path, database, key, account) = ledger();
+    let coffee = CategoryId(testing::add_spending_category(&path, "Coffee"));
+    let rule = testing::add_rule(&path, "STARBUCKS", coffee.0);
+    let by_rule = testing::add_amount(&path, account, 500, "posted");
+    testing::set_by_rule(&path, by_rule, rule);
+    classified(&path, account, 700, "posted", coffee);
+    classified(&path, account, 300, "pending", coffee);
+    classified(&path, account, 1_000, "posted", DINING);
+    let day: jiff::civil::Date = "2026-12-01".parse().unwrap();
+    let overview = || {
+        database
+            .read(move |reader| reader.overview(day, day))
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    };
+    let spending =
+        |category: CategoryId, name: &str, total: i64| crate::storage::CategorySpending {
+            category,
+            name: name.to_owned(),
+            total: crate::money::Cents::new(total),
+        };
+    let before = overview();
+    assert_eq!(
+        before.spending,
+        [
+            spending(DINING, "Dining out", 1_000),
+            spending(coffee, "Coffee", 1_200)
+        ]
+    );
+
+    let (_, id) = ask(&database, key, merge(coffee, DINING), Mode::Save, NOW).unwrap();
+    approve(&database, id, NOW).unwrap();
+    let after = overview();
+    assert_eq!(after.spending, [spending(DINING, "Dining out", 2_200)]);
+    assert_eq!(after.pending, before.pending);
+    assert_eq!(after.pending.count, 1);
+}
+
 /// ADR-0003 decision 5: newer work is never overwritten. A rename or a change of kind whose field a later batch changed, and a request naming a category merged away since, are refused at approval with the batch that changed it, and stay waiting. A change made before the request, or to another field, leaves it as asked.
 #[test]
 fn an_approval_refuses_a_request_whose_field_a_later_batch_changed_or_whose_category_merged_away() {
