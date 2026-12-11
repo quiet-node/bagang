@@ -103,10 +103,37 @@ fn an_identical_waiting_request_is_refused_with_its_identifier_and_nothing_is_wr
 fn a_request_that_differs_in_name_or_kind_is_not_identical() {
     let (_dir, path, database, key) = database();
     request(&database, key, "Coffee", CategoryKind::Spending, Mode::Save).unwrap();
-    request(&database, key, "coffee", CategoryKind::Spending, Mode::Save).unwrap();
+    request(&database, key, "Tea", CategoryKind::Spending, Mode::Save).unwrap();
     request(&database, key, "Coffee", CategoryKind::Income, Mode::Save).unwrap();
     drop(database);
     assert_eq!(testing::category_requests(&path).len(), 3);
+}
+
+#[test]
+fn a_request_whose_name_differs_only_in_case_is_identical_and_refused_with_the_waiting_one() {
+    let (_dir, path, database, key) = database();
+    let (_, first) = request(&database, key, "Coffee", CategoryKind::Spending, Mode::Save).unwrap();
+    for name in ["coffee", "COFFEE"] {
+        for mode in [Mode::Save, Mode::Preview] {
+            match request(&database, key, name, CategoryKind::Spending, mode) {
+                Err(StorageError::CategoryRequestWaiting(id)) => assert_eq!(id, first),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+    let (_, sharp) = request(&database, key, "Straße", CategoryKind::Spending, Mode::Save).unwrap();
+    match request(
+        &database,
+        key,
+        "STRASSE",
+        CategoryKind::Spending,
+        Mode::Save,
+    ) {
+        Err(StorageError::CategoryRequestWaiting(id)) => assert_eq!(id, sharp),
+        other => panic!("{other:?}"),
+    }
+    drop(database);
+    assert_eq!(testing::category_requests(&path).len(), 2);
 }
 
 #[test]
@@ -474,8 +501,7 @@ fn a_request_still_waiting_on_its_last_moment_is_answered() {
 fn an_approval_whose_name_a_category_took_since_is_refused_and_the_request_keeps_waiting() {
     let (_dir, path, database, key) = database();
     let (_, first) = request(&database, key, "Coffee", CategoryKind::Spending, Mode::Save).unwrap();
-    let (_, second) =
-        request(&database, key, "COFFEE", CategoryKind::Spending, Mode::Save).unwrap();
+    let (_, second) = request(&database, key, "COFFEE", CategoryKind::Income, Mode::Save).unwrap();
     answer(&database, first, true, NOW).unwrap();
     assert!(matches!(
         answer(&database, second, true, NOW),
