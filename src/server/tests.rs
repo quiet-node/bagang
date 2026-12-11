@@ -261,6 +261,25 @@ async fn each_code_has_its_status() {
             },
             StatusCode::BAD_REQUEST,
         ),
+        (
+            OpError::DuplicateOfItself {
+                transaction: TransactionId(4),
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            OpError::KeptNotCounted {
+                of: TransactionId(4),
+            },
+            StatusCode::CONFLICT,
+        ),
+        (
+            OpError::AlreadyMarked {
+                transaction: TransactionId(5),
+                of: TransactionId(4),
+            },
+            StatusCode::CONFLICT,
+        ),
     ];
     for (error, expected) in cases {
         let code = error.code();

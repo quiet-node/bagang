@@ -63,6 +63,8 @@ pub(crate) enum Operation {
     DeclineCategoryRequest,
     /// An agent's correction of a category already set (ADR-0004 decisions 4 and 11).
     Correct,
+    /// The owner's batch that marks one transaction as a duplicate of another (ADR-0006 decision 9). The owner undo command undoes it.
+    MarkDuplicate,
 }
 
 impl Operation {
@@ -86,6 +88,7 @@ impl Operation {
             Self::ApproveCategoryRequest => "approve_category_request",
             Self::DeclineCategoryRequest => "decline_category_request",
             Self::Correct => "correct",
+            Self::MarkDuplicate => "mark_duplicate",
         }
     }
 }

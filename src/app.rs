@@ -49,6 +49,14 @@ pub enum Command {
     /// Import a bank file into an account. Owner commands: they need no key and run over the owner socket. An import is not undone; it is excluded.
     #[command(subcommand)]
     Import(ImportCommand),
+    /// Mark a transaction as a duplicate of another that the engine did not match, such as one purchase that two sources report on different dates. The duplicate is kept and is no longer counted; the transaction kept must be counted. An owner command: it needs no key and runs over the owner socket. Undo it with bagang undo <batch> --owner.
+    Duplicate {
+        /// The identifier of the transaction to mark as a duplicate.
+        transaction: i64,
+        /// The identifier of the transaction it duplicates, which is kept.
+        #[arg(long)]
+        of: i64,
+    },
     /// Back up the database into the backups folder now. An owner command. The file holds your full transaction history and the bank tokens: keep it in encrypted storage.
     Backup,
     /// Replace the database with a backup the engine made. An owner command. It cannot be undone: the database as it is now is backed up first, and the command lists every key that is active afterward.
@@ -112,7 +120,7 @@ pub enum Command {
         /// Show what would change, and save nothing.
         #[arg(long)]
         preview: bool,
-        /// Undo an owner batch instead: the exclusion of an import or the closing of an account. An owner command: it needs no key and runs over the owner socket. Any other owner batch, and a bank sync, cannot be undone.
+        /// Undo an owner batch instead: the exclusion of an import, the closing of an account, or a duplicate mark. An owner command: it needs no key and runs over the owner socket. Any other owner batch, and a bank sync, cannot be undone.
         #[arg(long, conflicts_with = "preview")]
         owner: bool,
     },
@@ -463,6 +471,9 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
         }
         Command::Bank(command) => client_runtime()?.block_on(client::bank(&settings, command)),
         Command::Import(command) => client_runtime()?.block_on(client::import(&settings, command)),
+        Command::Duplicate { transaction, of } => {
+            client_runtime()?.block_on(client::mark_duplicate(&settings, transaction, of))
+        }
         Command::Backup => client_runtime()?.block_on(client::backup(&settings)),
         Command::Restore { file } => client_runtime()?.block_on(client::restore(&settings, &file)),
         Command::Request(command) => {

@@ -2,12 +2,12 @@ use super::NOT_AN_OWNER_UNDO;
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::storage::testing::{
-    StoredEntry, account_closed, batches, entries, file_imports, transactions,
+    StoredEntry, account_closed, batches, duplicates, entries, file_imports, transactions,
 };
 use crate::storage::undo::Undone;
 use crate::storage::{
     AccountId, Actor, BatchId, DATABASE_FILE, Database, Format, ImportId, ImportedRow, KeyId, Mode,
-    NewBatch, Opened, Operation, Record, StorageError, open,
+    NewBatch, Opened, Operation, Record, StorageError, TransactionId, open,
 };
 use proptest::prelude::*;
 use rusqlite::{Connection, params};
@@ -71,9 +71,14 @@ impl Setup {
 
     /// Imports one row of `amount` cents into `account` and returns the import.
     fn import(&self, account: AccountId, amount: i64) -> ImportId {
+        self.import_on(account, amount, "2026-12-01")
+    }
+
+    /// Imports one row of `amount` cents posted on `posted` into `account` and returns the import.
+    fn import_on(&self, account: AccountId, amount: i64, posted: &str) -> ImportId {
         let rows = vec![ImportedRow {
             identifier: None,
-            posted: "2026-12-01".parse().unwrap(),
+            posted: posted.parse().unwrap(),
             amount: Cents::new(amount),
             description: BankText::new("COFFEE".to_owned()),
         }];
@@ -105,6 +110,18 @@ impl Setup {
         batch.unwrap()
     }
 
+    /// Marks `transaction` as a duplicate of `of`, and returns the batch, or none when the mark changes nothing.
+    fn mark(
+        &self,
+        transaction: TransactionId,
+        of: TransactionId,
+    ) -> Result<Option<BatchId>, StorageError> {
+        self.write(Actor::Owner, Operation::MarkDuplicate, move |journal| {
+            journal.mark_duplicate(transaction, of)
+        })
+        .map(|(batch, _)| batch)
+    }
+
     fn undo(&self, target: BatchId) -> Result<(Option<BatchId>, Undone), StorageError> {
         self.write(Actor::Owner, Operation::Undo, move |journal| {
             journal.owner_undo(target)
@@ -127,11 +144,12 @@ impl Setup {
     }
 }
 
-/// What an owner batch changes: whether each import is excluded, whether each account is closed, and whether each transaction is counted.
+/// What an owner batch changes: whether each import is excluded, whether each account is closed, the transaction each transaction is marked as a duplicate of, and whether each transaction is counted.
 #[derive(Debug, PartialEq, Eq)]
 struct State {
     excluded: Vec<bool>,
     closed: Vec<bool>,
+    duplicates: Vec<Option<TransactionId>>,
     counted: Vec<bool>,
 }
 
@@ -145,6 +163,7 @@ fn state(path: &Path, accounts: &[AccountId]) -> State {
             .iter()
             .map(|account| account_closed(path, *account))
             .collect(),
+        duplicates: duplicates(path),
         counted: transactions(path)
             .iter()
             .map(|transaction| transaction.counted)
@@ -231,6 +250,60 @@ fn undoing_the_close_of_an_account_opens_it_again() {
 }
 
 #[test]
+fn undoing_a_duplicate_mark_counts_the_transaction_again_and_journals_it_in_a_new_batch() {
+    let setup = setup(1);
+    let account = setup.accounts[0];
+    setup.import_on(account, 1234, "2026-12-01");
+    setup.import_on(account, 1234, "2026-12-03");
+    let held = transactions(&setup.path);
+    let (kept, copy) = (held[0].id, held[1].id);
+    let marked = setup.mark(copy, kept).unwrap().unwrap();
+    assert!(!transactions(&setup.path)[1].counted);
+
+    let (batch, undone) = setup.undo(marked).unwrap();
+    assert_eq!(
+        undone,
+        Undone {
+            restored: 1,
+            left: Vec::new()
+        }
+    );
+    assert!(transactions(&setup.path)[1].counted);
+    assert_eq!(duplicates(&setup.path), [None, None]);
+    assert_eq!(
+        entries(&setup.path).last().unwrap(),
+        &StoredEntry {
+            batch: batch.unwrap().0,
+            record: ("transaction_id", copy.0),
+            field: Some("duplicate_of".to_owned()),
+            old: Some(kept.0.to_string()),
+            new: None,
+        }
+    );
+    let again = setup.undo(marked).unwrap_err();
+    assert!(
+        matches!(again, StorageError::AlreadyUndone { batch, by } if batch == marked && Some(by) == undone_batch(&setup, marked)),
+        "{again:?}"
+    );
+    let remarked = setup.mark(copy, kept).unwrap().unwrap();
+    assert!(remarked > marked, "a mark undone can be made again");
+    assert!(!transactions(&setup.path)[1].counted);
+}
+
+/// The batch that undid `batch`, if any.
+fn undone_batch(setup: &Setup, batch: BatchId) -> Option<BatchId> {
+    setup
+        .raw()
+        .query_row(
+            "SELECT undone_by_batch_id FROM batches WHERE id = ?1",
+            [batch.0],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .unwrap()
+        .map(BatchId)
+}
+
+#[test]
 fn a_batch_undone_already_is_refused_with_the_batch_that_undid_it_and_nothing_is_written() {
     let setup = setup(1);
     let closed = setup.close(setup.accounts[0]);
@@ -288,6 +361,7 @@ fn every_batch_but_an_owner_s_exclusion_or_close_is_refused_and_nothing_is_writt
         "undo",
         "exclude_import",
         "close_account",
+        "mark_duplicate",
     ] {
         refused.push(setup.seed("agent", Some(key), operation));
     }
@@ -366,25 +440,28 @@ fn an_account_reopened_since_the_batch_is_left_as_it_is_and_reported() {
     assert!(!account_closed(&setup.path, account));
 }
 
-/// One owner change of the property test: exclude the import of an account, or close an account, by index.
+/// One owner change of the property test: exclude the import of an account, close an account, or mark one transaction as a duplicate of another, by index.
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Exclude(usize),
     Close(usize),
+    Mark(usize, usize),
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        (0..3usize).prop_map(Step::Exclude),
+        (0..3usize).prop_map(Step::Close),
+        (0..3usize, 0..3usize).prop_map(|(transaction, of)| Step::Mark(transaction, of)),
+    ]
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
-    prop::collection::vec(
-        prop_oneof![
-            (0..3usize).prop_map(Step::Exclude),
-            (0..3usize).prop_map(Step::Close),
-        ],
-        0..6,
-    )
+    prop::collection::vec(step(), 0..6)
 }
 
 impl Setup {
-    /// Applies `step` and returns its batch, or none when it changes nothing.
+    /// Applies `step` and returns its batch, or none when it changes nothing or is refused.
     fn apply(&self, step: Step, imports: &[ImportId]) -> Option<BatchId> {
         match step {
             Step::Exclude(index) => {
@@ -403,6 +480,10 @@ impl Setup {
                 .unwrap()
                 .0
             }
+            Step::Mark(transaction, of) => {
+                let held = transactions(&self.path);
+                self.mark(held[transaction].id, held[of].id).ok().flatten()
+            }
         }
     }
 }
@@ -412,10 +493,7 @@ proptest! {
 
     /// ADR-0026 decision 2: an owner batch applied and then undone leaves the state as it was.
     #[test]
-    fn an_owner_batch_applied_and_undone_leaves_the_state_as_it_was(earlier in steps(), tested in prop_oneof![
-        (0..3usize).prop_map(Step::Exclude),
-        (0..3usize).prop_map(Step::Close),
-    ]) {
+    fn an_owner_batch_applied_and_undone_leaves_the_state_as_it_was(earlier in steps(), tested in step()) {
         let setup = setup(3);
         let imports: Vec<ImportId> = setup
             .accounts
