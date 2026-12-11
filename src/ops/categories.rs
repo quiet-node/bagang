@@ -103,6 +103,13 @@ pub(crate) async fn edit_categories(
     })
 }
 
+impl EditCategoriesRequest {
+    /// The change this request asks for, as [`edit_categories`] would hold it: a client's answer in a new call must ask for the change the engine asked about.
+    pub(crate) fn requested_change(&self) -> Result<CategoryChange, OpError> {
+        asked(self)
+    }
+}
+
 /// The change `request` asks for, with its name cleaned. Each change takes exactly its own fields, and a merge names two different categories.
 fn asked(request: &EditCategoriesRequest) -> Result<CategoryChange, OpError> {
     let EditCategoriesRequest {

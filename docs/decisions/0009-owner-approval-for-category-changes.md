@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-01
 - **Amended:** 2026-12-06, no key approves; approval only through the client's dialog or an owner command; twin requests, lapse, and change of kind added; an approved change is an owner batch whichever path approved it ([foundation audit](../audit/2026-12-06-foundation-audit.md))
+- **Amended:** 2026-12-11, what the engine does on each protocol revision, and the list of clients seen to show the dialog (issue #18)
 
 ## Context
 
@@ -39,6 +40,22 @@ The Model Context Protocol, the engine's second interface, defines elicitation: 
 - The engine does not own the conversation window. Any question shown there is drawn by the agent's client. The design depends on an open protocol feature, not on one vendor, and it has a path for clients that lack the feature.
 - The owner confirms once more even when the change was the owner's own instruction. Without a dialog, the owner leaves the conversation to type one owner command. These changes are rare.
 - The first-time experience differs by client: a dialog in some, an owner command in others.
+
+## The dialog on each protocol revision
+
+Recorded 2026-12-11, when the dialog was built (issue #18), from the source of rmcp 3.12.1 ([ADR-0012](0012-mcp-library.md)).
+
+- **Which clients are asked.** A client is asked only when it declared form elicitation: `elicitation` with `form`, or with neither `form` nor `url`, which the revision 2025-11-25 reads as form. The engine reads the declaration from the session's `initialize` on 2025-11-25 and from each request's `clientCapabilities` on 2026-07-28. A client that declared nothing, or only `url`, is not asked: the request is held and waits for the owner command. A preview holds nothing and asks no one.
+- **The question.** The engine writes it from the request as stored, for example: The agent "claude" asks to rename the category "Coffee" to "Cafes". Accept applies the change; decline ends the request. Each name is in double quotes with its quotes escaped, so a name reads as data. The form asks for no field: the client shows accept, decline, and cancel.
+- **2025-11-25.** While the call waits, the engine sends `elicitation/create` to the client in the same session and waits for the answer up to the 7 days of the request, not the request time limit. rmcp ends a session after 300 seconds without an event, so while the question waits the engine pings the client every 100 seconds on the call's stream; each ping keeps the session open, and a ping left unanswered for 100 seconds ends the wait. The wait therefore lasts as long as the client answers its pings, at most 7 days. An answer that arrives after the wait ended, or after the session ended, applies nothing, and the request waits for the owner command. rmcp refuses a request from the server to the client on 2026-07-28. A session takes requests from any valid key, each run as the key it carries, so two rules bind the answer to the key that asked. The engine remembers the key whose `initialize` opened each session and refuses, with `not_allowed` and before rmcp reads it, any answer in that session carried by another key, or in a session it does not know; the refusal is the same whether or not a question waits. The engine sends the question only when the key that made the request opened the session; otherwise the request waits for the owner command. The key check runs on every answer, so a removed key cannot answer. The engine forgets a session's key once rmcp no longer holds the session, checked when a session opens and when one is deleted. It keeps the keys of at most 4096 sessions: past that, a new session gets no question, its requests wait for the owner command, and the log says so once, with no key and no session.
+- **2026-07-28.** The call answers with an input-required result that holds the question, and with a `requestState` that is a random handle of 32 bytes. The engine keeps, under the handle, the request it has just held and the key that asked; the handle names nothing by itself. The client calls again with the same arguments, the answer in `inputResponses`, and the handle. The handle answers only for the key it was given to, only for the change the engine asked about, and only until the request lapses; any other handle is refused with `invalid_request` and answers nothing. The first call whose answer is written spends the handle; the same call sent again, as a client on this revision does after a broken stream ([ADR-0012](0012-mcp-library.md)), applies nothing and gives the request's state. When the write fails, the handle is not spent, so the answer sent again is applied; the storage applies a request at most once. rmcp sends an input-required result only to a client on 2026-07-28 or later. The engine keeps at most 1024 questions that wait for an answer, and none across a restart: past either, the request waits for the owner command. It also keeps at most 1024 answered handles, so a call sent again learns the state; past that, the oldest answered handle is forgotten, and a call sent again with it is refused with `invalid_request`, which applies nothing.
+- **The answer.** Only accept, decline, and cancel are read. Accept with no content, or an empty one, applies the change as the owner's approve command does; accept with any content, a reply that does not read as an elicitation result, a cancel, an error, or no answer is no answer, and the request stays waiting. Decline ends it. An answer for a request that is no longer waiting, or whose change can no longer apply, changes nothing.
+
+- **What remains accepted.** On either revision, the full key that made a request can answer its own question if its agent speaks MCP for itself, as the Consequences above accept; no other key can answer it.
+
+## Clients seen to show the dialog
+
+A client is listed here only after it has been seen to show the question in its own dialog (decision 2). No client has been seen yet, so the list is empty, and no client is supported for the dialog. Every request also waits for the owner command, whatever the client.
 
 ## Open items
 

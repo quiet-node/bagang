@@ -1,4 +1,7 @@
-use super::{Tools, envelope, router, time_limit};
+use super::{
+    ASKED_LIMIT, Asked, OUTER_GRACE, SESSIONS_LIMIT, SessionTable, Tools, envelope, router,
+    router_with, time_limit,
+};
 use crate::ops::OpError;
 use axum::Router;
 use axum::middleware;
@@ -72,6 +75,9 @@ async fn a_tool_past_the_limit_answers_a_timed_out_tool_result_and_its_op_runs_o
     let tools = Tools {
         database: std::sync::Arc::new(database),
         limit: Duration::from_millis(10),
+        beat: Duration::from_secs(100),
+        asked: std::sync::Arc::default(),
+        sessions: std::sync::Arc::default(),
     };
     let caller = crate::ops::Caller::Agent(crate::ops::Agent {
         id: crate::storage::KeyId(1),
@@ -170,4 +176,468 @@ async fn through_the_mcp_router_a_slow_tool_answers_a_timed_out_tool_result_not_
     let envelope: serde_json::Value =
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(envelope["error"]["code"], "timed_out");
+}
+
+/// The next JSON-RPC message with an `id` on the event stream of `response`, read as it arrives into `pending`.
+async fn next_message(response: &mut reqwest::Response, pending: &mut String) -> serde_json::Value {
+    loop {
+        while let Some(end) = pending.find('\n') {
+            let line: String = pending.drain(..=end).collect();
+            if let Some(data) = line.trim_end().strip_prefix("data:")
+                && let Ok(message) = serde_json::from_str::<serde_json::Value>(data.trim())
+                && message.get("id").is_some()
+            {
+                return message;
+            }
+        }
+        let chunk = response.chunk().await.unwrap().expect("the stream ended");
+        pending.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn the_wait_for_the_dialog_of_a_2025_11_25_client_is_not_bounded_by_the_time_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let crate::storage::Opened::Ready(database) =
+        crate::storage::open(&dir.path().join(crate::storage::DATABASE_FILE)).unwrap()
+    else {
+        panic!("a new database is never newer");
+    };
+    let database = std::sync::Arc::new(database);
+    let key = crate::ops::create_key(
+        &database,
+        crate::ops::Caller::Owner,
+        crate::ops::CreateKeyRequest {
+            name: "claude".to_owned(),
+            kind: crate::storage::KeyKind::Full,
+        },
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    let caller = crate::ops::Caller::Agent(crate::ops::Agent {
+        id: key.id,
+        name: key.name,
+        kind: crate::storage::KeyKind::Full,
+    });
+    // A bound far above any database step, so the test does not depend on the speed of the machine.
+    let limit = Duration::from_secs(5);
+    let app = router(std::sync::Arc::clone(&database), limit).layer(axum::Extension(caller));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |body: serde_json::Value, session: Option<&str>| {
+        let mut request = client
+            .post(format!("http://{address}/mcp"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .body(body.to_string());
+        if let Some(session) = session {
+            request = request
+                .header("Mcp-Session-Id", session)
+                .header("MCP-Protocol-Version", "2025-11-25");
+        }
+        request.send()
+    };
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"elicitation": {"form": {}}},
+            "clientInfo": {"name": "client-2025", "version": "1.0.0"}
+        }
+    });
+    let opened = post(initialize, None).await.unwrap();
+    let session = opened.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    opened.text().await.unwrap();
+    let initialized = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    post(initialized, Some(&session)).await.unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "edit_categories",
+            "arguments": {"change": "create", "name": "Coffee", "kind": "spending"}
+        }
+    });
+    let mut stream = post(call, Some(&session)).await.unwrap();
+    let mut pending = String::new();
+    let question = next_message(&mut stream, &mut pending).await;
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    // Past the time limit and the outer layer's grace, the dialog still waits for the owner.
+    tokio::time::sleep(limit + OUTER_GRACE + Duration::from_millis(500)).await;
+    let answer =
+        serde_json::json!({"jsonrpc": "2.0", "id": question["id"], "result": {"action": "accept"}});
+    post(answer, Some(&session)).await.unwrap();
+    let result = next_message(&mut stream, &mut pending).await;
+    let envelope: serde_json::Value =
+        serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["data"]["state"], "approved", "{envelope}");
+}
+
+/// A new database with one full key, and that key as a caller.
+async fn with_full_key() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::sync::Arc<crate::storage::Database>,
+    crate::ops::Caller,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(crate::storage::DATABASE_FILE);
+    let crate::storage::Opened::Ready(database) = crate::storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let database = std::sync::Arc::new(database);
+    let key = crate::ops::create_key(
+        &database,
+        crate::ops::Caller::Owner,
+        crate::ops::CreateKeyRequest {
+            name: "claude".to_owned(),
+            kind: crate::storage::KeyKind::Full,
+        },
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    let caller = crate::ops::Caller::Agent(crate::ops::Agent {
+        id: key.id,
+        name: key.name,
+        kind: crate::storage::KeyKind::Full,
+    });
+    (dir, path, database, caller)
+}
+
+/// The request to create the spending category `name`.
+fn create(name: &str) -> crate::ops::EditCategoriesRequest {
+    serde_json::from_value(
+        serde_json::json!({"change": "create", "name": name, "kind": "spending"}),
+    )
+    .unwrap()
+}
+
+/// Holds a request from `caller` to create the spending category `name`.
+async fn hold(
+    database: &crate::storage::Database,
+    caller: &crate::ops::Caller,
+    name: &str,
+) -> crate::ops::HeldRequest {
+    crate::ops::edit_categories(
+        database,
+        caller.clone(),
+        create(name),
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap()
+}
+
+/// The tools over `database`, with no questions and no sessions.
+fn tools(database: &std::sync::Arc<crate::storage::Database>) -> Tools {
+    Tools {
+        database: std::sync::Arc::clone(database),
+        limit: Duration::from_secs(5),
+        beat: Duration::from_secs(100),
+        asked: std::sync::Arc::default(),
+        sessions: std::sync::Arc::default(),
+    }
+}
+
+/// The state the owner's list gives the only request.
+async fn only_state(database: &crate::storage::Database) -> crate::storage::RequestState {
+    let listed = crate::ops::list_category_requests(
+        database,
+        crate::ops::Caller::Owner,
+        crate::ops::ListCategoryRequests::default(),
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.requests.len(), 1);
+    listed.requests[0].state
+}
+
+/// A client of the 2025-11-25 revision over HTTP that declares the dialog, with one tool call left open.
+struct Session {
+    client: reqwest::Client,
+    address: std::net::SocketAddr,
+    session: String,
+    call: reqwest::Response,
+    pending: String,
+}
+
+impl Session {
+    /// Serves `app`, opens a session, and starts an `edit_categories` call that creates "Coffee".
+    async fn start(app: Router) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let initialize = serde_json::json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"elicitation": {"form": {}}},
+                "clientInfo": {"name": "client-2025", "version": "1.0.0"}
+            }
+        });
+        let opened = Self::send(&client, address, None, initialize).await;
+        let session = opened.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        opened.text().await.unwrap();
+        let initialized =
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        Self::send(&client, address, Some(&session), initialized).await;
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "edit_categories",
+                "arguments": {"change": "create", "name": "Coffee", "kind": "spending"}
+            }
+        });
+        let call = Self::send(&client, address, Some(&session), call).await;
+        Self {
+            client,
+            address,
+            session,
+            call,
+            pending: String::new(),
+        }
+    }
+
+    async fn send(
+        client: &reqwest::Client,
+        address: std::net::SocketAddr,
+        session: Option<&str>,
+        body: serde_json::Value,
+    ) -> reqwest::Response {
+        let mut request = client
+            .post(format!("http://{address}/mcp"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .body(body.to_string());
+        if let Some(session) = session {
+            request = request
+                .header("Mcp-Session-Id", session)
+                .header("MCP-Protocol-Version", "2025-11-25");
+        }
+        request.send().await.unwrap()
+    }
+
+    /// The next message on the open call, or `None` when none comes within `wait`.
+    async fn next(&mut self, wait: Duration) -> Option<serde_json::Value> {
+        tokio::time::timeout(wait, next_message(&mut self.call, &mut self.pending))
+            .await
+            .ok()
+    }
+
+    /// Sends `result` as the answer to the server's request `id`, and gives the HTTP status.
+    async fn respond(&self, id: &serde_json::Value, result: serde_json::Value) -> u16 {
+        let answer = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result});
+        Self::send(&self.client, self.address, Some(&self.session), answer)
+            .await
+            .status()
+            .as_u16()
+    }
+}
+
+#[tokio::test]
+async fn a_2025_11_25_dialog_outlives_the_session_idle_limit_while_the_client_answers_pings() {
+    let (_dir, _path, database, caller) = with_full_key().await;
+    let keep_alive = Duration::from_secs(1);
+    let app = router_with(
+        std::sync::Arc::clone(&database),
+        Duration::from_secs(5),
+        keep_alive,
+    )
+    .layer(axum::Extension(caller));
+    let mut session = Session::start(app).await;
+    let question = session.next(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    // Three idle limits pass while the client only answers the server's pings.
+    let until = tokio::time::Instant::now() + keep_alive * 3;
+    let mut pings = 0;
+    while let Some(message) = session
+        .next(until.saturating_duration_since(tokio::time::Instant::now()))
+        .await
+    {
+        assert_eq!(message["method"], "ping", "{message}");
+        assert_eq!(
+            session.respond(&message["id"], serde_json::json!({})).await,
+            202
+        );
+        pings += 1;
+    }
+    assert!(pings >= 2, "{pings} pings");
+    let status = session
+        .respond(&question["id"], serde_json::json!({"action": "accept"}))
+        .await;
+    assert_eq!(status, 202);
+    let result = session.next(Duration::from_secs(10)).await.unwrap();
+    let envelope: serde_json::Value =
+        serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["data"]["state"], "approved", "{envelope}");
+    assert_eq!(
+        only_state(&database).await,
+        crate::storage::RequestState::Approved
+    );
+}
+
+#[tokio::test]
+async fn a_dialog_answer_after_the_client_stopped_answering_leaves_the_request_waiting() {
+    let (_dir, _path, database, caller) = with_full_key().await;
+    let keep_alive = Duration::from_secs(1);
+    let app = router_with(
+        std::sync::Arc::clone(&database),
+        Duration::from_secs(5),
+        keep_alive,
+    )
+    .layer(axum::Extension(caller));
+    let mut session = Session::start(app).await;
+    let question = session.next(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    // The client answers no ping: the engine stops waiting, and the request waits for the owner.
+    let result = loop {
+        let message = session.next(Duration::from_secs(10)).await.unwrap();
+        if message["method"] != "ping" {
+            break message;
+        }
+    };
+    let envelope: serde_json::Value =
+        serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["data"]["state"], "waiting", "{envelope}");
+    tokio::time::sleep(keep_alive * 2).await;
+    let status = session
+        .respond(&question["id"], serde_json::json!({"action": "accept"}))
+        .await;
+    assert!(!(200..300).contains(&status), "{status}");
+    assert_eq!(
+        only_state(&database).await,
+        crate::storage::RequestState::Waiting
+    );
+}
+
+/// The answer of a new call: `inputResponses` with `response` to the question.
+fn responses(response: serde_json::Value) -> Option<rmcp::model::InputResponses> {
+    Some(std::collections::BTreeMap::from([(
+        super::QUESTION.to_owned(),
+        response,
+    )]))
+}
+
+#[tokio::test]
+async fn an_accept_whose_write_failed_is_applied_when_sent_again_and_never_twice() {
+    let (_dir, path, database, caller) = with_full_key().await;
+    let tools = tools(&database);
+    let held = hold(&database, &caller, "Coffee").await;
+    let crate::ops::Caller::Agent(agent) = &caller else {
+        panic!("an agent");
+    };
+    tools.asked.lock().unwrap().insert(
+        "handle".to_owned(),
+        Asked {
+            key: agent.id,
+            held,
+            until: std::time::Instant::now() + Duration::from_secs(60),
+            spent: None,
+        },
+    );
+    let accept = || responses(serde_json::json!({"action": "accept"}));
+    crate::storage::testing::fail_category_request_answers(&path);
+    let failed = tools
+        .answered(caller.clone(), "handle", accept(), Ok(create("Coffee")))
+        .await;
+    assert!(matches!(failed, Err(OpError::Internal(_))), "{failed:?}");
+    crate::storage::testing::stop_failing_category_request_answers(&path);
+    let applied = tools
+        .answered(caller.clone(), "handle", accept(), Ok(create("Coffee")))
+        .await
+        .unwrap();
+    assert_eq!(applied.state, crate::storage::RequestState::Approved);
+    let batches = crate::storage::testing::batch_ids(&path).len();
+    let again = tools
+        .answered(caller.clone(), "handle", accept(), Ok(create("Coffee")))
+        .await
+        .unwrap();
+    assert_eq!(again.state, crate::storage::RequestState::Approved);
+    assert_eq!(crate::storage::testing::batch_ids(&path).len(), batches);
+}
+
+#[tokio::test]
+async fn only_questions_that_still_wait_count_against_the_cap() {
+    let (_dir, _path, database, caller) = with_full_key().await;
+    let tools = tools(&database);
+    let crate::ops::Caller::Agent(agent) = &caller else {
+        panic!("an agent");
+    };
+    let filler = hold(&database, &caller, "Filler").await;
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let fill = |spent: Option<std::time::Instant>| {
+        let mut asked = tools.asked.lock().unwrap();
+        asked.clear();
+        for index in 0..ASKED_LIMIT {
+            let question = Asked {
+                key: agent.id,
+                held: filler.clone(),
+                until,
+                spent,
+            };
+            asked.insert(format!("filler-{index}"), question);
+        }
+    };
+    fill(None);
+    let held = hold(&database, &caller, "Coffee").await;
+    let full = tools
+        .ask_for_a_new_call(caller.clone(), held)
+        .await
+        .unwrap();
+    assert!(
+        matches!(full, rmcp::model::CallToolResponse::Complete(_)),
+        "a full table asks no question"
+    );
+    fill(Some(std::time::Instant::now()));
+    let held = hold(&database, &caller, "Tea").await;
+    let asked = tools
+        .ask_for_a_new_call(caller.clone(), held)
+        .await
+        .unwrap();
+    assert!(
+        matches!(asked, rmcp::model::CallToolResponse::InputRequired(_)),
+        "answered questions do not count"
+    );
+    let kept = tools.asked.lock().unwrap();
+    let spent = kept
+        .values()
+        .filter(|question| question.spent.is_some())
+        .count();
+    assert!(
+        spent < ASKED_LIMIT,
+        "the answered questions kept are bounded too"
+    );
+}
+
+#[test]
+fn the_session_table_forgets_ended_sessions_and_stops_at_its_cap() {
+    let key = crate::storage::KeyId(1);
+    let mut table = SessionTable::default();
+    for index in 0..SESSIONS_LIMIT {
+        assert!(table.open(|_| true, format!("s{index}"), key));
+    }
+    assert!(
+        !table.open(|_| true, "late".to_owned(), key),
+        "a full table keeps no more"
+    );
+    assert_eq!(table.opener("late"), None);
+    assert!(table.warned);
+    assert!(!table.open(|_| true, "later".to_owned(), key));
+    table.forget(|session| session != "s0");
+    assert_eq!(table.opener("s0"), None, "an ended session is forgotten");
+    assert_eq!(table.opener("s1"), Some(key));
+    assert!(table.open(|_| true, "late".to_owned(), key));
+    assert_eq!(table.opener("late"), Some(key));
+    assert!(!table.warned);
 }
