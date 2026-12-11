@@ -1,4 +1,4 @@
-use super::{Tools, envelope, router, time_limit};
+use super::{OUTER_GRACE, Tools, envelope, router, time_limit};
 use crate::ops::OpError;
 use axum::Router;
 use axum::middleware;
@@ -72,6 +72,7 @@ async fn a_tool_past_the_limit_answers_a_timed_out_tool_result_and_its_op_runs_o
     let tools = Tools {
         database: std::sync::Arc::new(database),
         limit: Duration::from_millis(10),
+        asked: std::sync::Arc::default(),
     };
     let caller = crate::ops::Caller::Agent(crate::ops::Agent {
         id: crate::storage::KeyId(1),
@@ -170,4 +171,103 @@ async fn through_the_mcp_router_a_slow_tool_answers_a_timed_out_tool_result_not_
     let envelope: serde_json::Value =
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(envelope["error"]["code"], "timed_out");
+}
+
+/// The next JSON-RPC message with an `id` on the event stream of `response`, read as it arrives into `pending`.
+async fn next_message(response: &mut reqwest::Response, pending: &mut String) -> serde_json::Value {
+    loop {
+        while let Some(end) = pending.find('\n') {
+            let line: String = pending.drain(..=end).collect();
+            if let Some(data) = line.trim_end().strip_prefix("data:")
+                && let Ok(message) = serde_json::from_str::<serde_json::Value>(data.trim())
+                && message.get("id").is_some()
+            {
+                return message;
+            }
+        }
+        let chunk = response.chunk().await.unwrap().expect("the stream ended");
+        pending.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn the_wait_for_the_dialog_of_a_2025_11_25_client_is_not_bounded_by_the_time_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let crate::storage::Opened::Ready(database) =
+        crate::storage::open(&dir.path().join(crate::storage::DATABASE_FILE)).unwrap()
+    else {
+        panic!("a new database is never newer");
+    };
+    let database = std::sync::Arc::new(database);
+    let key = crate::ops::create_key(
+        &database,
+        crate::ops::Caller::Owner,
+        crate::ops::CreateKeyRequest {
+            name: "claude".to_owned(),
+            kind: crate::storage::KeyKind::Full,
+        },
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    let caller = crate::ops::Caller::Agent(crate::ops::Agent {
+        id: key.id,
+        name: key.name,
+        kind: crate::storage::KeyKind::Full,
+    });
+    let limit = Duration::from_millis(300);
+    let app = router(std::sync::Arc::clone(&database), limit).layer(axum::Extension(caller));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |body: serde_json::Value, session: Option<&str>| {
+        let mut request = client
+            .post(format!("http://{address}/mcp"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .body(body.to_string());
+        if let Some(session) = session {
+            request = request
+                .header("Mcp-Session-Id", session)
+                .header("MCP-Protocol-Version", "2025-11-25");
+        }
+        request.send()
+    };
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"elicitation": {"form": {}}},
+            "clientInfo": {"name": "client-2025", "version": "1.0.0"}
+        }
+    });
+    let opened = post(initialize, None).await.unwrap();
+    let session = opened.headers()["mcp-session-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    opened.text().await.unwrap();
+    let initialized = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    post(initialized, Some(&session)).await.unwrap();
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "edit_categories",
+            "arguments": {"change": "create", "name": "Coffee", "kind": "spending"}
+        }
+    });
+    let mut stream = post(call, Some(&session)).await.unwrap();
+    let mut pending = String::new();
+    let question = next_message(&mut stream, &mut pending).await;
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    // Past the time limit and the outer layer's grace, the dialog still waits for the owner.
+    tokio::time::sleep(limit + OUTER_GRACE + Duration::from_millis(500)).await;
+    let answer =
+        serde_json::json!({"jsonrpc": "2.0", "id": question["id"], "result": {"action": "accept"}});
+    post(answer, Some(&session)).await.unwrap();
+    let result = next_message(&mut stream, &mut pending).await;
+    let envelope: serde_json::Value =
+        serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["data"]["state"], "approved", "{envelope}");
 }

@@ -1,8 +1,10 @@
 //! Runs the MCP path of `bagang serve`, `/mcp`, with clients in the style of the 2025-11-25 and 2026-07-28 revisions: the guards before rmcp, the two tools, the envelope as a tool result, and the refusal log (ADR-0012, ADR-0025 decision 7).
 
-use crate::common::{Folders, Server, create_key, logs};
+use crate::common::{Folders, Server, create_key, logs, stdout};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
 
 /// An HTTP answer with its head and its body, de-chunked.
 struct Answer {
@@ -36,15 +38,94 @@ impl Answer {
 
     /// The envelope a tool result carries in its text content, and whether the result is an error.
     fn envelope(&self) -> (Value, bool) {
-        let message = self.message();
-        let result = &message["result"];
-        let text = result["content"][0]["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no tool result in {message}"));
-        (
-            serde_json::from_str(text).unwrap(),
-            result["isError"] == json!(true),
-        )
+        envelope(&self.message())
+    }
+}
+
+/// The envelope the tool result in `message` carries in its text content, and whether the result is an error.
+fn envelope(message: &Value) -> (Value, bool) {
+    let result = &message["result"];
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no tool result in {message}"));
+    (
+        serde_json::from_str(text).unwrap(),
+        result["isError"] == json!(true),
+    )
+}
+
+/// A `POST /mcp` whose answer, an event stream, is read one message at a time while it is still open.
+struct Stream {
+    reader: BufReader<TcpStream>,
+    chunked: bool,
+    pending: String,
+}
+
+impl Stream {
+    fn open(server: &Server, headers: &str, body: &str) -> Self {
+        let mut stream = TcpStream::connect(&server.address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        stream
+            .write_all(
+                format!(
+                    "POST /mcp HTTP/1.1\r\nHost: {}\r\n{headers}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    server.address,
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            head.push_str(&line);
+        }
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        Self {
+            chunked: head
+                .to_ascii_lowercase()
+                .contains("transfer-encoding: chunked"),
+            reader,
+            pending: String::new(),
+        }
+    }
+
+    /// The next JSON-RPC message on the stream.
+    fn next(&mut self) -> Value {
+        loop {
+            while let Some(end) = self.pending.find('\n') {
+                let line: String = self.pending.drain(..=end).collect();
+                if let Some(data) = line.trim_end().strip_prefix("data:")
+                    && let Ok(message) = serde_json::from_str::<Value>(data.trim())
+                {
+                    return message;
+                }
+            }
+            if self.chunked {
+                let mut size = String::new();
+                self.reader.read_line(&mut size).unwrap();
+                let size = usize::from_str_radix(size.trim(), 16).unwrap();
+                assert!(size > 0, "the stream ended");
+                let mut bytes = vec![0; size + 2];
+                self.reader.read_exact(&mut bytes).unwrap();
+                self.pending
+                    .push_str(std::str::from_utf8(&bytes[..size]).unwrap());
+            } else {
+                let mut line = String::new();
+                assert!(
+                    self.reader.read_line(&mut line).unwrap() > 0,
+                    "the stream ended"
+                );
+                self.pending.push_str(&line);
+            }
+        }
     }
 }
 
@@ -110,11 +191,16 @@ struct Client2025<'s> {
 
 impl<'s> Client2025<'s> {
     fn connect(server: &'s Server, key: &str) -> Self {
+        Self::connect_with(server, key, json!({}))
+    }
+
+    /// Opens a session that declares `capabilities`.
+    fn connect_with(server: &'s Server, key: &str, capabilities: Value) -> Self {
         let initialize = json!({
             "jsonrpc": "2.0", "id": 0, "method": "initialize",
             "params": {
                 "protocolVersion": "2025-11-25",
-                "capabilities": {},
+                "capabilities": capabilities,
                 "clientInfo": {"name": "client-2025", "version": "1.0.0"}
             }
         });
@@ -155,15 +241,42 @@ impl<'s> Client2025<'s> {
         assert_eq!(answer.status, 200, "{}", answer.body);
         answer.envelope()
     }
+
+    /// Starts a tool call and leaves its answer open, so a question the server sends while it runs can be read and answered.
+    fn start(&mut self, tool: &str, arguments: Value) -> Stream {
+        self.id += 1;
+        let body = json!({
+            "jsonrpc": "2.0", "id": self.id, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}
+        });
+        Stream::open(self.server, &self.headers(), &body.to_string())
+    }
+
+    /// Sends `result` as the client's answer to the server's request `id`.
+    fn respond(&self, id: &Value, result: Value) -> Answer {
+        let body = json!({"jsonrpc": "2.0", "id": id, "result": result});
+        post(self.server, &self.headers(), &body.to_string())
+    }
 }
 
 /// A client in the style of the 2026-07-28 revision: no handshake and no session; each request states its revision, client, and capabilities.
 fn call_2026(server: &Server, key: &str, method: &str, params: Value) -> Answer {
+    call_2026_with(server, key, method, params, json!({}))
+}
+
+/// A request of a client in the style of the 2026-07-28 revision that declares `capabilities`.
+fn call_2026_with(
+    server: &Server,
+    key: &str,
+    method: &str,
+    params: Value,
+    capabilities: Value,
+) -> Answer {
     let mut params = params;
     params["_meta"] = json!({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
         "io.modelcontextprotocol/clientInfo": {"name": "client-2026", "version": "1.0.0"},
-        "io.modelcontextprotocol/clientCapabilities": {}
+        "io.modelcontextprotocol/clientCapabilities": capabilities
     });
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     let mut headers = format!(
@@ -717,5 +830,477 @@ fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
     assert_eq!(refusals, 1, "{log}");
     for secret in [reader.as_str(), sorter.as_str()] {
         assert!(!log.contains(secret), "the log holds {secret}: {log}");
+    }
+}
+
+/// The capability a client declares when it shows a form in its own dialog.
+fn dialog() -> Value {
+    json!({"elicitation": {"form": {}}})
+}
+
+/// A request to create the spending category "Coffee".
+fn coffee() -> Value {
+    json!({"change": "create", "name": "Coffee", "kind": "spending"})
+}
+
+/// The question the owner sees for [`coffee`], asked by the key "claude".
+const COFFEE_QUESTION: &str = r#"The agent "claude" asks to create the spending category "Coffee". Accept applies the change; decline ends the request."#;
+
+/// The request `id`, as the owner's command lists it.
+fn owner_request(folders: &Folders, id: &Value) -> Value {
+    let listed = folders.run(&["request", "list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let listed: Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    listed["data"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|request| request["id"] == *id)
+        .unwrap_or_else(|| panic!("no request {id} in {listed}"))
+        .clone()
+}
+
+/// Approves the request `id` by owner command and gives the request after it.
+fn owner_approves(folders: &Folders, id: &Value) -> Value {
+    let approved = folders.run(&["request", "approve", &id.to_string()]);
+    assert!(approved.status.success(), "{approved:?}");
+    owner_request(folders, id)
+}
+
+/// The names of the categories, as a full key reads them.
+fn category_names(server: &Server, key: &str) -> Vec<String> {
+    let (read, is_error) = tool_2026(server, key, "categories_and_rules", json!({}));
+    assert!(!is_error, "{read}");
+    read["data"]["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|category| category["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// How many batches the journal holds, as a full key reads it.
+fn batches(server: &Server, key: &str) -> u64 {
+    let (history, is_error) = tool_2026(server, key, "history", json!({}));
+    assert!(!is_error, "{history}");
+    history["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["batch"].as_u64())
+        .max()
+        .unwrap_or(0)
+}
+
+/// An `edit_categories` call of a client in the style of the 2026-07-28 revision that shows the dialog, with `extra` added to its parameters, such as `inputResponses` and `requestState`. Gives the JSON-RPC message of the answer.
+fn edit_2026(server: &Server, key: &str, arguments: Value, extra: Value) -> Value {
+    let mut params = json!({"name": "edit_categories", "arguments": arguments});
+    for (name, value) in extra.as_object().unwrap() {
+        params[name] = value.clone();
+    }
+    let answer = call_2026_with(server, key, "tools/call", params, dialog());
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    answer.message()
+}
+
+/// The handle of the question in an input-required result, after checking the question the owner sees.
+fn asked(message: &Value, question: &str) -> String {
+    let result = &message["result"];
+    assert_eq!(result["resultType"], "input_required", "{message}");
+    let asked = &result["inputRequests"]["owner_approval"];
+    assert_eq!(asked["method"], "elicitation/create", "{message}");
+    assert_eq!(asked["params"]["message"], question, "{message}");
+    assert_eq!(asked["params"]["requestedSchema"]["properties"], json!({}));
+    result["requestState"].as_str().unwrap().to_owned()
+}
+
+/// The new call that answers the question under `handle` with `response`.
+fn answer_2026(
+    server: &Server,
+    key: &str,
+    arguments: Value,
+    handle: &str,
+    response: Value,
+) -> (Value, bool) {
+    let message = edit_2026(
+        server,
+        key,
+        arguments,
+        json!({"inputResponses": {"owner_approval": response}, "requestState": handle}),
+    );
+    envelope(&message)
+}
+
+/// The waiting request's identifier, from the owner's list: the only one there.
+fn only_waiting(folders: &Folders) -> Value {
+    let listed = folders.run(&["request", "list"]);
+    let listed: Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    let waiting: Vec<_> = listed["data"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|request| request["state"] == "waiting")
+        .collect();
+    assert_eq!(waiting.len(), 1, "{listed}");
+    waiting[0]["id"].clone()
+}
+
+#[test]
+fn a_2025_11_25_client_with_the_dialog_asks_the_owner_and_accept_applies_the_change() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let mut client = Client2025::connect_with(&server, &full, json!({"elicitation": {}}));
+    let mut call = client.start("edit_categories", coffee());
+    let question = call.next();
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    assert_eq!(question["params"]["message"], COFFEE_QUESTION);
+    assert_eq!(
+        question["params"]["requestedSchema"]["properties"],
+        json!({})
+    );
+    let answered = client.respond(&question["id"], json!({"action": "accept"}));
+    assert_eq!(answered.status, 202, "{}", answered.body);
+    let (held, is_error) = envelope(&call.next());
+    assert!(!is_error, "{held}");
+    assert_eq!(held["data"]["state"], "approved");
+    let id = held["data"]["id"].clone();
+    let stored = owner_request(&folders, &id);
+    assert_eq!(stored["state"], "approved");
+    assert_eq!(stored["answered_by"], "client");
+    assert!(category_names(&server, &full).contains(&"Coffee".to_owned()));
+    let (history, _) = client.call("history", json!({}));
+    let entries = history["data"]["entries"].as_array().unwrap();
+    let path = entries
+        .iter()
+        .find(|entry| entry["field"] == "answered_by")
+        .unwrap();
+    assert_eq!(path["record"]["category_request"], id);
+    assert_eq!(path["new"], "client");
+    assert_eq!(path["actor"], "owner");
+    assert_eq!(path["operation"], "approve_category_request");
+    assert_eq!(path["batch"], stored["applied_by"]);
+}
+
+#[test]
+fn a_2025_11_25_client_declines_in_the_dialog_and_the_request_ends() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let mut client = Client2025::connect_with(&server, &full, dialog());
+    let mut call = client.start("edit_categories", coffee());
+    let question = call.next();
+    client.respond(&question["id"], json!({"action": "decline"}));
+    let (held, _) = envelope(&call.next());
+    assert_eq!(held["data"]["state"], "declined");
+    let stored = owner_request(&folders, &held["data"]["id"]);
+    assert_eq!(stored["answered_by"], "client");
+    assert!(!category_names(&server, &full).contains(&"Coffee".to_owned()));
+}
+
+#[test]
+fn a_2025_11_25_client_that_cancels_leaves_the_request_waiting_for_the_owner_command() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let mut client = Client2025::connect_with(&server, &full, dialog());
+    let mut call = client.start("edit_categories", coffee());
+    let question = call.next();
+    client.respond(&question["id"], json!({"action": "cancel"}));
+    let (held, _) = envelope(&call.next());
+    assert_eq!(held["data"]["state"], "waiting");
+    let approved = owner_approves(&folders, &held["data"]["id"]);
+    assert_eq!(approved["answered_by"], "owner_command");
+}
+
+#[test]
+fn a_2025_11_25_client_that_never_answers_leaves_the_request_waiting_for_the_owner_command() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let mut client = Client2025::connect_with(&server, &full, dialog());
+    let mut call = client.start("edit_categories", coffee());
+    assert_eq!(call.next()["method"], "elicitation/create");
+    drop(call);
+    let closed = send(
+        &server,
+        &format!(
+            "DELETE /mcp HTTP/1.1\r\nHost: {}\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
+            server.address,
+            client.headers()
+        ),
+    );
+    assert!((200..300).contains(&closed.status), "{}", closed.body);
+    let id = only_waiting(&folders);
+    let approved = owner_approves(&folders, &id);
+    assert_eq!(approved["answered_by"], "owner_command");
+    assert!(category_names(&server, &full).contains(&"Coffee".to_owned()));
+}
+
+#[test]
+fn a_2025_11_25_client_approves_nothing_with_an_answer_to_a_question_never_asked_or_an_accept_with_content()
+ {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let mut client = Client2025::connect_with(&server, &full, dialog());
+    let mut call = client.start("edit_categories", coffee());
+    let question = call.next();
+    let forged = client.respond(&json!(987_654), json!({"action": "accept"}));
+    assert!(forged.status < 500, "{}", forged.body);
+    client.respond(
+        &question["id"],
+        json!({"action": "accept", "content": {"request": 2, "approve": true}}),
+    );
+    let (held, _) = envelope(&call.next());
+    assert_eq!(held["data"]["state"], "waiting");
+    let stored = owner_request(&folders, &held["data"]["id"]);
+    assert_eq!(stored["state"], "waiting");
+    assert!(!category_names(&server, &full).contains(&"Coffee".to_owned()));
+}
+
+#[test]
+fn a_2026_07_28_client_with_the_dialog_gets_the_question_and_accept_in_a_new_call_applies_the_change()
+ {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let first = edit_2026(&server, &full, coffee(), json!({}));
+    let handle = asked(&first, COFFEE_QUESTION);
+    let id = only_waiting(&folders);
+    let (held, is_error) = answer_2026(
+        &server,
+        &full,
+        coffee(),
+        &handle,
+        json!({"action": "accept"}),
+    );
+    assert!(!is_error, "{held}");
+    assert_eq!(held["data"]["state"], "approved");
+    assert_eq!(held["data"]["id"], id);
+    let stored = owner_request(&folders, &id);
+    assert_eq!(stored["answered_by"], "client");
+    assert!(category_names(&server, &full).contains(&"Coffee".to_owned()));
+    let (history, _) = tool_2026(&server, &full, "history", json!({}));
+    let path = history["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["field"] == "answered_by")
+        .unwrap()
+        .clone();
+    assert_eq!(path["new"], "client");
+    assert_eq!(path["actor"], "owner");
+}
+
+#[test]
+fn a_2026_07_28_client_declines_or_cancels_in_a_new_call() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let handle = asked(
+        &edit_2026(&server, &full, coffee(), json!({})),
+        COFFEE_QUESTION,
+    );
+    let (declined, _) = answer_2026(
+        &server,
+        &full,
+        coffee(),
+        &handle,
+        json!({"action": "decline"}),
+    );
+    assert_eq!(declined["data"]["state"], "declined");
+    assert_eq!(
+        owner_request(&folders, &declined["data"]["id"])["answered_by"],
+        "client"
+    );
+
+    let tea = json!({"change": "create", "name": "Tea", "kind": "spending"});
+    let first = edit_2026(&server, &full, tea.clone(), json!({}));
+    let handle = first["result"]["requestState"].as_str().unwrap().to_owned();
+    let (cancelled, _) = answer_2026(&server, &full, tea, &handle, json!({"action": "cancel"}));
+    assert_eq!(cancelled["data"]["state"], "waiting");
+    let approved = owner_approves(&folders, &cancelled["data"]["id"]);
+    assert_eq!(approved["answered_by"], "owner_command");
+    let names = category_names(&server, &full);
+    assert!(names.contains(&"Tea".to_owned()), "{names:?}");
+    assert!(!names.contains(&"Coffee".to_owned()), "{names:?}");
+}
+
+#[test]
+fn a_forged_or_replayed_request_state_answers_nothing() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let handle = asked(
+        &edit_2026(&server, &full, coffee(), json!({})),
+        COFFEE_QUESTION,
+    );
+    let id = only_waiting(&folders);
+    let accept = json!({"action": "accept"});
+    let mut forged = handle.clone();
+    forged.replace_range(..1, if handle.starts_with('0') { "1" } else { "0" });
+    let longer = format!("{handle}0");
+    for state in [forged.as_str(), "", "1", longer.as_str()] {
+        let (refused, is_error) = answer_2026(&server, &full, coffee(), state, accept.clone());
+        assert!(is_error, "{refused}");
+        assert_eq!(refused["error"]["code"], "invalid_request");
+    }
+    assert_eq!(owner_request(&folders, &id)["state"], "waiting");
+
+    let (held, _) = answer_2026(
+        &server,
+        &full,
+        coffee(),
+        &handle,
+        json!({"action": "decline"}),
+    );
+    assert_eq!(held["data"]["state"], "declined");
+    let before = batches(&server, &full);
+    let (replayed, is_error) = answer_2026(&server, &full, coffee(), &handle, accept);
+    assert!(is_error, "{replayed}");
+    assert_eq!(replayed["error"]["code"], "invalid_request");
+    assert_eq!(batches(&server, &full), before);
+    assert_eq!(owner_request(&folders, &id)["state"], "declined");
+    assert!(!category_names(&server, &full).contains(&"Coffee".to_owned()));
+}
+
+#[test]
+fn a_request_state_answers_only_the_request_it_was_given_for_and_only_for_its_own_key() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let other = create_key(&folders, "codex", "full");
+    let accept = json!({"action": "accept"});
+    let handle = asked(
+        &edit_2026(&server, &full, coffee(), json!({})),
+        COFFEE_QUESTION,
+    );
+    let id = only_waiting(&folders);
+
+    let (refused, is_error) = answer_2026(&server, &other, coffee(), &handle, accept.clone());
+    assert!(is_error, "{refused}");
+    assert_eq!(refused["error"]["code"], "invalid_request");
+    let (refused, _) = answer_2026(&server, &full, coffee(), &handle, accept.clone());
+    assert_eq!(
+        refused["error"]["code"], "invalid_request",
+        "a handle answers once"
+    );
+    assert_eq!(owner_request(&folders, &id)["state"], "waiting");
+
+    owner_approves(&folders, &id);
+    let tea = json!({"change": "create", "name": "Tea", "kind": "spending"});
+    let handle = edit_2026(&server, &full, tea.clone(), json!({}))["result"]["requestState"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bakery = json!({"change": "create", "name": "Bakery", "kind": "spending"});
+    let (refused, is_error) = answer_2026(&server, &full, bakery, &handle, accept);
+    assert!(is_error, "{refused}");
+    assert_eq!(refused["error"]["code"], "invalid_request");
+    let names = category_names(&server, &full);
+    assert!(!names.contains(&"Tea".to_owned()), "{names:?}");
+    assert!(!names.contains(&"Bakery".to_owned()), "{names:?}");
+    assert_eq!(
+        owner_request(&folders, &only_waiting(&folders))["name"],
+        "Tea"
+    );
+}
+
+#[test]
+fn a_malformed_or_padded_answer_in_a_new_call_approves_nothing() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let first = edit_2026(
+        &server,
+        &full,
+        coffee(),
+        json!({"inputResponses": {"owner_approval": {"action": "accept"}}}),
+    );
+    asked(&first, COFFEE_QUESTION);
+    assert_eq!(
+        owner_request(&folders, &only_waiting(&folders))["name"],
+        "Coffee"
+    );
+    let responses = [
+        json!({"owner_approval": {"action": "accept", "content": {"request": 1}}}),
+        json!({"owner_approval": {"action": "accept", "content": "yes"}}),
+        json!({"owner_approval": {"action": "yes"}}),
+        json!({"owner_approval": "accept"}),
+        json!({"owner_approval": {"action": "accept"}, "another": {"action": "accept"}}),
+        json!({"approval": {"action": "accept"}}),
+        json!({}),
+    ];
+    for (index, response) in responses.into_iter().enumerate() {
+        let arguments =
+            json!({"change": "create", "name": format!("Shop {index}"), "kind": "spending"});
+        let message = edit_2026(&server, &full, arguments.clone(), json!({}));
+        let handle = message["result"]["requestState"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let message = edit_2026(
+            &server,
+            &full,
+            arguments,
+            json!({"inputResponses": response, "requestState": handle}),
+        );
+        let (held, is_error) = envelope(&message);
+        assert!(!is_error, "{held}");
+        assert_eq!(held["data"]["state"], "waiting", "{response}");
+        assert_eq!(
+            owner_request(&folders, &held["data"]["id"])["state"],
+            "waiting"
+        );
+    }
+    let names = category_names(&server, &full);
+    assert!(
+        names
+            .iter()
+            .all(|name| name != "Coffee" && !name.starts_with("Shop ")),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn a_preview_asks_no_one() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let mut preview = coffee();
+    preview["preview"] = json!(true);
+    let (held, is_error) = envelope(&edit_2026(&server, &full, preview.clone(), json!({})));
+    assert!(!is_error, "{held}");
+    assert_eq!(held["data"]["preview"], true);
+    let mut client = Client2025::connect_with(&server, &full, dialog());
+    let (held, is_error) = client.call("edit_categories", preview);
+    assert!(!is_error, "{held}");
+    assert_eq!(held["data"]["preview"], true);
+    let listed = folders.run(&["request", "list"]);
+    let listed: Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    assert_eq!(listed["data"]["total"], 0);
+}
+
+#[test]
+fn a_client_path_that_cannot_show_the_question_falls_back_to_the_owner_command() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let mut client = Client2025::connect(&server, &full);
+    let (held, is_error) = client.call("edit_categories", coffee());
+    assert!(!is_error, "{held}");
+    assert_eq!(held["data"]["state"], "waiting");
+    let without = tool_2026(
+        &server,
+        &full,
+        "edit_categories",
+        json!({"change": "create", "name": "Tea", "kind": "spending"}),
+    );
+    assert_eq!(without.0["data"]["state"], "waiting", "{}", without.0);
+    let url_only = call_2026_with(
+        &server,
+        &full,
+        "tools/call",
+        json!({"name": "edit_categories", "arguments": {"change": "create", "name": "Bakery", "kind": "spending"}}),
+        json!({"elicitation": {"url": {}}}),
+    );
+    let (url_only, _) = url_only.envelope();
+    assert_eq!(url_only["data"]["state"], "waiting", "{url_only}");
+    for held in [&held, &without.0, &url_only] {
+        let approved = owner_approves(&folders, &held["data"]["id"]);
+        assert_eq!(approved["answered_by"], "owner_command");
+    }
+    let names = category_names(&server, &full);
+    for name in ["Coffee", "Tea", "Bakery"] {
+        assert!(names.contains(&name.to_owned()), "{names:?}");
     }
 }
