@@ -221,11 +221,33 @@ impl std::io::BufRead for Unread {
 /// The notice the questions below are asked after.
 const LOST: &str = "This restore loses these provider connections:\nconnection 2: no account";
 
+/// Standard input and standard error both terminals: the command can ask.
+const TERMINALS: super::Terminals = super::Terminals {
+    input: true,
+    prompts: true,
+};
+
+/// Standard input, standard error, or both, not a terminal: the command cannot ask, or nobody would see the question.
+const NOT_TERMINALS: [super::Terminals; 3] = [
+    super::Terminals {
+        input: false,
+        prompts: false,
+    },
+    super::Terminals {
+        input: false,
+        prompts: true,
+    },
+    super::Terminals {
+        input: true,
+        prompts: false,
+    },
+];
+
 /// Asks at a terminal, reading `answer`, and returns whether the restore runs and everything written.
 fn confirmed_on(answer: &str) -> (bool, String) {
     let mut prompts = Vec::new();
     let confirmed =
-        super::confirmed(LOST, false, true, &mut answer.as_bytes(), &mut prompts).unwrap();
+        super::confirmed(LOST, false, TERMINALS, &mut answer.as_bytes(), &mut prompts).unwrap();
     (confirmed, String::from_utf8(prompts).unwrap())
 }
 
@@ -269,13 +291,16 @@ fn anything_but_yes_at_the_terminal_and_the_end_of_input_restore_nothing() {
 
 #[test]
 fn with_no_terminal_nothing_is_asked_or_read_and_the_refusal_names_the_flag() {
-    let mut prompts = Vec::new();
-    let confirmed = super::confirmed(LOST, false, false, &mut Unread, &mut prompts).unwrap();
-    assert!(!confirmed);
-    let prompts = String::from_utf8(prompts).unwrap();
-    assert!(prompts.starts_with(LOST), "{prompts}");
-    assert!(!prompts.contains(super::RESTORE_QUESTION), "{prompts}");
-    assert!(prompts.contains(super::NO_TERMINAL), "{prompts}");
+    for terminals in NOT_TERMINALS {
+        let mut prompts = Vec::new();
+        let confirmed =
+            super::confirmed(LOST, false, terminals, &mut Unread, &mut prompts).unwrap();
+        assert!(!confirmed, "{terminals:?}");
+        let prompts = String::from_utf8(prompts).unwrap();
+        assert!(prompts.starts_with(LOST), "{prompts}");
+        assert!(!prompts.contains(super::RESTORE_QUESTION), "{prompts}");
+        assert!(prompts.contains(super::NO_TERMINAL), "{prompts}");
+    }
     assert!(
         super::NO_TERMINAL.contains("--yes"),
         "{}",
@@ -285,9 +310,9 @@ fn with_no_terminal_nothing_is_asked_or_read_and_the_refusal_names_the_flag() {
 
 #[test]
 fn the_yes_flag_answers_in_advance_and_reads_nothing() {
-    for terminal in [true, false] {
+    for terminals in NOT_TERMINALS.into_iter().chain([TERMINALS]) {
         let mut prompts = Vec::new();
-        let confirmed = super::confirmed(LOST, true, terminal, &mut Unread, &mut prompts).unwrap();
+        let confirmed = super::confirmed(LOST, true, terminals, &mut Unread, &mut prompts).unwrap();
         assert!(confirmed);
         let prompts = String::from_utf8(prompts).unwrap();
         assert_eq!(prompts, format!("{LOST}\n"));
@@ -393,11 +418,11 @@ impl Served {
             .len()
     }
 
-    /// Runs the restore command, with `yes`, at a terminal or not, reading `input`; returns its exit code and what it wrote on standard error. A refusal written on standard output is checked here: one line, the error envelope of `restore_loses_connections`.
+    /// Runs the restore command, with `yes`, with standard input and standard error terminals as `terminals` says, reading `input`; returns its exit code and what it wrote on standard error. A refusal written on standard output is checked here: one line, the error envelope of `restore_loses_connections`.
     async fn restore(
         &self,
         yes: bool,
-        terminal: bool,
+        terminals: super::Terminals,
         input: &mut impl std::io::BufRead,
     ) -> (std::process::ExitCode, String) {
         let mut prompts = Vec::new();
@@ -406,7 +431,7 @@ impl Served {
             &self.settings,
             &self.backup,
             yes,
-            terminal,
+            terminals,
             input,
             &mut prompts,
             &mut answers,
@@ -447,7 +472,9 @@ impl Served {
 async fn a_restore_that_would_lose_a_connection_runs_on_yes_at_the_terminal() {
     let served = Served::start().await;
     served.connect_after_the_backup();
-    let (code, prompts) = served.restore(false, true, &mut "yes\n".as_bytes()).await;
+    let (code, prompts) = served
+        .restore(false, TERMINALS, &mut "yes\n".as_bytes())
+        .await;
     assert_eq!(code, std::process::ExitCode::SUCCESS, "{prompts}");
     assert!(prompts.contains("connection 1"), "{prompts}");
     assert!(prompts.contains(super::RESTORE_QUESTION), "{prompts}");
@@ -467,7 +494,9 @@ async fn a_restore_that_would_lose_a_connection_leaves_the_database_byte_for_byt
         .count();
     for answer in ["no\n", "\n", ""] {
         let before = served.bytes();
-        let (code, prompts) = served.restore(false, true, &mut answer.as_bytes()).await;
+        let (code, prompts) = served
+            .restore(false, TERMINALS, &mut answer.as_bytes())
+            .await;
         assert_eq!(
             code,
             std::process::ExitCode::from(1),
@@ -492,12 +521,21 @@ async fn with_no_terminal_and_no_yes_flag_a_restore_that_would_lose_a_connection
  {
     let served = Served::start().await;
     served.connect_after_the_backup();
-    let before = served.bytes();
-    let (code, prompts) = served.restore(false, false, &mut Unread).await;
-    assert_eq!(code, std::process::ExitCode::from(1), "{prompts}");
-    assert!(prompts.contains(super::NO_TERMINAL), "{prompts}");
-    assert!(served.bytes() == before, "the database changed");
-    assert_eq!(served.lost().await, 1);
+    for terminals in NOT_TERMINALS {
+        let before = served.bytes();
+        let (code, prompts) = served.restore(false, terminals, &mut Unread).await;
+        assert_eq!(
+            code,
+            std::process::ExitCode::from(1),
+            "{terminals:?}: {prompts}"
+        );
+        assert!(prompts.contains(super::NO_TERMINAL), "{prompts}");
+        assert!(
+            served.bytes() == before,
+            "{terminals:?}: the database changed"
+        );
+        assert_eq!(served.lost().await, 1);
+    }
     served.stop().await;
 }
 
@@ -505,7 +543,7 @@ async fn with_no_terminal_and_no_yes_flag_a_restore_that_would_lose_a_connection
 async fn the_yes_flag_restores_a_backup_that_loses_a_connection_with_no_question() {
     let served = Served::start().await;
     served.connect_after_the_backup();
-    let (code, prompts) = served.restore(true, false, &mut Unread).await;
+    let (code, prompts) = served.restore(true, NOT_TERMINALS[0], &mut Unread).await;
     assert_eq!(code, std::process::ExitCode::SUCCESS, "{prompts}");
     assert!(prompts.contains("connection 1"), "{prompts}");
     assert!(!prompts.contains(super::RESTORE_QUESTION), "{prompts}");
@@ -517,7 +555,7 @@ async fn the_yes_flag_restores_a_backup_that_loses_a_connection_with_no_question
 async fn a_restore_that_loses_no_connection_asks_nothing_with_or_without_the_yes_flag() {
     let served = Served::start().await;
     for yes in [false, true] {
-        let (code, prompts) = served.restore(yes, true, &mut Unread).await;
+        let (code, prompts) = served.restore(yes, TERMINALS, &mut Unread).await;
         assert_eq!(code, std::process::ExitCode::SUCCESS, "{prompts}");
         assert_eq!(prompts, "", "{yes}");
     }

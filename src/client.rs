@@ -61,14 +61,18 @@ pub(crate) async fn restore(
     yes: bool,
 ) -> anyhow::Result<ExitCode> {
     let stdin = std::io::stdin();
-    let terminal = rustix::termios::isatty(&stdin);
+    let stderr = std::io::stderr();
+    let terminals = Terminals {
+        input: rustix::termios::isatty(&stdin),
+        prompts: rustix::termios::isatty(&stderr),
+    };
     restore_asking(
         settings,
         file,
         yes,
-        terminal,
+        terminals,
         &mut stdin.lock(),
-        &mut std::io::stderr(),
+        &mut stderr.lock(),
         &mut std::io::stdout(),
     )
     .await
@@ -76,12 +80,12 @@ pub(crate) async fn restore(
 
 /// Runs `bagang restore`. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
 ///
-/// Before the restore runs, the server checks the backup. A refused check is printed as the answer, and no restore runs. When the restore would lose provider connections made after the backup, the command writes them on `prompts` and asks as [`confirmed`] says; `terminal` tells whether `input` is a terminal. Unless the owner said yes, it sends no restore, writes the refusal on `answers`, standard output, and exits 1. Otherwise the restore names the connections the owner accepts to lose, and the server refuses it if it would lose any other (ADR-0017 decision 15).
+/// Before the restore runs, the server checks the backup. A refused check is printed as the answer, and no restore runs. When the restore would lose provider connections made after the backup, the command writes them on `prompts` and asks as [`confirmed`] says; `terminals` tells whether `input` and `prompts` are terminals. Unless the owner said yes, it sends no restore, writes the refusal on `answers`, standard output, and exits 1. Otherwise the restore names the connections the owner accepts to lose, and the server refuses it if it would lose any other (ADR-0017 decision 15).
 async fn restore_asking(
     settings: &Settings,
     file: &Path,
     yes: bool,
-    terminal: bool,
+    terminals: Terminals,
     input: &mut impl BufRead,
     prompts: &mut impl Write,
     answers: &mut impl Write,
@@ -103,13 +107,20 @@ async fn restore_asking(
             .iter()
             .map(|lost| lost.id)
             .collect();
-        if !confirmed(&notice, yes, terminal, input, prompts)? {
+        if !confirmed(&notice, yes, terminals, input, prompts)? {
             writeln!(answers, "{}", refusal(lost))?;
             return Ok(ExitCode::from(ENGINE_ERROR));
         }
         request.lose_connections = lost;
     }
     owner_command(settings, "restore", &request).await
+}
+
+/// Whether the input the answer is read from and the output the question is written on are terminals.
+#[derive(Clone, Copy, Debug)]
+struct Terminals {
+    input: bool,
+    prompts: bool,
 }
 
 /// The question asked before a restore that loses provider connections.
@@ -119,14 +130,14 @@ const RESTORE_QUESTION: &str =
 /// What the command says when the owner did not answer yes.
 const NOT_RESTORED: &str = "Nothing was restored; the database is as it was.";
 
-/// What the command says when it cannot ask, because standard input is not a terminal.
-const NO_TERMINAL: &str = "Standard input is not a terminal, so the command cannot ask, and nothing was restored. To restore and lose these connections, run the command again with --yes.";
+/// What the command says when it cannot ask, because standard input or standard error is not a terminal.
+const NO_TERMINAL: &str = "Standard input or standard error is not a terminal, so the command cannot ask, and nothing was restored. To restore and lose these connections, run the command again with --yes.";
 
-/// Writes `notice` on `prompts`, then decides whether the restore runs: with `yes`, it runs with no question; with no terminal, it does not, and `input` is never read; at a terminal, it asks once, and runs only on the answer yes, in any letter case, with white space around it ignored. Any other answer, an empty one, or the end of the input is no.
+/// Writes `notice` on `prompts`, then decides whether the restore runs: with `yes`, it runs with no question; unless both `input` and `prompts` are terminals, it does not, and `input` is never read; at a terminal, it asks once, and runs only on the answer yes, in any letter case, with white space around it ignored. Any other answer, an empty one, or the end of the input is no.
 fn confirmed(
     notice: &str,
     yes: bool,
-    terminal: bool,
+    terminals: Terminals,
     input: &mut impl BufRead,
     prompts: &mut impl Write,
 ) -> anyhow::Result<bool> {
@@ -134,7 +145,7 @@ fn confirmed(
     if yes {
         return Ok(true);
     }
-    if !terminal {
+    if !(terminals.input && terminals.prompts) {
         writeln!(prompts, "{NO_TERMINAL}")?;
         return Ok(false);
     }
