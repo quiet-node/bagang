@@ -667,7 +667,8 @@ fn cancels_of(messages: &[serde_json::Value], id: &serde_json::Value) -> usize {
 #[tokio::test]
 async fn a_cancelled_2025_11_25_call_cancels_the_question_with_the_client() {
     let (_dir, _path, database, caller) = with_full_key().await;
-    let keep_alive = Duration::from_secs(1);
+    // The first ping goes unanswered two seconds after the question, long after the client's cancel.
+    let keep_alive = Duration::from_secs(3);
     let app = router_with(
         std::sync::Arc::clone(&database),
         Duration::from_secs(5),
@@ -679,8 +680,17 @@ async fn a_cancelled_2025_11_25_call_cancels_the_question_with_the_client() {
     assert_eq!(question["method"], "elicitation/create", "{question}");
     let standalone = session.standalone().await;
     session.cancel().await;
-    // rmcp ends the call's stream on the cancel, so the engine's cancel of its question comes on the standalone stream.
-    let messages = every_message(standalone, String::new(), keep_alive * 30).await;
+    // rmcp ends the call's stream on the cancel with no result, so the wait ended on the cancel and not on an unanswered ping.
+    let pending = std::mem::take(&mut session.pending);
+    let on_the_call = every_message(session.call, pending, keep_alive * 10).await;
+    assert!(
+        !on_the_call
+            .iter()
+            .any(|message| message["id"] == 1 && message.get("result").is_some()),
+        "{on_the_call:?}"
+    );
+    // The engine's cancel of its question therefore comes on the standalone stream.
+    let messages = every_message(standalone, String::new(), keep_alive * 10).await;
     assert_eq!(cancels_of(&messages, &question["id"]), 1, "{messages:?}");
     assert_eq!(
         only_state(&database).await,
@@ -716,6 +726,47 @@ async fn an_unanswered_ping_cancels_the_question_with_the_client() {
     assert_eq!(
         cancels_of(&on_the_call, &question["id"]) + cancels_of(&on_the_standalone, &question["id"]),
         1,
+        "{on_the_call:?} {on_the_standalone:?}"
+    );
+    assert_eq!(
+        only_state(&database).await,
+        crate::storage::RequestState::Waiting
+    );
+}
+
+#[tokio::test]
+async fn a_question_the_client_answered_with_cancel_is_never_cancelled_by_the_engine() {
+    let (_dir, _path, database, caller) = with_full_key().await;
+    // The first ping goes unanswered two seconds after the question, long after the client's answer.
+    let keep_alive = Duration::from_secs(3);
+    let app = router_with(
+        std::sync::Arc::clone(&database),
+        Duration::from_secs(5),
+        keep_alive,
+    )
+    .layer(axum::Extension(caller));
+    let mut session = Session::start(app).await;
+    let question = session.next(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    let standalone = session.standalone().await;
+    // The owner closed the dialog: the client's answer ends its request, so the engine has no request left to cancel.
+    let status = session
+        .respond(&question["id"], serde_json::json!({"action": "cancel"}))
+        .await;
+    assert_eq!(status, 202);
+    let pending = std::mem::take(&mut session.pending);
+    let on_the_call = every_message(session.call, pending, keep_alive * 10).await;
+    let result = on_the_call
+        .iter()
+        .find(|message| message["id"] == 1 && message.get("result").is_some())
+        .unwrap_or_else(|| panic!("no result in {on_the_call:?}"));
+    let envelope: serde_json::Value =
+        serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["data"]["state"], "waiting", "{envelope}");
+    let on_the_standalone = every_message(standalone, String::new(), keep_alive * 10).await;
+    assert_eq!(
+        cancels_of(&on_the_call, &question["id"]) + cancels_of(&on_the_standalone, &question["id"]),
+        0,
         "{on_the_call:?} {on_the_standalone:?}"
     );
     assert_eq!(
