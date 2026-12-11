@@ -793,6 +793,121 @@ fn a_connection_the_provider_no_longer_knows_is_removed_with_its_accounts_closed
     );
 }
 
+/// The count of transactions on the overview's pending line.
+fn pending_line(setup: &Setup) -> i64 {
+    setup
+        .raw()
+        .query_row(
+            "SELECT count(*) FROM live_pending_transactions",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// The (record, field) of each journal entry of the latest batch.
+fn latest_entries(setup: &Setup) -> Vec<((&'static str, i64), String)> {
+    let latest = i64::try_from(batches(path(setup)).len()).unwrap();
+    entries(path(setup))
+        .into_iter()
+        .filter(|entry| entry.batch == latest)
+        .map(|entry| (entry.record, entry.field.unwrap()))
+        .collect()
+}
+
+#[test]
+fn removing_a_connection_ends_its_links_to_pending_transactions_in_the_removal_batch_and_keeps_the_rest()
+ {
+    let setup = setup();
+    let (pending_id, coffee, classify_batch) = classified_pending(&setup);
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c2",
+        ),
+        1,
+    );
+    assert_eq!(pending_line(&setup), 1);
+
+    let removed = setup
+        .database
+        .remove_connection(setup.connection, now(2))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(removed);
+    assert_eq!(
+        pending_line(&setup),
+        0,
+        "a removed connection can never post it"
+    );
+    let stored = links(path(&setup));
+    assert!(stored[0].removed, "the pending transaction's link ends");
+    assert!(
+        !stored[1].removed,
+        "the posted transaction's link stays live"
+    );
+    assert_eq!(
+        latest_entries(&setup),
+        [
+            (
+                ("provider_connection_id", setup.connection.0),
+                "removed_at".to_owned()
+            ),
+            (("transaction_link_id", 1), "removed_at".to_owned()),
+            (("account_id", setup.account.0), "closed".to_owned()),
+        ]
+    );
+    let held = transactions(path(&setup));
+    assert_eq!(held[0].id, pending_id);
+    assert_eq!(
+        (held[0].category, held[0].category_set_by),
+        (Some(coffee), Some(classify_batch)),
+        "the pending row keeps its category"
+    );
+    assert!(held[1].counted, "the posted transaction stays counted");
+
+    let batches_before = batches(path(&setup)).len();
+    let again = setup
+        .database
+        .remove_connection(setup.connection, now(3))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(!again);
+    assert_eq!(batches(path(&setup)).len(), batches_before);
+    assert_eq!(links(path(&setup)), stored);
+}
+
+#[test]
+fn a_connection_the_provider_no_longer_knows_ends_its_links_to_pending_transactions() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![pending("t-p", 999, "2026-12-03", "SHOP")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    assert_eq!(pending_line(&setup), 1);
+    let batch = setup
+        .database
+        .remove_gone_connection(setup.connection, now(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(batch.is_some());
+    assert_eq!(pending_line(&setup), 0);
+    assert!(links(path(&setup))[0].removed);
+    assert!(
+        latest_entries(&setup).contains(&(("transaction_link_id", 1), "removed_at".to_owned()))
+    );
+}
+
 #[test]
 fn the_poll_lists_each_connection_not_removed_with_its_token_and_bookmark() {
     let setup = setup();

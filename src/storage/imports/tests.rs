@@ -611,6 +611,8 @@ fn a_csv_row_takes_the_category_of_the_rule_it_matches() {
 struct Bank {
     connection: crate::storage::ConnectionId,
     account: AccountId,
+    /// The provider's identifier of the connection.
+    item: String,
 }
 
 impl Setup {
@@ -620,6 +622,73 @@ impl Setup {
         Bank {
             connection,
             account,
+            item: "item-1".to_owned(),
+        }
+    }
+
+    /// Removes `bank`'s connection at the owner's command, then connects the bank again as the provider's connection `item`, reopening its account (ADR-0013 decision 13).
+    fn reconnect(&self, bank: &Bank, item: &str) -> Bank {
+        assert!(
+            self.database
+                .remove_connection(bank.connection, now())
+                .blocking_recv()
+                .unwrap()
+                .unwrap()
+        );
+        rusqlite::Connection::open(&self.path)
+            .unwrap()
+            .execute(
+                "UPDATE accounts SET institution = 'Test bank', last_four = '1111' WHERE id = ?1",
+                [bank.account.0],
+            )
+            .unwrap();
+        let new = crate::storage::NewSignIn {
+            kind: crate::storage::SignInKind::Connect,
+            link_token: crate::secret::Secret::new("link-token".to_owned()),
+            url: crate::secret::Secret::new("https://hosted.plaid.example/link".to_owned()),
+            expires_at: now(),
+            now: now(),
+        };
+        let (session, _) = self
+            .database
+            .start_sign_in(new)
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        let held = crate::storage::HeldConnection {
+            access_token: crate::secret::Secret::new("token".to_owned()),
+            provider_item: item.to_owned(),
+        };
+        assert!(
+            self.database
+                .sign_in_answered(session.id, held)
+                .blocking_recv()
+                .unwrap()
+                .unwrap()
+        );
+        let account = crate::storage::NewAccount {
+            provider_account: "acct-1".to_owned(),
+            name: "Checking".to_owned(),
+            institution: Some("Test bank".to_owned()),
+            last_four: Some("1111".to_owned()),
+            reopen: Some(bank.account),
+        };
+        let connected = self
+            .database
+            .finish_connect(
+                session.id,
+                crate::plaid::Environment::Sandbox,
+                vec![account],
+                now(),
+            )
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(connected.accounts, [bank.account]);
+        Bank {
+            connection: connected.connection,
+            account: bank.account,
+            item: item.to_owned(),
         }
     }
 
@@ -661,7 +730,7 @@ impl Setup {
             history: crate::plaid::History::Complete,
         };
         self.database
-            .apply_changes(bank.connection, "item-1".to_owned(), from, changes, now())
+            .apply_changes(bank.connection, bank.item.clone(), from, changes, now())
             .blocking_recv()
             .unwrap()
             .unwrap()
@@ -679,7 +748,7 @@ impl Setup {
             history: crate::plaid::History::Complete,
         };
         self.database
-            .apply_changes(bank.connection, "item-1".to_owned(), from, changes, now())
+            .apply_changes(bank.connection, bank.item.clone(), from, changes, now())
             .blocking_recv()
             .unwrap()
             .unwrap();
@@ -2372,6 +2441,8 @@ enum Step {
     Include(usize),
     /// One provider update that modifies one posted transaction it still reports, the first one chosen, to (amount, day), and removes another it still reports, the second one chosen, when there is one.
     Modify(usize, (i64, u8), Option<usize>),
+    /// The owner's removal of the connection, then a new connection to the same bank that reopens its account; later provider updates come from the new connection.
+    Reconnect,
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -2393,6 +2464,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => any::<usize>().prop_map(Step::Include),
         2 => (any::<usize>(), (0_i64..2, 1_u8..3), prop::option::of(any::<usize>()))
             .prop_map(|(modified, key, removed)| Step::Modify(modified, key, removed)),
+        1 => Just(Step::Reconnect),
     ]
 }
 
@@ -2631,13 +2703,37 @@ fn every_order_matches_again_a_copy_modified_after_a_removal() {
     .unwrap();
 }
 
-/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11). A transaction a provider's link moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
+#[test]
+fn every_order_drops_a_removed_connection_s_pending_transactions_and_counts_a_reconnect_once() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, true), (0, 1, false), (1, 2, true)]),
+        Step::Classify(0, true),
+        Step::Reconnect,
+        Step::Sync(vec![(0, 1, true), (0, 1, false), (1, 2, true)]),
+        Step::Undo,
+        Step::Redo,
+        Step::Replace(0, 0),
+        Step::Reconnect,
+    ])
+    .unwrap();
+}
+
+/// The places in `provided` of the transactions the connection numbered `connection` sent.
+fn sent_by(provided: &[(String, (i64, u8), bool, bool, usize)], connection: usize) -> Vec<usize> {
+    (0..provided.len())
+        .filter(|place| provided[*place].4 == connection)
+        .collect()
+}
+
+/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11), and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). A transaction a provider's link moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
 fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let setup = setup();
-    let bank = setup.bank();
+    let mut bank = setup.bank();
     let key = agent_key(&setup.path);
-    // Each provider transaction: its identifier, its (amount, day), whether it is posted, and whether the provider still reports it.
-    let mut provided: Vec<(String, (i64, u8), bool, bool)> = Vec::new();
+    // Each provider transaction: its identifier, its (amount, day), whether it is posted, whether the provider still reports it, and the number of the connection that sent it, counted from 0.
+    let mut provided: Vec<(String, (i64, u8), bool, bool, usize)> = Vec::new();
+    // The number of the connection not removed.
+    let mut current = 0;
     // Each import, what it reports, and whether it is live.
     let mut imports: Vec<(ImportId, Counts, bool)> = Vec::new();
     // The agent's classify, correct, and redo batches not undone, oldest first.
@@ -2662,7 +2758,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     .into_iter()
                     .map(|(amount, day, pending)| {
                         let id = format!("p-{}", provided.len());
-                        provided.push((id.clone(), (amount, day), !pending, true));
+                        provided.push((id.clone(), (amount, day), !pending, true, current));
                         provider(
                             &id,
                             100 + amount,
@@ -2682,16 +2778,18 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 prop_assert!(applied.linked <= posted);
             }
             Step::Remove(chosen) => {
-                if !provided.is_empty() {
-                    let place = chosen % provided.len();
+                let sent = sent_by(&provided, current);
+                if !sent.is_empty() {
+                    let place = sent[chosen % sent.len()];
                     let transaction = &mut provided[place];
                     setup.provider_update(&bank, vec![], &[transaction.0.as_str()]);
                     transaction.3 = false;
                 }
             }
             Step::Resend(chosen) => {
-                if !provided.is_empty() {
-                    let place = chosen % provided.len();
+                let sent = sent_by(&provided, current);
+                if !sent.is_empty() {
+                    let place = sent[chosen % sent.len()];
                     let transaction = &mut provided[place];
                     let (amount, day) = transaction.1;
                     let sent = provider(
@@ -2706,12 +2804,13 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 }
             }
             Step::Replace(removed, pending) => {
-                let reported: Vec<usize> = (0..provided.len())
+                let reported: Vec<usize> = sent_by(&provided, current)
+                    .into_iter()
                     .filter(|place| provided[*place].3)
                     .collect();
                 let pendings: Vec<&String> = provided
                     .iter()
-                    .filter(|transaction| !transaction.2)
+                    .filter(|transaction| !transaction.2 && transaction.4 == current)
                     .map(|transaction| &transaction.0)
                     .collect();
                 if !reported.is_empty() {
@@ -2722,7 +2821,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     let (amount, day) = provided[place].1;
                     provided[place].3 = false;
                     let id = format!("p-{}", provided.len());
-                    provided.push((id.clone(), (amount, day), true, true));
+                    provided.push((id.clone(), (amount, day), true, true, current));
                     let mut sent =
                         provider(&id, 100 + amount, &format!("2026-12-0{day}"), "SHOP", false);
                     sent.pending_transaction_id = pending_id;
@@ -2767,7 +2866,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             Step::Modify(modified, key, removed) => {
                 // Only a posted transaction no file links, so the files' reports stay as the model holds them.
                 let filed = file_linked_identifiers(&setup.path);
-                let reported: Vec<usize> = (0..provided.len())
+                let reported: Vec<usize> = sent_by(&provided, current)
+                    .into_iter()
                     .filter(|place| {
                         provided[*place].2
                             && provided[*place].3
@@ -2776,7 +2876,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     .collect();
                 if !reported.is_empty() {
                     let place = reported[modified % reported.len()];
-                    let others: Vec<usize> = (0..provided.len())
+                    let others: Vec<usize> = sent_by(&provided, current)
+                        .into_iter()
                         .filter(|other| provided[*other].3 && *other != place)
                         .collect();
                     let removed = removed
@@ -2877,7 +2978,44 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     rule_made = true;
                 }
             }
+            Step::Reconnect => {
+                bank = setup.reconnect(&bank, &format!("item-{}", current + 2));
+                // The removed connection's posted transactions stay reported; its pending ones can never post.
+                for transaction in &mut provided {
+                    if transaction.4 == current && !transaction.2 {
+                        transaction.3 = false;
+                    }
+                }
+                current += 1;
+            }
         }
+        let pending_reported: Vec<(i64, u8)> = provided
+            .iter()
+            .filter(|transaction| !transaction.2 && transaction.3)
+            .map(|transaction| transaction.1)
+            .collect();
+        let mut pending_line = Counts::new();
+        for transaction in transactions(path(&setup)) {
+            let day: u8 = transaction.posted_date[8..].parse().unwrap();
+            let live: bool = rusqlite::Connection::open(&setup.path)
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM live_pending_transactions WHERE id = ?1)",
+                    [transaction.id.0],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if live {
+                *pending_line
+                    .entry((transaction.amount - 100, day))
+                    .or_default() += 1;
+            }
+        }
+        prop_assert_eq!(
+            pending_line,
+            tally(&pending_reported),
+            "the pending line holds the pending transactions a connection not removed reports"
+        );
         let categories_after = categories(&setup.path);
         let counted_after = counted_by_id(&setup.path);
         let links = provider_links(&setup.path);
@@ -2939,16 +3077,23 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 );
             }
         }
-        let synced: Vec<(i64, u8)> = provided
+        let mut expected = Counts::new();
+        let synced = (0..=current).map(|connection| {
+            let reported: Vec<(i64, u8)> = provided
+                .iter()
+                .filter(|transaction| transaction.2 && transaction.3 && transaction.4 == connection)
+                .map(|transaction| transaction.1)
+                .collect();
+            tally(&reported)
+        });
+        let files = imports
             .iter()
-            .filter(|transaction| transaction.2 && transaction.3)
-            .map(|transaction| transaction.1)
-            .collect();
-        let mut expected = tally(&synced);
-        for (_, counts, _) in imports.iter().filter(|import| import.2) {
+            .filter(|import| import.2)
+            .map(|import| import.1.clone());
+        for counts in synced.chain(files) {
             for (key, count) in counts {
-                let most = expected.entry(*key).or_default();
-                *most = (*most).max(*count);
+                let most = expected.entry(key).or_default();
+                *most = (*most).max(count);
             }
         }
         let mut counted = Counts::new();
