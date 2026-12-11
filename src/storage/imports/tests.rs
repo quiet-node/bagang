@@ -2470,6 +2470,64 @@ fn undoing_the_exclusion_of_a_file_whose_copy_a_correction_rewrote_another_trans
     assert_eq!(setup.counted(), (1, 450));
 }
 
+#[test]
+fn undoing_an_exclusion_after_a_correction_moved_the_provider_s_link_off_the_file_s_copy_is_refused_as_after_a_removal()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let first = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    let (Some(exclusion), true) = setup.exclude(first.import).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    setup.sync(
+        &bank,
+        vec![provider("p-2", 400, "2026-12-01", "BUS", false)],
+    );
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup.resend(&bank, provider("p-1", 400, "2026-12-01", "BUS", false));
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (400, true)],
+        "the provider reports two purchases at 400"
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        amounts(&setup),
+        [(400, false), (400, true), (450, true)],
+        "the correction moved p-1 onto the copy at 450, as a removal would end it"
+    );
+    let error = setup.undo_exclusion(exclusion).unwrap_err();
+    assert!(
+        matches!(error, StorageError::UndoWouldCountTwice { batch, .. } if batch == exclusion),
+        "{error:?}"
+    );
+    assert_eq!(amounts(&setup), [(400, false), (400, true), (450, true)]);
+}
+
 /// The purchase at 400 that the provider and a first file report, and a copy at 450 that a second file reports, imported before the provider's correction: the sources disagree on the amount, so two are counted. Returns the first file's import.
 fn a_shared_purchase_beside_a_copy_at_450(setup: &Setup, bank: &Bank) -> ImportId {
     let first = a_purchase_the_provider_and_a_file_report(setup, bank, Format::Csv);
