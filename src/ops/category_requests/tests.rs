@@ -717,6 +717,40 @@ async fn decline_in_the_client_ends_the_request_answered_through_the_client() {
 }
 
 #[tokio::test]
+async fn an_agent_cannot_undo_the_batch_that_applied_a_change_accepted_in_the_client() {
+    let (_dir, path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    let state = answer_in_client(
+        &database,
+        agent.clone(),
+        request,
+        Some(DialogAnswer::Accept),
+        at(NOW),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state, RequestState::Approved);
+    let batch = only_request(&database, NOW).await.applied_by.unwrap();
+    for preview in [false, true] {
+        let request = UndoRequest { batch, preview };
+        assert!(matches!(
+            undo(&database, agent.clone(), request, at(NOW)).await,
+            Err(OpError::BatchNotUndoable { .. })
+        ));
+    }
+    assert_eq!(
+        only_request(&database, NOW).await.state,
+        RequestState::Approved
+    );
+    drop(database);
+    assert!(
+        testing::categories(&path)
+            .iter()
+            .any(|(_, name, _)| name == "Coffee")
+    );
+}
+
+#[tokio::test]
 async fn an_answer_in_the_client_for_a_request_another_key_made_is_refused_and_changes_nothing() {
     let (_dir, path, database, agent) = setup().await;
     let request = ask(&database, &agent, "Coffee", NOW).await;
