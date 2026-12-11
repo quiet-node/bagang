@@ -975,3 +975,33 @@ fn two_renames_undone_newest_first_restore_the_last_and_leave_the_first_as_chang
     assert_eq!(batch, None);
     assert_eq!(category(&setup.path, GROCERIES).0.0, "Food");
 }
+
+#[test]
+fn a_merge_approved_through_the_client_is_undone_by_the_owner_as_one_approved_by_command() {
+    let setup = setup(0);
+    let key = setup.key();
+    let before = (category(&setup.path, DINING), testing::rules(&setup.path));
+    let approved = setup
+        .approved_by(key, merge(DINING, GROCERIES), AnsweredBy::Client)
+        .unwrap();
+    assert_eq!(category(&setup.path, DINING).0.2, Some(GROCERIES.0));
+
+    let (batch, undone) = setup.undo(approved).unwrap();
+
+    assert_eq!(
+        undone,
+        Undone {
+            restored: 1,
+            left: Vec::new()
+        }
+    );
+    assert_eq!(undone_batch(&setup, approved), batch);
+    assert_eq!(
+        (category(&setup.path, DINING), testing::rules(&setup.path)),
+        before
+    );
+    assert_eq!(
+        testing::category_requests(&setup.path),
+        [(1, "approved".to_owned())]
+    );
+}
