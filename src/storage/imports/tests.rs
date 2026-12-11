@@ -2301,6 +2301,37 @@ fn undoing_the_exclusion_of_a_file_whose_row_a_mark_keeps_counts_the_purchase_on
     );
 }
 
+#[test]
+fn undoing_an_exclusion_whose_row_the_owner_marked_as_a_duplicate_of_the_provider_s_copy_moves_no_link()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let (exclusion, category) = excluded_row_then_a_provider_removal(&setup, &bank);
+    setup
+        .database
+        .write(
+            owner(Operation::MarkDuplicate),
+            Mode::Save,
+            move |journal| journal.mark_duplicate(TransactionId(1), TransactionId(2)),
+        )
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let links = provider_links(path(&setup));
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(
+        setup.counted(),
+        (1, 400),
+        "the marked row stays out of the count"
+    );
+    assert_eq!(provider_links(path(&setup)), links, "no link moves");
+    let copies: Vec<(SetCategory, bool)> = transactions(path(&setup))
+        .into_iter()
+        .map(|stored| ((stored.category, stored.category_set_by), stored.counted))
+        .collect();
+    assert_eq!(copies, [((None, None), false), (category, true)]);
+}
+
 /// How many transactions of each (amount, day) a source reports.
 type Counts = std::collections::BTreeMap<(i64, u8), usize>;
 

@@ -413,6 +413,15 @@ fn a_storage_error_maps_to_its_code() {
         }),
         "already_marked"
     );
+    let refused = OpError::from(StorageError::UndoWouldCountTwice {
+        batch: BatchId(7),
+        transactions: vec![TransactionId(1), TransactionId(2)],
+    });
+    assert_eq!(refused.code(), "undo_would_count_twice");
+    assert_eq!(
+        refused.to_string(),
+        "undoing batch 7 would count one purchase twice, on transactions 1, 2"
+    );
 }
 
 #[test]
