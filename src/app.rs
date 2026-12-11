@@ -96,13 +96,16 @@ pub enum Command {
         #[arg(long)]
         cursor: Option<i64>,
     },
-    /// Undo one batch an agent made with classify, correct, or undo, named by its identifier from the history. A record changed since the batch is left as it is and reported. Undoing a rule correction moves back every transaction the rule still sets. A batch that made a rule whose category was corrected since is refused until that correction is undone. A batch already undone is refused with the batch that undid it. Needs a full key in BAGANG_API_KEY.
+    /// Undo one batch an agent made with classify, correct, or undo, named by its identifier from the history. A record changed since the batch is left as it is and reported. Undoing a rule correction moves back every transaction the rule still sets. A batch that made a rule whose category was corrected since is refused until that correction is undone. A batch already undone is refused with the batch that undid it. Needs a full key in BAGANG_API_KEY, except with --owner.
     Undo {
         /// The batch's identifier.
         batch: i64,
         /// Show what would change, and save nothing.
         #[arg(long)]
         preview: bool,
+        /// Undo an owner batch instead: the exclusion of an import or the closing of an account. An owner command: it needs no key and runs over the owner socket. Any other owner batch, and a bank sync, cannot be undone.
+        #[arg(long, conflicts_with = "preview")]
+        owner: bool,
     },
     /// Change a category that is already set: a transaction's, or a rule's together with every transaction whose current category the rule set. State the category it replaces with --expected; a record that holds another is refused with its current one, so sending it again is safe. Needs a full key in BAGANG_API_KEY.
     Correct {
@@ -415,11 +418,16 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
             agent,
             cursor,
         )),
-        Command::Undo { batch, preview } => client_runtime()?.block_on(client::undo(
+        Command::Undo {
+            batch,
+            preview,
+            owner,
+        } => client_runtime()?.block_on(client::undo(
             &settings,
             startup.api_key.as_ref(),
             batch,
             preview,
+            owner,
         )),
         Command::Correct {
             transaction,
