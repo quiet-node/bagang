@@ -795,6 +795,83 @@ impl Journal<'_> {
         Ok(true)
     }
 
+    /// Nests again the copies of each purchase that `import` reports, once the owner's undo of the exclusion `exclusion` made it live again (ADR-0006 decision 13). For each transaction the import links that a provider connection no longer links live, the connection's link to a copy of the same purchase that fewer other live sources report moves to it, as a removal moves it (decision 11), and the copy's category carries. A purchase the import reports that is still counted more often than the live source that reports the most of its copies refuses the undo with [`StorageError::UndoWouldCountTwice`], naming its counted copies, and the caller's error rolls the whole batch back.
+    pub(super) fn nest_again(
+        &mut self,
+        exclusion: BatchId,
+        import: super::ImportId,
+    ) -> Result<(), StorageError> {
+        let ended: Vec<(TransactionId, ConnectionId)> = {
+            let mut statement = self.tx.prepare(
+                "SELECT DISTINCT imported.transaction_id, ended.provider_connection_id
+                 FROM transaction_links AS imported
+                 JOIN transaction_links AS ended ON ended.transaction_id = imported.transaction_id
+                     AND ended.provider_connection_id IS NOT NULL AND ended.removed_at IS NOT NULL
+                 WHERE imported.file_import_id = ?1
+                 ORDER BY imported.transaction_id, ended.provider_connection_id",
+            )?;
+            let rows = statement.query_map(params![import.0], |row| {
+                Ok((TransactionId(row.get(0)?), ConnectionId(row.get(1)?)))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut moved = Vec::new();
+        for (transaction, connection) in ended {
+            if self.has_live_link(connection, transaction)? {
+                continue;
+            }
+            if let Some(copy) = self.fewer_reported_copy(connection, transaction)? {
+                self.end(copy.link)?;
+                self.link(connection, transaction, &copy.identifier)?;
+                moved.push((copy.transaction, transaction));
+            }
+        }
+        for (copy, kept) in moved {
+            self.carry_category(copy, kept)?;
+        }
+        let twice: Vec<TransactionId> = {
+            let mut statement = self.tx.prepare(
+                "WITH purchases AS (
+                     SELECT DISTINCT transactions.account_id, transactions.amount, transactions.posted_date
+                     FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
+                     WHERE transaction_links.file_import_id = ?1
+                 ),
+                 copies AS (
+                     SELECT counted_transactions.id, account_id, amount, posted_date
+                     FROM counted_transactions JOIN purchases USING (account_id, amount, posted_date)
+                 ),
+                 reported AS (
+                     SELECT account_id, amount, posted_date, count(*) AS copies
+                     FROM copies JOIN live_transaction_links ON live_transaction_links.transaction_id = copies.id
+                     GROUP BY account_id, amount, posted_date,
+                         live_transaction_links.provider_connection_id, live_transaction_links.file_import_id
+                 ),
+                 counted AS (
+                     SELECT account_id, amount, posted_date, count(*) AS copies FROM copies
+                     GROUP BY account_id, amount, posted_date
+                 )
+                 SELECT copies.id FROM copies JOIN counted USING (account_id, amount, posted_date)
+                 WHERE counted.copies > (
+                     SELECT max(reported.copies) FROM reported
+                     WHERE reported.account_id = copies.account_id AND reported.amount = copies.amount
+                         AND reported.posted_date = copies.posted_date
+                 )
+                 ORDER BY copies.id",
+            )?;
+            let rows =
+                statement.query_map(params![import.0], |row| row.get(0).map(TransactionId))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        if twice.is_empty() {
+            Ok(())
+        } else {
+            Err(StorageError::UndoWouldCountTwice {
+                batch: exclusion,
+                transactions: twice,
+            })
+        }
+    }
+
     /// Marks `link` removed at this update's time, and journals it.
     fn end(&mut self, link: LinkId) -> Result<(), StorageError> {
         self.tx.execute(

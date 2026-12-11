@@ -141,6 +141,10 @@ fn every_error() -> Vec<OpError> {
             batch: BatchId(2),
             by: BatchId(3),
         },
+        OpError::UndoWouldCountTwice {
+            batch: BatchId(2),
+            transactions: vec![TransactionId(1), TransactionId(2)],
+        },
         OpError::RuleNotFound { rule: RuleId(4) },
         OpError::CategoryDiffers {
             current: Some(CategoryId(2)),
@@ -214,7 +218,8 @@ fn every_error() -> Vec<OpError> {
             OpError::ConnectionNotFound | OpError::ConnectionRemoved => {}
             OpError::BatchNotFound { .. }
             | OpError::BatchNotUndoable { .. }
-            | OpError::AlreadyUndone { .. } => {}
+            | OpError::AlreadyUndone { .. }
+            | OpError::UndoWouldCountTwice { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
             | OpError::CategoryKindUnchanged { .. }
@@ -289,6 +294,7 @@ fn codes_are_stable() {
             "transaction_not_found",
             "transaction_not_in_queue",
             "transfer_needs_full_key",
+            "undo_would_count_twice",
             "unknown_operation",
             "unreadable_rows",
             "version_mismatch",

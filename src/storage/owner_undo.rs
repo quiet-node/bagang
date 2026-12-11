@@ -32,7 +32,7 @@ impl Flag {
 }
 
 impl Journal<'_> {
-    /// Undoes `target`, an owner batch that excluded an import or closed an account, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. Neither batch removes anything a later record can depend on. Any refusal rolls the whole batch back.
+    /// Undoes `target`, an owner batch that excluded an import or closed an account, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. Neither batch removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13). Any refusal rolls the whole batch back.
     pub(crate) fn owner_undo(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let found: Option<(String, String, Option<i64>)> = self
             .tx
@@ -64,6 +64,9 @@ impl Journal<'_> {
                 continue;
             }
             self.clear(&flag)?;
+            if let Flag::Excluded(import) = flag {
+                self.nest_again(target, import)?;
+            }
             undone.restored = undone
                 .restored
                 .checked_add(1)

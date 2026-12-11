@@ -420,6 +420,12 @@ pub(crate) enum OpError {
     /// The batch was undone already (ADR-0025 decision 15).
     #[error("batch {} was undone already, by batch {}", batch.0, by.0)]
     AlreadyUndone { batch: BatchId, by: BatchId },
+    /// Undoing the exclusion would count one purchase twice, on the transactions named, and no link move repairs it (ADR-0006 decision 13).
+    #[error("undoing batch {} would count one purchase twice, on transactions {}", batch.0, transactions.iter().map(|transaction| transaction.0.to_string()).collect::<Vec<_>>().join(", "))]
+    UndoWouldCountTwice {
+        batch: BatchId,
+        transactions: Vec<TransactionId>,
+    },
     /// No rule in force has this identifier.
     #[error("no rule in force has the identifier {}", rule.0)]
     RuleNotFound { rule: RuleId },
@@ -530,6 +536,7 @@ impl OpError {
             Self::BatchNotFound { .. } => "batch_not_found",
             Self::BatchNotUndoable { .. } => "batch_not_undoable",
             Self::AlreadyUndone { .. } => "already_undone",
+            Self::UndoWouldCountTwice { .. } => "undo_would_count_twice",
             Self::RuleNotFound { .. } => "rule_not_found",
             Self::CategoryDiffers { .. } => "category_differs",
             Self::CategoryKindsDiffer { .. } => "category_kinds_differ",
@@ -676,6 +683,9 @@ impl OpError {
             Self::AlreadyUndone { .. } => {
                 "nothing more to undo: the batch is reversed already, and sending the undo again changes nothing"
             }
+            Self::UndoWouldCountTwice { .. } => {
+                "nothing changed; exclude the other import that reports one of the transactions named, then undo again"
+            }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {
                 "read the record's current category and send it as expected; a transaction with no category is classified, not corrected; a correction already made is not made twice"
@@ -737,6 +747,13 @@ impl From<StorageError> for OpError {
                 Self::BatchNotUndoable { batch, reason }
             }
             StorageError::AlreadyUndone { batch, by } => Self::AlreadyUndone { batch, by },
+            StorageError::UndoWouldCountTwice {
+                batch,
+                transactions,
+            } => Self::UndoWouldCountTwice {
+                batch,
+                transactions,
+            },
             StorageError::TransactionNotFound(transaction) => {
                 Self::TransactionNotFound { transaction }
             }
