@@ -1429,3 +1429,26 @@ fn a_2026_07_28_answer_sent_again_gives_the_state_and_never_applies_twice() {
     );
     assert!(!category_names(&server, &full).contains(&"Tea".to_owned()));
 }
+
+#[test]
+fn a_2025_11_25_answer_after_the_session_was_deleted_is_refused() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let mut client = Client2025::connect_with(&server, &full, dialog());
+    let mut call = client.start("edit_categories", coffee());
+    let question = call.next();
+    assert_eq!(question["method"], "elicitation/create");
+    let closed = send(
+        &server,
+        &format!(
+            "DELETE /mcp HTTP/1.1\r\nHost: {}\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
+            server.address,
+            client.headers()
+        ),
+    );
+    assert!((200..300).contains(&closed.status), "{}", closed.body);
+    not_allowed(&client.respond(&question["id"], json!({"action": "accept"})));
+    drop(call);
+    let id = only_waiting(&folders);
+    assert_eq!(owner_request(&folders, &id)["state"], "waiting");
+}

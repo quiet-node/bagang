@@ -27,38 +27,51 @@ use rmcp::model::{
     ElicitResult, ElicitationAction, ElicitationSchema, Implementation, InputRequest,
     InputRequiredResult, ProtocolVersion, ServerCapabilities, ServerConfig,
 };
+use rmcp::model::{PingRequest, ServerRequest};
 use rmcp::schemars::{JsonSchema, Schema, SchemaGenerator};
-use rmcp::service::RequestContext;
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::service::{PeerRequestOptions, RequestContext};
+use rmcp::transport::streamable_http_server::session::local::{LocalSessionManager, SessionConfig};
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::{ErrorData, Peer, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The router of the MCP path: the body limit, then the time limit, then rmcp.
+/// The router of the MCP path: the body limit, then the time limit, then rmcp. A session of the 2025-11-25 revision ends after rmcp's default idle limit of 300 seconds.
 pub(super) fn router(database: Arc<Database>, limit: Duration) -> Router {
+    router_with(database, limit, SessionConfig::DEFAULT_KEEP_ALIVE)
+}
+
+/// [`router`] with sessions that end after `keep_alive` without an event. While a question waits in a session, the engine pings the client every third of `keep_alive`; each ping is an event, so the session lives on while the client answers (ADR-0009).
+fn router_with(database: Arc<Database>, limit: Duration, keep_alive: Duration) -> Router {
     let config = StreamableHttpServerConfig::default().enforce_origin_validation();
+    let mut manager = LocalSessionManager::default();
+    manager.session_config.keep_alive = Some(keep_alive);
+    let manager = Arc::new(manager);
     let asked = Arc::new(Mutex::new(HashMap::new()));
-    let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+    let sessions: Sessions = Arc::default();
     let opened = Arc::clone(&sessions);
     let service = StreamableHttpService::new(
         move || {
             Ok(Tools {
                 database: Arc::clone(&database),
                 limit,
+                beat: keep_alive / 3,
                 asked: Arc::clone(&asked),
                 sessions: Arc::clone(&opened),
             })
         },
-        Arc::new(LocalSessionManager::default()),
+        Arc::clone(&manager),
         config,
     );
     Router::new()
         .route_service("/mcp", service)
-        .layer(middleware::from_fn_with_state(sessions, session_keys))
+        .layer(middleware::from_fn_with_state(
+            (sessions, manager),
+            session_keys,
+        ))
         .layer(middleware::from_fn_with_state(
             limit.saturating_add(OUTER_GRACE),
             time_limit,
@@ -92,8 +105,12 @@ fn session_of(headers: &axum::http::HeaderMap) -> Option<&str> {
     headers.get(SESSION).and_then(|value| value.to_str().ok())
 }
 
-/// Binds the answers of a 2025-11-25 session to the key that opened it, before rmcp sees them. The key of a successful `initialize` is kept with the session it opened. A JSON-RPC response, the only way a client answers the engine's question, is refused with `not_allowed` unless the session is known and the response carries the key that opened it; the refusal is the same whether or not a question waits. Requests still run as the key each carries, and the key check before this layer refuses an unknown or removed key.
-async fn session_keys(State(sessions): State<Sessions>, request: Request, next: Next) -> Response {
+/// Binds the answers of a 2025-11-25 session to the key that opened it, before rmcp sees them. The key of a successful `initialize` is kept with the session it opened, and forgotten once rmcp no longer holds the session: checked when a session opens and when one is deleted. A JSON-RPC response, the only way a client answers the engine's question, is refused with `not_allowed` unless the session is known and the response carries the key that opened it; the refusal is the same whether or not a question waits. Requests still run as the key each carries, and the key check before this layer refuses an unknown or removed key.
+async fn session_keys(
+    State((sessions, manager)): State<(Sessions, Arc<LocalSessionManager>)>,
+    request: Request,
+    next: Next,
+) -> Response {
     let key = match request.extensions().get::<Caller>() {
         Some(Caller::Agent(agent)) => Some(agent.id),
         Some(Caller::Owner) | None => None,
@@ -104,20 +121,14 @@ async fn session_keys(State(sessions): State<Sessions>, request: Request, next: 
         return answer::<()>(Err(OpError::InvalidRequest));
     };
     let message = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-    let now = Instant::now();
-    if let Some(session) = &session {
-        let Ok(mut sessions) = sessions.lock() else {
+    if let Some(session) = &session
+        && message.as_ref().is_some_and(carries_response)
+    {
+        let Ok(sessions) = sessions.lock() else {
             return answer::<()>(Err(poisoned()));
         };
-        let opener = sessions.get_mut(session.as_str());
-        let owned = match (opener, key) {
-            (Some(opened), Some(key)) if opened.key == key => {
-                opened.seen = now;
-                true
-            }
-            _ => false,
-        };
-        if !owned && message.as_ref().is_some_and(carries_response) {
+        let opener = sessions.opener(session);
+        if opener.is_none() || opener != key {
             return answer::<()>(Err(OpError::NotAllowed));
         }
     }
@@ -125,15 +136,21 @@ async fn session_keys(State(sessions): State<Sessions>, request: Request, next: 
         && message.as_ref().is_some_and(|message| {
             message.get("method").and_then(|m| m.as_str()) == Some("initialize")
         });
+    let deletes = session.is_some() && parts.method == axum::http::Method::DELETE;
     let response = next
         .run(Request::from_parts(parts, Body::from(bytes)))
         .await;
-    if let (true, Some(key), Some(opened)) = (opens, key, session_of(response.headers()))
-        && let Ok(mut sessions) = sessions.lock()
-    {
-        sessions.retain(|_, session| now.duration_since(session.seen) < DIALOG_WAIT);
-        if sessions.len() < SESSIONS_LIMIT {
-            sessions.insert(opened.to_owned(), Opened { key, seen: now });
+    let opened = session_of(response.headers()).filter(|_| opens);
+    if opened.is_some() || deletes {
+        let live = manager.sessions.read().await;
+        let live = |session: &str| live.contains_key(session);
+        if let Ok(mut sessions) = sessions.lock() {
+            match (opened, key) {
+                (Some(opened), Some(key)) => {
+                    sessions.open(live, opened.to_owned(), key);
+                }
+                _ => sessions.forget(live),
+            }
         }
     }
     response
@@ -189,6 +206,8 @@ impl<T: JsonSchema> JsonSchema for Arguments<T> {
 struct Tools {
     database: Arc<Database>,
     limit: Duration,
+    /// How often the engine pings a 2025-11-25 client while a question waits in its session.
+    beat: Duration,
     /// The questions asked of clients of the 2026-07-28 revision, by the handle each client holds.
     asked: Arc<Mutex<HashMap<String, Asked>>>,
     /// The key that opened each session of the 2025-11-25 revision.
@@ -203,29 +222,62 @@ struct Asked {
     held: HeldRequest,
     /// When the handle stops naming the question: when the request lapses.
     until: Instant,
-    /// Whether a call has answered with the handle: a call sent again with it applies nothing.
-    spent: bool,
+    /// When a call's answer with the handle was written: a call sent again with it applies nothing.
+    spent: Option<Instant>,
 }
 
-/// A session of the 2025-11-25 revision: the key whose `initialize` opened it, and when a request last used it.
-struct Opened {
-    key: KeyId,
-    seen: Instant,
+/// The key that opened each session of the 2025-11-25 revision, by its `Mcp-Session-Id`.
+#[derive(Default)]
+struct SessionTable {
+    keys: HashMap<String, KeyId>,
+    /// Whether the table was full when a session last opened: the warning is logged once until a session is kept again.
+    warned: bool,
 }
 
-/// The sessions of the 2025-11-25 revision, by their `Mcp-Session-Id`.
-type Sessions = Arc<Mutex<HashMap<String, Opened>>>;
+impl SessionTable {
+    /// The key that opened `session`, if the table holds it.
+    fn opener(&self, session: &str) -> Option<KeyId> {
+        self.keys.get(session).copied()
+    }
 
-/// The most sessions whose opening key the engine keeps. Past it, a new session's answers are refused and its requests wait for the owner command.
+    /// Forgets every session that `live` says has ended.
+    fn forget(&mut self, live: impl Fn(&str) -> bool) {
+        self.keys.retain(|session, _| live(session));
+    }
+
+    /// Forgets the ended sessions, then keeps `session` as opened by `key`, unless the table is full. A full table keeps nothing and logs a warning once, with no key and no session.
+    fn open(&mut self, live: impl Fn(&str) -> bool, session: String, key: KeyId) -> bool {
+        self.forget(live);
+        if self.keys.len() >= SESSIONS_LIMIT {
+            if !self.warned {
+                tracing::warn!(
+                    count = SESSIONS_LIMIT,
+                    reason = "session_limit",
+                    "a session's key was not kept; its requests wait for the owner command"
+                );
+                self.warned = true;
+            }
+            return false;
+        }
+        self.warned = false;
+        self.keys.insert(session, key);
+        true
+    }
+}
+
+/// The sessions of the 2025-11-25 revision.
+type Sessions = Arc<Mutex<SessionTable>>;
+
+/// The most sessions whose opening key the engine keeps. Past it, a new session gets no question: its requests wait for the owner command.
 const SESSIONS_LIMIT: usize = 4096;
 
 /// The name of the question in `inputRequests` and of its answer in `inputResponses`.
 const QUESTION: &str = "owner_approval";
 
-/// The longest the engine waits for the client's dialog: a held request lapses after 7 days (ADR-0009 decision 4). Waiting is not bounded by the request time limit (ADR-0012 decision 3).
+/// The longest the engine waits for the client's dialog: a held request lapses after 7 days (ADR-0009 decision 4). Waiting is not bounded by the request time limit (ADR-0012 decision 3). A 2025-11-25 client must also answer the engine's pings while it waits.
 const DIALOG_WAIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// The most questions that wait for a client of the 2026-07-28 revision at once. Past it, a request is held and waits for the owner command.
+/// The most questions that wait for a client of the 2026-07-28 revision at once, and the most answered questions kept so a call sent again learns the state. Past the first, a request is held and waits for the owner command; past the second, the oldest answered question is forgotten.
 const ASKED_LIMIT: usize = 1024;
 
 #[tool_router]
@@ -441,7 +493,7 @@ impl Tools {
         Ok(envelope(result, agent.as_deref()))
     }
 
-    /// Asks a client of the 2025-11-25 revision with `elicitation/create` while its call waits, and applies the answer to `held` alone. The question is sent only when the key that made the request opened the session, since only that key may answer in it ([`session_keys`]). Cancel, an error, or no answer within [`DIALOG_WAIT`] leaves the request waiting for the owner command.
+    /// Asks a client of the 2025-11-25 revision with `elicitation/create` while its call waits, and applies the answer to `held` alone. The question is sent only when the key that made the request opened the session, since only that key may answer in it ([`session_keys`]). While it waits, the engine pings the client every [`Tools::beat`]: each ping keeps the session from ending idle, and a ping left unanswered for a beat ends the wait. Cancel, an error, an unanswered ping, or no answer within [`DIALOG_WAIT`] leaves the request waiting for the owner command.
     async fn ask_in_this_call(
         &self,
         parts: &axum::http::request::Parts,
@@ -460,11 +512,25 @@ impl Tools {
         let Some(question) = self.question(&caller, &held).await? else {
             return Ok(held);
         };
-        let asked = context
-            .peer
-            .create_elicitation_with_timeout(question, Some(DIALOG_WAIT))
-            .await;
-        if let Some(answer) = asked.ok().as_ref().and_then(dialog_answer) {
+        let mut asked = std::pin::pin!(
+            context
+                .peer
+                .create_elicitation_with_timeout(question, Some(DIALOG_WAIT))
+        );
+        // Each ping is sent from this task, so rmcp carries it on this call's stream.
+        let asked = loop {
+            tokio::select! {
+                asked = &mut asked => break asked.ok(),
+                () = tokio::time::sleep(self.beat) => {}
+            }
+            tokio::select! {
+                asked = &mut asked => break asked.ok(),
+                alive = ping(&context.peer, self.beat) => if !alive {
+                    break None;
+                },
+            }
+        };
+        if let Some(answer) = asked.as_ref().and_then(dialog_answer) {
             held.state = self.answer(caller, held.id, Some(answer)).await?;
         }
         Ok(held)
@@ -472,8 +538,7 @@ impl Tools {
 
     /// The key that opened the session `session`, if the engine knows it.
     fn opener(&self, session: &str) -> Option<KeyId> {
-        let sessions = self.sessions.lock().ok()?;
-        sessions.get(session).map(|opened| opened.key)
+        self.sessions.lock().ok()?.opener(session)
     }
 
     /// Asks a client of the 2026-07-28 revision with an input-required result. The engine keeps the question under a random handle; the client gets the handle as `requestState` and sends it back with the answer in a new call. When the question cannot be kept, the request is held and waits for the owner command.
@@ -502,13 +567,23 @@ impl Tools {
                 return Ok(envelope(Err::<(), _>(poisoned()), agent.as_deref()).into());
             };
             asked.retain(|_, question| question.until > now);
-            let room = asked.len() < ASKED_LIMIT;
+            let answered: Vec<_> = asked
+                .iter()
+                .filter_map(|(handle, question)| question.spent.map(|at| (at, handle.clone())))
+                .collect();
+            let waiting = asked.len() - answered.len();
+            if answered.len() >= ASKED_LIMIT
+                && let Some((_, oldest)) = answered.into_iter().min()
+            {
+                asked.remove(&oldest);
+            }
+            let room = waiting < ASKED_LIMIT;
             if room {
                 let question = Asked {
                     key,
                     held: held.clone(),
                     until: now + DIALOG_WAIT,
-                    spent: false,
+                    spent: None,
                 };
                 asked.insert(handle.clone(), question);
             }
@@ -524,7 +599,7 @@ impl Tools {
         Ok(InputRequiredResult::new(Some(requests), Some(handle)).into())
     }
 
-    /// The new call of a client of the 2026-07-28 revision that carries the `handle` of a question. The handle must be one the engine gave the same key, still within its time, and the call must ask for the same change; otherwise it is refused with `invalid_request`, nothing is answered, and the handle stays as it was. The first such call spends the handle and applies its answer; a call sent again with it, as a client does after a broken stream (ADR-0012), applies nothing and gives the request's state. The answer applies to the request the engine kept under the handle, never to one the call names.
+    /// The new call of a client of the 2026-07-28 revision that carries the `handle` of a question. The handle must be one the engine gave the same key, still within its time, and the call must ask for the same change; otherwise it is refused with `invalid_request`, nothing is answered, and the handle stays as it was. The first such call whose answer is written spends the handle; a call sent again with it, as a client does after a broken stream (ADR-0012), applies nothing and gives the request's state. When the write fails, the handle is not spent, so the answer sent again is applied; the storage applies a request at most once. The answer applies to the request the engine kept under the handle, never to one the call names.
     async fn answered(
         &self,
         caller: Caller,
@@ -546,15 +621,19 @@ impl Tools {
             if request.preview || request.requested_change()? != question.held.change {
                 return Err(OpError::InvalidRequest);
             }
-            let first = !question.spent;
-            question.spent = true;
-            (question.held.clone(), first)
+            (question.held.clone(), question.spent.is_none())
         };
         let answer = responses
             .as_ref()
             .and_then(response_answer)
             .filter(|_| first);
         held.state = self.answer(caller, held.id, answer).await?;
+        if first
+            && let Ok(mut asked) = self.asked.lock()
+            && let Some(question) = asked.get_mut(handle)
+        {
+            question.spent.get_or_insert_with(Instant::now);
+        }
         Ok(held)
     }
 
@@ -653,6 +732,18 @@ fn response_answer(responses: &rmcp::model::InputResponses) -> Option<DialogAnsw
                 .and_then(dialog_answer)
         }
         _ => None,
+    }
+}
+
+/// Pings `peer` and gives whether it answered within `wait`.
+async fn ping(peer: &Peer<RoleServer>, wait: Duration) -> bool {
+    let request = ServerRequest::PingRequest(PingRequest::default());
+    match peer
+        .send_request_with_option(request, PeerRequestOptions::with_timeout(wait))
+        .await
+    {
+        Ok(handle) => handle.await_response().await.is_ok(),
+        Err(_) => false,
     }
 }
 
