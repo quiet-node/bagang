@@ -316,10 +316,12 @@ fn answer(
         .write(batch, Mode::Save, move |journal| {
             if approve {
                 journal
-                    .approve_category_request(id)
+                    .approve_category_request(id, AnsweredBy::OwnerCommand)
                     .map(|approval| Some(approval.category))
             } else {
-                journal.decline_category_request(id).map(|()| None)
+                journal
+                    .decline_category_request(id, AnsweredBy::OwnerCommand)
+                    .map(|()| None)
             }
         })
         .blocking_recv()
@@ -339,7 +341,7 @@ fn approve(
     };
     database
         .write(batch, Mode::Save, move |journal| {
-            journal.approve_category_request(id)
+            journal.approve_category_request(id, AnsweredBy::OwnerCommand)
         })
         .blocking_recv()
         .unwrap()
