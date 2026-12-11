@@ -7,6 +7,8 @@
 - **Amended:** 2026-12-08, an undo that would restore a category merged away since is refused with `category_merged` (readiness audit, finding U1)
 - **Amended:** 2026-12-09, the filters, order, and base set of find transactions, and what accounts and sync status shows (issue #36, which closes the open item)
 - **Amended:** 2026-12-11, the time filter of history (issue #35)
+- **Amended:** 2026-12-11, an owner command that writes a batch answers with it; the owner's undo of an approved category change and the code `undo_would_count_twice` (issues #18 and #35)
+- **Amended:** 2026-12-11, each history entry names the batch that undid its batch in `undone_by`; the code `old_name_taken` (review of #158)
 
 ## Context
 
@@ -75,7 +77,7 @@ This record lists every operation once and sets the rules that hold for all of t
 17. **Agent undo accepts only a batch made by an agent change operation:** classify, correct, or an earlier agent undo.
 18. **Undo names one batch by its identifier.** It never means "the last batch".
 19. **A batch made by a provider sync is never undone, by anyone.** Bank facts stay frozen.
-20. **A batch made on the owner channel, or the batch that applies an approved category change, is undone only by an owner command,** and only where the record for that command says it can. An approved category change is an owner batch whichever path approved it, the client's dialog or an owner command, because the approval is the owner's act ([ADR-0009](0009-owner-approval-for-category-changes.md) decision 5). Key creation, key removal, restore, and connecting, repairing, or removing a connection cannot be undone. A key created by mistake is removed by the owner.
+20. **A batch made on the owner channel, or the batch that applies an approved category change, is undone only by an owner command,** and only where the record for that command says it can. An approved category change is an owner batch whichever path approved it, the client's dialog or an owner command, because the approval is the owner's act ([ADR-0009](0009-owner-approval-for-category-changes.md) decision 5). Key creation, key removal, restore, and connecting, repairing, or removing a connection cannot be undone. A key created by mistake is removed by the owner. The owner undo command undoes an excluded import, a closed account, a duplicate mark, and an approved rename, merge, or change of kind; an approved creation is not undone, and a category created by mistake is merged into another. Each owner command that writes a batch the owner undo command accepts answers with that batch's identifier in `data`, so the owner names it without reading history. An owner undo that would count a purchase twice is refused with `undo_would_count_twice`, and nothing changes ([ADR-0006](0006-duplicate-removal.md) decisions 9 and 13). The owner's undo of a rename whose old name another category took since is refused with `old_name_taken` ([ADR-0009](0009-owner-approval-for-category-changes.md) decision 5).
 21. **An undo that would change the category list is a category change.** An agent key cannot perform it.
 22. **Undoing a batch that created a rule returns to the work queue every transaction whose current category was set by that rule.** Its cost follows the number of those transactions, not the size of the batch. An undo that restores the category of a rule, after a correction or a merge, gives every transaction whose current category was set by that rule the restored category, in the undo batch, including one the rule classified after the batch. A transaction whose category was changed directly since is left as it is. An undo that would restore a category merged into another since is refused with `category_merged`, naming the batch of that merge ([ADR-0003](0003-change-journal-and-undo.md) decision 5).
 
@@ -102,6 +104,8 @@ This record lists every operation once and sets the rules that hold for all of t
 ### History
 
 28. **History filters by time with `from` and `to`, `from` included and `to` excluded.** Each is an instant in UTC, written in the exact form an entry's `at` takes: YYYY-MM-DDTHH:MM:SSZ, with a dot and 1 to 3 digits of a second when it has a fraction, such as `2026-03-01T00:00:00.5Z`. An entry is listed when its batch was made at or after `from` and before `to`. Either may be given alone, and both combine with `agent`. A value that is not of this form, such as one with another offset or with more than 3 decimal places of a second, is refused with `invalid_request`, and the error and the log never repeat it. A range whose `to` is not after its `from`, equal or reversed, lists nothing, with a total of 0. Find transactions and the overview take posted dates, both included; history takes instants, where a range that includes `from` and excludes `to` lets two adjacent windows meet without sharing an entry.
+
+29. **Each history entry names the batch that undid its batch.** An entry carries `undone_by`, the identifier of the batch that undid the entry's batch, or null when none did, so a batch that was applied and then undone, such as an approved category change the owner undid, reads as both ([ADR-0003](0003-change-journal-and-undo.md) decision 5).
 
 ## Alternatives considered
 

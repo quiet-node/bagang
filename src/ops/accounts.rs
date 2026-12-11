@@ -3,7 +3,7 @@
 use super::categories::clean;
 use super::{Caller, OpError, PAGE, gone, owner_only};
 use crate::storage::{
-    Account, AccountId, Actor, Database, Mode, NewBatch, Operation, StorageError,
+    Account, AccountId, Actor, BatchId, Database, Mode, NewBatch, Operation, StorageError,
 };
 
 /// The request of `list_accounts`. Without a cursor the list starts at the first account.
@@ -36,10 +36,11 @@ pub(crate) struct CloseAccountRequest {
     pub(crate) id: AccountId,
 }
 
-/// The answer of `close_account`: false when the account was already closed, and nothing changed.
+/// The answer of `close_account`: false when the account was already closed, and nothing changed; and the owner batch that closed it, which the owner undo command names, or none when nothing changed.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ClosedAccount {
     pub(crate) closed: bool,
+    pub(crate) batch: Option<BatchId>,
 }
 
 /// Lists the accounts, closed ones included, 50 at a time. An owner command (ADR-0025 decision 3).
@@ -112,13 +113,13 @@ pub(crate) async fn close_account(
         operation: Operation::CloseAccount,
         now,
     };
-    let (_, closed) = database
+    let (batch, closed) = database
         .write(batch, Mode::Save, move |journal| {
             journal.close_account(request.id)
         })
         .await
         .map_err(gone)??;
-    Ok(ClosedAccount { closed })
+    Ok(ClosedAccount { closed, batch })
 }
 
 #[cfg(test)]

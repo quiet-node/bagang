@@ -48,7 +48,7 @@ impl Journal<'_> {
     }
 
     /// The transaction `transaction` is marked as a duplicate of, if any, and whether it is pending.
-    fn marking(
+    pub(super) fn marking(
         &self,
         transaction: TransactionId,
     ) -> Result<(Option<TransactionId>, bool), StorageError> {

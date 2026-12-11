@@ -3,7 +3,7 @@
 use super::{Caller, OpError, UnreadableRow, gone, owner_only};
 use crate::import::{csv, ofx};
 use crate::storage::{
-    AccountId, Actor, Database, Format, ImportId, ImportedRow, Mode, NewBatch, Operation,
+    AccountId, Actor, BatchId, Database, Format, ImportId, ImportedRow, Mode, NewBatch, Operation,
 };
 use std::path::{Path, PathBuf};
 
@@ -31,10 +31,11 @@ pub(crate) struct ExcludeImportRequest {
     pub(crate) import: ImportId,
 }
 
-/// The answer of `exclude_import`: false when the import was already excluded, and nothing changed.
+/// The answer of `exclude_import`: false when the import was already excluded, and nothing changed; and the owner batch that excluded it, which the owner undo command names, or none when nothing changed.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ExcludedImport {
     pub(crate) excluded: bool,
+    pub(crate) batch: Option<BatchId>,
 }
 
 /// The report of an import: the import, which is its own source, how many transactions were added, how many were linked to transactions already held (ADR-0006 decision 8), and how many were skipped because they were not in US dollars (ADR-0024 decision 9).
@@ -134,13 +135,13 @@ pub(crate) async fn exclude_import(
         operation: Operation::ExcludeImport,
         now,
     };
-    let (_, excluded) = database
+    let (batch, excluded) = database
         .write(batch, Mode::Save, move |journal| {
             journal.exclude_import(request.import)
         })
         .await
         .map_err(gone)??;
-    Ok(ExcludedImport { excluded })
+    Ok(ExcludedImport { excluded, batch })
 }
 
 /// Reads the whole file on a blocking thread.
