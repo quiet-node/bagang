@@ -627,6 +627,103 @@ async fn a_dialog_answer_after_the_client_stopped_answering_leaves_the_request_w
     );
 }
 
+/// Every JSON-RPC message on `stream`, with what was read of it before in `pending`, until the stream ends or `wait` passes.
+async fn every_message(
+    mut stream: reqwest::Response,
+    mut pending: String,
+    wait: Duration,
+) -> Vec<serde_json::Value> {
+    let mut messages = Vec::new();
+    let _ = tokio::time::timeout(wait, async {
+        loop {
+            while let Some(end) = pending.find('\n') {
+                let line: String = pending.drain(..=end).collect();
+                if let Some(data) = line.trim_end().strip_prefix("data:")
+                    && let Ok(message) = serde_json::from_str::<serde_json::Value>(data.trim())
+                {
+                    messages.push(message);
+                }
+            }
+            match stream.chunk().await {
+                Ok(Some(chunk)) => pending.push_str(std::str::from_utf8(&chunk).unwrap()),
+                Ok(None) | Err(_) => break,
+            }
+        }
+    })
+    .await;
+    messages
+}
+
+/// How many of `messages` are `notifications/cancelled` for the engine's request `id`.
+fn cancels_of(messages: &[serde_json::Value], id: &serde_json::Value) -> usize {
+    messages
+        .iter()
+        .filter(|message| {
+            message["method"] == "notifications/cancelled" && message["params"]["requestId"] == *id
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn a_cancelled_2025_11_25_call_cancels_the_question_with_the_client() {
+    let (_dir, _path, database, caller) = with_full_key().await;
+    let keep_alive = Duration::from_secs(1);
+    let app = router_with(
+        std::sync::Arc::clone(&database),
+        Duration::from_secs(5),
+        keep_alive,
+    )
+    .layer(axum::Extension(caller));
+    let mut session = Session::start(app).await;
+    let question = session.next(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    let standalone = session.standalone().await;
+    session.cancel().await;
+    // rmcp ends the call's stream on the cancel, so the engine's cancel of its question comes on the standalone stream.
+    let messages = every_message(standalone, String::new(), keep_alive * 30).await;
+    assert_eq!(cancels_of(&messages, &question["id"]), 1, "{messages:?}");
+    assert_eq!(
+        only_state(&database).await,
+        crate::storage::RequestState::Waiting
+    );
+}
+
+#[tokio::test]
+async fn an_unanswered_ping_cancels_the_question_with_the_client() {
+    let (_dir, _path, database, caller) = with_full_key().await;
+    let keep_alive = Duration::from_secs(1);
+    let app = router_with(
+        std::sync::Arc::clone(&database),
+        Duration::from_secs(5),
+        keep_alive,
+    )
+    .layer(axum::Extension(caller));
+    let mut session = Session::start(app).await;
+    let question = session.next(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    let standalone = session.standalone().await;
+    // The client answers no ping. rmcp also cancels the ping it gave up on, so only a cancel naming the question counts.
+    let pending = std::mem::take(&mut session.pending);
+    let on_the_call = every_message(session.call, pending, keep_alive * 30).await;
+    let result = on_the_call
+        .iter()
+        .find(|message| message["id"] == 1 && message.get("result").is_some())
+        .unwrap_or_else(|| panic!("no result in {on_the_call:?}"));
+    let envelope: serde_json::Value =
+        serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["data"]["state"], "waiting", "{envelope}");
+    let on_the_standalone = every_message(standalone, String::new(), keep_alive * 30).await;
+    assert_eq!(
+        cancels_of(&on_the_call, &question["id"]) + cancels_of(&on_the_standalone, &question["id"]),
+        1,
+        "{on_the_call:?} {on_the_standalone:?}"
+    );
+    assert_eq!(
+        only_state(&database).await,
+        crate::storage::RequestState::Waiting
+    );
+}
+
 /// The answer of a new call: `inputResponses` with `response` to the question.
 fn responses(response: serde_json::Value) -> Option<rmcp::model::InputResponses> {
     Some(std::collections::BTreeMap::from([(
