@@ -144,6 +144,17 @@ fn every_error() -> Vec<OpError> {
         OpError::CategoryDiffers {
             current: Some(CategoryId(2)),
         },
+        OpError::CategoryKindsDiffer {
+            category: CategoryId(1),
+            into: CategoryId(17),
+        },
+        OpError::CategoryKindUnchanged {
+            category: CategoryId(17),
+        },
+        OpError::CategoryChanged {
+            category: CategoryId(1),
+            batch: BatchId(4),
+        },
     ];
     for error in &all {
         match error {
@@ -204,6 +215,9 @@ fn every_error() -> Vec<OpError> {
             | OpError::BatchNotUndoable { .. }
             | OpError::AlreadyUndone { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
+            OpError::CategoryKindsDiffer { .. }
+            | OpError::CategoryKindUnchanged { .. }
+            | OpError::CategoryChanged { .. } => {}
         }
     }
     all
@@ -227,7 +241,10 @@ fn codes_are_stable() {
             "backups_unreachable",
             "batch_not_found",
             "batch_not_undoable",
+            "category_changed",
             "category_differs",
+            "category_kind_unchanged",
+            "category_kinds_differ",
             "category_name_invalid",
             "category_name_taken",
             "category_not_found",
@@ -862,8 +879,10 @@ async fn run(
         "edit_categories" => {
             let request = EditCategoriesRequest {
                 change: Change::Create,
-                name: format!("Made by {}", caller_name(&caller)),
-                kind: CategoryKind::Spending,
+                category: None,
+                into: None,
+                name: Some(format!("Made by {}", caller_name(&caller))),
+                kind: Some(CategoryKind::Spending),
                 preview: false,
             };
             edit_categories(database, caller, request, now)
@@ -1179,8 +1198,10 @@ async fn run(
             });
             let request = EditCategoriesRequest {
                 change: Change::Create,
-                name: format!("{} {}", &name[..7], caller_name(&caller)),
-                kind: CategoryKind::Spending,
+                category: None,
+                into: None,
+                name: Some(format!("{} {}", &name[..7], caller_name(&caller))),
+                kind: Some(CategoryKind::Spending),
                 preview: false,
             };
             let held = edit_categories(database, full, request, now).await.unwrap();

@@ -35,8 +35,10 @@ fn database() -> (tempfile::TempDir, Database) {
 async fn request(database: &Database, caller: &Caller, name: String) {
     let request = EditCategoriesRequest {
         change: Change::Create,
-        name,
-        kind: CategoryKind::Spending,
+        category: None,
+        into: None,
+        name: Some(name),
+        kind: Some(CategoryKind::Spending),
         preview: false,
     };
     edit_categories(database, caller.clone(), request, now())

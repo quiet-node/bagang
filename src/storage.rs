@@ -30,9 +30,9 @@ pub(crate) use accounts::{Account, AccountId};
 pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
 pub(crate) use categories::{Category, CategoryId};
 #[cfg(test)]
-pub(crate) use category_requests::AnsweredBy;
+pub(crate) use category_requests::{AnsweredBy, Approval};
 pub(crate) use category_requests::{
-    CategoryChange, CategoryKind, CategoryRequest, CategoryRequestId, RequestState,
+    CategoryChange, CategoryKind, CategoryRequest, CategoryRequestId, Merged, RequestState,
 };
 pub(crate) use find::{Filter, FoundTransaction, TransactionState};
 pub(crate) use history::{Entry, EntryId};
@@ -98,6 +98,21 @@ pub(crate) enum StorageError {
     /// The category request is answered or lapsed, so it is no longer waiting (ADR-0009 decision 4).
     #[error("the category request is no longer waiting")]
     CategoryRequestNotWaiting(CategoryRequestId, RequestState),
+    /// A merge names two categories of different kinds (ADR-0009 decision 7).
+    #[error("the categories of a merge are of different kinds")]
+    CategoryKindsDiffer {
+        category: CategoryId,
+        into: CategoryId,
+    },
+    /// A change of kind names the kind the category has.
+    #[error("the category already has this kind")]
+    CategoryKindUnchanged(CategoryId),
+    /// The batch `batch` changed `category` after the request was made, so the request is not applied (ADR-0003 decision 5).
+    #[error("a category the request names changed after it was made")]
+    CategoryChanged {
+        category: CategoryId,
+        batch: BatchId,
+    },
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,

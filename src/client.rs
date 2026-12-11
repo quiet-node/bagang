@@ -612,31 +612,70 @@ impl Drop for NoEcho {
     }
 }
 
-/// Runs `bagang category create`, the agent operation `edit_categories`, and `bagang category list` and `bagang category explain`, the agent operation `categories_and_rules`, as [`agent_operation`] does.
+/// The kind a command names, as a request names it.
+fn kind_of(kind: app::CategoryKind) -> CategoryKind {
+    match kind {
+        app::CategoryKind::Spending => CategoryKind::Spending,
+        app::CategoryKind::Income => CategoryKind::Income,
+        app::CategoryKind::Transfer => CategoryKind::Transfer,
+    }
+}
+
+/// Runs `bagang category create`, `rename`, `merge`, and `change-kind`, the agent operation `edit_categories`, and `bagang category list` and `bagang category explain`, the agent operation `categories_and_rules`, as [`agent_operation`] does.
 pub(crate) async fn category(
     settings: &Settings,
     key: Option<&Secret>,
     command: CategoryCommand,
 ) -> anyhow::Result<ExitCode> {
-    match command {
+    let request = match command {
         CategoryCommand::Create {
             name,
             kind,
             preview,
-        } => {
-            let kind = match kind {
-                app::CategoryKind::Spending => CategoryKind::Spending,
-                app::CategoryKind::Income => CategoryKind::Income,
-                app::CategoryKind::Transfer => CategoryKind::Transfer,
-            };
-            let request = EditCategoriesRequest {
-                change: Change::Create,
-                name,
-                kind,
-                preview,
-            };
-            agent_operation(settings, key, "edit_categories", &request).await
-        }
+        } => EditCategoriesRequest {
+            change: Change::Create,
+            category: None,
+            into: None,
+            name: Some(name),
+            kind: Some(kind_of(kind)),
+            preview,
+        },
+        CategoryCommand::Rename {
+            category,
+            name,
+            preview,
+        } => EditCategoriesRequest {
+            change: Change::Rename,
+            category: Some(CategoryId(category)),
+            into: None,
+            name: Some(name),
+            kind: None,
+            preview,
+        },
+        CategoryCommand::Merge {
+            category,
+            into,
+            preview,
+        } => EditCategoriesRequest {
+            change: Change::Merge,
+            category: Some(CategoryId(category)),
+            into: Some(CategoryId(into)),
+            name: None,
+            kind: None,
+            preview,
+        },
+        CategoryCommand::ChangeKind {
+            category,
+            kind,
+            preview,
+        } => EditCategoriesRequest {
+            change: Change::Kind,
+            category: Some(CategoryId(category)),
+            into: None,
+            name: None,
+            kind: Some(kind_of(kind)),
+            preview,
+        },
         CategoryCommand::List {
             cursor,
             rules_cursor,
@@ -648,16 +687,17 @@ pub(crate) async fn category(
                 requests_cursor: requests_cursor.map(CategoryRequestId),
                 explain: None,
             };
-            agent_operation(settings, key, "categories_and_rules", &request).await
+            return agent_operation(settings, key, "categories_and_rules", &request).await;
         }
         CategoryCommand::Explain { transaction } => {
             let request = CategoriesRequest {
                 explain: Some(TransactionId(transaction)),
                 ..CategoriesRequest::default()
             };
-            agent_operation(settings, key, "categories_and_rules", &request).await
+            return agent_operation(settings, key, "categories_and_rules", &request).await;
         }
-    }
+    };
+    agent_operation(settings, key, "edit_categories", &request).await
 }
 
 /// Runs `bagang queue`, the agent operation `work_queue`, as [`agent_operation`] does.

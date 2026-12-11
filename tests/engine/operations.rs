@@ -854,3 +854,111 @@ fn the_owner_lists_and_answers_requests_by_command_and_the_agent_reads_their_sta
     assert_eq!(made["batch"], approved["data"]["batch"]);
     assert_eq!(made["new"]["name"], "Zebracafe");
 }
+
+#[test]
+fn an_agent_asks_to_rename_merge_and_change_a_kind_and_only_the_owner_s_command_applies_them() {
+    let e = engine();
+    let held = |args: &[&str]| {
+        let output = agent(&e.folders, &e.full, args);
+        assert!(output.status.success(), "{output:?}");
+        let held = printed(&output);
+        assert_eq!(held["data"]["state"], "waiting", "{held}");
+        held["data"]["id"].to_string()
+    };
+    let renamed = held(&["category", "rename", "1", "Food"]);
+    let merged = held(&["category", "merge", "2", "--into", "1"]);
+    let kind = held(&["category", "change-kind", "16", "--kind", "transfer"]);
+    let previewed = agent(
+        &e.folders,
+        &e.full,
+        &["category", "rename", "3", "Home", "--preview"],
+    );
+    assert!(previewed.status.success(), "{previewed:?}");
+    assert_eq!(printed(&previewed)["data"]["batch"], Value::Null);
+    refused(
+        &agent(
+            &e.folders,
+            &e.full,
+            &["category", "merge", "1", "--into", "17"],
+        ),
+        "category_kinds_differ",
+    );
+    refused(
+        &agent(
+            &e.folders,
+            &e.full,
+            &["category", "rename", "1", "PAYCHECK"],
+        ),
+        "category_name_taken",
+    );
+    refused(
+        &agent(&e.folders, &e.full, &["category", "rename", "1", "Food"]),
+        "category_request_waiting",
+    );
+    refused(
+        &agent(
+            &e.folders,
+            &e.sorter,
+            &["category", "merge", "2", "--into", "1"],
+        ),
+        "not_allowed",
+    );
+
+    let unchanged = agent(&e.folders, &e.full, &["category", "list"]);
+    let unchanged = printed(&unchanged);
+    assert_eq!(unchanged["data"]["categories"][0]["name"], "Groceries");
+
+    for id in [&renamed, &merged, &kind] {
+        let approved = e.folders.run(&["request", "approve", id]);
+        assert!(approved.status.success(), "{approved:?}");
+    }
+    let read = agent(&e.folders, &e.full, &["category", "list"]);
+    assert!(read.status.success(), "{read:?}");
+    let read = printed(&read);
+    let categories = read["data"]["categories"].as_array().unwrap();
+    assert_eq!(categories[0]["name"], "Food");
+    assert!(
+        !categories.iter().any(|category| category["id"] == 2),
+        "{read}"
+    );
+    let taxes = categories
+        .iter()
+        .find(|category| category["id"] == 16)
+        .unwrap();
+    assert_eq!(taxes["kind"], "transfer");
+    let states: Vec<&str> = read["data"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|request| request["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["approved", "approved", "approved"]);
+
+    let history = agent(&e.folders, &e.read_only, &["history"]);
+    let history = printed(&history);
+    let entries = history["data"]["entries"].as_array().unwrap();
+    let on = |category: i64, field: &str| {
+        entries
+            .iter()
+            .find(|entry| entry["record"]["category"] == category && entry["field"] == field)
+            .unwrap()
+            .clone()
+    };
+    for (entry, old, new) in [
+        (on(1, "name"), Value::from("Groceries"), Value::from("Food")),
+        (
+            on(2, "merged_into_category_id"),
+            Value::Null,
+            Value::from(1),
+        ),
+        (
+            on(16, "kind"),
+            Value::from("spending"),
+            Value::from("transfer"),
+        ),
+    ] {
+        assert_eq!(entry["actor"], "owner", "{entry}");
+        assert_eq!(entry["operation"], "approve_category_request", "{entry}");
+        assert_eq!((&entry["old"], &entry["new"]), (&old, &new), "{entry}");
+    }
+}
