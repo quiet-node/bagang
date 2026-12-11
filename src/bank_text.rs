@@ -106,7 +106,7 @@ impl fmt::Debug for RuleText {
     }
 }
 
-/// The form in which merchant text is matched and compared (ADR-0004 decisions 1 and 3): cleaned, each run of spaces made one space, and upper and lower case folded beyond ASCII. Lower case, then upper case, then lower case: the upper case folds a letter such as ß with its upper-case spelling SS, and the first lower case sends a capital ẞ to ß first, so a second pass changes nothing.
+/// The form in which merchant text is matched and compared (ADR-0004 decisions 1 and 3): cleaned, each run of spaces made one space, and upper and lower case folded beyond ASCII by `fold_case`.
 fn matching_form(text: &str) -> String {
     let mut spaced = String::with_capacity(text.len());
     let mut after_space = false;
@@ -122,8 +122,12 @@ fn matching_form(text: &str) -> String {
         }
     }
     // Each character on its own: a whole-string lower case writes a final sigma at the end of a word, so a rule that ends in Σ would not match the same letters inside a longer word.
-    spaced
-        .chars()
+    fold_case(&spaced)
+}
+
+/// `text` with upper and lower case folded beyond ASCII, each character on its own, so a sigma folds to σ wherever it stands. Lower case, then upper case, then lower case: the upper case folds a letter such as ß with its upper-case spelling SS, and the first lower case sends a capital ẞ to ß first, so a second fold changes nothing.
+pub(crate) fn fold_case(text: &str) -> String {
+    text.chars()
         .flat_map(char::to_lowercase)
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
@@ -171,15 +175,6 @@ impl fmt::Debug for BankText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[bank text]")
     }
-}
-
-/// `text` with upper and lower case folded beyond ASCII, each character on its own, so a sigma folds to σ wherever it stands. Lower case, then upper case, then lower case: the upper case folds a letter such as ß with its upper-case spelling SS, and the first lower case sends a capital ẞ to ß first, so a second fold changes nothing.
-pub(crate) fn fold_case(text: &str) -> String {
-    text.chars()
-        .flat_map(char::to_lowercase)
-        .flat_map(char::to_uppercase)
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 #[cfg(test)]
