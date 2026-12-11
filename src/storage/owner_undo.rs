@@ -184,7 +184,7 @@ impl Journal<'_> {
                         |row| row.get(0),
                     )?;
                     if taken {
-                        return Err(StorageError::CategoryNameTaken);
+                        return Err(StorageError::OldNameTaken(category));
                     }
                     self.tx.execute(
                         "UPDATE categories SET name = ?1, folded_name = ?2 WHERE id = ?3",

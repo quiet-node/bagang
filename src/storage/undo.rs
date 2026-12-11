@@ -406,7 +406,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Gives `transaction` the category `old` when it still holds `new`, and otherwise leaves it and reports it. A transaction whose old category was set by a rule that holds another category since is left and reported too. A category no longer offered, or a rule out of force, refuses the undo of `target`.
+    /// Gives `transaction` the category `old` when it still holds `new`, and otherwise leaves it and reports it. A transaction whose old category was set by a rule that holds another category since is left and reported too. An old value set by a batch whose undo stands is first replaced by what that batch replaced, as [`Journal::standing`] says. A category no longer offered, or a rule out of force, refuses the undo of `target`.
     ///
     /// A transaction the category carried over to from `carried_from` gets the category the undo restores there, journaled as carried from it, so that undoing the batch or rule that set that category reaches it too (ADR-0003 decision 5, ADR-0023 decision 28).
     fn restore(
@@ -422,6 +422,7 @@ impl Journal<'_> {
             undone.left.push(Record::Transaction(transaction));
             return Ok(());
         }
+        let old = self.standing(transaction, old)?;
         if let Some((category, setter)) = old {
             self.restorable(category)?;
             if let Setter::Rule(rule) = setter {
@@ -440,6 +441,50 @@ impl Journal<'_> {
         }
         self.put_category(transaction, new, old, carried_from)?;
         one_more(&mut undone.restored)
+    }
+
+    /// The value `old` of `transaction`, with each setter batch whose undo stands replaced by what that batch's own entry on the transaction replaced, as its undo gave back or would have: an undo never gives back a category from a batch whose undo stands (ADR-0003 decision 5). A batch with no entry on the transaction, which reached it by a carry, gives back no category.
+    fn standing(
+        &self,
+        transaction: TransactionId,
+        mut old: Category,
+    ) -> Result<Category, StorageError> {
+        let mut seen = BTreeSet::new();
+        while let Some((_, Setter::Batch(batch))) = old {
+            if !seen.insert(batch) || !self.undo_stands(batch)? {
+                break;
+            }
+            let replaced: Option<Option<String>> = self
+                .tx
+                .query_row(
+                    "SELECT old_value FROM journal_entries
+                     WHERE batch_id = ?1 AND transaction_id = ?2 AND field = 'category'
+                     ORDER BY id LIMIT 1",
+                    params![batch.0, transaction.0],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            old = match replaced {
+                Some(text) => parse_category(text.as_deref())?,
+                None => None,
+            };
+        }
+        Ok(old)
+    }
+
+    /// Whether the undo of `batch` stands: the batch was undone, and the undos that followed undid that undo an even number of times.
+    fn undo_stands(&self, batch: BatchId) -> Result<bool, StorageError> {
+        let mut stands = false;
+        let mut next = batch;
+        while let Some(by) = self.tx.query_row(
+            "SELECT undone_by_batch_id FROM batches WHERE id = ?1",
+            params![next.0],
+            |row| row.get::<_, Option<i64>>(0),
+        )? {
+            stands = !stands;
+            next = BatchId(by);
+        }
+        Ok(stands)
     }
 
     /// Every category carried over after `target` by a batch not undone since, read in one pass over the journal: for each transaction a category carried from, each transaction it carried to with the value carried, in the order written. A carry before `target` cannot hold the value `target` left, so an earlier carry of the same value is never followed, nor one an undo reversed.
