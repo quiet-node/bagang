@@ -479,6 +479,13 @@ pub(crate) enum OpError {
     /// The owner's undo of a rename would give the category back a name that another category took since; names stay unique (ADR-0009 decision 6).
     #[error("another category took the name the undo would give back to category {} since", category.0)]
     OldNameTaken { category: CategoryId },
+    /// A change of kind, its approval, or the owner's undo of an approved one names a category that another category is merged into by the batch `merge`; the owner undoes that merge first (ADR-0009 decisions 5 and 7).
+    #[error("batch {} merged category {} into category {}, and a category's kind does not change while another category is merged into it", merge.0, merged.0, category.0)]
+    CategoryHoldsMerge {
+        category: CategoryId,
+        merged: CategoryId,
+        merge: BatchId,
+    },
 }
 
 /// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
@@ -581,6 +588,7 @@ impl OpError {
             Self::CategoryChanged { .. } => "category_changed",
             Self::CategoryMerged { .. } => "category_merged",
             Self::OldNameTaken { .. } => "old_name_taken",
+            Self::CategoryHoldsMerge { .. } => "category_holds_merge",
         }
     }
 
@@ -759,6 +767,9 @@ impl OpError {
             Self::OldNameTaken { .. } => {
                 "nothing changed; rename the category that holds the name now, on an approved request, then undo again"
             }
+            Self::CategoryHoldsMerge { .. } => {
+                "nothing changed; the owner undoes the merge first, with bagang undo <merge batch> --owner, and then this can be sent again"
+            }
         }
     }
 }
@@ -786,6 +797,15 @@ impl From<StorageError> for OpError {
                 Self::CategoryChanged { category, batch }
             }
             StorageError::OldNameTaken(category) => Self::OldNameTaken { category },
+            StorageError::CategoryHoldsMerge {
+                category,
+                merged,
+                batch,
+            } => Self::CategoryHoldsMerge {
+                category,
+                merged,
+                merge: batch,
+            },
             StorageError::CategoryMerged { category, batch } => Self::CategoryMerged {
                 category,
                 merge: batch,

@@ -1254,6 +1254,44 @@ async fn a_transaction_whose_rule_has_another_category_since_is_left_and_reporte
     assert_eq!(e.categories(), categories);
 }
 
+/// ADR-0003 decision 5: a transaction whose old category was set by a rule that a merge re-pointed since is left and reported, as for any rule with another category since. The undo never gives it the merged category, so it is not refused with `category_merged`.
+#[tokio::test]
+async fn a_transaction_whose_rule_a_merge_re_pointed_since_is_left_and_reported_and_the_undo_is_not_refused()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let first = e.add("COFFEE SHOP 1");
+    let second = e.add("COFFEE SHOP 2");
+    e.classify(&full, vec![merchant(first, coffee, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e.correct_transaction(&full, second, coffee, DINING).await;
+    e.merged(&full, coffee, GROCERIES).await;
+    let categories = e.categories();
+    let batches = testing::batches(&e.path).len();
+
+    for preview in [true, false] {
+        let undone = e.undo(&full, corrected, preview).await.unwrap();
+        assert_eq!(
+            undone.batch, None,
+            "nothing was restored, so nothing is saved"
+        );
+        assert_eq!(undone.restored, 0);
+        assert_eq!(undone.left, vec![Record::Transaction(second)]);
+    }
+    assert_eq!(e.rules(), vec![(GROCERIES.0, true)]);
+    assert_eq!(
+        categories,
+        vec![
+            (Some(GROCERIES.0), None, Some(rule)),
+            (Some(DINING.0), Some(corrected), None),
+        ]
+    );
+    assert_eq!(e.categories(), categories);
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
 #[tokio::test]
 async fn the_undo_of_an_undo_of_a_rule_correction_applies_the_correction_again() {
     let e = engine();

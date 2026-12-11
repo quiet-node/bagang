@@ -953,6 +953,69 @@ fn a_change_of_kind_to_the_kind_the_category_has_is_refused() {
     assert!(testing::category_requests(&path).is_empty());
 }
 
+/// ADR-0009 decision 7: a change of kind of a category that another category is merged into is refused before it reaches the owner, naming the batch of that merge, because the transactions the merge moved would change kind with it.
+#[test]
+fn a_change_of_kind_of_a_category_another_is_merged_into_is_refused_naming_the_merge_and_nothing_is_written()
+ {
+    let (_dir, path, database, key) = database();
+    let (_, id) = ask(&database, key, merge(HOUSING, GROCERIES), Mode::Save, NOW).unwrap();
+    let (merging, _) = approve(&database, id, NOW).unwrap();
+    for mode in [Mode::Save, Mode::Preview] {
+        match ask(
+            &database,
+            key,
+            change_kind(GROCERIES, CategoryKind::Transfer),
+            mode,
+            NOW,
+        ) {
+            Err(StorageError::CategoryHoldsMerge {
+                category,
+                merged,
+                batch,
+            }) => assert_eq!((category, merged, batch), (GROCERIES, HOUSING, merging)),
+            other => panic!("{other:?}"),
+        }
+    }
+    drop(database);
+    assert_eq!(testing::batches(&path).len(), 3);
+    assert_eq!(
+        testing::category_requests(&path),
+        [(id.0, "approved".to_owned())]
+    );
+    assert_eq!(testing::categories(&path)[0].2, "spending");
+}
+
+/// ADR-0009 decision 7: a change of kind asked before another category was merged into the category is refused at approval, naming the batch of that merge, and stays waiting.
+#[test]
+fn an_approval_of_a_change_of_kind_is_refused_while_another_category_is_merged_into_it_and_it_keeps_waiting()
+ {
+    let (_dir, path, database, key) = database();
+    let (_, kind) = ask(
+        &database,
+        key,
+        change_kind(GROCERIES, CategoryKind::Transfer),
+        Mode::Save,
+        NOW,
+    )
+    .unwrap();
+    let (_, into) = ask(&database, key, merge(HOUSING, GROCERIES), Mode::Save, NOW).unwrap();
+    let (merging, _) = approve(&database, into, NOW).unwrap();
+
+    match approve(&database, kind, NOW) {
+        Err(StorageError::CategoryHoldsMerge {
+            category,
+            merged,
+            batch,
+        }) => assert_eq!((category, merged, batch), (GROCERIES, HOUSING, merging)),
+        other => panic!("{other:?}"),
+    }
+
+    assert_eq!(listed(&database, NOW)[0].state, RequestState::Waiting);
+    drop(database);
+    assert_eq!(testing::batches(&path).len(), 4);
+    assert_eq!(testing::categories(&path)[0].2, "spending");
+}
+
 #[test]
 fn an_identical_waiting_rename_merge_or_change_of_kind_is_refused_with_its_identifier() {
     let (_dir, path, database, key) = database();
@@ -1355,7 +1418,7 @@ fn an_approval_refuses_a_request_whose_field_a_later_batch_changed_or_whose_cate
     let meals = held(rename(GROCERIES, "Meals"));
     let transfer = held(change_kind(TAXES, CategoryKind::Transfer));
     let income = held(change_kind(TAXES, CategoryKind::Income));
-    let into = held(merge(HOUSING, GROCERIES));
+    let into = held(merge(HOUSING, UTILITIES));
     let kind = held(change_kind(GROCERIES, CategoryKind::Transfer));
     let away = held(merge(UTILITIES, DINING));
     let from = held(merge(DINING, TRANSPORTATION));
@@ -1477,7 +1540,7 @@ type Rebuilt = std::collections::BTreeMap<i64, (String, String, Option<i64>)>;
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
 
-    /// ADR-0026 decision 3: every change an approval makes has its journal entry, so the categories and each transaction's category are rebuilt from the starting state and the journal, and no approval changes the counted grand total.
+    /// ADR-0026 decision 3: every change an approval makes has its journal entry, so the categories and each transaction's category are rebuilt from the starting state and the journal, and no approval changes the counted grand total. A category merged into another keeps that category's kind (ADR-0009 decision 7).
     #[test]
     fn every_change_an_approval_makes_has_its_journal_entry_and_the_grand_total_stays(
         steps in proptest::collection::vec((change(), proptest::bool::ANY), 1..12)
@@ -1554,6 +1617,11 @@ proptest::proptest! {
             .map(|((id, name, kind), (_, _, merged))| (id, (name, kind, merged)))
             .collect();
         proptest::prop_assert_eq!(&categories, &stored);
+        for (category, (_, kind, into)) in &stored {
+            if let Some(into) = into {
+                proptest::prop_assert_eq!(kind, &stored[into].1, "category {} merged into {}", category, into);
+            }
+        }
         let merged: Vec<i64> = stored
             .iter()
             .filter(|(_, (_, _, merged))| merged.is_some())
