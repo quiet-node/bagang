@@ -9,6 +9,7 @@ use super::{
     edit_categories, exclude_import, history, import_csv, import_ofx, list_accounts, list_keys,
     remove_key, restore, status, work_queue,
 };
+use super::{CorrectRequest, Correction, correct};
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
 use super::{UndoRequest, undo};
 use crate::import::csv::{CsvError, Problem, Unreadable};
@@ -132,6 +133,10 @@ fn every_error() -> Vec<OpError> {
             batch: BatchId(2),
             by: BatchId(3),
         },
+        OpError::RuleNotFound { rule: RuleId(4) },
+        OpError::CategoryDiffers {
+            current: Some(CategoryId(2)),
+        },
     ];
     for error in &all {
         match error {
@@ -189,6 +194,7 @@ fn every_error() -> Vec<OpError> {
             OpError::BatchNotFound { .. }
             | OpError::BatchNotUndoable { .. }
             | OpError::AlreadyUndone { .. } => {}
+            OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
         }
     }
     all
@@ -212,6 +218,7 @@ fn codes_are_stable() {
             "backups_unreachable",
             "batch_not_found",
             "batch_not_undoable",
+            "category_differs",
             "category_name_invalid",
             "category_name_taken",
             "category_not_found",
@@ -241,6 +248,7 @@ fn codes_are_stable() {
             "plaid_unreachable",
             "request_too_large",
             "rule_exists",
+            "rule_not_found",
             "rule_text_does_not_match",
             "rule_text_too_short",
             "sign_in_answers_invalid",
@@ -694,6 +702,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("repair_connection", [false, false, false, true]),
     ("remove_connection", [false, false, false, true]),
     ("undo", [false, false, true, false]),
+    ("correct", [false, false, true, false]),
 ];
 
 /// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
@@ -1110,6 +1119,32 @@ async fn run(
                 preview: false,
             };
             undo(database, caller, request, now).await.map(drop)
+        }
+        "correct" => {
+            // Key 1, a full key, classifies; the caller corrects that category.
+            let full = Caller::Agent(Agent {
+                id: KeyId(1),
+                name: "agent".to_owned(),
+                kind: KeyKind::Full,
+            });
+            let transaction = queued(database).await;
+            let request = ClassifyRequest {
+                transactions: vec![Classification::Transaction {
+                    transaction,
+                    category: CategoryId(1),
+                }],
+                preview: false,
+            };
+            classify(database, full, request, now).await.unwrap();
+            let request = CorrectRequest {
+                correction: Correction::Transaction {
+                    transaction,
+                    expected: CategoryId(1),
+                    category: CategoryId(2),
+                },
+                preview: false,
+            };
+            correct(database, caller, request, now).await.map(drop)
         }
         _ => panic!("the authorization table has a row for {name} but no call"),
     }

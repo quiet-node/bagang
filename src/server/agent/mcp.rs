@@ -6,8 +6,8 @@
 
 use super::{REQUEST_LIMIT, within};
 use crate::ops::{
-    self, Caller, CategoriesRequest, ClassifyRequest, EditCategoriesRequest, FindRequest,
-    HistoryRequest, OpError, SyncStatusRequest, UndoRequest, WorkQueueRequest,
+    self, Caller, CategoriesRequest, ClassifyRequest, CorrectRequest, EditCategoriesRequest,
+    FindRequest, HistoryRequest, OpError, SyncStatusRequest, UndoRequest, WorkQueueRequest,
 };
 use crate::server::{ErrorBody, Failure, INTERNAL_ANSWER, Success, answer};
 use crate::storage::Database;
@@ -235,7 +235,7 @@ impl Tools {
     /// Undo (ADR-0025 decision 1).
     #[tool(
         name = "undo",
-        description = "Undo one batch, named by its identifier from the history; there is no default batch. Only a batch an agent made with classify or undo can be undone. Each record that still holds the value the batch gave it gets its old value back, in a new batch; a record changed since is left as it is and listed in left. Undoing a batch that made a rule takes the rule out of force and returns every transaction it set to the work queue. A batch already undone is refused with the batch that undid it, so sending the call again is safe. With preview, nothing is saved. Needs a full key."
+        description = "Undo one batch, named by its identifier from the history; there is no default batch. Only a batch an agent made with classify, correct, or undo can be undone. Each record that still holds the value the batch gave it gets its old value back, in a new batch; a record changed since is left as it is and listed in left. Undoing a batch that made a rule takes the rule out of force and returns every transaction it set to the work queue; while a later batch has corrected that rule, the undo is refused, and the correction is undone first. Undoing a rule correction gives the rule back its category and moves every transaction the rule still sets with it. A batch already undone is refused with the batch that undid it, so sending the call again is safe. With preview, nothing is saved. Needs a full key."
     )]
     async fn undo(
         &self,
@@ -246,6 +246,24 @@ impl Tools {
         let database = Arc::clone(&self.database);
         self.run(&parts, async move |caller| {
             ops::undo(&database, caller, request?, now).await
+        })
+        .await
+    }
+
+    /// Correct (ADR-0025 decision 1).
+    #[tool(
+        name = "correct",
+        description = "Change a category that is already set: a transaction's, with scope transaction, or a rule's, with scope rule. State the category the correction replaces as expected; a record that holds another category is refused with category_differs and its current one, so sending the call again is safe. Correcting a rule also moves every transaction whose current category the rule set; a transaction classified directly is left alone. Read the current category first with categories_and_rules or find_transactions. It never changes the category list. With preview, nothing is saved. Needs a full key."
+    )]
+    async fn correct(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(Arguments(request)): Parameters<Arguments<CorrectRequest>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let now = jiff::Timestamp::now();
+        let database = Arc::clone(&self.database);
+        self.run(&parts, async move |caller| {
+            ops::correct(&database, caller, request?, now).await
         })
         .await
     }

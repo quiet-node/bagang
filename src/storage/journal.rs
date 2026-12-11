@@ -57,6 +57,8 @@ pub(crate) enum Operation {
     RemoveConnection,
     /// An agent's undo of one named batch (ADR-0003 decisions 5 and 8).
     Undo,
+    /// An agent's correction of a category already set (ADR-0004 decisions 4 and 11).
+    Correct,
 }
 
 impl Operation {
@@ -77,6 +79,7 @@ impl Operation {
             Self::RepairConnection => "repair_connection",
             Self::RemoveConnection => "remove_connection",
             Self::Undo => "undo",
+            Self::Correct => "correct",
         }
     }
 }
