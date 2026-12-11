@@ -2175,7 +2175,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let mut provided: Vec<(String, (i64, u8), bool, bool)> = Vec::new();
     // Each import, what it reports, and whether it is live.
     let mut imports: Vec<(ImportId, Counts, bool)> = Vec::new();
-    // The agent's classify batches not undone, oldest first.
+    // The agent's classify and correct batches not undone, oldest first.
     let mut classified: Vec<crate::storage::BatchId> = Vec::new();
     let mut rule_made = false;
     for step in steps {
