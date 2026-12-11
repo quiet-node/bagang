@@ -60,6 +60,8 @@ pub(crate) struct Entry {
     pub(crate) field: Option<String>,
     pub(crate) old: Option<serde_json::Value>,
     pub(crate) new: Option<serde_json::Value>,
+    /// The batch that undid this entry's batch, if one did (ADR-0003 decision 5).
+    pub(crate) undone_by: Option<BatchId>,
 }
 
 /// Which entries History lists: those of batches made by the key named `agent`, at or after `from`, and before `to`, each when given. The times are whole milliseconds, as batch times are stored.
@@ -93,7 +95,7 @@ impl Reader<'_> {
                     journal_entries.key_id, category_request_id, journal_entries.account_id,
                     journal_entries.provider_connection_id, journal_entries.transaction_id, transaction_link_id,
                     journal_entries.file_import_id, journal_entries.rule_id, journal_entries.category_id,
-                    field, old_value, new_value
+                    field, old_value, new_value, batches.undone_by_batch_id
              FROM journal_entries
              JOIN batches ON batches.id = journal_entries.batch_id
              LEFT JOIN keys ON keys.id = batches.agent_key_id
@@ -129,6 +131,7 @@ impl Reader<'_> {
                 field: row.get(15)?,
                 old: row.get(16)?,
                 new: row.get(17)?,
+                undone_by: row.get(18)?,
             })
         })?;
         rows.map(|row| row?.into_entry()).collect()
@@ -165,6 +168,7 @@ struct RawEntry {
     field: Option<String>,
     old: Option<String>,
     new: Option<String>,
+    undone_by: Option<i64>,
 }
 
 impl RawEntry {
@@ -227,6 +231,7 @@ impl RawEntry {
             field: self.field,
             old,
             new,
+            undone_by: self.undone_by.map(BatchId),
         })
     }
 }

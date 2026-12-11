@@ -898,3 +898,30 @@ proptest! {
         prop_assert_eq!(ledger(&setup.path), before);
     }
 }
+
+#[test]
+fn history_shows_the_batch_that_undid_each_entry_of_an_undone_approval() {
+    let setup = setup(0);
+    let key = setup.key();
+    let approved = setup.approved(key, rename(GROCERIES, "Food")).unwrap();
+    let (undo, _) = setup.undo(approved).unwrap();
+
+    let entries = setup
+        .database
+        .read(|reader| reader.history(&crate::storage::HistoryFilter::default(), None, 50))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+
+    let of = |batch: BatchId| -> Vec<Option<BatchId>> {
+        entries
+            .iter()
+            .filter(|entry| entry.batch == batch)
+            .map(|entry| entry.undone_by)
+            .collect()
+    };
+    let applied = of(approved);
+    assert!(!applied.is_empty());
+    assert!(applied.iter().all(|by| *by == undo), "{applied:?}");
+    assert_eq!(of(undo.unwrap()), [None]);
+}
