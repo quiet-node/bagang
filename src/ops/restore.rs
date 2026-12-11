@@ -2,18 +2,30 @@
 
 use super::keys::KeyEntry;
 use super::{BeforeChange, Caller, OpError, gone, owner_only};
-use crate::storage::Database;
+use crate::key_file;
+use crate::plaid::Environment;
+use crate::storage::{Database, LostConnection};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// What the restore command states after it ran.
 pub(crate) const NOTICE: &str = "The restore cannot be undone. The database as it was before the restore is in the file named in before_restore. Every key listed is active; remove any key that should not be.";
 
-/// The request of `restore`: the backup file, by its full path.
+/// What the restore command states, before it runs, about the provider connections it lists.
+pub(crate) const LOST_NOTICE: &str = "Each provider connection listed was made after the backup. The restore loses it, with its Plaid Trial slot, which Plaid does not give back.";
+
+/// The request of `check_restore` and `restore`: the backup file, by its full path.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RestoreRequest {
     pub(crate) file: PathBuf,
+}
+
+/// The answer of `check_restore`: every provider connection the restore would lose.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RestoreCheck {
+    pub(crate) lost_connections: Vec<LostConnection>,
+    pub(crate) notice: &'static str,
 }
 
 /// The answer of `restore`.
@@ -26,16 +38,34 @@ pub(crate) struct RestoreDone {
     pub(crate) notice: &'static str,
 }
 
-/// Restores the database from a backup made by this engine, after backing up the current one into `backups`, and lists every active key. An owner command; it cannot be undone.
+/// Checks the backup as a restore of it would, refusing what the restore refuses, and names every provider connection made after the backup, which the restore would lose. It changes nothing. An owner command, which the restore command runs before the restore.
+pub(crate) async fn check_restore(
+    database: &Arc<Database>,
+    caller: Caller,
+    request: RestoreRequest,
+    data_dir: &Path,
+) -> Result<RestoreCheck, OpError> {
+    owner_only(&caller)?;
+    let keys = stored_environment(data_dir)?;
+    let lost_connections = database.lost_connections(&request.file, keys).await?;
+    Ok(RestoreCheck {
+        lost_connections,
+        notice: LOST_NOTICE,
+    })
+}
+
+/// Restores the database from a backup made by this engine, after backing up the current one into `backups`, and lists every active key. When Plaid keys are stored in `data_dir`, a backup holding connections made in another Plaid environment is refused. An owner command; it cannot be undone.
 pub(crate) async fn restore(
     database: &Arc<Database>,
     caller: Caller,
     request: RestoreRequest,
+    data_dir: &Path,
     backups: &Path,
     now: jiff::Timestamp,
 ) -> Result<RestoreDone, OpError> {
     owner_only(&caller)?;
-    let restored = database.restore(&request.file, backups, now).await?;
+    let keys = stored_environment(data_dir)?;
+    let restored = database.restore(&request.file, backups, keys, now).await?;
     let keys = database
         .read(|reader| reader.active_keys())
         .await
@@ -49,3 +79,13 @@ pub(crate) async fn restore(
         notice: NOTICE,
     })
 }
+
+/// The environment of the Plaid keys stored in `data_dir`, if any. A key file that cannot be read refuses the restore, since its environment is unknown.
+fn stored_environment(data_dir: &Path) -> Result<Option<Environment>, OpError> {
+    key_file::read(data_dir)
+        .map(|keys| keys.map(|keys| keys.environment))
+        .map_err(|error| OpError::Internal(Box::new(error)))
+}
+
+#[cfg(test)]
+mod tests;
