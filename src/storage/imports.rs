@@ -8,7 +8,7 @@ use crate::money::Cents;
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
-/// The transaction held that a posted row of `?1`, with amount `?2` on posted date `?3`, matches for import `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and not yet linked to the import, whatever its other links. One that a live source still reports is taken first, so a copy whose source removed it is not counted again beside one still counted; then the oldest, so each source links to the same transactions and two real purchases of one amount stay two.
+/// The transaction held that a posted row of `?1`, with amount `?2` on posted date `?3`, matches for import `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and not yet linked to the import, whatever its other links. The one the most live sources report is taken first, then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
 const MATCH: &str = "SELECT id FROM transactions
      WHERE account_id = ?1 AND amount = ?2 AND posted_date = ?3
          AND state = 'posted' AND duplicate_of_id IS NULL
@@ -16,9 +16,9 @@ const MATCH: &str = "SELECT id FROM transactions
              SELECT 1 FROM transaction_links
              WHERE transaction_links.transaction_id = transactions.id AND transaction_links.file_import_id = ?4
          )
-     ORDER BY NOT EXISTS (
-             SELECT 1 FROM live_transaction_links WHERE live_transaction_links.transaction_id = transactions.id
-         ), id
+     ORDER BY (
+             SELECT count(*) FROM live_transaction_links WHERE live_transaction_links.transaction_id = transactions.id
+         ) DESC, id
      LIMIT 1";
 
 /// A file import's identifier.

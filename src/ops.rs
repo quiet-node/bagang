@@ -12,6 +12,7 @@ mod find;
 mod history;
 mod imports;
 mod keys;
+mod overview;
 mod owner_undo;
 mod plaid_keys;
 mod restore;
@@ -40,7 +41,7 @@ pub(crate) use classify::Classification;
 pub(crate) use classify::{ClassifyRequest, classify};
 pub(crate) use correct::{CorrectRequest, Correction, correct};
 pub(crate) use find::{FindRequest, find_transactions, parse_day};
-pub(crate) use history::{HistoryRequest, history};
+pub(crate) use history::{HistoryRequest, history, parse_time};
 pub(crate) use imports::{
     ExcludeImportRequest, ImportCsvRequest, ImportOfxRequest, exclude_import, import_csv,
     import_ofx,
@@ -49,6 +50,7 @@ pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
 };
+pub(crate) use overview::{OverviewRequest, overview};
 pub(crate) use owner_undo::{OwnerUndoRequest, owner_undo};
 pub(crate) use plaid_keys::{SetPlaidKeysRequest, set_plaid_keys};
 pub(crate) use restore::{RestoreRequest, check_restore, restore};

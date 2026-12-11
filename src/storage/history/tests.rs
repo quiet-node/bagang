@@ -1,4 +1,4 @@
-use super::ActorKind;
+use super::{ActorKind, HistoryFilter};
 use crate::storage::{
     AccountId, Actor, CategoryChange, CategoryKind, CategoryRequestId, DATABASE_FILE, Database,
     EntryId, KeyId, KeyKind, Mode, NewBatch, Opened, Operation, Record, open,
@@ -8,11 +8,19 @@ use serde_json::json;
 const NOW: i64 = 1_765_000_000_000;
 
 fn batch(actor: Actor, operation: Operation) -> NewBatch {
+    batch_at(actor, operation, NOW)
+}
+
+fn batch_at(actor: Actor, operation: Operation, at: i64) -> NewBatch {
     NewBatch {
         actor,
         operation,
-        now: jiff::Timestamp::from_millisecond(NOW).unwrap(),
+        now: jiff::Timestamp::from_millisecond(at).unwrap(),
     }
+}
+
+fn time(at: i64) -> Option<jiff::Timestamp> {
+    Some(jiff::Timestamp::from_millisecond(at).unwrap())
 }
 
 fn database() -> (tempfile::TempDir, Database) {
@@ -37,9 +45,13 @@ fn create_key(database: &Database, name: &'static str, byte: u8) -> KeyId {
 }
 
 fn request(database: &Database, key: KeyId, name: &'static str) -> CategoryRequestId {
+    request_at(database, key, name, NOW)
+}
+
+fn request_at(database: &Database, key: KeyId, name: &'static str, at: i64) -> CategoryRequestId {
     database
         .write(
-            batch(Actor::Agent(key), Operation::EditCategories),
+            batch_at(Actor::Agent(key), Operation::EditCategories, at),
             Mode::Save,
             move |journal| {
                 let change = CategoryChange::Create {
@@ -61,15 +73,97 @@ fn history(
     from: Option<EntryId>,
     limit: usize,
 ) -> (Vec<super::Entry>, u64) {
+    let filter = HistoryFilter {
+        agent: agent.map(str::to_owned),
+        ..HistoryFilter::default()
+    };
+    filtered(database, filter, from, limit)
+}
+
+fn filtered(
+    database: &Database,
+    filter: HistoryFilter,
+    from: Option<EntryId>,
+    limit: usize,
+) -> (Vec<super::Entry>, u64) {
     database
         .read(move |reader| {
             (
-                reader.history(agent, from, limit).unwrap(),
-                reader.history_total(agent).unwrap(),
+                reader.history(&filter, from, limit).unwrap(),
+                reader.history_total(&filter).unwrap(),
             )
         })
         .blocking_recv()
         .unwrap()
+}
+
+fn ids(entries: &[super::Entry]) -> Vec<i64> {
+    entries.iter().map(|entry| entry.id.0).collect()
+}
+
+fn between(from: Option<i64>, to: Option<i64>) -> HistoryFilter {
+    HistoryFilter {
+        agent: None,
+        from: from.and_then(time),
+        to: to.and_then(time),
+    }
+}
+
+#[test]
+fn history_keeps_the_entries_made_at_or_after_from_and_before_to() {
+    let (_dir, database) = database();
+    let claude = create_key(&database, "claude", 1);
+    request_at(&database, claude, "A2", NOW + 1_000);
+    request_at(&database, claude, "A3", NOW + 2_000);
+    request_at(&database, claude, "A4", NOW + 3_000);
+    let page = |from, to| {
+        let (entries, total) = filtered(&database, between(from, to), None, 50);
+        (ids(&entries), total)
+    };
+    assert_eq!(page(Some(NOW + 1_000), Some(NOW + 3_000)), (vec![3, 2], 2));
+    assert_eq!(page(Some(NOW + 1_001), Some(NOW + 3_001)), (vec![4, 3], 2));
+    assert_eq!(page(Some(NOW + 2_000), None), (vec![4, 3], 2));
+    assert_eq!(page(None, Some(NOW + 2_000)), (vec![2, 1], 2));
+    assert_eq!(page(None, None), (vec![4, 3, 2, 1], 4));
+    assert_eq!(page(Some(NOW + 2_000), Some(NOW + 2_000)), (vec![], 0));
+    assert_eq!(page(Some(NOW + 3_000), Some(NOW + 1_000)), (vec![], 0));
+    assert_eq!(page(Some(NOW + 3_001), None), (vec![], 0));
+    assert_eq!(page(None, Some(NOW)), (vec![], 0));
+}
+
+#[test]
+fn history_by_time_combines_with_the_agent_filter() {
+    let (_dir, database) = database();
+    let claude = create_key(&database, "claude", 1);
+    let codex = create_key(&database, "codex", 2);
+    request_at(&database, claude, "Coffee", NOW + 1_000);
+    request_at(&database, codex, "Tea", NOW + 1_000);
+    request_at(&database, claude, "Rent", NOW + 2_000);
+    let filter = HistoryFilter {
+        agent: Some("claude".to_owned()),
+        ..between(Some(NOW + 1_000), Some(NOW + 2_000))
+    };
+    let (entries, total) = filtered(&database, filter, None, 50);
+    assert_eq!(total, 1);
+    assert_eq!(entries[0].new.as_ref().unwrap()["name"], json!("Coffee"));
+}
+
+#[test]
+fn history_by_time_keeps_the_identifier_order_when_the_clock_went_back() {
+    let (_dir, database) = database();
+    let claude = create_key(&database, "claude", 1);
+    request_at(&database, claude, "Late", NOW + 3_000);
+    request_at(&database, claude, "Early", NOW + 1_000);
+    request_at(&database, claude, "Middle", NOW + 2_000);
+    let range = || between(Some(NOW + 1_000), Some(NOW + 2_500));
+    let (entries, total) = filtered(&database, range(), None, 50);
+    assert_eq!((ids(&entries), total), (vec![4, 3], 2));
+    let (first, _) = filtered(&database, range(), None, 1);
+    assert_eq!(ids(&first), [4]);
+    let (second, total) = filtered(&database, range(), Some(EntryId(3)), 1);
+    assert_eq!((ids(&second), total), (vec![3], 2));
+    let (none, total) = filtered(&database, range(), Some(EntryId(2)), 50);
+    assert_eq!((ids(&none), total), (vec![], 2));
 }
 
 #[test]

@@ -7,7 +7,8 @@
 use super::{REQUEST_LIMIT, within};
 use crate::ops::{
     self, Caller, CategoriesRequest, ClassifyRequest, CorrectRequest, EditCategoriesRequest,
-    FindRequest, HistoryRequest, OpError, SyncStatusRequest, UndoRequest, WorkQueueRequest,
+    FindRequest, HistoryRequest, OpError, OverviewRequest, SyncStatusRequest, UndoRequest,
+    WorkQueueRequest,
 };
 use crate::server::{ErrorBody, Failure, INTERNAL_ANSWER, Success, answer};
 use crate::storage::Database;
@@ -132,7 +133,7 @@ impl Tools {
     /// History (ADR-0025 decision 1).
     #[tool(
         name = "history",
-        description = "List the change journal, newest first, 50 entries a page, optionally only the changes of one agent's key. Needs a read-only or full key."
+        description = "List the change journal, newest first, 50 entries a page with a cursor and a total. Every filter is optional and all are combined: agent (only the changes of the key with this name), from and to (from included, to excluded: only the entries whose at is at or after from and before to; a time is written as at shows it, in UTC as YYYY-MM-DDTHH:MM:SSZ with at most 3 decimal places of a second, such as 2026-03-01T00:00:00Z or 2026-03-01T00:00:00.5Z). A range whose to is not after its from lists nothing. Needs a read-only or full key."
     )]
     async fn history(
         &self,
@@ -176,6 +177,23 @@ impl Tools {
         let database = Arc::clone(&self.database);
         self.run(&parts, async move |caller| {
             ops::find_transactions(&database, caller, request?).await
+        })
+        .await
+    }
+
+    /// Overview (ADR-0025 decision 1).
+    #[tool(
+        name = "overview",
+        description = "Where the money went in a period of posted dates, from and to (YYYY-MM-DD, both included). Spending per spending category, 50 categories a page with a cursor and a total, and on every page income (total), transfers, pending, and uncategorized (each a total and a count). Amounts are cents; positive is money that left the account, so a refund reduces its category and money received, such as a salary, is negative. Every line leaves out a transaction that is marked as a duplicate and one that no source still reports; the pending line counts the pending transactions that remain, and every other line counts the posted ones that remain. Needs a read-only or full key."
+    )]
+    async fn overview(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(Arguments(request)): Parameters<Arguments<OverviewRequest>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let database = Arc::clone(&self.database);
+        self.run(&parts, async move |caller| {
+            ops::overview(&database, caller, request?).await
         })
         .await
     }

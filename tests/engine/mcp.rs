@@ -217,6 +217,7 @@ fn a_2025_11_25_client_lists_the_tools_writes_and_reads_back() {
             "edit_categories",
             "find_transactions",
             "history",
+            "overview",
             "undo",
             "work_queue"
         ]
@@ -316,6 +317,75 @@ fn a_2026_07_28_client_writes_previews_and_reads_back_without_a_session() {
     assert_eq!(
         history["data"]["total"], 2,
         "the key's creation and the one request"
+    );
+}
+
+#[test]
+fn the_history_tool_lists_the_changes_of_a_time_range() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let reader = create_key(&folders, "reader", "read-only");
+    let sorter = create_key(&folders, "sorter", "sorter");
+    let mut client = Client2025::connect(&server, &reader);
+    let listed = client.request("tools/list", json!({})).message();
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "history")
+        .unwrap()
+        .clone();
+    for filter in ["agent", "from", "to", "cursor"] {
+        assert!(
+            tool["inputSchema"]["properties"][filter].is_object(),
+            "{filter}: {tool}"
+        );
+    }
+    let description = tool["description"].as_str().unwrap();
+    for named in [
+        "from included, to excluded",
+        "at or after from and before to",
+        "in UTC as YYYY-MM-DDTHH:MM:SSZ with at most 3 decimal places of a second",
+        "whose to is not after its from lists nothing",
+    ] {
+        assert!(description.contains(named), "{named}: {description}");
+    }
+
+    let create = json!({"change": "create", "name": "Zebracafe", "kind": "spending"});
+    let (created, is_error) = tool_2026(&server, &full, "edit_categories", create);
+    assert!(!is_error, "{created}");
+    let (all, is_error) = client.call("history", json!({}));
+    assert!(!is_error, "{all}");
+    let newest = all["data"]["entries"][0].clone();
+    let at = newest["at"].as_str().unwrap();
+    let (from, is_error) = client.call("history", json!({"from": at, "agent": "claude"}));
+    assert!(!is_error, "{from}");
+    assert_eq!(from["data"]["total"], 1, "{from}");
+    assert_eq!(from["data"]["entries"][0]["id"], newest["id"]);
+    let (to, is_error) = client.call("history", json!({"to": at, "agent": "claude"}));
+    assert!(!is_error, "{to}");
+    assert_eq!(to["data"]["total"], 0, "{to}");
+    let (inverted, is_error) = tool_2026(
+        &server,
+        &full,
+        "history",
+        json!({"from": at, "to": "1970-01-01T00:00:00Z"}),
+    );
+    assert!(!is_error, "{inverted}");
+    assert_eq!(inverted["data"]["total"], 0, "{inverted}");
+
+    let (bad, is_error) = client.call("history", json!({"to": "ZEBRA-TIME-SENTINEL"}));
+    assert!(is_error);
+    assert_eq!(bad["error"]["code"], "invalid_request", "{bad}");
+    assert!(!bad.to_string().contains("ZEBRA"), "{bad}");
+    let (refused, is_error) = tool_2026(&server, &sorter, "history", json!({"from": at}));
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "not_allowed");
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    assert!(
+        !log.contains("ZEBRA"),
+        "the log holds the refused time: {log}"
     );
 }
 
@@ -597,6 +667,55 @@ fn a_read_only_key_finds_transactions_and_reads_the_sync_status_and_a_sorter_is_
         .count();
     assert_eq!(refusals, 2, "{log}");
     for secret in [reader.as_str(), sorter.as_str(), "ZEBRA"] {
+        assert!(!log.contains(secret), "the log holds {secret}: {log}");
+    }
+}
+
+#[test]
+fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
+    let (folders, server) = engine();
+    let reader = create_key(&folders, "reader", "read-only");
+    let sorter = create_key(&folders, "sorter", "sorter");
+    let mut client = Client2025::connect(&server, &reader);
+    let listed = client.request("tools/list", json!({})).message();
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "overview")
+        .unwrap()
+        .clone();
+    for field in ["from", "to", "cursor"] {
+        assert!(
+            tool["inputSchema"]["properties"][field].is_object(),
+            "{field}: {tool}"
+        );
+    }
+    let period = json!({"from": "2026-03-01", "to": "2026-03-31"});
+    let (read, is_error) = client.call("overview", period.clone());
+    assert!(!is_error, "{read}");
+    assert_eq!(read["data"]["spending"], json!([]));
+    assert_eq!(read["data"]["pending"], json!({"total": 0, "count": 0}));
+    let (refused, is_error) = tool_2026(&server, &sorter, "overview", period);
+    assert!(is_error);
+    assert_eq!(refused["error"]["code"], "not_allowed");
+    let (invalid, is_error) =
+        tool_2026(&server, &reader, "overview", json!({"from": "2026-03-01"}));
+    assert!(is_error);
+    assert_eq!(invalid["error"]["code"], "invalid_request");
+
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    let refusals = log
+        .lines()
+        .filter(|line| {
+            line.contains("refused")
+                && line.contains("agent=sorter")
+                && line.contains("not_allowed")
+        })
+        .count();
+    assert_eq!(refusals, 1, "{log}");
+    for secret in [reader.as_str(), sorter.as_str()] {
         assert!(!log.contains(secret), "the log holds {secret}: {log}");
     }
 }

@@ -14,6 +14,7 @@ mod imports;
 mod jobs;
 mod journal;
 mod keys;
+mod overview;
 mod owner_undo;
 mod restore;
 mod rules;
@@ -35,13 +36,14 @@ pub(crate) use category_requests::{
     CategoryChange, CategoryKind, CategoryRequest, CategoryRequestId, Merged, RequestState,
 };
 pub(crate) use find::{Filter, FoundTransaction, TransactionState};
-pub(crate) use history::{Entry, EntryId};
+pub(crate) use history::{Entry, EntryId, HistoryFilter};
 pub(crate) use imports::{Format, ImportId, ImportedRow};
 #[cfg(test)]
 pub(crate) use jobs::JobRecord;
 pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
 pub(crate) use keys::{Key, KeyId, KeyKind};
+pub(crate) use overview::{CategorySpending, Line};
 pub(crate) use restore::{LostConnection, RestoreError};
 #[cfg(test)]
 pub(crate) use rules::SetBy;
