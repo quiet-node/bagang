@@ -209,6 +209,40 @@ impl Engine {
             .batch
     }
 
+    /// Imports a file of one row of the purchase `provided` reports, with `description`.
+    async fn import(&self, description: &str) {
+        let account = self.account;
+        let rows = vec![storage::ImportedRow {
+            identifier: None,
+            posted: "2026-12-02".parse().unwrap(),
+            amount: Cents::new(1234),
+            description: BankText::new(description.to_owned()),
+        }];
+        self.database
+            .write(
+                storage::NewBatch {
+                    actor: storage::Actor::Owner,
+                    operation: storage::Operation::ImportFile,
+                    now: now(),
+                },
+                storage::Mode::Save,
+                move |journal| {
+                    journal.import_file(account, "march.csv", storage::Format::Csv, &rows)
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Whether each transaction is counted, in the order stored.
+    fn counted(&self) -> Vec<bool> {
+        testing::transactions(&self.path)
+            .into_iter()
+            .map(|stored| stored.counted)
+            .collect()
+    }
+
     fn categories(&self) -> Categories {
         testing::transactions(&self.path)
             .into_iter()
@@ -633,26 +667,7 @@ async fn undo_follows_a_category_a_moved_link_carried_to_the_copy_that_stays_cou
     )
     .await
     .unwrap();
-    let account = e.account;
-    let rows = vec![storage::ImportedRow {
-        identifier: None,
-        posted: "2026-12-02".parse().unwrap(),
-        amount: Cents::new(1234),
-        description: BankText::new("CAFE".to_owned()),
-    }];
-    e.database
-        .write(
-            storage::NewBatch {
-                actor: storage::Actor::Owner,
-                operation: storage::Operation::ImportFile,
-                now: now(),
-            },
-            storage::Mode::Save,
-            move |journal| journal.import_file(account, "march.csv", storage::Format::Csv, &rows),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    e.import("CAFE").await;
     let second = e.id_of("CAFE 2");
     let classified = e.classify(&full, vec![direct(second, DINING)]).await;
     e.sync(vec![], &["p-1"]).await.unwrap();
@@ -666,6 +681,73 @@ async fn undo_follows_a_category_a_moved_link_carried_to_the_copy_that_stays_cou
     assert_eq!(undone.restored, 2);
     assert!(undone.left.is_empty());
     assert_eq!(e.categories(), vec![(None, None, None); 2]);
+}
+
+/// A posted purchase a file also reports, then a pending one classified by an agent, and the batch of that classify.
+async fn pending_classified_beside_a_purchase_a_file_reports(e: &Engine, full: &Caller) -> BatchId {
+    e.sync(
+        vec![
+            provided("p-1", "CAFE", false),
+            provided("p-2", "CAFE PENDING", true),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    e.import("CAFE").await;
+    let pending = e.id_of("CAFE PENDING");
+    e.classify(full, vec![direct(pending, DINING)]).await
+}
+
+/// The posted version of the pending purchase `p-2`, sent by the provider as `p-3`.
+fn posted_version() -> Transaction {
+    let mut posted = provided("p-3", "CAFE POSTED", false);
+    posted.pending_transaction_id = Some("p-2".to_owned());
+    posted
+}
+
+#[tokio::test]
+async fn undo_follows_a_category_carried_twice_to_the_copy_that_stays_counted() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let classified = pending_classified_beside_a_purchase_a_file_reports(&e, &full).await;
+    e.sync(vec![posted_version()], &["p-2"]).await.unwrap();
+    e.sync(vec![], &["p-1"]).await.unwrap();
+    assert_eq!(e.counted(), [true, false, false]);
+    assert_eq!(
+        e.categories(),
+        vec![(Some(DINING.0), Some(classified), None); 3],
+        "the pending category carried to the posted version, then to the copy that stays counted"
+    );
+
+    let undone = e.undo(&full, classified, false).await.unwrap();
+
+    assert_eq!(undone.restored, 3);
+    assert!(undone.left.is_empty());
+    assert_eq!(e.categories(), vec![(None, None, None); 3]);
+}
+
+#[tokio::test]
+async fn a_pending_category_carried_in_the_update_that_moves_the_link_reaches_the_copy_that_stays_counted()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let classified = pending_classified_beside_a_purchase_a_file_reports(&e, &full).await;
+    e.sync(vec![posted_version()], &["p-1", "p-2"])
+        .await
+        .unwrap();
+    assert_eq!(e.counted(), [true, false, false]);
+    assert_eq!(
+        e.categories(),
+        vec![(Some(DINING.0), Some(classified), None); 3],
+        "the counted copy holds the category the update carried"
+    );
+
+    let undone = e.undo(&full, classified, false).await.unwrap();
+
+    assert_eq!(undone.restored, 3);
+    assert!(undone.left.is_empty());
+    assert_eq!(e.categories(), vec![(None, None, None); 3]);
 }
 
 #[tokio::test]

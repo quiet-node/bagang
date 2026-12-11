@@ -430,6 +430,8 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 
 impl Journal<'_> {
     /// Applies the added, modified and removed transactions of one update, in that order, then links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
+    ///
+    /// Last, each transaction a removal moved a link to that has no category takes the category of the copy the link left, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(
         &mut self,
         connection: ConnectionId,
@@ -438,6 +440,7 @@ impl Journal<'_> {
         let mut applied = Applied::default();
         let mut replacing = Vec::new();
         let mut supplied = Vec::new();
+        let mut moved = Vec::new();
         for transaction in changes.added.iter().chain(&changes.modified) {
             let Some(account) = self.account_of(connection, &transaction.account_id)? else {
                 applied.unknown_account += 1;
@@ -487,7 +490,7 @@ impl Journal<'_> {
             }
         }
         for removed in &changes.removed {
-            if self.end_link(connection, &removed.transaction_id)? {
+            if self.end_link(connection, &removed.transaction_id, &mut moved)? {
                 applied.removed += 1;
             }
         }
@@ -497,6 +500,9 @@ impl Journal<'_> {
             }
         }
         self.apply_rules(&supplied)?;
+        for (copy, kept) in moved {
+            self.carry_category(copy, kept)?;
+        }
         Ok(applied)
     }
 
@@ -682,11 +688,12 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Ends this connection's link to the transaction it removed (ADR-0006 decision 11). When another live source still reports that transaction, and the connection reports another copy of the same purchase that fewer other live sources report, the connection's link to that copy moves to the transaction it removed, so the copies each source reports stay nested and the purchase is counted once. Returns whether a live link ended.
+    /// Ends this connection's link to the transaction it removed (ADR-0006 decision 11). When another live source still reports that transaction, and the connection reports another copy of the same purchase that fewer other live sources report, the connection's link to that copy moves to the transaction it removed, so the copies each source reports stay nested and the purchase is counted once, and the move is added to `moved` as (copy, transaction kept) for its category to carry. Returns whether a live link ended.
     fn end_link(
         &mut self,
         connection: ConnectionId,
         identifier: &str,
+        moved: &mut Vec<(TransactionId, TransactionId)>,
     ) -> Result<bool, StorageError> {
         let link = self
             .tx
@@ -704,7 +711,7 @@ impl Journal<'_> {
         if let Some(copy) = self.fewer_reported_copy(connection, removed)? {
             self.end(copy.link)?;
             self.link(connection, removed, &copy.identifier)?;
-            self.carry_category(copy.transaction, removed)?;
+            moved.push((copy.transaction, removed));
         }
         Ok(true)
     }
