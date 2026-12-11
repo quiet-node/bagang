@@ -426,6 +426,21 @@ pub(crate) enum OpError {
     /// A correction's expected category is not the record's current one (ADR-0025 decision 15).
     #[error("the current category is {}, not the category the correction expects", current.map_or_else(|| "none".to_owned(), |current| current.0.to_string()))]
     CategoryDiffers { current: Option<CategoryId> },
+    /// A merge names two categories of different kinds (ADR-0009 decision 7).
+    #[error("categories {} and {} are of different kinds, and only categories of one kind merge", category.0, into.0)]
+    CategoryKindsDiffer {
+        category: CategoryId,
+        into: CategoryId,
+    },
+    /// A change of kind names the kind the category already has.
+    #[error("category {} already has this kind", category.0)]
+    CategoryKindUnchanged { category: CategoryId },
+    /// A category the request names changed in a later batch, so the request is not applied and stays waiting (ADR-0003 decision 5).
+    #[error("category {} changed in batch {} after the request was made", category.0, batch.0)]
+    CategoryChanged {
+        category: CategoryId,
+        batch: BatchId,
+    },
 }
 
 /// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
@@ -517,6 +532,9 @@ impl OpError {
             Self::AlreadyUndone { .. } => "already_undone",
             Self::RuleNotFound { .. } => "rule_not_found",
             Self::CategoryDiffers { .. } => "category_differs",
+            Self::CategoryKindsDiffer { .. } => "category_kinds_differ",
+            Self::CategoryKindUnchanged { .. } => "category_kind_unchanged",
+            Self::CategoryChanged { .. } => "category_changed",
         }
     }
 
@@ -662,6 +680,15 @@ impl OpError {
             Self::CategoryDiffers { .. } => {
                 "read the record's current category and send it as expected; a transaction with no category is classified, not corrected; a correction already made is not made twice"
             }
+            Self::CategoryKindsDiffer { .. } => {
+                "merge categories of one kind; list the categories and rules to read each one's kind, or ask first to change one's kind"
+            }
+            Self::CategoryKindUnchanged { .. } => {
+                "nothing to ask: the category has this kind; list the categories and rules to read each one's kind"
+            }
+            Self::CategoryChanged { .. } => {
+                "decline the request: bagang request decline <id>; the agent can ask again for the categories as they are now"
+            }
         }
     }
 }
@@ -678,6 +705,15 @@ impl From<StorageError> for OpError {
             StorageError::CategoryRequestNotFound(id) => Self::CategoryRequestNotFound { id },
             StorageError::CategoryRequestNotWaiting(id, state) => {
                 Self::CategoryRequestNotWaiting { id, state }
+            }
+            StorageError::CategoryKindsDiffer { category, into } => {
+                Self::CategoryKindsDiffer { category, into }
+            }
+            StorageError::CategoryKindUnchanged(category) => {
+                Self::CategoryKindUnchanged { category }
+            }
+            StorageError::CategoryChanged { category, batch } => {
+                Self::CategoryChanged { category, batch }
             }
             StorageError::AccountNotFound => Self::AccountNotFound,
             StorageError::TransactionNotInQueue(transaction) => {

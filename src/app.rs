@@ -229,6 +229,38 @@ pub enum CategoryCommand {
         #[arg(long)]
         preview: bool,
     },
+    /// Ask the owner to rename a category. The request waits for the owner's approval. Needs a full key.
+    Rename {
+        /// The category's identifier.
+        category: i64,
+        /// The new name: at most 40 characters on one line, and no other category's name, ignoring case.
+        name: String,
+        /// Show what the request would be, and hold nothing.
+        #[arg(long)]
+        preview: bool,
+    },
+    /// Ask the owner to merge a category into another of the same kind, which takes its rules and transactions. The request waits for the owner's approval. Needs a full key.
+    Merge {
+        /// The identifier of the category merged away.
+        category: i64,
+        /// The identifier of the category it is merged into.
+        #[arg(long)]
+        into: i64,
+        /// Show what the request would be, and hold nothing.
+        #[arg(long)]
+        preview: bool,
+    },
+    /// Ask the owner to change a category's kind. Its transactions then count under the new kind. The request waits for the owner's approval. Needs a full key.
+    ChangeKind {
+        /// The category's identifier.
+        category: i64,
+        /// The new kind.
+        #[arg(long, value_enum)]
+        kind: CategoryKind,
+        /// Show what the request would be, and hold nothing.
+        #[arg(long)]
+        preview: bool,
+    },
 }
 
 /// The owner commands for category requests (ADR-0009 decision 3).

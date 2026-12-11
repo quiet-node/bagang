@@ -2,7 +2,7 @@
 
 use super::{Caller, OpError, PAGE, gone, owner_only};
 use crate::storage::{
-    Actor, BatchId, Category, CategoryRequest, CategoryRequestId, Database, Mode, NewBatch,
+    Actor, BatchId, Category, CategoryRequest, CategoryRequestId, Database, Merged, Mode, NewBatch,
     Operation, StorageError,
 };
 
@@ -29,11 +29,13 @@ pub(crate) struct AnswerCategoryRequest {
     pub(crate) id: CategoryRequestId,
 }
 
-/// The answer of `approve_category_request`: the category it created, and the owner batch that applied it.
+/// The answer of `approve_category_request`: the category as the change left it, what a merge moved into it, and the owner batch that applied it.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Approved {
     pub(crate) id: CategoryRequestId,
     pub(crate) category: Category,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) merged: Option<Merged>,
     pub(crate) batch: BatchId,
 }
 
@@ -72,7 +74,7 @@ pub(crate) async fn list_category_requests(
     })
 }
 
-/// Approves a waiting request and creates its category, in one batch with the owner as its actor (ADR-0009 decision 5). An owner command.
+/// Approves a waiting request and applies its change, in one batch with the owner as its actor (ADR-0009 decision 5). A request whose categories changed since it was made, or that cannot apply now, is refused and stays waiting. An owner command.
 pub(crate) async fn approve_category_request(
     database: &Database,
     caller: Caller,
@@ -86,7 +88,7 @@ pub(crate) async fn approve_category_request(
         operation: Operation::ApproveCategoryRequest,
         now,
     };
-    let (batch, category) = database
+    let (batch, approval) = database
         .write(batch, Mode::Save, move |journal| {
             journal.approve_category_request(id)
         })
@@ -94,7 +96,8 @@ pub(crate) async fn approve_category_request(
         .map_err(gone)??;
     Ok(Approved {
         id,
-        category,
+        category: approval.category,
+        merged: approval.merged,
         batch: saved(batch)?,
     })
 }

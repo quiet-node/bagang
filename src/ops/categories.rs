@@ -1,38 +1,71 @@
-//! Edit categories (ADR-0025 decision 1, ADR-0009): an agent with a full key asks for a change to the category list, and the request is held for the owner. Only a create request exists so far; rename, merge, and change of kind arrive with #18.
+//! Edit categories (ADR-0025 decision 1, ADR-0009): an agent with a full key asks to create, rename, or merge a category, or to change its kind, and the request is held for the owner. No key applies it.
 
 use super::{Caller, OpError, gone};
 use crate::bank_text::invisible;
-pub(crate) use crate::storage::CategoryChange as Change;
 use crate::storage::{
-    Actor, BatchId, CategoryKind, CategoryRequestId, Database, KeyKind, Mode, NewBatch, Operation,
-    RequestState,
+    Actor, BatchId, CategoryChange, CategoryId, CategoryKind, CategoryRequestId, Database, KeyKind,
+    Mode, NewBatch, Operation, RequestState,
 };
 
-/// The request of `edit_categories`. With `preview`, the change runs and is rolled back (ADR-0025 decision 14).
-#[derive(Debug, serde::Serialize, serde::Deserialize, rmcp::schemars::JsonSchema)]
+/// The change an `edit_categories` request asks for (ADR-0009 decision 1).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Change {
+    /// A new category: `name` and `kind`.
+    Create,
+    /// A new name for `category`: `name`.
+    Rename,
+    /// `category` merged into `into`, which takes its rules and transactions.
+    Merge,
+    /// A new kind for `category`: `kind`.
+    #[serde(rename = "change_kind")]
+    Kind,
+}
+
+/// The request of `edit_categories`: the change and the fields it takes, and no other. With `preview`, the change runs and is rolled back (ADR-0025 decision 14).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EditCategoriesRequest {
     pub(crate) change: Change,
-    pub(crate) name: String,
-    pub(crate) kind: CategoryKind,
+    /// The category a rename, a merge, or a change of kind names; for a merge, the one merged away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) category: Option<CategoryId>,
+    /// The category a merge keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) into: Option<CategoryId>,
+    /// The name of a create or a rename: at most 40 characters on one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    /// The kind of a create or a change of kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kind: Option<CategoryKind>,
     #[serde(default)]
     pub(crate) preview: bool,
 }
 
 /// The answer of `edit_categories`: the request, waiting for the owner, and the batch that holds it. A preview shows the same request, with no batch, and holds nothing.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct HeldRequest {
     pub(crate) id: CategoryRequestId,
-    pub(crate) change: Change,
-    pub(crate) name: String,
-    pub(crate) kind: CategoryKind,
+    #[serde(flatten)]
+    pub(crate) change: CategoryChange,
     pub(crate) state: RequestState,
     pub(crate) batch: Option<BatchId>,
     pub(crate) preview: bool,
 }
 
-/// Holds a request to create a category, in one batch with the key as its actor. Only a full key may ask (ADR-0025 decision 1). The name is cleaned first (ADR-0008 decision 9). A request identical to a waiting one is refused with that one's identifier (ADR-0025 decision 15).
+/// Holds a request for a change to the category list, in one batch with the key as its actor. Only a full key may ask (ADR-0025 decision 1). A request that lacks a field its change needs, or names one it does not take, is invalid; a name is cleaned first (ADR-0008 decision 9). A change that cannot apply to the categories as they are, or one identical to a waiting request, is refused before it reaches the owner (ADR-0009 decision 7, ADR-0025 decision 15).
 pub(crate) async fn edit_categories(
     database: &Database,
     caller: Caller,
@@ -43,8 +76,7 @@ pub(crate) async fn edit_categories(
         Caller::Agent(agent) if agent.kind == KeyKind::Full => agent.id,
         Caller::Agent(_) | Caller::Owner => return Err(OpError::NotAllowed),
     };
-    let name = clean_name(&request.name)?;
-    let kind = request.kind;
+    let change = asked(&request)?;
     let mode = if request.preview {
         Mode::Preview
     } else {
@@ -55,22 +87,49 @@ pub(crate) async fn edit_categories(
         operation: Operation::EditCategories,
         now,
     };
-    let stored = name.clone();
+    let held = change.clone();
     let (batch, id) = database
         .write(batch, mode, move |journal| {
-            journal.request_category(key, &stored, kind)
+            journal.request_category(key, &held)
         })
         .await
         .map_err(gone)??;
     Ok(HeldRequest {
         id,
-        change: request.change,
-        name,
-        kind,
+        change,
         state: RequestState::Waiting,
         batch,
         preview: request.preview,
     })
+}
+
+/// The change `request` asks for, with its name cleaned. Each change takes exactly its own fields, and a merge names two different categories.
+fn asked(request: &EditCategoriesRequest) -> Result<CategoryChange, OpError> {
+    let EditCategoriesRequest {
+        change,
+        category,
+        into,
+        name,
+        kind,
+        preview: _,
+    } = request;
+    match (change, *category, *into, name, *kind) {
+        (Change::Create, None, None, Some(name), Some(kind)) => Ok(CategoryChange::Create {
+            name: clean_name(name)?,
+            kind,
+        }),
+        (Change::Rename, Some(category), None, Some(name), None) => Ok(CategoryChange::Rename {
+            category,
+            name: clean_name(name)?,
+        }),
+        (Change::Merge, Some(category), Some(into), None, None) if category != into => {
+            Ok(CategoryChange::Merge { category, into })
+        }
+        (Change::Kind, Some(category), None, None, Some(kind)) => {
+            Ok(CategoryChange::ChangeKind { category, kind })
+        }
+        _ => Err(OpError::InvalidRequest),
+    }
 }
 
 /// The longest category name, in characters (ADR-0008 decision 9).

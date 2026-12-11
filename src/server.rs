@@ -365,7 +365,10 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::BatchNotUndoable { .. } => StatusCode::FORBIDDEN,
         OpError::AlreadyUndone { .. } => StatusCode::CONFLICT,
         OpError::RuleNotFound { .. } => StatusCode::NOT_FOUND,
-        OpError::CategoryDiffers { .. } => StatusCode::CONFLICT,
+        OpError::CategoryDiffers { .. }
+        | OpError::CategoryKindsDiffer { .. }
+        | OpError::CategoryKindUnchanged { .. }
+        | OpError::CategoryChanged { .. } => StatusCode::CONFLICT,
         OpError::PlaidUnreachable => StatusCode::BAD_GATEWAY,
         OpError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         OpError::TimedOut | OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {

@@ -115,7 +115,7 @@ impl Tools {
     /// Edit categories (ADR-0025 decision 1).
     #[tool(
         name = "edit_categories",
-        description = "Ask the owner to create a category. The request waits for the owner's approval; no key approves it. Needs a full key. With preview, nothing is held."
+        description = "Ask the owner to change the category list. change create takes name and kind; change rename takes category and name; change merge takes category, the one merged away, and into, a category of the same kind that takes its rules and transactions; change change_kind takes category and kind. A name is unique ignoring case. The request waits for the owner's approval; no key approves it, and the categories stay as they are until then. Needs a full key. With preview, nothing is held."
     )]
     async fn edit_categories(
         &self,

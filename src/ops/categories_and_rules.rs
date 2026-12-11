@@ -2,8 +2,8 @@
 
 use super::{Caller, OpError, PAGE, gone};
 use crate::storage::{
-    Category, CategoryChange, CategoryId, CategoryKind, CategoryRequest, CategoryRequestId,
-    Database, Explanation, KeyKind, RequestState, Rule, RuleId, StorageError, TransactionId,
+    Category, CategoryChange, CategoryId, CategoryRequest, CategoryRequestId, Database,
+    Explanation, KeyKind, RequestState, Rule, RuleId, StorageError, TransactionId,
 };
 
 /// The request of `categories_and_rules`. `cursor` pages the categories, `rules_cursor` the rules, and `requests_cursor` the category requests; without them each list starts at its first item. `explain` asks why a transaction has its category instead, and takes no cursor.
@@ -55,9 +55,8 @@ pub(crate) struct RequestPage {
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct RequestStatus {
     pub(crate) id: CategoryRequestId,
+    #[serde(flatten)]
     pub(crate) change: CategoryChange,
-    pub(crate) name: String,
-    pub(crate) kind: CategoryKind,
     pub(crate) state: RequestState,
 }
 
@@ -66,8 +65,6 @@ impl From<CategoryRequest> for RequestStatus {
         Self {
             id: request.id,
             change: request.change,
-            name: request.name,
-            kind: request.kind,
             state: request.state,
         }
     }
