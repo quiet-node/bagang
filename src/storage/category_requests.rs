@@ -182,7 +182,7 @@ impl CategoryKind {
 impl Journal<'_> {
     /// Holds a waiting request from the agent `key` to create the category `name` of `kind`, and journals the new row.
     ///
-    /// A request for a name that a category holds, ignoring case, is refused (ADR-0009 decision 6). A request identical to one that is waiting and not lapsed, the same change, name, and kind from any key, is refused with the waiting request's identifier (ADR-0025 decision 15).
+    /// A request for a name that a category holds, ignoring case, is refused (ADR-0009 decision 6). A request identical to one that is waiting and not lapsed, the same change and kind and the same name ignoring case, from any key, is refused with the waiting request's identifier (ADR-0025 decision 15).
     pub(crate) fn request_category(
         &mut self,
         key: KeyId,
@@ -197,19 +197,24 @@ impl Journal<'_> {
         if taken {
             return Err(StorageError::CategoryNameTaken);
         }
-        let waiting = self
-            .tx
-            .query_row(
-                "SELECT category_requests.id FROM category_requests
+        let folded = fold(name);
+        let waiting: Vec<(i64, String)> = {
+            let mut statement = self.tx.prepare(
+                "SELECT category_requests.id, name FROM category_requests
                  JOIN batches ON batches.id = category_requests.created_batch_id
-                 WHERE change = 'create' AND name = ?1 AND kind = ?2 AND state = 'waiting'
-                     AND batches.created_at > ?3",
-                params![name, kind.name(), lapse_cutoff(self.now)?],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(id) = waiting {
-            return Err(StorageError::CategoryRequestWaiting(CategoryRequestId(id)));
+                 WHERE change = 'create' AND kind = ?1 AND state = 'waiting'
+                     AND batches.created_at > ?2
+                 ORDER BY category_requests.id",
+            )?;
+            let rows = statement
+                .query_map(params![kind.name(), lapse_cutoff(self.now)?], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        // Names compare in the folded form category names use (ADR-0023 decision 19), which SQL cannot compute.
+        if let Some((id, _)) = waiting.iter().find(|(_, held)| fold(held) == folded) {
+            return Err(StorageError::CategoryRequestWaiting(CategoryRequestId(*id)));
         }
         self.tx.execute(
             "INSERT INTO category_requests (change, name, kind, key_id, state, created_batch_id)
