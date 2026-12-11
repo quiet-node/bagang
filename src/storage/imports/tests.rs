@@ -2000,6 +2000,122 @@ fn a_pending_transaction_one_update_adds_and_removes_is_not_kept_by_its_posted_v
     );
 }
 
+/// Two provider copies, `p-1` at 400 and `p-2` at `second`, both on 2026-12-01, and a file row at 400 that links `p-1`'s copy.
+fn two_provider_copies_and_a_file_row(setup: &Setup, bank: &Bank, second: i64) {
+    setup.sync(
+        bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", second, "2026-12-01", "BUS", false),
+        ],
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    assert_eq!(
+        provider_links(path(setup)),
+        [(1, "p-1".to_owned(), true), (2, "p-2".to_owned(), true)]
+    );
+}
+
+#[test]
+fn a_copy_one_update_modifies_to_the_purchase_it_removes_is_matched_again_and_counted_once() {
+    let setup = setup();
+    let bank = setup.bank();
+    two_provider_copies_and_a_file_row(&setup, &bank, 450);
+    setup.provider_changes(
+        &bank,
+        vec![],
+        vec![provider("p-2", 400, "2026-12-01", "BUS", false)],
+        &["p-1"],
+    );
+    assert_eq!(
+        setup.counted(),
+        (1, 400),
+        "the provider and the file each report one purchase at 400"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [
+            (1, "p-1".to_owned(), false),
+            (2, "p-2".to_owned(), false),
+            (1, "p-2".to_owned(), true)
+        ]
+    );
+}
+
+#[test]
+fn a_copy_modified_to_a_purchase_the_provider_removed_before_is_matched_again_and_keeps_its_category()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    two_provider_copies_and_a_file_row(&setup, &bank, 450);
+    let category = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
+    let batch = crate::storage::testing::classify(&setup.path, TransactionId(2), category);
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    assert_eq!(setup.counted(), (2, 850));
+    let applied = setup.provider_changes(
+        &bank,
+        vec![],
+        vec![provider("p-2", 400, "2026-12-01", "BUS", false)],
+        &[],
+    );
+    assert_eq!((applied.added, applied.linked, applied.updated), (0, 0, 1));
+    assert_eq!(
+        setup.counted(),
+        (1, 400),
+        "the provider and the file each report one purchase at 400"
+    );
+    let copies: Vec<(i64, SetCategory, bool)> = transactions(path(&setup))
+        .into_iter()
+        .map(|stored| {
+            (
+                stored.amount,
+                (stored.category, stored.category_set_by),
+                stored.counted,
+            )
+        })
+        .collect();
+    assert_eq!(
+        copies,
+        [
+            (400, (Some(category), Some(batch)), true),
+            (400, (Some(category), Some(batch)), false)
+        ],
+        "the copy that stays counted takes the category of the copy the link left"
+    );
+}
+
+#[test]
+fn a_link_a_removal_would_move_onto_a_copy_the_same_update_modifies_away_stays() {
+    let setup = setup();
+    let bank = setup.bank();
+    two_provider_copies_and_a_file_row(&setup, &bank, 400);
+    setup.provider_changes(
+        &bank,
+        vec![],
+        vec![provider("p-2", 450, "2026-12-01", "BUS", false)],
+        &["p-1"],
+    );
+    let stored: Vec<(i64, bool)> = transactions(path(&setup))
+        .into_iter()
+        .map(|stored| (stored.amount, stored.counted))
+        .collect();
+    assert_eq!(
+        stored,
+        [(400, true), (450, true)],
+        "the file still reports its copy at 400, and the provider reports p-2 at 450"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [(1, "p-1".to_owned(), false), (2, "p-2".to_owned(), true)]
+    );
+}
+
 /// How many transactions of each (amount, day) a source reports.
 type Counts = std::collections::BTreeMap<(i64, u8), usize>;
 
@@ -2034,6 +2150,8 @@ enum Step {
     Rule,
     /// An agent's correction of one transaction that has a category, in a batch of its own.
     Correct(usize),
+    /// One provider update that modifies one posted transaction it still reports, the first one chosen, to (amount, day), and removes another it still reports, the second one chosen, when there is one.
+    Modify(usize, (i64, u8), Option<usize>),
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -2051,6 +2169,8 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|(chosen, pending)| Step::Classify(chosen, pending)),
         1 => Just(Step::Undo),
         1 => Just(Step::Rule),
+        2 => (any::<usize>(), (0_i64..2, 1_u8..3), prop::option::of(any::<usize>()))
+            .prop_map(|(modified, key, removed)| Step::Modify(modified, key, removed)),
     ]
 }
 
@@ -2122,6 +2242,24 @@ fn counted_by_id(path: &Path) -> std::collections::BTreeMap<i64, ((i64, u8), boo
         .collect()
 }
 
+/// The identifiers of the provider's transactions that a file links, live or not.
+fn file_linked_identifiers(path: &Path) -> std::collections::BTreeSet<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT DISTINCT provider.source_identifier FROM transaction_links AS provider
+             JOIN transaction_links AS file ON file.transaction_id = provider.transaction_id
+             WHERE provider.provider_connection_id IS NOT NULL AND provider.removed_at IS NULL
+                 AND file.file_import_id IS NOT NULL",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 /// The one count a query of the database returns.
 fn count(path: &Path, sql: &str) -> i64 {
     rusqlite::Connection::open(path)
@@ -2166,6 +2304,27 @@ fn every_order_counts_the_categorized_copy_when_a_purchase_is_sent_again_after_b
     .unwrap();
 }
 
+#[test]
+fn every_order_matches_again_a_copy_modified_beside_a_removal() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Modify(1, (0, 1), Some(0)),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_matches_again_a_copy_modified_after_a_removal() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Remove(0),
+        Step::Modify(0, (0, 1), None),
+    ])
+    .unwrap();
+}
+
 /// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11). A transaction a provider's link moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
 fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let setup = setup();
@@ -2179,8 +2338,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let mut classified: Vec<crate::storage::BatchId> = Vec::new();
     let mut rule_made = false;
     for step in steps {
-        // Only a removal moves a provider's link, and only these steps remove.
-        let removes = matches!(step, Step::Remove(_) | Step::Replace(..));
+        // Only a removal or a match again moves a provider's link, and only these steps do those.
+        let removes = matches!(step, Step::Remove(_) | Step::Replace(..) | Step::Modify(..));
         let links_before = provider_links(&setup.path).len();
         let categories_before = categories(&setup.path);
         let counted_before = counted_by_id(&setup.path);
@@ -2274,6 +2433,44 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     let import = &mut imports[place];
                     setup.exclude(import.0).unwrap();
                     import.2 = false;
+                }
+            }
+            Step::Modify(modified, key, removed) => {
+                // Only a posted transaction no file links, so the files' reports stay as the model holds them.
+                let filed = file_linked_identifiers(&setup.path);
+                let reported: Vec<usize> = (0..provided.len())
+                    .filter(|place| {
+                        provided[*place].2
+                            && provided[*place].3
+                            && !filed.contains(&provided[*place].0)
+                    })
+                    .collect();
+                if !reported.is_empty() {
+                    let place = reported[modified % reported.len()];
+                    let others: Vec<usize> = (0..provided.len())
+                        .filter(|other| provided[*other].3 && *other != place)
+                        .collect();
+                    let removed = removed
+                        .filter(|_| !others.is_empty())
+                        .map(|removed| others[removed % others.len()]);
+                    let (amount, day) = key;
+                    let sent = provider(
+                        &provided[place].0,
+                        100 + amount,
+                        &format!("2026-12-0{day}"),
+                        "SHOP",
+                        false,
+                    );
+                    let removed_ids: Vec<String> = removed
+                        .iter()
+                        .map(|removed| provided[*removed].0.clone())
+                        .collect();
+                    let removed_refs: Vec<&str> = removed_ids.iter().map(String::as_str).collect();
+                    setup.provider_changes(&bank, vec![], vec![sent], &removed_refs);
+                    provided[place].1 = key;
+                    if let Some(removed) = removed {
+                        provided[removed].3 = false;
+                    }
                 }
             }
             Step::Correct(chosen) => {

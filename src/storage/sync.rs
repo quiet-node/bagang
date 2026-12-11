@@ -433,9 +433,9 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies the removed, added and modified transactions of one update, in that order, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates (ADR-0006 decision 6). A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
+    /// Applies one update in three passes (ADR-0006 decision 6). First the bank facts of each added or modified transaction the connection still links, so a link a removal moves is decided on the facts as they are after the update and never rewrites a transaction another live source reports. Then the removals, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates. Then the matches: each transaction sent that the connection does not link live is matched or stored, and each one whose amount or posted date the first pass changed is matched again as a newly reported one would be. A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
     ///
-    /// Last, each transaction a removal moved a link to that has no category takes the category of the copy the link left, when that copy is no longer counted, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
+    /// Last, each transaction a removal or a match again moved a link to that has no category takes the category of the copy the link left, when that copy is no longer counted, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(
         &mut self,
         connection: ConnectionId,
@@ -445,57 +445,90 @@ impl Journal<'_> {
         let mut replacing = Vec::new();
         let mut supplied = Vec::new();
         let mut moved = Vec::new();
-        for removed in &changes.removed {
-            if self.end_link(connection, &removed.transaction_id, &mut moved)? {
-                applied.removed += 1;
-            }
-        }
         let removed: std::collections::HashSet<&str> = changes
             .removed
             .iter()
             .map(|removed| removed.transaction_id.as_str())
             .collect();
-        for transaction in changes.added.iter().chain(&changes.modified) {
-            if removed.contains(transaction.transaction_id.as_str()) {
+        let sent: Vec<&crate::plaid::Transaction> = changes
+            .added
+            .iter()
+            .chain(&changes.modified)
+            .filter(|transaction| !removed.contains(transaction.transaction_id.as_str()))
+            .collect();
+        // Each identifier the connection still links whose facts are applied first, and whether its amount or posted date changed.
+        let mut refreshed = std::collections::HashMap::new();
+        for transaction in &sent {
+            let Some(account) = self.account_of(connection, &transaction.account_id)? else {
                 continue;
+            };
+            let Some(held) = self
+                .held(connection, &transaction.transaction_id)?
+                .filter(|held| held.removed_at.is_none())
+            else {
+                continue;
+            };
+            let reported = Facts::reported(account, transaction);
+            let rematch = held.facts.amount != reported.amount
+                || held.facts.posted_date != reported.posted_date;
+            if self.update(&held, &reported)? {
+                applied.updated += 1;
             }
+            refreshed.insert(transaction.transaction_id.as_str(), rematch);
+        }
+        for removed in &changes.removed {
+            if self.end_link(connection, &removed.transaction_id, &mut moved)? {
+                applied.removed += 1;
+            }
+        }
+        for transaction in sent {
             let Some(account) = self.account_of(connection, &transaction.account_id)? else {
                 applied.unknown_account += 1;
                 continue;
             };
             let reported = Facts::reported(account, transaction);
-            let held = self.held(connection, &transaction.transaction_id)?;
-            let matched = match &held {
-                Some(held) if held.removed_at.is_none() => None,
-                _ => self.matching(connection, &reported)?,
-            };
-            let id = match (held, matched) {
-                (Some(held), Some(matched)) if matched != held.transaction => {
-                    applied.linked += 1;
-                    self.link(connection, matched, &transaction.transaction_id)?;
-                    supplied.push(matched);
-                    matched
-                }
-                (Some(held), _)
-                    if held.removed_at.is_none()
-                        || !self.has_live_link(connection, held.transaction)? =>
-                {
-                    if self.update(&held, &reported)? {
-                        applied.updated += 1;
+            let id = if let Some(rematch) = refreshed.get(transaction.transaction_id.as_str()) {
+                self.match_again(
+                    connection,
+                    &transaction.transaction_id,
+                    &reported,
+                    *rematch,
+                    &mut moved,
+                )?
+            } else {
+                let held = self.held(connection, &transaction.transaction_id)?;
+                let matched = match &held {
+                    Some(held) if held.removed_at.is_none() => None,
+                    _ => self.matching(connection, &reported)?,
+                };
+                match (held, matched) {
+                    (Some(held), Some(matched)) if matched != held.transaction => {
+                        applied.linked += 1;
+                        self.link(connection, matched, &transaction.transaction_id)?;
+                        supplied.push(matched);
+                        matched
                     }
-                    held.transaction
-                }
-                (_, Some(matched)) => {
-                    applied.linked += 1;
-                    self.link(connection, matched, &transaction.transaction_id)?;
-                    supplied.push(matched);
-                    matched
-                }
-                (_, None) => {
-                    applied.added += 1;
-                    let id = self.add(connection, &transaction.transaction_id, &reported)?;
-                    supplied.push(id);
-                    id
+                    (Some(held), _)
+                        if held.removed_at.is_none()
+                            || !self.has_live_link(connection, held.transaction)? =>
+                    {
+                        if self.update(&held, &reported)? {
+                            applied.updated += 1;
+                        }
+                        held.transaction
+                    }
+                    (_, Some(matched)) => {
+                        applied.linked += 1;
+                        self.link(connection, matched, &transaction.transaction_id)?;
+                        supplied.push(matched);
+                        matched
+                    }
+                    (_, None) => {
+                        applied.added += 1;
+                        let id = self.add(connection, &transaction.transaction_id, &reported)?;
+                        supplied.push(id);
+                        id
+                    }
                 }
             };
             let pending_id = transaction
@@ -698,6 +731,40 @@ impl Journal<'_> {
             params![transaction.0, connection.0],
             |row| row.get(0),
         )?)
+    }
+
+    /// The transaction this connection reports under `identifier`, whose facts this update applied before its removals. When `rematch`, because the update changed its amount or posted date, it is matched again as a newly reported one would be (ADR-0006 decision 6): when another transaction of the new facts, which the connection does not report, has more live sources than the held one has besides this connection, the connection's link moves to it, and the move is added to `moved` as (copy, transaction kept) for its category to carry.
+    fn match_again(
+        &mut self,
+        connection: ConnectionId,
+        identifier: &str,
+        reported: &Facts,
+        rematch: bool,
+        moved: &mut Vec<(TransactionId, TransactionId)>,
+    ) -> Result<TransactionId, StorageError> {
+        let held = self
+            .held(connection, identifier)?
+            .filter(|held| held.removed_at.is_none())
+            .ok_or_else(|| StorageError::Internal("a refreshed link is no longer live".into()))?;
+        if !rematch {
+            return Ok(held.transaction);
+        }
+        let Some(matched) = self.matching(connection, reported)? else {
+            return Ok(held.transaction);
+        };
+        let more: bool = self.tx.query_row(
+            "SELECT (SELECT count(*) FROM live_transaction_links WHERE transaction_id = ?1)
+                 > (SELECT count(*) FROM live_transaction_links WHERE transaction_id = ?2) - 1",
+            params![matched.0, held.transaction.0],
+            |row| row.get(0),
+        )?;
+        if !more {
+            return Ok(held.transaction);
+        }
+        self.end(held.link)?;
+        self.link(connection, matched, identifier)?;
+        moved.push((held.transaction, matched));
+        Ok(matched)
     }
 
     /// Ends this connection's link to the transaction it removed (ADR-0006 decision 11). When another live source still reports that transaction, and the connection reports another copy of the same purchase that fewer other live sources report, the connection's link to that copy moves to the transaction it removed, so the copies each source reports stay nested and the purchase is counted once, and the move is added to `moved` as (copy, transaction kept) for its category to carry. Returns whether a live link ended.
