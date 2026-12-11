@@ -1,6 +1,6 @@
 //! Runs `bagang account` against `bagang serve`: the owner commands that list, create, and close accounts over the owner socket (ADR-0024 decisions 12 and 13).
 
-use crate::common::{Folders, Server, stdout};
+use crate::common::{Folders, Server, create_key, point_at, stdout};
 use serde_json::Value;
 
 /// The answer printed by a `bagang` command.
@@ -39,6 +39,49 @@ fn the_owner_creates_lists_and_closes_accounts_over_the_owner_socket() {
     let unnamed = folders.run(&["account", "create", ""]);
     assert_eq!(unnamed.status.code(), Some(1), "{unnamed:?}");
     assert_eq!(printed(&unnamed)["error"]["code"], "account_name_invalid");
+}
+
+#[test]
+fn the_owner_undoes_the_close_of_an_account_with_bagang_undo_owner() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    point_at(&folders, &server);
+    let created = printed(&folders.run(&["account", "create", "Checking"]));
+    let id = created["data"]["id"].to_string();
+    folders.run(&["account", "close", &id]);
+    let key = create_key(&folders, "reader", "read-only");
+    let history = folders
+        .command(&["history"])
+        .env("BAGANG_API_KEY", &key)
+        .output()
+        .unwrap();
+    assert!(history.status.success(), "{history:?}");
+    let history = printed(&history);
+    let batch_of = |operation: &str| {
+        history["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["operation"] == operation)
+            .unwrap()["batch"]
+            .to_string()
+    };
+    let closed = batch_of("close_account");
+
+    let undone = folders.run(&["undo", &closed, "--owner"]);
+    assert!(undone.status.success(), "{undone:?}");
+    assert_eq!(printed(&undone)["data"]["restored"], 1);
+    let listed = printed(&folders.run(&["account", "list"]));
+    assert_eq!(listed["data"]["accounts"][0]["closed"], false);
+
+    let again = folders.run(&["undo", &closed, "--owner"]);
+    assert_eq!(again.status.code(), Some(1), "{again:?}");
+    assert_eq!(printed(&again)["error"]["code"], "already_undone");
+    let refused = folders.run(&["undo", &batch_of("create_account"), "--owner"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(printed(&refused)["error"]["code"], "batch_not_undoable");
+    let preview = folders.run(&["undo", &closed, "--owner", "--preview"]);
+    assert_eq!(preview.status.code(), Some(2), "{preview:?}");
 }
 
 #[test]

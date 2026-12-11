@@ -110,6 +110,7 @@ fn the_http_port_offers_no_owner_command() {
         "import_ofx",
         "import_csv",
         "exclude_import",
+        "owner_undo",
     ] {
         for path in [format!("/owner/{command}"), format!("/op/{command}")] {
             let response = http(&server.address, &post(&path, &headers));
