@@ -1,21 +1,29 @@
-//! The owner's undo of one named owner batch, where the batch's record allows it (ADR-0003 decisions 5 and 8, ADR-0006 decision 9, ADR-0024 decisions 13 and 14, ADR-0025 decision 20).
+//! The owner's undo of one named owner batch, where the batch's record allows it (ADR-0003 decisions 5 and 8, ADR-0006 decision 9, ADR-0009 decision 5, ADR-0024 decisions 13 and 14, ADR-0025 decision 20).
 
+use super::categories::fold;
+use super::category_requests::MERGED;
 use super::journal::{BatchId, Journal, Operation, Record};
 use super::sync::TransactionId;
-use super::undo::Undone;
-use super::{AccountId, ImportId, StorageError};
+use super::undo::{Change, Undone, change, one_more};
+use super::{AccountId, CategoryId, ImportId, StorageError};
 use rusqlite::{OptionalExtension, params};
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
-/// The operations whose owner batches the owner's undo accepts: their records say the owner can undo them (ADR-0006 decision 9, ADR-0024 decisions 13 and 14). Every other batch is refused: a provider sync is never undone, and key creation and removal, restore, account creation, an import, and connecting, repairing, or removing a connection cannot be undone (ADR-0003 decision 8).
-const OWNER_UNDOABLE: [Operation; 3] = [
+/// The operations whose owner batches the owner's undo accepts: their records say the owner can undo them (ADR-0006 decision 9, ADR-0009 decision 5, ADR-0024 decisions 13 and 14). Every other batch is refused: a provider sync is never undone, and key creation and removal, restore, account creation, an import, and connecting, repairing, or removing a connection cannot be undone (ADR-0003 decision 8).
+const OWNER_UNDOABLE: [Operation; 4] = [
     Operation::ExcludeImport,
     Operation::CloseAccount,
     Operation::MarkDuplicate,
+    Operation::ApproveCategoryRequest,
 ];
 
 /// Why the owner's undo refuses a batch that no record lets the owner undo.
-pub(crate) const NOT_AN_OWNER_UNDO: &str = "the owner undoes only a batch that excluded an import, closed an account, or marked a duplicate";
+pub(crate) const NOT_AN_OWNER_UNDO: &str = "the owner undoes only a batch that excluded an import, closed an account, marked a duplicate, or applied an approved category change";
+
+/// Why the owner's undo refuses the batch that applied an approved creation of a category: a category is never removed, and one made by mistake is merged into another (ADR-0003 decision 5, ADR-0009 decision 5).
+pub(crate) const CATEGORY_CREATED: &str =
+    "a category the owner approved is never removed; merge a category made by mistake into another";
 
 /// One journal entry of a batch the owner's undo accepts: the value it set on one record.
 enum Flag {
@@ -28,6 +36,38 @@ enum Flag {
         transaction: TransactionId,
         of: TransactionId,
     },
+}
+
+/// One change to a category that the batch applying an approved request made.
+enum Applied {
+    /// The category was renamed from `old` to `new`.
+    Renamed {
+        category: CategoryId,
+        old: String,
+        new: String,
+    },
+    /// The category's kind changed from `old` to `new`, as stored.
+    Kind {
+        category: CategoryId,
+        old: String,
+        new: String,
+    },
+    /// The category was merged into `into`.
+    Merged {
+        category: CategoryId,
+        into: CategoryId,
+    },
+}
+
+impl Applied {
+    /// The category and the field the entry names.
+    fn record(&self) -> (CategoryId, &'static str) {
+        match self {
+            Self::Renamed { category, .. } => (*category, "name"),
+            Self::Kind { category, .. } => (*category, "kind"),
+            Self::Merged { category, .. } => (*category, MERGED),
+        }
+    }
 }
 
 impl Flag {
@@ -44,7 +84,7 @@ impl Flag {
 }
 
 impl Journal<'_> {
-    /// Undoes `target`, an owner batch that excluded an import, closed an account, or marked a duplicate, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13). Any refusal rolls the whole batch back.
+    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since. An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
     pub(crate) fn owner_undo(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let found: Option<(String, String, Option<i64>)> = self
             .tx
@@ -69,6 +109,20 @@ impl Journal<'_> {
                 by: BatchId(by),
             });
         }
+        let undone = if operation == Operation::ApproveCategoryRequest.name() {
+            self.undo_approval(target)?
+        } else {
+            self.undo_flags(target)?
+        };
+        self.tx.execute(
+            "UPDATE batches SET undone_by_batch_id = ?1 WHERE id = ?2",
+            params![self.batch.0, target.0],
+        )?;
+        Ok(undone)
+    }
+
+    /// Undoes `target`, a batch that excluded an import, closed an account, or marked a duplicate.
+    fn undo_flags(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let mut undone = Undone::default();
         for flag in self.flags(target)? {
             if self.changed_since(target, &flag)? {
@@ -76,19 +130,194 @@ impl Journal<'_> {
                 continue;
             }
             self.clear(&flag)?;
-            if let Flag::Excluded(import) = flag {
-                self.nest_again(target, import)?;
+            match flag {
+                Flag::Excluded(import) => self.nest_again(target, import)?,
+                Flag::Duplicate { transaction, of } => {
+                    self.counted_once(target, transaction, of)?
+                }
+                Flag::Closed(_) => {}
             }
-            undone.restored = undone
-                .restored
-                .checked_add(1)
-                .ok_or_else(|| StorageError::Internal("a count overflowed".into()))?;
+            one_more(&mut undone.restored)?;
         }
-        self.tx.execute(
-            "UPDATE batches SET undone_by_batch_id = ?1 WHERE id = ?2",
-            params![self.batch.0, target.0],
-        )?;
         Ok(undone)
+    }
+
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since: `transaction` would count again beside the transaction those marks lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes the later mark first.
+    fn counted_once(
+        &self,
+        target: BatchId,
+        transaction: TransactionId,
+        of: TransactionId,
+    ) -> Result<(), StorageError> {
+        let mut kept = of;
+        let mut seen = BTreeSet::from([transaction, of]);
+        while let (Some(next), _) = self.marking(kept)? {
+            if !seen.insert(next) {
+                break;
+            }
+            kept = next;
+        }
+        if kept != of {
+            return Err(StorageError::UndoWouldCountTwice {
+                batch: target,
+                transactions: vec![transaction, kept],
+            });
+        }
+        Ok(())
+    }
+
+    /// Undoes `target`, the batch that applied an approved category request (ADR-0009 decision 5): a rename, a change of kind, or a merge. A category whose name or kind a later batch changed is left as it is and reported. A merged category is offered again, each rule the merge re-pointed gets its category back with every transaction the rule still sets, and each transaction the merge moved gets its old category and what set it, through the rules and transactions it carried over to (ADR-0003 decision 5, ADR-0004 decision 12). The request stays approved, so it never applies again. A creation is refused: a category is never removed, and one made by mistake is merged into another.
+    fn undo_approval(&mut self, target: BatchId) -> Result<Undone, StorageError> {
+        let (categories, changes) = self.applied(target)?;
+        let mut undone = Undone::default();
+        for applied in categories {
+            let (category, field) = applied.record();
+            if self.category_changed_since(target, category, field)? {
+                undone.left.push(Record::Category(category));
+                continue;
+            }
+            match applied {
+                Applied::Renamed { category, old, new } => {
+                    let taken: bool = self.tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM categories WHERE folded_name = ?1 AND id <> ?2)",
+                        params![fold(&old), category.0],
+                        |row| row.get(0),
+                    )?;
+                    if taken {
+                        return Err(StorageError::OldNameTaken(category));
+                    }
+                    self.tx.execute(
+                        "UPDATE categories SET name = ?1, folded_name = ?2 WHERE id = ?3",
+                        params![old, fold(&old), category.0],
+                    )?;
+                    self.record(
+                        Record::Category(category),
+                        Some(field),
+                        Some(&json!(new)),
+                        Some(&json!(old)),
+                    )?;
+                }
+                Applied::Kind { category, old, new } => {
+                    self.tx.execute(
+                        "UPDATE categories SET kind = ?1 WHERE id = ?2",
+                        params![old, category.0],
+                    )?;
+                    self.record(
+                        Record::Category(category),
+                        Some(field),
+                        Some(&json!(new)),
+                        Some(&json!(old)),
+                    )?;
+                }
+                Applied::Merged { category, into } => {
+                    self.tx.execute(
+                        "UPDATE categories SET merged_into_category_id = NULL WHERE id = ?1",
+                        params![category.0],
+                    )?;
+                    self.record(
+                        Record::Category(category),
+                        Some(field),
+                        Some(&json!(into.0)),
+                        Some(&json!(null)),
+                    )?;
+                }
+            }
+            one_more(&mut undone.restored)?;
+        }
+        let reversed = self.reverse(target, &changes)?;
+        undone.restored = undone
+            .restored
+            .checked_add(reversed.restored)
+            .ok_or_else(|| StorageError::Internal("a count overflowed".into()))?;
+        undone.left.extend(reversed.left);
+        Ok(undone)
+    }
+
+    /// The journal entries of `target`, the batch that applied an approved request, in the order written: the changes to categories, and the changes to rules and transactions. The entries that record the answer on the request are not undone. A batch that created a category is refused.
+    fn applied(&self, target: BatchId) -> Result<(Vec<Applied>, Vec<Change>), StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT category_id, category_request_id, transaction_id, rule_id, field, old_value, new_value
+             FROM journal_entries WHERE batch_id = ?1 ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![target.0], |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut categories = Vec::new();
+        let mut changes = Vec::new();
+        for row in rows {
+            let (category, request, transaction, rule, field, old, new) = row?;
+            let (field, old, new) = (field.as_deref(), old.as_deref(), new.as_deref());
+            if request.is_some() {
+                continue;
+            }
+            if let Some(category) = category.map(CategoryId) {
+                let text = |value: Option<&str>| -> Result<String, StorageError> {
+                    serde_json::from_str(value.unwrap_or("null"))
+                        .map_err(|error| StorageError::Internal(Box::new(error)))
+                };
+                categories.push(match field {
+                    None => {
+                        return Err(StorageError::BatchNotUndoable {
+                            batch: target,
+                            reason: CATEGORY_CREATED,
+                        });
+                    }
+                    Some("name") => Applied::Renamed {
+                        category,
+                        old: text(old)?,
+                        new: text(new)?,
+                    },
+                    Some("kind") => Applied::Kind {
+                        category,
+                        old: text(old)?,
+                        new: text(new)?,
+                    },
+                    Some(MERGED) => {
+                        let into: Value = serde_json::from_str(new.unwrap_or("null"))
+                            .map_err(|error| StorageError::Internal(Box::new(error)))?;
+                        let into = into.as_i64().map(CategoryId).ok_or_else(|| {
+                            StorageError::Internal("a merge's entry has no category".into())
+                        })?;
+                        Applied::Merged { category, into }
+                    }
+                    Some(_) => {
+                        return Err(StorageError::Internal(
+                            "the batch holds a category entry that no approval writes".into(),
+                        ));
+                    }
+                });
+                continue;
+            }
+            changes.push(change(transaction, rule, field, old, new)?.ok_or_else(|| {
+                StorageError::Internal(
+                    "the batch holds a journal entry that no approval writes".into(),
+                )
+            })?);
+        }
+        Ok((categories, changes))
+    }
+
+    /// Whether a batch after `target` wrote an entry on `field` of `category`.
+    fn category_changed_since(
+        &self,
+        target: BatchId,
+        category: CategoryId,
+        field: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM journal_entries
+                 WHERE category_id = ?1 AND field = ?2 AND batch_id > ?3)",
+            params![category.0, field, target.0],
+            |row| row.get(0),
+        )?)
     }
 
     /// Every journal entry of `batch`, in the order written. Each must set an import's `excluded` or an account's `closed` from false to true, or mark a transaction that was marked as no duplicate.

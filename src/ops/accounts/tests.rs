@@ -4,7 +4,9 @@ use super::{
 };
 use crate::ops::{Agent, Caller, CreateKeyRequest, HistoryRequest, OpError, create_key, history};
 use crate::storage::testing::{StoredBatch, add_account, add_connection, batches};
-use crate::storage::{self, Account, AccountId, DATABASE_FILE, Database, KeyKind, Opened, Record};
+use crate::storage::{
+    self, Account, AccountId, BatchId, DATABASE_FILE, Database, KeyKind, Opened, Record,
+};
 use serde_json::json;
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -132,7 +134,10 @@ async fn closing_an_account_keeps_it_listed_as_closed_in_one_owner_batch() {
     let account = create(&fixture, "Savings").await.unwrap();
     assert_eq!(
         close(&fixture, account.id).await.unwrap(),
-        ClosedAccount { closed: true }
+        ClosedAccount {
+            closed: true,
+            batch: Some(BatchId(2))
+        }
     );
     assert_eq!(
         batches(&fixture.path),
@@ -150,7 +155,10 @@ async fn closing_a_closed_account_again_changes_nothing() {
     close(&fixture, account.id).await.unwrap();
     assert_eq!(
         close(&fixture, account.id).await.unwrap(),
-        ClosedAccount { closed: false }
+        ClosedAccount {
+            closed: false,
+            batch: None
+        }
     );
     assert_eq!(batches(&fixture.path).len(), 2);
 }

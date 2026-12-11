@@ -278,6 +278,7 @@ fn raw(actor: &str, key: Option<i64>, request: Option<i64>, new: Option<&str>) -
         field: None,
         old: None,
         new: new.map(str::to_owned),
+        undone_by: None,
     }
 }
 

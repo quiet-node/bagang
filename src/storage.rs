@@ -60,6 +60,8 @@ pub(crate) use sync::{
     Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, TransactionId,
 };
 pub(crate) use sync_status::AccountStatus;
+#[cfg(test)]
+pub(crate) use undo::RULE_CHANGED;
 pub(crate) use upgrade::SCHEMA_VERSION;
 
 use connection::Role;
@@ -119,6 +121,15 @@ pub(crate) enum StorageError {
         category: CategoryId,
         batch: BatchId,
     },
+    /// An undo would give a rule or a transaction `category`, which the batch `batch` merged into another since (ADR-0003 decision 5).
+    #[error("the category an undo would restore was merged into another since")]
+    CategoryMerged {
+        category: CategoryId,
+        batch: BatchId,
+    },
+    /// The owner's undo of a rename would give `category` back a name another category took since (ADR-0009 decision 6).
+    #[error("another category holds the name the undo would give back")]
+    OldNameTaken(CategoryId),
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,

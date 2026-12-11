@@ -470,6 +470,15 @@ pub(crate) enum OpError {
         category: CategoryId,
         batch: BatchId,
     },
+    /// An undo would give a rule or a transaction a category that the batch `merge` merged into another since; the owner undoes that merge first (ADR-0003 decision 5, ADR-0025 decision 22).
+    #[error("undoing the batch would restore category {}, which batch {} merged into another since", category.0, merge.0)]
+    CategoryMerged {
+        category: CategoryId,
+        merge: BatchId,
+    },
+    /// The owner's undo of a rename would give the category back a name that another category took since; names stay unique (ADR-0009 decision 6).
+    #[error("another category took the name the undo would give back to category {} since", category.0)]
+    OldNameTaken { category: CategoryId },
 }
 
 /// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
@@ -570,6 +579,8 @@ impl OpError {
             Self::CategoryKindsDiffer { .. } => "category_kinds_differ",
             Self::CategoryKindUnchanged { .. } => "category_kind_unchanged",
             Self::CategoryChanged { .. } => "category_changed",
+            Self::CategoryMerged { .. } => "category_merged",
+            Self::OldNameTaken { .. } => "old_name_taken",
         }
     }
 
@@ -715,7 +726,7 @@ impl OpError {
                 "nothing more to undo: the batch is reversed already, and sending the undo again changes nothing"
             }
             Self::UndoWouldCountTwice { .. } => {
-                "nothing changed; exclude the other import that reports one of the transactions named, then undo again"
+                "nothing changed; for an excluded import, exclude the other import that reports one of the transactions named; for a duplicate mark, undo the later mark of the transaction it kept first; then undo again"
             }
             Self::DuplicateOfItself { .. } => {
                 "name the copy to mark and, with --of, the other transaction to keep"
@@ -741,6 +752,12 @@ impl OpError {
             }
             Self::CategoryChanged { .. } => {
                 "decline the request: bagang request decline <id>; the agent can ask again for the categories as they are now"
+            }
+            Self::CategoryMerged { .. } => {
+                "nothing changed; only the owner undoes the merge, with bagang undo <merge batch> --owner, and then this undo can be sent again"
+            }
+            Self::OldNameTaken { .. } => {
+                "nothing changed; rename the category that holds the name now, on an approved request, then undo again"
             }
         }
     }
@@ -768,6 +785,11 @@ impl From<StorageError> for OpError {
             StorageError::CategoryChanged { category, batch } => {
                 Self::CategoryChanged { category, batch }
             }
+            StorageError::OldNameTaken(category) => Self::OldNameTaken { category },
+            StorageError::CategoryMerged { category, batch } => Self::CategoryMerged {
+                category,
+                merge: batch,
+            },
             StorageError::AccountNotFound => Self::AccountNotFound,
             StorageError::TransactionNotInQueue(transaction) => {
                 Self::TransactionNotInQueue { transaction }

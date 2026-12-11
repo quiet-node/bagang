@@ -76,16 +76,28 @@ async fn the_owner_marks_a_duplicate_which_stops_being_counted_until_the_owner_u
     let kept = fixture.posted("2026-12-01");
     let copy = fixture.posted("2026-12-03");
     let answer = fixture.mark(Caller::Owner, copy, kept).await.unwrap();
-    assert_eq!(answer, MarkedDuplicate { marked: true });
+    let marked = BatchId(*batch_ids(&fixture.path).last().unwrap());
+    assert_eq!(
+        answer,
+        MarkedDuplicate {
+            marked: true,
+            batch: Some(marked)
+        }
+    );
     assert_eq!(
         serde_json::to_value(&answer).unwrap(),
-        serde_json::json!({"marked": true})
+        serde_json::json!({"marked": true, "batch": marked.0})
     );
     assert_eq!(fixture.counted(), [true, false]);
-    let marked = BatchId(*batch_ids(&fixture.path).last().unwrap());
 
     let again = fixture.mark(Caller::Owner, copy, kept).await.unwrap();
-    assert_eq!(again, MarkedDuplicate { marked: false });
+    assert_eq!(
+        again,
+        MarkedDuplicate {
+            marked: false,
+            batch: None
+        }
+    );
     assert_eq!(*batch_ids(&fixture.path).last().unwrap(), marked.0);
 
     let request = OwnerUndoRequest { batch: marked };
