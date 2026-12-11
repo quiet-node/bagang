@@ -2577,15 +2577,16 @@ fn standing_undone(path: &Path) -> std::collections::BTreeSet<crate::storage::Ba
     undone
 }
 
-/// The identifiers of the provider's transactions that a file links, live or not.
-fn file_linked_identifiers(path: &Path) -> std::collections::BTreeSet<String> {
+/// The identifiers of the provider's transactions that a file or another connection links, live or not.
+fn shared_identifiers(path: &Path) -> std::collections::BTreeSet<String> {
     let conn = rusqlite::Connection::open(path).unwrap();
     let mut statement = conn
         .prepare(
             "SELECT DISTINCT provider.source_identifier FROM transaction_links AS provider
-             JOIN transaction_links AS file ON file.transaction_id = provider.transaction_id
+             JOIN transaction_links AS other ON other.transaction_id = provider.transaction_id
              WHERE provider.provider_connection_id IS NOT NULL AND provider.removed_at IS NULL
-                 AND file.file_import_id IS NOT NULL",
+                 AND (other.file_import_id IS NOT NULL
+                     OR other.provider_connection_id <> provider.provider_connection_id)",
         )
         .unwrap();
     statement
@@ -2866,8 +2867,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 }
             }
             Step::Modify(modified, key, removed) => {
-                // Only a posted transaction no file links, so the files' reports stay as the model holds them.
-                let filed = file_linked_identifiers(&setup.path);
+                // Only a posted transaction no file and no other connection links, so their reports stay as the model holds them.
+                let filed = shared_identifiers(&setup.path);
                 let reported: Vec<usize> = sent_by(&provided, current)
                     .into_iter()
                     .filter(|place| {
