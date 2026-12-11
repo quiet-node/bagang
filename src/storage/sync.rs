@@ -429,7 +429,7 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies the removed, added and modified transactions of one update, in that order, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates (ADR-0006 decision 6). Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
+    /// Applies the removed, added and modified transactions of one update, in that order, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates (ADR-0006 decision 6). A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
     ///
     /// Last, each transaction a removal moved a link to that has no category takes the category of the copy the link left, when that copy is no longer counted, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(
@@ -446,7 +446,15 @@ impl Journal<'_> {
                 applied.removed += 1;
             }
         }
+        let removed: std::collections::HashSet<&str> = changes
+            .removed
+            .iter()
+            .map(|removed| removed.transaction_id.as_str())
+            .collect();
         for transaction in changes.added.iter().chain(&changes.modified) {
+            if removed.contains(transaction.transaction_id.as_str()) {
+                continue;
+            }
             let Some(account) = self.account_of(connection, &transaction.account_id)? else {
                 applied.unknown_account += 1;
                 continue;

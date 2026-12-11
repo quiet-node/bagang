@@ -635,10 +635,21 @@ impl Setup {
         added: Vec<crate::plaid::Transaction>,
         removed: &[&str],
     ) -> Applied {
+        self.provider_changes(bank, added, vec![], removed)
+    }
+
+    /// Applies one provider update that adds `added`, sends `modified` again, and removes the transactions it supplied under `removed`.
+    fn provider_changes(
+        &self,
+        bank: &Bank,
+        added: Vec<crate::plaid::Transaction>,
+        modified: Vec<crate::plaid::Transaction>,
+        removed: &[&str],
+    ) -> Applied {
         let from = crate::storage::testing::connection(&self.path, bank.connection).cursor;
         let changes = crate::plaid::Changes {
             added,
-            modified: vec![],
+            modified,
             removed: removed
                 .iter()
                 .map(|id| crate::plaid::Removed {
@@ -1845,6 +1856,84 @@ fn a_purchase_sent_again_links_the_oldest_of_two_copies_no_live_source_reports()
         copies,
         [((None, None), true), ((Some(category), Some(batch)), false)],
         "the oldest candidate is taken (ADR-0006 decision 2), so the category stays on the copy no longer counted"
+    );
+}
+
+#[test]
+fn an_identifier_one_update_both_adds_and_removes_is_not_stored_live() {
+    let setup = setup();
+    let bank = setup.bank();
+    let applied = setup.provider_update(
+        &bank,
+        vec![
+            provider("t-1", 400, "2026-12-01", "BUS", false),
+            provider("t-2", 400, "2026-12-01", "BUS", false),
+        ],
+        &["t-1"],
+    );
+    assert_eq!(
+        (applied.added, applied.linked, applied.removed),
+        (1, 0, 0),
+        "the removal wins, and no link of t-1 existed to end"
+    );
+    assert_eq!(setup.counted(), (1, 400), "only t-2 is counted");
+}
+
+#[test]
+fn a_held_transaction_one_update_both_modifies_and_removes_ends_removed() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let applied = setup.provider_changes(
+        &bank,
+        vec![],
+        vec![provider("p-1", 450, "2026-12-01", "BUS", false)],
+        &["p-1"],
+    );
+    assert_eq!(
+        (
+            applied.added,
+            applied.linked,
+            applied.updated,
+            applied.removed
+        ),
+        (0, 0, 0, 1)
+    );
+    assert_eq!(setup.counted(), (0, 0), "the removal wins");
+    assert_eq!(provider_links(path(&setup)), [(1, "p-1".to_owned(), false)]);
+    assert_eq!(
+        transactions(path(&setup))[0].amount,
+        400,
+        "the bank facts of a removed transaction are not changed"
+    );
+}
+
+#[test]
+fn a_pending_transaction_one_update_adds_and_removes_is_not_kept_by_its_posted_version() {
+    let setup = setup();
+    let bank = setup.bank();
+    let mut posted = provider("p-2", 400, "2026-12-01", "BUS", false);
+    posted.pending_transaction_id = Some("p-1".to_owned());
+    let applied = setup.provider_update(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", true), posted],
+        &["p-1"],
+    );
+    assert_eq!(
+        (applied.added, applied.removed, applied.replaced_pending),
+        (1, 0, 0)
+    );
+    assert_eq!(setup.counted(), (1, 400));
+    assert_eq!(
+        count(
+            &setup.path,
+            "SELECT count(*) FROM live_pending_transactions"
+        ),
+        0,
+        "the pending line does not hold the removed pending transaction"
     );
 }
 
