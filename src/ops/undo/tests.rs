@@ -728,7 +728,7 @@ async fn undo_follows_a_category_carried_twice_to_the_copy_that_stays_counted() 
 }
 
 #[tokio::test]
-async fn a_pending_category_carried_in_the_update_that_moves_the_link_reaches_the_copy_that_stays_counted()
+async fn a_pending_category_carried_in_the_update_that_removes_the_purchase_reaches_the_counted_copy()
  {
     let e = engine();
     let full = e.agent("claude", KeyKind::Full).await;
@@ -736,18 +736,22 @@ async fn a_pending_category_carried_in_the_update_that_moves_the_link_reaches_th
     e.sync(vec![posted_version()], &["p-1", "p-2"])
         .await
         .unwrap();
-    assert_eq!(e.counted(), [true, false, false]);
+    assert_eq!(
+        e.counted(),
+        [true, false],
+        "the posted version links to the copy the file reports, and no new transaction is added"
+    );
     assert_eq!(
         e.categories(),
-        vec![(Some(DINING.0), Some(classified), None); 3],
+        vec![(Some(DINING.0), Some(classified), None); 2],
         "the counted copy holds the category the update carried"
     );
 
     let undone = e.undo(&full, classified, false).await.unwrap();
 
-    assert_eq!(undone.restored, 3);
+    assert_eq!(undone.restored, 2);
     assert!(undone.left.is_empty());
-    assert_eq!(e.categories(), vec![(None, None, None); 3]);
+    assert_eq!(e.categories(), vec![(None, None, None); 2]);
 }
 
 #[tokio::test]
@@ -772,6 +776,139 @@ async fn a_posted_version_whose_category_changed_since_is_left_and_reported() {
     assert_eq!(
         e.categories(),
         vec![(None, None, None), (Some(GROCERIES.0), Some(changed), None)]
+    );
+}
+
+/// A pending purchase `p-1`, then its posted version `t-1` that replaces it, sent in one update.
+async fn post_the_pending_purchase(e: &Engine) -> TransactionId {
+    let mut posted = provided("t-1", "CAFE POSTED", false);
+    posted.pending_transaction_id = Some("p-1".to_owned());
+    e.sync(vec![posted], &["p-1"]).await.unwrap();
+    e.id_of("CAFE POSTED")
+}
+
+#[tokio::test]
+async fn undoing_a_correction_keeps_the_restored_category_following_its_pending_transaction() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    e.sync(vec![provided("p-1", "CAFE", true)], &[])
+        .await
+        .unwrap();
+    let pending = e.id_of("CAFE");
+    let classified = e.classify(&full, vec![direct(pending, DINING)]).await;
+    let corrected = e
+        .correct_transaction(&full, pending, DINING, GROCERIES)
+        .await;
+    post_the_pending_purchase(&e).await;
+    assert_eq!(
+        e.categories(),
+        vec![(Some(GROCERIES.0), Some(corrected), None); 2]
+    );
+
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+    assert_eq!((undone.restored, undone.left.len()), (2, 0));
+    assert_eq!(
+        e.categories(),
+        vec![(Some(DINING.0), Some(classified), None); 2],
+        "the posted version gets the category the undo restores on its pending version"
+    );
+
+    let undone = e.undo(&full, classified, false).await.unwrap();
+    assert_eq!((undone.restored, undone.left.len()), (2, 0));
+    assert_eq!(
+        e.categories(),
+        vec![(None, None, None); 2],
+        "undoing the first batch reaches the posted version too"
+    );
+}
+
+#[tokio::test]
+async fn undoing_an_undo_never_reaches_a_posted_version_the_undone_batch_never_set() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    e.sync(vec![provided("p-1", "CAFE", true)], &[])
+        .await
+        .unwrap();
+    let pending = e.id_of("CAFE");
+    e.classify(&full, vec![merchant(pending, DINING, "CAFE")])
+        .await;
+    let rule = RuleId(1);
+    post_the_pending_purchase(&e).await;
+    let corrected = e
+        .correct_transaction(&full, pending, DINING, GROCERIES)
+        .await;
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+    let undo = undone.batch.unwrap();
+    assert_eq!(
+        e.categories(),
+        vec![(Some(DINING.0), None, Some(rule)); 2],
+        "the posted version kept the category its rule carried; the correction never reached it"
+    );
+
+    let undone = e.undo(&full, undo, false).await.unwrap();
+
+    assert_eq!((undone.restored, undone.left.len()), (1, 0));
+    assert_eq!(
+        e.categories(),
+        vec![
+            (Some(GROCERIES.0), Some(corrected), None),
+            (Some(DINING.0), None, Some(rule))
+        ],
+        "the undo of the undo changes only what that undo changed"
+    );
+}
+
+#[tokio::test]
+async fn an_undo_never_reaches_a_transaction_through_a_carry_that_an_earlier_undo_reversed() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    e.sync(
+        vec![
+            provided("p-1", "CAFE", false),
+            provided("p-2", "CAFE 2", false),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    e.import("CAFE").await;
+    let (kept, copy) = (e.id_of("CAFE"), e.id_of("CAFE 2"));
+    let first = e.classify(&full, vec![direct(copy, DINING)]).await;
+    e.sync(vec![], &["p-1"]).await.unwrap();
+    e.undo(&full, first, false).await.unwrap();
+    assert_eq!(e.categories(), vec![(None, None, None); 2]);
+    let other = e.classify(&full, vec![direct(kept, DINING)]).await;
+    // A file of two rows links the copy the moved link left, so it is counted and waits in the queue again.
+    let account = e.account;
+    let rows: Vec<_> = (0..2)
+        .map(|_| storage::ImportedRow {
+            identifier: None,
+            posted: "2026-12-02".parse().unwrap(),
+            amount: Cents::new(1234),
+            description: BankText::new("CAFE".to_owned()),
+        })
+        .collect();
+    let owner = storage::NewBatch {
+        actor: storage::Actor::Owner,
+        operation: storage::Operation::ImportFile,
+        now: now(),
+    };
+    e.database
+        .write(owner, storage::Mode::Save, move |journal| {
+            journal.import_file(account, "april.csv", storage::Format::Csv, &rows)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let third = e.classify(&full, vec![direct(copy, DINING)]).await;
+
+    let undone = e.undo(&full, third, false).await.unwrap();
+
+    assert_eq!((undone.restored, undone.left.len()), (1, 0));
+    assert_eq!(
+        e.categories(),
+        vec![(Some(DINING.0), Some(other), None), (None, None, None)],
+        "the copy that stays, set by another batch since, is never reached"
     );
 }
 
