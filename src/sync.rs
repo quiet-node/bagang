@@ -43,8 +43,9 @@ impl Report {
             Outcome::Synced {
                 applied, skipped, ..
             } => format!(
-                "added {}, updated {}, removed {}, pending replaced {}; skipped {} not in US dollars, {} for an unknown account, {} unreadable",
+                "added {}, linked {}, updated {}, removed {}, pending replaced {}; skipped {} not in US dollars, {} for an unknown account, {} unreadable",
                 applied.added,
+                applied.linked,
                 applied.updated,
                 applied.removed,
                 applied.replaced_pending,
@@ -147,7 +148,7 @@ pub(crate) async fn poll(
         let report = sync(database, client, connection, now).await;
         match &report.outcome {
             Outcome::Synced { applied, .. } => {
-                let count = applied.added + applied.updated + applied.removed;
+                let count = applied.added + applied.linked + applied.updated + applied.removed;
                 tracing::info!(op = "bank_sync", count, "{}", report.summary());
             }
             Outcome::Removed => tracing::warn!(op = "bank_sync", "{}", report.summary()),
