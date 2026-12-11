@@ -31,6 +31,17 @@ fn the_owner_imports_an_ofx_file_by_a_relative_path_into_an_open_account() {
     assert_eq!(report["data"]["skipped"], 0, "{report}");
     assert_eq!(report["data"]["import"], 1, "{report}");
 
+    let overlapping = folders
+        .command(&["import", "ofx", "march.qfx", "--account", &id])
+        .current_dir(work.path())
+        .output()
+        .unwrap();
+    assert!(overlapping.status.success(), "{overlapping:?}");
+    let report = printed(&overlapping);
+    assert_eq!(report["data"]["added"], 0, "{report}");
+    assert_eq!(report["data"]["linked"], 2, "{report}");
+    assert_eq!(report["data"]["import"], 2, "{report}");
+
     let missing = folders
         .command(&["import", "ofx", "april.ofx", "--account", &id])
         .current_dir(work.path())
