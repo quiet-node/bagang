@@ -246,12 +246,26 @@ fn keep<T: Send + 'static>(
 }
 
 impl Database {
-    /// Stores `new` as a waiting session, unless a session is open: then nothing is stored, and the open one is returned with `false`. One sign-in is open at a time.
+    /// Stores `new` as a waiting session, unless a session is open: then nothing is stored, and the open one is returned with `false`. One sign-in is open at a time. A repair of a removed connection is refused with [`StorageError::ConnectionRemoved`], and of an unknown one with [`StorageError::ConnectionNotFound`], and stores nothing.
     pub(crate) fn start_sign_in(
         &self,
         new: NewSignIn,
     ) -> Reply<Result<(SignIn, bool), StorageError>> {
         keep(self, move |tx| {
+            if let SignInKind::Repair(connection) = new.kind {
+                let removed: Option<bool> = tx
+                    .query_row(
+                        "SELECT removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
+                        [connection.0],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                match removed {
+                    None => return Err(StorageError::ConnectionNotFound),
+                    Some(true) => return Err(StorageError::ConnectionRemoved),
+                    Some(false) => {}
+                }
+            }
             if let Some(open) = open_in(tx)? {
                 return Ok((open, false));
             }

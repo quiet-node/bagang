@@ -1539,3 +1539,98 @@ fn a_connection_s_token_is_read_with_whether_it_was_removed() {
     assert!(read(setup.connection).unwrap().removed);
     assert!(read(ConnectionId(99)).is_none());
 }
+
+#[test]
+fn an_update_fetched_before_the_owner_removed_the_connection_saves_nothing() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 100, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    // The poll fetched from "c1"; the owner removes the connection before the update is saved.
+    assert!(
+        setup
+            .database
+            .remove_connection(setup.connection, now(1))
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    );
+    let before = batches(path(&setup)).len();
+    let fetched = [
+        update(
+            vec![posted("t-2", 200, "2026-12-02", "B")],
+            vec![],
+            &[],
+            "c2",
+        ),
+        update(vec![], vec![], &[], "c2"),
+    ];
+    for changes in fetched {
+        let error = setup.apply_from("c1", changes, 2).unwrap_err();
+        assert!(
+            matches!(error, crate::storage::StorageError::ConnectionRemoved),
+            "{error}"
+        );
+    }
+    assert_eq!(batches(path(&setup)).len(), before);
+    assert_eq!(transactions(path(&setup)).len(), 1);
+    let stored = connection(path(&setup), setup.connection);
+    assert_eq!(stored.cursor, "c1");
+    assert_eq!(stored.last_ok_at, Some(now(0).as_millisecond()));
+    assert_eq!(stored.removed_at, Some(now(1).as_millisecond()));
+}
+
+#[test]
+fn a_connection_the_provider_no_longer_knows_ends_its_waiting_repair() {
+    let setup = setup();
+    let new = |kind| crate::storage::NewSignIn {
+        kind,
+        link_token: crate::secret::Secret::new("sentinel-link-token".to_owned()),
+        url: crate::secret::Secret::new("https://hosted.plaid.example/link/1".to_owned()),
+        expires_at: now(30),
+        now: now(0),
+    };
+    let (repair, made) = setup
+        .database
+        .start_sign_in(new(crate::storage::SignInKind::Repair(setup.connection)))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(made);
+    setup
+        .database
+        .remove_gone_connection(setup.connection, now(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let read = setup
+        .database
+        .read(move |reader| reader.sign_in(repair.id))
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.state, crate::storage::SignInState::Cancelled);
+    let ended_at: Option<i64> = setup
+        .raw()
+        .query_row(
+            "SELECT ended_at FROM sign_in_sessions WHERE id = ?1",
+            [repair.id.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ended_at, Some(now(1).as_millisecond()));
+    let (_, made) = setup
+        .database
+        .start_sign_in(new(crate::storage::SignInKind::Connect))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert!(made, "no open sign-in blocks a connect");
+}

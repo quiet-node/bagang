@@ -277,6 +277,45 @@ async fn a_connection_the_provider_no_longer_knows_is_marked_removed_and_named_i
 }
 
 #[tokio::test]
+async fn an_update_fetched_before_the_owner_removed_the_connection_saves_nothing_and_is_no_failure()
+{
+    let setup = setup();
+    let fake = serve(vec![page("first_loading.json")]).await;
+    let polled = setup
+        .database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap()
+        .remove(0);
+    assert!(
+        setup
+            .database
+            .remove_connection(setup.connection, at(0))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let before = batches(setup.path()).len();
+    let report = sync(&setup.database, &fake.client(), polled, at(1)).await;
+    assert_eq!(report.outcome, Outcome::RemovedMeanwhile);
+    assert!(!report.failed());
+    assert_eq!(
+        report.summary(),
+        format!(
+            "bank connection {} was removed while its update was fetched; nothing was saved",
+            setup.connection.0
+        )
+    );
+    assert!(transactions(setup.path()).is_empty());
+    assert_eq!(batches(setup.path()).len(), before);
+    let stored = connection(setup.path(), setup.connection);
+    assert_eq!(stored.cursor, "");
+    assert_eq!(stored.last_ok_at, None);
+    assert_eq!(stored.last_error, None);
+}
+
+#[tokio::test]
 async fn a_poll_syncs_every_connection_and_one_failure_never_stops_the_others() {
     let setup = setup();
     let second = add_connection(setup.path(), "item-2", "sentinel-second-token");
