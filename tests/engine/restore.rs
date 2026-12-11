@@ -1,7 +1,8 @@
 //! Restore over the owner socket, and the mode of a database newer than the engine.
 
 use crate::common::{
-    Folders, Server, VERSION, create_key, http, owner, post, status, stdout, wait_until,
+    Folders, Server, VERSION, create_key, http, owner, post, set_mode, status, stderr, stdout,
+    wait_until,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -137,4 +138,44 @@ fn a_restore_of_a_file_that_is_not_a_backup_changes_nothing() {
     );
     let listed = folders.run(&["key", "list"]);
     assert!(stdout(&listed).contains(r#""total":1"#), "{listed:?}");
+}
+
+#[test]
+fn a_backup_with_no_bank_connection_is_restored_under_stored_keys_with_no_lost_connection_notice() {
+    let folders = Folders::new();
+    fs::write(
+        folders.data.join("plaid-keys.json"),
+        r#"{"environment": "production", "client_id": "sentinel-client-id", "secret": "sentinel-secret"}"#,
+    )
+    .unwrap();
+    set_mode(&folders.data.join("plaid-keys.json"), 0o600);
+    let _server = Server::start(&folders);
+    let file = backup(&folders);
+    let output = folders.run(&["restore", file.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !stderr(&output).contains("provider connections"),
+        "{output:?}"
+    );
+    assert!(!stdout(&output).contains("sentinel"), "{output:?}");
+}
+
+#[test]
+fn an_unreadable_key_file_refuses_a_restore_and_a_key_made_after_the_backup_stays_active() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    let file = backup(&folders);
+    let later = create_key(&folders, "later", "full");
+    fs::write(folders.data.join("plaid-keys.json"), "not keys").unwrap();
+    let output = folders.run(&["restore", file.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        stdout(&output).contains(r#""code":"internal""#),
+        "{output:?}"
+    );
+    assert_eq!(
+        agent_request(&server, &later).status,
+        404,
+        "the key made after the backup stays active"
+    );
 }

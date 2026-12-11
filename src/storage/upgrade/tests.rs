@@ -373,3 +373,41 @@ fn step_5_adds_file_imports_and_a_provider_s_transaction_stays_counted() {
     )
     .unwrap();
 }
+
+#[test]
+fn step_8_indexes_transactions_for_matching_across_sources_and_keeps_every_row() {
+    let before: Vec<Step> = STEPS
+        .iter()
+        .filter(|step| step.version < 8)
+        .map(|step| Step {
+            version: step.version,
+            sql: step.sql,
+        })
+        .collect();
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (name) VALUES ('Checking');
+         INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (1, 500, '2026-12-01', 'A', 'posted');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: 7,
+            to: SCHEMA_VERSION
+        }
+    );
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_index_info('transactions_by_match') ORDER BY seqno")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(columns, ["account_id", "posted_date", "amount"]);
+    let kept: i64 = conn
+        .query_row("SELECT count(*) FROM transactions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(kept, 1);
+}

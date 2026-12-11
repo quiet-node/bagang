@@ -85,6 +85,38 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn a_second_file_that_overlaps_the_first_reports_its_rows_as_linked_not_added() {
+    let fixture = fixture().await;
+    let march = || {
+        ofx(
+            "USD",
+            &[
+                ("-12.34", "20261201", "F-1", "COFFEE SHOP"),
+                ("-4.00", "20261202", "F-2", "BUS"),
+            ],
+        )
+    };
+    let first = fixture.file("march.ofx", march().as_bytes());
+    fixture.import(first, fixture.account).await.unwrap();
+    let again = fixture.file("march-again.ofx", march().as_bytes());
+    let report = fixture.import(again, fixture.account).await.unwrap();
+    assert_eq!(
+        report,
+        ImportReport {
+            import: ImportId(2),
+            added: 0,
+            linked: 2,
+            skipped: 0
+        }
+    );
+    assert_eq!(transactions(&fixture.path).len(), 2);
+    assert_eq!(
+        serde_json::to_value(&report).unwrap(),
+        serde_json::json!({"import": 2, "added": 0, "linked": 2, "skipped": 0})
+    );
+}
+
+#[tokio::test]
 async fn an_ofx_file_is_imported_into_the_named_account_with_each_sign_reversed() {
     let fixture = fixture().await;
     let file = fixture.file(
@@ -104,6 +136,7 @@ async fn an_ofx_file_is_imported_into_the_named_account_with_each_sign_reversed(
         ImportReport {
             import: ImportId(1),
             added: 2,
+            linked: 0,
             skipped: 0
         }
     );
@@ -394,6 +427,7 @@ async fn a_csv_file_stores_a_debit_as_positive_and_a_credit_as_negative() {
         ImportReport {
             import: ImportId(1),
             added: 2,
+            linked: 0,
             skipped: 0
         }
     );

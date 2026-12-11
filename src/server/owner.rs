@@ -44,12 +44,13 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/remove_connection", post(remove_connection))
         .route("/owner/import_csv", post(import_csv))
         .route("/owner/exclude_import", post(exclude_import))
-        // Every command above is refused while the database is newer than this engine; the two below still run (ADR-0017 decision 10).
+        // Every command above is refused while the database is newer than this engine; the three below still run, the restore's check with the restore (ADR-0017 decision 10).
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&database),
             refuse_while_newer,
         ))
         .route("/owner/status", post(status))
+        .route("/owner/check_restore", post(check_restore))
         .route("/owner/restore", post(restore))
         .fallback(unknown)
         .layer(middleware::from_fn(same_version))
@@ -122,6 +123,18 @@ async fn remove_key(State(database): State<Arc<Database>>, body: Bytes) -> Respo
     answer(result)
 }
 
+async fn check_restore(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => ops::check_restore(&database, Caller::Owner, request, &facts.data_dir).await,
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
 async fn restore(
     State(database): State<Arc<Database>>,
     Extension(facts): Extension<Arc<Facts>>,
@@ -133,6 +146,7 @@ async fn restore(
                 &database,
                 Caller::Owner,
                 request,
+                &facts.data_dir,
                 &facts.backups,
                 jiff::Timestamp::now(),
             )
