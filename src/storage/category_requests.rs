@@ -1,4 +1,4 @@
-//! Category requests as stored (ADR-0023 decision 11, ADR-0009): held, answered by owner command, and lapsed after 7 days, through the journal, never deleted. An approval applies its change in the owner's batch: a create, a rename, a merge, or a change of kind.
+//! Category requests as stored (ADR-0023 decision 11, ADR-0009): held, answered through the client or by owner command, and lapsed after 7 days, through the journal, never deleted. An approval applies its change in the owner's batch: a create, a rename, a merge, or a change of kind.
 
 use super::categories::fold;
 use super::journal::Record;
@@ -395,12 +395,13 @@ impl Journal<'_> {
 }
 
 impl Journal<'_> {
-    /// Approves the waiting request `id` by owner command, and applies its change in this batch, each change with its journal entry (ADR-0009 decision 5). The batch is the owner's, whichever path approved.
+    /// Approves the waiting request `id`, answered by the path `by`, and applies its change in this batch, each change with its journal entry (ADR-0009 decision 5). The batch is the owner's, whichever path approved.
     ///
     /// A request that is answered or lapsed is refused with its state. A request is never applied to categories that changed under it; it is refused, and stays waiting, when a later batch changed the name or the kind it would change, so that newer work is never overwritten (ADR-0003 decision 5), or merged away a category it names, or when [`Journal::check_change`] refuses it now, such as a name a category took since it was made.
     pub(crate) fn approve_category_request(
         &mut self,
         id: CategoryRequestId,
+        by: AnsweredBy,
     ) -> Result<Approval, StorageError> {
         let (change, made_by) = self.waiting_request(id)?;
         for (category, field) in change.watched() {
@@ -428,17 +429,18 @@ impl Journal<'_> {
                 merged: None,
             },
         };
-        self.answer(id, RequestState::Approved)?;
+        self.answer(id, RequestState::Approved, by)?;
         Ok(approval)
     }
 
-    /// Declines the waiting request `id` by owner command (ADR-0009 decision 5). A request that is answered or lapsed is refused with its state.
+    /// Declines the waiting request `id`, answered by the path `by` (ADR-0009 decision 5). A request that is answered or lapsed is refused with its state.
     pub(crate) fn decline_category_request(
         &mut self,
         id: CategoryRequestId,
+        by: AnsweredBy,
     ) -> Result<(), StorageError> {
         self.waiting_request(id)?;
-        self.answer(id, RequestState::Declined)
+        self.answer(id, RequestState::Declined, by)
     }
 
     /// The change of the request `id` and the batch that held it, when it is still waiting at this batch's time.
@@ -638,10 +640,15 @@ impl Journal<'_> {
         })
     }
 
-    /// Records the owner command's answer `state` on the waiting request `id`, and for an approval this batch as the one that applied it, each field with its journal entry.
-    fn answer(&mut self, id: CategoryRequestId, state: RequestState) -> Result<(), StorageError> {
+    /// Records the answer `state` on the waiting request `id` with the path `by` it came by, and for an approval this batch as the one that applied it, each field with its journal entry.
+    fn answer(
+        &mut self,
+        id: CategoryRequestId,
+        state: RequestState,
+        by: AnsweredBy,
+    ) -> Result<(), StorageError> {
         let applied = (state == RequestState::Approved).then_some(self.batch.0);
-        let by = AnsweredBy::OwnerCommand.name();
+        let by = by.name();
         self.tx.execute(
             "UPDATE category_requests SET state = ?1, answered_by = ?2, applied_batch_id = ?3
              WHERE id = ?4",
