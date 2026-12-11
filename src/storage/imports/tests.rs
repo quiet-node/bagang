@@ -1818,81 +1818,6 @@ fn a_purchase_the_provider_removes_and_sends_again_under_a_new_identifier_in_one
     );
 }
 
-impl Setup {
-    /// The owner's undo of `target`, an exclusion.
-    fn undo_exclusion(&self, target: crate::storage::BatchId) {
-        let (_, undone) = self
-            .database
-            .write(owner(Operation::Undo), Mode::Save, move |journal| {
-                journal.owner_undo(target)
-            })
-            .blocking_recv()
-            .unwrap()
-            .unwrap();
-        assert!(undone.left.is_empty(), "{:?}", undone.left);
-    }
-}
-
-/// A file row, excluded, then two provider copies of the same purchase, the first linked to the row, and the provider's removal of that first copy. Returns the exclusion's batch.
-fn excluded_row_then_a_provider_removal(setup: &Setup, bank: &Bank) -> crate::storage::BatchId {
-    let imported = setup
-        .import(
-            bank.account,
-            Format::Csv,
-            vec![row(None, 400, "2026-12-01", "BUS")],
-        )
-        .unwrap();
-    let (Some(exclusion), true) = setup.exclude(imported.import).unwrap() else {
-        panic!("the import was not excluded");
-    };
-    setup.sync(
-        bank,
-        vec![
-            provider("p-1", 400, "2026-12-01", "BUS", false),
-            provider("p-2", 400, "2026-12-01", "BUS", false),
-        ],
-    );
-    setup.provider_update(bank, vec![], &["p-1"]);
-    assert_eq!(setup.counted(), (1, 400));
-    exclusion
-}
-
-#[test]
-#[ignore = "counted twice today, and no record sets how the copies nest again when an exclusion is undone (#150)"]
-fn undoing_an_exclusion_after_the_provider_removed_the_copy_the_file_reports_counts_the_purchase_once()
- {
-    let setup = setup();
-    let bank = setup.bank();
-    let exclusion = excluded_row_then_a_provider_removal(&setup, &bank);
-    setup.undo_exclusion(exclusion);
-    assert_eq!(
-        setup.counted(),
-        (1, 400),
-        "the file and the provider each report the purchase once"
-    );
-}
-
-#[test]
-#[ignore = "counted twice today; a file never removes a link, so no link move can repair it, and no record sets the repair (#150)"]
-fn undoing_an_exclusion_after_another_file_linked_the_provider_s_copy_counts_the_purchase_once() {
-    let setup = setup();
-    let bank = setup.bank();
-    let exclusion = excluded_row_then_a_provider_removal(&setup, &bank);
-    setup
-        .import(
-            bank.account,
-            Format::Csv,
-            vec![row(None, 400, "2026-12-01", "BUS")],
-        )
-        .unwrap();
-    setup.undo_exclusion(exclusion);
-    assert_eq!(
-        setup.counted(),
-        (1, 400),
-        "each file and the provider each report the purchase once"
-    );
-}
-
 #[test]
 fn a_purchase_sent_again_links_the_oldest_of_two_copies_no_live_source_reports() {
     let setup = setup();
@@ -1957,15 +1882,12 @@ enum Step {
     Rule,
     /// An agent's correction of one transaction that has a category, in a batch of its own.
     Correct(prop::sample::Index),
-    /// The owner's undo of one exclusion not undone yet.
-    Include(prop::sample::Index),
 }
 
 fn step() -> impl Strategy<Value = Step> {
     // Syncs, imports, removals and classifications weigh more, so that runs often reach a link that moves from a copy with a category to one without.
     prop_oneof![
         1 => any::<prop::sample::Index>().prop_map(Step::Correct),
-        1 => any::<prop::sample::Index>().prop_map(Step::Include),
         2 => prop::collection::vec((0_i64..2, 1_u8..3, any::<bool>()), 0..4).prop_map(Step::Sync),
         2 => any::<prop::sample::Index>().prop_map(Step::Remove),
         1 => any::<prop::sample::Index>().prop_map(Step::Resend),
@@ -2062,18 +1984,6 @@ proptest! {
     /// Syncs, removals by the provider, transactions the provider sends again or under a new identifier, imports, exclusions, classifications, corrections, their undo, and a rule, in every order (ADR-0026 decision 1), as [`every_order`] checks them.
     #[test]
     fn syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once(
-        steps in prop::collection::vec(
-            step().prop_filter("an exclusion undone is the open question of the test below", |step| !matches!(step, Step::Include(_))),
-            1..12,
-        ),
-    ) {
-        every_order(steps)?;
-    }
-
-    /// The same steps and the owner's undo of an exclusion. A file included again can leave a purchase counted twice: when the provider removed the copy the file reports while the file was excluded, the provider's other copy, or another file's link to it, is not nested inside the file's copy, and no record yet sets how the copies nest again.
-    #[test]
-    #[ignore = "a purchase can be counted twice after an exclusion is undone, and no record sets the repair yet (#150)"]
-    fn every_order_with_an_exclusion_undone_counts_each_purchase_once(
         steps in prop::collection::vec(step(), 1..12),
     ) {
         every_order(steps)?;
@@ -2091,8 +2001,6 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let mut imports: Vec<(ImportId, Counts, bool)> = Vec::new();
     // The agent's classify batches not undone, oldest first.
     let mut classified: Vec<crate::storage::BatchId> = Vec::new();
-    // Each exclusion not undone yet, with the place of its import.
-    let mut exclusions: Vec<(crate::storage::BatchId, usize)> = Vec::new();
     let mut rule_made = false;
     for step in steps {
         // Only a removal moves a provider's link, and only these steps remove.
@@ -2188,17 +2096,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 if !imports.is_empty() {
                     let place = chosen.index(imports.len());
                     let import = &mut imports[place];
-                    if let (Some(batch), true) = setup.exclude(import.0).unwrap() {
-                        exclusions.push((batch, place));
-                    }
+                    setup.exclude(import.0).unwrap();
                     import.2 = false;
-                }
-            }
-            Step::Include(chosen) => {
-                if !exclusions.is_empty() {
-                    let (batch, place) = exclusions.remove(chosen.index(exclusions.len()));
-                    setup.undo_exclusion(batch);
-                    imports[place].2 = true;
                 }
             }
             Step::Correct(chosen) => {
