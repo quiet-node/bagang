@@ -49,8 +49,23 @@ pub(crate) enum RestoreError {
         backup: Environment,
         keys: Environment,
     },
+    /// The restore would lose provider connections made after the backup that the request does not accept, named by their identifiers (ADR-0017 decision 15).
+    #[error(
+        "the restore would lose the provider {}, made after the backup",
+        named_connections(connections)
+    )]
+    LosesConnections { connections: Vec<ConnectionId> },
     #[error(transparent)]
     Storage(#[from] StorageError),
+}
+
+/// Provider connections named by their identifiers, as an error message names them: `connection 4` or `connections 4, 7`.
+pub(crate) fn named_connections(connections: &[ConnectionId]) -> String {
+    let ids: Vec<String> = connections.iter().map(|id| id.0.to_string()).collect();
+    match ids.as_slice() {
+        [one] => format!("connection {one}"),
+        _ => format!("connections {}", ids.join(", ")),
+    }
 }
 
 /// A provider connection the database holds and a backup lacks: it was made after the backup, and a restore of the backup loses it with its Trial slot (ADR-0017 decision 15). It is named by its identifier and its accounts, never by its token or the provider's identifier.
@@ -116,20 +131,27 @@ impl Database {
         .map_err(|error| StorageError::Internal(Box::new(error)))?
     }
 
-    /// Restores the backup at `backup`, made by this engine, with `keys` the environment of the stored Plaid keys, if any. The backup of the current database goes to `backups`, or to the data folder when `backups` cannot be reached. One restore or backup runs at a time. A restore cannot be undone.
+    /// Restores the backup at `backup`, made by this engine, with `keys` the environment of the stored Plaid keys, if any. A restore that would lose a provider connection made after the backup and not named in `accepted` is refused (ADR-0017 decision 15). The backup of the current database goes to `backups`, or to the data folder when `backups` cannot be reached. One restore or backup runs at a time. A restore cannot be undone.
     pub(crate) async fn restore(
         self: &Arc<Self>,
         backup: &Path,
         backups: &Path,
         keys: Option<Environment>,
+        accepted: &[ConnectionId],
         now: Timestamp,
     ) -> Result<Restored, RestoreError> {
         let _one_at_a_time = self.maintenance.lock().await;
         let database = Arc::clone(self);
-        let (backup, backups) = (backup.to_path_buf(), backups.to_path_buf());
-        tokio::task::spawn_blocking(move || database.restore_now(&backup, &backups, keys, now))
-            .await
-            .map_err(|error| StorageError::Internal(Box::new(error)))?
+        let (backup, backups, accepted) = (
+            backup.to_path_buf(),
+            backups.to_path_buf(),
+            accepted.to_vec(),
+        );
+        tokio::task::spawn_blocking(move || {
+            database.restore_now(&backup, &backups, keys, &accepted, now)
+        })
+        .await
+        .map_err(|error| StorageError::Internal(Box::new(error)))?
     }
 
     /// Checks the backup at `backup` and, when Plaid keys of the environment `keys` are stored, refuses one holding a provider connection made in another environment. Returns a read-only connection to the backup.
@@ -152,16 +174,18 @@ impl Database {
         backup: &Path,
         backups: &Path,
         keys: Option<Environment>,
+        accepted: &[ConnectionId],
         now: Timestamp,
     ) -> Result<Restored, RestoreError> {
-        drop(self.check(backup, keys)?);
+        let checked = self.check(backup, keys)?;
         let was_ready = self.newer().is_none();
         if was_ready {
             // The readers close first and the writer last: the last connection to close checkpoints the write-ahead file, which a read-only connection cannot do.
             self.readers.stop()?;
             self.writer.stop()?;
         }
-        let replaced = self.replace_with(backup, backups, now, was_ready);
+        let replaced = self.replace_with(backup, &checked, accepted, backups, now, was_ready);
+        drop(checked);
         if (replaced.is_ok() || was_ready)
             && let Err(error) = self.reopen()
         {
@@ -174,10 +198,12 @@ impl Database {
 
     /// Prepares the restored file beside the database, backs up the current database, and puts the restored file in place. Until the rename, a failure leaves the current database as it was, and a failure before the backup removes no earlier backup.
     ///
-    /// A database that was serving, `was_ready`, is refused while a bank sign-in in it is open. A database newer than this engine runs no sign-in, so it has none to wait for.
+    /// A database that was serving, `was_ready`, is refused while a bank sign-in in it is open. A database newer than this engine runs no sign-in, so it has none to wait for. Then the restore is refused when it would lose a provider connection that the backup on `checked` lacks and `accepted` does not name; read here, with every connection stopped, no connection can be made after it.
     fn replace_with(
         &self,
         backup: &Path,
+        checked: &Connection,
+        accepted: &[ConnectionId],
         backups: &Path,
         now: Timestamp,
         was_ready: bool,
@@ -189,6 +215,18 @@ impl Database {
         let carried = carried(&self.path)?;
         if was_ready && let Some(id) = carried.open_sign_in {
             return Err(RestoreError::SignInWaiting { id });
+        }
+        let current = connection::open(&self.path, Role::Reader)?;
+        let unaccepted: Vec<ConnectionId> = lost_connections(&current, checked)?
+            .into_iter()
+            .map(|lost| lost.id)
+            .filter(|id| !accepted.contains(id))
+            .collect();
+        drop(current);
+        if !unaccepted.is_empty() {
+            return Err(RestoreError::LosesConnections {
+                connections: unaccepted,
+            });
         }
         let prepared = Temporary::create(&self.path).map_err(internal)?;
         let mut from = fs::File::open(backup).map_err(internal)?;

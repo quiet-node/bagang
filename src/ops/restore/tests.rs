@@ -58,21 +58,36 @@ impl Fixture {
         .unwrap();
     }
 
-    fn request(&self) -> RestoreRequest {
+    fn request(&self, lose_connections: Vec<storage::ConnectionId>) -> RestoreRequest {
         RestoreRequest {
             file: self.backup.clone(),
+            lose_connections,
         }
     }
 
     async fn check(&self, caller: Caller) -> Result<super::RestoreCheck, OpError> {
-        check_restore(&self.database, caller, self.request(), self.dir.path()).await
+        check_restore(
+            &self.database,
+            caller,
+            self.request(Vec::new()),
+            self.dir.path(),
+        )
+        .await
     }
 
+    /// Restores the backup, accepting the loss of the connection made after it, as the command does once the owner said yes.
     async fn restore(&self) -> Result<super::RestoreDone, OpError> {
+        self.restore_accepting(vec![self.later]).await
+    }
+
+    async fn restore_accepting(
+        &self,
+        accepted: Vec<storage::ConnectionId>,
+    ) -> Result<super::RestoreDone, OpError> {
         restore(
             &self.database,
             Caller::Owner,
-            self.request(),
+            self.request(accepted),
             self.dir.path(),
             &self.dir.path().join("backups"),
             at(60),
@@ -100,6 +115,20 @@ async fn the_check_names_each_connection_made_after_the_backup_and_says_it_is_lo
     assert_eq!(accounts, [fixture.later_account]);
     assert_eq!(checked.notice, LOST_NOTICE);
     assert!(LOST_NOTICE.contains("Trial slot"), "{LOST_NOTICE}");
+    assert!(
+        LOST_NOTICE.contains("stays live at Plaid, and may keep being billed"),
+        "{LOST_NOTICE}"
+    );
+    assert!(
+        LOST_NOTICE.contains("run bagang bank remove <id> before the restore"),
+        "{LOST_NOTICE}"
+    );
+    assert!(
+        LOST_NOTICE.contains(
+            "The backup the restore makes first still holds each listed connection, so restoring that file brings it back."
+        ),
+        "{LOST_NOTICE}"
+    );
     let json = serde_json::to_string(&checked).unwrap();
     assert!(!json.contains("sentinel"), "{json}");
     assert!(!json.contains("item-"), "{json}");
@@ -182,4 +211,33 @@ async fn the_check_is_an_owner_command() {
         fixture.check(agent).await.unwrap_err(),
         OpError::NotAllowed
     ));
+}
+
+#[tokio::test]
+async fn a_restore_that_loses_a_connection_the_request_does_not_accept_is_refused_with_its_code() {
+    let fixture = setup().await;
+    let error = fixture.restore_accepting(Vec::new()).await.unwrap_err();
+    assert!(
+        matches!(&error, OpError::RestoreLosesConnections { connections } if *connections == [fixture.later]),
+        "{error}"
+    );
+    assert_eq!(error.code(), "restore_loses_connections");
+    let shown = format!("{error} {}", error.hint());
+    assert!(
+        shown.contains(&format!("connection {}", fixture.later.0)),
+        "{shown}"
+    );
+    assert!(shown.contains("--yes"), "{shown}");
+    assert!(!shown.contains("sentinel"), "{shown}");
+    assert!(!shown.contains("item-"), "{shown}");
+    assert!(!fixture.dir.path().join("backups").exists());
+    assert_eq!(
+        fixture
+            .check(Caller::Owner)
+            .await
+            .unwrap()
+            .lost_connections
+            .len(),
+        1
+    );
 }

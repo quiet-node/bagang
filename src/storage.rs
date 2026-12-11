@@ -42,7 +42,7 @@ pub(crate) use jobs::JobRecord;
 pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
 pub(crate) use keys::{Key, KeyId, KeyKind};
-pub(crate) use restore::{LostConnection, RestoreError};
+pub(crate) use restore::{LostConnection, RestoreError, named_connections};
 #[cfg(test)]
 pub(crate) use rules::SetBy;
 pub(crate) use rules::{Classified, Explanation, QueueItem, Rule, RuleId};

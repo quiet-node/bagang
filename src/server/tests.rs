@@ -172,6 +172,12 @@ async fn each_code_has_its_status() {
             },
             StatusCode::CONFLICT,
         ),
+        (
+            OpError::RestoreLosesConnections {
+                connections: vec![crate::storage::ConnectionId(4)],
+            },
+            StatusCode::CONFLICT,
+        ),
         (OpError::UnknownOperation, StatusCode::NOT_FOUND),
         (OpError::HostRefused, StatusCode::FORBIDDEN),
         (OpError::OriginRefused, StatusCode::FORBIDDEN),

@@ -179,7 +179,7 @@ fn the_lost_notice_names_each_connection_made_after_the_backup_and_its_trial_slo
             accounts: vec![],
         },
     ]);
-    let notice = super::lost_notice(&data).unwrap().unwrap();
+    let notice = super::lost_notice(&serde_json::from_value(data).unwrap()).unwrap();
     assert!(
         notice.contains(
             "connection 2: account 3, Savings ending in 1234 at First Platypus Bank; account 4, Card[2J at First Platypus Bank"
@@ -193,5 +193,305 @@ fn the_lost_notice_names_each_connection_made_after_the_backup_and_its_trial_slo
 
 #[test]
 fn no_lost_connection_means_no_notice() {
-    assert_eq!(super::lost_notice(&checked(vec![])).unwrap(), None);
+    assert_eq!(
+        super::lost_notice(&serde_json::from_value(checked(vec![])).unwrap()),
+        None
+    );
+}
+
+/// A reader that fails the test when it is read: standard input that must not be read.
+struct Unread;
+
+impl std::io::Read for Unread {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        panic!("standard input was read")
+    }
+}
+
+impl std::io::BufRead for Unread {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        panic!("standard input was read")
+    }
+
+    fn consume(&mut self, _: usize) {
+        panic!("standard input was read")
+    }
+}
+
+/// The notice the questions below are asked after.
+const LOST: &str = "This restore loses these provider connections:\nconnection 2: no account";
+
+/// Asks at a terminal, reading `answer`, and returns whether the restore runs and everything written.
+fn confirmed_on(answer: &str) -> (bool, String) {
+    let mut prompts = Vec::new();
+    let confirmed =
+        super::confirmed(LOST, false, true, &mut answer.as_bytes(), &mut prompts).unwrap();
+    (confirmed, String::from_utf8(prompts).unwrap())
+}
+
+#[test]
+fn yes_at_the_terminal_runs_the_restore_after_the_list_and_one_question() {
+    for answer in ["yes\n", "y\n", " YES \n", "yes"] {
+        let (confirmed, prompts) = confirmed_on(answer);
+        assert!(confirmed, "{answer:?}");
+        assert!(prompts.starts_with(LOST), "{prompts}");
+        assert_eq!(
+            prompts.matches(super::RESTORE_QUESTION).count(),
+            1,
+            "{prompts}"
+        );
+        assert!(!prompts.contains(super::NOT_RESTORED), "{prompts}");
+    }
+}
+
+#[test]
+fn anything_but_yes_at_the_terminal_and_the_end_of_input_restore_nothing() {
+    for answer in ["no\n", "n\n", "\n", "", "yes please\n", "maybe\n"] {
+        let (confirmed, prompts) = confirmed_on(answer);
+        assert!(!confirmed, "{answer:?}");
+        assert!(prompts.starts_with(LOST), "{prompts}");
+        assert!(prompts.contains(super::RESTORE_QUESTION), "{prompts}");
+        assert!(
+            prompts.ends_with(&format!("{}\n", super::NOT_RESTORED)),
+            "{prompts}"
+        );
+    }
+}
+
+#[test]
+fn with_no_terminal_nothing_is_asked_or_read_and_the_refusal_names_the_flag() {
+    let mut prompts = Vec::new();
+    let confirmed = super::confirmed(LOST, false, false, &mut Unread, &mut prompts).unwrap();
+    assert!(!confirmed);
+    let prompts = String::from_utf8(prompts).unwrap();
+    assert!(prompts.starts_with(LOST), "{prompts}");
+    assert!(!prompts.contains(super::RESTORE_QUESTION), "{prompts}");
+    assert!(prompts.contains(super::NO_TERMINAL), "{prompts}");
+    assert!(
+        super::NO_TERMINAL.contains("--yes"),
+        "{}",
+        super::NO_TERMINAL
+    );
+}
+
+#[test]
+fn the_yes_flag_answers_in_advance_and_reads_nothing() {
+    for terminal in [true, false] {
+        let mut prompts = Vec::new();
+        let confirmed = super::confirmed(LOST, true, terminal, &mut Unread, &mut prompts).unwrap();
+        assert!(confirmed);
+        let prompts = String::from_utf8(prompts).unwrap();
+        assert_eq!(prompts, format!("{LOST}\n"));
+    }
+}
+
+#[test]
+fn the_refusal_is_an_error_envelope_with_its_stable_code_and_no_provider_identifier() {
+    let refusal = super::refusal(vec![crate::storage::ConnectionId(2)]);
+    assert_eq!(refusal["ok"], false);
+    assert_eq!(refusal["error"]["code"], "restore_loses_connections");
+    let message = refusal["error"]["message"].as_str().unwrap();
+    assert!(message.contains("connection 2"), "{message}");
+    assert!(
+        refusal["error"]["hint"].as_str().unwrap().contains("--yes"),
+        "{refusal}"
+    );
+}
+
+/// A server running on a data folder of its own, with a backup made by the engine.
+struct Served {
+    data: tempfile::TempDir,
+    settings: crate::settings::Settings,
+    backup: std::path::PathBuf,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    running: Option<tokio::task::JoinHandle<Result<(), crate::server::ServerError>>>,
+}
+
+impl Served {
+    /// Starts the server and backs the database up.
+    async fn start() -> Self {
+        let data = tempfile::tempdir().unwrap();
+        let settings = crate::settings::Settings {
+            data_dir: data.path().to_path_buf(),
+            port: 0,
+            backups_dir: data.path().join("backups"),
+        };
+        let server = crate::server::Server::bind(&settings).await.unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let running = tokio::spawn(server.run(async move {
+            let _ = stopped.await;
+        }));
+        let made = super::ask_owner(&settings, "backup", &crate::ops::BackupRequest {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(made.ok, "{}", made.body);
+        let backup = std::path::PathBuf::from(made.body["data"]["file"].as_str().unwrap());
+        // The scheduler runs the daily backup and the optimize job once at the start; until both are recorded, the database changes on its own.
+        let database = data.path().join(crate::storage::DATABASE_FILE);
+        for _ in 0..200 {
+            if crate::storage::testing::jobs_run(&database) == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            crate::storage::testing::jobs_run(&database),
+            2,
+            "the scheduler's first jobs finished"
+        );
+        Self {
+            data,
+            settings,
+            backup,
+            stop: Some(stop),
+            running: Some(running),
+        }
+    }
+
+    fn database(&self) -> std::path::PathBuf {
+        self.data.path().join(crate::storage::DATABASE_FILE)
+    }
+
+    /// Adds a provider connection, made after the backup.
+    fn connect_after_the_backup(&self) {
+        crate::storage::testing::add_connection(&self.database(), "item-b", "sentinel-token-b");
+    }
+
+    /// The database file and its write-ahead file, byte for byte.
+    fn bytes(&self) -> (Vec<u8>, Option<Vec<u8>>) {
+        let mut wal = self.database().into_os_string();
+        wal.push("-wal");
+        (
+            std::fs::read(self.database()).unwrap(),
+            std::fs::read(wal).ok(),
+        )
+    }
+
+    /// How many provider connections the backup lacks.
+    async fn lost(&self) -> usize {
+        let request = crate::ops::RestoreRequest {
+            file: self.backup.clone(),
+            lose_connections: Vec::new(),
+        };
+        let checked = super::ask_owner(&self.settings, "check_restore", &request)
+            .await
+            .unwrap()
+            .unwrap();
+        checked.body["data"]["lost_connections"]
+            .as_array()
+            .unwrap()
+            .len()
+    }
+
+    /// Runs the restore command, with `yes`, at a terminal or not, reading `input`; returns its exit code and what it wrote on standard error.
+    async fn restore(
+        &self,
+        yes: bool,
+        terminal: bool,
+        input: &mut impl std::io::BufRead,
+    ) -> (std::process::ExitCode, String) {
+        let mut prompts = Vec::new();
+        let code = super::restore_asking(
+            &self.settings,
+            &self.backup,
+            yes,
+            terminal,
+            input,
+            &mut prompts,
+        )
+        .await
+        .unwrap();
+        (code, String::from_utf8(prompts).unwrap())
+    }
+
+    async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.send(()).unwrap();
+        }
+        if let Some(running) = self.running.take() {
+            running.await.unwrap().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_restore_that_would_lose_a_connection_runs_on_yes_at_the_terminal() {
+    let served = Served::start().await;
+    served.connect_after_the_backup();
+    let (code, prompts) = served.restore(false, true, &mut "yes\n".as_bytes()).await;
+    assert_eq!(code, std::process::ExitCode::SUCCESS, "{prompts}");
+    assert!(prompts.contains("connection 1"), "{prompts}");
+    assert!(prompts.contains(super::RESTORE_QUESTION), "{prompts}");
+    assert!(!prompts.contains("sentinel"), "{prompts}");
+    assert!(!prompts.contains("item-"), "{prompts}");
+    assert_eq!(served.lost().await, 0);
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn a_restore_that_would_lose_a_connection_leaves_the_database_byte_for_byte_on_no_an_empty_answer_or_the_end_of_input()
+ {
+    let served = Served::start().await;
+    served.connect_after_the_backup();
+    let backups = std::fs::read_dir(&served.settings.backups_dir)
+        .unwrap()
+        .count();
+    for answer in ["no\n", "\n", ""] {
+        let before = served.bytes();
+        let (code, prompts) = served.restore(false, true, &mut answer.as_bytes()).await;
+        assert_eq!(
+            code,
+            std::process::ExitCode::from(1),
+            "{answer:?}: {prompts}"
+        );
+        assert!(prompts.contains(super::NOT_RESTORED), "{prompts}");
+        assert!(served.bytes() == before, "{answer:?}: the database changed");
+        assert_eq!(served.lost().await, 1);
+    }
+    assert_eq!(
+        std::fs::read_dir(&served.settings.backups_dir)
+            .unwrap()
+            .count(),
+        backups,
+        "no backup was made before a restore"
+    );
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn with_no_terminal_and_no_yes_flag_a_restore_that_would_lose_a_connection_reads_nothing_and_changes_nothing()
+ {
+    let served = Served::start().await;
+    served.connect_after_the_backup();
+    let before = served.bytes();
+    let (code, prompts) = served.restore(false, false, &mut Unread).await;
+    assert_eq!(code, std::process::ExitCode::from(1), "{prompts}");
+    assert!(prompts.contains(super::NO_TERMINAL), "{prompts}");
+    assert!(served.bytes() == before, "the database changed");
+    assert_eq!(served.lost().await, 1);
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn the_yes_flag_restores_a_backup_that_loses_a_connection_with_no_question() {
+    let served = Served::start().await;
+    served.connect_after_the_backup();
+    let (code, prompts) = served.restore(true, false, &mut Unread).await;
+    assert_eq!(code, std::process::ExitCode::SUCCESS, "{prompts}");
+    assert!(prompts.contains("connection 1"), "{prompts}");
+    assert!(!prompts.contains(super::RESTORE_QUESTION), "{prompts}");
+    assert_eq!(served.lost().await, 0);
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn a_restore_that_loses_no_connection_asks_nothing_with_or_without_the_yes_flag() {
+    let served = Served::start().await;
+    for yes in [false, true] {
+        let (code, prompts) = served.restore(yes, true, &mut Unread).await;
+        assert_eq!(code, std::process::ExitCode::SUCCESS, "{prompts}");
+        assert_eq!(prompts, "", "{yes}");
+    }
+    served.stop().await;
 }

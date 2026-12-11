@@ -77,6 +77,13 @@ pub(crate) fn forget_jobs(path: &Path) {
     conn.execute("DELETE FROM scheduled_jobs", []).unwrap();
 }
 
+/// How many scheduled jobs have a stored run.
+pub(crate) fn jobs_run(path: &Path) -> i64 {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row("SELECT count(*) FROM scheduled_jobs", [], |row| row.get(0))
+        .unwrap()
+}
+
 /// Every category request's identifier and state, in the order made.
 pub(crate) fn category_requests(path: &Path) -> Vec<(i64, String)> {
     let conn = Connection::open(path).unwrap();
