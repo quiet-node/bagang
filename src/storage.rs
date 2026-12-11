@@ -126,6 +126,9 @@ pub(crate) enum StorageError {
         category: CategoryId,
         batch: BatchId,
     },
+    /// The owner's undo of a rename would give `category` back a name another category took since (ADR-0009 decision 6).
+    #[error("another category holds the name the undo would give back")]
+    OldNameTaken(CategoryId),
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,

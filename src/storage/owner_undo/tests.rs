@@ -739,9 +739,12 @@ fn undoing_a_rename_whose_old_name_a_category_took_since_is_refused_and_nothing_
     let error = setup.undo(approved).unwrap_err();
 
     assert!(
-        matches!(error, StorageError::CategoryNameTaken),
+        matches!(error, StorageError::OldNameTaken(category) if category == GROCERIES),
         "{error:?}"
     );
+    let answer = crate::ops::OpError::from(error);
+    assert_eq!(answer.code(), "old_name_taken");
+    assert!(answer.hint().contains("merge"), "{}", answer.hint());
     assert_eq!(
         (entries(&setup.path).len(), batches(&setup.path).len()),
         before

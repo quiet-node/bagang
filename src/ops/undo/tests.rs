@@ -1593,3 +1593,93 @@ async fn the_owner_s_undo_of_a_merge_leaves_a_rule_corrected_since_with_its_tran
         ([(GROCERIES.0, 1_234), (coffee.0, 700)].into(), 1_934)
     );
 }
+
+#[tokio::test]
+async fn undoing_a_correction_never_gives_back_a_category_from_a_batch_whose_undo_stands() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let grocer = e.add("GROCER");
+    let rent = e.add("RENT");
+    let classified = e
+        .classify(&full, vec![direct(grocer, GROCERIES), direct(rent, DINING)])
+        .await;
+    let corrected = e
+        .correct_transaction(&full, grocer, GROCERIES, DINING)
+        .await;
+    let first = e.undo(&full, classified, false).await.unwrap();
+    assert_eq!(first.left, vec![Record::Transaction(grocer)]);
+    let grand = totals(&e).1;
+
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+
+    // The undo of the classify stands, so the grocer goes back to the work queue, as that undo would have left it.
+    assert_eq!(undone.restored, 1);
+    assert!(undone.left.is_empty());
+    assert_eq!(e.category_of(grocer), (None, None, None));
+    assert_eq!(e.category_of(rent), (None, None, None));
+    assert_eq!(totals(&e), ([].into(), grand));
+}
+
+#[tokio::test]
+async fn an_undo_that_was_undone_no_longer_stands_and_its_batch_s_category_comes_back() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let grocer = e.add("GROCER");
+    let rent = e.add("RENT");
+    let classified = e
+        .classify(&full, vec![direct(grocer, GROCERIES), direct(rent, DINING)])
+        .await;
+    let corrected = e
+        .correct_transaction(&full, grocer, GROCERIES, DINING)
+        .await;
+    let first = e
+        .undo(&full, classified, false)
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    e.undo(&full, first, false).await.unwrap();
+    assert_eq!(
+        e.category_of(rent),
+        (Some(DINING.0), Some(classified), None)
+    );
+
+    e.undo(&full, corrected, false).await.unwrap();
+
+    assert_eq!(
+        e.category_of(grocer),
+        (Some(GROCERIES.0), Some(classified), None)
+    );
+}
+
+#[tokio::test]
+async fn the_owner_s_undo_of_a_merge_never_gives_back_a_category_from_a_batch_whose_undo_stands() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let t = e.add("CAFE ONE");
+    let u = e.add("CAFE TWO");
+    let rent = e.add("RENT");
+    let classified = e
+        .classify(
+            &full,
+            vec![direct(t, coffee), direct(u, coffee), direct(rent, DINING)],
+        )
+        .await;
+    let merge = e.merged(&full, coffee, GROCERIES).await;
+    let first = e.undo(&full, classified, false).await.unwrap();
+    assert_eq!(
+        first.left,
+        vec![Record::Transaction(t), Record::Transaction(u)]
+    );
+    let grand = totals(&e).1;
+
+    let undone = e.owner_undo(merge).await.unwrap();
+
+    assert_eq!(undone.restored, 3, "the category and both transactions");
+    assert!(undone.left.is_empty());
+    for transaction in [t, u] {
+        assert_eq!(e.category_of(transaction), (None, None, None));
+    }
+    assert_eq!(totals(&e), ([].into(), grand));
+}

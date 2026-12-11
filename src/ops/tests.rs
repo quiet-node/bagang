@@ -182,6 +182,9 @@ fn every_error() -> Vec<OpError> {
             category: CategoryId(18),
             merge: BatchId(5),
         },
+        OpError::OldNameTaken {
+            category: CategoryId(1),
+        },
     ];
     for error in &all {
         match error {
@@ -251,7 +254,8 @@ fn every_error() -> Vec<OpError> {
             OpError::CategoryKindsDiffer { .. }
             | OpError::CategoryKindUnchanged { .. }
             | OpError::CategoryChanged { .. }
-            | OpError::CategoryMerged { .. } => {}
+            | OpError::CategoryMerged { .. }
+            | OpError::OldNameTaken { .. } => {}
         }
     }
     all
@@ -307,6 +311,7 @@ fn codes_are_stable() {
             "key_unknown",
             "merchant_category_conflict",
             "not_allowed",
+            "old_name_taken",
             "origin_refused",
             "plaid_environment_mismatch",
             "plaid_keys_missing",

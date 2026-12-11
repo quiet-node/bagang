@@ -476,6 +476,9 @@ pub(crate) enum OpError {
         category: CategoryId,
         merge: BatchId,
     },
+    /// The owner's undo of a rename would give the category back a name that another category took since; names stay unique (ADR-0009 decision 6).
+    #[error("another category took the name the undo would give back to category {} since", category.0)]
+    OldNameTaken { category: CategoryId },
 }
 
 /// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
@@ -577,6 +580,7 @@ impl OpError {
             Self::CategoryKindUnchanged { .. } => "category_kind_unchanged",
             Self::CategoryChanged { .. } => "category_changed",
             Self::CategoryMerged { .. } => "category_merged",
+            Self::OldNameTaken { .. } => "old_name_taken",
         }
     }
 
@@ -752,6 +756,9 @@ impl OpError {
             Self::CategoryMerged { .. } => {
                 "nothing changed; only the owner undoes the merge, with bagang undo <merge batch> --owner, and then this undo can be sent again"
             }
+            Self::OldNameTaken { .. } => {
+                "nothing changed; the category that holds the name now is renamed, or merged into another, on an approved request; then undo again"
+            }
         }
     }
 }
@@ -778,6 +785,7 @@ impl From<StorageError> for OpError {
             StorageError::CategoryChanged { category, batch } => {
                 Self::CategoryChanged { category, batch }
             }
+            StorageError::OldNameTaken(category) => Self::OldNameTaken { category },
             StorageError::CategoryMerged { category, batch } => Self::CategoryMerged {
                 category,
                 merge: batch,
