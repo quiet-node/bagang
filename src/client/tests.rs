@@ -231,7 +231,7 @@ fn confirmed_on(answer: &str) -> (bool, String) {
 
 #[test]
 fn yes_at_the_terminal_runs_the_restore_after_the_list_and_one_question() {
-    for answer in ["yes\n", "y\n", " YES \n", "yes"] {
+    for answer in ["yes\n", " YES \n", "Yes\n", "yes"] {
         let (confirmed, prompts) = confirmed_on(answer);
         assert!(confirmed, "{answer:?}");
         assert!(prompts.starts_with(LOST), "{prompts}");
@@ -246,7 +246,16 @@ fn yes_at_the_terminal_runs_the_restore_after_the_list_and_one_question() {
 
 #[test]
 fn anything_but_yes_at_the_terminal_and_the_end_of_input_restore_nothing() {
-    for answer in ["no\n", "n\n", "\n", "", "yes please\n", "maybe\n"] {
+    for answer in [
+        "no\n",
+        "n\n",
+        "y\n",
+        "Y\n",
+        "\n",
+        "",
+        "yes please\n",
+        "maybe\n",
+    ] {
         let (confirmed, prompts) = confirmed_on(answer);
         assert!(!confirmed, "{answer:?}");
         assert!(prompts.starts_with(LOST), "{prompts}");

@@ -122,7 +122,7 @@ const NOT_RESTORED: &str = "Nothing was restored; the database is as it was.";
 /// What the command says when it cannot ask, because standard input is not a terminal.
 const NO_TERMINAL: &str = "Standard input is not a terminal, so the command cannot ask, and nothing was restored. To restore and lose these connections, run the command again with --yes.";
 
-/// Writes `notice` on `prompts`, then decides whether the restore runs: with `yes`, it runs with no question; with no terminal, it does not, and `input` is never read; at a terminal, it asks once, and runs only on the answer yes or y, in any case. Any other answer, an empty one, or the end of the input is no.
+/// Writes `notice` on `prompts`, then decides whether the restore runs: with `yes`, it runs with no question; with no terminal, it does not, and `input` is never read; at a terminal, it asks once, and runs only on the answer yes, in any letter case, with white space around it ignored. Any other answer, an empty one, or the end of the input is no.
 fn confirmed(
     notice: &str,
     yes: bool,
@@ -144,7 +144,7 @@ fn confirmed(
     if input.read_line(&mut answer)? == 0 {
         writeln!(prompts)?;
     }
-    let confirmed = matches!(answer.trim().to_lowercase().as_str(), "yes" | "y");
+    let confirmed = answer.trim().eq_ignore_ascii_case("yes");
     if !confirmed {
         writeln!(prompts, "{NOT_RESTORED}")?;
     }
