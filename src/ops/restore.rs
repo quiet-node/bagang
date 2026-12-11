@@ -4,7 +4,7 @@ use super::keys::KeyEntry;
 use super::{BeforeChange, Caller, OpError, gone, owner_only};
 use crate::key_file;
 use crate::plaid::Environment;
-use crate::storage::{Database, LostConnection};
+use crate::storage::{BEFORE_RESTORE_KEPT, ConnectionId, Database, LostConnection};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,20 +12,26 @@ use std::sync::Arc;
 pub(crate) const NOTICE: &str = "The restore cannot be undone. The database as it was before the restore is in the file named in before_restore. Every key listed is active; remove any key that should not be.";
 
 /// What the restore command states, before it runs, about the provider connections it lists.
-pub(crate) const LOST_NOTICE: &str = "Each provider connection listed was made after the backup. The restore loses it, with its Plaid Trial slot, which Plaid does not give back.";
+pub(crate) fn lost_notice() -> String {
+    format!(
+        "Each provider connection listed was made after the backup and is not removed. The restore loses it, with its Plaid Trial slot, which Plaid does not give back. The restore does not remove it at Plaid: it stays live at Plaid, and may keep being billed. To end one at Plaid for good, run bagang bank remove <id> before the restore. The backup the restore makes first still holds each listed connection, so restoring that file brings it back, but that file is kept only until {BEFORE_RESTORE_KEPT} newer backups made by later restores replace it. Once it is gone, the engine can neither bring a listed connection back nor remove it at Plaid."
+    )
+}
 
-/// The request of `check_restore` and `restore`: the backup file, by its full path.
+/// The request of `check_restore` and `restore`: the backup file, by its full path, and the provider connections made after the backup that the owner accepts to lose, as `check_restore` named them. `check_restore` reads only the file.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RestoreRequest {
     pub(crate) file: PathBuf,
+    #[serde(default)]
+    pub(crate) lose_connections: Vec<ConnectionId>,
 }
 
 /// The answer of `check_restore`: every provider connection the restore would lose.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct RestoreCheck {
     pub(crate) lost_connections: Vec<LostConnection>,
-    pub(crate) notice: &'static str,
+    pub(crate) notice: String,
 }
 
 /// The answer of `restore`.
@@ -50,11 +56,11 @@ pub(crate) async fn check_restore(
     let lost_connections = database.lost_connections(&request.file, keys).await?;
     Ok(RestoreCheck {
         lost_connections,
-        notice: LOST_NOTICE,
+        notice: lost_notice(),
     })
 }
 
-/// Restores the database from a backup made by this engine, after backing up the current one into `backups`, and lists every active key. When Plaid keys are stored in `data_dir`, a backup holding connections made in another Plaid environment is refused. An owner command; it cannot be undone.
+/// Restores the database from a backup made by this engine, after backing up the current one into `backups`, and lists every active key. When Plaid keys are stored in `data_dir`, a backup holding connections made in another Plaid environment is refused. A restore that would lose a provider connection made after the backup is refused unless the request names it in `lose_connections`, so no client loses one the owner was not shown. An owner command; it cannot be undone.
 pub(crate) async fn restore(
     database: &Arc<Database>,
     caller: Caller,
@@ -65,7 +71,9 @@ pub(crate) async fn restore(
 ) -> Result<RestoreDone, OpError> {
     owner_only(&caller)?;
     let keys = stored_environment(data_dir)?;
-    let restored = database.restore(&request.file, backups, keys, now).await?;
+    let restored = database
+        .restore(&request.file, backups, keys, &request.lose_connections, now)
+        .await?;
     let keys = database
         .read(|reader| reader.active_keys())
         .await

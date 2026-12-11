@@ -10,7 +10,7 @@ use crate::ops::{
     AnswerSignInRequest, BackupRequest, CategoriesRequest, Change, CloseAccountRequest,
     ConnectBankRequest, CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest,
     ExcludeImportRequest, FindRequest, HistoryRequest, ImportCsvRequest, ImportOfxRequest,
-    ListAccountsRequest, ListKeysRequest, OverviewRequest, RemoveConnectionRequest,
+    ListAccountsRequest, ListKeysRequest, OpError, OverviewRequest, RemoveConnectionRequest,
     RemoveKeyRequest, RepairConnectionRequest, RestoreRequest, SetPlaidKeysRequest, SignInAnswer,
     SignInRequest, StatusRequest, SyncStatusRequest, VERSION, WorkQueueRequest,
 };
@@ -54,12 +54,45 @@ pub(crate) async fn backup(settings: &Settings) -> anyhow::Result<ExitCode> {
     owner_command(settings, "backup", &BackupRequest {}).await
 }
 
-/// Runs `bagang restore`, an owner command, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
+/// Runs `bagang restore`, an owner command, as [`status`] does, asking on the terminal as [`restore_asking`] says. With `yes`, the question is answered in advance.
+pub(crate) async fn restore(
+    settings: &Settings,
+    file: &Path,
+    yes: bool,
+) -> anyhow::Result<ExitCode> {
+    let stdin = std::io::stdin();
+    let stderr = std::io::stderr();
+    let terminals = Terminals {
+        input: rustix::termios::isatty(&stdin),
+        prompts: rustix::termios::isatty(&stderr),
+    };
+    restore_asking(
+        settings,
+        file,
+        yes,
+        terminals,
+        &mut stdin.lock(),
+        &mut stderr.lock(),
+        &mut std::io::stdout(),
+    )
+    .await
+}
+
+/// Runs `bagang restore`. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
 ///
-/// Before the restore runs, the server checks the backup, and the command prints on standard error every provider connection made after the backup, which the restore loses with its Trial slot (ADR-0017 decision 15). A refused check is printed as the answer, and no restore runs.
-pub(crate) async fn restore(settings: &Settings, file: &Path) -> anyhow::Result<ExitCode> {
-    let request = RestoreRequest {
+/// Before the restore runs, the server checks the backup. A refused check is printed as the answer, and no restore runs. When the restore would lose provider connections made after the backup, the command writes them on `prompts` and asks as [`confirmed`] says; `terminals` tells whether `input` and `prompts` are terminals. Unless the owner said yes, it sends no restore, writes the refusal on `answers`, standard output, and exits 1. Otherwise the restore names the connections the owner accepts to lose, and the server refuses it if it would lose any other (ADR-0017 decision 15).
+async fn restore_asking(
+    settings: &Settings,
+    file: &Path,
+    yes: bool,
+    terminals: Terminals,
+    input: &mut impl BufRead,
+    prompts: &mut impl Write,
+    answers: &mut impl Write,
+) -> anyhow::Result<ExitCode> {
+    let mut request = RestoreRequest {
         file: std::path::absolute(file)?,
+        lose_connections: Vec::new(),
     };
     let Some(checked) = ask_owner(settings, "check_restore", &request).await? else {
         return Ok(ExitCode::from(UNREACHABLE));
@@ -67,10 +100,75 @@ pub(crate) async fn restore(settings: &Settings, file: &Path) -> anyhow::Result<
     if !checked.ok {
         return Ok(checked.print());
     }
-    if let Some(notice) = lost_notice(&checked.body["data"])? {
-        eprintln!("{notice}");
+    let checked: Checked = serde_json::from_value(checked.body["data"].clone())?;
+    if let Some(notice) = lost_notice(&checked) {
+        let lost: Vec<ConnectionId> = checked
+            .lost_connections
+            .iter()
+            .map(|lost| lost.id)
+            .collect();
+        if !confirmed(&notice, yes, terminals, input, prompts)? {
+            writeln!(answers, "{}", refusal(lost))?;
+            return Ok(ExitCode::from(ENGINE_ERROR));
+        }
+        request.lose_connections = lost;
     }
     owner_command(settings, "restore", &request).await
+}
+
+/// Whether the input the answer is read from and the output the question is written on are terminals.
+#[derive(Clone, Copy, Debug)]
+struct Terminals {
+    input: bool,
+    prompts: bool,
+}
+
+/// The question asked before a restore that loses provider connections.
+const RESTORE_QUESTION: &str =
+    "Restore anyway, and lose these connections? Answer yes or no [no]: ";
+
+/// What the command says when the owner did not answer yes.
+const NOT_RESTORED: &str = "Nothing was restored; the database is as it was.";
+
+/// What the command says when it cannot ask, because standard input or standard error is not a terminal.
+const NO_TERMINAL: &str = "Standard input or standard error is not a terminal, so the command cannot ask, and nothing was restored. To restore and lose these connections, run the command again with --yes.";
+
+/// Writes `notice` on `prompts`, then decides whether the restore runs: with `yes`, it runs with no question; unless both `input` and `prompts` are terminals, it does not, and `input` is never read; at a terminal, it asks once, and runs only on the answer yes, in any letter case, with white space around it ignored. Any other answer, an empty one, or the end of the input is no.
+fn confirmed(
+    notice: &str,
+    yes: bool,
+    terminals: Terminals,
+    input: &mut impl BufRead,
+    prompts: &mut impl Write,
+) -> anyhow::Result<bool> {
+    writeln!(prompts, "{notice}")?;
+    if yes {
+        return Ok(true);
+    }
+    if !(terminals.input && terminals.prompts) {
+        writeln!(prompts, "{NO_TERMINAL}")?;
+        return Ok(false);
+    }
+    write!(prompts, "{RESTORE_QUESTION}")?;
+    prompts.flush()?;
+    let mut answer = String::new();
+    if input.read_line(&mut answer)? == 0 {
+        writeln!(prompts)?;
+    }
+    let confirmed = answer.trim().eq_ignore_ascii_case("yes");
+    if !confirmed {
+        writeln!(prompts, "{NOT_RESTORED}")?;
+    }
+    Ok(confirmed)
+}
+
+/// The answer the command prints when the owner did not accept the loss of the provider connections `lost`: the error envelope of the code the server refuses such a restore with (ADR-0025 decisions 7 and 8).
+fn refusal(lost: Vec<ConnectionId>) -> serde_json::Value {
+    let error = OpError::RestoreLosesConnections { connections: lost };
+    serde_json::json!({
+        "ok": false,
+        "error": {"code": error.code(), "message": error.to_string(), "hint": error.hint()},
+    })
 }
 
 /// The fields of `check_restore`'s answer the command reads.
@@ -83,7 +181,7 @@ struct Checked {
 /// A provider connection the restore loses, as the command reads it.
 #[derive(serde::Deserialize)]
 struct Lost {
-    id: i64,
+    id: ConnectionId,
     accounts: Vec<LostAccount>,
 }
 
@@ -96,10 +194,9 @@ struct LostAccount {
 }
 
 /// What the command says before a restore that loses provider connections: each one with its accounts, then the server's notice. `None` when the restore loses none.
-fn lost_notice(data: &serde_json::Value) -> anyhow::Result<Option<String>> {
-    let checked: Checked = serde_json::from_value(data.clone())?;
+fn lost_notice(checked: &Checked) -> Option<String> {
     if checked.lost_connections.is_empty() {
-        return Ok(None);
+        return None;
     }
     let mut notice = String::from("This restore loses these provider connections:\n");
     for lost in &checked.lost_connections {
@@ -122,10 +219,10 @@ fn lost_notice(data: &serde_json::Value) -> anyhow::Result<Option<String>> {
         } else {
             accounts.join("; ")
         };
-        notice.push_str(&format!("connection {}: {accounts}\n", lost.id));
+        notice.push_str(&format!("connection {}: {accounts}\n", lost.id.0));
     }
     notice.push_str(&shown(&checked.notice));
-    Ok(Some(notice))
+    Some(notice)
 }
 
 /// Runs `bagang key create`, `list`, or `remove`, owner commands, as [`status`] does.

@@ -63,9 +63,9 @@ pub(crate) use work_queue::{WorkQueueRequest, work_queue};
 use crate::import::csv::CsvError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
-    BackupError, BatchId, CategoryId, CategoryRequestId, Database, Job, KeyId, KeyKind,
-    NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup, SignInId, SignInState,
-    StorageError, TransactionId,
+    BackupError, BatchId, CategoryId, CategoryRequestId, ConnectionId, Database, Job, KeyId,
+    KeyKind, NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup, SignInId,
+    SignInState, StorageError, TransactionId, named_connections,
 };
 use std::path::PathBuf;
 
@@ -288,6 +288,12 @@ pub(crate) enum OpError {
         backup: Environment,
         keys: Environment,
     },
+    /// The restore would lose provider connections made after the backup that the request does not accept (ADR-0017 decision 15).
+    #[error(
+        "the restore would lose the provider {}, made after the backup; nothing was restored",
+        named_connections(connections)
+    )]
+    RestoreLosesConnections { connections: Vec<ConnectionId> },
     /// The database is newer than this engine knows, so only status and restore run (ADR-0017 decision 10).
     #[error(
         "the database is at schema version {found}, newer than version {known}, the newest this engine knows; only status and restore run"
@@ -515,6 +521,7 @@ impl OpError {
             Self::BackupNewer { .. } => "backup_newer",
             Self::BackupEnvironmentMismatch { .. } => "backup_environment_mismatch",
             Self::DatabaseNewer { .. } => "database_newer",
+            Self::RestoreLosesConnections { .. } => "restore_loses_connections",
             Self::CategoryNameInvalid => "category_name_invalid",
             Self::CategoryNameTaken => "category_name_taken",
             Self::CategoryRequestWaiting { .. } => "category_request_waiting",
@@ -606,6 +613,9 @@ impl OpError {
             Self::BackupNewer { .. } => "install the engine that made the backup to restore it",
             Self::BackupEnvironmentMismatch { .. } => {
                 "one data folder holds one environment: restore this backup into a data folder of its own, named by BAGANG_DATA_DIR, with keys of its environment"
+            }
+            Self::RestoreLosesConnections { .. } => {
+                "run bagang restore <file> at a terminal and answer yes, or run it with --yes; bagang bank remove <id> before the restore ends a connection at Plaid"
             }
             Self::DatabaseNewer { .. } => {
                 "install the newer engine, or restore the backup made before the upgrade: bagang restore <file>"
@@ -823,6 +833,9 @@ impl From<RestoreError> for OpError {
             RestoreError::SignInWaiting { id } => Self::SignInWaiting { id },
             RestoreError::EnvironmentMismatch { backup, keys } => {
                 Self::BackupEnvironmentMismatch { backup, keys }
+            }
+            RestoreError::LosesConnections { connections } => {
+                Self::RestoreLosesConnections { connections }
             }
             RestoreError::Storage(error) => error.into(),
         }

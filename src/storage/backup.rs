@@ -10,6 +10,9 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+/// How many backups made by restores are kept, apart from the others.
+pub(crate) const BEFORE_RESTORE_KEPT: usize = 3;
+
 /// What a backup is made for. Each kind has its own name and its own count of files kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -35,7 +38,8 @@ impl Kind {
     fn kept(self) -> usize {
         match self {
             Self::Daily => 14,
-            Self::BeforeUpgrade { .. } | Self::BeforeRestore => 3,
+            Self::BeforeUpgrade { .. } => 3,
+            Self::BeforeRestore => BEFORE_RESTORE_KEPT,
         }
     }
 
