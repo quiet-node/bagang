@@ -166,7 +166,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Undoes `target`, the batch that applied an approved category request (ADR-0009 decision 5): a rename, a change of kind, or a merge. A category whose name or kind a later batch changed is left as it is and reported. A merged category is offered again, each rule the merge re-pointed gets its category back with every transaction the rule still sets, and each transaction the merge moved gets its old category and what set it, through the rules and transactions it carried over to (ADR-0003 decision 5, ADR-0004 decision 12). The request stays approved, so it never applies again. A creation is refused: a category is never removed, and one made by mistake is merged into another.
+    /// Undoes `target`, the batch that applied an approved category request (ADR-0009 decision 5): a rename, a change of kind, or a merge. A category whose name or kind a later batch changed is left as it is and reported. A change of kind is refused while another category is merged into the category, as [`Journal::holds_no_merge`] says. A merged category is offered again, each rule the merge re-pointed gets its category back with every transaction the rule still sets, and each transaction the merge moved gets its old category and what set it, through the rules and transactions it carried over to (ADR-0003 decision 5, ADR-0004 decision 12). The request stays approved, so it never applies again. A creation is refused: a category is never removed, and one made by mistake is merged into another.
     fn undo_approval(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let (categories, changes) = self.applied(target)?;
         let mut undone = Undone::default();
@@ -198,6 +198,7 @@ impl Journal<'_> {
                     )?;
                 }
                 Applied::Kind { category, old, new } => {
+                    self.holds_no_merge(category)?;
                     self.tx.execute(
                         "UPDATE categories SET kind = ?1 WHERE id = ?2",
                         params![old, category.0],
