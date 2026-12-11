@@ -69,13 +69,14 @@ pub(crate) async fn restore(
         terminal,
         &mut stdin.lock(),
         &mut std::io::stderr(),
+        &mut std::io::stdout(),
     )
     .await
 }
 
 /// Runs `bagang restore`. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
 ///
-/// Before the restore runs, the server checks the backup. A refused check is printed as the answer, and no restore runs. When the restore would lose provider connections made after the backup, the command writes them on `prompts` and asks as [`confirmed`] says; `terminal` tells whether `input` is a terminal. Unless the owner said yes, it sends no restore, prints the refusal on standard output, and exits 1. Otherwise the restore names the connections the owner accepts to lose, and the server refuses it if it would lose any other (ADR-0017 decision 15).
+/// Before the restore runs, the server checks the backup. A refused check is printed as the answer, and no restore runs. When the restore would lose provider connections made after the backup, the command writes them on `prompts` and asks as [`confirmed`] says; `terminal` tells whether `input` is a terminal. Unless the owner said yes, it sends no restore, writes the refusal on `answers`, standard output, and exits 1. Otherwise the restore names the connections the owner accepts to lose, and the server refuses it if it would lose any other (ADR-0017 decision 15).
 async fn restore_asking(
     settings: &Settings,
     file: &Path,
@@ -83,6 +84,7 @@ async fn restore_asking(
     terminal: bool,
     input: &mut impl BufRead,
     prompts: &mut impl Write,
+    answers: &mut impl Write,
 ) -> anyhow::Result<ExitCode> {
     let mut request = RestoreRequest {
         file: std::path::absolute(file)?,
@@ -102,7 +104,7 @@ async fn restore_asking(
             .map(|lost| lost.id)
             .collect();
         if !confirmed(&notice, yes, terminal, input, prompts)? {
-            println!("{}", refusal(lost));
+            writeln!(answers, "{}", refusal(lost))?;
             return Ok(ExitCode::from(ENGINE_ERROR));
         }
         request.lose_connections = lost;

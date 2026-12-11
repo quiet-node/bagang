@@ -384,7 +384,7 @@ impl Served {
             .len()
     }
 
-    /// Runs the restore command, with `yes`, at a terminal or not, reading `input`; returns its exit code and what it wrote on standard error.
+    /// Runs the restore command, with `yes`, at a terminal or not, reading `input`; returns its exit code and what it wrote on standard error. A refusal written on standard output is checked here: one line, the error envelope of `restore_loses_connections`.
     async fn restore(
         &self,
         yes: bool,
@@ -392,6 +392,7 @@ impl Served {
         input: &mut impl std::io::BufRead,
     ) -> (std::process::ExitCode, String) {
         let mut prompts = Vec::new();
+        let mut answers = Vec::new();
         let code = super::restore_asking(
             &self.settings,
             &self.backup,
@@ -399,10 +400,28 @@ impl Served {
             terminal,
             input,
             &mut prompts,
+            &mut answers,
         )
         .await
         .unwrap();
-        (code, String::from_utf8(prompts).unwrap())
+        let prompts = String::from_utf8(prompts).unwrap();
+        let answers = String::from_utf8(answers).unwrap();
+        if code == std::process::ExitCode::SUCCESS {
+            assert_eq!(answers, "", "a restore that runs prints its answer itself");
+        } else {
+            let lines: Vec<&str> = answers.lines().collect();
+            assert_eq!(lines.len(), 1, "{answers}");
+            let refusal: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+            assert_eq!(refusal["ok"], false, "{answers}");
+            assert_eq!(
+                refusal["error"]["code"], "restore_loses_connections",
+                "{answers}"
+            );
+            assert!(!answers.contains("sentinel"), "{answers}");
+            assert!(!answers.contains("item-"), "{answers}");
+            assert!(!prompts.contains("restore_loses_connections"), "{prompts}");
+        }
+        (code, prompts)
     }
 
     async fn stop(mut self) {
