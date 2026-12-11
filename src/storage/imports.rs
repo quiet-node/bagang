@@ -1,4 +1,4 @@
-//! File imports as stored (ADR-0023 decisions 2 and 5, ADR-0024 decisions 3, 6, 8 and 9): each import is its own source, and every row it supplies is a posted transaction with a link to it.
+//! File imports as stored (ADR-0023 decisions 2 and 5, ADR-0024 decisions 3, 6, 8 and 9, ADR-0006): each import is its own source, and every row it supplies is linked to it, either to a transaction already held that it matches or to a new posted transaction.
 
 use super::journal::Record;
 use super::sync::{LinkId, TransactionId};
@@ -7,6 +7,16 @@ use crate::bank_text::BankText;
 use crate::money::Cents;
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
+
+/// The transaction held that a posted row of `?1`, with amount `?2` on posted date `?3`, matches for import `?4` (ADR-0006 decisions 2, 6 and 10): the oldest posted transaction of the account with that amount and posted date, not marked as a duplicate and not yet linked to the import, whatever its other links. Taking the oldest first links each source to the same transactions, so two real purchases of one amount stay two.
+const MATCH: &str = "SELECT id FROM transactions
+     WHERE account_id = ?1 AND amount = ?2 AND posted_date = ?3
+         AND state = 'posted' AND duplicate_of_id IS NULL
+         AND NOT EXISTS (
+             SELECT 1 FROM transaction_links
+             WHERE transaction_links.transaction_id = transactions.id AND transaction_links.file_import_id = ?4
+         )
+     ORDER BY id LIMIT 1";
 
 /// A file import's identifier.
 #[derive(
@@ -48,10 +58,12 @@ pub(crate) struct Imported {
     pub(crate) import: ImportId,
     /// Transactions stored for the first time.
     pub(crate) added: usize,
+    /// Rows linked to a transaction already held (ADR-0006 decisions 2 and 5).
+    pub(crate) linked: usize,
 }
 
 impl Journal<'_> {
-    /// Stores one file import into `account`, which must exist and be open, and each of `rows` as a posted transaction linked to it, each with its journal entry (ADR-0024 decisions 6 and 8). Then each new transaction takes the category of the rule it matches (ADR-0004 decision 1).
+    /// Stores one file import into `account`, which must exist and be open, and links each of `rows` to it, each with its journal entry (ADR-0024 decisions 6, 8 and 9). A row that matches a transaction already held is linked to that transaction, which keeps its category; any other row is stored as a new posted transaction (ADR-0006 decisions 2 to 6). Then each transaction the import supplied that still has no category takes the category of the rule it matches (ADR-0004 decision 1).
     ///
     /// An identifier is unique within its import: the caller refuses a file that repeats one before it gets here, and the schema refuses it again.
     pub(crate) fn import_file(
@@ -86,14 +98,37 @@ impl Journal<'_> {
             "excluded": false,
         });
         self.record(Record::FileImport(import), None, None, Some(&made))?;
-        let mut added = Vec::with_capacity(rows.len());
+        let mut stored = Vec::with_capacity(rows.len());
+        let mut linked = 0;
         for row in rows {
-            added.push(self.add_imported(account, import, row)?);
+            let held: Option<i64> = self
+                .tx
+                .query_row(
+                    MATCH,
+                    params![
+                        account.0,
+                        row.amount.count(),
+                        row.posted.to_string(),
+                        import.0
+                    ],
+                    |found| found.get(0),
+                )
+                .optional()?;
+            let transaction = match held {
+                Some(held) => {
+                    linked += 1;
+                    TransactionId(held)
+                }
+                None => self.add_imported(account, row)?,
+            };
+            self.link_imported(transaction, import, row)?;
+            stored.push(transaction);
         }
-        self.apply_rules(&added)?;
+        self.apply_rules(&stored)?;
         Ok(Imported {
             import,
-            added: rows.len(),
+            added: rows.len() - linked,
+            linked,
         })
     }
 
@@ -124,11 +159,10 @@ impl Journal<'_> {
         Ok(true)
     }
 
-    /// Stores one posted transaction and its link to `import`, each with its journal entry, and returns the transaction. The transaction's entry holds the same row as one a provider supplied.
+    /// Stores one posted transaction with its journal entry, and returns it. The entry holds the same row as one a provider supplied.
     fn add_imported(
         &mut self,
         account: AccountId,
-        import: ImportId,
         row: &ImportedRow,
     ) -> Result<TransactionId, StorageError> {
         let posted_date = row.posted.to_string();
@@ -148,6 +182,16 @@ impl Journal<'_> {
             "state": "posted",
         });
         self.record(Record::Transaction(transaction), None, None, Some(&stored))?;
+        Ok(transaction)
+    }
+
+    /// Links `transaction` to `import` with the row's identifier, and journals the link.
+    fn link_imported(
+        &mut self,
+        transaction: TransactionId,
+        import: ImportId,
+        row: &ImportedRow,
+    ) -> Result<(), StorageError> {
         self.tx.execute(
             "INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (?1, ?2, ?3)",
             params![transaction.0, import.0, row.identifier],
@@ -159,7 +203,7 @@ impl Journal<'_> {
             "source_identifier": row.identifier,
         });
         self.record(Record::TransactionLink(link), None, None, Some(&linked))?;
-        Ok(transaction)
+        Ok(())
     }
 }
 
