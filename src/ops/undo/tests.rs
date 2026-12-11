@@ -1545,3 +1545,51 @@ async fn two_rule_corrections_undone_newest_first_restore_each_step_and_then_the
     assert_eq!(e.rules(), vec![(GROCERIES.0, false)]);
     assert_eq!(e.categories(), vec![(None, None, None)]);
 }
+
+#[tokio::test]
+async fn the_owner_s_undo_of_a_merge_leaves_a_rule_corrected_since_with_its_transactions_and_totals_stay()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let by_rule = e.add("COFFEE SHOP 1");
+    let tea = testing::add_amount(&e.path, e.account, 700, "posted");
+    let classified = e
+        .classify(
+            &full,
+            vec![
+                merchant(by_rule, coffee, "COFFEE SHOP"),
+                direct(tea, coffee),
+            ],
+        )
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let merge = e.merged(&full, coffee, DINING).await;
+    assert_eq!(totals(&e), ([(DINING.0, 1_934)].into(), 1_934));
+    e.correct_rule(&full, rule, DINING, GROCERIES).await;
+    assert_eq!(
+        totals(&e),
+        ([(GROCERIES.0, 1_234), (DINING.0, 700)].into(), 1_934)
+    );
+
+    let undone = e.owner_undo(merge).await.unwrap();
+
+    assert_eq!(
+        undone.left,
+        vec![Record::Rule(rule), Record::Transaction(by_rule)]
+    );
+    assert_eq!(
+        undone.restored, 2,
+        "the category and the direct transaction"
+    );
+    assert_eq!(e.rules(), vec![(GROCERIES.0, true)]);
+    assert_eq!(
+        e.category_of(by_rule),
+        (Some(GROCERIES.0), None, Some(rule))
+    );
+    assert_eq!(e.category_of(tea), (Some(coffee.0), Some(classified), None));
+    assert_eq!(
+        totals(&e),
+        ([(GROCERIES.0, 1_234), (coffee.0, 700)].into(), 1_934)
+    );
+}

@@ -168,7 +168,7 @@ pub(super) fn change(
 }
 
 /// Adds one to a count.
-fn one_more(count: &mut u64) -> Result<(), StorageError> {
+pub(super) fn one_more(count: &mut u64) -> Result<(), StorageError> {
     *count = count
         .checked_add(1)
         .ok_or_else(|| StorageError::Internal("a count overflowed".into()))?;

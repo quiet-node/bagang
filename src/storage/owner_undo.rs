@@ -4,7 +4,7 @@ use super::categories::fold;
 use super::category_requests::MERGED;
 use super::journal::{BatchId, Journal, Operation, Record};
 use super::sync::TransactionId;
-use super::undo::{Change, Undone, change};
+use super::undo::{Change, Undone, change, one_more};
 use super::{AccountId, CategoryId, ImportId, StorageError};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -68,14 +68,6 @@ impl Applied {
             Self::Merged { category, .. } => (*category, MERGED),
         }
     }
-}
-
-/// Adds one to a count.
-fn one_more(count: &mut u64) -> Result<(), StorageError> {
-    *count = count
-        .checked_add(1)
-        .ok_or_else(|| StorageError::Internal("a count overflowed".into()))?;
-    Ok(())
 }
 
 impl Flag {
@@ -150,7 +142,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, once the mark is cleared, when `of` has been marked as a duplicate since and the transaction its marks lead to is counted beside `transaction`: the purchase would count twice (ADR-0006 decision 9). The owner undoes the later mark first.
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since: `transaction` would count again beside the transaction those marks lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes the later mark first.
     fn counted_once(
         &self,
         target: BatchId,
@@ -165,7 +157,7 @@ impl Journal<'_> {
             }
             kept = next;
         }
-        if kept != of && self.counted(transaction)? && self.counted(kept)? {
+        if kept != of {
             return Err(StorageError::UndoWouldCountTwice {
                 batch: target,
                 transactions: vec![transaction, kept],

@@ -560,7 +560,7 @@ fn the_undo_of_a_mark_whose_kept_transaction_was_marked_since_is_refused_naming_
 }
 
 #[test]
-fn the_undo_of_a_mark_whose_kept_transaction_was_marked_of_one_no_longer_counted_counts_it_once() {
+fn the_undo_of_a_mark_whose_kept_transaction_was_marked_of_one_no_longer_counted_is_refused_too() {
     let setup = setup(2);
     setup.import_on(setup.accounts[0], 1234, "2026-12-01");
     setup.import_on(setup.accounts[0], 1234, "2026-12-02");
@@ -569,18 +569,25 @@ fn the_undo_of_a_mark_whose_kept_transaction_was_marked_of_one_no_longer_counted
     let (a, b, c) = (held[0].id, held[1].id, held[2].id);
     let first = setup.mark(a, b).unwrap().unwrap();
     setup.mark(b, c).unwrap().unwrap();
-    setup.exclude(other);
+    let excluded = setup.exclude(other);
+    let before = state(&setup.path, &setup.accounts);
 
-    let (_, undone) = setup.undo(first).unwrap();
+    // Allowed, the undo would count A once now, and A beside C once the owner undid the exclusion.
+    let error = setup.undo(first).unwrap_err();
 
-    assert_eq!(undone.restored, 1);
+    assert!(
+        matches!(&error, StorageError::UndoWouldCountTwice { batch, transactions } if *batch == first && *transactions == vec![a, c]),
+        "{error:?}"
+    );
+    assert_eq!(state(&setup.path, &setup.accounts), before);
+    setup.undo(excluded).unwrap();
     assert_eq!(
         transactions(&setup.path)
             .iter()
             .map(|stored| stored.counted)
             .collect::<Vec<_>>(),
-        [true, false, false],
-        "the purchase is counted once, on the transaction the undo cleared"
+        [false, false, true],
+        "the purchase is counted once"
     );
 }
 
@@ -633,7 +640,7 @@ fn merge(category: CategoryId, into: CategoryId) -> CategoryChange {
 }
 
 /// The name, folded name, and merge of `category`, and its kind.
-fn category(path: &Path, category: CategoryId) -> ((String, String, Option<i64>), String) {
+fn category(path: &Path, category: CategoryId) -> (Names, String) {
     let index = usize::try_from(category.0 - 1).unwrap();
     (
         testing::folded_names(path)[index].clone(),
@@ -808,16 +815,22 @@ fn the_batch_that_declined_a_request_is_refused() {
 /// What an approved change and its undo touch: each category's name, folded name, merge and kind; each rule's category and whether it is in force; each transaction's category, what set it, and whether it is counted; and the counted total of each category.
 #[derive(Debug, PartialEq, Eq)]
 struct Ledger {
-    categories: Vec<((String, String, Option<i64>), String)>,
+    categories: Vec<(Names, String)>,
     rules: Vec<(i64, bool)>,
-    transactions: Vec<(
-        Option<i64>,
-        Option<BatchId>,
-        Option<crate::storage::RuleId>,
-        bool,
-    )>,
+    transactions: Vec<Held>,
     totals: std::collections::BTreeMap<i64, i64>,
 }
+
+/// A category's name, folded name, and the category it was merged into.
+type Names = (String, String, Option<i64>);
+
+/// A transaction's category, the batch or rule that set it, and whether it is counted.
+type Held = (
+    Option<i64>,
+    Option<BatchId>,
+    Option<crate::storage::RuleId>,
+    bool,
+);
 
 fn ledger(path: &Path) -> Ledger {
     Ledger {
@@ -924,4 +937,26 @@ fn history_shows_the_batch_that_undid_each_entry_of_an_undone_approval() {
     assert!(!applied.is_empty());
     assert!(applied.iter().all(|by| *by == undo), "{applied:?}");
     assert_eq!(of(undo.unwrap()), [None]);
+}
+
+#[test]
+fn two_renames_undone_newest_first_restore_the_last_and_leave_the_first_as_changed_since() {
+    let setup = setup(0);
+    let key = setup.key();
+    let first = setup.approved(key, rename(GROCERIES, "Food")).unwrap();
+    let second = setup.approved(key, rename(GROCERIES, "Meals")).unwrap();
+
+    setup.undo(second).unwrap();
+    assert_eq!(category(&setup.path, GROCERIES).0.0, "Food");
+    let (batch, undone) = setup.undo(first).unwrap();
+
+    assert_eq!(
+        undone,
+        Undone {
+            restored: 0,
+            left: vec![Record::Category(GROCERIES)]
+        }
+    );
+    assert_eq!(batch, None);
+    assert_eq!(category(&setup.path, GROCERIES).0.0, "Food");
 }
