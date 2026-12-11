@@ -6,6 +6,7 @@
 - **Amended:** 2026-12-08, undo of a rule's category after a correction or a merge reaches the transactions the rule classified later (readiness audit, finding U1)
 - **Amended:** 2026-12-08, an undo that would restore a category merged away since is refused with `category_merged` (readiness audit, finding U1)
 - **Amended:** 2026-12-09, the filters, order, and base set of find transactions, and what accounts and sync status shows (issue #36, which closes the open item)
+- **Amended:** 2026-12-11, the time filter of history (issue #35)
 
 ## Context
 
@@ -97,6 +98,10 @@ This record lists every operation once and sets the rules that hold for all of t
     A filter value that is not of its form, such as a date that is not YYYY-MM-DD or an amount with a decimal point, is refused with `invalid_request`, and the error and the log never repeat it.
 26. **Find transactions lists the newest posted date first, and then the newest stored transaction.** The cursor is the identifier of the first transaction of the next page, and the next page starts at that transaction's place in this order, so a transaction stored between two pages is not repeated. One stored with a posted date newer than the cursor's, or the same posted date, sorts before the cursor and is not listed in that pass; the total counts it. The total counts every transaction the filters match.
 27. **Accounts and sync status lists every account, closed ones included, in the order made.** Each account carries its identifier, name, institution, last four digits, and whether it is closed. An account of a provider connection also carries the connection's identifier, its last successful update, its current error in words that name no secret, whether its initial import is still running (the provider has not yet reported the whole history and the connection is not removed), whether it needs the owner to sign in again (`needs_repair`, set while the engine has recorded a need for repair that no finished repair or successful update has cleared, and never on a removed connection), and when it was removed. The answer also gives the time of the last backup that passed its check and the last backup failure with its time and reason. It carries no bank text: an account's name, institution, and last four digits are account fields, set by the owner or by the provider's list of institutions ([ADR-0008](0008-untrusted-bank-text.md) decision 4).
+
+### History
+
+28. **History filters by time with `from` and `to`, `from` included and `to` excluded.** Each is an instant in UTC, written in the exact form an entry's `at` takes: YYYY-MM-DDTHH:MM:SSZ, with a dot and 1 to 3 digits of a second when it has a fraction, such as `2026-03-01T00:00:00.5Z`. An entry is listed when its batch was made at or after `from` and before `to`. Either may be given alone, and both combine with `agent`. A value that is not of this form, such as one with another offset or with more than 3 decimal places of a second, is refused with `invalid_request`, and the error and the log never repeat it. A range whose `to` is not after its `from`, equal or reversed, lists nothing, with a total of 0. Find transactions and the overview take posted dates, both included; history takes instants, where a range that includes `from` and excludes `to` lets two adjacent windows meet without sharing an entry.
 
 ## Alternatives considered
 

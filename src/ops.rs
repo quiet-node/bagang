@@ -5,12 +5,15 @@ mod backup;
 mod bank;
 mod categories;
 mod categories_and_rules;
+mod category_requests;
 mod classify;
+mod correct;
 mod find;
 mod history;
 mod imports;
 mod keys;
 mod overview;
+mod owner_undo;
 mod plaid_keys;
 mod restore;
 mod sync_status;
@@ -29,11 +32,16 @@ pub(crate) use bank::{
 };
 pub(crate) use categories::{Change, EditCategoriesRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
+pub(crate) use category_requests::{
+    AnswerCategoryRequest, ListCategoryRequests, approve_category_request,
+    decline_category_request, list_category_requests,
+};
 #[cfg(test)]
 pub(crate) use classify::Classification;
 pub(crate) use classify::{ClassifyRequest, classify};
+pub(crate) use correct::{CorrectRequest, Correction, correct};
 pub(crate) use find::{FindRequest, find_transactions, parse_day};
-pub(crate) use history::{HistoryRequest, history};
+pub(crate) use history::{HistoryRequest, history, parse_time};
 pub(crate) use imports::{
     ExcludeImportRequest, ImportCsvRequest, ImportOfxRequest, exclude_import, import_csv,
     import_ofx,
@@ -43,6 +51,7 @@ pub(crate) use keys::{
     remove_key,
 };
 pub(crate) use overview::{OverviewRequest, overview};
+pub(crate) use owner_undo::{OwnerUndoRequest, owner_undo};
 pub(crate) use plaid_keys::{SetPlaidKeysRequest, set_plaid_keys};
 pub(crate) use restore::{RestoreRequest, check_restore, restore};
 pub(crate) use sync_status::{SyncStatusRequest, accounts_and_sync_status};
@@ -53,8 +62,8 @@ use crate::import::csv::CsvError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
     BackupError, BatchId, CategoryId, CategoryRequestId, Database, Job, KeyId, KeyKind,
-    NewerDatabase, RestoreError, RuleId, SafetyBackup, SignInId, SignInState, StorageError,
-    TransactionId,
+    NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup, SignInId, SignInState,
+    StorageError, TransactionId,
 };
 use std::path::PathBuf;
 
@@ -291,6 +300,15 @@ pub(crate) enum OpError {
     /// An identical category request is waiting for the owner (ADR-0025 decision 15).
     #[error("an identical category request, {}, is already waiting for the owner", id.0)]
     CategoryRequestWaiting { id: CategoryRequestId },
+    /// No category request has this identifier.
+    #[error("no category request has the identifier {}", id.0)]
+    CategoryRequestNotFound { id: CategoryRequestId },
+    /// The category request is answered or lapsed, so it takes no answer (ADR-0009 decision 4).
+    #[error("category request {} is {}, and takes no answer", id.0, state.name())]
+    CategoryRequestNotWaiting {
+        id: CategoryRequestId,
+        state: RequestState,
+    },
     /// The request is larger than 1 MiB (ADR-0025 decision 12).
     #[error("the request is larger than 1 MiB")]
     RequestTooLarge,
@@ -393,7 +411,7 @@ pub(crate) enum OpError {
     /// No batch has this identifier.
     #[error("no batch has the identifier {}", batch.0)]
     BatchNotFound { batch: BatchId },
-    /// An agent's undo does not accept the batch (ADR-0003 decision 8).
+    /// The undo, an agent's or the owner's, does not accept the batch (ADR-0003 decision 8).
     #[error("batch {} cannot be undone: {reason}", batch.0)]
     BatchNotUndoable {
         batch: BatchId,
@@ -402,6 +420,12 @@ pub(crate) enum OpError {
     /// The batch was undone already (ADR-0025 decision 15).
     #[error("batch {} was undone already, by batch {}", batch.0, by.0)]
     AlreadyUndone { batch: BatchId, by: BatchId },
+    /// No rule in force has this identifier.
+    #[error("no rule in force has the identifier {}", rule.0)]
+    RuleNotFound { rule: RuleId },
+    /// A correction's expected category is not the record's current one (ADR-0025 decision 15).
+    #[error("the current category is {}, not the category the correction expects", current.map_or_else(|| "none".to_owned(), |current| current.0.to_string()))]
+    CategoryDiffers { current: Option<CategoryId> },
 }
 
 /// A row of a bank file that cannot be read: where it starts in the file, and why. The reason never carries text from the file.
@@ -456,6 +480,8 @@ impl OpError {
             Self::CategoryNameInvalid => "category_name_invalid",
             Self::CategoryNameTaken => "category_name_taken",
             Self::CategoryRequestWaiting { .. } => "category_request_waiting",
+            Self::CategoryRequestNotFound { .. } => "category_request_not_found",
+            Self::CategoryRequestNotWaiting { .. } => "category_request_not_waiting",
             Self::RequestTooLarge => "request_too_large",
             Self::TimedOut => "timed_out",
             Self::AccountNameInvalid => "account_name_invalid",
@@ -489,6 +515,8 @@ impl OpError {
             Self::BatchNotFound { .. } => "batch_not_found",
             Self::BatchNotUndoable { .. } => "batch_not_undoable",
             Self::AlreadyUndone { .. } => "already_undone",
+            Self::RuleNotFound { .. } => "rule_not_found",
+            Self::CategoryDiffers { .. } => "category_differs",
         }
     }
 
@@ -542,6 +570,12 @@ impl OpError {
             }
             Self::CategoryRequestWaiting { .. } => {
                 "wait for the owner to approve or decline the waiting request; sending it again changes nothing"
+            }
+            Self::CategoryRequestNotFound { .. } => {
+                "list the requests to find the identifier: bagang request list"
+            }
+            Self::CategoryRequestNotWaiting { .. } => {
+                "nothing more to answer; list the requests to see each one's state: bagang request list"
             }
             Self::RequestTooLarge => "send a request of at most 1 MiB",
             Self::TimedOut => {
@@ -622,7 +656,11 @@ impl OpError {
                 "read the history: each entry names its batch, actor, and operation; ask the owner about a batch an agent cannot undo"
             }
             Self::AlreadyUndone { .. } => {
-                "nothing more to undo; to reverse the undo, undo the batch it names"
+                "nothing more to undo: the batch is reversed already, and sending the undo again changes nothing"
+            }
+            Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
+            Self::CategoryDiffers { .. } => {
+                "read the record's current category and send it as expected; a transaction with no category is classified, not corrected; a correction already made is not made twice"
             }
         }
     }
@@ -637,6 +675,10 @@ impl From<StorageError> for OpError {
             StorageError::KeyNotFound => Self::KeyNotFound,
             StorageError::CategoryNameTaken => Self::CategoryNameTaken,
             StorageError::CategoryRequestWaiting(id) => Self::CategoryRequestWaiting { id },
+            StorageError::CategoryRequestNotFound(id) => Self::CategoryRequestNotFound { id },
+            StorageError::CategoryRequestNotWaiting(id, state) => {
+                Self::CategoryRequestNotWaiting { id, state }
+            }
             StorageError::AccountNotFound => Self::AccountNotFound,
             StorageError::TransactionNotInQueue(transaction) => {
                 Self::TransactionNotInQueue { transaction }
@@ -659,6 +701,11 @@ impl From<StorageError> for OpError {
                 Self::BatchNotUndoable { batch, reason }
             }
             StorageError::AlreadyUndone { batch, by } => Self::AlreadyUndone { batch, by },
+            StorageError::TransactionNotFound(transaction) => {
+                Self::TransactionNotFound { transaction }
+            }
+            StorageError::RuleNotFound(rule) => Self::RuleNotFound { rule },
+            StorageError::CategoryDiffers { current } => Self::CategoryDiffers { current },
         }
     }
 }

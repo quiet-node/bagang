@@ -19,13 +19,17 @@ use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
 use crate::storage::{
-    AccountId, CategoryId, CategoryKind, ConnectionId, EntryId, ImportId, KeyId, KeyKind, RuleId,
-    SignInId, TransactionId, TransactionState,
+    AccountId, CategoryId, CategoryKind, CategoryRequestId, ConnectionId, EntryId, ImportId, KeyId,
+    KeyKind, RuleId, SignInId, TransactionId, TransactionState,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
+
+mod category_requests;
+
+pub(crate) use category_requests::request;
 
 /// The exit code for an answer that is an engine error.
 const ENGINE_ERROR: u8 = 1;
@@ -636,10 +640,12 @@ pub(crate) async fn category(
         CategoryCommand::List {
             cursor,
             rules_cursor,
+            requests_cursor,
         } => {
             let request = CategoriesRequest {
                 cursor: cursor.map(CategoryId),
                 rules_cursor: rules_cursor.map(RuleId),
+                requests_cursor: requests_cursor.map(CategoryRequestId),
                 explain: None,
             };
             agent_operation(settings, key, "categories_and_rules", &request).await
@@ -710,27 +716,78 @@ pub(crate) async fn history(
     settings: &Settings,
     key: Option<&Secret>,
     agent: Option<String>,
+    from: Option<jiff::Timestamp>,
+    to: Option<jiff::Timestamp>,
     cursor: Option<i64>,
 ) -> anyhow::Result<ExitCode> {
     let request = HistoryRequest {
         agent,
+        from,
+        to,
         cursor: cursor.map(EntryId),
     };
     agent_operation(settings, key, "history", &request).await
 }
 
-/// Runs `bagang undo`, the agent operation `undo`, as [`agent_operation`] does.
+/// Runs `bagang undo`: the agent operation `undo`, as [`agent_operation`] does, or with `owner` the owner command `owner_undo`, as [`status`] does.
 pub(crate) async fn undo(
     settings: &Settings,
     key: Option<&Secret>,
     batch: i64,
     preview: bool,
+    owner: bool,
 ) -> anyhow::Result<ExitCode> {
+    if owner {
+        let request = crate::ops::OwnerUndoRequest {
+            batch: crate::storage::BatchId(batch),
+        };
+        return owner_command(settings, "owner_undo", &request).await;
+    }
     let request = crate::ops::UndoRequest {
         batch: crate::storage::BatchId(batch),
         preview,
     };
     agent_operation(settings, key, "undo", &request).await
+}
+
+/// What `bagang correct` asks: the transaction or the rule, the category it expects to replace, and the new category.
+pub(crate) struct Correct {
+    pub(crate) transaction: Option<i64>,
+    pub(crate) rule: Option<i64>,
+    pub(crate) expected: i64,
+    pub(crate) category: i64,
+    pub(crate) preview: bool,
+}
+
+/// Runs `bagang correct`, the agent operation `correct`, as [`agent_operation`] does. The argument parser gives exactly one of the transaction and the rule.
+pub(crate) async fn correct(
+    settings: &Settings,
+    key: Option<&Secret>,
+    command: Correct,
+) -> anyhow::Result<ExitCode> {
+    let expected = crate::storage::CategoryId(command.expected);
+    let category = crate::storage::CategoryId(command.category);
+    let correction = match command.transaction {
+        Some(transaction) => crate::ops::Correction::Transaction {
+            transaction: crate::storage::TransactionId(transaction),
+            expected,
+            category,
+        },
+        None => crate::ops::Correction::Rule {
+            rule: crate::storage::RuleId(
+                command
+                    .rule
+                    .ok_or_else(|| anyhow::anyhow!("name --transaction or --rule"))?,
+            ),
+            expected,
+            category,
+        },
+    };
+    let request = crate::ops::CorrectRequest {
+        correction,
+        preview: command.preview,
+    };
+    agent_operation(settings, key, "correct", &request).await
 }
 
 /// Runs `bagang find`, the agent operation `find_transactions`, as [`agent_operation`] does.

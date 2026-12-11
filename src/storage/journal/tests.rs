@@ -314,7 +314,10 @@ fn operation_names_are_stable() {
         | Operation::ExcludeImport
         | Operation::RepairConnection
         | Operation::RemoveConnection
-        | Operation::Undo => operation.name(),
+        | Operation::Undo
+        | Operation::ApproveCategoryRequest
+        | Operation::DeclineCategoryRequest
+        | Operation::Correct => operation.name(),
     };
     let mut listed = [
         names(Operation::CreateKey),
@@ -331,16 +334,22 @@ fn operation_names_are_stable() {
         names(Operation::RepairConnection),
         names(Operation::RemoveConnection),
         names(Operation::Undo),
+        names(Operation::ApproveCategoryRequest),
+        names(Operation::DeclineCategoryRequest),
+        names(Operation::Correct),
     ];
     listed.sort_unstable();
     assert_eq!(
         listed,
         [
+            "approve_category_request",
             "classify",
             "close_account",
             "connect_bank",
+            "correct",
             "create_account",
             "create_key",
+            "decline_category_request",
             "edit_categories",
             "exclude_import",
             "import_file",

@@ -486,7 +486,7 @@ impl Journal<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Gives `transaction`, which has no category, the category `category` set by `setter`, with its journal entry. A category carried over from the pending transaction `carried_from` names it (ADR-0023 decision 28).
+    /// Gives `transaction`, which has no category, the category `category` set by `setter`, with its journal entry. A category carried over from the transaction `carried_from`, a pending one it replaced (ADR-0023 decision 28) or a copy whose link moved to it (ADR-0006 decision 11), names it.
     pub(super) fn set_category(
         &mut self,
         transaction: TransactionId,

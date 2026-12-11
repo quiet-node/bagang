@@ -1,11 +1,12 @@
-//! Categories and rules (ADR-0025 decisions 1 and 23): lists the categories that are offered, with their kinds, and the rules in force, with their merchant text only in `bank_text`, or explains why a transaction has its category. The state of category requests arrives with its own ticket. Each read is a line in the log (ADR-0003 decision 7), and the line holds no category name and no bank text.
+//! Categories and rules (ADR-0025 decisions 1, 13 and 23): lists the categories that are offered, with their kinds, the rules in force, with their merchant text only in `bank_text`, and each category request with its state; or explains why a transaction has its category. Each read is a line in the log (ADR-0003 decision 7), and the line holds no category name and no bank text.
 
 use super::{Caller, OpError, PAGE, gone};
 use crate::storage::{
-    Category, CategoryId, Database, Explanation, KeyKind, Rule, RuleId, StorageError, TransactionId,
+    Category, CategoryChange, CategoryId, CategoryKind, CategoryRequest, CategoryRequestId,
+    Database, Explanation, KeyKind, RequestState, Rule, RuleId, StorageError, TransactionId,
 };
 
-/// The request of `categories_and_rules`. `cursor` pages the categories and `rules_cursor` the rules; without them each list starts at its first item. `explain` asks why a transaction has its category instead, and takes no cursor.
+/// The request of `categories_and_rules`. `cursor` pages the categories, `rules_cursor` the rules, and `requests_cursor` the category requests; without them each list starts at its first item. `explain` asks why a transaction has its category instead, and takes no cursor.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
@@ -14,6 +15,8 @@ pub(crate) struct CategoriesRequest {
     pub(crate) cursor: Option<CategoryId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rules_cursor: Option<RuleId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) requests_cursor: Option<CategoryRequestId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) explain: Option<TransactionId>,
 }
@@ -26,7 +29,7 @@ pub(crate) enum Answer {
     Explanation(Explanation),
 }
 
-/// One page of categories and one of rules, each with the cursor of its next page if there is one and how many it holds (ADR-0025 decision 10).
+/// One page of categories, one of rules, and, for a read-only or full key, one of category requests, each with the cursor of its next page if there is one and how many it holds (ADR-0025 decision 10).
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Categories {
     pub(crate) categories: Vec<Category>,
@@ -35,13 +38,47 @@ pub(crate) struct Categories {
     pub(crate) rules: Vec<Rule>,
     pub(crate) rules_cursor: Option<RuleId>,
     pub(crate) rules_total: u64,
+    /// None for a sorter key, whose listing holds no category request (ADR-0005 decision 5); the answer then has none of its fields.
+    #[serde(flatten)]
+    pub(crate) request_page: Option<RequestPage>,
 }
 
-/// Lists the categories that are offered and the rules in force, 50 of each at a time, in the order made. A read-only, sorter, or full key may list them; only a read-only or full key may ask for an explanation (ADR-0025 decisions 1 and 23).
+/// One page of category requests.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RequestPage {
+    pub(crate) requests: Vec<RequestStatus>,
+    pub(crate) requests_cursor: Option<CategoryRequestId>,
+    pub(crate) requests_total: u64,
+}
+
+/// A category request as an agent reads it: what was asked, and its state (ADR-0009 decision 4).
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RequestStatus {
+    pub(crate) id: CategoryRequestId,
+    pub(crate) change: CategoryChange,
+    pub(crate) name: String,
+    pub(crate) kind: CategoryKind,
+    pub(crate) state: RequestState,
+}
+
+impl From<CategoryRequest> for RequestStatus {
+    fn from(request: CategoryRequest) -> Self {
+        Self {
+            id: request.id,
+            change: request.change,
+            name: request.name,
+            kind: request.kind,
+            state: request.state,
+        }
+    }
+}
+
+/// Lists the categories that are offered, the rules in force, and the category requests with their states at `now`, 50 of each at a time, in the order made. A read-only, sorter, or full key may list the categories and rules; only a read-only or full key reads the category requests or asks for an explanation (ADR-0025 decisions 1 and 23, ADR-0005 decision 5).
 pub(crate) async fn categories_and_rules(
     database: &Database,
     caller: Caller,
     request: CategoriesRequest,
+    now: jiff::Timestamp,
 ) -> Result<Answer, OpError> {
     let agent = match caller {
         Caller::Agent(agent) => agent,
@@ -51,7 +88,10 @@ pub(crate) async fn categories_and_rules(
         if agent.kind == KeyKind::Sorter {
             return Err(OpError::NotAllowed);
         }
-        if request.cursor.is_some() || request.rules_cursor.is_some() {
+        if request.cursor.is_some()
+            || request.rules_cursor.is_some()
+            || request.requests_cursor.is_some()
+        {
             return Err(OpError::InvalidRequest);
         }
         let explanation = database
@@ -62,16 +102,29 @@ pub(crate) async fn categories_and_rules(
         tracing::info!(agent = %agent.name, op = "categories_and_rules", count = 1, "read");
         return Ok(Answer::Explanation(explanation));
     }
-    let (mut categories, total, mut rules, rules_total) = database
+    let with_requests = agent.kind != KeyKind::Sorter;
+    if !with_requests && request.requests_cursor.is_some() {
+        return Err(OpError::NotAllowed);
+    }
+    let (mut categories, total, mut rules, rules_total, requests) = database
         .read(move |reader| {
             // One more than a page tells whether a next page exists.
             let categories = reader.categories(request.cursor, PAGE + 1)?;
             let rules = reader.rules(request.rules_cursor, PAGE + 1)?;
+            let requests = if with_requests {
+                Some((
+                    reader.category_requests(request.requests_cursor, PAGE + 1, now)?,
+                    reader.category_requests_total()?,
+                ))
+            } else {
+                None
+            };
             Ok::<_, StorageError>((
                 categories,
                 reader.categories_total()?,
                 rules,
                 reader.rules_total()?,
+                requests,
             ))
         })
         .await
@@ -86,7 +139,22 @@ pub(crate) async fn categories_and_rules(
     } else {
         None
     };
-    let count = categories.len().saturating_add(rules.len());
+    let request_page = requests.map(|(mut requests, requests_total)| {
+        let requests_cursor = if requests.len() > PAGE {
+            requests.pop().map(|next| next.id)
+        } else {
+            None
+        };
+        RequestPage {
+            requests: requests.into_iter().map(RequestStatus::from).collect(),
+            requests_cursor,
+            requests_total,
+        }
+    });
+    let count = categories
+        .len()
+        .saturating_add(rules.len())
+        .saturating_add(request_page.as_ref().map_or(0, |page| page.requests.len()));
     tracing::info!(agent = %agent.name, op = "categories_and_rules", count, "read");
     Ok(Answer::Listing(Categories {
         categories,
@@ -95,6 +163,7 @@ pub(crate) async fn categories_and_rules(
         rules,
         rules_cursor,
         rules_total,
+        request_page,
     }))
 }
 

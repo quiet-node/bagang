@@ -46,3 +46,28 @@ fn a_stored_kind_is_read_back_and_an_unknown_one_is_an_internal_error() {
         Err(StorageError::Internal(_))
     ));
 }
+
+#[test]
+fn a_capital_sharp_s_folds_with_its_lower_case_and_upper_case_spellings() {
+    assert_eq!(fold("\u{1e9e}"), "ss");
+    for name in ["Stra\u{1e9e}e", "STRA\u{1e9e}E", "Stra\u{df}e", "STRASSE"] {
+        assert_eq!(fold(name), "strasse", "{name:?}");
+    }
+}
+
+#[test]
+fn each_sigma_folds_to_the_same_letter_wherever_it_stands() {
+    for name in ["ΟΔΟΣ", "οδος", "οδοσ", "Σ ΟΔΟΣ"] {
+        assert!(!fold(name).contains('ς'), "{name:?}");
+    }
+    assert_eq!(fold("ΟΔΟΣ"), "οδοσ");
+}
+
+/// Every Unicode scalar value on its own: a second fold changes nothing.
+#[test]
+fn the_fold_of_every_character_is_stable() {
+    for c in (0..=0x10_ffff_u32).filter_map(char::from_u32) {
+        let folded = fold(&c.to_string());
+        assert_eq!(fold(&folded), folded, "{c:?}");
+    }
+}
