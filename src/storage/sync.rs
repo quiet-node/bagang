@@ -148,7 +148,7 @@ impl Reader<'_> {
 }
 
 impl Database {
-    /// Applies one whole update from `connection` in one write transaction: the added, modified and removed transactions, then the links from posted to pending transactions, then the new bookmark and the history status (ADR-0013 decision 3). An update that changes nothing writes no batch, but its bookmark is still saved. Any failure saves nothing, the bookmark included.
+    /// Applies one whole update from `connection` in one write transaction: the bank facts of the transactions the connection still links, then the removed transactions, then the added and modified ones matched or stored, then the links from posted to pending transactions, then the new bookmark and the history status (ADR-0013 decision 3). An update that changes nothing writes no batch, but its bookmark is still saved. Any failure saves nothing, the bookmark included.
     ///
     /// `provider_item` is the provider's identifier of the connection the update was fetched for, and `from` the bookmark the fetch began from. When the connection stored under `connection` is no longer that one, or its bookmark is no longer `from`, such as after a restore replaced the database while the update was fetched, nothing is saved, so no change is applied to another connection and no change between the two bookmarks is skipped; the next poll fetches again from the stored one. When the connection was removed while the update was fetched, nothing is saved and the answer is [`StorageError::ConnectionRemoved`].
     pub(crate) fn apply_changes(
