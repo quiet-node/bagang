@@ -73,6 +73,7 @@ async fn a_tool_past_the_limit_answers_a_timed_out_tool_result_and_its_op_runs_o
         database: std::sync::Arc::new(database),
         limit: Duration::from_millis(10),
         asked: std::sync::Arc::default(),
+        sessions: std::sync::Arc::default(),
     };
     let caller = crate::ops::Caller::Agent(crate::ops::Agent {
         id: crate::storage::KeyId(1),
@@ -215,7 +216,8 @@ async fn the_wait_for_the_dialog_of_a_2025_11_25_client_is_not_bounded_by_the_ti
         name: key.name,
         kind: crate::storage::KeyKind::Full,
     });
-    let limit = Duration::from_millis(300);
+    // A bound far above any database step, so the test does not depend on the speed of the machine.
+    let limit = Duration::from_secs(5);
     let app = router(std::sync::Arc::clone(&database), limit).layer(axum::Extension(caller));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

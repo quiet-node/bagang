@@ -650,9 +650,15 @@ async fn only_request(database: &Database, ms: i64) -> storage::CategoryRequest 
 async fn accept_in_the_client_applies_the_change_in_an_owner_batch_answered_through_the_client() {
     let (_dir, path, database, agent) = setup().await;
     let request = ask(&database, &agent, "Coffee", NOW).await;
-    let state = answer_in_client(&database, agent, request, DialogAnswer::Accept, at(NOW))
-        .await
-        .unwrap();
+    let state = answer_in_client(
+        &database,
+        agent,
+        request,
+        Some(DialogAnswer::Accept),
+        at(NOW),
+    )
+    .await
+    .unwrap();
     assert_eq!(state, RequestState::Approved);
     let stored = only_request(&database, NOW).await;
     assert_eq!(stored.state, RequestState::Approved);
@@ -687,9 +693,15 @@ async fn decline_in_the_client_ends_the_request_answered_through_the_client() {
     let (_dir, path, database, agent) = setup().await;
     let request = ask(&database, &agent, "Coffee", NOW).await;
     let categories = testing::categories(&path).len();
-    let state = answer_in_client(&database, agent, request, DialogAnswer::Decline, at(NOW))
-        .await
-        .unwrap();
+    let state = answer_in_client(
+        &database,
+        agent,
+        request,
+        Some(DialogAnswer::Decline),
+        at(NOW),
+    )
+    .await
+    .unwrap();
     assert_eq!(state, RequestState::Declined);
     let stored = only_request(&database, NOW).await;
     assert_eq!(stored.state, RequestState::Declined);
@@ -712,7 +724,7 @@ async fn an_answer_in_the_client_for_a_request_another_key_made_is_refused_and_c
     let batches = testing::batch_ids(&path).len();
     for answer in [DialogAnswer::Accept, DialogAnswer::Decline] {
         assert!(matches!(
-            answer_in_client(&database, other.clone(), request, answer, at(NOW)).await,
+            answer_in_client(&database, other.clone(), request, Some(answer), at(NOW)).await,
             Err(OpError::NotAllowed)
         ));
         assert!(matches!(
@@ -748,7 +760,7 @@ async fn only_the_full_key_that_made_the_request_answers_in_the_client() {
                 &database,
                 caller.clone(),
                 request,
-                DialogAnswer::Accept,
+                Some(DialogAnswer::Accept),
                 at(NOW)
             )
             .await,
@@ -770,7 +782,7 @@ async fn an_answer_in_the_client_for_an_unknown_request_is_refused_with_its_code
     let (_dir, _path, database, agent) = setup().await;
     let unknown = CategoryRequestId(99);
     assert!(matches!(
-        answer_in_client(&database, agent.clone(), unknown, DialogAnswer::Accept, at(NOW)).await,
+        answer_in_client(&database, agent.clone(), unknown, Some(DialogAnswer::Accept), at(NOW)).await,
         Err(OpError::CategoryRequestNotFound { id }) if id == unknown
     ));
     assert!(matches!(
@@ -792,7 +804,7 @@ async fn an_answer_in_the_client_after_the_owner_answered_changes_nothing_and_gi
         &database,
         agent.clone(),
         request,
-        DialogAnswer::Accept,
+        Some(DialogAnswer::Accept),
         at(NOW),
     )
     .await
@@ -821,7 +833,7 @@ async fn an_answer_in_the_client_after_the_request_lapsed_changes_nothing() {
         &database,
         agent.clone(),
         request,
-        DialogAnswer::Accept,
+        Some(DialogAnswer::Accept),
         at(later),
     )
     .await
@@ -843,9 +855,15 @@ async fn an_accept_in_the_client_that_cannot_apply_now_leaves_the_request_waitin
     let coffee = testing::add_spending_category(&path, "Coffee");
     let request = ask_rename(&database, &agent, coffee, "Cafes", NOW).await;
     testing::add_spending_category(&path, "cafes");
-    let state = answer_in_client(&database, agent, request, DialogAnswer::Accept, at(NOW))
-        .await
-        .unwrap();
+    let state = answer_in_client(
+        &database,
+        agent,
+        request,
+        Some(DialogAnswer::Accept),
+        at(NOW),
+    )
+    .await
+    .unwrap();
     assert_eq!(state, RequestState::Waiting);
     let stored = only_request(&database, NOW).await;
     assert_eq!(stored.state, RequestState::Waiting);
@@ -896,4 +914,24 @@ async fn the_question_names_the_change_in_the_owners_words_with_each_name_quoted
         question(kind).await,
         r#"The agent "claude" asks to change the kind of the category "Coffee" to income. Accept applies the change; decline ends the request."#
     );
+}
+
+#[tokio::test]
+async fn no_answer_in_the_client_changes_nothing_and_gives_the_state() {
+    let (_dir, path, database, agent) = setup().await;
+    let request = ask(&database, &agent, "Coffee", NOW).await;
+    let batches = testing::batch_ids(&path).len();
+    let state = answer_in_client(&database, agent.clone(), request, None, at(NOW))
+        .await
+        .unwrap();
+    assert_eq!(state, RequestState::Waiting);
+    approve_category_request(&database, Caller::Owner, id(request), at(NOW))
+        .await
+        .unwrap();
+    let state = answer_in_client(&database, agent, request, None, at(NOW))
+        .await
+        .unwrap();
+    assert_eq!(state, RequestState::Approved);
+    drop(database);
+    assert_eq!(testing::batch_ids(&path).len(), batches + 1);
 }

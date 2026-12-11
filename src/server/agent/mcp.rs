@@ -42,12 +42,15 @@ use std::time::{Duration, Instant};
 pub(super) fn router(database: Arc<Database>, limit: Duration) -> Router {
     let config = StreamableHttpServerConfig::default().enforce_origin_validation();
     let asked = Arc::new(Mutex::new(HashMap::new()));
+    let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+    let opened = Arc::clone(&sessions);
     let service = StreamableHttpService::new(
         move || {
             Ok(Tools {
                 database: Arc::clone(&database),
                 limit,
                 asked: Arc::clone(&asked),
+                sessions: Arc::clone(&opened),
             })
         },
         Arc::new(LocalSessionManager::default()),
@@ -55,6 +58,7 @@ pub(super) fn router(database: Arc<Database>, limit: Duration) -> Router {
     );
     Router::new()
         .route_service("/mcp", service)
+        .layer(middleware::from_fn_with_state(sessions, session_keys))
         .layer(middleware::from_fn_with_state(
             limit.saturating_add(OUTER_GRACE),
             time_limit,
@@ -77,6 +81,73 @@ async fn body_limit(request: Request, next: Next) -> Response {
             answer::<()>(Err(OpError::RequestTooLarge))
         }
         Err(_) => answer::<()>(Err(OpError::InvalidRequest)),
+    }
+}
+
+/// The header that names a session of the 2025-11-25 revision.
+const SESSION: &str = "mcp-session-id";
+
+/// The session a request names, if any.
+fn session_of(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers.get(SESSION).and_then(|value| value.to_str().ok())
+}
+
+/// Binds the answers of a 2025-11-25 session to the key that opened it, before rmcp sees them. The key of a successful `initialize` is kept with the session it opened. A JSON-RPC response, the only way a client answers the engine's question, is refused with `not_allowed` unless the session is known and the response carries the key that opened it; the refusal is the same whether or not a question waits. Requests still run as the key each carries, and the key check before this layer refuses an unknown or removed key.
+async fn session_keys(State(sessions): State<Sessions>, request: Request, next: Next) -> Response {
+    let key = match request.extensions().get::<Caller>() {
+        Some(Caller::Agent(agent)) => Some(agent.id),
+        Some(Caller::Owner) | None => None,
+    };
+    let session = session_of(request.headers()).map(str::to_owned);
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, REQUEST_LIMIT).await else {
+        return answer::<()>(Err(OpError::InvalidRequest));
+    };
+    let message = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    let now = Instant::now();
+    if let Some(session) = &session {
+        let Ok(mut sessions) = sessions.lock() else {
+            return answer::<()>(Err(poisoned()));
+        };
+        let opener = sessions.get_mut(session.as_str());
+        let owned = match (opener, key) {
+            (Some(opened), Some(key)) if opened.key == key => {
+                opened.seen = now;
+                true
+            }
+            _ => false,
+        };
+        if !owned && message.as_ref().is_some_and(carries_response) {
+            return answer::<()>(Err(OpError::NotAllowed));
+        }
+    }
+    let opens = session.is_none()
+        && message.as_ref().is_some_and(|message| {
+            message.get("method").and_then(|m| m.as_str()) == Some("initialize")
+        });
+    let response = next
+        .run(Request::from_parts(parts, Body::from(bytes)))
+        .await;
+    if let (true, Some(key), Some(opened)) = (opens, key, session_of(response.headers()))
+        && let Ok(mut sessions) = sessions.lock()
+    {
+        sessions.retain(|_, session| now.duration_since(session.seen) < DIALOG_WAIT);
+        if sessions.len() < SESSIONS_LIMIT {
+            sessions.insert(opened.to_owned(), Opened { key, seen: now });
+        }
+    }
+    response
+}
+
+/// Whether `message` is, or holds, a JSON-RPC response: an object with `result` or `error` and no `method`.
+fn carries_response(message: &serde_json::Value) -> bool {
+    match message {
+        serde_json::Value::Array(messages) => messages.iter().any(carries_response),
+        serde_json::Value::Object(fields) => {
+            !fields.contains_key("method")
+                && (fields.contains_key("result") || fields.contains_key("error"))
+        }
+        _ => false,
     }
 }
 
@@ -118,8 +189,10 @@ impl<T: JsonSchema> JsonSchema for Arguments<T> {
 struct Tools {
     database: Arc<Database>,
     limit: Duration,
-    /// The questions asked of clients of the 2026-07-28 revision and not yet answered, by the handle each client holds.
+    /// The questions asked of clients of the 2026-07-28 revision, by the handle each client holds.
     asked: Arc<Mutex<HashMap<String, Asked>>>,
+    /// The key that opened each session of the 2025-11-25 revision.
+    sessions: Sessions,
 }
 
 /// A question asked of a client of the 2026-07-28 revision. The engine keeps it; the client holds only its handle, a random `requestState` that names nothing (ADR-0009 decision 2).
@@ -130,7 +203,21 @@ struct Asked {
     held: HeldRequest,
     /// When the handle stops naming the question: when the request lapses.
     until: Instant,
+    /// Whether a call has answered with the handle: a call sent again with it applies nothing.
+    spent: bool,
 }
+
+/// A session of the 2025-11-25 revision: the key whose `initialize` opened it, and when a request last used it.
+struct Opened {
+    key: KeyId,
+    seen: Instant,
+}
+
+/// The sessions of the 2025-11-25 revision, by their `Mcp-Session-Id`.
+type Sessions = Arc<Mutex<HashMap<String, Opened>>>;
+
+/// The most sessions whose opening key the engine keeps. Past it, a new session's answers are refused and its requests wait for the owner command.
+const SESSIONS_LIMIT: usize = 4096;
 
 /// The name of the question in `inputRequests` and of its answer in `inputResponses`.
 const QUESTION: &str = "owner_approval";
@@ -176,7 +263,7 @@ impl Tools {
         if answers_in_a_new_call(&context) {
             return self.ask_for_a_new_call(caller, held).await;
         }
-        let answered = self.ask_in_this_call(&context, caller, held).await;
+        let answered = self.ask_in_this_call(&parts, &context, caller, held).await;
         Ok(envelope(answered, agent.as_deref()).into())
     }
 
@@ -354,13 +441,22 @@ impl Tools {
         Ok(envelope(result, agent.as_deref()))
     }
 
-    /// Asks a client of the 2025-11-25 revision with `elicitation/create` while its call waits, and applies the answer to `held` alone. Cancel, an error, or no answer within [`DIALOG_WAIT`] leaves the request waiting for the owner command.
+    /// Asks a client of the 2025-11-25 revision with `elicitation/create` while its call waits, and applies the answer to `held` alone. The question is sent only when the key that made the request opened the session, since only that key may answer in it ([`session_keys`]). Cancel, an error, or no answer within [`DIALOG_WAIT`] leaves the request waiting for the owner command.
     async fn ask_in_this_call(
         &self,
+        parts: &axum::http::request::Parts,
         context: &RequestContext<RoleServer>,
         caller: Caller,
         mut held: HeldRequest,
     ) -> Result<HeldRequest, OpError> {
+        let opener = session_of(&parts.headers).and_then(|session| self.opener(session));
+        let asker = match &caller {
+            Caller::Agent(agent) => Some(agent.id),
+            Caller::Owner => None,
+        };
+        if opener.is_none() || opener != asker {
+            return Ok(held);
+        }
         let Some(question) = self.question(&caller, &held).await? else {
             return Ok(held);
         };
@@ -369,9 +465,15 @@ impl Tools {
             .create_elicitation_with_timeout(question, Some(DIALOG_WAIT))
             .await;
         if let Some(answer) = asked.ok().as_ref().and_then(dialog_answer) {
-            held.state = self.answer(caller, held.id, answer).await?;
+            held.state = self.answer(caller, held.id, Some(answer)).await?;
         }
         Ok(held)
+    }
+
+    /// The key that opened the session `session`, if the engine knows it.
+    fn opener(&self, session: &str) -> Option<KeyId> {
+        let sessions = self.sessions.lock().ok()?;
+        sessions.get(session).map(|opened| opened.key)
     }
 
     /// Asks a client of the 2026-07-28 revision with an input-required result. The engine keeps the question under a random handle; the client gets the handle as `requestState` and sends it back with the answer in a new call. When the question cannot be kept, the request is held and waits for the owner command.
@@ -406,6 +508,7 @@ impl Tools {
                     key,
                     held: held.clone(),
                     until: now + DIALOG_WAIT,
+                    spent: false,
                 };
                 asked.insert(handle.clone(), question);
             }
@@ -421,7 +524,7 @@ impl Tools {
         Ok(InputRequiredResult::new(Some(requests), Some(handle)).into())
     }
 
-    /// The new call of a client of the 2026-07-28 revision that carries the `handle` of a question. The handle is taken, so it answers once. It must be one the engine gave the same key, still within its time, and the call must ask for the same change; otherwise it is refused with `invalid_request` and nothing is answered. The answer applies to the request the engine kept under the handle, never to one the call names.
+    /// The new call of a client of the 2026-07-28 revision that carries the `handle` of a question. The handle must be one the engine gave the same key, still within its time, and the call must ask for the same change; otherwise it is refused with `invalid_request`, nothing is answered, and the handle stays as it was. The first such call spends the handle and applies its answer; a call sent again with it, as a client does after a broken stream (ADR-0012), applies nothing and gives the request's state. The answer applies to the request the engine kept under the handle, never to one the call names.
     async fn answered(
         &self,
         caller: Caller,
@@ -429,22 +532,29 @@ impl Tools {
         responses: Option<rmcp::model::InputResponses>,
         request: Result<EditCategoriesRequest, OpError>,
     ) -> Result<HeldRequest, OpError> {
-        let asked = self.asked.lock().map_err(|_| poisoned())?.remove(handle);
-        let asked = asked
-            .filter(|asked| asked.until > Instant::now())
-            .ok_or(OpError::InvalidRequest)?;
-        match &caller {
-            Caller::Agent(agent) if agent.id == asked.key => {}
-            Caller::Agent(_) | Caller::Owner => return Err(OpError::InvalidRequest),
-        }
         let request = request?;
-        if request.preview || request.requested_change()? != asked.held.change {
-            return Err(OpError::InvalidRequest);
-        }
-        let mut held = asked.held;
-        if let Some(answer) = responses.as_ref().and_then(response_answer) {
-            held.state = self.answer(caller, held.id, answer).await?;
-        }
+        let (mut held, first) = {
+            let mut asked = self.asked.lock().map_err(|_| poisoned())?;
+            let question = asked
+                .get_mut(handle)
+                .filter(|question| question.until > Instant::now())
+                .ok_or(OpError::InvalidRequest)?;
+            match &caller {
+                Caller::Agent(agent) if agent.id == question.key => {}
+                Caller::Agent(_) | Caller::Owner => return Err(OpError::InvalidRequest),
+            }
+            if request.preview || request.requested_change()? != question.held.change {
+                return Err(OpError::InvalidRequest);
+            }
+            let first = !question.spent;
+            question.spent = true;
+            (question.held.clone(), first)
+        };
+        let answer = responses
+            .as_ref()
+            .and_then(response_answer)
+            .filter(|_| first);
+        held.state = self.answer(caller, held.id, answer).await?;
         Ok(held)
     }
 
@@ -470,12 +580,12 @@ impl Tools {
         )
     }
 
-    /// Applies `answer` to the request `id`, within the time limit, and gives its state after.
+    /// Applies `answer`, if any, to the request `id`, within the time limit, and gives its state after.
     async fn answer(
         &self,
         caller: Caller,
         id: CategoryRequestId,
-        answer: DialogAnswer,
+        answer: Option<DialogAnswer>,
     ) -> Result<RequestState, OpError> {
         let database = Arc::clone(&self.database);
         let now = jiff::Timestamp::now();

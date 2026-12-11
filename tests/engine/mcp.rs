@@ -1150,8 +1150,11 @@ fn a_forged_or_replayed_request_state_answers_nothing() {
     assert_eq!(held["data"]["state"], "declined");
     let before = batches(&server, &full);
     let (replayed, is_error) = answer_2026(&server, &full, coffee(), &handle, accept);
-    assert!(is_error, "{replayed}");
-    assert_eq!(replayed["error"]["code"], "invalid_request");
+    assert!(!is_error, "{replayed}");
+    assert_eq!(
+        replayed["data"]["state"], "declined",
+        "a replay gives the state and applies nothing"
+    );
     assert_eq!(batches(&server, &full), before);
     assert_eq!(owner_request(&folders, &id)["state"], "declined");
     assert!(!category_names(&server, &full).contains(&"Coffee".to_owned()));
@@ -1172,14 +1175,13 @@ fn a_request_state_answers_only_the_request_it_was_given_for_and_only_for_its_ow
     let (refused, is_error) = answer_2026(&server, &other, coffee(), &handle, accept.clone());
     assert!(is_error, "{refused}");
     assert_eq!(refused["error"]["code"], "invalid_request");
-    let (refused, _) = answer_2026(&server, &full, coffee(), &handle, accept.clone());
-    assert_eq!(
-        refused["error"]["code"], "invalid_request",
-        "a handle answers once"
-    );
     assert_eq!(owner_request(&folders, &id)["state"], "waiting");
-
-    owner_approves(&folders, &id);
+    let decline = json!({"action": "decline"});
+    let (held, _) = answer_2026(&server, &full, coffee(), &handle, decline);
+    assert_eq!(
+        held["data"]["state"], "declined",
+        "another key's try does not spend the handle"
+    );
     let tea = json!({"change": "create", "name": "Tea", "kind": "spending"});
     let handle = edit_2026(&server, &full, tea.clone(), json!({}))["result"]["requestState"]
         .as_str()
@@ -1303,4 +1305,127 @@ fn a_client_path_that_cannot_show_the_question_falls_back_to_the_owner_command()
     for name in ["Coffee", "Tea", "Bakery"] {
         assert!(names.contains(&name.to_owned()), "{names:?}");
     }
+}
+
+/// The identifier of the key named `name`, as the owner lists it.
+fn key_id(folders: &Folders, name: &str) -> String {
+    let listed = folders.run(&["key", "list"]);
+    let listed: Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    listed["data"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|key| key["name"] == name)
+        .unwrap()["id"]
+        .to_string()
+}
+
+/// Asserts that `answer` is the refusal of an answer the session's key did not send: `not_allowed`, the same whether or not a question waits.
+fn not_allowed(answer: &Answer) {
+    assert_eq!(answer.status, 403, "{}", answer.body);
+    let body: Value = serde_json::from_str(&answer.body).unwrap();
+    assert_eq!(body["error"]["code"], "not_allowed", "{body}");
+}
+
+#[test]
+fn a_2025_11_25_answer_sent_with_another_key_in_the_same_session_is_refused_and_approves_nothing() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let sorter = create_key(&folders, "sorter", "sorter");
+    let reader = create_key(&folders, "reader", "read-only");
+    let other = create_key(&folders, "codex", "full");
+    let mut client = Client2025::connect_with(&server, &full, dialog());
+    let mut call = client.start("edit_categories", coffee());
+    let question = call.next();
+    for key in [&sorter, &reader, &other] {
+        client.key = key.clone();
+        not_allowed(&client.respond(&question["id"], json!({"action": "accept"})));
+    }
+    let id = only_waiting(&folders);
+    assert_eq!(owner_request(&folders, &id)["state"], "waiting");
+    client.key = full;
+    client.respond(&question["id"], json!({"action": "decline"}));
+    let (held, _) = envelope(&call.next());
+    assert_eq!(held["data"]["state"], "declined", "{held}");
+}
+
+#[test]
+fn a_2025_11_25_answer_with_an_unknown_or_removed_key_is_refused_and_approves_nothing() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let mut client = Client2025::connect_with(&server, &full, dialog());
+    let mut call = client.start("edit_categories", coffee());
+    let question = call.next();
+    client.key = format!("bagang_full_{}", "0".repeat(64));
+    let unknown = client.respond(&question["id"], json!({"action": "accept"}));
+    assert_eq!(unknown.status, 401, "{}", unknown.body);
+    let removed = folders.run(&["key", "remove", &key_id(&folders, "claude")]);
+    assert!(removed.status.success(), "{removed:?}");
+    client.key = full;
+    let revoked = client.respond(&question["id"], json!({"action": "accept"}));
+    assert_eq!(revoked.status, 401, "{}", revoked.body);
+    drop(call);
+    let id = only_waiting(&folders);
+    assert_eq!(owner_request(&folders, &id)["state"], "waiting");
+}
+
+#[test]
+fn a_2025_11_25_answer_for_a_session_that_does_not_exist_is_refused() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let mut client = Client2025::connect_with(&server, &full, dialog());
+    client.session = "no-such-session".to_owned();
+    not_allowed(&client.respond(&json!(1), json!({"action": "accept"})));
+    let refused = client.respond(&json!(1), json!({"action": "accept"}));
+    not_allowed(&refused);
+    let _ = folders;
+}
+
+#[test]
+fn a_request_made_with_another_key_inside_a_2025_11_25_session_asks_no_question() {
+    let (folders, server) = engine();
+    let opener = create_key(&folders, "claude", "full");
+    let asker = create_key(&folders, "codex", "full");
+    let mut client = Client2025::connect_with(&server, &opener, dialog());
+    client.key = asker;
+    let (held, is_error) = client.call("edit_categories", coffee());
+    assert!(!is_error, "{held}");
+    assert_eq!(held["data"]["state"], "waiting");
+    let approved = owner_approves(&folders, &held["data"]["id"]);
+    assert_eq!(approved["answered_by"], "owner_command");
+}
+
+#[test]
+fn a_2026_07_28_answer_sent_again_gives_the_state_and_never_applies_twice() {
+    let (folders, server) = engine();
+    let full = create_key(&folders, "claude", "full");
+    let accept = json!({"action": "accept"});
+    let handle = asked(
+        &edit_2026(&server, &full, coffee(), json!({})),
+        COFFEE_QUESTION,
+    );
+    let (held, _) = answer_2026(&server, &full, coffee(), &handle, accept.clone());
+    assert_eq!(held["data"]["state"], "approved");
+    let before = batches(&server, &full);
+    let (again, is_error) = answer_2026(&server, &full, coffee(), &handle, accept.clone());
+    assert!(!is_error, "{again}");
+    assert_eq!(again["data"]["state"], "approved");
+    assert_eq!(again["data"]["id"], held["data"]["id"]);
+    assert_eq!(batches(&server, &full), before);
+
+    let tea = json!({"change": "create", "name": "Tea", "kind": "spending"});
+    let handle = edit_2026(&server, &full, tea.clone(), json!({}))["result"]["requestState"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cancel = json!({"action": "cancel"});
+    let (cancelled, _) = answer_2026(&server, &full, tea.clone(), &handle, cancel);
+    assert_eq!(cancelled["data"]["state"], "waiting");
+    let (replayed, is_error) = answer_2026(&server, &full, tea, &handle, accept);
+    assert!(!is_error, "{replayed}");
+    assert_eq!(
+        replayed["data"]["state"], "waiting",
+        "a spent handle never approves"
+    );
+    assert!(!category_names(&server, &full).contains(&"Tea".to_owned()));
 }

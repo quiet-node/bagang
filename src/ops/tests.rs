@@ -1331,9 +1331,15 @@ async fn run(
                     .await
                     .map(drop)
             } else {
-                super::answer_in_client(database, caller, held.id, super::DialogAnswer::Accept, now)
-                    .await
-                    .map(drop)
+                super::answer_in_client(
+                    database,
+                    caller,
+                    held.id,
+                    Some(super::DialogAnswer::Accept),
+                    now,
+                )
+                .await
+                .map(drop)
             }
         }
         "correct" => {

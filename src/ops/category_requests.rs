@@ -149,18 +149,18 @@ pub(crate) async fn ask_in_client(
     Ok((request.state == RequestState::Waiting).then(|| question(&agent, &request)))
 }
 
-/// Applies `answer`, given in the client's own dialog, to the request `id`, and gives the request's state after it (ADR-0009 decisions 2 and 5). Accept applies the change exactly as the owner's approve command does, and decline ends the request as the owner's decline does, each in one batch with the owner as its actor, journaled as answered through the client. Only the full key that made the request passes on an answer for it. A request that is no longer waiting, or whose change cannot apply now, is left as it is, and its state is given.
+/// Applies `answer`, given in the client's own dialog, to the request `id`, and gives the request's state after it (ADR-0009 decisions 2 and 5). With no answer, such as a cancel or an answer sent again, nothing is applied and the state is given. Accept applies the change exactly as the owner's approve command does, and decline ends the request as the owner's decline does, each in one batch with the owner as its actor, journaled as answered through the client. Only the full key that made the request passes on an answer for it. A request that is no longer waiting, or whose change cannot apply now, is left as it is, and its state is given.
 pub(crate) async fn answer_in_client(
     database: &Database,
     caller: Caller,
     id: CategoryRequestId,
-    answer: DialogAnswer,
+    answer: Option<DialogAnswer>,
     now: jiff::Timestamp,
 ) -> Result<RequestState, OpError> {
     let (_, request) = held_by(database, &caller, id, now).await?;
-    if request.state != RequestState::Waiting {
+    let Some(answer) = answer.filter(|_| request.state == RequestState::Waiting) else {
         return Ok(request.state);
-    }
+    };
     let (operation, state) = match answer {
         DialogAnswer::Accept => (Operation::ApproveCategoryRequest, RequestState::Approved),
         DialogAnswer::Decline => (Operation::DeclineCategoryRequest, RequestState::Declined),
