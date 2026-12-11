@@ -1948,43 +1948,43 @@ fn tally(rows: &[(i64, u8)]) -> Counts {
     counts
 }
 
-/// One step of the property test.
+/// One step of the property test. A number chooses an entry of a list by its place, taken modulo the list's length.
 #[derive(Clone, Debug)]
 enum Step {
     /// A provider update that adds transactions of (amount, day, pending) under new identifiers.
     Sync(Vec<(i64, u8, bool)>),
     /// A provider update that removes one transaction it supplied before.
-    Remove(prop::sample::Index),
+    Remove(usize),
     /// A provider update that sends again, as modified, one transaction it supplied before.
-    Resend(prop::sample::Index),
+    Resend(usize),
     /// One provider update that removes one transaction it still reports and sends the same purchase, posted, under a new identifier that names one of its pending transactions, the second one chosen, as its pending version.
-    Replace(prop::sample::Index, prop::sample::Index),
+    Replace(usize, usize),
     /// A file import of rows of (amount, day).
     Import(Vec<(i64, u8)>),
     /// The exclusion of one import.
-    Exclude(prop::sample::Index),
+    Exclude(usize),
     /// An agent's classify of one transaction of the work queue, a pending one when true, in a batch of its own.
-    Classify(prop::sample::Index, bool),
+    Classify(usize, bool),
     /// The agent's undo of its latest classify or correct batch that is not undone.
     Undo,
     /// A rule that matches every transaction, made once.
     Rule,
     /// An agent's correction of one transaction that has a category, in a batch of its own.
-    Correct(prop::sample::Index),
+    Correct(usize),
 }
 
 fn step() -> impl Strategy<Value = Step> {
     // Syncs, imports, removals and classifications weigh more, so that runs often reach a link that moves from a copy with a category to one without.
     prop_oneof![
-        1 => any::<prop::sample::Index>().prop_map(Step::Correct),
+        1 => any::<usize>().prop_map(Step::Correct),
         2 => prop::collection::vec((0_i64..2, 1_u8..3, any::<bool>()), 0..4).prop_map(Step::Sync),
-        2 => any::<prop::sample::Index>().prop_map(Step::Remove),
-        1 => any::<prop::sample::Index>().prop_map(Step::Resend),
-        2 => (any::<prop::sample::Index>(), any::<prop::sample::Index>())
+        2 => any::<usize>().prop_map(Step::Remove),
+        1 => any::<usize>().prop_map(Step::Resend),
+        2 => (any::<usize>(), any::<usize>())
             .prop_map(|(removed, pending)| Step::Replace(removed, pending)),
         2 => prop::collection::vec((0_i64..2, 1_u8..3), 0..4).prop_map(Step::Import),
-        1 => any::<prop::sample::Index>().prop_map(Step::Exclude),
-        2 => (any::<prop::sample::Index>(), any::<bool>())
+        1 => any::<usize>().prop_map(Step::Exclude),
+        2 => (any::<usize>(), any::<bool>())
             .prop_map(|(chosen, pending)| Step::Classify(chosen, pending)),
         1 => Just(Step::Undo),
         1 => Just(Step::Rule),
@@ -2079,7 +2079,19 @@ proptest! {
     }
 }
 
-/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11). A transaction a provider's link moved to in the step keeps its own category, or else holds the one the copy it moved from ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
+#[test]
+fn every_order_carries_no_category_from_a_copy_another_live_source_keeps_counted() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false)]),
+        Step::Import(vec![(0, 1), (0, 1)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Classify(1, false),
+        Step::Remove(0),
+    ])
+    .unwrap();
+}
+
+/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11). A transaction a provider's link moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
 fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let setup = setup();
     let bank = setup.bank();
@@ -2124,7 +2136,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             }
             Step::Remove(chosen) => {
                 if !provided.is_empty() {
-                    let place = chosen.index(provided.len());
+                    let place = chosen % provided.len();
                     let transaction = &mut provided[place];
                     setup.provider_update(&bank, vec![], &[transaction.0.as_str()]);
                     transaction.3 = false;
@@ -2132,7 +2144,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             }
             Step::Resend(chosen) => {
                 if !provided.is_empty() {
-                    let place = chosen.index(provided.len());
+                    let place = chosen % provided.len();
                     let transaction = &mut provided[place];
                     let (amount, day) = transaction.1;
                     let sent = provider(
@@ -2156,9 +2168,9 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     .map(|transaction| &transaction.0)
                     .collect();
                 if !reported.is_empty() {
-                    let pending_id = (!pendings.is_empty())
-                        .then(|| pendings[pending.index(pendings.len())].clone());
-                    let place = reported[removed.index(reported.len())];
+                    let pending_id =
+                        (!pendings.is_empty()).then(|| pendings[pending % pendings.len()].clone());
+                    let place = reported[removed % reported.len()];
                     let old = provided[place].0.clone();
                     let (amount, day) = provided[place].1;
                     provided[place].3 = false;
@@ -2183,7 +2195,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             }
             Step::Exclude(chosen) => {
                 if !imports.is_empty() {
-                    let place = chosen.index(imports.len());
+                    let place = chosen % imports.len();
                     let import = &mut imports[place];
                     setup.exclude(import.0).unwrap();
                     import.2 = false;
@@ -2197,7 +2209,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     })
                     .collect();
                 if !held.is_empty() {
-                    let (transaction, expected) = held[chosen.index(held.len())];
+                    let (transaction, expected) = held[chosen % held.len()];
                     let category = if expected == 1 { 2 } else { 1 };
                     let batch = NewBatch {
                         actor: Actor::Agent(key),
@@ -2223,7 +2235,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             Step::Classify(chosen, pending) => {
                 let queue = work_queue(&setup.path, pending);
                 if !queue.is_empty() {
-                    let transaction = TransactionId(queue[chosen.index(queue.len())]);
+                    let transaction = TransactionId(queue[chosen % queue.len()]);
                     let batch = NewBatch {
                         actor: Actor::Agent(key),
                         operation: Operation::Classify,
@@ -2266,6 +2278,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             }
         }
         let categories_after = categories(&setup.path);
+        let counted_after = counted_by_id(&setup.path);
         let links = provider_links(&setup.path);
         for (place, (transaction, identifier, live)) in links.iter().enumerate().skip(links_before)
         {
@@ -2279,7 +2292,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     .get(transaction)
                     .copied()
                     .unwrap_or_default();
-                let expected = if own.0.is_some() {
+                let copy_counted = counted_after.get(copy).is_some_and(|after| after.1);
+                let expected = if own.0.is_some() || copy_counted {
                     own
                 } else {
                     categories_after[copy]
@@ -2304,7 +2318,6 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 "no transaction holds a category set by an undone batch"
             );
         // The counted copy holds the category: a step never stops counting a transaction with a category while it starts counting one with none of the same amount and day.
-        let counted_after = counted_by_id(&setup.path);
         for (transaction, (key, counted)) in &counted_after {
             let started = *counted
                 && !counted_before
