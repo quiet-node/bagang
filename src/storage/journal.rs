@@ -61,6 +61,8 @@ pub(crate) enum Operation {
     ApproveCategoryRequest,
     /// The owner's batch that declines a category request (ADR-0009 decision 5).
     DeclineCategoryRequest,
+    /// An agent's correction of a category already set (ADR-0004 decisions 4 and 11).
+    Correct,
 }
 
 impl Operation {
@@ -83,6 +85,7 @@ impl Operation {
             Self::Undo => "undo",
             Self::ApproveCategoryRequest => "approve_category_request",
             Self::DeclineCategoryRequest => "decline_category_request",
+            Self::Correct => "correct",
         }
     }
 }

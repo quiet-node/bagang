@@ -739,6 +739,46 @@ pub(crate) async fn undo(
     agent_operation(settings, key, "undo", &request).await
 }
 
+/// What `bagang correct` asks: the transaction or the rule, the category it expects to replace, and the new category.
+pub(crate) struct Correct {
+    pub(crate) transaction: Option<i64>,
+    pub(crate) rule: Option<i64>,
+    pub(crate) expected: i64,
+    pub(crate) category: i64,
+    pub(crate) preview: bool,
+}
+
+/// Runs `bagang correct`, the agent operation `correct`, as [`agent_operation`] does. The argument parser gives exactly one of the transaction and the rule.
+pub(crate) async fn correct(
+    settings: &Settings,
+    key: Option<&Secret>,
+    command: Correct,
+) -> anyhow::Result<ExitCode> {
+    let expected = crate::storage::CategoryId(command.expected);
+    let category = crate::storage::CategoryId(command.category);
+    let correction = match command.transaction {
+        Some(transaction) => crate::ops::Correction::Transaction {
+            transaction: crate::storage::TransactionId(transaction),
+            expected,
+            category,
+        },
+        None => crate::ops::Correction::Rule {
+            rule: crate::storage::RuleId(
+                command
+                    .rule
+                    .ok_or_else(|| anyhow::anyhow!("name --transaction or --rule"))?,
+            ),
+            expected,
+            category,
+        },
+    };
+    let request = crate::ops::CorrectRequest {
+        correction,
+        preview: command.preview,
+    };
+    agent_operation(settings, key, "correct", &request).await
+}
+
 /// Runs `bagang find`, the agent operation `find_transactions`, as [`agent_operation`] does.
 pub(crate) async fn find(
     settings: &Settings,

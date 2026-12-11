@@ -539,6 +539,125 @@ fn a_full_key_undoes_a_classify_batch_once_and_other_batches_and_keys_are_refuse
 }
 
 #[test]
+fn a_full_key_corrects_a_category_it_expects_once_and_other_keys_are_refused() {
+    let e = engine();
+    let account = printed(&e.folders.run(&["account", "create", "Checking"]));
+    let account = account["data"]["id"].to_string();
+    let work = tempfile::tempdir().unwrap();
+    let file = work.path().join("december.ofx");
+    std::fs::write(&file, ONE_PURCHASE).unwrap();
+    let imported = e.folders.run(&[
+        "import",
+        "ofx",
+        file.to_str().unwrap(),
+        "--account",
+        &account,
+    ]);
+    assert!(imported.status.success(), "{imported:?}");
+    let classified = agent(
+        &e.folders,
+        &e.full,
+        &["classify", "1", "--category", "1", "--only-this"],
+    );
+    assert!(classified.status.success(), "{classified:?}");
+    let correction = [
+        "correct",
+        "--transaction",
+        "1",
+        "--expected",
+        "1",
+        "--category",
+        "2",
+    ];
+
+    for _ in 0..2 {
+        let preview = agent(
+            &e.folders,
+            &e.full,
+            &[&correction[..], &["--preview"]].concat(),
+        );
+        assert!(preview.status.success(), "{preview:?}");
+        assert_eq!(printed(&preview)["data"]["batch"], Value::Null);
+        assert_eq!(printed(&preview)["data"]["to"], 2);
+    }
+    refused(&agent(&e.folders, &e.sorter, &correction), "not_allowed");
+    let corrected = agent(&e.folders, &e.full, &correction);
+    assert!(corrected.status.success(), "{corrected:?}");
+    let corrected = printed(&corrected);
+    assert_eq!(corrected["data"]["record"]["transaction"], 1);
+    assert_eq!(corrected["data"]["from"], 1);
+    let history = printed(&agent(&e.folders, &e.full, &["history"]));
+    let newest = &history["data"]["entries"][0];
+    assert_eq!(newest["batch"], corrected["data"]["batch"]);
+    assert_eq!(newest["operation"], "correct");
+    assert_eq!(newest["record"]["transaction"], 1);
+    assert_eq!(newest["field"], "category");
+    assert_eq!(newest["new"]["category"], 2);
+    let again = agent(&e.folders, &e.full, &correction);
+    refused(&again, "category_differs");
+    refused(
+        &agent(
+            &e.folders,
+            &e.full,
+            &[
+                "correct",
+                "--rule",
+                "999",
+                "--expected",
+                "1",
+                "--category",
+                "2",
+            ],
+        ),
+        "rule_not_found",
+    );
+    let batch = corrected["data"]["batch"].to_string();
+    let undone = agent(&e.folders, &e.full, &["undo", &batch]);
+    assert!(undone.status.success(), "{undone:?}");
+    assert_eq!(printed(&undone)["data"]["restored"], 1);
+    for usage in [
+        &["correct", "--expected", "1", "--category", "2"][..],
+        &[
+            "correct",
+            "--transaction",
+            "1",
+            "--rule",
+            "2",
+            "--expected",
+            "1",
+            "--category",
+            "2",
+        ],
+        &["correct", "--transaction", "1", "--category", "2"],
+    ] {
+        assert_eq!(
+            agent(&e.folders, &e.full, usage).status.code(),
+            Some(2),
+            "{usage:?}"
+        );
+    }
+
+    let Engine {
+        folders, server, ..
+    } = e;
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    for (agent, code) in [
+        ("sorter", "not_allowed"),
+        ("claude", "category_differs"),
+        ("claude", "rule_not_found"),
+    ] {
+        let found = log.lines().any(|line| {
+            line.contains("refused")
+                && line.contains(&format!("agent={agent}"))
+                && line.contains(code)
+        });
+        assert!(found, "{agent} {code}: {log}");
+    }
+    assert!(!log.contains("SENTINEL"), "the log holds bank text: {log}");
+}
+
+#[test]
 fn classify_states_its_scope_on_the_command_line() {
     let e = engine();
     let output = agent(&e.folders, &e.full, &["classify", "1", "--category", "1"]);

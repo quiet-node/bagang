@@ -99,10 +99,28 @@ pub enum Command {
         #[arg(long)]
         cursor: Option<i64>,
     },
-    /// Undo one batch an agent made with classify or undo, named by its identifier from the history. A record changed since the batch is left as it is and reported. A batch already undone is refused with the batch that undid it. Needs a full key in BAGANG_API_KEY.
+    /// Undo one batch an agent made with classify, correct, or undo, named by its identifier from the history. A record changed since the batch is left as it is and reported. Undoing a rule correction moves back every transaction the rule still sets. A batch that made a rule whose category was corrected since is refused until that correction is undone. A batch already undone is refused with the batch that undid it. Needs a full key in BAGANG_API_KEY.
     Undo {
         /// The batch's identifier.
         batch: i64,
+        /// Show what would change, and save nothing.
+        #[arg(long)]
+        preview: bool,
+    },
+    /// Change a category that is already set: a transaction's, or a rule's together with every transaction whose current category the rule set. State the category it replaces with --expected; a record that holds another is refused with its current one, so sending it again is safe. Needs a full key in BAGANG_API_KEY.
+    Correct {
+        /// The transaction's identifier: correct this transaction only.
+        #[arg(long, conflicts_with = "rule", required_unless_present = "rule")]
+        transaction: Option<i64>,
+        /// The rule's identifier: correct the rule and the transactions it set.
+        #[arg(long)]
+        rule: Option<i64>,
+        /// The category's identifier that the record holds now.
+        #[arg(long)]
+        expected: i64,
+        /// The new category's identifier.
+        #[arg(long)]
+        category: i64,
         /// Show what would change, and save nothing.
         #[arg(long)]
         preview: bool,
@@ -432,6 +450,23 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
             startup.api_key.as_ref(),
             batch,
             preview,
+        )),
+        Command::Correct {
+            transaction,
+            rule,
+            expected,
+            category,
+            preview,
+        } => client_runtime()?.block_on(client::correct(
+            &settings,
+            startup.api_key.as_ref(),
+            client::Correct {
+                transaction,
+                rule,
+                expected,
+                category,
+                preview,
+            },
         )),
         Command::Find(args) => {
             client_runtime()?.block_on(client::find(&settings, startup.api_key.as_ref(), args))

@@ -2,8 +2,9 @@ use super::{UndoRequest, Undone, undo};
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::ops::{
-    Agent, Caller, Change, Classification, ClassifyRequest, CreateKeyRequest,
-    EditCategoriesRequest, OpError, classify, create_key, edit_categories,
+    Agent, Caller, Change, Classification, ClassifyRequest, CorrectRequest, Correction,
+    CreateKeyRequest, EditCategoriesRequest, OpError, classify, correct, create_key,
+    edit_categories,
 };
 use crate::plaid::{Changes, History, Removed, Skipped, Transaction};
 use crate::storage::{
@@ -114,6 +115,59 @@ impl Engine {
             .unwrap()
             .batch
             .unwrap()
+    }
+
+    /// Corrects one category, and returns the batch.
+    async fn correct(&self, caller: &Caller, correction: Correction) -> BatchId {
+        let request = CorrectRequest {
+            correction,
+            preview: false,
+        };
+        correct(&self.database, caller.clone(), request, now())
+            .await
+            .unwrap()
+            .batch
+            .unwrap()
+    }
+
+    /// Corrects rule `rule` from `expected` to `category`, and returns the batch.
+    async fn correct_rule(
+        &self,
+        caller: &Caller,
+        rule: RuleId,
+        expected: CategoryId,
+        category: CategoryId,
+    ) -> BatchId {
+        let correction = Correction::Rule {
+            rule,
+            expected,
+            category,
+        };
+        self.correct(caller, correction).await
+    }
+
+    /// Corrects transaction `transaction` from `expected` to `category`, and returns the batch.
+    async fn correct_transaction(
+        &self,
+        caller: &Caller,
+        transaction: TransactionId,
+        expected: CategoryId,
+        category: CategoryId,
+    ) -> BatchId {
+        let correction = Correction::Transaction {
+            transaction,
+            expected,
+            category,
+        };
+        self.correct(caller, correction).await
+    }
+
+    /// The category of each rule and whether it is in force, in the order made.
+    fn rules(&self) -> Vec<(i64, bool)> {
+        testing::rules(&self.path)
+            .into_iter()
+            .map(|rule| (rule.category, rule.in_force))
+            .collect()
     }
 
     async fn undo(
@@ -622,4 +676,357 @@ fn the_answer_names_each_left_record_by_its_identifier() {
             "left": [{"transaction": 3}, {"rule": 2}],
         })
     );
+}
+
+/// A third spending category, for corrections.
+fn third(e: &Engine) -> CategoryId {
+    CategoryId(testing::add_spending_category(&e.path, "Coffee"))
+}
+
+#[tokio::test]
+async fn undoing_a_rule_correction_moves_back_every_transaction_the_rule_still_sets() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let first = e.add("COFFEE SHOP 1");
+    e.classify(&full, vec![merchant(first, GROCERIES, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e.correct_rule(&full, rule, GROCERIES, DINING).await;
+    // A later sync adds two transactions the rule classifies as DINING; one is then corrected by hand.
+    e.sync(
+        vec![
+            provided("t-1", "COFFEE SHOP 2", false),
+            provided("t-2", "COFFEE SHOP 3", false),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    let (synced, hand) = (e.id_of("COFFEE SHOP 2"), e.id_of("COFFEE SHOP 3"));
+    assert_eq!(e.categories()[1], (Some(DINING.0), None, Some(rule)));
+    let by_hand = e.correct_transaction(&full, hand, DINING, coffee).await;
+
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+
+    assert_eq!(
+        undone.restored, 3,
+        "the rule, its first and its synced transaction"
+    );
+    // The hand-corrected transaction is no record of the batch: no longer set by the rule, it is out of the undo's reach.
+    assert!(undone.left.is_empty());
+    assert_eq!(e.rules(), vec![(GROCERIES.0, true)]);
+    assert_eq!(
+        e.categories(),
+        vec![
+            (Some(GROCERIES.0), None, Some(rule)),
+            (Some(GROCERIES.0), None, Some(rule)),
+            (Some(coffee.0), Some(by_hand), None),
+        ]
+    );
+    let batch = undone.batch.unwrap().0;
+    let entries: Vec<_> = testing::entries(&e.path)
+        .into_iter()
+        .filter(|entry| entry.batch == batch)
+        .collect();
+    assert_eq!(entries[0].record, ("rule_id", rule.0));
+    assert_eq!(entries[0].field.as_deref(), Some("category"));
+    assert_eq!(
+        parsed(entries[0].old.as_ref()),
+        Some(json!({"category": DINING.0}))
+    );
+    assert_eq!(
+        parsed(entries[0].new.as_ref()),
+        Some(json!({"category": GROCERIES.0}))
+    );
+    let moved: Vec<_> = entries[1..].iter().map(|entry| entry.record.1).collect();
+    assert_eq!(moved, vec![first.0, synced.0]);
+    let error = e.undo(&full, corrected, false).await.unwrap_err();
+    assert!(matches!(error, OpError::AlreadyUndone { .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_rule_corrected_again_since_is_left_with_its_transactions_and_reported() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let first = e.add("COFFEE SHOP 1");
+    e.classify(&full, vec![merchant(first, GROCERIES, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e.correct_rule(&full, rule, GROCERIES, DINING).await;
+    e.sync(vec![provided("t-1", "COFFEE SHOP 2", false)], &[])
+        .await
+        .unwrap();
+    let synced = e.id_of("COFFEE SHOP 2");
+    e.correct_rule(&full, rule, DINING, coffee).await;
+    let categories = e.categories();
+    let batches = testing::batches(&e.path).len();
+
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+
+    assert_eq!(
+        undone.batch, None,
+        "nothing was restored, so nothing is saved"
+    );
+    assert_eq!(undone.restored, 0);
+    assert_eq!(
+        undone.left,
+        vec![
+            Record::Rule(rule),
+            Record::Transaction(first),
+            Record::Transaction(synced),
+        ]
+    );
+    assert_eq!(e.rules(), vec![(coffee.0, true)]);
+    assert_eq!(e.categories(), categories);
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
+#[tokio::test]
+async fn a_rule_corrected_away_and_back_since_is_left_as_changed_since() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let first = e.add("COFFEE SHOP 1");
+    e.classify(&full, vec![merchant(first, GROCERIES, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e.correct_rule(&full, rule, GROCERIES, DINING).await;
+    e.correct_rule(&full, rule, DINING, coffee).await;
+    let back = e.correct_rule(&full, rule, coffee, DINING).await;
+
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+
+    assert_eq!(undone.batch, None);
+    assert_eq!(
+        undone.left,
+        vec![Record::Rule(rule), Record::Transaction(first)]
+    );
+    assert_eq!(e.rules(), vec![(DINING.0, true)]);
+    // The batch that last changed the rule undoes it.
+    let undone = e.undo(&full, back, false).await.unwrap();
+    assert_eq!(undone.restored, 2);
+    assert_eq!(e.rules(), vec![(coffee.0, true)]);
+    assert_eq!(e.categories()[0], (Some(coffee.0), None, Some(rule)));
+}
+
+#[tokio::test]
+async fn the_undo_of_a_batch_that_made_a_rule_corrected_since_waits_for_the_correction_to_be_undone()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let first = e.add("COFFEE SHOP 1");
+    let grocer = e.add("GROCER");
+    let made = e
+        .classify(
+            &full,
+            vec![
+                merchant(first, GROCERIES, "COFFEE SHOP"),
+                direct(grocer, GROCERIES),
+            ],
+        )
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e.correct_rule(&full, rule, GROCERIES, DINING).await;
+    let categories = e.categories();
+    let batches = testing::batches(&e.path).len();
+
+    let error = e.undo(&full, made, false).await.unwrap_err();
+
+    assert!(
+        matches!(error, OpError::BatchNotUndoable { batch, .. } if batch == made),
+        "{error:?}"
+    );
+    assert_eq!(e.rules(), vec![(DINING.0, true)]);
+    assert_eq!(e.categories(), categories);
+    assert_eq!(testing::batches(&e.path).len(), batches);
+
+    e.undo(&full, corrected, false).await.unwrap();
+    let undone = e.undo(&full, made, false).await.unwrap();
+    assert_eq!(undone.restored, 3, "the rule and both transactions");
+    assert_eq!(e.rules(), vec![(GROCERIES.0, false)]);
+    assert_eq!(e.categories(), vec![(None, None, None); 2]);
+}
+
+#[tokio::test]
+async fn undoing_a_transaction_correction_gives_back_the_category_its_rule_set() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let first = e.add("COFFEE SHOP 1");
+    let second = e.add("COFFEE SHOP 2");
+    e.classify(&full, vec![merchant(first, GROCERIES, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e
+        .correct_transaction(&full, second, GROCERIES, DINING)
+        .await;
+    assert_eq!(e.categories()[1], (Some(DINING.0), Some(corrected), None));
+
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+
+    assert_eq!(undone.restored, 1);
+    assert_eq!(e.categories()[1], (Some(GROCERIES.0), None, Some(rule)));
+}
+
+#[tokio::test]
+async fn a_transaction_whose_rule_has_another_category_since_is_left_and_reported() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let first = e.add("COFFEE SHOP 1");
+    let second = e.add("COFFEE SHOP 2");
+    e.classify(&full, vec![merchant(first, GROCERIES, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e
+        .correct_transaction(&full, second, GROCERIES, DINING)
+        .await;
+    e.correct_rule(&full, rule, GROCERIES, coffee).await;
+    let categories = e.categories();
+
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+
+    assert_eq!(undone.batch, None);
+    assert_eq!(undone.left, vec![Record::Transaction(second)]);
+    assert_eq!(e.categories(), categories);
+}
+
+#[tokio::test]
+async fn the_undo_of_an_undo_of_a_rule_correction_applies_the_correction_again() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let first = e.add("COFFEE SHOP 1");
+    e.classify(&full, vec![merchant(first, GROCERIES, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e.correct_rule(&full, rule, GROCERIES, DINING).await;
+    let first_undo = e
+        .undo(&full, corrected, false)
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+
+    let undone = e.undo(&full, first_undo, false).await.unwrap();
+
+    assert_eq!(undone.restored, 2);
+    assert_eq!(e.rules(), vec![(DINING.0, true)]);
+    assert_eq!(e.categories(), vec![(Some(DINING.0), None, Some(rule))]);
+}
+
+#[tokio::test]
+async fn an_undo_never_changes_a_rule_out_of_force() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let first = e.add("COFFEE SHOP 1");
+    let made = e
+        .classify(&full, vec![merchant(first, GROCERIES, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e.correct_rule(&full, rule, GROCERIES, DINING).await;
+    let first_undo = e
+        .undo(&full, corrected, false)
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    e.undo(&full, made, false).await.unwrap();
+
+    let undone = e.undo(&full, first_undo, false).await.unwrap();
+
+    assert_eq!(undone.batch, None);
+    assert_eq!(
+        undone.left,
+        vec![Record::Rule(rule), Record::Transaction(first)]
+    );
+    assert_eq!(e.rules(), vec![(GROCERIES.0, false)]);
+    assert_eq!(e.categories(), vec![(None, None, None)]);
+}
+
+#[tokio::test]
+async fn an_undo_that_would_give_a_rule_a_category_no_longer_offered_is_refused() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let first = e.add("COFFEE SHOP 1");
+    e.classify(&full, vec![merchant(first, coffee, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e.correct_rule(&full, rule, coffee, DINING).await;
+    testing::merge_category(&e.path, coffee.0, GROCERIES.0);
+    let categories = e.categories();
+    let batches = testing::batches(&e.path).len();
+
+    let error = e.undo(&full, corrected, false).await.unwrap_err();
+
+    assert!(
+        matches!(error, OpError::CategoryNotFound { category } if category == coffee),
+        "{error:?}"
+    );
+    assert_eq!(e.rules(), vec![(DINING.0, true)]);
+    assert_eq!(e.categories(), categories);
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
+#[test]
+fn the_already_undone_hint_asks_for_nothing_an_undo_refuses() {
+    let error = OpError::AlreadyUndone {
+        batch: BatchId(2),
+        by: BatchId(3),
+    };
+    assert!(!error.hint().contains("undo the batch"), "{}", error.hint());
+}
+
+#[tokio::test]
+async fn the_batch_that_made_a_rule_corrected_away_and_back_since_is_undone() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let first = e.add("COFFEE SHOP 1");
+    let made = e
+        .classify(&full, vec![merchant(first, GROCERIES, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let away = e.correct_rule(&full, rule, GROCERIES, DINING).await;
+    e.correct_rule(&full, rule, DINING, GROCERIES).await;
+
+    // The rule holds the category it was made with, so taking it out of force undoes no later value.
+    let undone = e.undo(&full, made, false).await.unwrap();
+
+    assert_eq!(undone.restored, 2);
+    assert_eq!(e.rules(), vec![(GROCERIES.0, false)]);
+    assert_eq!(e.categories(), vec![(None, None, None)]);
+    let later = e.undo(&full, away, false).await.unwrap();
+    assert_eq!(later.batch, None);
+    assert_eq!(later.left[0], Record::Rule(rule));
+}
+
+#[tokio::test]
+async fn two_rule_corrections_undone_newest_first_restore_each_step_and_then_the_rule_leaves_force()
+{
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let first = e.add("COFFEE SHOP 1");
+    let made = e
+        .classify(&full, vec![merchant(first, GROCERIES, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let one = e.correct_rule(&full, rule, GROCERIES, DINING).await;
+    let two = e.correct_rule(&full, rule, DINING, coffee).await;
+
+    let undone = e.undo(&full, two, false).await.unwrap();
+    assert_eq!(undone.restored, 2, "the rule and its transaction");
+    assert_eq!(e.rules(), vec![(DINING.0, true)]);
+
+    let undone = e.undo(&full, one, false).await.unwrap();
+    assert_eq!(undone.restored, 2, "the rule and its transaction");
+    assert!(undone.left.is_empty());
+    assert_eq!(e.rules(), vec![(GROCERIES.0, true)]);
+    assert_eq!(e.categories(), vec![(Some(GROCERIES.0), None, Some(rule))]);
+
+    let undone = e.undo(&full, made, false).await.unwrap();
+    assert_eq!(undone.restored, 2);
+    assert_eq!(e.rules(), vec![(GROCERIES.0, false)]);
+    assert_eq!(e.categories(), vec![(None, None, None)]);
 }
