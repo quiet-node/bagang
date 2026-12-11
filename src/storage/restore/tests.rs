@@ -100,8 +100,17 @@ impl Setup {
     }
 
     async fn restore(&self, backup: &Path) -> Result<super::Restored, RestoreError> {
+        self.restore_accepting(backup, &[]).await
+    }
+
+    /// Restores `backup`, accepting the loss of the provider connections `accepted`.
+    async fn restore_accepting(
+        &self,
+        backup: &Path,
+        accepted: &[ConnectionId],
+    ) -> Result<super::Restored, RestoreError> {
         self.database
-            .restore(backup, &self.backups(), None, at(60))
+            .restore(backup, &self.backups(), None, accepted, at(60))
             .await
     }
 }
@@ -234,7 +243,7 @@ async fn the_backup_made_by_the_restore_goes_to_the_data_folder_when_the_backups
     let unreachable = setup.dir.path().join("Volumes/backup-disk/bagang");
     let restored = setup
         .database
-        .restore(&setup.backup, &unreachable, None, at(60))
+        .restore(&setup.backup, &unreachable, None, &[], at(60))
         .await
         .unwrap();
     assert!(restored.before_restore.in_data_folder);
@@ -393,7 +402,7 @@ async fn a_database_newer_than_the_engine_waits_for_a_restore_and_is_backed_up_f
         "a job is dropped while the database waits"
     );
     let restored = database
-        .restore(&backup, &dir.path().join("backups"), None, at(60))
+        .restore(&backup, &dir.path().join("backups"), None, &[], at(60))
         .await
         .unwrap();
     assert_eq!(database.newer(), None);
@@ -459,7 +468,7 @@ async fn the_oldest_backup_made_by_a_restore_can_itself_be_restored() {
     for minute in 1..=3 {
         setup
             .database
-            .restore(&setup.backup, &setup.backups(), None, at(minute))
+            .restore(&setup.backup, &setup.backups(), None, &[], at(minute))
             .await
             .unwrap();
     }
@@ -468,7 +477,7 @@ async fn the_oldest_backup_made_by_a_restore_can_itself_be_restored() {
     let oldest = setup.backups().join(&made[0]);
     setup
         .database
-        .restore(&oldest, &setup.backups(), None, at(4))
+        .restore(&oldest, &setup.backups(), None, &[], at(4))
         .await
         .unwrap();
     assert_eq!(names(&setup.backups()).len(), 3);
@@ -487,7 +496,7 @@ async fn a_restore_that_fails_removes_no_backup_made_before_an_earlier_restore()
     for minute in 1..=3 {
         setup
             .database
-            .restore(&setup.backup, &setup.backups(), None, at(minute))
+            .restore(&setup.backup, &setup.backups(), None, &[], at(minute))
             .await
             .unwrap();
     }
@@ -549,7 +558,7 @@ async fn a_downgrade_restores_the_backup_made_before_the_upgrade_with_every_chan
 
     let database = Arc::new(Database::waiting(&file, newer, older_steps));
     database
-        .restore(&before.file, &backups, None, at(60))
+        .restore(&before.file, &backups, None, &[], at(60))
         .await
         .unwrap();
     assert_eq!(database.newer(), None);
@@ -761,6 +770,7 @@ async fn a_backup_made_in_another_plaid_environment_is_refused_while_keys_are_st
             &backup,
             &setup.backups(),
             Some(Environment::Production),
+            &[],
             at(60),
         )
         .await
@@ -803,7 +813,7 @@ async fn a_backup_is_restored_under_keys_of_its_own_environment_or_with_no_keys_
         create_key(&setup.database, "later", 2).await.unwrap();
         setup
             .database
-            .restore(&backup, &setup.backups(), keys_stored, at(60))
+            .restore(&backup, &setup.backups(), keys_stored, &[], at(60))
             .await
             .unwrap();
         let active = keys(&setup.database)
@@ -821,7 +831,13 @@ async fn a_backup_with_no_provider_connection_is_restored_under_keys_of_either_e
         let setup = Setup::new().await;
         setup
             .database
-            .restore(&setup.backup, &setup.backups(), Some(environment), at(60))
+            .restore(
+                &setup.backup,
+                &setup.backups(),
+                Some(environment),
+                &[],
+                at(60),
+            )
             .await
             .unwrap();
     }
@@ -864,7 +880,7 @@ async fn a_connection_whose_identifier_the_backup_gives_another_provider_item_is
     let setup = Setup::new().await;
     let (x, _) = connect(&setup.database, "item-x", Environment::Sandbox, "Checking").await;
     let with_x = setup.back_up_now("with-x", 3);
-    setup.restore(&setup.backup).await.unwrap();
+    setup.restore_accepting(&setup.backup, &[x]).await.unwrap();
     let (y, y_account) = connect(&setup.database, "item-y", Environment::Sandbox, "Savings").await;
     assert_eq!(
         y, x,
@@ -938,9 +954,129 @@ async fn a_database_newer_than_the_engine_is_checked_before_its_restore() {
             &backup,
             &dir.path().join("backups"),
             Some(Environment::Production),
+            &[a],
             at(60),
         )
         .await
         .unwrap();
     assert_eq!(database.newer(), None);
+}
+
+#[tokio::test]
+async fn a_restore_that_would_lose_a_connection_it_does_not_accept_is_refused_and_the_database_serves_on()
+ {
+    let setup = Setup::new().await;
+    let (a, a_account) = connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    let error = setup.restore(&setup.backup).await.unwrap_err();
+    assert!(
+        matches!(&error, RestoreError::LosesConnections { connections } if *connections == [a]),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(!message.contains("sentinel"), "{message}");
+    assert!(!message.contains("item-"), "{message}");
+    assert!(
+        !setup.backups().exists() || names(&setup.backups()).is_empty(),
+        "a refused restore backs nothing up"
+    );
+    assert_eq!(
+        setup.lost_connections(&setup.backup, None).await.unwrap(),
+        [lost(a, a_account, "Checking")],
+        "the connection is still held"
+    );
+    create_key(&setup.database, "after-refusal", 2)
+        .await
+        .unwrap();
+    assert_eq!(keys(&setup.database).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_restore_that_accepts_every_connection_it_loses_runs() {
+    let setup = Setup::new().await;
+    let (a, _) = connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    let (b, _) = connect(&setup.database, "item-b", Environment::Sandbox, "Savings").await;
+    setup
+        .restore_accepting(&setup.backup, &[b, a])
+        .await
+        .unwrap();
+    assert_eq!(
+        setup.lost_connections(&setup.backup, None).await.unwrap(),
+        []
+    );
+}
+
+#[tokio::test]
+async fn a_connection_made_after_the_owner_accepted_the_list_refuses_the_restore() {
+    let setup = Setup::new().await;
+    let (a, _) = connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    let (b, _) = connect(&setup.database, "item-b", Environment::Sandbox, "Savings").await;
+    let error = setup
+        .restore_accepting(&setup.backup, &[a])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, RestoreError::LosesConnections { connections } if *connections == [b]),
+        "{error}"
+    );
+    assert_eq!(
+        setup
+            .lost_connections(&setup.backup, None)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_restore_that_loses_no_connection_needs_no_acceptance_and_ignores_one_given() {
+    let setup = Setup::new().await;
+    connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    let with_a = setup.back_up_now("with-a", 3);
+    setup.restore(&with_a).await.unwrap();
+    setup
+        .restore_accepting(&with_a, &[ConnectionId(99)])
+        .await
+        .unwrap();
+}
+
+/// Removes the connection `connection` at the owner's command, as `bagang bank remove` does once Plaid removed its item.
+async fn remove_connection(database: &Database, connection: ConnectionId, minute: i64) {
+    assert!(
+        database
+            .remove_connection(connection, at(minute))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_connection_already_removed_is_not_lost_and_its_restore_needs_no_acceptance() {
+    let setup = Setup::new().await;
+    let (a, _) = connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    remove_connection(&setup.database, a, 3).await;
+    assert_eq!(
+        setup.lost_connections(&setup.backup, None).await.unwrap(),
+        []
+    );
+    setup.restore(&setup.backup).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_connection_not_removed_is_lost_and_must_be_accepted() {
+    let setup = Setup::new().await;
+    let (a, _) = connect(&setup.database, "item-a", Environment::Sandbox, "Checking").await;
+    let (b, b_account) = connect(&setup.database, "item-b", Environment::Sandbox, "Savings").await;
+    remove_connection(&setup.database, a, 3).await;
+    assert_eq!(
+        setup.lost_connections(&setup.backup, None).await.unwrap(),
+        [lost(b, b_account, "Savings")]
+    );
+    let error = setup.restore(&setup.backup).await.unwrap_err();
+    assert!(
+        matches!(&error, RestoreError::LosesConnections { connections } if *connections == [b]),
+        "{error}"
+    );
+    setup.restore_accepting(&setup.backup, &[b]).await.unwrap();
 }

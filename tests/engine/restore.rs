@@ -179,3 +179,19 @@ fn an_unreadable_key_file_refuses_a_restore_and_a_key_made_after_the_backup_stay
         "the key made after the backup stays active"
     );
 }
+
+#[test]
+fn the_yes_flag_restores_a_backup_that_loses_no_connection_and_asks_nothing() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    let file = backup(&folders);
+    let output = folders.run(&["restore", "--yes", file.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(answer["ok"], true, "{output:?}");
+    assert!(!stderr(&output).contains("yes or no"), "{output:?}");
+    assert!(
+        !stderr(&output).contains("provider connections"),
+        "{output:?}"
+    );
+}
