@@ -59,10 +59,13 @@ pub enum Command {
     },
     /// Back up the database into the backups folder now. An owner command. The file holds your full transaction history and the bank tokens: keep it in encrypted storage.
     Backup,
-    /// Replace the database with a backup the engine made. An owner command. It cannot be undone: the database as it is now is backed up first, and the command lists every key that is active afterward.
+    /// Replace the database with a backup the engine made. An owner command. It cannot be undone: the database as it is now is backed up first, and the command lists every key that is active afterward. When the restore would lose a bank connection made after the backup, the command asks first, and with no terminal it refuses unless given --yes.
     Restore {
         /// The backup file.
         file: PathBuf,
+        /// Accept in advance the loss of every provider connection made after the backup, which the command otherwise asks about on the terminal.
+        #[arg(long)]
+        yes: bool,
     },
     /// List the categories, or ask the owner for a change to the category list. Needs a key in BAGANG_API_KEY.
     #[command(subcommand)]
@@ -475,7 +478,9 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
             client_runtime()?.block_on(client::mark_duplicate(&settings, transaction, of))
         }
         Command::Backup => client_runtime()?.block_on(client::backup(&settings)),
-        Command::Restore { file } => client_runtime()?.block_on(client::restore(&settings, &file)),
+        Command::Restore { file, yes } => {
+            client_runtime()?.block_on(client::restore(&settings, &file, yes))
+        }
         Command::Request(command) => {
             client_runtime()?.block_on(client::request(&settings, command))
         }

@@ -19,9 +19,9 @@ use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
-    self, BackupError, BatchId, CategoryId, CategoryKind, CategoryRequestId, DATABASE_FILE,
-    Database, KeyId, KeyKind, NewerDatabase, Opened, RestoreError, RuleId, SafetyBackup, SignInId,
-    SignInState, StorageError, TransactionId,
+    self, BackupError, BatchId, CategoryId, CategoryKind, CategoryRequestId, ConnectionId,
+    DATABASE_FILE, Database, KeyId, KeyKind, NewerDatabase, Opened, RestoreError, RuleId,
+    SafetyBackup, SignInId, SignInState, StorageError, TransactionId,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -63,6 +63,9 @@ fn every_error() -> Vec<OpError> {
             keys: Environment::Production,
         },
         OpError::DatabaseNewer { found: 2, known: 1 },
+        OpError::RestoreLosesConnections {
+            connections: vec![ConnectionId(4), ConnectionId(7)],
+        },
         OpError::CategoryNameInvalid,
         OpError::CategoryNameTaken,
         OpError::CategoryRequestWaiting {
@@ -192,7 +195,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::BackupInvalid { .. }
             | OpError::BackupNewer { .. }
             | OpError::BackupEnvironmentMismatch { .. }
-            | OpError::DatabaseNewer { .. } => {}
+            | OpError::DatabaseNewer { .. }
+            | OpError::RestoreLosesConnections { .. } => {}
             OpError::CategoryNameInvalid
             | OpError::CategoryNameTaken
             | OpError::CategoryRequestWaiting { .. }
@@ -298,6 +302,7 @@ fn codes_are_stable() {
             "plaid_keys_refused",
             "plaid_unreachable",
             "request_too_large",
+            "restore_loses_connections",
             "rule_exists",
             "rule_not_found",
             "rule_text_does_not_match",
@@ -633,7 +638,10 @@ async fn the_restore_command_names_the_backup_it_made_and_lists_every_active_key
     let done = restore(
         &database,
         Caller::Owner,
-        RestoreRequest { file: made.file },
+        RestoreRequest {
+            file: made.file,
+            lose_connections: Vec::new(),
+        },
         dir.path(),
         &backups,
         later,
@@ -662,7 +670,10 @@ async fn a_restore_of_a_file_that_is_not_a_backup_is_refused_with_its_code() {
     let error = restore(
         &database,
         Caller::Owner,
-        RestoreRequest { file: notes },
+        RestoreRequest {
+            file: notes,
+            lose_connections: Vec::new(),
+        },
         dir.path(),
         &backups,
         now(),
@@ -692,6 +703,12 @@ fn a_restore_error_maps_to_its_code() {
         "sign_in_waiting"
     );
     assert_eq!(
+        code(RestoreError::LosesConnections {
+            connections: vec![ConnectionId(4)],
+        }),
+        "restore_loses_connections"
+    );
+    assert_eq!(
         code(RestoreError::Backup(BackupError::CheckFailed)),
         "internal"
     );
@@ -707,7 +724,12 @@ fn a_restore_error_maps_to_its_code() {
 
 #[test]
 fn the_restore_request_names_one_file_and_refuses_an_unknown_field() {
-    assert!(serde_json::from_str::<RestoreRequest>(r#"{"file": "/b.db"}"#).is_ok());
+    let request = serde_json::from_str::<RestoreRequest>(r#"{"file": "/b.db"}"#).unwrap();
+    assert_eq!(request.lose_connections, []);
+    let request =
+        serde_json::from_str::<RestoreRequest>(r#"{"file": "/b.db", "lose_connections": [4, 7]}"#)
+            .unwrap();
+    assert_eq!(request.lose_connections, [ConnectionId(4), ConnectionId(7)]);
     assert!(serde_json::from_str::<RestoreRequest>("{}").is_err());
     assert!(serde_json::from_str::<RestoreRequest>(r#"{"file": "/b.db", "x": 1}"#).is_err());
 }
@@ -878,7 +900,10 @@ async fn run(
             restore(
                 database,
                 caller,
-                RestoreRequest { file: made.file },
+                RestoreRequest {
+                    file: made.file,
+                    lose_connections: Vec::new(),
+                },
                 data_dir(backups),
                 backups,
                 now,
@@ -893,7 +918,10 @@ async fn run(
             check_restore(
                 database,
                 caller,
-                RestoreRequest { file: made.file },
+                RestoreRequest {
+                    file: made.file,
+                    lose_connections: Vec::new(),
+                },
                 data_dir(backups),
             )
             .await
