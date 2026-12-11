@@ -12,6 +12,7 @@ mod find;
 mod history;
 mod imports;
 mod keys;
+mod overview;
 mod owner_undo;
 mod plaid_keys;
 mod restore;
@@ -49,6 +50,7 @@ pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
 };
+pub(crate) use overview::{OverviewRequest, overview};
 pub(crate) use owner_undo::{OwnerUndoRequest, owner_undo};
 pub(crate) use plaid_keys::{SetPlaidKeysRequest, set_plaid_keys};
 pub(crate) use restore::{RestoreRequest, check_restore, restore};

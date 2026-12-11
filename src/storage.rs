@@ -14,6 +14,7 @@ mod imports;
 mod jobs;
 mod journal;
 mod keys;
+mod overview;
 mod owner_undo;
 mod restore;
 mod rules;
@@ -42,6 +43,7 @@ pub(crate) use jobs::JobRecord;
 pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
 pub(crate) use keys::{Key, KeyId, KeyKind};
+pub(crate) use overview::{CategorySpending, Line};
 pub(crate) use restore::{LostConnection, RestoreError, named_connections};
 #[cfg(test)]
 pub(crate) use rules::SetBy;

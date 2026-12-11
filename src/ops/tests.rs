@@ -11,6 +11,7 @@ use super::{
 };
 use super::{CorrectRequest, Correction, correct};
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
+use super::{OverviewRequest, overview};
 use super::{OwnerUndoRequest, UndoRequest, owner_undo, undo};
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
@@ -724,6 +725,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("categories_and_rules:explain", [true, false, true, false]),
     ("categories_and_rules:requests", [true, false, true, false]),
     ("find_transactions", [true, false, true, false]),
+    ("overview", [true, false, true, false]),
     ("accounts_and_sync_status", [true, false, true, false]),
     ("set_plaid_keys", [false, false, false, true]),
     ("import_ofx", [false, false, false, true]),
@@ -986,6 +988,14 @@ async fn run(
         "find_transactions" => find_transactions(database, caller, FindRequest::default())
             .await
             .map(drop),
+        "overview" => {
+            let request = OverviewRequest {
+                from: "2026-03-01".parse().unwrap(),
+                to: "2026-03-31".parse().unwrap(),
+                cursor: None,
+            };
+            overview(database, caller, request).await.map(drop)
+        }
         "accounts_and_sync_status" => {
             accounts_and_sync_status(database, caller, SyncStatusRequest::default())
                 .await
