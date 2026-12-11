@@ -719,3 +719,69 @@ fn step_11_cancels_the_upgrade_when_two_categories_would_share_a_folded_name() {
         .unwrap();
     assert_eq!(folded, "stra\u{df}e");
 }
+
+/// Step 13 writes the counted predicate's shared part once, as `live_transactions`, and builds the counted set and the overview's pending set on it: the counted set holds the same transactions as before, and the two sets share none.
+#[test]
+fn step_13_keeps_the_counted_set_and_reads_the_pending_line_from_the_same_predicate() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(13)).unwrap();
+    // 1 posted and live; 2 a duplicate of 1; 3 pending and live; 4 posted, its only link removed; 5 posted, its only link from an excluded import; 6 posted, its provider link removed and a file link live; 7 pending and a duplicate of 3; 8 pending, its only link removed.
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1);
+         INSERT INTO accounts (id, name, provider_connection_id, provider_account) VALUES (1, 'Checking', 1, 'acc-1');
+         INSERT INTO file_imports (id, account_id, file_name, format, imported_at) VALUES (1, 1, 'a.ofx', 'ofx', 2);
+         INSERT INTO file_imports (id, account_id, file_name, format, imported_at, excluded) VALUES (2, 1, 'b.ofx', 'ofx', 2, 1);
+         INSERT INTO transactions (id, account_id, amount, posted_date, description, state) VALUES
+             (1, 1, 100, '2026-12-01', 'A', 'posted'),
+             (2, 1, 100, '2026-12-01', 'A', 'posted'),
+             (3, 1, 300, '2026-12-01', 'C', 'pending'),
+             (4, 1, 400, '2026-12-01', 'D', 'posted'),
+             (5, 1, 500, '2026-12-01', 'E', 'posted'),
+             (6, 1, 600, '2026-12-01', 'F', 'posted'),
+             (7, 1, 300, '2026-12-01', 'C', 'pending'),
+             (8, 1, 800, '2026-12-01', 'H', 'pending');
+         UPDATE transactions SET duplicate_of_id = 1 WHERE id = 2;
+         UPDATE transactions SET duplicate_of_id = 3 WHERE id = 7;
+         INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier, removed_at) VALUES
+             (1, 1, 't-1', NULL), (2, 1, 't-2', NULL), (3, 1, 't-3', NULL), (4, 1, 't-4', 5),
+             (6, 1, 't-6', 5), (7, 1, 't-7', NULL), (8, 1, 't-8', 5);
+         INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES
+             (5, 2, 'F-5'), (6, 1, 'F-6');",
+    )
+    .unwrap();
+    let ids = |conn: &Connection, sql: &str| -> Vec<i64> {
+        let mut statement = conn.prepare(sql).unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let before = ids(&conn, "SELECT id FROM counted_transactions ORDER BY id");
+    assert_eq!(before, [1, 6]);
+    run(&mut conn, STEPS).unwrap();
+    assert_eq!(
+        ids(&conn, "SELECT id FROM counted_transactions ORDER BY id"),
+        before
+    );
+    assert_eq!(
+        ids(
+            &conn,
+            "SELECT id FROM live_pending_transactions ORDER BY id"
+        ),
+        [3]
+    );
+    assert_eq!(
+        ids(&conn, "SELECT id FROM live_transactions ORDER BY id"),
+        [1, 3, 6]
+    );
+    assert_eq!(
+        ids(
+            &conn,
+            "SELECT id FROM counted_transactions JOIN live_pending_transactions USING (id)"
+        ),
+        Vec::<i64>::new()
+    );
+}

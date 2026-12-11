@@ -40,7 +40,6 @@ pub(crate) enum ParseAmountError {
 }
 
 impl Cents {
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #19"))]
     pub(crate) const ZERO: Self = Self(0);
 
     pub(crate) const fn new(count: i64) -> Self {
@@ -51,7 +50,6 @@ impl Cents {
         self.0
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #19"))]
     pub(crate) fn checked_add(self, other: Self) -> Result<Self, Overflow> {
         self.0.checked_add(other.0).map(Self).ok_or(Overflow)
     }
