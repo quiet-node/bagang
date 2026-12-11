@@ -9,17 +9,18 @@ use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
-/// The transaction held that a posted transaction of account `?1`, with amount `?2` on posted date `?3`, matches for provider connection `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and with no link to the connection in any state, whatever its other links. One that a live source still reports is taken first, so a copy whose source removed it is not counted again beside one still counted; then the oldest, so each source links to the same transactions and two real purchases of one amount stay two.
+/// The transaction held that a posted transaction of account `?1`, with amount `?2` on posted date `?3`, matches for provider connection `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and with no live link to the connection, whatever its other links. The one the most live sources report is taken first, then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
 pub(super) const MATCH: &str = "SELECT id FROM transactions
      WHERE account_id = ?1 AND amount = ?2 AND posted_date = ?3
          AND state = 'posted' AND duplicate_of_id IS NULL
          AND NOT EXISTS (
              SELECT 1 FROM transaction_links
              WHERE transaction_links.transaction_id = transactions.id AND transaction_links.provider_connection_id = ?4
+                 AND transaction_links.removed_at IS NULL
          )
-     ORDER BY NOT EXISTS (
-             SELECT 1 FROM live_transaction_links WHERE live_transaction_links.transaction_id = transactions.id
-         ), id
+     ORDER BY (
+             SELECT count(*) FROM live_transaction_links WHERE live_transaction_links.transaction_id = transactions.id
+         ) DESC, id
      LIMIT 1";
 
 /// A provider connection's identifier.
@@ -402,6 +403,13 @@ struct Held {
     facts: Facts,
 }
 
+/// Another copy of a purchase that a connection reports: its live link, the identifier it holds, and the transaction it joins.
+struct OtherCopy {
+    link: LinkId,
+    identifier: String,
+    transaction: TransactionId,
+}
+
 /// A stored state name, checked.
 fn state(name: &str) -> rusqlite::Result<&'static str> {
     match name {
@@ -422,6 +430,8 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 
 impl Journal<'_> {
     /// Applies the added, modified and removed transactions of one update, in that order, then links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
+    ///
+    /// Last, each transaction a removal moved a link to that has no category takes the category of the copy the link left, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(
         &mut self,
         connection: ConnectionId,
@@ -430,33 +440,45 @@ impl Journal<'_> {
         let mut applied = Applied::default();
         let mut replacing = Vec::new();
         let mut supplied = Vec::new();
+        let mut moved = Vec::new();
         for transaction in changes.added.iter().chain(&changes.modified) {
             let Some(account) = self.account_of(connection, &transaction.account_id)? else {
                 applied.unknown_account += 1;
                 continue;
             };
             let reported = Facts::reported(account, transaction);
-            let id = match self.held(connection, &transaction.transaction_id)? {
-                None => {
-                    let id = match self.matching(connection, &reported)? {
-                        Some(held) => {
-                            applied.linked += 1;
-                            self.link(connection, held, &transaction.transaction_id)?;
-                            held
-                        }
-                        None => {
-                            applied.added += 1;
-                            self.add(connection, &transaction.transaction_id, &reported)?
-                        }
-                    };
-                    supplied.push(id);
-                    id
+            let held = self.held(connection, &transaction.transaction_id)?;
+            let matched = match &held {
+                Some(held) if held.removed_at.is_none() => None,
+                _ => self.matching(connection, &reported)?,
+            };
+            let id = match (held, matched) {
+                (Some(held), Some(matched)) if matched != held.transaction => {
+                    applied.linked += 1;
+                    self.link(connection, matched, &transaction.transaction_id)?;
+                    supplied.push(matched);
+                    matched
                 }
-                Some(held) => {
+                (Some(held), _)
+                    if held.removed_at.is_none()
+                        || !self.has_live_link(connection, held.transaction)? =>
+                {
                     if self.update(&held, &reported)? {
                         applied.updated += 1;
                     }
                     held.transaction
+                }
+                (_, Some(matched)) => {
+                    applied.linked += 1;
+                    self.link(connection, matched, &transaction.transaction_id)?;
+                    supplied.push(matched);
+                    matched
+                }
+                (_, None) => {
+                    applied.added += 1;
+                    let id = self.add(connection, &transaction.transaction_id, &reported)?;
+                    supplied.push(id);
+                    id
                 }
             };
             let pending_id = transaction
@@ -468,7 +490,7 @@ impl Journal<'_> {
             }
         }
         for removed in &changes.removed {
-            if self.end_link(connection, &removed.transaction_id)? {
+            if self.end_link(connection, &removed.transaction_id, &mut moved)? {
                 applied.removed += 1;
             }
         }
@@ -478,6 +500,9 @@ impl Journal<'_> {
             }
         }
         self.apply_rules(&supplied)?;
+        for (copy, kept) in moved {
+            self.carry_category(copy, kept)?;
+        }
         Ok(applied)
     }
 
@@ -497,7 +522,7 @@ impl Journal<'_> {
             .optional()?)
     }
 
-    /// The transaction this connection supplied under `identifier`, whatever the state of its link.
+    /// The transaction this connection supplied under `identifier`: the one its live link joins, or else the one its latest removed link joins.
     fn held(
         &self,
         connection: ConnectionId,
@@ -509,7 +534,9 @@ impl Journal<'_> {
                 "SELECT transaction_links.id, transaction_id, removed_at, account_id, amount, posted_date, authorized_date,
                         description, state
                  FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
-                 WHERE provider_connection_id = ?1 AND source_identifier = ?2",
+                 WHERE provider_connection_id = ?1 AND source_identifier = ?2
+                 ORDER BY removed_at IS NOT NULL, transaction_links.id DESC
+                 LIMIT 1",
                 params![connection.0, identifier],
                 |row| {
                     Ok(Held {
@@ -645,24 +672,52 @@ impl Journal<'_> {
         Ok(changed || revived)
     }
 
-    /// Ends this connection's link to the transaction it removed (ADR-0006 decision 11). Returns whether a live link ended.
+    /// Whether `transaction` has a live link to this connection.
+    fn has_live_link(
+        &self,
+        connection: ConnectionId,
+        transaction: TransactionId,
+    ) -> Result<bool, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM transaction_links
+                 WHERE transaction_id = ?1 AND provider_connection_id = ?2 AND removed_at IS NULL
+             )",
+            params![transaction.0, connection.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Ends this connection's link to the transaction it removed (ADR-0006 decision 11). When another live source still reports that transaction, and the connection reports another copy of the same purchase that fewer other live sources report, the connection's link to that copy moves to the transaction it removed, so the copies each source reports stay nested and the purchase is counted once, and the move is added to `moved` as (copy, transaction kept) for its category to carry. Returns whether a live link ended.
     fn end_link(
         &mut self,
         connection: ConnectionId,
         identifier: &str,
+        moved: &mut Vec<(TransactionId, TransactionId)>,
     ) -> Result<bool, StorageError> {
         let link = self
             .tx
             .query_row(
-                "SELECT id FROM transaction_links
+                "SELECT id, transaction_id FROM transaction_links
                  WHERE provider_connection_id = ?1 AND source_identifier = ?2 AND removed_at IS NULL",
                 params![connection.0, identifier],
-                |row| row.get(0).map(LinkId),
+                |row| Ok((LinkId(row.get(0)?), TransactionId(row.get(1)?))),
             )
             .optional()?;
-        let Some(link) = link else {
+        let Some((link, removed)) = link else {
             return Ok(false);
         };
+        self.end(link)?;
+        if let Some(copy) = self.fewer_reported_copy(connection, removed)? {
+            self.end(copy.link)?;
+            self.link(connection, removed, &copy.identifier)?;
+            moved.push((copy.transaction, removed));
+        }
+        Ok(true)
+    }
+
+    /// Marks `link` removed at this update's time, and journals it.
+    fn end(&mut self, link: LinkId) -> Result<(), StorageError> {
         self.tx.execute(
             "UPDATE transaction_links SET removed_at = ?1 WHERE id = ?2",
             params![self.now, link.0],
@@ -672,8 +727,65 @@ impl Journal<'_> {
             Some("removed_at"),
             None,
             Some(&json!(self.now)),
-        )?;
-        Ok(true)
+        )
+    }
+
+    /// The connection's live link to the copy of the same purchase as `removed` that the fewest live sources report, when `removed` is posted and not marked as a duplicate, and fewer other live sources report that copy than still report `removed`. A copy is a posted transaction of the same account, amount and posted date, not marked as a duplicate.
+    fn fewer_reported_copy(
+        &self,
+        connection: ConnectionId,
+        removed: TransactionId,
+    ) -> Result<Option<OtherCopy>, StorageError> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT copy_links.id, copy_links.source_identifier, copies.id
+                 FROM transactions AS removed
+                 JOIN transactions AS copies ON copies.account_id = removed.account_id
+                     AND copies.amount = removed.amount AND copies.posted_date = removed.posted_date
+                     AND copies.state = 'posted' AND copies.duplicate_of_id IS NULL AND copies.id <> removed.id
+                 JOIN transaction_links AS copy_links ON copy_links.transaction_id = copies.id
+                     AND copy_links.provider_connection_id = ?2 AND copy_links.removed_at IS NULL
+                 WHERE removed.id = ?1 AND removed.state = 'posted' AND removed.duplicate_of_id IS NULL
+                     AND (SELECT count(*) FROM live_transaction_links WHERE transaction_id = copies.id) - 1
+                         < (SELECT count(*) FROM live_transaction_links WHERE transaction_id = removed.id)
+                 ORDER BY (SELECT count(*) FROM live_transaction_links WHERE transaction_id = copies.id), copies.id DESC
+                 LIMIT 1",
+                params![removed.0, connection.0],
+                |row| {
+                    Ok(OtherCopy {
+                        link: LinkId(row.get(0)?),
+                        identifier: row.get(1)?,
+                        transaction: TransactionId(row.get(2)?),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Gives `to`, when it has no category, the category of `from` with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to`.
+    fn carry_category(
+        &mut self,
+        from: TransactionId,
+        to: TransactionId,
+    ) -> Result<(), StorageError> {
+        let (category, set_by, held): (Option<i64>, Option<Setter>, Option<i64>) =
+            self.tx.query_row(
+                "SELECT source.category_id, source.category_set_by_batch_id, source.category_set_by_rule_id, kept.category_id
+                 FROM transactions AS source, transactions AS kept WHERE source.id = ?1 AND kept.id = ?2",
+                params![from.0, to.0],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        Setter::stored(row.get(1)?, row.get(2)?),
+                        row.get(3)?,
+                    ))
+                },
+            )?;
+        if let (None, Some(category), Some(set_by)) = (held, category, set_by) {
+            self.set_category(to, CategoryId(category), set_by, Some(from))?;
+        }
+        Ok(())
     }
 
     /// Links the posted transaction `posted` to the pending one this connection supplied under `pending_id`, whatever the state of that link, and carries the pending category to it when it has none, with the batch or the rule that set it (ADR-0023 decision 28). A pending transaction the engine does not hold, or one already replaced, links nothing. Returns whether a link was made.

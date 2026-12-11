@@ -495,6 +495,51 @@ fn step_9_cancels_the_upgrade_when_two_rules_in_force_would_share_a_matching_for
     assert_eq!(folded, "stra\u{df}e");
 }
 
+/// Step 12 makes a provider link unique among the links not removed, and indexes links by their transaction (issue #144).
+#[test]
+fn step_12_indexes_links_by_transaction_and_keeps_each_link_unique_among_those_not_ended() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(12)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (name) VALUES ('Checking');
+         INSERT INTO transactions (account_id, amount, posted_date, description, state) VALUES (1, 500, '2026-12-01', 'A', 'posted');
+         INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1);
+         INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier, removed_at) VALUES (1, 1, 't-1', 5);",
+    )
+    .unwrap();
+    run(&mut conn, STEPS).unwrap();
+    let columns: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM pragma_index_info('transaction_links_by_transaction') ORDER BY seqno",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(columns, ["transaction_id"]);
+    conn.execute(
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-1')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        conn.execute(
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-2')",
+            [],
+        )
+        .is_err()
+    );
+    let kept: i64 = conn
+        .query_row("SELECT count(*) FROM transaction_links", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(kept, 2);
+}
+
 /// Step 10 lets the journal name a category, so an approved category request journals the category it creates. Entries written before it are kept, and an entry still names exactly one record.
 #[test]
 fn step_10_lets_the_journal_name_a_category_and_keeps_every_entry() {
