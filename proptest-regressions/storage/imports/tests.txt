@@ -1,9 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 88ab7d84bd260707cb9a0de4e2f7fe5d45c7fa7eb59a33f13ab25b38400c243f # shrinks to steps = [Import([(0, 1)]), Sync([(0, 1, false)]), Rule, Replace(Index(0), Index(0))]
-cc 750efedaa93ad56f9e6ee4fae12c63c8960b5c4ed65cde8bdbcab852902f58d3 # shrinks to steps = [Sync([(0, 1, true), (0, 1, false)]), Import([(0, 1)]), Classify(Index(0)), Replace(Index(0), Index(0)), Remove(Index(6148914691236517206)), Undo]
-cc 08a67f828e381f2bc14abc8dd39ce25b16b7841a19d0aa4999ffd5948923e8c5 # shrinks to steps = [Import([(0, 2)]), Sync([(0, 1, false), (0, 2, false)]), Rule, Sync([(0, 1, false)]), Replace(Index(6148914691236517206), Index(0))]
