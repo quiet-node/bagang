@@ -414,6 +414,23 @@ struct OtherCopy {
     transaction: TransactionId,
 }
 
+/// How the first pass of an update treated a transaction the connection still links under an identifier the update sends.
+#[derive(Clone, Copy)]
+enum Refresh {
+    /// Its facts were applied; true when its amount or posted date changed, so it is matched again.
+    Applied(bool),
+    /// Its amount or posted date changes and another source also links it, so the change is decided after the removals (ADR-0006 decision 14).
+    Shared,
+}
+
+/// What the provider's correction of a transaction another source also links did (ADR-0006 decision 14).
+enum Corrected {
+    /// It rewrote the transaction; true when a fact changed.
+    Rewritten(bool),
+    /// It moved the connection's link to a copy of the corrected purchase that another source reports.
+    Moved,
+}
+
 /// A stored state name, checked.
 fn state(name: &str) -> rusqlite::Result<&'static str> {
     match name {
@@ -433,7 +450,7 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies one update in three passes (ADR-0006 decision 6). First the bank facts of each added or modified transaction the connection still links, so a link a removal moves is decided on the facts as they are after the update and never rewrites a transaction another live source reports. Then the removals, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates. Then the matches: each transaction sent that the connection does not link live is matched or stored, and each one whose amount or posted date the first pass changed is matched again as a newly reported one would be. A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
+    /// Applies one update in three passes (ADR-0006 decision 6). First the bank facts of each added or modified transaction the connection still links, so a link a removal moves is decided on the facts as they are after the update and never rewrites a transaction another live source reports. A change of the amount or posted date of a transaction another source also links waits for the third pass, and no removal moves the connection's link off that transaction (ADR-0006 decision 14). Then the removals, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates. Then the matches: each transaction sent that the connection does not link live is matched or stored, and each one whose amount or posted date the first pass changed is matched again as a newly reported one would be. A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
     ///
     /// Last, each transaction a removal or a match again moved a link to that has no category takes the category of the copy the link left, when that copy is no longer counted, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(
@@ -456,7 +473,7 @@ impl Journal<'_> {
             .chain(&changes.modified)
             .filter(|transaction| !removed.contains(transaction.transaction_id.as_str()))
             .collect();
-        // Each identifier the connection still links whose facts are applied first, and whether its amount or posted date changed.
+        // Each identifier the connection still links, and how the first pass treated it.
         let mut refreshed = std::collections::HashMap::new();
         for transaction in &sent {
             let Some(account) = self.account_of(connection, &transaction.account_id)? else {
@@ -471,13 +488,24 @@ impl Journal<'_> {
             let reported = Facts::reported(account, transaction);
             let rematch = held.facts.amount != reported.amount
                 || held.facts.posted_date != reported.posted_date;
-            if self.update(&held, &reported)? {
-                applied.updated += 1;
-            }
-            refreshed.insert(transaction.transaction_id.as_str(), rematch);
+            let refresh = if rematch && self.has_other_link(&held)? {
+                Refresh::Shared
+            } else {
+                if self.update(&held, &reported)? {
+                    applied.updated += 1;
+                }
+                Refresh::Applied(rematch)
+            };
+            refreshed.insert(transaction.transaction_id.as_str(), refresh);
         }
+        // The identifiers whose link no removal moves, because the update corrects a transaction another source also links.
+        let shared: Vec<&str> = refreshed
+            .iter()
+            .filter(|(_, refresh)| matches!(refresh, Refresh::Shared))
+            .map(|(identifier, _)| *identifier)
+            .collect();
         for removed in &changes.removed {
-            if self.end_link(connection, &removed.transaction_id, &mut moved)? {
+            if self.end_link(connection, &removed.transaction_id, &shared, &mut moved)? {
                 applied.removed += 1;
             }
         }
@@ -487,14 +515,29 @@ impl Journal<'_> {
                 continue;
             };
             let reported = Facts::reported(account, transaction);
-            let id = if let Some(rematch) = refreshed.get(transaction.transaction_id.as_str()) {
+            let refresh = refreshed.get(transaction.transaction_id.as_str()).copied();
+            let id = if let Some(Refresh::Applied(rematch)) = refresh {
                 self.match_again(
                     connection,
                     &transaction.transaction_id,
                     &reported,
-                    *rematch,
+                    rematch,
                     &mut moved,
                 )?
+            } else if let Some(Refresh::Shared) = refresh {
+                let (id, corrected) = self.correct_shared(
+                    connection,
+                    &transaction.transaction_id,
+                    &reported,
+                    &shared,
+                    &mut moved,
+                )?;
+                match corrected {
+                    Corrected::Rewritten(true) => applied.updated += 1,
+                    Corrected::Rewritten(false) => {}
+                    Corrected::Moved => applied.linked += 1,
+                }
+                id
             } else {
                 let held = self.held(connection, &transaction.transaction_id)?;
                 let matched = match &held {
@@ -767,11 +810,63 @@ impl Journal<'_> {
         Ok(matched)
     }
 
-    /// Ends this connection's link to the transaction it removed (ADR-0006 decision 11). When another live source still reports that transaction, and the connection reports another copy of the same purchase that fewer other live sources report, the connection's link to that copy moves to the transaction it removed, so the copies each source reports stay nested and the purchase is counted once, and the move is added to `moved` as (copy, transaction kept) for its category to carry. Returns whether a live link ended.
+    /// Whether a link other than `held`'s, a live one or one of an excluded import, joins its transaction: another source reports it.
+    fn has_other_link(&self, held: &Held) -> Result<bool, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM transaction_links WHERE transaction_id = ?1 AND id <> ?2 AND removed_at IS NULL
+             )",
+            params![held.transaction.0, held.link.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Decides, once the update's removals are applied, the provider's correction of the amount or posted date of the transaction the connection reports under `identifier`, which another source also links (ADR-0006 decision 14). When the transaction `MATCH` takes for the corrected facts is counted, another source reports the corrected purchase as a copy of its own: the connection's link moves to that copy, the transaction keeps the facts its other sources report, and the connection's other copy of the old purchase that fewer other live sources report moves onto it, as a removal moves it (decision 11), except a copy under an identifier in `shared`; each move is added to `moved` as (copy, transaction kept) for its category to carry. Otherwise the correction rewrites the transaction, which keeps every other link. Returns the transaction the connection now reports under `identifier`, and what the correction did.
+    fn correct_shared(
+        &mut self,
+        connection: ConnectionId,
+        identifier: &str,
+        reported: &Facts,
+        shared: &[&str],
+        moved: &mut Vec<(TransactionId, TransactionId)>,
+    ) -> Result<(TransactionId, Corrected), StorageError> {
+        let held = self
+            .held(connection, identifier)?
+            .filter(|held| held.removed_at.is_none())
+            .ok_or_else(|| StorageError::Internal("a corrected link is no longer live".into()))?;
+        let copy = match self.matching(connection, reported)? {
+            Some(copy) if self.is_counted(copy)? => copy,
+            _ => {
+                let changed = self.update(&held, reported)?;
+                return Ok((held.transaction, Corrected::Rewritten(changed)));
+            }
+        };
+        self.end(held.link)?;
+        self.link(connection, copy, identifier)?;
+        moved.push((held.transaction, copy));
+        if let Some(other) = self.fewer_reported_copy(connection, held.transaction, shared)? {
+            self.end(other.link)?;
+            self.link(connection, held.transaction, &other.identifier)?;
+            moved.push((other.transaction, held.transaction));
+        }
+        Ok((copy, Corrected::Moved))
+    }
+
+    /// Whether `transaction` is in the counted set (ADR-0023 decision 29).
+    fn is_counted(&self, transaction: TransactionId) -> Result<bool, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
+            params![transaction.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Ends this connection's link to the transaction it removed (ADR-0006 decision 11). When another live source still reports that transaction, and the connection reports another copy of the same purchase that fewer other live sources report, under an identifier not in `shared`, the connection's link to that copy moves to the transaction it removed, so the copies each source reports stay nested and the purchase is counted once, and the move is added to `moved` as (copy, transaction kept) for its category to carry. Returns whether a live link ended.
     fn end_link(
         &mut self,
         connection: ConnectionId,
         identifier: &str,
+        shared: &[&str],
         moved: &mut Vec<(TransactionId, TransactionId)>,
     ) -> Result<bool, StorageError> {
         let link = self
@@ -787,7 +882,7 @@ impl Journal<'_> {
             return Ok(false);
         };
         self.end(link)?;
-        if let Some(copy) = self.fewer_reported_copy(connection, removed)? {
+        if let Some(copy) = self.fewer_reported_copy(connection, removed, shared)? {
             self.end(copy.link)?;
             self.link(connection, removed, &copy.identifier)?;
             moved.push((copy.transaction, removed));
@@ -820,7 +915,7 @@ impl Journal<'_> {
             if self.has_live_link(connection, transaction)? {
                 continue;
             }
-            if let Some(copy) = self.fewer_reported_copy(connection, transaction)? {
+            if let Some(copy) = self.fewer_reported_copy(connection, transaction, &[])? {
                 self.end(copy.link)?;
                 self.link(connection, transaction, &copy.identifier)?;
                 moved.push((copy.transaction, transaction));
@@ -886,16 +981,15 @@ impl Journal<'_> {
         )
     }
 
-    /// The connection's live link to the copy of the same purchase as `removed` that the fewest live sources report, when `removed` is posted and not marked as a duplicate, and fewer other live sources report that copy than still report `removed`. A copy is a posted transaction of the same account, amount and posted date, not marked as a duplicate.
+    /// The connection's live link to the copy of the same purchase as `removed` that the fewest live sources report, under an identifier not in `shared`, when `removed` is posted and not marked as a duplicate, and fewer other live sources report that copy than still report `removed`. A copy is a posted transaction of the same account, amount and posted date, not marked as a duplicate.
     fn fewer_reported_copy(
         &self,
         connection: ConnectionId,
         removed: TransactionId,
+        shared: &[&str],
     ) -> Result<Option<OtherCopy>, StorageError> {
-        Ok(self
-            .tx
-            .query_row(
-                "SELECT copy_links.id, copy_links.source_identifier, copies.id
+        let mut statement = self.tx.prepare(
+            "SELECT copy_links.id, copy_links.source_identifier, copies.id
                  FROM transactions AS removed
                  JOIN transactions AS copies ON copies.account_id = removed.account_id
                      AND copies.amount = removed.amount AND copies.posted_date = removed.posted_date
@@ -905,18 +999,22 @@ impl Journal<'_> {
                  WHERE removed.id = ?1 AND removed.state = 'posted' AND removed.duplicate_of_id IS NULL
                      AND (SELECT count(*) FROM live_transaction_links WHERE transaction_id = copies.id) - 1
                          < (SELECT count(*) FROM live_transaction_links WHERE transaction_id = removed.id)
-                 ORDER BY (SELECT count(*) FROM live_transaction_links WHERE transaction_id = copies.id), copies.id DESC
-                 LIMIT 1",
-                params![removed.0, connection.0],
-                |row| {
-                    Ok(OtherCopy {
-                        link: LinkId(row.get(0)?),
-                        identifier: row.get(1)?,
-                        transaction: TransactionId(row.get(2)?),
-                    })
-                },
-            )
-            .optional()?)
+                 ORDER BY (SELECT count(*) FROM live_transaction_links WHERE transaction_id = copies.id), copies.id DESC",
+        )?;
+        let copies = statement.query_map(params![removed.0, connection.0], |row| {
+            Ok(OtherCopy {
+                link: LinkId(row.get(0)?),
+                identifier: row.get(1)?,
+                transaction: TransactionId(row.get(2)?),
+            })
+        })?;
+        for copy in copies {
+            let copy = copy?;
+            if !shared.contains(&copy.identifier.as_str()) {
+                return Ok(Some(copy));
+            }
+        }
+        Ok(None)
     }
 
     /// Gives `to`, when it has no category and `from` is no longer counted, the category of `from` with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to`. A copy another live source still reports stays a purchase of its own and keeps its category to itself (ADR-0006 decision 11).
