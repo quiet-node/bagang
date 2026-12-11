@@ -621,6 +621,54 @@ async fn undo_follows_a_pending_transaction_to_its_posted_version() {
 }
 
 #[tokio::test]
+async fn undo_follows_a_category_a_moved_link_carried_to_the_copy_that_stays_counted() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    e.sync(
+        vec![
+            provided("p-1", "CAFE", false),
+            provided("p-2", "CAFE 2", false),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    let account = e.account;
+    let rows = vec![storage::ImportedRow {
+        identifier: None,
+        posted: "2026-12-02".parse().unwrap(),
+        amount: Cents::new(1234),
+        description: BankText::new("CAFE".to_owned()),
+    }];
+    e.database
+        .write(
+            storage::NewBatch {
+                actor: storage::Actor::Owner,
+                operation: storage::Operation::ImportFile,
+                now: now(),
+            },
+            storage::Mode::Save,
+            move |journal| journal.import_file(account, "march.csv", storage::Format::Csv, &rows),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let second = e.id_of("CAFE 2");
+    let classified = e.classify(&full, vec![direct(second, DINING)]).await;
+    e.sync(vec![], &["p-1"]).await.unwrap();
+    assert_eq!(
+        e.categories(),
+        vec![(Some(DINING.0), Some(classified), None); 2]
+    );
+
+    let undone = e.undo(&full, classified, false).await.unwrap();
+
+    assert_eq!(undone.restored, 2);
+    assert!(undone.left.is_empty());
+    assert_eq!(e.categories(), vec![(None, None, None); 2]);
+}
+
+#[tokio::test]
 async fn a_posted_version_whose_category_changed_since_is_left_and_reported() {
     let e = engine();
     let full = e.agent("claude", KeyKind::Full).await;

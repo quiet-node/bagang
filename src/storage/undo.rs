@@ -345,21 +345,21 @@ impl Journal<'_> {
         one_more(&mut undone.restored)
     }
 
-    /// The posted transaction that replaced `pending` and took the category `new` from it when it carried over, if any (ADR-0023 decision 28).
+    /// The transaction that took the category `new` from `from` when it carried over, if any: the posted transaction that replaced a pending one (ADR-0023 decision 28), or the copy of a purchase that a provider's link moved to (ADR-0006 decision 11).
     fn carried_to(
         &self,
-        pending: TransactionId,
+        from: TransactionId,
         new: Category,
     ) -> Result<Option<TransactionId>, StorageError> {
         let carried: Option<(i64, String)> = self
             .tx
             .query_row(
-                "SELECT transactions.id, journal_entries.new_value
-                 FROM transactions JOIN journal_entries ON journal_entries.transaction_id = transactions.id
-                 WHERE transactions.replaced_pending_id = ?1 AND journal_entries.field = 'category'
+                "SELECT journal_entries.transaction_id, journal_entries.new_value
+                 FROM journal_entries
+                 WHERE journal_entries.field = 'category'
                      AND json_extract(journal_entries.new_value, '$.carried_from') = ?1
                  ORDER BY journal_entries.id DESC LIMIT 1",
-                params![pending.0],
+                params![from.0],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;

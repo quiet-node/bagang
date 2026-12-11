@@ -971,6 +971,35 @@ fn a_link_keeps_what_it_joins_and_its_identifier_is_unique_within_its_source() {
 }
 
 #[test]
+fn an_ended_link_leaves_its_identifier_and_its_transaction_free_for_a_live_link_of_the_same_source()
+{
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "A")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let conn = setup.raw();
+    conn.execute_batch(
+        "UPDATE transaction_links SET removed_at = 1 WHERE id = 1;
+         INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-1');",
+    )
+    .unwrap();
+    refused(
+        &conn,
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-2')",
+    );
+    refused(
+        &conn,
+        "UPDATE transaction_links SET removed_at = NULL WHERE id = 1",
+    );
+}
+
+#[test]
 fn a_transaction_with_a_category_names_what_set_it() {
     let setup = setup();
     setup.apply(
