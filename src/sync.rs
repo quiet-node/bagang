@@ -23,6 +23,8 @@ pub(crate) enum Outcome {
     },
     /// The provider no longer knows the connection, so it is marked removed (ADR-0013 decision 13).
     Removed,
+    /// The owner removed the connection while its update was fetched, so nothing was saved.
+    RemovedMeanwhile,
     /// The sync failed and is tried again at the next poll. The reason names no secret.
     Failed { reason: String },
 }
@@ -54,6 +56,10 @@ impl Report {
             ),
             Outcome::Removed => format!(
                 "the provider no longer knows bank connection {}; it is marked removed",
+                self.connection.0
+            ),
+            Outcome::RemovedMeanwhile => format!(
+                "bank connection {} was removed while its update was fetched; nothing was saved",
                 self.connection.0
             ),
             Outcome::Failed { reason } => format!(
@@ -151,6 +157,7 @@ pub(crate) async fn poll(
                 tracing::info!(op = "bank_sync", count, "{}", report.summary());
             }
             Outcome::Removed => tracing::warn!(op = "bank_sync", "{}", report.summary()),
+            Outcome::RemovedMeanwhile => tracing::info!(op = "bank_sync", "{}", report.summary()),
             Outcome::Failed { reason } => {
                 tracing::warn!(op = "bank_sync", reason = %reason, "a bank connection failed to sync");
             }
