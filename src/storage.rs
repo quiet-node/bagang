@@ -14,6 +14,7 @@ mod imports;
 mod jobs;
 mod journal;
 mod keys;
+mod owner_undo;
 mod restore;
 mod rules;
 mod sign_in;
@@ -130,7 +131,7 @@ pub(crate) enum StorageError {
     /// No batch has this identifier.
     #[error("no batch has this identifier")]
     BatchNotFound(BatchId),
-    /// An agent's undo does not accept the batch, for `reason` (ADR-0003 decision 8).
+    /// The undo, an agent's or the owner's, does not accept the batch, for `reason` (ADR-0003 decision 8).
     #[error("the batch cannot be undone: {reason}")]
     BatchNotUndoable {
         batch: BatchId,

@@ -56,6 +56,7 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
             "/owner/decline_category_request",
             post(decline_category_request),
         )
+        .route("/owner/owner_undo", post(owner_undo))
         // Every command above is refused while the database is newer than this engine; the three below still run, the restore's check with the restore (ADR-0017 decision 10).
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&database),
@@ -399,6 +400,16 @@ async fn decline_category_request(State(database): State<Arc<Database>>, body: B
         Ok(request) => {
             ops::decline_category_request(&database, Caller::Owner, request, jiff::Timestamp::now())
                 .await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn owner_undo(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::owner_undo(&database, Caller::Owner, request, jiff::Timestamp::now()).await
         }
         Err(error) => Err(error),
     };

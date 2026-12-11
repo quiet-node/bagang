@@ -725,13 +725,20 @@ pub(crate) async fn history(
     agent_operation(settings, key, "history", &request).await
 }
 
-/// Runs `bagang undo`, the agent operation `undo`, as [`agent_operation`] does.
+/// Runs `bagang undo`: the agent operation `undo`, as [`agent_operation`] does, or with `owner` the owner command `owner_undo`, as [`status`] does.
 pub(crate) async fn undo(
     settings: &Settings,
     key: Option<&Secret>,
     batch: i64,
     preview: bool,
+    owner: bool,
 ) -> anyhow::Result<ExitCode> {
+    if owner {
+        let request = crate::ops::OwnerUndoRequest {
+            batch: crate::storage::BatchId(batch),
+        };
+        return owner_command(settings, "owner_undo", &request).await;
+    }
     let request = crate::ops::UndoRequest {
         batch: crate::storage::BatchId(batch),
         preview,

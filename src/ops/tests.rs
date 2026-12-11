@@ -11,7 +11,7 @@ use super::{
 };
 use super::{CorrectRequest, Correction, correct};
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
-use super::{UndoRequest, undo};
+use super::{OwnerUndoRequest, UndoRequest, owner_undo, undo};
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
 use crate::plaid::{Environment, PlaidCode};
@@ -718,6 +718,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("approve_category_request", [false, false, false, true]),
     ("decline_category_request", [false, false, false, true]),
     ("correct", [false, false, true, false]),
+    ("owner_undo", [false, false, false, true]),
 ];
 
 /// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
@@ -918,6 +919,23 @@ async fn run(
                 name: format!("Made by {}", caller_name(&caller)),
             };
             create_account(database, caller, request, now)
+                .await
+                .map(drop)
+        }
+        "owner_undo" => {
+            let request = CreateAccountRequest {
+                name: format!("Reopened by {}", caller_name(&caller)),
+            };
+            let account = create_account(database, Caller::Owner, request, now)
+                .await
+                .unwrap();
+            let request = CloseAccountRequest { id: account.id };
+            close_account(database, Caller::Owner, request, now)
+                .await
+                .unwrap();
+            let path = database.path().to_path_buf();
+            let batch = BatchId(*storage::testing::batch_ids(&path).last().unwrap());
+            owner_undo(database, caller, OwnerUndoRequest { batch }, now)
                 .await
                 .map(drop)
         }

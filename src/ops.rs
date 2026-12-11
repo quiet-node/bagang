@@ -12,6 +12,7 @@ mod find;
 mod history;
 mod imports;
 mod keys;
+mod owner_undo;
 mod plaid_keys;
 mod restore;
 mod sync_status;
@@ -48,6 +49,7 @@ pub(crate) use keys::{
     CreateKeyRequest, ListKeysRequest, RemoveKeyRequest, authenticate, create_key, list_keys,
     remove_key,
 };
+pub(crate) use owner_undo::{OwnerUndoRequest, owner_undo};
 pub(crate) use plaid_keys::{SetPlaidKeysRequest, set_plaid_keys};
 pub(crate) use restore::{RestoreRequest, check_restore, restore};
 pub(crate) use sync_status::{SyncStatusRequest, accounts_and_sync_status};
@@ -407,7 +409,7 @@ pub(crate) enum OpError {
     /// No batch has this identifier.
     #[error("no batch has the identifier {}", batch.0)]
     BatchNotFound { batch: BatchId },
-    /// An agent's undo does not accept the batch (ADR-0003 decision 8).
+    /// The undo, an agent's or the owner's, does not accept the batch (ADR-0003 decision 8).
     #[error("batch {} cannot be undone: {reason}", batch.0)]
     BatchNotUndoable {
         batch: BatchId,
