@@ -863,3 +863,47 @@ fn the_session_table_forgets_ended_sessions_and_stops_at_its_cap() {
     assert_eq!(table.opener("late"), Some(key));
     assert!(!table.warned);
 }
+
+#[tokio::test]
+async fn the_server_instructions_carry_the_bank_text_statement() {
+    let (_dir, _path, database, _caller) = with_full_key().await;
+    let info = rmcp::ServerHandler::get_info(&tools(&database));
+    let instructions = info.instructions.unwrap_or_default();
+    assert!(
+        instructions.contains(bank_text_statement!()),
+        "{instructions}"
+    );
+}
+
+/// The tools whose answer never carries bank text (ADR-0008 decision 4): History shows `[bank text]` in its place.
+const NO_BANK_TEXT: [&str; 7] = [
+    "accounts_and_sync_status",
+    "classify",
+    "correct",
+    "edit_categories",
+    "history",
+    "overview",
+    "undo",
+];
+
+#[test]
+fn every_tool_that_can_answer_with_bank_text_carries_the_statement() {
+    let mut carrying = Vec::new();
+    for tool in Tools::tool_router().list_all() {
+        if NO_BANK_TEXT.contains(&tool.name.as_ref()) {
+            continue;
+        }
+        let description = tool.description.unwrap_or_default();
+        assert!(
+            description.contains(bank_text_statement!()),
+            "{}: {description}",
+            tool.name
+        );
+        carrying.push(tool.name.into_owned());
+    }
+    carrying.sort();
+    assert_eq!(
+        carrying,
+        ["categories_and_rules", "find_transactions", "work_queue"]
+    );
+}
