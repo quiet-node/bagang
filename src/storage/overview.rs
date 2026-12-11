@@ -61,22 +61,32 @@ impl Reader<'_> {
         let mut income = Cents::ZERO;
         let mut transfers = Line::ZERO;
         let mut uncategorized = Line::ZERO;
+        let mut pending = Line::ZERO;
+        // One statement, so both sets are read from the same snapshot: a transaction that posts during the read is in one line, never in none or two.
         let mut statement = self.conn.prepare(
-            "SELECT counted.amount, counted.category_id, categories.name, categories.kind
+            "SELECT 0, counted.amount, counted.category_id, categories.name, categories.kind
              FROM counted_transactions AS counted
              LEFT JOIN categories ON categories.id = counted.category_id
-             WHERE counted.posted_date >= ?1 AND counted.posted_date <= ?2",
+             WHERE counted.posted_date >= ?1 AND counted.posted_date <= ?2
+             UNION ALL
+             SELECT 1, amount, NULL, NULL, NULL
+             FROM live_pending_transactions
+             WHERE posted_date >= ?1 AND posted_date <= ?2",
         )?;
         let mut rows = statement.query(params![from, to])?;
         while let Some(row) = rows.next()? {
-            let amount = Cents::new(row.get(0)?);
-            let category: Option<i64> = row.get(1)?;
+            let amount = Cents::new(row.get(1)?);
+            if row.get::<_, bool>(0)? {
+                pending = pending.with(amount)?;
+                continue;
+            }
+            let category: Option<i64> = row.get(2)?;
             let Some(category) = category else {
                 uncategorized = uncategorized.with(amount)?;
                 continue;
             };
-            let name: String = row.get(2)?;
-            match CategoryKind::stored(&row.get::<_, String>(3)?)? {
+            let name: String = row.get(3)?;
+            match CategoryKind::stored(&row.get::<_, String>(4)?)? {
                 CategoryKind::Income => income = add(income, amount)?,
                 CategoryKind::Transfer => transfers = transfers.with(amount)?,
                 CategoryKind::Spending => {
@@ -88,15 +98,6 @@ impl Reader<'_> {
                     line.total = add(line.total, amount)?;
                 }
             }
-        }
-        let mut pending = Line::ZERO;
-        let mut statement = self.conn.prepare(
-            "SELECT amount FROM live_pending_transactions
-             WHERE posted_date >= ?1 AND posted_date <= ?2",
-        )?;
-        let mut rows = statement.query(params![from, to])?;
-        while let Some(row) = rows.next()? {
-            pending = pending.with(Cents::new(row.get(0)?))?;
         }
         Ok(Totals {
             spending: spending.into_values().collect(),
