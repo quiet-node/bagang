@@ -2237,6 +2237,70 @@ fn undoing_an_exclusion_that_would_count_a_purchase_twice_is_refused_and_changes
     assert_eq!(setup.counted(), (1, 400));
 }
 
+/// A file row at 400 on 2026-12-01 and the provider's copy of the same purchase on 2026-12-02, which no match links, with the copy `marked` marked by the owner as a duplicate of the other, and then the file excluded. Returns the exclusion's batch.
+fn a_marked_pair_then_the_file_excluded(
+    setup: &Setup,
+    bank: &Bank,
+    marked: TransactionId,
+) -> crate::storage::BatchId {
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup.sync(bank, vec![provider("p-1", 400, "2026-12-02", "BUS", false)]);
+    let of = if marked == TransactionId(1) {
+        TransactionId(2)
+    } else {
+        TransactionId(1)
+    };
+    setup
+        .database
+        .write(
+            owner(Operation::MarkDuplicate),
+            Mode::Save,
+            move |journal| journal.mark_duplicate(marked, of),
+        )
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(setup.counted(), (1, 400));
+    let (Some(exclusion), true) = setup.exclude(imported.import).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    exclusion
+}
+
+#[test]
+fn undoing_the_exclusion_of_a_file_whose_row_is_marked_as_a_duplicate_counts_the_purchase_once() {
+    let setup = setup();
+    let bank = setup.bank();
+    let exclusion = a_marked_pair_then_the_file_excluded(&setup, &bank, TransactionId(1));
+    assert_eq!(setup.counted(), (1, 400));
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(
+        setup.counted(),
+        (1, 400),
+        "the marked row stays out of the count"
+    );
+}
+
+#[test]
+fn undoing_the_exclusion_of_a_file_whose_row_a_mark_keeps_counts_the_purchase_once() {
+    let setup = setup();
+    let bank = setup.bank();
+    let exclusion = a_marked_pair_then_the_file_excluded(&setup, &bank, TransactionId(2));
+    assert_eq!(setup.counted(), (0, 0));
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(
+        setup.counted(),
+        (1, 400),
+        "the kept row is counted again, and the marked copy stays out"
+    );
+}
+
 /// How many transactions of each (amount, day) a source reports.
 type Counts = std::collections::BTreeMap<(i64, u8), usize>;
 
