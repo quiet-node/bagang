@@ -1817,6 +1817,55 @@ async fn a_correction_of_the_posted_copy_undone_after_a_standing_undo_gives_back
 
     let both = (Some(coffee.0), Some(classified), None);
     assert_eq!(pending_and_posted(&e, pending, posted), [both, both]);
+    // The copy's value names the pending purchase it came from, so undoing the classify reaches both.
+    let undone = e.undo(&full, classified, false).await.unwrap();
+    assert!(undone.left.is_empty(), "{:?}", undone.left);
+    assert_eq!(
+        pending_and_posted(&e, pending, posted),
+        [(None, None, None); 2]
+    );
+}
+
+#[tokio::test]
+async fn a_value_given_back_through_a_carry_names_it_so_undoing_the_batch_that_set_it_reaches_the_posted_copy()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    e.sync(vec![provided("p-1", "CAFE", true)], &[])
+        .await
+        .unwrap();
+    let pending = e.id_of("CAFE");
+    let classified = e.classify(&full, vec![direct(pending, GROCERIES)]).await;
+    let corrected = e
+        .correct_transaction(&full, pending, GROCERIES, coffee)
+        .await;
+    let posted = post_the_pending_purchase(&e).await;
+    let by_hand = e.correct_transaction(&full, posted, coffee, DINING).await;
+    let first = e.undo(&full, corrected, false).await.unwrap();
+    assert_eq!(first.left, vec![Record::Transaction(posted)]);
+    let second = e.undo(&full, by_hand, false).await.unwrap();
+    let both = (Some(GROCERIES.0), Some(classified), None);
+    assert_eq!(pending_and_posted(&e, pending, posted), [both, both]);
+    let entry = testing::entries(&e.path)
+        .into_iter()
+        .rfind(|entry| entry.record == ("transaction_id", posted.0))
+        .unwrap();
+    assert_eq!(entry.batch, second.batch.unwrap().0);
+    assert_eq!(
+        parsed(entry.new.as_ref()),
+        Some(
+            json!({"category": GROCERIES.0, "set_by": {"batch": classified.0}, "carried_from": pending.0})
+        )
+    );
+
+    let undone = e.undo(&full, classified, false).await.unwrap();
+
+    assert!(undone.left.is_empty(), "{:?}", undone.left);
+    assert_eq!(
+        pending_and_posted(&e, pending, posted),
+        [(None, None, None); 2]
+    );
 }
 
 #[tokio::test]
