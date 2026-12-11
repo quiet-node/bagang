@@ -110,7 +110,7 @@ async fn categories_and_rules(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     run(engine, body, move |database, request| async move {
-        ops::categories_and_rules(&database, caller, request).await
+        ops::categories_and_rules(&database, caller, request, jiff::Timestamp::now()).await
     })
     .await
 }

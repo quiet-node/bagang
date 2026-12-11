@@ -1,8 +1,8 @@
 //! The change journal as read for History (ADR-0025 decision 1): each entry with its batch's time, actor, and operation, newest first.
 
 use super::{
-    AccountId, BatchId, CategoryRequestId, ConnectionId, ImportId, KeyId, LinkId, Reader, Record,
-    RuleId, StorageError, TransactionId,
+    AccountId, BatchId, CategoryId, CategoryRequestId, ConnectionId, ImportId, KeyId, LinkId,
+    Reader, Record, RuleId, StorageError, TransactionId,
 };
 use rusqlite::params;
 
@@ -62,11 +62,29 @@ pub(crate) struct Entry {
     pub(crate) new: Option<serde_json::Value>,
 }
 
+/// Which entries History lists: those of batches made by the key named `agent`, at or after `from`, and before `to`, each when given. The times are whole milliseconds, as batch times are stored.
+#[derive(Debug, Default)]
+pub(crate) struct HistoryFilter {
+    pub(crate) agent: Option<String>,
+    pub(crate) from: Option<jiff::Timestamp>,
+    pub(crate) to: Option<jiff::Timestamp>,
+}
+
+impl HistoryFilter {
+    /// `from` and `to` as stored batch times, milliseconds since the Unix epoch.
+    fn milliseconds(&self) -> (Option<i64>, Option<i64>) {
+        (
+            self.from.map(|from| from.as_millisecond()),
+            self.to.map(|to| to.as_millisecond()),
+        )
+    }
+}
+
 impl Reader<'_> {
-    /// At most `limit` entries, newest first, starting at the entry `from` when given, of batches made by the key named `agent` when given.
+    /// At most `limit` entries that `filter` keeps, newest first, starting at the entry `from` when given.
     pub(crate) fn history(
         &self,
-        agent: Option<&str>,
+        filter: &HistoryFilter,
         from: Option<EntryId>,
         limit: usize,
     ) -> Result<Vec<Entry>, StorageError> {
@@ -74,17 +92,22 @@ impl Reader<'_> {
             "SELECT journal_entries.id, batch_id, batches.created_at, batches.actor, keys.name, batches.operation,
                     journal_entries.key_id, category_request_id, journal_entries.account_id,
                     journal_entries.provider_connection_id, journal_entries.transaction_id, transaction_link_id,
-                    journal_entries.file_import_id, journal_entries.rule_id, field, old_value, new_value
+                    journal_entries.file_import_id, journal_entries.rule_id, journal_entries.category_id,
+                    field, old_value, new_value
              FROM journal_entries
              JOIN batches ON batches.id = journal_entries.batch_id
              LEFT JOIN keys ON keys.id = batches.agent_key_id
-             WHERE (?1 IS NULL OR keys.name = ?1) AND journal_entries.id <= ?2
-             ORDER BY journal_entries.id DESC LIMIT ?3",
+             WHERE (?1 IS NULL OR keys.name = ?1)
+                AND (?2 IS NULL OR batches.created_at >= ?2)
+                AND (?3 IS NULL OR batches.created_at < ?3)
+                AND journal_entries.id <= ?4
+             ORDER BY journal_entries.id DESC LIMIT ?5",
         )?;
+        let (start, end) = filter.milliseconds();
         let from = from.map_or(i64::MAX, |entry| entry.0);
         let limit =
             i64::try_from(limit).map_err(|error| StorageError::Internal(Box::new(error)))?;
-        let rows = statement.query_map(params![agent, from, limit], |row| {
+        let rows = statement.query_map(params![filter.agent, start, end, from, limit], |row| {
             Ok(RawEntry {
                 id: row.get(0)?,
                 batch: row.get(1)?,
@@ -101,24 +124,28 @@ impl Reader<'_> {
                     row.get(11)?,
                     row.get(12)?,
                     row.get(13)?,
+                    row.get(14)?,
                 ],
-                field: row.get(14)?,
-                old: row.get(15)?,
-                new: row.get(16)?,
+                field: row.get(15)?,
+                old: row.get(16)?,
+                new: row.get(17)?,
             })
         })?;
         rows.map(|row| row?.into_entry()).collect()
     }
 
-    /// How many entries [`Reader::history`] lists for `agent` in all.
-    pub(crate) fn history_total(&self, agent: Option<&str>) -> Result<u64, StorageError> {
+    /// How many entries [`Reader::history`] lists for `filter` in all.
+    pub(crate) fn history_total(&self, filter: &HistoryFilter) -> Result<u64, StorageError> {
+        let (start, end) = filter.milliseconds();
         let count: i64 = self.conn.query_row(
             "SELECT count(*)
              FROM journal_entries
              JOIN batches ON batches.id = journal_entries.batch_id
              LEFT JOIN keys ON keys.id = batches.agent_key_id
-             WHERE (?1 IS NULL OR keys.name = ?1)",
-            params![agent],
+             WHERE (?1 IS NULL OR keys.name = ?1)
+                AND (?2 IS NULL OR batches.created_at >= ?2)
+                AND (?3 IS NULL OR batches.created_at < ?3)",
+            params![filter.agent, start, end],
             |row| row.get(0),
         )?;
         u64::try_from(count).map_err(|error| StorageError::Internal(Box::new(error)))
@@ -134,7 +161,7 @@ struct RawEntry {
     agent: Option<String>,
     operation: String,
     /// The record columns, in the order of [`Record`]'s variants; exactly one is set.
-    records: [Option<i64>; 8],
+    records: [Option<i64>; 9],
     field: Option<String>,
     old: Option<String>,
     new: Option<String>,
@@ -145,24 +172,29 @@ impl RawEntry {
         let internal = |error: &'static str| StorageError::Internal(error.into());
         let actor = ActorKind::stored(&self.actor)?;
         let record = match self.records {
-            [Some(id), None, None, None, None, None, None, None] => Record::Key(KeyId(id)),
-            [None, Some(id), None, None, None, None, None, None] => {
+            [Some(id), None, None, None, None, None, None, None, None] => Record::Key(KeyId(id)),
+            [None, Some(id), None, None, None, None, None, None, None] => {
                 Record::CategoryRequest(CategoryRequestId(id))
             }
-            [None, None, Some(id), None, None, None, None, None] => Record::Account(AccountId(id)),
-            [None, None, None, Some(id), None, None, None, None] => {
+            [None, None, Some(id), None, None, None, None, None, None] => {
+                Record::Account(AccountId(id))
+            }
+            [None, None, None, Some(id), None, None, None, None, None] => {
                 Record::ProviderConnection(ConnectionId(id))
             }
-            [None, None, None, None, Some(id), None, None, None] => {
+            [None, None, None, None, Some(id), None, None, None, None] => {
                 Record::Transaction(TransactionId(id))
             }
-            [None, None, None, None, None, Some(id), None, None] => {
+            [None, None, None, None, None, Some(id), None, None, None] => {
                 Record::TransactionLink(LinkId(id))
             }
-            [None, None, None, None, None, None, Some(id), None] => {
+            [None, None, None, None, None, None, Some(id), None, None] => {
                 Record::FileImport(ImportId(id))
             }
-            [None, None, None, None, None, None, None, Some(id)] => Record::Rule(RuleId(id)),
+            [None, None, None, None, None, None, None, Some(id), None] => Record::Rule(RuleId(id)),
+            [None, None, None, None, None, None, None, None, Some(id)] => {
+                Record::Category(CategoryId(id))
+            }
             _ => return Err(internal("a journal entry names no single record")),
         };
         let value = |text: Option<String>| {

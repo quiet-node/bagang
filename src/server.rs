@@ -335,6 +335,7 @@ fn http_status(error: &OpError) -> StatusCode {
         }
         OpError::VersionMismatch { .. }
         | OpError::CategoryRequestWaiting { .. }
+        | OpError::CategoryRequestNotWaiting { .. }
         | OpError::BackupNewer { .. }
         | OpError::BackupEnvironmentMismatch { .. }
         | OpError::AccountConnected => StatusCode::CONFLICT,
@@ -355,7 +356,9 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::PlaidKeysMissing
         | OpError::SignInWaiting { .. }
         | OpError::SignInNotWaiting { .. } => StatusCode::CONFLICT,
-        OpError::SignInNotFound | OpError::ConnectionNotFound => StatusCode::NOT_FOUND,
+        OpError::SignInNotFound
+        | OpError::ConnectionNotFound
+        | OpError::CategoryRequestNotFound { .. } => StatusCode::NOT_FOUND,
         OpError::ConnectionRemoved => StatusCode::CONFLICT,
         OpError::SignInAnswersInvalid => StatusCode::BAD_REQUEST,
         OpError::BatchNotFound { .. } => StatusCode::NOT_FOUND,

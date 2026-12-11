@@ -14,6 +14,7 @@ mod imports;
 mod jobs;
 mod journal;
 mod keys;
+mod owner_undo;
 mod restore;
 mod rules;
 mod sign_in;
@@ -28,9 +29,13 @@ mod worker;
 pub(crate) use accounts::{Account, AccountId};
 pub(crate) use backup::{BackupError, SafetyBackup, before_upgrade, remove_temporary};
 pub(crate) use categories::{Category, CategoryId};
-pub(crate) use category_requests::{CategoryKind, CategoryRequestId};
+#[cfg(test)]
+pub(crate) use category_requests::AnsweredBy;
+pub(crate) use category_requests::{
+    CategoryChange, CategoryKind, CategoryRequest, CategoryRequestId, RequestState,
+};
 pub(crate) use find::{Filter, FoundTransaction, TransactionState};
-pub(crate) use history::{Entry, EntryId};
+pub(crate) use history::{Entry, EntryId, HistoryFilter};
 pub(crate) use imports::{Format, ImportId, ImportedRow};
 #[cfg(test)]
 pub(crate) use jobs::JobRecord;
@@ -87,6 +92,12 @@ pub(crate) enum StorageError {
     /// An identical category request is waiting (ADR-0009 decision 7).
     #[error("an identical category request is waiting")]
     CategoryRequestWaiting(CategoryRequestId),
+    /// No category request has this identifier.
+    #[error("no category request has this identifier")]
+    CategoryRequestNotFound(CategoryRequestId),
+    /// The category request is answered or lapsed, so it is no longer waiting (ADR-0009 decision 4).
+    #[error("the category request is no longer waiting")]
+    CategoryRequestNotWaiting(CategoryRequestId, RequestState),
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,
@@ -120,7 +131,7 @@ pub(crate) enum StorageError {
     /// No batch has this identifier.
     #[error("no batch has this identifier")]
     BatchNotFound(BatchId),
-    /// An agent's undo does not accept the batch, for `reason` (ADR-0003 decision 8).
+    /// The undo, an agent's or the owner's, does not accept the batch, for `reason` (ADR-0003 decision 8).
     #[error("the batch cannot be undone: {reason}")]
     BatchNotUndoable {
         batch: BatchId,

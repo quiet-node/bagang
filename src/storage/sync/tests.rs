@@ -869,7 +869,7 @@ fn the_history_reads_a_sync_and_never_shows_its_bank_text() {
     );
     let history = setup
         .database
-        .read(|reader| reader.history(None, None, 100))
+        .read(|reader| reader.history(&crate::storage::HistoryFilter::default(), None, 100))
         .blocking_recv()
         .unwrap()
         .unwrap();

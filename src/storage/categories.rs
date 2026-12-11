@@ -29,9 +29,9 @@ pub(crate) struct Category {
     pub(crate) kind: CategoryKind,
 }
 
-/// `name` with upper and lower case folded, beyond ASCII: upper case first, so that a letter such as ß folds with its upper-case spelling, then lower case. Two names are the same category name when their folds are equal (ADR-0023 decision 19).
+/// `name` with upper and lower case folded, beyond ASCII, as merchant text is folded. Two names are the same category name when their folds are equal (ADR-0023 decision 19).
 pub(super) fn fold(name: &str) -> String {
-    name.to_uppercase().to_lowercase()
+    crate::bank_text::fold_case(name)
 }
 
 impl Reader<'_> {

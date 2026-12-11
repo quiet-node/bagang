@@ -539,3 +539,183 @@ fn step_12_indexes_links_by_transaction_and_keeps_each_link_unique_among_those_n
         .unwrap();
     assert_eq!(kept, 2);
 }
+
+/// Step 10 lets the journal name a category, so an approved category request journals the category it creates. Entries written before it are kept, and an entry still names exactly one record.
+#[test]
+fn step_10_lets_the_journal_name_a_category_and_keeps_every_entry() {
+    let before: Vec<Step> = STEPS
+        .iter()
+        .filter(|step| step.version < 10)
+        .map(|step| Step {
+            version: step.version,
+            sql: step.sql,
+        })
+        .collect();
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'create_key');
+         INSERT INTO keys (id, name, kind, hash, created_batch_id) VALUES (1, 'agent', 'full', zeroblob(32), 1);
+         INSERT INTO journal_entries (batch_id, key_id, new_value) VALUES (1, 1, '{}');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: 9,
+            to: SCHEMA_VERSION
+        }
+    );
+    let kept: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM journal_entries WHERE key_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 1);
+    conn.execute_batch(
+        "INSERT INTO journal_entries (batch_id, category_id, new_value) VALUES (1, 1, '{}');",
+    )
+    .unwrap();
+    for refused in [
+        "INSERT INTO journal_entries (batch_id, key_id, category_id, new_value) VALUES (1, 1, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, rule_id, category_id, new_value) VALUES (1, 1, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, category_id, new_value) VALUES (1, 999, '{}')",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
+    }
+}
+
+/// The fold that steps 3 to 10 stored: the whole name in upper case, then in lower case.
+fn earlier_fold(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
+fn insert_category(conn: &Connection, name: &str) {
+    conn.execute(
+        "INSERT INTO categories (name, folded_name, kind) VALUES (?1, ?2, 'spending')",
+        rusqlite::params![name, earlier_fold(name)],
+    )
+    .unwrap();
+}
+
+/// Step 11 writes each category's folded name as the engine now folds it: a capital sharp S folds to "ss", and a final sigma to σ (issue #140).
+#[test]
+fn step_11_refolds_the_folded_name_of_every_category() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(11)).unwrap();
+    let prior = user_version(&conn).unwrap();
+    for name in ["Stra\u{1e9e}e", "ΟΔΟΣ ΔΥΟ", "Café"] {
+        insert_category(&conn, name);
+    }
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: prior,
+            to: SCHEMA_VERSION
+        }
+    );
+    let mut statement = conn
+        .prepare("SELECT name, folded_name FROM categories ORDER BY id")
+        .unwrap();
+    let rows: Vec<(String, String)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(rows.contains(&("Stra\u{1e9e}e".to_owned(), "strasse".to_owned())));
+    assert!(rows.contains(&("ΟΔΟΣ ΔΥΟ".to_owned(), "οδοσ δυο".to_owned())));
+    assert!(rows.contains(&("Café".to_owned(), "café".to_owned())));
+    for (name, folded) in &rows {
+        assert_eq!(&crate::storage::categories::fold(name), folded, "{name:?}");
+    }
+}
+
+/// Each character in the names the step 11 tests fold: alone and after a cased letter, then next to a sigma.
+fn names_around(c: char) -> [String; 4] {
+    [
+        c.to_string(),
+        format!("Α{c}"),
+        format!("Α{c}Σ"),
+        format!("ΑΣ{c}"),
+    ]
+}
+
+/// The characters whose earlier fold differs from the current fold in a name without a sigma: the ones step 11 rewrites.
+const REFOLDED: [char; 4] = ['Σ', 'ς', 'σ', '\u{1e9e}'];
+
+/// For every character, alone and around a sigma, replacing ß with ss and ς with σ in the earlier fold gives the current fold, and only the characters in `REFOLDED` fold differently in a name without a sigma.
+#[test]
+fn replacing_sharp_s_and_final_sigma_turns_every_earlier_fold_into_the_current_fold() {
+    let mut refolded_characters = Vec::new();
+    for c in (0..=0x10_ffff_u32).filter_map(char::from_u32) {
+        for (i, name) in names_around(c).iter().enumerate() {
+            let earlier = earlier_fold(name);
+            let current = crate::storage::categories::fold(name);
+            if earlier == current {
+                continue;
+            }
+            if i < 2 && refolded_characters.last() != Some(&c) {
+                refolded_characters.push(c);
+            }
+            let refolded = earlier.replace('ß', "ss").replace('ς', "σ");
+            assert_eq!(refolded, current, "{name:?}");
+        }
+    }
+    assert_eq!(refolded_characters, REFOLDED);
+}
+
+/// Step 11 turns what the earlier fold stored into the current fold for each character it rewrites, and leaves other names as they were.
+#[test]
+fn step_11_turns_every_earlier_fold_into_the_current_fold() {
+    let (_dir, mut conn) = database();
+    conn.execute_batch(
+        "CREATE TABLE categories (name TEXT NOT NULL, folded_name TEXT NOT NULL) STRICT;",
+    )
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    let controls = ['a', 'Z', '7', ' ', 'ß', '\u{130}', '\u{fb00}', 'É'];
+    {
+        let mut insert = tx
+            .prepare("INSERT INTO categories (name, folded_name) VALUES (?1, ?2)")
+            .unwrap();
+        for c in REFOLDED.into_iter().chain(controls) {
+            for name in names_around(c) {
+                insert.execute([&name, &earlier_fold(&name)]).unwrap();
+            }
+        }
+    }
+    let step = STEPS.iter().find(|step| step.version == 11).unwrap();
+    tx.execute_batch(step.sql).unwrap();
+    let mut statement = tx
+        .prepare("SELECT name, folded_name FROM categories")
+        .unwrap();
+    let mut rows = statement.query([]).unwrap();
+    while let Some(row) = rows.next().unwrap() {
+        let name: String = row.get(0).unwrap();
+        let folded: String = row.get(1).unwrap();
+        assert_eq!(folded, crate::storage::categories::fold(&name), "{name:?}");
+    }
+}
+
+/// Two categories whose folded names become equal stop the upgrade, and the database stays as it was.
+#[test]
+fn step_11_cancels_the_upgrade_when_two_categories_would_share_a_folded_name() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(11)).unwrap();
+    let prior = user_version(&conn).unwrap();
+    for name in ["Stra\u{1e9e}e", "Strasse"] {
+        insert_category(&conn, name);
+    }
+    assert!(run(&mut conn, STEPS).is_err());
+    assert_eq!(user_version(&conn).unwrap(), prior);
+    let folded: String = conn
+        .query_row(
+            "SELECT folded_name FROM categories WHERE name = ?1",
+            ["Stra\u{1e9e}e"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(folded, "stra\u{df}e");
+}
