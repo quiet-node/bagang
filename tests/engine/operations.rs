@@ -959,6 +959,63 @@ fn the_overview_answers_a_read_only_or_full_key_and_a_sorter_s_refusal_is_logged
 }
 
 #[test]
+fn a_sorter_s_overview_refusal_is_logged_with_no_key_and_no_bank_text_while_bank_text_is_stored() {
+    let e = engine();
+    let account = printed(&e.folders.run(&["account", "create", "Checking"]));
+    let account = account["data"]["id"].to_string();
+    let work = tempfile::tempdir().unwrap();
+    let file = work.path().join("december.ofx");
+    std::fs::write(&file, ONE_PURCHASE).unwrap();
+    let imported = e.folders.run(&[
+        "import",
+        "ofx",
+        file.to_str().unwrap(),
+        "--account",
+        &account,
+    ]);
+    assert!(imported.status.success(), "{imported:?}");
+    assert_eq!(printed(&imported)["data"]["added"], 1);
+    let queue = agent(&e.folders, &e.full, &["queue"]);
+    assert!(stdout(&queue).contains("SENTINEL COFFEE"), "{queue:?}");
+
+    let period = ["overview", "--from", "2026-12-01", "--to", "2026-12-31"];
+    let read = agent(&e.folders, &e.read_only, &period);
+    assert!(read.status.success(), "{read:?}");
+    assert_eq!(
+        printed(&read)["data"]["uncategorized"],
+        serde_json::json!({"total": 1234, "count": 1})
+    );
+    assert!(!stdout(&read).contains("SENTINEL"), "{read:?}");
+    refused(&agent(&e.folders, &e.sorter, &period), "not_allowed");
+    let Engine {
+        folders,
+        server,
+        full,
+        read_only,
+        sorter,
+    } = e;
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    let refusals: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("refused"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{log}");
+    assert!(
+        refusals[0].contains("agent=sorter") && refusals[0].contains("not_allowed"),
+        "{log}"
+    );
+    for secret in [
+        full.as_str(),
+        read_only.as_str(),
+        sorter.as_str(),
+        "SENTINEL",
+    ] {
+        assert!(!log.contains(secret), "the log holds {secret}: {log}");
+    }
+}
+
+#[test]
 fn the_owner_lists_and_answers_requests_by_command_and_the_agent_reads_their_states() {
     let e = engine();
     let created = agent(
