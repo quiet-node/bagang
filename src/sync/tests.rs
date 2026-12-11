@@ -118,7 +118,7 @@ async fn a_first_sync_reports_the_initial_import_running_until_the_history_is_co
     );
     assert_eq!(
         report.summary(),
-        "added 2, updated 0, removed 0, pending replaced 0; skipped 1 not in US dollars, 1 for an unknown account, 0 unreadable"
+        "added 2, linked 0, updated 0, removed 0, pending replaced 0; skipped 1 not in US dollars, 1 for an unknown account, 0 unreadable"
     );
     assert_eq!(cursors(fake), [Some("cursor-1".to_owned())]);
 
