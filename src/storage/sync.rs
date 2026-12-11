@@ -130,7 +130,7 @@ impl Reader<'_> {
 impl Database {
     /// Applies one whole update from `connection` in one write transaction: the added, modified and removed transactions, then the links from posted to pending transactions, then the new bookmark and the history status (ADR-0013 decision 3). An update that changes nothing writes no batch, but its bookmark is still saved. Any failure saves nothing, the bookmark included.
     ///
-    /// `provider_item` is the provider's identifier of the connection the update was fetched for, and `from` the bookmark the fetch began from. When the connection stored under `connection` is no longer that one, or its bookmark is no longer `from`, such as after a restore replaced the database while the update was fetched, nothing is saved, so no change is applied to another connection and no change between the two bookmarks is skipped; the next poll fetches again from the stored one.
+    /// `provider_item` is the provider's identifier of the connection the update was fetched for, and `from` the bookmark the fetch began from. When the connection stored under `connection` is no longer that one, or its bookmark is no longer `from`, such as after a restore replaced the database while the update was fetched, nothing is saved, so no change is applied to another connection and no change between the two bookmarks is skipped; the next poll fetches again from the stored one. When the connection was removed while the update was fetched, nothing is saved and the answer is [`StorageError::ConnectionRemoved`].
     pub(crate) fn apply_changes(
         &self,
         connection: ConnectionId,
@@ -229,21 +229,14 @@ impl Database {
                 if exists.is_none() {
                     return Err(StorageError::ConnectionNotFound);
                 }
-                journal.remove_connection(connection)?;
-                // A waiting repair of the connection ends with it, so it blocks no later sign-in.
-                journal.tx.execute(
-                    "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1
-                     WHERE kind = 'repair' AND state = 'waiting' AND provider_connection_id = ?2",
-                    params![journal.now, connection.0],
-                )?;
-                Ok(())
+                journal.remove_connection(connection)
             });
             let _ = reply.send(written.map(|(batch, ())| batch.is_some()));
         }));
         receiver
     }
 
-    /// Marks a connection the provider no longer knows as removed and closes its accounts, in one batch with the engine as actor. Its links stay live (ADR-0013 decision 13). A connection already removed changes nothing.
+    /// Marks a connection the provider no longer knows as removed and closes its accounts, in one batch with the engine as actor. Its links stay live (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. A connection already removed changes nothing.
     pub(crate) fn remove_gone_connection(
         &self,
         connection: ConnectionId,
@@ -265,7 +258,7 @@ impl Database {
     }
 }
 
-/// Saves the bookmark, the history status and the time of this successful update, and clears the connection's error and its need of repair (ADR-0023 decision 2), only while the connection stored under `connection` is still the provider's `provider_item` and its bookmark is still `from`. Once the history is complete it stays complete.
+/// Saves the bookmark, the history status and the time of this successful update, and clears the connection's error and its need of repair (ADR-0023 decision 2), only while the connection stored under `connection` is still the provider's `provider_item`, its bookmark is still `from`, and it is not removed. A connection removed while its update was fetched is refused with [`StorageError::ConnectionRemoved`]. Once the history is complete it stays complete.
 fn keep(
     tx: &Transaction<'_>,
     connection: ConnectionId,
@@ -277,7 +270,7 @@ fn keep(
     let changed = tx.execute(
         "UPDATE provider_connections
          SET cursor = ?1, history_complete = max(history_complete, ?2), last_ok_at = ?3, last_error = NULL, repair_needed_at = NULL
-         WHERE id = ?4 AND provider_item = ?5 AND cursor = ?6",
+         WHERE id = ?4 AND provider_item = ?5 AND cursor = ?6 AND removed_at IS NULL",
         params![
             changes.cursor,
             changes.history == History::Complete,
@@ -288,7 +281,17 @@ fn keep(
         ],
     )?;
     if changed == 1 {
-        Ok(())
+        return Ok(());
+    }
+    let removed = tx
+        .query_row(
+            "SELECT 1 FROM provider_connections WHERE id = ?1 AND removed_at IS NOT NULL",
+            [connection.0],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if removed.is_some() {
+        Err(StorageError::ConnectionRemoved)
     } else {
         Err(StorageError::Internal(
             "the connection or its bookmark changed while its update was fetched".into(),
@@ -666,7 +669,7 @@ impl Journal<'_> {
         Ok(true)
     }
 
-    /// Marks the connection removed and closes its open accounts, each with its journal entry. A connection already removed changes nothing.
+    /// Marks the connection removed and closes its open accounts, each with its journal entry, and cancels a waiting repair sign-in of it. A connection already removed changes nothing.
     fn remove_connection(&mut self, connection: ConnectionId) -> Result<(), StorageError> {
         let removed_at: Option<i64> = self.tx.query_row(
             "SELECT removed_at FROM provider_connections WHERE id = ?1",
@@ -685,6 +688,12 @@ impl Journal<'_> {
             Some("removed_at"),
             None,
             Some(&json!(self.now)),
+        )?;
+        // A waiting repair of the connection ends with it, as bookkeeping, so it blocks no later sign-in.
+        self.tx.execute(
+            "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1
+             WHERE kind = 'repair' AND state = 'waiting' AND provider_connection_id = ?2",
+            params![self.now, connection.0],
         )?;
         let accounts = {
             let mut statement = self.tx.prepare(

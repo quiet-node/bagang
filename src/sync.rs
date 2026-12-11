@@ -86,17 +86,19 @@ pub(crate) async fn sync(
     let outcome = match client.fetch_changes(&access_token, &cursor).await {
         Ok(changes) => {
             let (skipped, history) = (changes.skipped, changes.history);
-            match stored(
-                database
-                    .apply_changes(id, provider_item, cursor, changes, now)
-                    .await,
-            ) {
-                Ok(applied) => Outcome::Synced {
-                    applied,
-                    skipped,
-                    history,
+            let applied = database
+                .apply_changes(id, provider_item, cursor, changes, now)
+                .await;
+            match applied {
+                Ok(Err(StorageError::ConnectionRemoved)) => Outcome::RemovedMeanwhile,
+                reply => match stored(reply) {
+                    Ok(applied) => Outcome::Synced {
+                        applied,
+                        skipped,
+                        history,
+                    },
+                    Err(reason) => failed(database, id, reason).await,
                 },
-                Err(reason) => failed(database, id, reason).await,
             }
         }
         Err(PlaidError::ConnectionGone) => {
