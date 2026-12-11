@@ -48,7 +48,7 @@ impl Journal<'_> {
     }
 
     /// The transaction `transaction` is marked as a duplicate of, if any, and whether it is pending.
-    fn marking(
+    pub(super) fn marking(
         &self,
         transaction: TransactionId,
     ) -> Result<(Option<TransactionId>, bool), StorageError> {
@@ -65,7 +65,7 @@ impl Journal<'_> {
     }
 
     /// Whether `transaction` is in the counted set, read from the one counted predicate (ADR-0023 decision 29).
-    fn counted(&self, transaction: TransactionId) -> Result<bool, StorageError> {
+    pub(super) fn counted(&self, transaction: TransactionId) -> Result<bool, StorageError> {
         let (exists, counted): (bool, bool) = self.tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM transactions WHERE id = ?1),
                     EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",

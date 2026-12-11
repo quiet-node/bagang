@@ -46,7 +46,7 @@ pub(crate) enum CategoryChange {
 }
 
 /// The field of a category's journal entry that records its merge into another, the batch that the undo of a merge names (ADR-0003 decision 5).
-const MERGED: &str = "merged_into_category_id";
+pub(super) const MERGED: &str = "merged_into_category_id";
 
 /// A change as stored: its name, the category it names, the category a merge keeps, its name, and its kind.
 type Columns<'c> = (
