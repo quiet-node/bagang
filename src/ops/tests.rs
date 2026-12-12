@@ -159,6 +159,11 @@ fn every_error() -> Vec<OpError> {
         OpError::UndoWouldCountTwice {
             batch: BatchId(2),
             transactions: vec![TransactionId(1), TransactionId(2)],
+            cause: crate::storage::CountedTwice::KeptCopies,
+        },
+        OpError::UndoWouldCountTwice {
+            batch: BatchId(2),
+            transactions: vec![TransactionId(1), TransactionId(2)],
             cause: crate::storage::CountedTwice::Kept,
         },
         OpError::DuplicateOfItself {
@@ -288,6 +293,7 @@ fn codes_are_stable() {
                 error,
                 OpError::UndoWouldCountTwice {
                     cause: crate::storage::CountedTwice::Reported
+                        | crate::storage::CountedTwice::KeptCopies
                         | crate::storage::CountedTwice::Kept,
                     ..
                 }

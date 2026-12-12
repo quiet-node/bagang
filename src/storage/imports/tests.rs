@@ -5144,14 +5144,167 @@ fn undoing_a_mark_across_amounts_after_a_correction_onto_the_file_s_other_purcha
     assert!(
         matches!(
             &refused,
-            StorageError::UndoWouldCountTwice { transactions, .. }
-                if *transactions == [TransactionId(1), TransactionId(3)]
+            StorageError::UndoWouldCountTwice {
+                transactions,
+                cause: crate::storage::CountedTwice::KeptCopies,
+                ..
+            } if *transactions == [TransactionId(1), TransactionId(3)]
         ),
         "counting T2 again would count T1 and T3 at 450, which each source reports once: {refused:?}"
     );
     assert!(setup.snapshot() == before, "the refusal changes nothing");
     assert_eq!(setup.counted(), (2, 900));
+    assert_kept_copies_hint(refused);
 }
+
+/// What the hint and the Skill line say of a refused undo of a mark whose copies named are of the purchase the mark kept, the marked transaction not among them: mark one copy named, never the kept transaction, as a duplicate of the kept transaction, undo again, and repeat only while the undo is refused. They never say the mark stays, that nothing is left to do, or to exclude an import.
+fn assert_kept_copies_hint(refused: StorageError) {
+    const SKILL_STEP: &str = "marks one copy named, never the kept transaction, as a duplicate of the kept transaction, then undoes again, and repeats only while the undo is refused";
+    let hint = crate::ops::OpError::from(refused).hint();
+    assert!(hint.contains(KEPT_STEP), "{hint}");
+    assert!(
+        hint.contains("the kept transaction is among them and the marked transaction is not"),
+        "{hint}"
+    );
+    for text in [hint, skill_line()] {
+        assert!(!text.contains("nothing is left"), "{text}");
+        assert!(!text.contains("exclude an import"), "{text}");
+    }
+    assert!(!hint.contains("the mark stays"), "{hint}");
+    assert!(!hint.contains("exclude"), "{hint}");
+    let skill = skill_line();
+    let sentence = skill
+        .split(". ")
+        .find(|sentence| sentence.contains(SKILL_STEP))
+        .unwrap_or_else(|| panic!("{skill}"));
+    assert!(
+        sentence.contains("the kept transaction among them and the marked transaction not"),
+        "{sentence}"
+    );
+    assert!(!sentence.contains("the mark stays"), "{sentence}");
+    assert!(!sentence.contains("exclude"), "{sentence}");
+}
+
+#[test]
+fn following_the_hint_of_a_refused_undo_of_a_mark_across_amounts_after_a_correction_counts_each_purchase_the_file_reports_once()
+ {
+    for (rows, marks, expected) in [
+        (
+            vec![470, 450],
+            vec![(3, 1)],
+            vec![(450, true), (470, true), (450, false)],
+        ),
+        (
+            vec![470, 450, 450],
+            vec![(3, 1)],
+            vec![(450, true), (470, true), (450, false), (450, true)],
+        ),
+    ] {
+        let setup = setup();
+        let bank = setup.bank();
+        setup.sync(
+            &bank,
+            vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+        );
+        setup
+            .import(
+                bank.account,
+                Format::Csv,
+                rows.iter()
+                    .map(|&amount| row(None, amount, "2026-12-01", "BUS"))
+                    .collect(),
+            )
+            .unwrap();
+        let marked = setup.mark(TransactionId(2), TransactionId(1));
+        correct_p1(&setup, &bank, &[]);
+
+        let made = follow_the_mark_undo_hint(&setup, marked, TransactionId(2), TransactionId(1));
+
+        assert_eq!(made, marks, "one mark, as many as needed and no more");
+        assert_eq!(
+            amounts(&setup),
+            expected,
+            "the file's 470 counts on T2, and each purchase at 450 once: {rows:?}"
+        );
+    }
+}
+
+/// Follows the hint of each refused undo of `marked`, the mark of `transaction` as a duplicate of `kept`, literally, as a careful agent would, picking only what the hint and the transactions named allow. While the hint says the mark stays, it marks each transaction named other than `transaction` and `kept`, each a copy of the marked row and so of the purchase the mark kept, as a duplicate of `kept`, and stops. Otherwise it checks that `kept` is named, `transaction` is not, and every copy named holds the amount and posted date of `kept`, marks one copy named other than `kept` as a duplicate of `kept`, undoes again, and repeats only while the undo is refused. Returns each mark made, as (marked, kept), in order.
+fn follow_the_mark_undo_hint(
+    setup: &Setup,
+    marked: crate::storage::BatchId,
+    transaction: TransactionId,
+    kept: TransactionId,
+) -> Vec<(i64, i64)> {
+    let mut marks = Vec::new();
+    loop {
+        let refused = match setup.undo_mark(marked) {
+            Ok(_) => return marks,
+            Err(refused) => refused,
+        };
+        let StorageError::UndoWouldCountTwice {
+            transactions: names,
+            ..
+        } = &refused
+        else {
+            panic!("{refused:?}");
+        };
+        let names = names.clone();
+        let copies: Vec<i64> = names
+            .iter()
+            .filter(|&&named| named != kept && named != transaction)
+            .map(|named| named.0)
+            .collect();
+        let hint = crate::ops::OpError::from(refused).hint();
+        if hint.contains("so the mark stays") {
+            for copy in copies {
+                mark(setup, copy, kept.0);
+                marks.push((copy, kept.0));
+            }
+            return marks;
+        }
+        assert!(hint.contains(KEPT_STEP), "{hint}");
+        assert!(names.contains(&kept), "{names:?}");
+        assert!(!names.contains(&transaction), "{names:?}");
+        let stored = transactions(path(setup));
+        let held = stored.iter().find(|stored| stored.id == kept).unwrap();
+        assert!(
+            stored
+                .iter()
+                .filter(|stored| names.contains(&stored.id))
+                .all(|copy| (copy.account, copy.amount, &copy.posted_date)
+                    == (held.account, held.amount, &held.posted_date)),
+            "{names:?}"
+        );
+        let copy = copies[0];
+        mark(setup, copy, kept.0);
+        marks.push((copy, kept.0));
+        assert!(
+            marks.len() <= 4,
+            "the undo is still refused after {marks:?}"
+        );
+    }
+}
+
+#[test]
+fn following_the_hint_of_a_refused_undo_of_a_mark_whose_marked_row_s_file_was_imported_again_counts_the_row_once()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let (marked, _) = a_mark_then_the_marked_row_s_file_imported_again(&setup, &bank);
+
+    let made = follow_the_mark_undo_hint(&setup, marked, TransactionId(2), TransactionId(1));
+
+    assert_eq!(
+        made,
+        [(3, 1)],
+        "T3 is one more copy of the purchase T1 holds"
+    );
+    assert_eq!(setup.counted(), (1, 400), "the purchase counts once, on T1");
+}
+
+/// The hint's step when the copies named are of the purchase the mark kept and not of the marked transaction's (ADR-0006 decision 9).
+const KEPT_STEP: &str = "mark one copy named, never the kept transaction, as a duplicate of the kept transaction, then undo again, and repeat only while the undo is refused";
 
 #[test]
 fn a_correction_of_the_provider_s_copy_marked_onto_a_file_row_joins_that_row_and_the_undo_of_the_mark_is_accepted()

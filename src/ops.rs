@@ -747,6 +747,12 @@ impl OpError {
                 "nothing changed; besides the marked transaction, the transactions named already count the marked transaction's row as often as any live source reports it, so the mark stays; when a transaction named is also a copy of the purchase the mark kept, mark it as a duplicate of the kept transaction too"
             }
             Self::UndoWouldCountTwice {
+                cause: CountedTwice::KeptCopies,
+                ..
+            } => {
+                "nothing changed; the transactions named are counted copies of the purchase the kept transaction holds, of its amount and posted date, more than any live source reports once the mark no longer joins the marked transaction's source to it; the kept transaction is among them and the marked transaction is not: mark one copy named, never the kept transaction, as a duplicate of the kept transaction, then undo again, and repeat only while the undo is refused"
+            }
+            Self::UndoWouldCountTwice {
                 cause: CountedTwice::Kept,
                 ..
             } => {

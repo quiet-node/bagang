@@ -207,7 +207,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `transaction`, counted again, leaves its purchase, or the purchase of `of`, which its source no longer reaches through the mark, counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The refusal names the counted copies. Two purchases one source reports stay two, even while the other is marked as a duplicate of a copy.
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `transaction`, counted again, leaves its purchase, or the purchase of `of`, which its source no longer reaches through the mark, counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The refusal names the counted copies, with the cause [`CountedTwice::Reported`] when `transaction` is among them, and [`CountedTwice::KeptCopies`] when only the purchase of `of` is counted too often, as when a mark across amounts kept a transaction a provider's correction then gave the amount of another copy the marked transaction's source reports. Two purchases one source reports stay two, even while the other is marked as a duplicate of a copy.
     fn counted_as_reported(
         &self,
         target: BatchId,
@@ -227,10 +227,15 @@ impl Journal<'_> {
         if copies.is_empty() {
             Ok(())
         } else {
+            let cause = if copies.contains(&transaction) {
+                CountedTwice::Reported
+            } else {
+                CountedTwice::KeptCopies
+            };
             Err(StorageError::UndoWouldCountTwice {
                 batch: target,
                 transactions: copies,
-                cause: CountedTwice::Reported,
+                cause,
             })
         }
     }
