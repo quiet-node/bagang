@@ -5475,6 +5475,103 @@ enum TwoRowsStep {
     UndoMark,
 }
 
+/// The provider's `p-1` at 400 (T1), a file's one purchase at 450 (T2) marked as a duplicate of T1, a second file's row at 450 imported after the mark (T3), and the provider's removal of `p-1` and its return at 450, which joins T3. Returns the first file and the mark's batch.
+fn a_file_s_one_purchase_marked_onto_a_provider_copy_that_comes_back_on_another_file_s_copy(
+    setup: &Setup,
+    bank: &Bank,
+) -> (ImportId, crate::storage::BatchId) {
+    setup.sync(bank, vec![provider("p-1", 400, "2026-12-01", "BUS", false)]);
+    let file = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap()
+        .import;
+    let mark = setup.mark(TransactionId(2), TransactionId(1));
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup.provider_update(bank, vec![], &["p-1"]);
+    setup.sync(bank, vec![provider("p-1", 450, "2026-12-01", "BUS", false)]);
+    assert_eq!(
+        provider_links(path(setup)),
+        [(1, "p-1".to_owned(), false), (3, "p-1".to_owned(), true)],
+        "p-1 comes back on T3, the second file's row"
+    );
+    assert_eq!(setup.counted(), (1, 450));
+    (file, mark)
+}
+
+#[test]
+fn the_undo_of_a_mark_whose_kept_copy_came_back_on_another_file_s_copy_of_the_same_purchase_stays_refused()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let (_, mark) =
+        a_file_s_one_purchase_marked_onto_a_provider_copy_that_comes_back_on_another_file_s_copy(
+            &setup, &bank,
+        );
+    let before = setup.snapshot();
+
+    let refused = setup.undo_mark(mark).unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice {
+                transactions,
+                cause: crate::storage::CountedTwice::Kept,
+                ..
+            } if *transactions == [TransactionId(2), TransactionId(3)]
+        ),
+        "each file reports one purchase at 450, which T3 counts: {refused:?}"
+    );
+    assert!(setup.snapshot() == before, "the refusal changes nothing");
+    assert_eq!(setup.counted(), (1, 450));
+}
+
+#[test]
+fn the_undo_of_a_mark_whose_kept_copy_came_back_on_another_file_s_copy_while_the_marked_row_s_file_is_excluded_leaves_the_inclusion_to_the_count()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let (file, mark) =
+        a_file_s_one_purchase_marked_onto_a_provider_copy_that_comes_back_on_another_file_s_copy(
+            &setup, &bank,
+        );
+    let (Some(exclusion), true) = setup.exclude(file).unwrap() else {
+        panic!("the import was not excluded");
+    };
+
+    assert_eq!(
+        setup.undo_mark(mark).unwrap(),
+        1,
+        "T2 has no live link, so counting it again counts nothing yet"
+    );
+    assert_eq!(setup.counted(), (1, 450));
+    let before = setup.snapshot();
+    let refused = setup.undo_exclusion(exclusion).unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice {
+                transactions,
+                cause: crate::storage::CountedTwice::Copies,
+                ..
+            } if *transactions == [TransactionId(2), TransactionId(3)]
+        ),
+        "including the file again would count T2 beside T3, where each source reports one: {refused:?}"
+    );
+    assert!(setup.snapshot() == before, "the refusal changes nothing");
+    assert_eq!(setup.counted(), (1, 450));
+}
+
 /// What the provider does in a run's provider step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProviderStep {
