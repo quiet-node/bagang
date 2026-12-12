@@ -38,6 +38,9 @@ enum Flag {
     },
 }
 
+/// A purchase as its copies share it: the account, the amount in cents, and the posted date, as stored.
+pub(super) type Purchase = (i64, i64, String);
+
 /// One change to a category that the batch applying an approved request made.
 enum Applied {
     /// The category was renamed from `old` to `new`.
@@ -168,33 +171,23 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate, when `transaction`, counted again, leaves its purchase counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them (ADR-0006 decisions 9 and 13): a copy is a counted transaction of the same account, amount and posted date. A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The refusal names the counted copies. Two purchases one source reports stay two.
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate, when `transaction`, counted again, leaves its purchase counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The refusal names the counted copies. Two purchases one source reports stay two, even while the other is marked as a duplicate of a copy.
     fn counted_as_reported(
         &self,
         target: BatchId,
         transaction: TransactionId,
     ) -> Result<(), StorageError> {
-        let copies: Vec<TransactionId> = {
-            let mut statement = self.tx.prepare(
-                "WITH copies AS (
-                     SELECT copies.id FROM counted_transactions AS copies
-                     JOIN transactions AS marked ON marked.id = ?1
-                         AND copies.account_id = marked.account_id AND copies.amount = marked.amount
-                         AND copies.posted_date = marked.posted_date
-                 ),
-                 reported AS (
-                     SELECT count(*) AS copies FROM live_transaction_links
-                     WHERE transaction_id IN (SELECT id FROM copies)
-                     GROUP BY provider_connection_id, file_import_id
-                 )
-                 SELECT id FROM copies
-                 WHERE EXISTS (SELECT 1 FROM copies WHERE id = ?1)
-                     AND (SELECT count(*) FROM copies) > (SELECT max(copies) FROM reported)
-                 ORDER BY id",
-            )?;
-            let rows =
-                statement.query_map(params![transaction.0], |row| row.get(0).map(TransactionId))?;
-            rows.collect::<Result<_, _>>()?
+        let purchase: Option<Purchase> = self
+            .tx
+            .query_row(
+                "SELECT account_id, amount, posted_date FROM counted_transactions WHERE id = ?1",
+                params![transaction.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let copies = match purchase {
+            Some(purchase) => self.counted_beyond_reported(&purchase)?,
+            None => Vec::new(),
         };
         if copies.is_empty() {
             Ok(())
@@ -205,6 +198,37 @@ impl Journal<'_> {
                 cause: CountedTwice::Reported,
             })
         }
+    }
+
+    /// The counted copies of `purchase`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13); none otherwise. A source reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group.
+    pub(super) fn counted_beyond_reported(
+        &self,
+        purchase: &Purchase,
+    ) -> Result<Vec<TransactionId>, StorageError> {
+        let (account, amount, posted) = purchase;
+        let mut statement = self.tx.prepare(
+            "WITH copies AS (
+                 SELECT id FROM counted_transactions
+                 WHERE account_id = ?1 AND amount = ?2 AND posted_date = ?3
+             ),
+             reached AS (
+                 SELECT DISTINCT links.provider_connection_id, links.file_import_id, copies.id
+                 FROM live_transaction_links AS links
+                 JOIN transactions AS reporting ON reporting.id = links.transaction_id
+                 JOIN copies ON copies.id = coalesce(reporting.duplicate_of_id, reporting.id)
+             ),
+             reported AS (
+                 SELECT count(*) AS copies FROM reached
+                 GROUP BY provider_connection_id, file_import_id
+             )
+             SELECT id FROM copies
+             WHERE (SELECT count(*) FROM copies) > (SELECT max(copies) FROM reported)
+             ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![account, amount, posted], |row| {
+            row.get(0).map(TransactionId)
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// The transaction that holds the purchase `kept` held: the one it is marked as a duplicate of, or, when it is not counted, the one that holds the newest link of an identifier whose provider link to `kept` ended after `target`, as a link move leaves it (ADR-0006 decision 11), whether or not that newest link has ended since. A move made before `target`, the mark, is not followed: the mark was made with it in place. None when `kept` holds it still.
