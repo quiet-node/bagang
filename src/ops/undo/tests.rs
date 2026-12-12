@@ -2857,15 +2857,23 @@ async fn run_sequence(subject: Subject, steps: &[Step]) -> Vec<Step> {
 }
 
 #[tokio::test]
-async fn every_sequence_of_corrections_undos_and_undos_of_undos_up_to_five_steps_undoes_back_to_the_start()
+async fn every_four_steps_of_corrections_undos_and_undos_of_undos_after_each_start_leave_what_stands_and_undo_back_to_the_start()
  {
-    for subject in [Subject::Rule, Subject::Transaction] {
-        let mut pending = vec![vec![Step::Correct]];
+    // From the first correction, and from a second correction whose undo was undone in turn, so that four more steps reach a correction back to the first one's category that stands again too.
+    let starts = [
+        vec![Step::Correct],
+        vec![Step::Correct, Step::Correct, Step::Undo(1), Step::Undo(2)],
+    ];
+    for (subject, start) in [Subject::Rule, Subject::Transaction]
+        .into_iter()
+        .flat_map(|subject| starts.iter().map(move |start| (subject, start)))
+    {
+        let mut pending = vec![start.clone()];
         let mut runs = 0;
         while let Some(steps) = pending.pop() {
             let next = run_sequence(subject, &steps).await;
             runs += 1;
-            if steps.len() < 5 {
+            if steps.len() < start.len() + 4 {
                 pending.extend(next.into_iter().map(|step| {
                     let mut longer = steps.clone();
                     longer.push(step);
@@ -2873,6 +2881,6 @@ async fn every_sequence_of_corrections_undos_and_undos_of_undos_up_to_five_steps
                 }));
             }
         }
-        assert!(runs > 50, "{subject:?}: {runs}");
+        assert!(runs > 50, "{subject:?} {start:?}: {runs}");
     }
 }
