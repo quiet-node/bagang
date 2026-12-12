@@ -419,16 +419,8 @@ struct OtherCopy {
 enum Refresh {
     /// Its facts were applied; true when its amount or posted date changed, so it is matched again.
     Applied(bool),
-    /// Its amount or posted date changes and another source also links it, so the change is decided after the removals (ADR-0006 decision 14).
-    Shared,
-}
-
-/// What the provider's correction of a transaction another source also links did (ADR-0006 decision 14).
-enum Corrected {
-    /// It rewrote the transaction's facts.
-    Rewritten,
-    /// It moved the connection's link to a copy of the corrected purchase that another source reports.
-    Moved,
+    /// Its amount or posted date changes and another source also links the transaction, which is never rewritten: the connection's link leaves it with the removals, and the corrected purchase arrives as a new report (ADR-0006 decision 14).
+    Shared(TransactionId),
 }
 
 /// A stored state name, checked.
@@ -450,9 +442,9 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies one update in three passes (ADR-0006 decision 6). First the bank facts of each added or modified transaction the connection still links, so a link a removal moves is decided on the facts as they are after the update, and a link that moves onto a transaction another live source reports never rewrites it. A change of the amount or posted date of a transaction another source also links waits for the third pass, and no removal moves the connection's link off that transaction (ADR-0006 decision 14). Then the removals, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates. Then the matches: each transaction sent that the connection does not link live is matched or stored, each one whose amount or posted date the first pass changed is matched again as a newly reported one would be, and each correction the first pass left is decided. A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
+    /// Applies one update in three passes (ADR-0006 decision 6). First the bank facts of each added or modified transaction the connection still links, so a link a removal moves is decided on the facts as they are after the update, and a link that moves onto a transaction another live source reports never rewrites it. A change of the amount or posted date of a transaction another source also links never rewrites it (ADR-0006 decision 14): the connection's link leaves it with the removals, and no other removal moves the connection's link off it. Then the removals, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates. Then the matches: each transaction sent that the connection does not link live is matched or stored, each one whose amount or posted date the first pass changed is matched again as a newly reported one would be, and each corrected purchase whose link left a transaction another source links is matched or stored as a new report. A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
     ///
-    /// Last, each transaction a removal, a match again, or a correction moved a link to that has no category takes the category of the copy the link left, when that copy is no longer counted, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
+    /// Last, each transaction a removal, a match again, or a correction of a transaction another source links moved a link to that has no category takes the category of the copy the link left, when that copy is no longer counted, in the order the links moved (ADR-0006 decisions 11 and 14). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(
         &mut self,
         connection: ConnectionId,
@@ -488,8 +480,8 @@ impl Journal<'_> {
             let reported = Facts::reported(account, transaction);
             let rematch = held.facts.amount != reported.amount
                 || held.facts.posted_date != reported.posted_date;
-            let refresh = if rematch && self.has_other_link(&held)? {
-                Refresh::Shared
+            let refresh = if rematch && self.has_other_source(connection, held.transaction)? {
+                Refresh::Shared(held.transaction)
             } else {
                 if self.update(&held, &reported)? {
                     applied.updated += 1;
@@ -498,14 +490,19 @@ impl Journal<'_> {
             };
             refreshed.insert(transaction.transaction_id.as_str(), refresh);
         }
-        // The identifiers whose link no removal moves, because the update corrects a transaction another source also links.
-        let shared: Vec<&str> = refreshed
+        // The identifiers whose link leaves a transaction another source also links, in the order sent: no other removal moves their link.
+        let shared: Vec<&str> = sent
             .iter()
-            .filter(|(_, refresh)| matches!(refresh, Refresh::Shared))
-            .map(|(identifier, _)| *identifier)
+            .map(|transaction| transaction.transaction_id.as_str())
+            .filter(|identifier| matches!(refreshed.get(identifier), Some(Refresh::Shared(_))))
             .collect();
-        for removed in &changes.removed {
-            if self.end_link(connection, &removed.transaction_id, &shared, &mut moved)? {
+        let ended = changes
+            .removed
+            .iter()
+            .map(|removed| removed.transaction_id.as_str())
+            .chain(shared.iter().copied());
+        for identifier in ended {
+            if self.end_link(connection, identifier, &shared, &mut moved)? {
                 applied.removed += 1;
             }
         }
@@ -524,18 +521,16 @@ impl Journal<'_> {
                     rematch,
                     &mut moved,
                 )?
-            } else if let Some(Refresh::Shared) = refresh {
-                let (id, corrected) = self.correct_shared(
-                    connection,
-                    &transaction.transaction_id,
-                    &reported,
-                    &shared,
-                    &mut moved,
-                )?;
-                match corrected {
-                    Corrected::Rewritten => applied.updated += 1,
-                    Corrected::Moved => applied.linked += 1,
-                }
+            } else if let Some(Refresh::Shared(left)) = refresh {
+                let id = if let Some(matched) = self.matching(connection, &reported)? {
+                    applied.linked += 1;
+                    self.link(connection, matched, &transaction.transaction_id)?;
+                    matched
+                } else {
+                    applied.added += 1;
+                    self.add(connection, &transaction.transaction_id, &reported)?
+                };
+                moved.push((left, id));
                 id
             } else {
                 let held = self.held(connection, &transaction.transaction_id)?;
@@ -809,53 +804,18 @@ impl Journal<'_> {
         Ok(matched)
     }
 
-    /// Whether a link other than `held`'s, a live one or one of an excluded import, joins its transaction: another source reports it.
-    fn has_other_link(&self, held: &Held) -> Result<bool, StorageError> {
+    /// Whether a source other than this connection links `transaction`, whatever the state of its link: a file import, excluded or not, or another provider connection, whether or not it removed the transaction (ADR-0006 decision 14).
+    fn has_other_source(
+        &self,
+        connection: ConnectionId,
+        transaction: TransactionId,
+    ) -> Result<bool, StorageError> {
         Ok(self.tx.query_row(
             "SELECT EXISTS (
-                 SELECT 1 FROM transaction_links WHERE transaction_id = ?1 AND id <> ?2 AND removed_at IS NULL
+                 SELECT 1 FROM transaction_links
+                 WHERE transaction_id = ?1 AND (provider_connection_id IS NULL OR provider_connection_id <> ?2)
              )",
-            params![held.transaction.0, held.link.0],
-            |row| row.get(0),
-        )?)
-    }
-
-    /// Decides, once the update's removals are applied, the provider's correction of the amount or posted date of the transaction the connection reports under `identifier`, which another source also links (ADR-0006 decision 14). When the transaction `MATCH` takes for the corrected facts is counted, another source reports the corrected purchase as a copy of its own: the connection's link moves to that copy, the transaction keeps the facts its other sources report, and the connection's other copy of the old purchase that fewer other live sources report moves onto it, as a removal moves it (decision 11), except a copy under an identifier in `shared`; each move is added to `moved` as (copy, transaction kept) for its category to carry. Otherwise the correction rewrites the transaction, which keeps every other link. Returns the transaction the connection now reports under `identifier`, and what the correction did.
-    fn correct_shared(
-        &mut self,
-        connection: ConnectionId,
-        identifier: &str,
-        reported: &Facts,
-        shared: &[&str],
-        moved: &mut Vec<(TransactionId, TransactionId)>,
-    ) -> Result<(TransactionId, Corrected), StorageError> {
-        let held = self
-            .held(connection, identifier)?
-            .filter(|held| held.removed_at.is_none())
-            .ok_or_else(|| StorageError::Internal("a corrected link is no longer live".into()))?;
-        let copy = match self.matching(connection, reported)? {
-            Some(copy) if self.is_counted(copy)? => copy,
-            _ => {
-                self.update(&held, reported)?;
-                return Ok((held.transaction, Corrected::Rewritten));
-            }
-        };
-        self.end(held.link)?;
-        self.link(connection, copy, identifier)?;
-        moved.push((held.transaction, copy));
-        if let Some(other) = self.fewer_reported_copy(connection, held.transaction, shared)? {
-            self.end(other.link)?;
-            self.link(connection, held.transaction, &other.identifier)?;
-            moved.push((other.transaction, held.transaction));
-        }
-        Ok((copy, Corrected::Moved))
-    }
-
-    /// Whether `transaction` is in the counted set (ADR-0023 decision 29).
-    fn is_counted(&self, transaction: TransactionId) -> Result<bool, StorageError> {
-        Ok(self.tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
-            params![transaction.0],
+            params![transaction.0, connection.0],
             |row| row.get(0),
         )?)
     }

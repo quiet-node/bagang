@@ -3191,7 +3191,7 @@ enum Step {
     Replace(usize, usize),
     /// A file import of rows of (amount, day).
     Import(Vec<(i64, u8)>),
-    /// A file import of the rows one earlier import was made of, as the file still reports them after any correction by the provider.
+    /// A file import of the rows one earlier import was made of, which a correction by the provider never changes.
     Reimport(usize),
     /// The exclusion of one import.
     Exclude(usize),
@@ -3757,7 +3757,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 imports.push(import_rows(&setup, bank.account, rows)?);
             }
             Step::Reimport(chosen) => {
-                // A file that still reports what a correction since changed is a new source like any other: a row no transaction held matches is a missed match, and is added.
+                // A file imported again is a new source like any other: each row links to a copy held at its facts or else is added, so a file that still reports what the provider since corrected links to the earlier file's copy.
                 if !imports.is_empty() {
                     let rows = imports[chosen % imports.len()].3.clone();
                     imports.push(import_rows(&setup, bank.account, rows)?);
