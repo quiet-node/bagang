@@ -734,7 +734,7 @@ impl OpError {
                 "nothing more to undo: the batch is reversed already, and sending the undo again changes nothing"
             }
             Self::UndoWouldCountTwice { .. } => {
-                "nothing changed; for an excluded import, exclude the other import that reports one of the transactions named; for a duplicate mark, undo the later mark of the transaction it kept first; then undo again; a mark whose kept transaction's bank link moved to the other transaction named stays until the kept transaction is counted again"
+                "nothing changed; for an excluded import, exclude the other import that reports one of the transactions named, then undo again; for a duplicate mark, the second transaction named holds the purchase the mark kept now, reached through later duplicate marks and, while the kept transaction is not counted, bank link moves made after the mark: undo each later mark on that path, newest first, then undo again; a bank link move cannot be undone, so while one is on the path the undo stays refused as long as the transaction the mark kept is not counted, and importing the marked transaction's file again counts its row as a new copy"
             }
             Self::DuplicateOfItself { .. } => {
                 "name the copy to mark and, with --of, the other transaction to keep"

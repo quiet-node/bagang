@@ -84,7 +84,7 @@ impl Flag {
 }
 
 impl Journal<'_> {
-    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction. An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
+    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction since. An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
     pub(crate) fn owner_undo(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let found: Option<(String, String, Option<i64>)> = self
             .tx
@@ -142,7 +142,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a moved link refuses the undo until the kept transaction is counted again.
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction since: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a link move cannot be undone, so it refuses the undo while the kept transaction is not counted.
     fn counted_once(
         &self,
         target: BatchId,
@@ -151,7 +151,7 @@ impl Journal<'_> {
     ) -> Result<(), StorageError> {
         let mut kept = of;
         let mut seen = BTreeSet::from([transaction, of]);
-        while let Some(next) = self.leads_to(kept)? {
+        while let Some(next) = self.leads_to(target, kept)? {
             if !seen.insert(next) {
                 break;
             }
@@ -166,8 +166,12 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// The transaction that holds the purchase `kept` held: the one it is marked as a duplicate of, or, when it is not counted, the one that holds the newest link of an identifier a provider connection linked `kept` under, as a link move leaves it (ADR-0006 decision 11), whether or not that link has ended since. None when `kept` holds it still.
-    fn leads_to(&self, kept: TransactionId) -> Result<Option<TransactionId>, StorageError> {
+    /// The transaction that holds the purchase `kept` held: the one it is marked as a duplicate of, or, when it is not counted, the one that holds the newest link of an identifier whose provider link to `kept` ended after `target`, as a link move leaves it (ADR-0006 decision 11), whether or not that newest link has ended since. A move made before `target`, the mark, is not followed: the mark was made with it in place. None when `kept` holds it still.
+    fn leads_to(
+        &self,
+        target: BatchId,
+        kept: TransactionId,
+    ) -> Result<Option<TransactionId>, StorageError> {
         if let (Some(marked), _) = self.marking(kept)? {
             return Ok(Some(marked));
         }
@@ -181,6 +185,11 @@ impl Journal<'_> {
                      AND newest.source_identifier = ended.source_identifier
                  WHERE ended.transaction_id = ?1 AND ended.provider_connection_id IS NOT NULL
                      AND ended.removed_at IS NOT NULL
+                     AND EXISTS (
+                         SELECT 1 FROM journal_entries
+                         WHERE journal_entries.transaction_link_id = ended.id
+                             AND journal_entries.field = 'removed_at' AND journal_entries.batch_id > ?2
+                     )
                      AND newest.transaction_id <> ?1
                      AND newest.id = (
                          SELECT max(later.id) FROM transaction_links AS later
@@ -190,7 +199,7 @@ impl Journal<'_> {
                      AND NOT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)
                  ORDER BY newest.id DESC
                  LIMIT 1",
-                params![kept.0],
+                params![kept.0, target.0],
                 |row| row.get(0).map(TransactionId),
             )
             .optional()?)
