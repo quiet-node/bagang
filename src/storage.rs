@@ -130,6 +130,13 @@ pub(crate) enum StorageError {
     /// The owner's undo of a rename would give `category` back a name another category took since (ADR-0009 decision 6).
     #[error("another category holds the name the undo would give back")]
     OldNameTaken(CategoryId),
+    /// A change of kind, its approval, or the owner's undo of an approved one would change the kind of `category` while `merged` is merged into it by the batch `batch`, so the transactions the merge moved would change kind with it (ADR-0009 decisions 5 and 7).
+    #[error("another category is merged into the category whose kind would change")]
+    CategoryHoldsMerge {
+        category: CategoryId,
+        merged: CategoryId,
+        batch: BatchId,
+    },
     /// No account has this identifier.
     #[error("no account has this identifier")]
     AccountNotFound,

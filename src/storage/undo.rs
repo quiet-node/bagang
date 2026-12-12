@@ -483,7 +483,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Gives `transaction` the category `old` when it still holds `new`, and otherwise leaves it and reports it. A transaction whose old category was set by a rule that holds another category since is left and reported too. The caller settles `old` first with [`Journal::standing`]. A category no longer offered, or a rule out of force, refuses the undo of `target`: a rule leaves force for good (ADR-0004 decision 5). Only the undo's own entry can still hold such a rule here, since a walk back to one gives back no category.
+    /// Gives `transaction` the category `old` when it still holds `new`, and otherwise leaves it and reports it. A transaction whose old category was set by a rule that holds another category since is left and reported too, and a transaction left is never refused for a category merged since: only the category the undo would give is checked (ADR-0003 decision 5). The caller settles `old` first with [`Journal::standing`]. A category no longer offered, or a rule out of force, refuses the undo of `target`: a rule leaves force for good (ADR-0004 decision 5). Only the undo's own entry can still hold such a rule here, since a walk back to one gives back no category.
     ///
     /// A transaction the category carried over to from `carried_from` gets the category the undo restores there, journaled as carried from it, so that undoing the batch or rule that set that category reaches it too (ADR-0003 decision 5, ADR-0023 decision 28).
     fn restore(
@@ -500,7 +500,6 @@ impl Journal<'_> {
             return Ok(());
         }
         if let Some((category, setter)) = old {
-            self.restorable(category)?;
             if let Setter::Rule(rule) = setter {
                 let (held, in_force) = self.rule_state(rule)?;
                 if !in_force {
@@ -514,6 +513,7 @@ impl Journal<'_> {
                     return Ok(());
                 }
             }
+            self.restorable(category)?;
         }
         self.put_category(transaction, new, old, carried_from)?;
         one_more(&mut undone.restored)
