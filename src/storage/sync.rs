@@ -900,22 +900,15 @@ impl Journal<'_> {
         for (copy, kept) in moved {
             self.carry_category(copy, kept)?;
         }
-        let purchases: Vec<TransactionId> = {
+        let reported: Vec<TransactionId> = {
             let mut statement = self.tx.prepare(
-                "SELECT min(transactions.id)
-                 FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
-                 WHERE transaction_links.file_import_id = ?1
-                 GROUP BY transactions.account_id, transactions.amount, transactions.posted_date",
+                "SELECT transaction_id FROM transaction_links WHERE file_import_id = ?1",
             )?;
             let rows =
                 statement.query_map(params![import.0], |row| row.get(0).map(TransactionId))?;
             rows.collect::<Result<_, _>>()?
         };
-        let mut twice = Vec::new();
-        for purchase in purchases {
-            twice.extend(self.counted_beyond_reported(purchase)?);
-        }
-        twice.sort_unstable();
+        let twice = self.counted_beyond_reported(&reported)?;
         if twice.is_empty() {
             Ok(())
         } else {

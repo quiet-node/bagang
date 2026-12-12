@@ -738,7 +738,7 @@ impl OpError {
                 cause: CountedTwice::Copies,
                 ..
             } => {
-                "nothing changed; the transactions named are counted copies of one purchase, more than any live source reports once the import is included again: exclude the other import that reports one of them, then undo again; when no other import reports one of them, mark one copy the import reports as a duplicate of a copy named that another live source reports, then undo again, and repeat only while the undo is refused"
+                "nothing changed; the transactions named are counted copies of one purchase, more than any live source reports once the import is included again: exclude the other import that reports one of them, then undo again; when no other import reports one of them, mark one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undo again, and repeat only while the undo is refused"
             }
             Self::UndoWouldCountTwice {
                 cause: CountedTwice::Reported,

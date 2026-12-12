@@ -38,6 +38,45 @@ enum Flag {
     },
 }
 
+/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13). A source reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group. Since `duplicate_of_id` has no index, the rows marked as a duplicate of a copy are found in one pass over the links; every other step reads an index, and the copies are found once.
+pub(super) const COUNTED_BEYOND_REPORTED: &str = "WITH purchases AS (
+         SELECT DISTINCT account_id, amount, posted_date FROM transactions
+         WHERE id IN (SELECT value FROM json_each(?1))
+     ),
+     copies AS MATERIALIZED (
+         SELECT copies.id, copies.account_id, copies.amount, copies.posted_date
+         FROM purchases JOIN counted_transactions AS copies
+             ON copies.account_id = purchases.account_id AND copies.amount = purchases.amount
+                 AND copies.posted_date = purchases.posted_date
+     ),
+     reached AS (
+         SELECT links.provider_connection_id AS connection_id, links.file_import_id AS import_id,
+             copies.id, copies.account_id, copies.amount, copies.posted_date
+         FROM copies JOIN live_transaction_links AS links ON links.transaction_id = copies.id
+         UNION
+         SELECT links.provider_connection_id, links.file_import_id,
+             copies.id, copies.account_id, copies.amount, copies.posted_date
+         FROM copies JOIN transactions AS marked ON marked.duplicate_of_id = copies.id
+         JOIN live_transaction_links AS links ON links.transaction_id = marked.id
+     ),
+     reported AS (
+         SELECT account_id, amount, posted_date, count(*) AS copies FROM reached
+         GROUP BY account_id, amount, posted_date, connection_id, import_id
+     ),
+     most AS (
+         SELECT account_id, amount, posted_date, max(copies) AS copies FROM reported
+         GROUP BY account_id, amount, posted_date
+     ),
+     counted AS (
+         SELECT account_id, amount, posted_date, count(*) AS copies FROM copies
+         GROUP BY account_id, amount, posted_date
+     )
+     SELECT copies.id FROM copies
+     JOIN counted USING (account_id, amount, posted_date)
+     JOIN most USING (account_id, amount, posted_date)
+     WHERE counted.copies > most.copies
+     ORDER BY copies.id";
+
 /// One change to a category that the batch applying an approved request made.
 enum Applied {
     /// The category was renamed from `old` to `new`.
@@ -180,7 +219,7 @@ impl Journal<'_> {
             |row| row.get(0),
         )?;
         let copies = if counted {
-            self.counted_beyond_reported(transaction)?
+            self.counted_beyond_reported(&[transaction])?
         } else {
             Vec::new()
         };
@@ -195,37 +234,16 @@ impl Journal<'_> {
         }
     }
 
-    /// The counted copies of the purchase of `transaction`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13); none otherwise. A source reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group.
+    /// The counted copies of the purchases of `transactions`, when more of a purchase's copies are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13), in one statement: [`COUNTED_BEYOND_REPORTED`].
     pub(super) fn counted_beyond_reported(
         &self,
-        transaction: TransactionId,
+        transactions: &[TransactionId],
     ) -> Result<Vec<TransactionId>, StorageError> {
-        let mut statement = self.tx.prepare(
-            "WITH copies AS (
-                 SELECT copies.id FROM counted_transactions AS copies
-                 JOIN transactions AS purchase ON purchase.id = ?1
-                     AND copies.account_id = purchase.account_id AND copies.amount = purchase.amount
-                     AND copies.posted_date = purchase.posted_date
-             ),
-             reached AS (
-                 SELECT links.provider_connection_id, links.file_import_id, copies.id
-                 FROM copies JOIN live_transaction_links AS links ON links.transaction_id = copies.id
-                 UNION
-                 SELECT links.provider_connection_id, links.file_import_id, marked.duplicate_of_id
-                 FROM transactions AS marked
-                 JOIN live_transaction_links AS links ON links.transaction_id = marked.id
-                 WHERE marked.duplicate_of_id IN (SELECT id FROM copies)
-             ),
-             reported AS (
-                 SELECT count(*) AS copies FROM reached
-                 GROUP BY provider_connection_id, file_import_id
-             )
-             SELECT id FROM copies
-             WHERE (SELECT count(*) FROM copies) > (SELECT max(copies) FROM reported)
-             ORDER BY id",
-        )?;
-        let rows =
-            statement.query_map(params![transaction.0], |row| row.get(0).map(TransactionId))?;
+        let identifiers = Value::from_iter(transactions.iter().map(|transaction| transaction.0));
+        let mut statement = self.tx.prepare(COUNTED_BEYOND_REPORTED)?;
+        let rows = statement.query_map(params![identifiers.to_string()], |row| {
+            row.get(0).map(TransactionId)
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

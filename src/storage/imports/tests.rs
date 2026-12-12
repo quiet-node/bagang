@@ -4762,6 +4762,35 @@ fn following_the_hint_of_a_refused_undo_of_an_exclusion_pairs_the_copies_of_each
 }
 
 #[test]
+fn the_count_of_an_owner_undo_reads_each_transaction_and_link_at_most_once() {
+    let setup = setup();
+    let conn = rusqlite::Connection::open(&setup.path).unwrap();
+    let plan: Vec<String> = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::storage::owner_undo::COUNTED_BEYOND_REPORTED
+        ))
+        .unwrap()
+        .query_map(rusqlite::params!["[1]"], |row| row.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.starts_with("SCAN transactions") || step.starts_with("SCAN marked")),
+        "{plan:#?}"
+    );
+    assert_eq!(
+        plan.iter()
+            .filter(|step| step.starts_with("SCAN transaction_links"))
+            .count(),
+        1,
+        "the rows marked as a duplicate of a copy are found in one pass over the links: {plan:#?}"
+    );
+}
+
+#[test]
 fn undoing_an_exclusion_stays_refused_when_a_file_row_is_marked_onto_a_purchase_outside_the_copies()
 {
     let setup = setup();
