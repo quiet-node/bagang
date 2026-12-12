@@ -5026,6 +5026,70 @@ fn a_correction_keeps_the_provider_s_link_where_a_file_row_of_another_amount_is_
     assert_eq!(setup.counted(), (2, 900));
 }
 
+#[test]
+fn a_correction_joins_another_file_s_copy_when_the_file_whose_row_is_marked_onto_it_does_not_report_that_copy()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    for amount in [450, 500] {
+        setup
+            .import(
+                bank.account,
+                Format::Csv,
+                vec![row(None, amount, "2026-12-01", "BUS")],
+            )
+            .unwrap();
+    }
+    setup.mark(TransactionId(2), TransactionId(1));
+    assert_eq!(setup.counted(), (2, 900));
+
+    setup.provider_changes(
+        &bank,
+        vec![],
+        vec![provider("p-1", 500, "2026-12-01", "BUS", false)],
+        &[],
+    );
+    assert_eq!(
+        amounts(&setup),
+        [(500, false), (450, false), (500, true)],
+        "the provider's purchase at 500 is the second file's, and the first file's row is the provider's"
+    );
+    assert_eq!(setup.counted(), (1, 500));
+}
+
+#[test]
+fn a_correction_keeps_the_provider_s_link_when_the_file_whose_row_is_marked_onto_it_also_reports_the_other_copy()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    two_file_purchases_at_450(&setup, &bank);
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup.mark(TransactionId(2), TransactionId(1));
+    assert_eq!(setup.counted(), (2, 850));
+
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        amounts(&setup),
+        [(450, true), (450, false), (450, true)],
+        "the first file reports two purchases at 450, the second file one, the provider one"
+    );
+    assert_eq!(setup.counted(), (2, 900));
+}
+
 /// One step of the owner's and the provider's work around a file's two purchases of 450 and the provider's `p-1`, at 400 until a provider step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TwoRowsStep {
