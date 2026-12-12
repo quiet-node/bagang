@@ -149,6 +149,17 @@ fn every_error() -> Vec<OpError> {
         OpError::UndoWouldCountTwice {
             batch: BatchId(2),
             transactions: vec![TransactionId(1), TransactionId(2)],
+            cause: crate::storage::CountedTwice::Copies,
+        },
+        OpError::UndoWouldCountTwice {
+            batch: BatchId(2),
+            transactions: vec![TransactionId(1), TransactionId(2)],
+            cause: crate::storage::CountedTwice::Reported,
+        },
+        OpError::UndoWouldCountTwice {
+            batch: BatchId(2),
+            transactions: vec![TransactionId(1), TransactionId(2)],
+            cause: crate::storage::CountedTwice::Kept,
         },
         OpError::DuplicateOfItself {
             transaction: TransactionId(5),
@@ -269,7 +280,21 @@ fn every_error() -> Vec<OpError> {
 
 #[test]
 fn codes_are_stable() {
-    let mut codes: Vec<&str> = every_error().iter().map(OpError::code).collect();
+    // One entry per code: `every_error` lists `UndoWouldCountTwice` once per cause.
+    let mut codes: Vec<&str> = every_error()
+        .iter()
+        .filter(|error| {
+            !matches!(
+                error,
+                OpError::UndoWouldCountTwice {
+                    cause: crate::storage::CountedTwice::Reported
+                        | crate::storage::CountedTwice::Kept,
+                    ..
+                }
+            )
+        })
+        .map(OpError::code)
+        .collect();
     codes.sort_unstable();
     assert_eq!(
         codes,
@@ -434,6 +459,7 @@ fn a_storage_error_maps_to_its_code() {
     let refused = OpError::from(StorageError::UndoWouldCountTwice {
         batch: BatchId(7),
         transactions: vec![TransactionId(1), TransactionId(2)],
+        cause: crate::storage::CountedTwice::Kept,
     });
     assert_eq!(refused.code(), "undo_would_count_twice");
     let merged = OpError::from(StorageError::CategoryMerged {

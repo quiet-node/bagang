@@ -63,8 +63,8 @@ pub(crate) use work_queue::{WorkQueueRequest, work_queue};
 use crate::import::csv::CsvError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
-    BackupError, BatchId, CategoryId, CategoryRequestId, ConnectionId, Database, Job, KeyId,
-    KeyKind, NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup, SignInId,
+    BackupError, BatchId, CategoryId, CategoryRequestId, ConnectionId, CountedTwice, Database, Job,
+    KeyId, KeyKind, NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup, SignInId,
     SignInState, StorageError, TransactionId, named_connections,
 };
 use std::path::PathBuf;
@@ -428,11 +428,12 @@ pub(crate) enum OpError {
     /// The batch was undone already (ADR-0025 decision 15).
     #[error("batch {} was undone already, by batch {}", batch.0, by.0)]
     AlreadyUndone { batch: BatchId, by: BatchId },
-    /// Undoing the exclusion would count one purchase twice, on the transactions named, and no link move repairs it (ADR-0006 decision 13); or undoing the duplicate mark would count the first transaction named again beside the second, which the kept transaction's later marks and moved links lead to (ADR-0006 decision 9).
+    /// Undoing the batch would count one purchase twice, on the transactions named, for the reason `cause` gives (ADR-0006 decisions 9 and 13).
     #[error("undoing batch {} would count one purchase twice, on transactions {}", batch.0, transactions.iter().map(|transaction| transaction.0.to_string()).collect::<Vec<_>>().join(", "))]
     UndoWouldCountTwice {
         batch: BatchId,
         transactions: Vec<TransactionId>,
+        cause: CountedTwice,
     },
     /// A duplicate mark names one transaction on both sides.
     #[error("transaction {} cannot be a duplicate of itself", transaction.0)]
@@ -733,8 +734,23 @@ impl OpError {
             Self::AlreadyUndone { .. } => {
                 "nothing more to undo: the batch is reversed already, and sending the undo again changes nothing"
             }
-            Self::UndoWouldCountTwice { .. } => {
-                "nothing changed; for an excluded import, exclude the other import that reports one of the transactions named, then undo again; for a duplicate mark, the second transaction named holds the purchase the mark kept now, reached through later duplicate marks and, while the kept transaction is not counted, bank link moves made after the mark: undo each later mark on that path, newest first, then undo again; a bank link move cannot be undone, so while one is on the path the purchase is counted through the second transaction named, the mark stays, and the undo stays refused as long as the transaction the mark kept is not counted"
+            Self::UndoWouldCountTwice {
+                cause: CountedTwice::Copies,
+                ..
+            } => {
+                "nothing changed; the transactions named are counted copies of one purchase, more than any live source reports once the import is included again: exclude the other import that reports one of them, then undo again; when no other import reports one of them, mark each copy the import reports as a duplicate of a copy named that another source reports, then undo again"
+            }
+            Self::UndoWouldCountTwice {
+                cause: CountedTwice::Reported,
+                ..
+            } => {
+                "nothing changed; besides the marked transaction, the transactions named already count the marked transaction's row as often as any live source reports it, so the mark stays; when a transaction named is also a copy of the purchase the mark kept, mark it as a duplicate of the kept transaction too"
+            }
+            Self::UndoWouldCountTwice {
+                cause: CountedTwice::Kept,
+                ..
+            } => {
+                "nothing changed; the second transaction named holds the purchase the duplicate mark kept now, reached through later duplicate marks and, while the kept transaction is not counted, bank link moves made after the mark: undo each later mark on that path, newest first, then undo again; a bank link move cannot be undone, so while one is on the path the mark stays and the undo stays refused as long as the transaction the mark kept is not counted: while the second transaction named is counted, the purchase is counted through it, and nothing is left to do; while it is not, nothing counts the purchase until a source reports it again, and when the import that reports it is excluded, undo that exclusion"
             }
             Self::DuplicateOfItself { .. } => {
                 "name the copy to mark and, with --of, the other transaction to keep"
@@ -835,9 +851,11 @@ impl From<StorageError> for OpError {
             StorageError::UndoWouldCountTwice {
                 batch,
                 transactions,
+                cause,
             } => Self::UndoWouldCountTwice {
                 batch,
                 transactions,
+                cause,
             },
             StorageError::DuplicateOfItself(transaction) => Self::DuplicateOfItself { transaction },
             StorageError::KeptNotCounted(of) => Self::KeptNotCounted { of },
