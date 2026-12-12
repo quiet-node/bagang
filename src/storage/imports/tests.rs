@@ -3202,6 +3202,28 @@ fn the_undo_of_a_mark_whose_kept_transaction_s_link_moved_to_another_copy_is_ref
 }
 
 #[test]
+fn a_refused_undo_of_a_mark_whose_kept_transaction_s_link_moved_counts_the_purchase_once_and_its_hint_offers_no_import()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let mark = a_mark_whose_kept_transaction_s_link_moved(&setup, &bank);
+
+    let refused = setup.undo_mark(mark).unwrap_err();
+
+    assert_eq!(setup.counted(), (1, 400), "T1 counts the purchase once");
+    let hint = crate::ops::OpError::from(refused).hint();
+    let skill = include_str!("../../../skills/bagang/SKILL.md")
+        .lines()
+        .find(|line| line.starts_with("- `undo_would_count_twice`"))
+        .unwrap();
+    for text in [hint, skill] {
+        assert!(!text.contains("file again"), "{text}");
+        assert!(!text.contains("new copy"), "{text}");
+        assert!(!text.contains("imports its file"), "{text}");
+    }
+}
+
+#[test]
 fn the_undo_of_a_mark_whose_kept_transaction_s_link_moved_stays_refused_once_the_provider_removes_that_identifier_while_a_file_keeps_the_copy_counted()
  {
     let setup = setup();
