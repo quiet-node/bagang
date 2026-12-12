@@ -866,7 +866,7 @@ impl Journal<'_> {
         Ok(true)
     }
 
-    /// Nests again the copies of each purchase that `import` reports, once the owner's undo of the exclusion `exclusion` made it live again (ADR-0006 decision 13). For each transaction the import links that a provider connection no longer links live, the connection's link to a copy of the same purchase that fewer other live sources report moves to it, as a removal moves it (decision 11), and the copy's category carries. A purchase the import reports that is still counted more often than the live source that reports the most of its copies refuses the undo with [`StorageError::UndoWouldCountTwice`], naming its counted copies, and the caller's error rolls the whole batch back.
+    /// Nests again the copies of each purchase that `import` reports, once the owner's undo of the exclusion `exclusion` made it live again (ADR-0006 decision 13). For each transaction the import links that a provider connection no longer links live, the connection's link to a copy of the same purchase that fewer other live sources report moves to it, as a removal moves it (decision 11), and the copy's category carries. A purchase the import reports that is still counted more often than the live source that reports the most of its copies, as [`Journal::counted_beyond_reported`] counts them, refuses the undo with [`StorageError::UndoWouldCountTwice`], naming its counted copies, and the caller's error rolls the whole batch back.
     pub(super) fn nest_again(
         &mut self,
         exclusion: BatchId,
@@ -900,39 +900,15 @@ impl Journal<'_> {
         for (copy, kept) in moved {
             self.carry_category(copy, kept)?;
         }
-        let twice: Vec<TransactionId> = {
+        let reported: Vec<TransactionId> = {
             let mut statement = self.tx.prepare(
-                "WITH purchases AS (
-                     SELECT DISTINCT transactions.account_id, transactions.amount, transactions.posted_date
-                     FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
-                     WHERE transaction_links.file_import_id = ?1
-                 ),
-                 copies AS (
-                     SELECT counted_transactions.id, account_id, amount, posted_date
-                     FROM counted_transactions JOIN purchases USING (account_id, amount, posted_date)
-                 ),
-                 reported AS (
-                     SELECT account_id, amount, posted_date, count(*) AS copies
-                     FROM copies JOIN live_transaction_links ON live_transaction_links.transaction_id = copies.id
-                     GROUP BY account_id, amount, posted_date,
-                         live_transaction_links.provider_connection_id, live_transaction_links.file_import_id
-                 ),
-                 counted AS (
-                     SELECT account_id, amount, posted_date, count(*) AS copies FROM copies
-                     GROUP BY account_id, amount, posted_date
-                 )
-                 SELECT copies.id FROM copies JOIN counted USING (account_id, amount, posted_date)
-                 WHERE counted.copies > (
-                     SELECT max(reported.copies) FROM reported
-                     WHERE reported.account_id = copies.account_id AND reported.amount = copies.amount
-                         AND reported.posted_date = copies.posted_date
-                 )
-                 ORDER BY copies.id",
+                "SELECT transaction_id FROM transaction_links WHERE file_import_id = ?1",
             )?;
             let rows =
                 statement.query_map(params![import.0], |row| row.get(0).map(TransactionId))?;
             rows.collect::<Result<_, _>>()?
         };
+        let twice = self.counted_beyond_reported(&reported)?;
         if twice.is_empty() {
             Ok(())
         } else {
