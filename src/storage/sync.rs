@@ -783,7 +783,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// The transaction this connection reports under `identifier`, whose facts this update applied before its removals. When `rematch`, because the update changed its amount or posted date, it is matched again as a newly reported one would be (ADR-0006 decision 6): when another transaction of the new facts, which the connection does not report, has more live sources than the held one has besides this connection, the connection's link moves to it, and the move is added to `moved` as (copy, transaction kept) for its category to carry.
+    /// The transaction this connection reports under `identifier`, whose facts this update applied before its removals. When `rematch`, because the update changed its amount or posted date, it is matched again as a newly reported one would be (ADR-0006 decision 6): when another transaction of the new facts, which the connection does not report, is reached by more live sources other than this connection than the held one is, as [`Self::other_sources`] counts them, the connection's link moves to it, and the move is added to `moved` as (copy, transaction kept) for its category to carry.
     fn match_again(
         &mut self,
         connection: ConnectionId,
@@ -802,19 +802,33 @@ impl Journal<'_> {
         let Some(matched) = self.matching(connection, reported)? else {
             return Ok(held.transaction);
         };
-        let more: bool = self.tx.query_row(
-            "SELECT (SELECT count(*) FROM live_transaction_links WHERE transaction_id = ?1)
-                 > (SELECT count(*) FROM live_transaction_links WHERE transaction_id = ?2) - 1",
-            params![matched.0, held.transaction.0],
-            |row| row.get(0),
-        )?;
-        if !more {
+        if self.other_sources(matched, connection)?
+            <= self.other_sources(held.transaction, connection)?
+        {
             return Ok(held.transaction);
         }
         self.end(held.link)?;
         self.link(connection, matched, identifier)?;
         moved.push((held.transaction, matched));
         Ok(matched)
+    }
+
+    /// How many live sources other than `connection` reach `transaction` (ADR-0006 decisions 6 and 13): those that link it live, and those that link live a row the owner marked as a duplicate of it, each source once. Since `duplicate_of_id` has no index, the marked rows are found in one pass over the transactions.
+    fn other_sources(
+        &self,
+        transaction: TransactionId,
+        connection: ConnectionId,
+    ) -> Result<i64, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT count(*) FROM (
+                 SELECT DISTINCT provider_connection_id, file_import_id FROM live_transaction_links
+                 WHERE provider_connection_id IS NOT ?2
+                     AND (transaction_id = ?1
+                         OR transaction_id IN (SELECT id FROM transactions WHERE duplicate_of_id = ?1))
+             )",
+            params![transaction.0, connection.0],
+            |row| row.get(0),
+        )?)
     }
 
     /// Whether `reported` changes the amount or posted date of the transaction `held` joins while a source other than this connection links it, whatever the state of that link: a file import, excluded or not, or another provider connection, whether or not it removed the transaction. Such a correction never rewrites the transaction (ADR-0006 decision 14).
