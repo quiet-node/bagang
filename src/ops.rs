@@ -428,7 +428,7 @@ pub(crate) enum OpError {
     /// The batch was undone already (ADR-0025 decision 15).
     #[error("batch {} was undone already, by batch {}", batch.0, by.0)]
     AlreadyUndone { batch: BatchId, by: BatchId },
-    /// Undoing the exclusion would count one purchase twice, on the transactions named, and no link move repairs it (ADR-0006 decision 13).
+    /// Undoing the exclusion would count one purchase twice, on the transactions named, and no link move repairs it (ADR-0006 decision 13); or undoing the duplicate mark would count the first transaction named again beside the second, which the kept transaction's later marks and moved links lead to (ADR-0006 decision 9).
     #[error("undoing batch {} would count one purchase twice, on transactions {}", batch.0, transactions.iter().map(|transaction| transaction.0.to_string()).collect::<Vec<_>>().join(", "))]
     UndoWouldCountTwice {
         batch: BatchId,
@@ -734,7 +734,7 @@ impl OpError {
                 "nothing more to undo: the batch is reversed already, and sending the undo again changes nothing"
             }
             Self::UndoWouldCountTwice { .. } => {
-                "nothing changed; for an excluded import, exclude the other import that reports one of the transactions named; for a duplicate mark, undo the later mark of the transaction it kept first; then undo again"
+                "nothing changed; for an excluded import, exclude the other import that reports one of the transactions named; for a duplicate mark, undo the later mark of the transaction it kept first; then undo again; a mark whose kept transaction's bank link moved to the other transaction named stays while the bank reports the purchase there"
             }
             Self::DuplicateOfItself { .. } => {
                 "name the copy to mark and, with --of, the other transaction to keep"
