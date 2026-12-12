@@ -2952,6 +2952,349 @@ fn a_correction_that_moves_the_provider_s_link_off_a_shared_copy_moves_its_other
     );
 }
 
+// The category of a corrected purchase another source also reports does not depend on the order of events (ADR-0006 decision 14, issue #172).
+
+/// One step of the order table of a corrected purchase that a file also reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    /// The provider sends `p-1` at 450 as modified.
+    Correct,
+    /// The provider removes `p-1`.
+    Remove,
+    /// The provider sends `p-1` again as modified, at the amount it last sent.
+    Resend,
+    /// The owner excludes the file.
+    Exclude,
+    /// The owner undoes that exclusion.
+    Include,
+    /// The owner marks the copy at 400 as a duplicate of the copy at 450.
+    MarkOld,
+    /// The owner marks the copy at 450 as a duplicate of the copy at 400.
+    MarkNew,
+}
+
+/// Every order of the steps of `provider` and `owner` that keeps the order within each.
+fn interleavings(provider: &[Turn], owner: &[Turn]) -> Vec<Vec<Turn>> {
+    let (Some((first, rest)), Some((other, others))) =
+        (provider.split_first(), owner.split_first())
+    else {
+        return vec![[provider, owner].concat()];
+    };
+    let mut orders = Vec::new();
+    for (step, provider, owner) in [(first, rest, owner), (other, provider, others)] {
+        for order in interleavings(provider, owner) {
+            orders.push([&[*step], order.as_slice()].concat());
+        }
+    }
+    orders
+}
+
+/// A transaction as (identifier, amount, counted, category and what set it).
+type Ended = (i64, i64, bool, Held);
+
+/// Each transaction after `turns`, in the order stored, from one purchase at 400 that the provider reports as `p-1` and a CSV file also reports, given a category directly or, when `by_rule`, by a rule as it arrives. Returns that category and what set it, then the transactions, or `None` when the owner's step is refused in this order: a mark of a copy that does not exist yet, or one whose kept copy is not counted, or an undo of the exclusion that would count a purchase twice.
+fn after_turns(by_rule: bool, turns: &[Turn]) -> Option<(Held, Vec<Ended>)> {
+    let setup = setup();
+    let bank = setup.bank();
+    let category = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
+    if by_rule {
+        crate::storage::testing::add_rule(&setup.path, "bus", category);
+    }
+    let import = a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    if !by_rule {
+        crate::storage::testing::classify(&setup.path, TransactionId(1), category);
+    }
+    let given = categories(&setup.path)[&1];
+    assert_eq!(given.0, Some(category));
+    let mut amount = 400;
+    let mut exclusion = None;
+    for turn in turns {
+        let refused = match turn {
+            Turn::Correct => {
+                amount = 450;
+                correct_p1(&setup, &bank, &[]);
+                false
+            }
+            Turn::Remove => {
+                setup.provider_update(&bank, vec![], &["p-1"]);
+                false
+            }
+            Turn::Resend => {
+                setup.resend(&bank, provider("p-1", amount, "2026-12-01", "BUS", false));
+                false
+            }
+            Turn::Exclude => {
+                exclusion = setup.exclude(import).unwrap().0;
+                false
+            }
+            Turn::Include => match setup.undo_exclusion(exclusion.unwrap()) {
+                Ok(_) => false,
+                Err(StorageError::UndoWouldCountTwice { .. }) => true,
+                Err(error) => panic!("{error:?}"),
+            },
+            Turn::MarkOld | Turn::MarkNew => {
+                let (marked, kept) = if *turn == Turn::MarkOld {
+                    (1, 2)
+                } else {
+                    (2, 1)
+                };
+                let written = setup
+                    .database
+                    .write(
+                        owner(Operation::MarkDuplicate),
+                        Mode::Save,
+                        move |journal| {
+                            journal.mark_duplicate(TransactionId(marked), TransactionId(kept))
+                        },
+                    )
+                    .blocking_recv()
+                    .unwrap();
+                match written {
+                    Ok(_) => false,
+                    Err(StorageError::TransactionNotFound(_) | StorageError::KeptNotCounted(_)) => {
+                        true
+                    }
+                    Err(error) => panic!("{error:?}"),
+                }
+            }
+        };
+        if refused {
+            return None;
+        }
+    }
+    let ended = transactions(path(&setup))
+        .into_iter()
+        .map(|stored| {
+            (
+                stored.id.0,
+                stored.amount,
+                stored.counted,
+                (
+                    stored.category,
+                    stored.category_set_by,
+                    stored.category_set_by_rule,
+                ),
+            )
+        })
+        .collect();
+    Some((given, ended))
+}
+
+/// The counted transactions of `ended`.
+fn counted_ends(ended: &[Ended]) -> Vec<Ended> {
+    ended
+        .iter()
+        .filter(|(_, _, counted, _)| *counted)
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_corrected_purchase_takes_the_category_of_the_copy_a_file_also_reports_whether_the_file_is_excluded_before_or_after()
+ {
+    for by_rule in [false, true] {
+        for turns in [
+            [Turn::Correct, Turn::Exclude],
+            [Turn::Exclude, Turn::Correct],
+        ] {
+            let (given, ended) = after_turns(by_rule, &turns).unwrap();
+            assert_eq!(
+                ended,
+                [(1, 400, false, given), (2, 450, true, given)],
+                "by rule {by_rule}, {turns:?}: the counted copy at 450 holds the category the purchase held at 400"
+            );
+        }
+        for turns in [
+            [Turn::Exclude, Turn::Correct, Turn::Include],
+            [Turn::Exclude, Turn::Include, Turn::Correct],
+            [Turn::Correct, Turn::Exclude, Turn::Include],
+        ] {
+            let (given, ended) = after_turns(by_rule, &turns).unwrap();
+            assert_eq!(
+                ended,
+                [(1, 400, true, given), (2, 450, true, given)],
+                "by rule {by_rule}, {turns:?}: both copies are counted, each with the category, until the owner marks one"
+            );
+        }
+        for turns in [
+            [Turn::Correct, Turn::MarkOld],
+            [Turn::Correct, Turn::MarkNew],
+        ] {
+            let (given, ended) = after_turns(by_rule, &turns).unwrap();
+            let counted = counted_ends(&ended);
+            assert_eq!(counted.len(), 1, "by rule {by_rule}, {turns:?}");
+            assert_eq!(
+                counted[0].3, given,
+                "by rule {by_rule}, {turns:?}: the copy the mark keeps holds the category"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_order_of_the_owner_s_and_the_provider_s_steps_ends_a_corrected_shared_purchase_with_the_same_counted_set_and_categories()
+ {
+    use Turn::{Correct, Exclude, Include, MarkNew, MarkOld, Remove, Resend};
+    let providers: [&[Turn]; 7] = [
+        &[Correct],
+        &[Remove],
+        &[Correct, Remove],
+        &[Remove, Correct],
+        &[Remove, Resend],
+        &[Correct, Remove, Resend],
+        &[Remove, Resend, Correct],
+    ];
+    let owners: [&[Turn]; 14] = [
+        &[Exclude],
+        &[MarkOld],
+        &[MarkNew],
+        &[Exclude, Include],
+        &[Exclude, MarkOld],
+        &[MarkOld, Exclude],
+        &[Exclude, MarkNew],
+        &[MarkNew, Exclude],
+        &[Exclude, Include, MarkOld],
+        &[Exclude, MarkOld, Include],
+        &[MarkOld, Exclude, Include],
+        &[Exclude, Include, MarkNew],
+        &[Exclude, MarkNew, Include],
+        &[MarkNew, Exclude, Include],
+    ];
+    let mut compared = 0;
+    for by_rule in [false, true] {
+        for provider in providers {
+            for owner in owners {
+                if provider.len() + owner.len() > 4 {
+                    continue;
+                }
+                let mut first: Option<(Vec<Turn>, Vec<Ended>)> = None;
+                for order in interleavings(provider, owner) {
+                    let Some((_, ended)) = after_turns(by_rule, &order) else {
+                        continue;
+                    };
+                    let counted = counted_ends(&ended);
+                    match &first {
+                        None => first = Some((order, counted)),
+                        Some((first_order, first_counted)) => {
+                            assert_eq!(
+                                &counted, first_counted,
+                                "by rule {by_rule}: {order:?} against {first_order:?}"
+                            );
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared >= 100, "only {compared} orders compared");
+}
+
+// An update that lists one identifier twice applies it once, from its later copy (ADR-0006 decision 14, issue #172).
+
+#[test]
+fn an_update_that_sends_a_corrected_shared_purchase_twice_applies_it_once_from_the_later_copy() {
+    for (added, modified) in [
+        (
+            vec![provider("p-1", 440, "2026-12-01", "BUS", false)],
+            vec![provider("p-1", 450, "2026-12-01", "BUS", false)],
+        ),
+        (
+            vec![],
+            vec![
+                provider("p-1", 440, "2026-12-01", "BUS", false),
+                provider("p-1", 450, "2026-12-01", "BUS", false),
+            ],
+        ),
+        (
+            vec![],
+            vec![
+                provider("p-1", 450, "2026-12-01", "BUS", false),
+                provider("p-1", 450, "2026-12-01", "BUS", false),
+            ],
+        ),
+    ] {
+        let setup = setup();
+        let bank = setup.bank();
+        a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+        let applied = setup.provider_changes(&bank, added, modified, &[]);
+        assert_eq!(
+            (
+                applied.added,
+                applied.linked,
+                applied.updated,
+                applied.removed
+            ),
+            (1, 0, 0, 1),
+            "one removal of the purchase at 400 and one new report of it at 450"
+        );
+        assert_eq!(amounts(&setup), [(400, true), (450, true)]);
+        assert_eq!(
+            provider_links(path(&setup)),
+            [(1, "p-1".to_owned(), false), (2, "p-1".to_owned(), true)]
+        );
+        let applied = correct_p1(&setup, &bank, &[]);
+        assert_eq!(
+            applied.batch, None,
+            "the next update that sends the same purchase changes nothing"
+        );
+    }
+}
+
+#[test]
+fn an_update_that_sends_a_purchase_only_the_provider_reports_twice_applies_it_once_from_the_later_copy()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let applied = setup.provider_changes(
+        &bank,
+        vec![provider("p-1", 440, "2026-12-01", "BUS", false)],
+        vec![provider("p-1", 450, "2026-12-01", "BUS", false)],
+        &[],
+    );
+    assert_eq!(
+        (
+            applied.added,
+            applied.linked,
+            applied.updated,
+            applied.removed
+        ),
+        (0, 0, 1, 0)
+    );
+    assert_eq!(amounts(&setup), [(450, true)]);
+    let batch = applied.batch.unwrap();
+    let changed: Vec<(Option<String>, Option<String>, Option<String>)> = entries(path(&setup))
+        .into_iter()
+        .filter(|entry| entry.batch == batch.0)
+        .map(|entry| (entry.field, entry.old, entry.new))
+        .collect();
+    assert_eq!(
+        changed,
+        [(
+            Some("amount".to_owned()),
+            Some("400".to_owned()),
+            Some("450".to_owned())
+        )],
+        "one change of the amount, from the later copy"
+    );
+    let applied = setup.provider_changes(
+        &bank,
+        vec![provider("p-1", 460, "2026-12-01", "BUS", false)],
+        vec![provider("p-1", 470, "2026-12-01", "BUS", false)],
+        &["p-1"],
+    );
+    assert_eq!(
+        (applied.updated, applied.removed),
+        (0, 1),
+        "a removal still wins over both copies"
+    );
+    assert_eq!(amounts(&setup), [(450, false)]);
+}
+
 impl Setup {
     /// The owner's undo of `target`, an exclusion, and the batch it wrote.
     fn undo_exclusion(
@@ -3647,13 +3990,21 @@ fn every_order_never_rewrites_a_correction_of_a_transaction_another_connection_r
 }
 
 #[test]
-fn every_order_gives_the_corrected_purchase_no_category_while_the_shared_copy_it_left_stays_counted()
+fn every_order_gives_the_corrected_purchase_the_category_the_shared_copy_it_left_held_while_that_copy_stays_counted()
  {
     every_order(vec![
         Step::Rule,
         Step::Sync(vec![(0, 1, false)]),
         Step::Import(vec![(0, 1)]),
         Step::Modify(0, (1, 1), None),
+    ])
+    .unwrap();
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Classify(0, false),
+        Step::Modify(0, (1, 1), None),
+        Step::Exclude(0),
     ])
     .unwrap();
 }
@@ -3681,7 +4032,7 @@ fn sent_by(provided: &[Provided], connection: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). A transaction a provider's link moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
+/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
 fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let setup = setup();
     let mut bank = setup.bank();
@@ -3708,6 +4059,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
         let links_before = provider_links(&setup.path).len();
         let categories_before = categories(&setup.path);
         let counted_before = counted_by_id(&setup.path);
+        // The identifier a provider update corrects in this step.
+        let mut corrected: Option<String> = None;
         match step {
             Step::Sync(added) => {
                 let added: Vec<_> = added
@@ -3846,6 +4199,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                         .collect();
                     let removed_refs: Vec<&str> = removed_ids.iter().map(String::as_str).collect();
                     setup.provider_changes(&bank, vec![], vec![sent], &removed_refs);
+                    corrected = Some(provided[place].0.clone());
                     if let Some(removed) = removed {
                         provided[removed].3 = false;
                     }
@@ -3997,7 +4351,14 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     .copied()
                     .unwrap_or_default();
                 let copy_counted = counted_after.get(copy).is_some_and(|after| after.1);
-                let expected = if own.0.is_some() || copy_counted {
+                // The link a correction moves off a transaction another source links (ADR-0006 decision 14).
+                let shared = corrected.as_deref() == Some(identifier.as_str())
+                    && other_source_links(&setup.path, *copy, bank.connection);
+                let expected = if own.0.is_some() {
+                    own
+                } else if shared {
+                    categories_before[copy]
+                } else if copy_counted {
                     own
                 } else {
                     categories_after[copy]
