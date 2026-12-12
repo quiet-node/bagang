@@ -583,7 +583,13 @@ async fn a_2025_11_25_dialog_outlives_the_session_idle_limit_while_the_client_an
         .respond(&question["id"], serde_json::json!({"action": "accept"}))
         .await;
     assert_eq!(status, 202);
-    let result = session.next(Duration::from_secs(10)).await.unwrap();
+    // A ping the engine sent as the loop above ended can still be on the stream ahead of the call's result.
+    let result = loop {
+        let message = session.next(Duration::from_secs(10)).await.unwrap();
+        if message["method"] != "ping" {
+            break message;
+        }
+    };
     let envelope: serde_json::Value =
         serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(envelope["data"]["state"], "approved", "{envelope}");
