@@ -19,8 +19,8 @@ use crate::secret::Secret;
 use crate::server::{OWNER_SOCKET, VERSION_HEADER};
 use crate::settings::Settings;
 use crate::storage::{
-    AccountId, CategoryId, CategoryKind, CategoryRequestId, ConnectionId, EntryId, ImportId, KeyId,
-    KeyKind, RuleId, SignInId, TransactionId, TransactionState,
+    AccountId, CategoryId, CategoryKind, CategoryRequestId, ConnectionId, ImportId, KeyId, KeyKind,
+    RuleId, SignInId, TransactionId, TransactionState,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::io::{BufRead, Write};
@@ -868,13 +868,17 @@ pub(crate) async fn history(
     agent: Option<String>,
     from: Option<jiff::Timestamp>,
     to: Option<jiff::Timestamp>,
-    cursor: Option<i64>,
+    cursor: Option<String>,
 ) -> anyhow::Result<ExitCode> {
     let request = HistoryRequest {
         agent,
         from,
         to,
-        cursor: cursor.map(EntryId),
+        cursor: cursor
+            .as_deref()
+            .map(crate::ops::parse_cursor)
+            .transpose()
+            .map_err(anyhow::Error::msg)?,
     };
     agent_operation(settings, key, "history", &request).await
 }

@@ -101,7 +101,7 @@ pub enum Command {
         #[arg(long)]
         preview: bool,
     },
-    /// Show the change journal, newest first, 50 entries at a time. --from and --to bound the time of each change, from included, to excluded. Needs a read-only or full key in BAGANG_API_KEY.
+    /// Show the change journal, newest first, 50 rows at a time: each entry, and each batch that wrote no entry as one row. --from and --to bound the time of each change, from included, to excluded. Needs a read-only or full key in BAGANG_API_KEY.
     History {
         /// Only the changes made by the agent with this key name.
         #[arg(long)]
@@ -112,9 +112,9 @@ pub enum Command {
         /// Only the changes made before this time (excluded), in UTC as YYYY-MM-DDTHH:MM:SSZ with at most 3 decimal places of a second, such as 2026-04-01T00:00:00Z.
         #[arg(long, value_parser = crate::ops::parse_time)]
         to: Option<jiff::Timestamp>,
-        /// Start at this entry identifier, the cursor the previous page gave.
-        #[arg(long)]
-        cursor: Option<i64>,
+        /// Start at this row, the cursor the previous page gave, such as '{"entry":12}' or '{"batch":7}'.
+        #[arg(long, value_parser = crate::ops::cursor_text)]
+        cursor: Option<String>,
     },
     /// Undo one batch an agent made with classify, correct, or undo, named by its identifier from the history. A record changed since the batch is left as it is and reported. Undoing a rule correction moves back every transaction the rule still sets. A batch that made a rule whose category was corrected since is refused until that correction is undone. A batch already undone is refused with the batch that undid it. Needs a full key in BAGANG_API_KEY, except with --owner.
     Undo {

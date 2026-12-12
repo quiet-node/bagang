@@ -998,7 +998,8 @@ fn the_history_reads_a_sync_and_never_shows_its_bank_text() {
         .blocking_recv()
         .unwrap()
         .unwrap();
-    assert_eq!(history.len(), 3);
+    // The three entries of the two syncs, and the connection the test set up, a batch with no entry.
+    assert_eq!(history.len(), 4);
     let shown = serde_json::to_string(&history).unwrap();
     assert!(!shown.contains("SECRET MERCHANT"), "{shown}");
     assert!(shown.contains("\"transaction\":"), "{shown}");

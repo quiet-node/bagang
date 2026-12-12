@@ -1,8 +1,8 @@
 use super::{ActorKind, HistoryFilter};
 use crate::storage::{
     AccountId, Actor, BatchId, CategoryChange, CategoryKind, CategoryRequestId, DATABASE_FILE,
-    Database, EntryId, KeyId, KeyKind, Mode, NewBatch, Opened, Operation, Record, StorageError,
-    open,
+    Database, EntryId, KeyId, KeyKind, Mode, NewBatch, Opened, Operation, Place, Record,
+    StorageError, open,
 };
 use serde_json::json;
 
@@ -71,7 +71,7 @@ fn request_at(database: &Database, key: KeyId, name: &'static str, at: i64) -> C
 fn history(
     database: &Database,
     agent: Option<&'static str>,
-    from: Option<EntryId>,
+    from: Option<Place>,
     limit: usize,
 ) -> (Vec<super::Entry>, u64) {
     let filter = HistoryFilter {
@@ -84,7 +84,7 @@ fn history(
 fn filtered(
     database: &Database,
     filter: HistoryFilter,
-    from: Option<EntryId>,
+    from: Option<Place>,
     limit: usize,
 ) -> (Vec<super::Entry>, u64) {
     database
@@ -99,7 +99,7 @@ fn filtered(
 }
 
 fn ids(entries: &[super::Entry]) -> Vec<i64> {
-    entries.iter().map(|entry| entry.id.0).collect()
+    entries.iter().map(|entry| entry.id.unwrap().0).collect()
 }
 
 fn between(from: Option<i64>, to: Option<i64>) -> HistoryFilter {
@@ -161,9 +161,9 @@ fn history_by_time_keeps_the_identifier_order_when_the_clock_went_back() {
     assert_eq!((ids(&entries), total), (vec![4, 3], 2));
     let (first, _) = filtered(&database, range(), None, 1);
     assert_eq!(ids(&first), [4]);
-    let (second, total) = filtered(&database, range(), Some(EntryId(3)), 1);
+    let (second, total) = filtered(&database, range(), Some(Place::Entry(EntryId(3))), 1);
     assert_eq!((ids(&second), total), (vec![3], 2));
-    let (none, total) = filtered(&database, range(), Some(EntryId(2)), 50);
+    let (none, total) = filtered(&database, range(), Some(Place::Entry(EntryId(2))), 50);
     assert_eq!((ids(&none), total), (vec![], 2));
 }
 
@@ -175,20 +175,20 @@ fn history_lists_entries_newest_first_with_their_batch() {
     let (entries, total) = history(&database, None, None, 50);
     assert_eq!(total, 2);
     let newest = &entries[0];
-    assert_eq!(newest.id, EntryId(2));
+    assert_eq!(newest.id, Some(EntryId(2)));
     assert_eq!(newest.batch.0, 2);
     assert_eq!(newest.at.as_millisecond(), NOW);
     assert_eq!(newest.actor, ActorKind::Agent);
     assert_eq!(newest.agent.as_deref(), Some("claude"));
     assert_eq!(newest.operation, "edit_categories");
-    assert_eq!(newest.record, Record::CategoryRequest(coffee));
+    assert_eq!(newest.record, Some(Record::CategoryRequest(coffee)));
     assert_eq!(newest.field, None);
     assert_eq!(newest.old, None);
     assert_eq!(newest.new.as_ref().unwrap()["name"], json!("Coffee"));
     let oldest = &entries[1];
     assert_eq!(oldest.actor, ActorKind::Owner);
     assert_eq!(oldest.agent, None);
-    assert_eq!(oldest.record, Record::Key(claude));
+    assert_eq!(oldest.record, Some(Record::Key(claude)));
     let shown = serde_json::to_value(oldest).unwrap();
     assert_eq!(shown["record"], json!({"key": claude.0}));
     assert_eq!(shown["actor"], json!("owner"));
@@ -219,14 +219,14 @@ fn history_shows_the_owner_s_account_entries() {
     let (entries, total) = history(&database, None, None, 50);
     assert_eq!(total, 2);
     let closed = &entries[0];
-    assert_eq!(closed.record, Record::Account(AccountId(1)));
+    assert_eq!(closed.record, Some(Record::Account(AccountId(1))));
     assert_eq!(closed.actor, ActorKind::Owner);
     assert_eq!(closed.operation, "close_account");
     assert_eq!(closed.field.as_deref(), Some("closed"));
     assert_eq!(closed.old, Some(json!(false)));
     assert_eq!(closed.new, Some(json!(true)));
     let made = &entries[1];
-    assert_eq!(made.record, Record::Account(created));
+    assert_eq!(made.record, Some(Record::Account(created)));
     assert_eq!(made.operation, "create_account");
     assert_eq!(made.new.as_ref().unwrap()["name"], json!("Savings"));
     let shown = serde_json::to_value(made).unwrap();
@@ -359,16 +359,25 @@ fn history_starts_a_page_at_the_cursor_entry() {
     }
     let (page, total) = history(&database, None, None, 2);
     assert_eq!(total, 5);
-    assert_eq!(page.iter().map(|e| e.id.0).collect::<Vec<_>>(), [5, 4]);
-    let (page, _) = history(&database, None, Some(EntryId(3)), 2);
-    assert_eq!(page.iter().map(|e| e.id.0).collect::<Vec<_>>(), [3, 2]);
-    let (page, _) = history(&database, None, Some(EntryId(1)), 2);
-    assert_eq!(page.iter().map(|e| e.id.0).collect::<Vec<_>>(), [1]);
+    assert_eq!(
+        page.iter().map(|e| e.id.unwrap().0).collect::<Vec<_>>(),
+        [5, 4]
+    );
+    let (page, _) = history(&database, None, Some(Place::Entry(EntryId(3))), 2);
+    assert_eq!(
+        page.iter().map(|e| e.id.unwrap().0).collect::<Vec<_>>(),
+        [3, 2]
+    );
+    let (page, _) = history(&database, None, Some(Place::Entry(EntryId(1))), 2);
+    assert_eq!(
+        page.iter().map(|e| e.id.unwrap().0).collect::<Vec<_>>(),
+        [1]
+    );
 }
 
 fn raw(actor: &str, key: Option<i64>, request: Option<i64>, new: Option<&str>) -> super::RawEntry {
     super::RawEntry {
-        id: 1,
+        id: Some(1),
         batch: 1,
         at: NOW,
         actor: actor.to_owned(),
@@ -439,7 +448,7 @@ fn history_hides_the_merchant_text_of_a_rule_and_names_the_rule() {
     let (entries, _) = history(&database, Some("claude"), None, 10);
     let rule = entries
         .iter()
-        .find(|entry| matches!(entry.record, Record::Rule(_)))
+        .find(|entry| matches!(entry.record, Some(Record::Rule(_))))
         .unwrap();
     assert_eq!(
         rule.new,
