@@ -182,12 +182,18 @@ pub(crate) struct Journal<'t> {
     pub(super) batch: BatchId,
     pub(super) now: i64,
     entries: usize,
+    settled: bool,
 }
 
 impl Journal<'_> {
     /// The batch being written.
     pub(crate) fn batch(&self) -> BatchId {
         self.batch
+    }
+
+    /// Saves this batch even when it writes no journal entry: an undo that found nothing left to change has still undone its target (ADR-0003 decision 5).
+    pub(super) fn settle(&mut self) {
+        self.settled = true;
     }
 
     /// Writes one journal entry. `field` is `None` when the entry holds a whole new record in `new`. A value is JSON, and `None` is no value.
@@ -220,7 +226,7 @@ pub(super) fn write_batch<T, E: From<StorageError>>(
         .map_err(StorageError::from)?;
     let mut journal = open_batch(&tx, batch)?;
     let value = change(&mut journal)?;
-    if journal.entries == 0 || mode == Mode::Preview {
+    if (journal.entries == 0 && !journal.settled) || mode == Mode::Preview {
         // Dropping the transaction rolls it back.
         return Ok((None, value));
     }
@@ -276,6 +282,7 @@ fn open_batch<'t>(tx: &'t Transaction<'t>, batch: &NewBatch) -> Result<Journal<'
         batch: BatchId(tx.last_insert_rowid()),
         now,
         entries: 0,
+        settled: false,
     })
 }
 
