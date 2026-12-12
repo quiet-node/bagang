@@ -2,6 +2,7 @@
 
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
 use super::rules::Setter;
+use super::undo::Category;
 use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageError};
 use crate::plaid::{Changes, Environment, History};
 use crate::secret::Secret;
@@ -419,8 +420,8 @@ struct OtherCopy {
 enum Refresh {
     /// Its facts were applied; true when its amount or posted date changed, so it is matched again.
     Applied(bool),
-    /// Its amount or posted date changes and another source also links the transaction, which is never rewritten: the connection's link leaves it with the removals, and the corrected purchase arrives as a new report (ADR-0006 decision 14).
-    Shared(TransactionId),
+    /// Its amount or posted date changes and another source also links the transaction, which is never rewritten: the connection's link leaves it with the removals, and the corrected purchase arrives as a new report (ADR-0006 decision 14). With the category the transaction held before the update, and what set it.
+    Shared(TransactionId, Category),
 }
 
 /// A stored state name, checked.
@@ -442,9 +443,9 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies one update in three passes (ADR-0006 decision 6). First the bank facts of each added or modified transaction the connection still links, so a link a removal moves is decided on the facts as they are after the update, and a link that moves onto a transaction another live source reports never rewrites it. A change of the amount or posted date of a transaction another source also links never rewrites it (ADR-0006 decision 14): the connection's link leaves it with the removals, and no other removal moves the connection's link off it. Then the removals, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates. Then the matches: each transaction sent that the connection does not link live is matched or stored, each one whose amount or posted date the first pass changed is matched again as a newly reported one would be, and each corrected purchase whose link left a transaction another source links is matched or stored as a new report. A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1), except a corrected purchase whose link left a transaction another source links: as for a match again, its category follows the copy its link left (ADR-0006 decision 14). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
+    /// Applies one update in three passes (ADR-0006 decision 6). First the bank facts of each added or modified transaction the connection still links, so a link a removal moves is decided on the facts as they are after the update, and a link that moves onto a transaction another live source reports never rewrites it. A change of the amount or posted date of a transaction another source also links never rewrites it (ADR-0006 decision 14): the connection's link leaves it with the removals, and no other removal moves the connection's link off it. Then the removals, so a purchase the update removes and sends again under a new identifier is matched once its old link has ended, as in two separate updates. Then the matches: each transaction sent that the connection does not link live is matched or stored, each one whose amount or posted date the first pass changed is matched again as a newly reported one would be, and each corrected purchase whose link left a transaction another source links is matched or stored as a new report. A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. An identifier the update sends twice, in its added and its modified transactions or twice in one of them, is applied once, from its later copy, its added transactions taken before its modified ones (ADR-0006 decision 14). Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), then applies the rules to each transaction first supplied by this update that still has no category (ADR-0004 decision 1), except a corrected purchase whose link left a transaction another source links: no rule runs for it, and the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update, whether or not that transaction stays counted (ADR-0006 decision 14). A posted transaction the connection never sent before that matches a transaction already held is linked to it, which keeps its category; any other is stored as a new transaction (ADR-0006 decisions 2 to 7 and 10).
     ///
-    /// Last, each transaction a removal, a match again, or a correction of a transaction another source links moved a link to that has no category takes the category of the copy the link left, when that copy is no longer counted, in the order the links moved (ADR-0006 decisions 11 and 14). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
+    /// Last, each transaction a removal or a match again moved a link to that has no category takes the category of the copy the link left, when that copy is no longer counted, in the order the links moved (ADR-0006 decision 11). The copy's category is read only once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(
         &mut self,
         connection: ConnectionId,
@@ -459,11 +460,22 @@ impl Journal<'_> {
             .iter()
             .map(|removed| removed.transaction_id.as_str())
             .collect();
-        let sent: Vec<&crate::plaid::Transaction> = changes
-            .added
+        let listed: Vec<&crate::plaid::Transaction> =
+            changes.added.iter().chain(&changes.modified).collect();
+        // The place of each identifier's later copy: one sent twice, in `added` and `modified` or twice in one of them, is applied once (ADR-0006 decision 14).
+        let later: std::collections::HashMap<&str, usize> = listed
             .iter()
-            .chain(&changes.modified)
-            .filter(|transaction| !removed.contains(transaction.transaction_id.as_str()))
+            .enumerate()
+            .map(|(place, transaction)| (transaction.transaction_id.as_str(), place))
+            .collect();
+        let sent: Vec<&crate::plaid::Transaction> = listed
+            .into_iter()
+            .enumerate()
+            .filter(|(place, transaction)| {
+                let identifier = transaction.transaction_id.as_str();
+                !removed.contains(identifier) && later.get(identifier) == Some(place)
+            })
+            .map(|(_, transaction)| transaction)
             .collect();
         // Each identifier the connection still links, and how the first pass treated it.
         let mut refreshed = std::collections::HashMap::new();
@@ -481,7 +493,7 @@ impl Journal<'_> {
             let rematch = held.facts.amount != reported.amount
                 || held.facts.posted_date != reported.posted_date;
             let refresh = if self.corrects_shared(connection, &held, &reported)? {
-                Refresh::Shared(held.transaction)
+                Refresh::Shared(held.transaction, self.category_of(held.transaction)?)
             } else {
                 if self.update(&held, &reported)? {
                     applied.updated += 1;
@@ -494,7 +506,7 @@ impl Journal<'_> {
         let shared: Vec<&str> = sent
             .iter()
             .map(|transaction| transaction.transaction_id.as_str())
-            .filter(|identifier| matches!(refreshed.get(identifier), Some(Refresh::Shared(_))))
+            .filter(|identifier| matches!(refreshed.get(identifier), Some(Refresh::Shared(..))))
             .collect();
         let ended = changes
             .removed
@@ -521,7 +533,7 @@ impl Journal<'_> {
                     rematch,
                     &mut moved,
                 )?
-            } else if let Some(Refresh::Shared(left)) = refresh {
+            } else if let Some(Refresh::Shared(left, category)) = refresh {
                 let id = if let Some(matched) = self.matching(connection, &reported)? {
                     applied.linked += 1;
                     self.link(connection, matched, &transaction.transaction_id)?;
@@ -530,7 +542,7 @@ impl Journal<'_> {
                     applied.added += 1;
                     self.add(connection, &transaction.transaction_id, &reported)?
                 };
-                moved.push((left, id));
+                self.carry(left, category, id)?;
                 id
             } else {
                 let held = self.held(connection, &transaction.transaction_id)?;
@@ -981,32 +993,41 @@ impl Journal<'_> {
         Ok(None)
     }
 
-    /// Gives `to`, when it has no category and `from` is no longer counted, the category of `from` with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to`. A copy another live source still reports stays a purchase of its own and keeps its category to itself (ADR-0006 decision 11).
+    /// Gives `to`, when it has no category and `from` is no longer counted, the category `from` holds now, as [`Self::carry`] does. A copy another live source still reports stays a purchase of its own and keeps its category to itself (ADR-0006 decision 11).
     fn carry_category(
         &mut self,
         from: TransactionId,
         to: TransactionId,
     ) -> Result<(), StorageError> {
-        let (category, set_by, held, live): (Option<i64>, Option<Setter>, Option<i64>, bool) =
-            self.tx.query_row(
-                "SELECT source.category_id, source.category_set_by_batch_id, source.category_set_by_rule_id, kept.category_id,
-                        EXISTS (SELECT 1 FROM live_transaction_links WHERE live_transaction_links.transaction_id = source.id)
-                 FROM transactions AS source, transactions AS kept WHERE source.id = ?1 AND kept.id = ?2",
-                params![from.0, to.0],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        Setter::stored(row.get(1)?, row.get(2)?),
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )?;
+        let live: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM live_transaction_links WHERE transaction_id = ?1)",
+            params![from.0],
+            |row| row.get(0),
+        )?;
         if live {
             return Ok(());
         }
-        if let (None, Some(category), Some(set_by)) = (held, category, set_by) {
-            self.set_category(to, CategoryId(category), set_by, Some(from))?;
+        let category = self.category_of(from)?;
+        self.carry(from, category, to)
+    }
+
+    /// Gives `to`, when it has no category, `category`, which `from` held, with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to` (ADR-0023 decision 28).
+    fn carry(
+        &mut self,
+        from: TransactionId,
+        category: Category,
+        to: TransactionId,
+    ) -> Result<(), StorageError> {
+        let Some((category, set_by)) = category else {
+            return Ok(());
+        };
+        let held: Option<i64> = self.tx.query_row(
+            "SELECT category_id FROM transactions WHERE id = ?1",
+            params![to.0],
+            |row| row.get(0),
+        )?;
+        if held.is_none() {
+            self.set_category(to, category, set_by, Some(from))?;
         }
         Ok(())
     }
