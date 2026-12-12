@@ -2266,3 +2266,36 @@ async fn the_owner_s_undos_of_a_change_of_kind_and_two_merges_in_every_order_end
         }
     }
 }
+
+#[tokio::test]
+async fn an_undo_that_would_give_a_rule_back_the_category_it_holds_writes_nothing_and_restores_nothing()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let by_rule = e.add("COFFEE SHOP 1");
+    e.classify(&full, vec![merchant(by_rule, coffee, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let first = e.merged(&full, coffee, DINING).await;
+    let second = e.merged(&full, DINING, GROCERIES).await;
+    e.owner_undo(first).await.unwrap();
+    let corrected = e.correct_rule(&full, rule, GROCERIES, coffee).await;
+    e.owner_undo(second).await.unwrap();
+    assert_eq!(e.rules(), vec![(coffee.0, true)]);
+    let categories = e.categories();
+    let entries = testing::entries(&e.path).len();
+    let batches = testing::batches(&e.path).len();
+
+    // Both merges' undos stand, so the category the undo would give the rule back is Coffee, the one it holds.
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+
+    assert_eq!(undone.batch, None);
+    assert_eq!(undone.restored, 0);
+    assert!(undone.left.is_empty(), "{:?}", undone.left);
+    assert_eq!(e.rules(), vec![(coffee.0, true)]);
+    assert_eq!(e.categories(), categories);
+    assert_eq!(e.category_of(by_rule), (Some(coffee.0), None, Some(rule)));
+    assert_eq!(testing::entries(&e.path).len(), entries);
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
