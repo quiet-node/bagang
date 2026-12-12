@@ -4123,10 +4123,10 @@ fn skill_line() -> &'static str {
 }
 
 /// The hint's step when no other import reports a copy named, and the Skill line's (ADR-0006 decision 13).
-const MARK_ONE_AND_REPEAT: &str = "mark one copy the import reports as a duplicate of a copy named that another live source reports, then undo again, and repeat only while the undo is refused";
-const MARKS_ONE_AND_REPEATS: &str = "marks one copy the import reports as a duplicate of a copy named that another live source reports, then undoes again, and repeats only while the undo is refused";
+const MARK_ONE_AND_REPEAT: &str = "mark one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undo again, and repeat only while the undo is refused";
+const MARKS_ONE_AND_REPEATS: &str = "marks one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undoes again, and repeats only while the undo is refused";
 
-/// What the hint and the Skill line say of a refused undo of an exclusion: exclude the other import that reports a copy named, never the one being included again, or, when no other import reports one, mark one copy the import reports as a duplicate of a copy named that another live source reports, undo again, and repeat only while the undo is refused (ADR-0006 decision 13).
+/// What the hint and the Skill line say of a refused undo of an exclusion: exclude the other import that reports a copy named, never the one being included again, or, when no other import reports one, mark one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, undo again, and repeat only while the undo is refused (ADR-0006 decision 13).
 fn assert_inclusion_hint(refused: StorageError) {
     assert!(
         matches!(
@@ -4620,38 +4620,145 @@ fn following_the_hint_of_a_refused_undo_of_an_exclusion_literally_ends_at_the_fi
     let bank = setup.bank();
     let (file, exclusion) =
         two_file_purchases_excluded_then_the_provider_copy_corrected_onto_them(&setup, &bank);
+
+    let marks = follow_the_inclusion_hint(&setup, file, exclusion);
+
+    assert_eq!(marks, [(2, 1)], "one mark, as many as needed and no more");
+    assert_eq!(setup.counted(), (2, 900));
+}
+
+/// Follows the hint of a refused undo of the exclusion `exclusion` of `file` literally, when no other import reports a copy named: marks one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undoes again, and repeats only while the undo is refused. Returns each mark made, as (marked, kept), in order.
+fn follow_the_inclusion_hint(
+    setup: &Setup,
+    file: ImportId,
+    exclusion: crate::storage::BatchId,
+) -> Vec<(i64, i64)> {
     let file_links: Vec<i64> = setup
         .all_links()
         .into_iter()
         .filter(|&(_, _, import)| import == Some(file.0))
         .map(|(transaction, _, _)| transaction)
         .collect();
-    let mut marks = 0;
+    let mut marks = Vec::new();
     loop {
         let refused = match setup.undo_exclusion(exclusion) {
-            Ok(_) => break,
+            Ok(_) => return marks,
             Err(refused) => refused,
         };
-        let StorageError::UndoWouldCountTwice { transactions, .. } = &refused else {
+        let StorageError::UndoWouldCountTwice {
+            transactions: names,
+            ..
+        } = &refused
+        else {
             panic!("{refused:?}");
         };
-        let transactions = transactions.clone();
+        let named: Vec<_> = transactions(path(setup))
+            .into_iter()
+            .filter(|stored| names.contains(&stored.id))
+            .collect();
         assert_inclusion_hint(refused);
-        // No other import reports a copy named, so: mark one copy the import reports as a duplicate of a copy named that another live source reports, then undo again.
-        let copy = transactions
+        let (copy, kept) = named
             .iter()
-            .find(|named| file_links.contains(&named.0))
+            .filter(|copy| file_links.contains(&copy.id.0))
+            .find_map(|copy| {
+                named
+                    .iter()
+                    .find(|kept| {
+                        !file_links.contains(&kept.id.0)
+                            && (kept.account, kept.amount, &kept.posted_date)
+                                == (copy.account, copy.amount, &copy.posted_date)
+                    })
+                    .map(|kept| (copy.id.0, kept.id.0))
+            })
             .unwrap();
-        let other = transactions
-            .iter()
-            .find(|named| !file_links.contains(&named.0))
-            .unwrap();
-        mark(&setup, copy.0, other.0);
-        marks += 1;
-        assert!(marks <= 2, "the undo is still refused after {marks} marks");
+        mark(setup, copy, kept);
+        marks.push((copy, kept));
+        assert!(
+            marks.len() <= 4,
+            "the undo is still refused after {marks:?}"
+        );
     }
-    assert_eq!(marks, 1, "one mark, as many as needed and no more");
-    assert_eq!(setup.counted(), (2, 900));
+}
+
+#[test]
+fn following_the_hint_of_a_refused_undo_of_an_exclusion_pairs_the_copies_of_each_amount_and_ends_at_the_purchases_each_source_reports()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 300, "2026-12-01", "BUS", false),
+        ],
+    );
+    let file = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![
+                row(None, 450, "2026-12-01", "BUS"),
+                row(None, 500, "2026-12-01", "BUS"),
+            ],
+        )
+        .unwrap()
+        .import;
+    let (Some(exclusion), true) = setup.exclude(file).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    setup.provider_changes(
+        &bank,
+        vec![],
+        vec![
+            provider("p-1", 500, "2026-12-01", "BUS", false),
+            provider("p-2", 450, "2026-12-01", "BUS", false),
+        ],
+        &[],
+    );
+    assert_eq!(
+        amounts(&setup),
+        [(500, true), (450, true), (450, false), (500, false)],
+        "no other source links T1 or T2, so the corrections rewrite them"
+    );
+    let before = setup.snapshot();
+
+    let refused = setup.undo_exclusion(exclusion).unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice { batch, transactions, .. }
+                if *batch == exclusion
+                    && *transactions
+                        == [TransactionId(1), TransactionId(2), TransactionId(3), TransactionId(4)]
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(setup.snapshot(), before, "nothing changes");
+    // The step names the amount and posted date, so T3 at 450 is never marked as a duplicate of T1 at 500, which would count T2 and T4 beside T1: (3, 1450).
+    let hint = crate::ops::OpError::from(refused).hint();
+    assert!(
+        hint.contains("of the same amount and posted date"),
+        "{hint}"
+    );
+    assert!(
+        skill_line().contains("of the same amount and posted date"),
+        "{}",
+        skill_line()
+    );
+
+    let marks = follow_the_inclusion_hint(&setup, file, exclusion);
+
+    assert_eq!(
+        marks,
+        [(3, 2), (4, 1)],
+        "one mark for each amount: the undo is refused again naming T1 and T4 after the first"
+    );
+    assert_eq!(
+        setup.counted(),
+        (2, 950),
+        "the file and the provider each report one purchase at 450 and one at 500"
+    );
 }
 
 #[test]
