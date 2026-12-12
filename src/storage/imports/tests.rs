@@ -3635,6 +3635,18 @@ fn every_order_adds_a_correction_of_a_purchase_a_removed_connection_still_report
 }
 
 #[test]
+fn every_order_never_rewrites_a_correction_of_a_transaction_another_connection_removed() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Remove(0),
+        Step::Reconnect,
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Modify(0, (1, 1), None),
+    ])
+    .unwrap();
+}
+
+#[test]
 fn every_order_gives_the_corrected_purchase_no_category_while_the_shared_copy_it_left_stays_counted()
  {
     every_order(vec![
