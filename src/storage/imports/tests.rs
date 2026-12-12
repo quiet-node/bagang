@@ -4080,13 +4080,24 @@ fn the_undo_of_a_mark_whose_marked_row_s_file_was_imported_again_is_refused_nami
     );
     assert_eq!(setup.snapshot(), before, "nothing changes");
     assert_counted_copies_hint(refused);
+
+    // T3 is one more copy of the purchase the mark kept on T1, so the owner marks it as a duplicate of T1 too.
+    setup.mark(TransactionId(3), TransactionId(1));
+    assert_eq!(setup.counted(), (1, 400), "the purchase counts once, on T1");
 }
 
-/// What the hint and the Skill line say of a refused undo of a mark whose marked transaction would count beside copies a source reported while the mark stood: the copies named count the purchase already, so nothing is left to do, and no step is named that could stop another purchase from counting, such as an exclusion.
+/// What the hint and the Skill line say of a refused undo of a mark whose marked transaction would count beside copies a source reported while the mark stood: the copies named count the marked transaction's row already, so the mark stays, and a copy named that is also a copy of the purchase the mark kept can be marked as a duplicate of the kept transaction too. They never say the count is right, and name no step that could stop another purchase from counting, such as an exclusion.
 fn assert_counted_copies_hint(refused: StorageError) {
-    const SAID: &str = "already count this purchase as often as any live source reports it, so the mark stays and nothing is left to do";
+    const SAID: &str = "already count the marked transaction's row as often as any live source reports it, so the mark stays";
+    const STEP: &str = "is also a copy of the purchase the mark kept";
     let hint = crate::ops::OpError::from(refused).hint();
     assert!(hint.contains(SAID), "{hint}");
+    assert!(hint.contains(STEP), "{hint}");
+    assert!(
+        hint.contains("as a duplicate of the kept transaction too"),
+        "{hint}"
+    );
+    assert!(!hint.contains("nothing is left"), "{hint}");
     assert!(!hint.contains("exclude"), "{hint}");
     assert!(!hint.contains("later mark"), "{hint}");
     let skill = skill_line();
@@ -4094,6 +4105,12 @@ fn assert_counted_copies_hint(refused: StorageError) {
         .split(". ")
         .find(|sentence| sentence.contains(SAID))
         .unwrap_or_else(|| panic!("{skill}"));
+    assert!(sentence.contains(STEP), "{sentence}");
+    assert!(
+        sentence.contains("as a duplicate of the kept transaction too"),
+        "{sentence}"
+    );
+    assert!(!sentence.contains("nothing is left"), "{sentence}");
     assert!(!sentence.contains("exclude"), "{sentence}");
 }
 
@@ -4120,14 +4137,14 @@ fn assert_inclusion_hint(refused: StorageError) {
     let hint = crate::ops::OpError::from(refused).hint();
     for said in [
         "exclude the other import that reports one of them, then undo again",
-        "when no other import reports one of them, mark the import's copy as a duplicate of the other copy named, then undo again",
+        "when no other import reports one of them, mark each copy the import reports as a duplicate of a copy named that another source reports, then undo again",
     ] {
         assert!(hint.contains(said), "{hint}");
     }
     let skill = skill_line();
     for said in [
         "the owner excludes the other import that reports one of them, then undoes again",
-        "when no other import reports one of them, the owner marks the import's copy as a duplicate of the other copy named, then undoes again",
+        "when no other import reports one of them, the owner marks each copy the import reports as a duplicate of a copy named that another source reports, then undoes again",
     ] {
         assert!(skill.contains(said), "{skill}");
     }
