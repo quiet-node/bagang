@@ -82,8 +82,10 @@ pub(crate) type Reply<T> = tokio::sync::oneshot::Receiver<T>;
 /// Why an owner's undo would count a purchase twice, which decides what the owner does about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CountedTwice {
-    /// The transactions named are the counted copies of one purchase, more of them than the live source that reports the most of them: the undo of an exclusion, or of a mark whose marked transaction a source reported again while the mark stood (ADR-0006 decisions 9 and 13).
+    /// The undo of an exclusion would leave the transactions named, the counted copies of one purchase, more of them than the live source that reports the most of them (ADR-0006 decision 13).
     Copies,
+    /// The undo of a duplicate mark would count the marked transaction beside the other transactions named, copies of its purchase a source reported while the mark stood, which already count it as often as the live source that reports the most of them (ADR-0006 decision 9).
+    Reported,
     /// The undo of a duplicate mark would count the first transaction named beside the second, which the kept transaction's later marks and moved links lead to (ADR-0006 decision 9).
     Kept,
 }

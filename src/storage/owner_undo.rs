@@ -202,7 +202,7 @@ impl Journal<'_> {
             Err(StorageError::UndoWouldCountTwice {
                 batch: target,
                 transactions: copies,
-                cause: CountedTwice::Copies,
+                cause: CountedTwice::Reported,
             })
         }
     }
