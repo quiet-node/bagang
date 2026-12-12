@@ -142,7 +142,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a moved link refuses the undo while the provider reports the purchase on the other transaction.
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a moved link refuses the undo until the kept transaction is counted again.
     fn counted_once(
         &self,
         target: BatchId,
@@ -166,7 +166,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// The transaction that now holds the purchase `kept` held: the one it is marked as a duplicate of, or, when it is not counted, the one a provider connection links live under an identifier it once linked to `kept`, as a link move leaves it (ADR-0006 decision 11). None when `kept` holds it still.
+    /// The transaction that holds the purchase `kept` held: the one it is marked as a duplicate of, or, when it is not counted, the one that holds the newest link of an identifier a provider connection linked `kept` under, as a link move leaves it (ADR-0006 decision 11), whether or not that link has ended since. None when `kept` holds it still.
     fn leads_to(&self, kept: TransactionId) -> Result<Option<TransactionId>, StorageError> {
         if let (Some(marked), _) = self.marking(kept)? {
             return Ok(Some(marked));
@@ -174,16 +174,21 @@ impl Journal<'_> {
         Ok(self
             .tx
             .query_row(
-                "SELECT live.transaction_id
+                "SELECT newest.transaction_id
                  FROM transaction_links AS ended
-                 JOIN live_transaction_links AS live
-                     ON live.provider_connection_id = ended.provider_connection_id
-                     AND live.source_identifier = ended.source_identifier
-                     AND live.transaction_id <> ended.transaction_id
+                 JOIN transaction_links AS newest
+                     ON newest.provider_connection_id = ended.provider_connection_id
+                     AND newest.source_identifier = ended.source_identifier
                  WHERE ended.transaction_id = ?1 AND ended.provider_connection_id IS NOT NULL
                      AND ended.removed_at IS NOT NULL
+                     AND newest.transaction_id <> ?1
+                     AND newest.id = (
+                         SELECT max(later.id) FROM transaction_links AS later
+                         WHERE later.provider_connection_id = ended.provider_connection_id
+                             AND later.source_identifier = ended.source_identifier
+                     )
                      AND NOT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)
-                 ORDER BY live.id
+                 ORDER BY newest.id DESC
                  LIMIT 1",
                 params![kept.0],
                 |row| row.get(0).map(TransactionId),
