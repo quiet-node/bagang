@@ -2268,7 +2268,7 @@ async fn the_owner_s_undos_of_a_change_of_kind_and_two_merges_in_every_order_end
 }
 
 #[tokio::test]
-async fn an_undo_that_would_give_a_rule_back_the_category_it_holds_writes_nothing_and_restores_nothing()
+async fn an_undo_that_would_give_a_rule_back_the_category_it_holds_writes_no_entry_and_still_counts_as_done()
  {
     let e = engine();
     let full = e.agent("claude", KeyKind::Full).await;
@@ -2290,12 +2290,111 @@ async fn an_undo_that_would_give_a_rule_back_the_category_it_holds_writes_nothin
     // Both merges' undos stand, so the category the undo would give the rule back is Coffee, the one it holds.
     let undone = e.undo(&full, corrected, false).await.unwrap();
 
-    assert_eq!(undone.batch, None);
+    let undo = undone
+        .batch
+        .expect("the undo is saved, so the correction counts as undone");
     assert_eq!(undone.restored, 0);
     assert!(undone.left.is_empty(), "{:?}", undone.left);
     assert_eq!(e.rules(), vec![(coffee.0, true)]);
     assert_eq!(e.categories(), categories);
     assert_eq!(e.category_of(by_rule), (Some(coffee.0), None, Some(rule)));
     assert_eq!(testing::entries(&e.path).len(), entries);
-    assert_eq!(testing::batches(&e.path).len(), batches);
+    assert_eq!(testing::batches(&e.path).len(), batches + 1);
+    let error = e.undo(&full, corrected, false).await.unwrap_err();
+    assert!(
+        matches!(error, OpError::AlreadyUndone { batch, by } if batch == corrected && by == undo),
+        "{error:?}"
+    );
+    // Undoing that undo writes no entry either, and counts as done in turn.
+    let again = e.undo(&full, undo, false).await.unwrap();
+    let by = again.batch.expect("the undo of the undo is saved");
+    assert_eq!((again.restored, again.left.len()), (0, 0));
+    assert_eq!(e.rules(), vec![(coffee.0, true)]);
+    assert_eq!(e.categories(), categories);
+    assert_eq!(testing::entries(&e.path).len(), entries);
+    let error = e.undo(&full, undo, false).await.unwrap_err();
+    assert!(
+        matches!(error, OpError::AlreadyUndone { batch, by: done } if batch == undo && done == by),
+        "{error:?}"
+    );
+}
+
+/// The sequence of the review of #170 after a rule made on `start` and corrected to Coffee: Coffee merged into Dining out (M0) and Dining out into Groceries (M1), the owner's undo of M0, and an agent's correction of the rule from Groceries to Coffee (T).
+struct CorrectedAndMerged {
+    full: Caller,
+    coffee: CategoryId,
+    /// What the owner saw before the rule was made.
+    before: Seen,
+    made: BatchId,
+    to_coffee: BatchId,
+    second: BatchId,
+    corrected: BatchId,
+    rule: RuleId,
+    by_rule: TransactionId,
+}
+
+async fn corrected_to_coffee_and_merged_twice(e: &Engine, start: CategoryId) -> CorrectedAndMerged {
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(e);
+    let by_rule = e.add("COFFEE SHOP 1");
+    let before = seen(e);
+    let made = e
+        .classify(&full, vec![merchant(by_rule, start, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let to_coffee = e.correct_rule(&full, rule, start, coffee).await;
+    let first = e.merged(&full, coffee, DINING).await;
+    let second = e.merged(&full, DINING, GROCERIES).await;
+    e.owner_undo(first).await.unwrap();
+    let corrected = e.correct_rule(&full, rule, GROCERIES, coffee).await;
+    CorrectedAndMerged {
+        full,
+        coffee,
+        before,
+        made,
+        to_coffee,
+        second,
+        corrected,
+        rule,
+        by_rule,
+    }
+}
+
+#[tokio::test]
+async fn every_change_before_an_undo_that_finds_its_rule_settled_undoes_back_to_the_start_as_newest_first_does()
+ {
+    for start in [HOUSING, GROCERIES] {
+        for newest_first in [true, false] {
+            let e = engine();
+            let s = corrected_to_coffee_and_merged_twice(&e, start).await;
+            if newest_first {
+                e.undo(&s.full, s.corrected, false).await.unwrap();
+                e.owner_undo(s.second).await.unwrap();
+            } else {
+                e.owner_undo(s.second).await.unwrap();
+                let settled = e.undo(&s.full, s.corrected, false).await.unwrap();
+                assert_eq!(settled.restored, 0, "{start:?}");
+            }
+            let at = format!("{start:?}, newest first: {newest_first}");
+            assert_eq!(e.rules(), vec![(s.coffee.0, true)], "{at}");
+
+            let undone = e.undo(&s.full, s.to_coffee, false).await.unwrap();
+
+            assert!(undone.left.is_empty(), "{at}: {:?}", undone.left);
+            assert_eq!(e.rules(), vec![(start.0, true)], "{at}");
+            assert_eq!(
+                e.category_of(s.by_rule),
+                (Some(start.0), None, Some(s.rule)),
+                "{at}"
+            );
+            e.undo(&s.full, s.made, false).await.unwrap();
+            assert_eq!(e.rules(), vec![(start.0, false)], "{at}");
+            let after = seen(&e);
+            assert_eq!(
+                (after.1, after.2, after.3),
+                (s.before.1, s.before.2, s.before.3),
+                "{at}"
+            );
+        }
+    }
 }
