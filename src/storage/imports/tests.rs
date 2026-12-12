@@ -2516,9 +2516,10 @@ fn undoing_the_exclusion_of_a_file_whose_copy_a_correction_rewrote_another_trans
     );
     let error = setup.undo_exclusion(exclusion).unwrap_err();
     assert!(
-        matches!(error, StorageError::UndoWouldCountTwice { batch, .. } if batch == exclusion),
+        matches!(&error, StorageError::UndoWouldCountTwice { batch, .. } if *batch == exclusion),
         "{error:?}"
     );
+    assert_inclusion_hint(error);
     assert_eq!(amounts(&setup), [(450, true), (450, false)]);
     mark(&setup, 2, 1);
     setup.undo_exclusion(exclusion).unwrap();
@@ -3460,6 +3461,7 @@ fn undoing_an_exclusion_that_would_count_a_purchase_twice_is_refused_and_changes
         ),
         "{refused:?}"
     );
+    assert_inclusion_hint(refused);
     assert_eq!(setup.counted(), (1, 400));
     assert_eq!(stored(&setup.path), before, "nothing changes");
     assert_eq!(setup.all_links(), links);
@@ -4080,22 +4082,97 @@ fn the_undo_of_a_mark_whose_marked_row_s_file_was_imported_again_is_refused_nami
     assert_counted_copies_hint(refused);
 }
 
-/// The hint and the Skill line for a refusal that names the counted copies of one purchase tell the owner to exclude an import that reports one of them, and never to undo a later mark.
+/// What the hint and the Skill line say of a refused undo of a mark whose marked transaction would count beside copies a source reported while the mark stood: the copies named count the purchase already, so nothing is left to do, and no step is named that could stop another purchase from counting, such as an exclusion.
 fn assert_counted_copies_hint(refused: StorageError) {
+    const SAID: &str = "already count this purchase as often as any live source reports it, so the mark stays and nothing is left to do";
     let hint = crate::ops::OpError::from(refused).hint();
-    assert!(
-        hint.contains("exclude an import that reports one of them, then undo again"),
-        "{hint}"
-    );
+    assert!(hint.contains(SAID), "{hint}");
+    assert!(!hint.contains("exclude"), "{hint}");
     assert!(!hint.contains("later mark"), "{hint}");
-    let skill = include_str!("../../../skills/bagang/SKILL.md")
+    let skill = skill_line();
+    let sentence = skill
+        .split(". ")
+        .find(|sentence| sentence.contains(SAID))
+        .unwrap_or_else(|| panic!("{skill}"));
+    assert!(!sentence.contains("exclude"), "{sentence}");
+}
+
+/// The Skill line for `undo_would_count_twice`.
+fn skill_line() -> &'static str {
+    include_str!("../../../skills/bagang/SKILL.md")
         .lines()
         .find(|line| line.starts_with("- `undo_would_count_twice`"))
-        .unwrap();
+        .unwrap()
+}
+
+/// What the hint and the Skill line say of a refused undo of an exclusion: exclude the other import that reports a copy named, never the one being included again, or, when no other import reports one, mark the import's copy as a duplicate of the other copy named (ADR-0006 decision 13).
+fn assert_inclusion_hint(refused: StorageError) {
     assert!(
-        skill.contains("the owner excludes an import that reports one of them, then undoes again"),
-        "{skill}"
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice {
+                cause: crate::storage::CountedTwice::Copies,
+                ..
+            }
+        ),
+        "{refused:?}"
     );
+    let hint = crate::ops::OpError::from(refused).hint();
+    for said in [
+        "exclude the other import that reports one of them, then undo again",
+        "when no other import reports one of them, mark the import's copy as a duplicate of the other copy named, then undo again",
+    ] {
+        assert!(hint.contains(said), "{hint}");
+    }
+    let skill = skill_line();
+    for said in [
+        "the owner excludes the other import that reports one of them, then undoes again",
+        "when no other import reports one of them, the owner marks the import's copy as a duplicate of the other copy named, then undoes again",
+    ] {
+        assert!(skill.contains(said), "{skill}");
+    }
+}
+
+#[test]
+fn the_undo_of_a_mark_refused_beside_a_provider_copy_names_no_step_that_stops_another_row_of_the_marked_row_s_file_from_counting()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![
+                row(None, 400, "2026-12-05", "BUS"),
+                row(None, 70, "2026-12-05", "CAFE"),
+            ],
+        )
+        .unwrap();
+    let mark = setup.mark(TransactionId(2), TransactionId(1));
+    setup.sync(
+        &bank,
+        vec![provider("p-2", 400, "2026-12-05", "BUS", false)],
+    );
+    assert_eq!(setup.counted(), (3, 870), "T1, CAFE on T3, and p-2 on T4");
+    let before = setup.snapshot();
+
+    let refused = setup.undo_mark(mark).unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice { batch, transactions, .. }
+                if *batch == mark && *transactions == [TransactionId(2), TransactionId(4)]
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(setup.snapshot(), before, "nothing changes");
+    assert_eq!(setup.counted(), (3, 870), "each purchase counts once");
+    assert_counted_copies_hint(refused);
 }
 
 #[test]
