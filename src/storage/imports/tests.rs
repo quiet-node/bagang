@@ -5153,6 +5153,61 @@ fn undoing_a_mark_across_amounts_after_a_correction_onto_the_file_s_other_purcha
     assert_eq!(setup.counted(), (2, 900));
 }
 
+#[test]
+fn a_correction_of_the_provider_s_copy_marked_onto_a_file_row_joins_that_row_and_the_undo_of_the_mark_is_accepted()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    let marked = setup.mark(TransactionId(1), TransactionId(2));
+    assert_eq!(setup.counted(), (1, 450));
+
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        provider_links(path(&setup)),
+        [(1, "p-1".to_string(), false), (2, "p-1".to_string(), true)],
+        "the marked T1 is counted nowhere, so the link joins the file's copy"
+    );
+    assert_eq!(setup.counted(), (1, 450));
+
+    setup.undo_mark(marked).unwrap();
+    assert_eq!(setup.counted(), (1, 450), "T1 has no live link left");
+}
+
+#[test]
+fn a_correction_of_the_provider_s_copy_marked_onto_one_of_a_file_s_two_purchases_counts_them_as_two()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    two_file_purchases_at_450(&setup, &bank);
+    let marked = setup.mark(TransactionId(1), TransactionId(2));
+    assert_eq!(setup.counted(), (2, 900));
+
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        provider_links(path(&setup)),
+        [(1, "p-1".to_string(), false), (2, "p-1".to_string(), true)]
+    );
+    assert_eq!(setup.counted(), (2, 900));
+
+    setup.undo_mark(marked).unwrap();
+    assert_eq!(setup.counted(), (2, 900));
+}
+
 /// One step of the owner's and the provider's work around a file's two purchases of 450 and the provider's `p-1`, at 400 until a provider step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TwoRowsStep {
