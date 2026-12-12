@@ -4178,7 +4178,7 @@ fn the_hint_of_a_refused_undo_of_a_mark_whose_kept_transaction_was_marked_since_
     assert_eq!(setup.snapshot(), before, "nothing changes");
     let hint = crate::ops::OpError::from(refused).hint();
     assert!(hint.contains("undo each later mark on that path"), "{hint}");
-    assert!(!hint.contains("exclude"), "{hint}");
+    assert!(!hint.contains("exclude an import"), "{hint}");
 }
 
 #[test]

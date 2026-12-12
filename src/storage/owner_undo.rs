@@ -5,7 +5,7 @@ use super::category_requests::MERGED;
 use super::journal::{BatchId, Journal, Operation, Record};
 use super::sync::TransactionId;
 use super::undo::{Change, Undone, change, one_more};
-use super::{AccountId, CategoryId, ImportId, StorageError};
+use super::{AccountId, CategoryId, CountedTwice, ImportId, StorageError};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -162,6 +162,7 @@ impl Journal<'_> {
             return Err(StorageError::UndoWouldCountTwice {
                 batch: target,
                 transactions: vec![transaction, kept],
+                cause: CountedTwice::Kept,
             });
         }
         Ok(())
@@ -201,6 +202,7 @@ impl Journal<'_> {
             Err(StorageError::UndoWouldCountTwice {
                 batch: target,
                 transactions: copies,
+                cause: CountedTwice::Copies,
             })
         }
     }
