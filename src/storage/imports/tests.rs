@@ -2992,7 +2992,7 @@ fn interleavings(provider: &[Turn], owner: &[Turn]) -> Vec<Vec<Turn>> {
 /// A transaction as (identifier, amount, counted, category and what set it).
 type Ended = (i64, i64, bool, Held);
 
-/// Each transaction after `turns`, in the order stored, from one purchase at 400 that the provider reports as `p-1` and a CSV file also reports, given a category directly or, when `by_rule`, by a rule as it arrives. Returns that category and what set it, then the transactions, or `None` when the owner's step is refused in this order: a mark of a copy that does not exist yet, or one whose kept copy is not counted, or an undo of the exclusion that would count a purchase twice.
+/// Each transaction after `turns`, in the order stored, from one purchase at 400 that the provider reports as `p-1` and a CSV file also reports, given a category directly or, when `by_rule`, by a rule as it arrives. Returns that category and what set it, then the transactions, or `None` when the owner's step is refused in this order: a mark whose kept copy is not counted, or an undo of the exclusion that would count a purchase twice.
 fn after_turns(by_rule: bool, turns: &[Turn]) -> Option<(Held, Vec<Ended>)> {
     let setup = setup();
     let bank = setup.bank();
@@ -3051,9 +3051,7 @@ fn after_turns(by_rule: bool, turns: &[Turn]) -> Option<(Held, Vec<Ended>)> {
                     .unwrap();
                 match written {
                     Ok(_) => false,
-                    Err(StorageError::TransactionNotFound(_) | StorageError::KeptNotCounted(_)) => {
-                        true
-                    }
+                    Err(StorageError::KeptNotCounted(_)) => true,
                     Err(error) => panic!("{error:?}"),
                 }
             }
@@ -3169,6 +3167,16 @@ fn every_order_of_the_owner_s_and_the_provider_s_steps_ends_a_corrected_shared_p
                 }
                 let mut first: Option<(Vec<Turn>, Vec<Ended>)> = None;
                 for order in interleavings(provider, owner) {
+                    // A mark before the provider's first correction names a copy at 450 that does not exist yet, so the owner's step is refused.
+                    let correction = order.iter().position(|turn| *turn == Correct);
+                    let mark = order
+                        .iter()
+                        .position(|turn| matches!(turn, MarkOld | MarkNew));
+                    if mark
+                        .is_some_and(|mark| correction.is_none_or(|correction| mark < correction))
+                    {
+                        continue;
+                    }
                     let Some((_, ended)) = after_turns(by_rule, &order) else {
                         continue;
                     };
@@ -3187,7 +3195,10 @@ fn every_order_of_the_owner_s_and_the_provider_s_steps_ends_a_corrected_shared_p
             }
         }
     }
-    assert!(compared >= 100, "only {compared} orders compared");
+    assert_eq!(
+        compared, 98,
+        "orders compared with the first order of the same steps that no step refuses"
+    );
 }
 
 // An update that lists one identifier twice applies it once, from its later copy (ADR-0006 decision 14, issue #172).
