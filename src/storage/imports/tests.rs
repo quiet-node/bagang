@@ -5144,13 +5144,45 @@ fn undoing_a_mark_across_amounts_after_a_correction_onto_the_file_s_other_purcha
     assert!(
         matches!(
             &refused,
-            StorageError::UndoWouldCountTwice { transactions, .. }
-                if *transactions == [TransactionId(1), TransactionId(3)]
+            StorageError::UndoWouldCountTwice {
+                transactions,
+                cause: crate::storage::CountedTwice::KeptCopies,
+                ..
+            } if *transactions == [TransactionId(1), TransactionId(3)]
         ),
         "counting T2 again would count T1 and T3 at 450, which each source reports once: {refused:?}"
     );
     assert!(setup.snapshot() == before, "the refusal changes nothing");
     assert_eq!(setup.counted(), (2, 900));
+    assert_kept_copies_hint(refused);
+}
+
+/// What the hint and the Skill line say of a refused undo of a mark whose copies named are of the purchase the mark kept, the marked transaction not among them: mark one copy named, never the kept transaction, as a duplicate of the kept transaction, undo again, and repeat only while the undo is refused. They never say the mark stays, that nothing is left to do, or to exclude an import.
+fn assert_kept_copies_hint(refused: StorageError) {
+    const SKILL_STEP: &str = "marks one copy named, never the kept transaction, as a duplicate of the kept transaction, then undoes again, and repeats only while the undo is refused";
+    let hint = crate::ops::OpError::from(refused).hint();
+    assert!(hint.contains(KEPT_STEP), "{hint}");
+    assert!(
+        hint.contains("the kept transaction is among them and the marked transaction is not"),
+        "{hint}"
+    );
+    for text in [hint, skill_line()] {
+        assert!(!text.contains("nothing is left"), "{text}");
+        assert!(!text.contains("exclude an import"), "{text}");
+    }
+    assert!(!hint.contains("the mark stays"), "{hint}");
+    assert!(!hint.contains("exclude"), "{hint}");
+    let skill = skill_line();
+    let sentence = skill
+        .split(". ")
+        .find(|sentence| sentence.contains(SKILL_STEP))
+        .unwrap_or_else(|| panic!("{skill}"));
+    assert!(
+        sentence.contains("the kept transaction among them and the marked transaction not"),
+        "{sentence}"
+    );
+    assert!(!sentence.contains("the mark stays"), "{sentence}");
+    assert!(!sentence.contains("exclude"), "{sentence}");
 }
 
 #[test]
@@ -5216,6 +5248,7 @@ fn follow_the_mark_undo_hint(
         else {
             panic!("{refused:?}");
         };
+        let names = names.clone();
         let stored = transactions(path(setup));
         let held = stored.iter().find(|stored| stored.id == kept).unwrap();
         let copies: Vec<i64> = stored
@@ -5237,6 +5270,7 @@ fn follow_the_mark_undo_hint(
             return marks;
         }
         assert!(hint.contains(KEPT_STEP), "{hint}");
+        assert!(!names.contains(&TransactionId(2)), "{names:?}");
         let copy = copies[0];
         mark(setup, copy, kept.0);
         marks.push((copy, kept.0));
