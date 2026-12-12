@@ -361,7 +361,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Whether a batch after `target` changed the category of `rule` and still stands, its own undo not standing as [`Journal::undo_stands`] says: a rule changed away and back since `target` still counts as changed, and so does one whose correction stands again because its undo was undone. A correction whose undo stands, and the undo of a batch later than `target`, cancel out, so corrections undone newest first each restore their step (ADR-0003 decision 5).
+    /// Whether a batch after `target` changed the category of `rule` and still stands, its own undo not standing as [`Journal::undo_stands`] says: a rule changed away and back since `target` still counts as changed, and so does one whose correction stands again because its undo was undone. The undo of a batch later than `target` is not a change of its own: it reverses that batch, which counts or not by the same test. So a correction whose undo stands cancels out, and corrections undone newest first each restore their step (ADR-0003 decision 5).
     fn rule_changed_since(&self, target: BatchId, rule: RuleId) -> Result<bool, StorageError> {
         let mut statement = self.tx.prepare(
             "SELECT DISTINCT batch_id FROM journal_entries
@@ -619,7 +619,7 @@ impl Journal<'_> {
         Ok(None)
     }
 
-    /// Whether the undo of `batch` stands once this undo of `target` is done: following the batches that undid it, each undo reverses the one before, and `target` is undone by this batch.
+    /// Whether the undo of `batch` stands once this undo of `target` is done: following the batches that undid it, each undo reverses the one before, and `target` is undone by this batch. This is the one test of whether a batch's change stands, which it does exactly when its undo does not: the walk back of a value ([`Journal::standing`], [`Journal::rule_standing`]) and the later changes to a rule ([`Journal::rule_changed_since`]) both use it.
     fn undo_stands(&self, target: BatchId, batch: BatchId) -> Result<bool, StorageError> {
         let mut stands = false;
         let mut next = batch;

@@ -2741,3 +2741,138 @@ async fn history_pages_through_a_chain_of_undos_with_no_entry_without_skipping_o
         );
     }
 }
+
+/// What every sequence of corrections and undos changes: a rule's category, with the transaction it set, or a transaction's category set directly.
+#[derive(Clone, Copy, Debug)]
+enum Subject {
+    Rule,
+    Transaction,
+}
+
+/// One step of a sequence: a correction, or an undo of the batch saved at this place in the order saved.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Correct,
+    Undo(usize),
+}
+
+/// A batch the sequence saved, the place of the batch it undid if it is an undo, and the place of the batch that undid it.
+struct Saved {
+    batch: BatchId,
+    undid: Option<usize>,
+    undone_by: Option<usize>,
+}
+
+/// Whether the change of the batch saved at `place` stands: it does exactly when its undo does not.
+fn stands(saved: &[Saved], place: usize) -> bool {
+    saved[place]
+        .undone_by
+        .is_none_or(|undo| !stands(saved, undo))
+}
+
+/// Runs `steps` on `subject` and checks each undo: it leaves the record as it is, reports it, and saves nothing exactly when a later change to the record still stands, a correction or the undo of an earlier batch, while the undo of a later batch cancels out with it (ADR-0003 decision 5). Then undoes every correction that stands, newest first, through the last undo in its chain, and finds the state the sequence started from. Returns the steps that may follow, or none when the last step saved nothing and so changed nothing to follow.
+async fn run_sequence(subject: Subject, steps: &[Step]) -> Vec<Step> {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let shop = e.add("COFFEE SHOP 1");
+    let classification = match subject {
+        Subject::Rule => merchant(shop, GROCERIES, "COFFEE SHOP"),
+        Subject::Transaction => direct(shop, GROCERIES),
+    };
+    e.classify(&full, vec![classification]).await;
+    let rule = testing::rules(&e.path).first().map(|rule| rule.id);
+    let start = (e.rules(), e.categories());
+    let mut saved: Vec<Saved> = Vec::new();
+    let mut changed = true;
+    for (at, step) in steps.iter().enumerate() {
+        let shown = format!("{subject:?} {:?}", &steps[..=at]);
+        match *step {
+            Step::Correct => {
+                let held = match subject {
+                    Subject::Rule => e.rules()[0].0,
+                    Subject::Transaction => e.category_of(shop).0.unwrap(),
+                };
+                let held = CategoryId(held);
+                // Dining out and Coffee in turn, so a correction can go away from a category and back.
+                let to = if held == DINING { coffee } else { DINING };
+                let batch = match (subject, rule) {
+                    (Subject::Rule, Some(rule)) => e.correct_rule(&full, rule, held, to).await,
+                    _ => e.correct_transaction(&full, shop, held, to).await,
+                };
+                saved.push(Saved {
+                    batch,
+                    undid: None,
+                    undone_by: None,
+                });
+                changed = true;
+            }
+            Step::Undo(place) => {
+                let later = (place + 1..saved.len()).any(|later| {
+                    saved[later].undid.is_none_or(|undid| undid < place) && stands(&saved, later)
+                });
+                let before = (e.rules(), e.categories());
+                let undone = e.undo(&full, saved[place].batch, false).await.unwrap();
+                assert_eq!(!undone.left.is_empty(), later, "{shown}: {undone:?}");
+                if later {
+                    assert_eq!(undone.batch, None, "{shown}");
+                    assert_eq!((e.rules(), e.categories()), before, "{shown}");
+                }
+                changed = undone.batch.is_some();
+                if let Some(batch) = undone.batch {
+                    saved[place].undone_by = Some(saved.len());
+                    saved.push(Saved {
+                        batch,
+                        undid: Some(place),
+                        undone_by: None,
+                    });
+                }
+            }
+        }
+    }
+    let mut next = Vec::new();
+    if changed {
+        next.push(Step::Correct);
+        next.extend(
+            (0..saved.len())
+                .filter(|place| saved[*place].undone_by.is_none())
+                .map(Step::Undo),
+        );
+    }
+    let shown = format!("{subject:?} {steps:?}");
+    for place in (0..saved.len()).rev() {
+        if !(saved[place].undid.is_none() && stands(&saved, place)) {
+            continue;
+        }
+        let mut last = place;
+        while let Some(undo) = saved[last].undone_by {
+            last = undo;
+        }
+        let undone = e.undo(&full, saved[last].batch, false).await.unwrap();
+        assert!(undone.left.is_empty(), "{shown}: {undone:?}");
+        assert!(undone.batch.is_some(), "{shown}");
+    }
+    assert_eq!((e.rules(), e.categories()), start, "{shown}");
+    next
+}
+
+#[tokio::test]
+async fn every_sequence_of_corrections_undos_and_undos_of_undos_up_to_five_steps_undoes_back_to_the_start()
+ {
+    for subject in [Subject::Rule, Subject::Transaction] {
+        let mut pending = vec![vec![Step::Correct]];
+        let mut runs = 0;
+        while let Some(steps) = pending.pop() {
+            let next = run_sequence(subject, &steps).await;
+            runs += 1;
+            if steps.len() < 5 {
+                pending.extend(next.into_iter().map(|step| {
+                    let mut longer = steps.clone();
+                    longer.push(step);
+                    longer
+                }));
+            }
+        }
+        assert!(runs > 50, "{subject:?}: {runs}");
+    }
+}
