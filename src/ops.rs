@@ -738,13 +738,13 @@ impl OpError {
                 cause: CountedTwice::Copies,
                 ..
             } => {
-                "nothing changed; the transactions named are counted copies of one purchase, more than any live source reports once the import is included again: exclude the other import that reports one of them, then undo again; when no other import reports one of them, mark the import's copy as a duplicate of the other copy named, then undo again"
+                "nothing changed; the transactions named are counted copies of one purchase, more than any live source reports once the import is included again: exclude the other import that reports one of them, then undo again; when no other import reports one of them, mark each copy the import reports as a duplicate of a copy named that another source reports, then undo again"
             }
             Self::UndoWouldCountTwice {
                 cause: CountedTwice::Reported,
                 ..
             } => {
-                "nothing changed; besides the marked transaction, the transactions named already count this purchase as often as any live source reports it, so the mark stays and nothing is left to do"
+                "nothing changed; besides the marked transaction, the transactions named already count the marked transaction's row as often as any live source reports it, so the mark stays; when a transaction named is also a copy of the purchase the mark kept, mark it as a duplicate of the kept transaction too"
             }
             Self::UndoWouldCountTwice {
                 cause: CountedTwice::Kept,
