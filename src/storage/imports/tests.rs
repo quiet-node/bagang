@@ -2435,14 +2435,53 @@ fn the_undo_of_a_mark_whose_kept_transaction_s_link_moved_to_another_copy_is_ref
 }
 
 #[test]
-fn the_undo_of_a_mark_whose_kept_transaction_s_link_moved_is_accepted_once_the_provider_no_longer_reports_that_link()
+fn the_undo_of_a_mark_whose_kept_transaction_s_link_moved_stays_refused_once_the_provider_removes_that_identifier_while_a_file_keeps_the_copy_counted()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let mark = a_mark_whose_kept_transaction_s_link_moved(&setup, &bank);
+    setup.provider_update(&bank, vec![], &["p-2"]);
+    assert_eq!(
+        setup.counted(),
+        (1, 400),
+        "the file still reports the purchase on T1"
+    );
+    let before = setup.snapshot();
+
+    let refused = setup.undo_mark(mark).unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice { batch, transactions }
+                if *batch == mark && *transactions == [TransactionId(3), TransactionId(1)]
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(setup.snapshot(), before, "nothing changes");
+}
+
+#[test]
+fn the_undo_of_a_mark_whose_kept_transaction_s_link_moved_is_accepted_once_the_kept_transaction_is_counted_again()
  {
     let setup = setup();
     let bank = setup.bank();
     let mark = a_mark_whose_kept_transaction_s_link_moved(&setup, &bank);
     setup.undo_mark(mark).unwrap_err();
-    setup.provider_update(&bank, vec![], &["p-2"]);
-    assert_eq!(setup.counted(), (1, 400), "the file still reports T1");
+    setup.sync(
+        &bank,
+        vec![provider("p-3", 400, "2026-12-01", "BUS", false)],
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [
+            (1, "p-1".to_owned(), false),
+            (2, "p-2".to_owned(), false),
+            (1, "p-2".to_owned(), true),
+            (2, "p-3".to_owned(), true),
+        ],
+        "the provider's new copy links T2, so T2 is counted again"
+    );
 
     assert_eq!(setup.undo_mark(mark).unwrap(), 1);
 
@@ -2450,14 +2489,10 @@ fn the_undo_of_a_mark_whose_kept_transaction_s_link_moved_is_accepted_once_the_p
         crate::storage::testing::duplicates(path(&setup)),
         [None, None, None]
     );
-    let counted: Vec<bool> = transactions(path(&setup))
-        .iter()
-        .map(|stored| stored.counted)
-        .collect();
     assert_eq!(
-        counted,
-        [true, false, true],
-        "no source reports the purchase T2 stood for, so T3 counts as its own"
+        setup.counted(),
+        (3, 1200),
+        "the provider reports two purchases, on T1 and T2, and T3 is the owner's own"
     );
 }
 
