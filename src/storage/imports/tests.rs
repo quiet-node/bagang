@@ -4726,7 +4726,7 @@ fn undoing_the_mark_by_mistake_of_one_of_a_file_s_two_purchases_beside_a_correct
 }
 
 #[test]
-fn undoing_the_exclusions_of_two_imports_of_the_same_two_purchases_beside_a_corrected_provider_copy_counts_them_twice_at_most()
+fn undoing_the_exclusions_of_two_imports_of_the_same_two_purchases_beside_a_corrected_provider_copy_counts_them_as_two()
  {
     let setup = setup();
     let bank = setup.bank();
@@ -4769,7 +4769,7 @@ fn undoing_the_exclusions_of_two_imports_of_the_same_two_purchases_beside_a_corr
 }
 
 #[test]
-fn undoing_the_exclusion_of_a_file_s_two_purchases_a_provider_reports_both_of_counts_them_twice() {
+fn undoing_the_exclusion_of_a_file_s_two_purchases_a_provider_reports_both_of_counts_them_as_two() {
     let setup = setup();
     let bank = setup.bank();
     setup.sync(
@@ -4881,7 +4881,7 @@ impl TwoRowsModel {
     }
 }
 
-/// Every order of the five steps, each once, where the undo of the exclusion and the mark follow them, and the mark follows the provider step: the owner marks a file row as a duplicate of the provider's copy at the same amount and date.
+/// Every order of the five steps, each once, where the undo of the exclusion and the mark follow them, and the mark follows the provider step: the owner marks a file row as a duplicate of the provider's copy at the same amount and date. A mark made while T1 is still at 400, followed by a correction while the file is live, loses a purchase through the correction's re-match and the `Kept` refusal; that is issue #180, outside these orders.
 fn every_two_rows_order() -> Vec<Vec<TwoRowsStep>> {
     use TwoRowsStep::*;
     const STEPS: [TwoRowsStep; 5] = [Exclude, Provider, Mark, UndoExclusion, UndoMark];

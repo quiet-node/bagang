@@ -38,9 +38,6 @@ enum Flag {
     },
 }
 
-/// A purchase as its copies share it: the account, the amount in cents, and the posted date, as stored.
-pub(super) type Purchase = (i64, i64, String);
-
 /// One change to a category that the batch applying an approved request made.
 enum Applied {
     /// The category was renamed from `old` to `new`.
@@ -177,17 +174,15 @@ impl Journal<'_> {
         target: BatchId,
         transaction: TransactionId,
     ) -> Result<(), StorageError> {
-        let purchase: Option<Purchase> = self
-            .tx
-            .query_row(
-                "SELECT account_id, amount, posted_date FROM counted_transactions WHERE id = ?1",
-                params![transaction.0],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let copies = match purchase {
-            Some(purchase) => self.counted_beyond_reported(&purchase)?,
-            None => Vec::new(),
+        let counted: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
+            params![transaction.0],
+            |row| row.get(0),
+        )?;
+        let copies = if counted {
+            self.counted_beyond_reported(transaction)?
+        } else {
+            Vec::new()
         };
         if copies.is_empty() {
             Ok(())
@@ -200,22 +195,26 @@ impl Journal<'_> {
         }
     }
 
-    /// The counted copies of `purchase`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13); none otherwise. A source reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group.
+    /// The counted copies of the purchase of `transaction`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13); none otherwise. A source reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group.
     pub(super) fn counted_beyond_reported(
         &self,
-        purchase: &Purchase,
+        transaction: TransactionId,
     ) -> Result<Vec<TransactionId>, StorageError> {
-        let (account, amount, posted) = purchase;
         let mut statement = self.tx.prepare(
             "WITH copies AS (
-                 SELECT id FROM counted_transactions
-                 WHERE account_id = ?1 AND amount = ?2 AND posted_date = ?3
+                 SELECT copies.id FROM counted_transactions AS copies
+                 JOIN transactions AS purchase ON purchase.id = ?1
+                     AND copies.account_id = purchase.account_id AND copies.amount = purchase.amount
+                     AND copies.posted_date = purchase.posted_date
              ),
              reached AS (
-                 SELECT DISTINCT links.provider_connection_id, links.file_import_id, copies.id
-                 FROM live_transaction_links AS links
-                 JOIN transactions AS reporting ON reporting.id = links.transaction_id
-                 JOIN copies ON copies.id = coalesce(reporting.duplicate_of_id, reporting.id)
+                 SELECT links.provider_connection_id, links.file_import_id, copies.id
+                 FROM copies JOIN live_transaction_links AS links ON links.transaction_id = copies.id
+                 UNION
+                 SELECT links.provider_connection_id, links.file_import_id, marked.duplicate_of_id
+                 FROM transactions AS marked
+                 JOIN live_transaction_links AS links ON links.transaction_id = marked.id
+                 WHERE marked.duplicate_of_id IN (SELECT id FROM copies)
              ),
              reported AS (
                  SELECT count(*) AS copies FROM reached
@@ -225,9 +224,8 @@ impl Journal<'_> {
              WHERE (SELECT count(*) FROM copies) > (SELECT max(copies) FROM reported)
              ORDER BY id",
         )?;
-        let rows = statement.query_map(params![account, amount, posted], |row| {
-            row.get(0).map(TransactionId)
-        })?;
+        let rows =
+            statement.query_map(params![transaction.0], |row| row.get(0).map(TransactionId))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
