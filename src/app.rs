@@ -123,7 +123,7 @@ pub enum Command {
         /// Show what would change, and save nothing.
         #[arg(long)]
         preview: bool,
-        /// Undo an owner batch instead: the exclusion of an import, the closing of an account, or a duplicate mark. An owner command: it needs no key and runs over the owner socket. Any other owner batch, and a bank sync, cannot be undone.
+        /// Undo an owner batch instead: the exclusion of an import, the closing of an account, a duplicate mark, or an approved rename, merge, or change of kind of a category. Each command that writes such a batch prints its identifier. An owner command: it needs no key and runs over the owner socket. An approved new category is not undone; merge it into another. Any other owner batch, and a bank sync, cannot be undone.
         #[arg(long, conflicts_with = "preview")]
         owner: bool,
     },
@@ -283,7 +283,7 @@ pub enum RequestCommand {
         #[arg(long)]
         cursor: Option<i64>,
     },
-    /// Approve a waiting request, by the identifier the list shows, and make its change now.
+    /// Approve a waiting request, by the identifier the list shows, and make its change now. Prints the batch that made it: bagang undo <batch> --owner undoes a rename, a merge, or a change of kind.
     Approve {
         /// The request's identifier.
         id: i64,

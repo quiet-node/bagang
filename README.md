@@ -55,7 +55,7 @@ This leaves the data folder, which holds the database and its backups, in place 
 
 ## For agents
 
-The Agent Skill that teaches an agent to use the `bagang` command-line tool is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. Key limits hold only against an agent that cannot run programs under your account. An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under your account. The command-line tool is for you and for agents you supervise. No agent is listed as supported yet.
+The Agent Skill that teaches an agent to use the `bagang` command-line tool is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. Key limits hold only against an agent that cannot run programs under your account. An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under your account. The command-line tool is for you and for agents you supervise. Bagang cannot stop an agent from sending out data it was allowed to read, so an agent that reads bank text should also have no way to send messages or reach the web: that is a second setup rule beside the first, and the risk that remains if you ignore it ([ADR-0008](docs/decisions/0008-untrusted-bank-text.md)). The Skill tells an agent never to send transaction data anywhere and never to open a link found in bank text. No agent is listed as supported yet.
 
 ## Documents
 

@@ -23,9 +23,9 @@ use axum::response::Response;
 use rmcp::handler::server::tool::{Extension, InputResponses, RequestState as EchoedState};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResponse, CallToolResult, ContentBlock, ElicitRequest, ElicitRequestParams,
-    ElicitResult, ElicitationAction, ElicitationSchema, Implementation, InputRequest,
-    InputRequiredResult, ProtocolVersion, ServerCapabilities, ServerConfig,
+    CallToolResponse, CallToolResult, ClientResult, ContentBlock, ElicitRequest,
+    ElicitRequestParams, ElicitResult, ElicitationAction, ElicitationSchema, Implementation,
+    InputRequest, InputRequiredResult, ProtocolVersion, ServerCapabilities, ServerConfig,
 };
 use rmcp::model::{PingRequest, ServerRequest};
 use rmcp::schemars::{JsonSchema, Schema, SchemaGenerator};
@@ -283,6 +283,9 @@ const QUESTION: &str = "owner_approval";
 /// The longest the engine waits for the client's dialog: a held request lapses after 7 days (ADR-0009 decision 4). Waiting is not bounded by the request time limit (ADR-0012 decision 3). A 2025-11-25 client must also answer the engine's pings while it waits.
 const DIALOG_WAIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// The reason the engine gives the client when it cancels its question.
+const STOPPED_WAITING: &str = "the engine stopped waiting; the request waits for the owner";
+
 /// The most questions that wait for a client of the 2026-07-28 revision at once, and the most answered questions kept so a call sent again learns the state. Past the first, a request is held and waits for the owner command; past the second, the oldest answered question is forgotten.
 const ASKED_LIMIT: usize = 1024;
 
@@ -508,7 +511,7 @@ impl Tools {
         Ok(envelope(result, agent.as_deref()))
     }
 
-    /// Asks a client of the 2025-11-25 revision with `elicitation/create` while its call waits, and applies the answer to `held` alone. The question is sent only when the key that made the request opened the session, since only that key may answer in it ([`session_keys`]). While it waits, the engine pings the client every [`Tools::beat`]: each ping keeps the session from ending idle, and a ping left unanswered for a beat ends the wait, and so does the client's cancel of the call. Cancel, an error, an unanswered ping, or no answer within [`DIALOG_WAIT`] leaves the request waiting for the owner command.
+    /// Asks a client of the 2025-11-25 revision with `elicitation/create` while its call waits, and applies the answer to `held` alone. The question is sent only when the key that made the request opened the session, since only that key may answer in it ([`session_keys`]). While it waits, the engine pings the client every [`Tools::beat`]: each ping keeps the session from ending idle, and a ping left unanswered for a beat ends the wait, and so does the client's cancel of the call. Cancel, an error, an unanswered ping, or no answer within [`DIALOG_WAIT`] leaves the request waiting for the owner command. When the wait ends before the client responded, the engine sends `notifications/cancelled` for its `elicitation/create`, as the protocol asks of a party that stops waiting for its own request; once the client has responded, its request is over and nothing is cancelled.
     async fn ask_in_this_call(
         &self,
         parts: &axum::http::request::Parts,
@@ -527,29 +530,42 @@ impl Tools {
         let Some(question) = self.question(&caller, &held).await? else {
             return Ok(held);
         };
-        let mut asked = std::pin::pin!(
-            context
-                .peer
-                .create_elicitation_with_timeout(question, Some(DIALOG_WAIT))
-        );
+        let request = ServerRequest::ElicitRequest(ElicitRequest::new(question));
+        let Ok(mut asked) = context
+            .peer
+            .send_request_with_option(request, PeerRequestOptions::no_options())
+            .await
+        else {
+            return Ok(held);
+        };
         // Each ping is sent from this task, so rmcp carries it on this call's stream. A cancel of the call is read first, so an answer that arrives with or after it applies nothing.
-        let asked = loop {
-            tokio::select! {
-                biased;
-                () = context.ct.cancelled() => break None,
-                asked = &mut asked => break asked.ok(),
-                () = tokio::time::sleep(self.beat) => {}
-            }
-            tokio::select! {
-                biased;
-                () = context.ct.cancelled() => break None,
-                asked = &mut asked => break asked.ok(),
-                alive = ping(&context.peer, self.beat) => if !alive {
-                    break None;
-                },
+        let replied = {
+            let mut reply = std::pin::pin!(tokio::time::timeout(DIALOG_WAIT, &mut asked.rx));
+            loop {
+                tokio::select! {
+                    biased;
+                    () = context.ct.cancelled() => break None,
+                    replied = &mut reply => break replied.ok(),
+                    () = tokio::time::sleep(self.beat) => {}
+                }
+                tokio::select! {
+                    biased;
+                    () = context.ct.cancelled() => break None,
+                    replied = &mut reply => break replied.ok(),
+                    alive = ping(&context.peer, self.beat) => if !alive {
+                        break None;
+                    },
+                }
             }
         };
-        if let Some(answer) = asked.as_ref().and_then(dialog_answer) {
+        let Some(replied) = replied else {
+            // The engine gave up on its own request, so it cancels it and the client can close the dialog. When the client is gone the cancel cannot be sent, and the request waits all the same.
+            let _ = asked.cancel(Some(STOPPED_WAITING.to_owned())).await;
+            return Ok(held);
+        };
+        if let Ok(Ok(ClientResult::ElicitResult(result))) = replied
+            && let Some(answer) = dialog_answer(&result)
+        {
             held.state = self.answer(caller, held.id, Some(answer)).await?;
         }
         Ok(held)

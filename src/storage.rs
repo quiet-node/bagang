@@ -60,6 +60,8 @@ pub(crate) use sync::{
     Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, TransactionId,
 };
 pub(crate) use sync_status::AccountStatus;
+#[cfg(test)]
+pub(crate) use undo::RULE_CHANGED;
 pub(crate) use upgrade::SCHEMA_VERSION;
 
 use connection::Role;
@@ -117,6 +119,22 @@ pub(crate) enum StorageError {
     #[error("a category the request names changed after it was made")]
     CategoryChanged {
         category: CategoryId,
+        batch: BatchId,
+    },
+    /// An undo would give a rule or a transaction `category`, which the batch `batch` merged into another since (ADR-0003 decision 5).
+    #[error("the category an undo would restore was merged into another since")]
+    CategoryMerged {
+        category: CategoryId,
+        batch: BatchId,
+    },
+    /// The owner's undo of a rename would give `category` back a name another category took since (ADR-0009 decision 6).
+    #[error("another category holds the name the undo would give back")]
+    OldNameTaken(CategoryId),
+    /// A change of kind, its approval, or the owner's undo of an approved one would change the kind of `category` while `merged` is merged into it by the batch `batch`, so the transactions the merge moved would change kind with it (ADR-0009 decisions 5 and 7).
+    #[error("another category is merged into the category whose kind would change")]
+    CategoryHoldsMerge {
+        category: CategoryId,
+        merged: CategoryId,
         batch: BatchId,
     },
     /// No account has this identifier.
@@ -326,7 +344,7 @@ fn connect(
 impl Database {
     /// Writes one batch: the batch row, then `change`, which records each change and its journal entry through the [`Journal`], all in one immediate transaction on the write connection.
     ///
-    /// A change that writes no journal entry, and a preview, are rolled back, and the reply holds `None` for the batch. An error from `change`, its own or a storage error, rolls back everything.
+    /// A change that writes no journal entry, unless it is an undo that settled its target ([`Journal::settle`]), and a preview, are rolled back, and the reply holds `None` for the batch. An error from `change`, its own or a storage error, rolls back everything.
     pub(crate) fn write<T, E>(
         &self,
         batch: NewBatch,

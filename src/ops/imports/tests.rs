@@ -8,7 +8,7 @@ use crate::ops::{
     create_account,
 };
 use crate::storage::testing::{StoredBatch, batches, file_imports, file_links, transactions};
-use crate::storage::{self, AccountId, DATABASE_FILE, Database, ImportId, Opened};
+use crate::storage::{self, AccountId, BatchId, DATABASE_FILE, Database, ImportId, Opened};
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -623,7 +623,10 @@ async fn excluding_an_import_stops_counting_its_transactions_and_keeps_them() {
     let report = fixture.import_csv(file, debit_credit()).await.unwrap();
     assert_eq!(
         fixture.exclude(report.import).await.unwrap(),
-        ExcludedImport { excluded: true }
+        ExcludedImport {
+            excluded: true,
+            batch: Some(BatchId(3))
+        }
     );
     let stored = transactions(&fixture.path);
     assert_eq!(stored.len(), 1);
@@ -638,7 +641,10 @@ async fn excluding_an_import_stops_counting_its_transactions_and_keeps_them() {
     );
     assert_eq!(
         fixture.exclude(report.import).await.unwrap(),
-        ExcludedImport { excluded: false },
+        ExcludedImport {
+            excluded: false,
+            batch: None
+        },
         "sent twice, the second changes nothing"
     );
     assert_eq!(batches(&fixture.path).len(), 3);
