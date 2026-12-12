@@ -783,7 +783,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// The transaction this connection reports under `identifier`, whose facts this update applied before its removals. When `rematch`, because the update changed its amount or posted date, it is matched again as a newly reported one would be (ADR-0006 decision 6): when another transaction of the new facts, which the connection does not report, has more live sources than the held one has besides this connection, the connection's link moves to it, and the move is added to `moved` as (copy, transaction kept) for its category to carry.
+    /// The transaction this connection reports under `identifier`, whose facts this update applied before its removals. When `rematch`, because the update changed its amount or posted date, it is matched again as a newly reported one would be (ADR-0006 decision 6): when another transaction of the new facts, which the connection does not report, has more live sources than the held one has besides this connection, the connection's link moves to it, unless the held one is counted and, with the link left on it, no purchase of the new facts is counted more often than the live source that reports the most of its copies, as [`Journal::counted_beyond_reported`] counts them, a source's rows marked as a duplicate of a copy included: then the move would count one of the purchases a source reports no more. The move is added to `moved` as (copy, transaction kept) for its category to carry.
     fn match_again(
         &mut self,
         connection: ConnectionId,
@@ -802,13 +802,19 @@ impl Journal<'_> {
         let Some(matched) = self.matching(connection, reported)? else {
             return Ok(held.transaction);
         };
-        let more: bool = self.tx.query_row(
+        let (more, counted): (bool, bool) = self.tx.query_row(
             "SELECT (SELECT count(*) FROM live_transaction_links WHERE transaction_id = ?1)
-                 > (SELECT count(*) FROM live_transaction_links WHERE transaction_id = ?2) - 1",
+                     > (SELECT count(*) FROM live_transaction_links WHERE transaction_id = ?2) - 1,
+                 EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?2)",
             params![matched.0, held.transaction.0],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        if !more {
+        if !more
+            || (counted
+                && self
+                    .counted_beyond_reported(&[held.transaction])?
+                    .is_empty())
+        {
             return Ok(held.transaction);
         }
         self.end(held.link)?;
