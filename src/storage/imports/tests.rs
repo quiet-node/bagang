@@ -2464,6 +2464,25 @@ fn a_provider_removal_after_its_correction_of_a_file_s_row_counts_the_file_s_row
     );
 }
 
+#[test]
+fn a_purchase_the_provider_removed_and_sends_again_corrected_never_rewrites_the_copy_a_file_reports()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup.resend(&bank, provider("p-1", 450, "2026-12-01", "BUS", false));
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (450, true)],
+        "the file's copy stays as the file reports it, and the corrected purchase is a transaction of its own"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [(1, "p-1".to_owned(), false), (2, "p-1".to_owned(), true)]
+    );
+}
+
 /// A copy at 450 that a file reports, with the file excluded. Returns the exclusion's batch.
 fn an_excluded_copy_at_450(setup: &Setup, bank: &Bank) -> crate::storage::BatchId {
     let imported = setup
