@@ -182,7 +182,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction since: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a link move cannot be undone, so it refuses the undo while the kept transaction is not counted, even while the transaction it leads to is not counted either: a source that counts the purchase again there would count it beside `transaction`.
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction since: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a link move cannot be undone, so it refuses the undo while the kept transaction is not counted, even while the transaction it leads to is not counted either: a source that counts the purchase again there would count it beside `transaction`. A path of link moves alone that leads to a counted copy of `transaction`'s own purchase refuses nothing here: the count decides, as [`Self::counted_beside`] says.
     fn counted_once(
         &self,
         target: BatchId,
@@ -190,14 +190,16 @@ impl Journal<'_> {
         of: TransactionId,
     ) -> Result<(), StorageError> {
         let mut kept = of;
+        let mut moves_only = true;
         let mut seen = BTreeSet::from([transaction, of]);
         while let Some(next) = self.leads_to(target, kept)? {
             if !seen.insert(next) {
                 break;
             }
+            moves_only &= self.marking(kept)?.0.is_none();
             kept = next;
         }
-        if kept != of {
+        if kept != of && !(moves_only && self.counted_beside(transaction, kept)?) {
             return Err(StorageError::UndoWouldCountTwice {
                 batch: target,
                 transactions: vec![transaction, kept],
@@ -205,6 +207,25 @@ impl Journal<'_> {
             });
         }
         Ok(())
+    }
+
+    /// Whether `kept`, which bank link moves made after the mark of `transaction` lead to, is a counted copy of `transaction`'s own purchase, of its account, amount and posted date, and, with `transaction` counted again when it has a live link, no copy of that purchase is counted more often than the live source that reports the most of its copies ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). Then `kept` holds another purchase a source reports beside `transaction`'s, such as the other of a file's two purchases, and the undo counts both (decision 6: two purchases one source reports stay two). A copy of another purchase is beyond what the count can compare, so the moves decide.
+    fn counted_beside(
+        &self,
+        transaction: TransactionId,
+        kept: TransactionId,
+    ) -> Result<bool, StorageError> {
+        let copy: bool = self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM counted_transactions AS kept
+                 JOIN transactions AS marked ON marked.account_id = kept.account_id
+                     AND marked.amount = kept.amount AND marked.posted_date = kept.posted_date
+                 WHERE kept.id = ?1 AND marked.id = ?2
+             )",
+            params![kept.0, transaction.0],
+            |row| row.get(0),
+        )?;
+        Ok(copy && self.counted_beyond_reported(&[transaction])?.is_empty())
     }
 
     /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `transaction`, counted again, leaves its purchase, or the purchase of `of`, which its source no longer reaches through the mark, counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The refusal names the counted copies, with the cause [`CountedTwice::Reported`] when `transaction` is among them, and [`CountedTwice::KeptCopies`] when only the purchase of `of` is counted too often, as when a mark across amounts kept a transaction a provider's correction then gave the amount of another copy the marked transaction's source reports. Two purchases one source reports stay two, even while the other is marked as a duplicate of a copy.
