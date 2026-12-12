@@ -2185,6 +2185,773 @@ fn a_link_a_removal_would_move_onto_a_copy_the_same_update_modifies_away_stays()
     );
 }
 
+// A provider's correction of a transaction another source also links (ADR-0006 decision 14, issue #159).
+
+/// The bank's identifier of the row a file in `format` reports at 400: an OFX row carries one, a CSV row none.
+fn identifier(format: Format) -> Option<&'static str> {
+    (format == Format::Ofx).then_some("fit-1")
+}
+
+/// One purchase at 400 that the provider reports as `p-1` and a file in `format` also reports. Returns the file's import.
+fn a_purchase_the_provider_and_a_file_report(
+    setup: &Setup,
+    bank: &Bank,
+    format: Format,
+) -> ImportId {
+    setup.sync(bank, vec![provider("p-1", 400, "2026-12-01", "BUS", false)]);
+    let imported = setup
+        .import(
+            bank.account,
+            format,
+            vec![row(identifier(format), 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    assert_eq!((imported.added, imported.linked), (0, 1));
+    imported.import
+}
+
+/// The provider's correction of `p-1` to 450, with the removal of the transactions it supplied under `removed`.
+fn correct_p1(setup: &Setup, bank: &Bank, removed: &[&str]) -> Applied {
+    setup.provider_changes(
+        bank,
+        vec![],
+        vec![provider("p-1", 450, "2026-12-01", "BUS", false)],
+        removed,
+    )
+}
+
+/// Each transaction's amount and whether it is counted, in the order stored.
+fn amounts(setup: &Setup) -> Vec<(i64, bool)> {
+    transactions(path(setup))
+        .into_iter()
+        .map(|stored| (stored.amount, stored.counted))
+        .collect()
+}
+
+/// The owner's mark of `transaction` as a duplicate of `of`.
+fn mark(setup: &Setup, transaction: i64, of: i64) {
+    setup
+        .database
+        .write(
+            owner(Operation::MarkDuplicate),
+            Mode::Save,
+            move |journal| journal.mark_duplicate(TransactionId(transaction), TransactionId(of)),
+        )
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn a_provider_correction_of_a_transaction_a_file_also_reports_leaves_it_as_the_file_reports_it_and_adds_the_corrected_purchase()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let import = a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    let applied = correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        (
+            applied.added,
+            applied.linked,
+            applied.updated,
+            applied.removed
+        ),
+        (1, 0, 0, 1),
+        "a removal of the purchase at 400 and a new report of it at 450"
+    );
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (450, true)],
+        "the file's copy stays as the file reports it, and the corrected purchase is a transaction of its own"
+    );
+    assert_eq!(setup.counted(), (2, 850));
+    assert_eq!(
+        setup.all_links(),
+        [
+            (1, Some(bank.connection.0), None),
+            (1, None, Some(import.0)),
+            (2, Some(bank.connection.0), None)
+        ],
+        "the file's link stays on its copy"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [(1, "p-1".to_owned(), false), (2, "p-1".to_owned(), true)]
+    );
+    let batch = applied.batch.unwrap();
+    let corrected: Vec<((&str, i64), Option<String>)> = entries(path(&setup))
+        .into_iter()
+        .filter(|entry| entry.batch == batch.0)
+        .map(|entry| (entry.record, entry.field))
+        .collect();
+    assert_eq!(
+        corrected,
+        [
+            (("transaction_link_id", 1), Some("removed_at".to_owned())),
+            (("transaction_id", 2), None),
+            (("transaction_link_id", 3), None)
+        ],
+        "no fact of the file's copy changes"
+    );
+    let totals = setup
+        .database
+        .read(|reader| {
+            reader.overview("2026-12-01".parse().unwrap(), "2026-12-31".parse().unwrap())
+        })
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (totals.uncategorized.total, totals.uncategorized.count),
+        (Cents::new(850), 2),
+        "the sources disagree on the amount, so the overview counts both until the owner marks one"
+    );
+    mark(&setup, 1, 2);
+    assert_eq!(
+        setup.counted(),
+        (1, 450),
+        "the owner's mark counts the purchase once, at the provider's amount"
+    );
+}
+
+/// The provider corrects a purchase a file in `format` also reports, then the same file is imported again, still at 400.
+fn a_file_imported_again_after_a_correction(format: Format) {
+    let setup = setup();
+    let bank = setup.bank();
+    a_purchase_the_provider_and_a_file_report(&setup, &bank, format);
+    correct_p1(&setup, &bank, &[]);
+    let again = setup
+        .import(
+            bank.account,
+            format,
+            vec![row(identifier(format), 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    assert_eq!(
+        (again.added, again.linked),
+        (0, 1),
+        "the first file's copy is still at 400, so the row links to it"
+    );
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (450, true)],
+        "a visible duplicate: the files report 400 and the provider 450"
+    );
+    mark(&setup, 1, 2);
+    assert_eq!(
+        setup.counted(),
+        (1, 450),
+        "the owner's mark counts the purchase once"
+    );
+}
+
+#[test]
+fn a_csv_file_imported_again_after_a_provider_correction_links_to_the_file_s_copy_the_owner_s_mark_counts_once()
+ {
+    a_file_imported_again_after_a_correction(Format::Csv);
+}
+
+#[test]
+fn an_ofx_file_imported_again_after_a_provider_correction_links_to_the_file_s_copy_the_owner_s_mark_counts_once()
+ {
+    a_file_imported_again_after_a_correction(Format::Ofx);
+}
+
+#[test]
+fn a_correction_by_a_new_connection_of_a_purchase_the_removed_connection_still_reports_leaves_its_copy_and_adds_the_corrected_purchase()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let new = setup.reconnect(&bank, "item-2");
+    let applied = setup.sync(&new, vec![provider("q-1", 400, "2026-12-01", "BUS", false)]);
+    assert_eq!((applied.added, applied.linked), (0, 1));
+    setup.provider_changes(
+        &new,
+        vec![],
+        vec![provider("q-1", 450, "2026-12-01", "BUS", false)],
+        &[],
+    );
+    assert_eq!(amounts(&setup), [(400, true), (450, true)]);
+    assert_eq!(setup.counted(), (2, 850));
+    assert_eq!(
+        provider_links(path(&setup)),
+        [
+            (1, "p-1".to_owned(), true),
+            (1, "q-1".to_owned(), false),
+            (2, "q-1".to_owned(), true)
+        ],
+        "the removed connection's link stays live on the copy it reports"
+    );
+}
+
+#[test]
+fn a_provider_update_that_corrects_a_transaction_a_file_also_reports_is_never_undone() {
+    let setup = setup();
+    let bank = setup.bank();
+    a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    let batch = correct_p1(&setup, &bank, &[]).batch.unwrap();
+    let key = agent_key(&setup.path);
+    let before = (
+        entries(path(&setup)).len(),
+        crate::storage::testing::batches(path(&setup)).len(),
+    );
+    let by_owner = setup
+        .database
+        .write(owner(Operation::Undo), Mode::Save, move |journal| {
+            journal.owner_undo(batch)
+        })
+        .blocking_recv()
+        .unwrap()
+        .unwrap_err();
+    let agent = NewBatch {
+        actor: Actor::Agent(key),
+        operation: Operation::Undo,
+        now: now(),
+    };
+    let by_agent = setup
+        .database
+        .write(agent, Mode::Save, move |journal| journal.undo(batch))
+        .blocking_recv()
+        .unwrap()
+        .unwrap_err();
+    for error in [by_owner, by_agent] {
+        assert!(
+            matches!(error, StorageError::BatchNotUndoable { batch: refused, .. } if refused == batch),
+            "{error:?}"
+        );
+    }
+    assert_eq!(
+        (
+            entries(path(&setup)).len(),
+            crate::storage::testing::batches(path(&setup)).len()
+        ),
+        before
+    );
+    assert_eq!(setup.counted(), (2, 850));
+}
+
+#[test]
+fn excluding_the_file_after_a_provider_correction_of_its_row_keeps_the_purchase_counted_once_at_the_corrected_amount()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let import = a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    correct_p1(&setup, &bank, &[]);
+    setup.exclude(import).unwrap();
+    assert_eq!(amounts(&setup), [(400, false), (450, true)]);
+}
+
+#[test]
+fn a_provider_removal_after_its_correction_of_a_file_s_row_counts_the_file_s_row_as_the_file_reports_it()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    correct_p1(&setup, &bank, &[]);
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (450, false)],
+        "the file's copy stays as the file reports it"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [(1, "p-1".to_owned(), false), (2, "p-1".to_owned(), false)]
+    );
+}
+
+#[test]
+fn a_purchase_the_provider_removed_and_sends_again_corrected_never_rewrites_the_copy_a_file_reports()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup.resend(&bank, provider("p-1", 450, "2026-12-01", "BUS", false));
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (450, true)],
+        "the file's copy stays as the file reports it, and the corrected purchase is a transaction of its own"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [(1, "p-1".to_owned(), false), (2, "p-1".to_owned(), true)]
+    );
+}
+
+/// A copy at 450 that a file reports, with the file excluded. Returns the exclusion's batch.
+fn an_excluded_copy_at_450(setup: &Setup, bank: &Bank) -> crate::storage::BatchId {
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    let (Some(exclusion), true) = setup.exclude(imported.import).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    exclusion
+}
+
+#[test]
+fn undoing_the_exclusion_of_a_file_whose_copy_a_correction_rewrote_another_transaction_onto_is_refused_until_the_owner_marks_it()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let exclusion = an_excluded_copy_at_450(&setup, &bank);
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        amounts(&setup),
+        [(450, true), (450, false)],
+        "no other source links the provider's transaction, so the correction rewrites it, and the excluded file's copy is not counted"
+    );
+    let error = setup.undo_exclusion(exclusion).unwrap_err();
+    assert!(
+        matches!(error, StorageError::UndoWouldCountTwice { batch, .. } if batch == exclusion),
+        "{error:?}"
+    );
+    assert_eq!(amounts(&setup), [(450, true), (450, false)]);
+    mark(&setup, 2, 1);
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(setup.counted(), (1, 450));
+}
+
+#[test]
+fn undoing_the_exclusion_of_a_file_whose_copy_a_correction_of_a_shared_transaction_matched_counts_the_purchase_once()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    let exclusion = an_excluded_copy_at_450(&setup, &bank);
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (450, true)],
+        "the first file's copy stays at 400, and the corrected purchase matches the excluded file's copy"
+    );
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(
+        setup.counted(),
+        (2, 850),
+        "the provider and the second file report the copy at 450 once"
+    );
+}
+
+#[test]
+fn undoing_an_exclusion_after_a_correction_moved_the_provider_s_link_off_the_file_s_copy_is_refused_as_after_a_removal()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let first = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    let (Some(exclusion), true) = setup.exclude(first.import).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    setup.sync(
+        &bank,
+        vec![provider("p-2", 400, "2026-12-01", "BUS", false)],
+    );
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup.resend(&bank, provider("p-1", 400, "2026-12-01", "BUS", false));
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (400, true)],
+        "the provider reports two purchases at 400"
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        amounts(&setup),
+        [(400, false), (400, true), (450, true)],
+        "the correction moved p-1 onto the copy at 450, as a removal would end it"
+    );
+    let error = setup.undo_exclusion(exclusion).unwrap_err();
+    assert!(
+        matches!(error, StorageError::UndoWouldCountTwice { batch, .. } if batch == exclusion),
+        "{error:?}"
+    );
+    assert_eq!(amounts(&setup), [(400, false), (400, true), (450, true)]);
+}
+
+/// The purchase at 400 that the provider and a first file report, and a copy at 450 that a second file reports, imported before the provider's correction: the sources disagree on the amount, so two are counted. Returns the first file's import.
+fn a_shared_purchase_beside_a_copy_at_450(setup: &Setup, bank: &Bank) -> ImportId {
+    let first = a_purchase_the_provider_and_a_file_report(setup, bank, Format::Csv);
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    assert_eq!(amounts(setup), [(400, true), (450, true)]);
+    first
+}
+
+#[test]
+fn a_correction_to_the_amount_of_a_copy_another_file_reports_moves_the_provider_s_link_to_it_and_leaves_the_first_file_s_copy_as_it_reports_it()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    a_shared_purchase_beside_a_copy_at_450(&setup, &bank);
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (450, true)],
+        "two counted before the correction, and no more after it"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [(1, "p-1".to_owned(), false), (2, "p-1".to_owned(), true)]
+    );
+}
+
+#[test]
+fn undoing_the_exclusion_of_a_file_whose_copy_the_provider_corrected_onto_another_copy_counts_the_file_s_row_as_it_reports_it()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let first = a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    let (Some(exclusion), true) = setup.exclude(first).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        amounts(&setup),
+        [(400, false), (450, true)],
+        "the excluded file's copy keeps the amount the file reports"
+    );
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (450, true)],
+        "the first file reports 400 and the second 450, as before the correction"
+    );
+}
+
+#[test]
+fn a_correction_onto_a_copy_the_same_update_removes_leaves_the_file_s_copy_as_it_reports_it() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 450, "2026-12-01", "BUS", false),
+        ],
+    );
+    for amount in [400, 450, 450] {
+        setup
+            .import(
+                bank.account,
+                Format::Csv,
+                vec![row(None, amount, "2026-12-01", "BUS")],
+            )
+            .unwrap();
+    }
+    correct_p1(&setup, &bank, &["p-2"]);
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (450, true)],
+        "the first file reports 400, and the other two and the provider 450"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [
+            (1, "p-1".to_owned(), false),
+            (2, "p-2".to_owned(), false),
+            (2, "p-1".to_owned(), true)
+        ]
+    );
+}
+
+#[test]
+fn a_removal_in_the_update_never_moves_the_link_of_a_shared_copy_the_update_corrects() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    for rows in [1, 1, 2] {
+        setup
+            .import(
+                bank.account,
+                Format::Csv,
+                (0..rows)
+                    .map(|_| row(None, 400, "2026-12-01", "BUS"))
+                    .collect(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        setup.all_links()[2..],
+        [
+            (1, None, Some(1)),
+            (1, None, Some(2)),
+            (1, None, Some(3)),
+            (2, None, Some(3))
+        ]
+    );
+    correct_p1(&setup, &bank, &["p-2"]);
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (400, true), (450, true)],
+        "the third file still reports two purchases at 400, and the corrected purchase is a transaction of its own"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [
+            (1, "p-2".to_owned(), false),
+            (2, "p-1".to_owned(), false),
+            (3, "p-1".to_owned(), true)
+        ]
+    );
+}
+
+/// Each transaction as (identifier, amount, counted), in the order stored.
+type Rows = Vec<(i64, i64, bool)>;
+
+/// Each transaction as (identifier, amount, counted), in the order stored.
+fn rows(setup: &Setup) -> Rows {
+    transactions(path(setup))
+        .into_iter()
+        .map(|stored| (stored.id.0, stored.amount, stored.counted))
+        .collect()
+}
+
+/// The counted transactions of `rows`, as (identifier, amount).
+fn counted_rows(rows: &Rows) -> Vec<(i64, i64)> {
+    rows.iter()
+        .filter(|(_, _, counted)| *counted)
+        .map(|(id, amount, _)| (*id, *amount))
+        .collect()
+}
+
+/// Two provider purchases at 400 and 450, each also reported by a file of its own, then the provider's correction of the first to 450 and its removal of the second, in one update when `together`, or else in two. Returns the transactions, then the transactions once the owner marks the counted copy the provider no longer reports as a duplicate of the one it reports.
+fn a_correction_then_a_removal(together: bool) -> (Rows, Rows) {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 450, "2026-12-01", "BUS", false),
+        ],
+    );
+    for amount in [400, 450] {
+        setup
+            .import(
+                bank.account,
+                Format::Csv,
+                vec![row(None, amount, "2026-12-01", "BUS")],
+            )
+            .unwrap();
+    }
+    if together {
+        correct_p1(&setup, &bank, &["p-2"]);
+    } else {
+        correct_p1(&setup, &bank, &[]);
+        setup.provider_update(&bank, vec![], &["p-2"]);
+    }
+    let before = rows(&setup);
+    mark_the_copy_not_reported_under(&setup, "p-1");
+    (before, rows(&setup))
+}
+
+/// The owner's mark of the counted copy the provider does not report under `identifier` as a duplicate of the one it does.
+fn mark_the_copy_not_reported_under(setup: &Setup, identifier: &str) {
+    let reported = provider_links(path(setup))
+        .into_iter()
+        .find(|(_, held, live)| *live && held == identifier)
+        .map(|(transaction, _, _)| transaction)
+        .unwrap();
+    let other = transactions(path(setup))
+        .into_iter()
+        .find(|stored| stored.counted && stored.id.0 != reported)
+        .unwrap();
+    mark(setup, other.id.0, reported);
+}
+
+/// A purchase at 400 that a connection reports before the owner removes it and a new connection reports again, beside a purchase at 450 the new connection and a file report, then the new connection's correction of the first to 450 and its removal of the second, in one update when `together`, or else in two. Returns the transactions, then the transactions after the owner's mark.
+fn a_correction_then_a_removal_beside_a_removed_connection(together: bool) -> (Rows, Rows) {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let new = setup.reconnect(&bank, "item-2");
+    setup.sync(
+        &new,
+        vec![
+            provider("q-1", 400, "2026-12-01", "BUS", false),
+            provider("q-2", 450, "2026-12-01", "BUS", false),
+        ],
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    let corrected = provider("q-1", 450, "2026-12-01", "BUS", false);
+    if together {
+        setup.provider_changes(&new, vec![], vec![corrected], &["q-2"]);
+    } else {
+        setup.provider_changes(&new, vec![], vec![corrected], &[]);
+        setup.provider_update(&new, vec![], &["q-2"]);
+    }
+    let before = rows(&setup);
+    mark_the_copy_not_reported_under(&setup, "q-1");
+    (before, rows(&setup))
+}
+
+/// Asserts that the two orders of one correction and one removal count the same transactions, before the owner's mark and after it.
+fn assert_both_orders_count_the_same(
+    (together, marked_together): (Rows, Rows),
+    (apart, marked_apart): (Rows, Rows),
+) {
+    assert_eq!(
+        together,
+        [(1, 400, true), (2, 450, true)],
+        "the source that reports 400 keeps its copy, and the corrected purchase joins the copy at 450"
+    );
+    assert_eq!(
+        apart,
+        [(1, 400, true), (2, 450, true), (3, 450, false)],
+        "in two updates the corrected purchase first stands alone, and the removal moves its link to the copy at 450"
+    );
+    assert_eq!(
+        counted_rows(&apart),
+        counted_rows(&together),
+        "both orders count the same transactions"
+    );
+    assert_eq!(
+        counted_rows(&marked_together),
+        [(2, 450)],
+        "the owner's mark counts the purchase once"
+    );
+    assert_eq!(
+        counted_rows(&marked_apart),
+        counted_rows(&marked_together),
+        "both orders end the same after the owner's mark"
+    );
+}
+
+#[test]
+fn a_correction_and_a_removal_beside_a_removed_connection_s_copy_count_the_same_in_one_update_or_two()
+ {
+    assert_both_orders_count_the_same(
+        a_correction_then_a_removal_beside_a_removed_connection(true),
+        a_correction_then_a_removal_beside_a_removed_connection(false),
+    );
+}
+
+#[test]
+fn a_correction_and_a_removal_of_the_copy_another_file_reports_count_the_same_in_one_update_or_two()
+{
+    assert_both_orders_count_the_same(
+        a_correction_then_a_removal(true),
+        a_correction_then_a_removal(false),
+    );
+}
+
+#[test]
+fn a_correction_that_moves_the_provider_s_link_off_a_shared_copy_moves_its_other_copy_of_the_purchase_onto_it()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    for amount in [400, 450] {
+        setup
+            .import(
+                bank.account,
+                Format::Csv,
+                vec![row(None, amount, "2026-12-01", "BUS")],
+            )
+            .unwrap();
+    }
+    let category = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
+    let batch = crate::storage::testing::classify(&setup.path, TransactionId(2), category);
+    assert_eq!(setup.counted(), (3, 1250));
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        setup.counted(),
+        (2, 850),
+        "the provider and the first file each report one purchase at 400, and the provider and the second file one at 450"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [
+            (1, "p-1".to_owned(), false),
+            (2, "p-2".to_owned(), false),
+            (1, "p-2".to_owned(), true),
+            (3, "p-1".to_owned(), true)
+        ]
+    );
+    let copies: Vec<(SetCategory, bool)> = transactions(path(&setup))
+        .into_iter()
+        .map(|stored| ((stored.category, stored.category_set_by), stored.counted))
+        .collect();
+    assert_eq!(
+        copies,
+        [
+            ((Some(category), Some(batch)), true),
+            ((Some(category), Some(batch)), false),
+            ((None, None), true)
+        ],
+        "the copy that stays counted takes the category of the copy the link left"
+    );
+}
+
 impl Setup {
     /// The owner's undo of `target`, an exclusion, and the batch it wrote.
     fn undo_exclusion(
@@ -2659,6 +3426,24 @@ fn tally(rows: &[(i64, u8)]) -> Counts {
     counts
 }
 
+/// One import of the property test: the import, what it reports, whether it is live, and the rows it was made of.
+type Import = (ImportId, Counts, bool, Vec<(i64, u8)>);
+
+/// Imports `rows` of (amount, day) into `account` as one CSV file.
+fn import_rows(
+    setup: &Setup,
+    account: AccountId,
+    rows: Vec<(i64, u8)>,
+) -> Result<Import, TestCaseError> {
+    let file = rows
+        .iter()
+        .map(|(amount, day)| row(None, 100 + amount, &format!("2026-12-0{day}"), "SHOP"))
+        .collect();
+    let imported = setup.import(account, Format::Csv, file).unwrap();
+    prop_assert_eq!(imported.added + imported.linked, rows.len());
+    Ok((imported.import, tally(&rows), true, rows))
+}
+
 /// One step of the property test. A number chooses an entry of a list by its place, taken modulo the list's length.
 #[derive(Clone, Debug)]
 enum Step {
@@ -2672,6 +3457,8 @@ enum Step {
     Replace(usize, usize),
     /// A file import of rows of (amount, day).
     Import(Vec<(i64, u8)>),
+    /// A file import of the rows one earlier import was made of, which a correction by the provider never changes.
+    Reimport(usize),
     /// The exclusion of one import.
     Exclude(usize),
     /// An agent's classify of one transaction of the work queue, a pending one when true, in a batch of its own.
@@ -2702,6 +3489,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (any::<usize>(), any::<usize>())
             .prop_map(|(removed, pending)| Step::Replace(removed, pending)),
         2 => prop::collection::vec((0_i64..2, 1_u8..3), 0..4).prop_map(Step::Import),
+        1 => any::<usize>().prop_map(Step::Reimport),
         2 => any::<usize>().prop_map(Step::Exclude),
         2 => (any::<usize>(), any::<bool>())
             .prop_map(|(chosen, pending)| Step::Classify(chosen, pending)),
@@ -2824,22 +3612,22 @@ fn standing_undone(path: &Path) -> std::collections::BTreeSet<crate::storage::Ba
     undone
 }
 
-/// The identifiers of the provider's transactions that a file or another connection links, live or not.
-fn shared_identifiers(path: &Path) -> std::collections::BTreeSet<String> {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    let mut statement = conn
-        .prepare(
-            "SELECT DISTINCT provider.source_identifier FROM transaction_links AS provider
-             JOIN transaction_links AS other ON other.transaction_id = provider.transaction_id
-             WHERE provider.provider_connection_id IS NOT NULL AND provider.removed_at IS NULL
-                 AND (other.file_import_id IS NOT NULL
-                     OR other.provider_connection_id <> provider.provider_connection_id)",
-        )
-        .unwrap();
-    statement
-        .query_map([], |row| row.get(0))
+/// Whether a source other than `connection` links `transaction`, whatever the state of its link: a file import, excluded or not, or another provider connection, whether or not it removed the transaction.
+fn other_source_links(
+    path: &Path,
+    transaction: i64,
+    connection: crate::storage::ConnectionId,
+) -> bool {
+    rusqlite::Connection::open(path)
         .unwrap()
-        .collect::<Result<_, _>>()
+        .query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM transaction_links
+                 WHERE transaction_id = ?1 AND (provider_connection_id IS NULL OR provider_connection_id <> ?2)
+             )",
+            rusqlite::params![transaction, connection.0],
+            |row| row.get(0),
+        )
         .unwrap()
 }
 
@@ -2966,6 +3754,170 @@ fn every_order_drops_a_removed_connection_s_pending_transactions_and_counts_a_re
     .unwrap();
 }
 
+#[test]
+fn every_order_adds_a_correction_of_a_purchase_a_file_also_reports_beside_the_file_s_copy_and_links_the_file_imported_again_to_it()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Modify(0, (1, 1), None),
+        Step::Reimport(0),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_moves_a_correction_onto_a_copy_another_file_reports() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Classify(1, false),
+        Step::Modify(0, (1, 1), None),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_counts_a_correction_of_a_shared_copy_then_a_removal_of_the_copy_another_file_reports()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Modify(0, (1, 1), None),
+        Step::Remove(1),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_counts_a_correction_of_a_shared_copy_then_a_removal_then_the_exclusion_of_the_first_file()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Modify(0, (1, 1), None),
+        Step::Remove(1),
+        Step::Exclude(0),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_matches_a_second_correction_of_a_shared_copy_to_the_copy_a_removal_left_with_no_live_link()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (1, 1, false), (0, 2, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Import(vec![(0, 2)]),
+        Step::Modify(0, (1, 1), None),
+        Step::Remove(1),
+        Step::Modify(1, (1, 1), None),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_nests_the_copies_when_a_later_correction_moves_the_link_off_a_shared_copy() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Import(vec![(0, 2)]),
+        Step::Modify(0, (1, 1), None),
+        Step::Modify(1, (0, 2), None),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_counts_a_correction_of_a_shared_copy_then_the_removal_of_the_corrected_purchase() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Modify(0, (1, 1), None),
+        Step::Remove(0),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_counts_a_correction_of_a_copy_a_removed_connection_reports_then_a_removal_of_the_copy_a_file_reports()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Reconnect,
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Modify(0, (1, 1), None),
+        Step::Remove(1),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_counts_once_a_correction_onto_a_copy_the_provider_removes_in_the_same_update() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Modify(0, (1, 1), Some(0)),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_adds_a_correction_of_a_purchase_a_removed_connection_still_reports() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Reconnect,
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Modify(0, (1, 2), None),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_never_rewrites_a_correction_of_a_transaction_another_connection_removed() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Remove(0),
+        Step::Reconnect,
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Modify(0, (1, 1), None),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_gives_the_corrected_purchase_no_category_while_the_shared_copy_it_left_stays_counted()
+ {
+    every_order(vec![
+        Step::Rule,
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Modify(0, (1, 1), None),
+    ])
+    .unwrap();
+}
+
+#[test]
+fn every_order_carries_the_category_to_the_corrected_purchase_when_the_copy_it_left_is_no_longer_counted()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Classify(0, false),
+        Step::Exclude(0),
+        Step::Modify(0, (1, 1), None),
+    ])
+    .unwrap();
+}
+
 /// One provider transaction of the property test: its identifier, its (amount, day), whether it is posted, whether the provider still reports it, and the number of the connection that sent it, counted from 0.
 type Provided = (String, (i64, u8), bool, bool, usize);
 
@@ -2976,7 +3928,7 @@ fn sent_by(provided: &[Provided], connection: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11), and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). A transaction a provider's link moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
+/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). A transaction a provider's link moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
 fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let setup = setup();
     let mut bank = setup.bank();
@@ -2984,8 +3936,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let mut provided: Vec<Provided> = Vec::new();
     // The number of the connection not removed.
     let mut current = 0;
-    // Each import, what it reports, and whether it is live.
-    let mut imports: Vec<(ImportId, Counts, bool)> = Vec::new();
+    // Each import, what it reports, whether it is live, and the rows it was made of.
+    let mut imports: Vec<Import> = Vec::new();
     // The agent's classify, correct, and redo batches not undone, oldest first.
     let mut classified: Vec<crate::storage::BatchId> = Vec::new();
     // The agent's undo batches not undone since the last classify or correct, oldest first.
@@ -2999,6 +3951,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             step,
             Step::Remove(_) | Step::Replace(..) | Step::Include(_) | Step::Modify(..)
         );
+        let corrects = matches!(step, Step::Modify(..));
         let links_before = provider_links(&setup.path).len();
         let categories_before = categories(&setup.path);
         let counted_before = counted_by_id(&setup.path);
@@ -3079,15 +4032,14 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 }
             }
             Step::Import(rows) => {
-                let file = rows
-                    .iter()
-                    .map(|(amount, day)| {
-                        row(None, 100 + amount, &format!("2026-12-0{day}"), "SHOP")
-                    })
-                    .collect();
-                let imported = setup.import(bank.account, Format::Csv, file).unwrap();
-                prop_assert_eq!(imported.added + imported.linked, rows.len());
-                imports.push((imported.import, tally(&rows), true));
+                imports.push(import_rows(&setup, bank.account, rows)?);
+            }
+            Step::Reimport(chosen) => {
+                // A file imported again is a new source like any other: each row links to a copy held at its facts or else is added, so a file that still reports what the provider since corrected links to the earlier file's copy.
+                if !imports.is_empty() {
+                    let rows = imports[chosen % imports.len()].3.clone();
+                    imports.push(import_rows(&setup, bank.account, rows)?);
+                }
             }
             Step::Exclude(chosen) => {
                 if !imports.is_empty() {
@@ -3114,15 +4066,9 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 }
             }
             Step::Modify(modified, key, removed) => {
-                // Only a posted transaction no file and no other connection links, so their reports stay as the model holds them.
-                let filed = shared_identifiers(&setup.path);
                 let reported: Vec<usize> = sent_by(&provided, current)
                     .into_iter()
-                    .filter(|place| {
-                        provided[*place].2
-                            && provided[*place].3
-                            && !filed.contains(&provided[*place].0)
-                    })
+                    .filter(|place| provided[*place].2 && provided[*place].3)
                     .collect();
                 if !reported.is_empty() {
                     let place = reported[modified % reported.len()];
@@ -3147,10 +4093,11 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                         .collect();
                     let removed_refs: Vec<&str> = removed_ids.iter().map(String::as_str).collect();
                     setup.provider_changes(&bank, vec![], vec![sent], &removed_refs);
-                    provided[place].1 = key;
                     if let Some(removed) = removed {
                         provided[removed].3 = false;
                     }
+                    // The connection now reports the purchase at the corrected facts, and every other source's report stays as it was: a correction of a transaction another source links is the connection's removal of it and its new report of the corrected purchase (ADR-0006 decision 14).
+                    provided[place].1 = key;
                 }
             }
             Step::Correct(chosen) => {
@@ -3268,6 +4215,21 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
         );
         let categories_after = categories(&setup.path);
         let counted_after = counted_by_id(&setup.path);
+        if corrects {
+            // A correction rewrites only a transaction no other source links, whatever the state of that link (ADR-0006 decision 14).
+            for (transaction, (key, _)) in &counted_after {
+                if counted_before
+                    .get(transaction)
+                    .is_some_and(|(before, _)| before != key)
+                {
+                    prop_assert!(
+                        !other_source_links(&setup.path, *transaction, bank.connection),
+                        "{} was rewritten while another source links it",
+                        transaction
+                    );
+                }
+            }
+        }
         let links = provider_links(&setup.path);
         for (place, (transaction, identifier, live)) in links.iter().enumerate().skip(links_before)
         {
