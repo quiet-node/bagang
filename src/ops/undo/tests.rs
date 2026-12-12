@@ -2055,10 +2055,11 @@ async fn a_value_read_from_a_merge_s_old_value_names_its_carry_so_undoing_the_ba
     );
 }
 
-/// Coffee, with a rule and a transaction classified directly, merged into Snacks and Snacks into Dining out by the owner; returns Coffee, the classify batch, the two merges, the rule, the transaction the rule set, and the direct one.
+/// Coffee, with a rule and a transaction classified directly, merged into Snacks and Snacks into Dining out by the owner, with an agent's correction of the rule, undone, between the merges when `corrected_between`; returns Coffee, the classify batch, the two merges, the rule, the transaction the rule set, and the direct one.
 async fn merged_twice(
     e: &Engine,
     full: &Caller,
+    corrected_between: bool,
 ) -> (
     CategoryId,
     BatchId,
@@ -2082,6 +2083,12 @@ async fn merged_twice(
         .await;
     let rule = testing::rules(&e.path)[0].id;
     let first = e.merged(full, coffee, snacks).await;
+    if corrected_between {
+        // The undo gives the rule back Snacks, which the first merge set, not the undo.
+        let corrected = e.correct_rule(full, rule, snacks, GROCERIES).await;
+        e.undo(full, corrected, false).await.unwrap();
+        assert_eq!(e.rules(), vec![(snacks.0, true)]);
+    }
     let second = e.merged(full, snacks, DINING).await;
     assert_eq!(e.rules(), vec![(DINING.0, true)]);
     (coffee, classified, [first, second], rule, by_rule, cup)
@@ -2090,11 +2097,23 @@ async fn merged_twice(
 #[tokio::test]
 async fn two_merges_undone_in_either_order_give_the_rule_and_its_transactions_back_the_same_category()
  {
+    the_rule_is_back_on_coffee_after_both_merges_are_undone_in_either_order(false).await;
+}
+
+#[tokio::test]
+async fn a_rule_category_an_undo_gave_back_between_two_merges_was_set_by_the_first_merge() {
+    the_rule_is_back_on_coffee_after_both_merges_are_undone_in_either_order(true).await;
+}
+
+/// Undoes the two merges of [`merged_twice`], newest first and then oldest first, and checks that both orders give the rule and the transactions back their first category.
+async fn the_rule_is_back_on_coffee_after_both_merges_are_undone_in_either_order(
+    corrected_between: bool,
+) {
     for newest_first in [true, false] {
         let e = engine();
         let full = e.agent("claude", KeyKind::Full).await;
         let (coffee, classified, [first, second], rule, by_rule, cup) =
-            merged_twice(&e, &full).await;
+            merged_twice(&e, &full, corrected_between).await;
 
         if newest_first {
             e.owner_undo(second).await.unwrap();
