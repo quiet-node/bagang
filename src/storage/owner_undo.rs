@@ -173,7 +173,7 @@ impl Journal<'_> {
                 Flag::Excluded(import) => self.nest_again(target, import)?,
                 Flag::Duplicate { transaction, of } => {
                     self.counted_once(target, transaction, of)?;
-                    self.counted_as_reported(target, transaction)?;
+                    self.counted_as_reported(target, transaction, of)?;
                 }
                 Flag::Closed(_) => {}
             }
@@ -207,11 +207,12 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate, when `transaction`, counted again, leaves its purchase counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The refusal names the counted copies. Two purchases one source reports stay two, even while the other is marked as a duplicate of a copy.
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `transaction`, counted again, leaves its purchase, or the purchase of `of`, which its source no longer reaches through the mark, counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The refusal names the counted copies. Two purchases one source reports stay two, even while the other is marked as a duplicate of a copy.
     fn counted_as_reported(
         &self,
         target: BatchId,
         transaction: TransactionId,
+        of: TransactionId,
     ) -> Result<(), StorageError> {
         let counted: bool = self.tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
@@ -219,7 +220,7 @@ impl Journal<'_> {
             |row| row.get(0),
         )?;
         let copies = if counted {
-            self.counted_beyond_reported(&[transaction])?
+            self.counted_beyond_reported(&[transaction, of])?
         } else {
             Vec::new()
         };
