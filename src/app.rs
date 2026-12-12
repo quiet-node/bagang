@@ -113,8 +113,8 @@ pub enum Command {
         #[arg(long, value_parser = crate::ops::parse_time)]
         to: Option<jiff::Timestamp>,
         /// Start at this row, the cursor the previous page gave, such as '{"entry":12}' or '{"batch":7}'.
-        #[arg(long, value_parser = crate::ops::cursor_text)]
-        cursor: Option<String>,
+        #[arg(long, value_parser = history_cursor)]
+        cursor: Option<HistoryCursor>,
     },
     /// Undo one batch an agent made with classify, correct, or undo, named by its identifier from the history. A record changed since the batch is left as it is and reported. Undoing a rule correction moves back every transaction the rule still sets. A batch that made a rule whose category was corrected since is refused until that correction is undone. A batch already undone is refused with the batch that undid it. Needs a full key in BAGANG_API_KEY, except with --owner.
     Undo {
@@ -200,6 +200,15 @@ pub struct FindArgs {
     /// Start at this transaction identifier, the cursor the previous page gave.
     #[arg(long)]
     pub cursor: Option<i64>,
+}
+
+/// The row where a page of `bagang history` starts, as the previous page's cursor gave it.
+#[derive(Debug, Clone, Copy)]
+pub struct HistoryCursor(crate::storage::Place);
+
+/// Reads `--cursor` of `bagang history` with [`crate::ops::parse_cursor`].
+fn history_cursor(text: &str) -> Result<HistoryCursor, &'static str> {
+    crate::ops::parse_cursor(text).map(HistoryCursor)
 }
 
 /// Whether a transaction is pending or posted.
@@ -519,7 +528,7 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
             agent,
             from,
             to,
-            cursor,
+            cursor.map(|cursor| cursor.0),
         )),
         Command::Undo {
             batch,

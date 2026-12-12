@@ -67,11 +67,6 @@ pub(crate) fn parse_cursor(text: &str) -> Result<Place, &'static str> {
     serde_json::from_str(text).map_err(|_| NOT_A_CURSOR)
 }
 
-/// Checks a cursor on the command line with [`parse_cursor`] and keeps its text, since the command line's arguments hold no engine type.
-pub(crate) fn cursor_text(text: &str) -> Result<String, &'static str> {
-    parse_cursor(text).map(|_| text.to_owned())
-}
-
 /// Reads an optional filter time with [`parse_time`].
 fn time<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Timestamp>, D::Error> {
     let text: Option<String> = serde::Deserialize::deserialize(deserializer)?;
