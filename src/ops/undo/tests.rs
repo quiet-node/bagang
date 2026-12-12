@@ -2144,3 +2144,125 @@ async fn the_rule_is_back_on_coffee_after_both_merges_are_undone_in_either_order
         );
     }
 }
+
+/// Starter income categories (step 3).
+const PAYCHECK: CategoryId = CategoryId(17);
+const OTHER_INCOME: CategoryId = CategoryId(19);
+
+/// What the owner sees: the rules, each transaction's category and what set it, each category's kind and the category it is merged into, and the counted totals by category and by kind.
+type Seen = (
+    Vec<(i64, bool)>,
+    Categories,
+    Vec<(String, Option<i64>)>,
+    (
+        std::collections::BTreeMap<i64, i64>,
+        std::collections::BTreeMap<String, i64>,
+    ),
+);
+
+fn seen(e: &Engine) -> Seen {
+    let categories = testing::categories(&e.path)
+        .into_iter()
+        .zip(testing::folded_names(&e.path))
+        .map(|((_, _, kind), (_, _, merged))| (kind, merged))
+        .collect();
+    (
+        e.rules(),
+        e.categories(),
+        categories,
+        testing::counted_totals(&e.path),
+    )
+}
+
+/// Changes the kind of `category` to `kind` on a request from `caller` that the owner approves, and returns the batch that applied it.
+async fn kind_changed(
+    e: &Engine,
+    caller: &Caller,
+    category: CategoryId,
+    kind: CategoryKind,
+) -> BatchId {
+    let request = EditCategoriesRequest {
+        change: Change::Kind,
+        category: Some(category),
+        into: None,
+        name: None,
+        kind: Some(kind),
+        preview: false,
+    };
+    let id = edit_categories(&e.database, caller.clone(), request, now())
+        .await
+        .unwrap()
+        .id;
+    approve_category_request(
+        &e.database,
+        Caller::Owner,
+        AnswerCategoryRequest { id },
+        now(),
+    )
+    .await
+    .unwrap()
+    .batch
+}
+
+/// Paycheck (income) holds a rule with the two pay transactions it set and one transaction classified directly, Refunds is spending, and Other income is income. The owner approves a change of Refunds to income (K), a merge of Paycheck into Refunds (M1), and a merge of Refunds into Other income (M2). Returns what the owner saw before K, and K, M1 and M2.
+async fn a_change_of_kind_and_two_merges(e: &Engine) -> (Seen, [BatchId; 3]) {
+    let full = e.agent("claude", KeyKind::Full).await;
+    let refunds = CategoryId(testing::add_spending_category(&e.path, "Refunds"));
+    let pay = testing::add_amount(&e.path, e.account, -4_500, "posted");
+    let more_pay = testing::add_amount(&e.path, e.account, -4_500, "posted");
+    e.classify(&full, vec![merchant(pay, PAYCHECK, "PURCHASE")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    assert_eq!(
+        e.category_of(more_pay),
+        (Some(PAYCHECK.0), None, Some(rule))
+    );
+    let tip = testing::add_amount(&e.path, e.account, -1_000, "posted");
+    e.classify(&full, vec![direct(tip, PAYCHECK)]).await;
+    let start = seen(e);
+    assert_eq!(start.3.1, [("income".to_owned(), -10_000)].into());
+    let kind = kind_changed(e, &full, refunds, CategoryKind::Income).await;
+    let first = e.merged(&full, PAYCHECK, refunds).await;
+    let second = e.merged(&full, refunds, OTHER_INCOME).await;
+    assert_eq!(e.rules(), vec![(OTHER_INCOME.0, true)]);
+    (start, [kind, first, second])
+}
+
+#[tokio::test]
+async fn the_owner_s_undos_of_a_change_of_kind_and_two_merges_in_every_order_end_where_the_chain_began_or_name_what_to_undo_first()
+ {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let e = engine();
+        let (start, batches) = a_change_of_kind_and_two_merges(&e).await;
+        let mut refused = false;
+        for (step, index) in order.into_iter().enumerate() {
+            let before = seen(&e);
+            let Err(error) = e.owner_undo(batches[index]).await else {
+                continue;
+            };
+            // A refusal changes nothing and names a batch of the chain that is still to be undone.
+            let OpError::CategoryMerged { merge, .. } = error else {
+                panic!("{order:?}, step {step}: {error:?}");
+            };
+            assert!(
+                order[step + 1..]
+                    .iter()
+                    .any(|later| batches[*later] == merge),
+                "{order:?}, step {step}: {merge:?}"
+            );
+            assert_eq!(seen(&e), before, "{order:?}, step {step}");
+            refused = true;
+            break;
+        }
+        if !refused {
+            assert_eq!(seen(&e), start, "{order:?}");
+        }
+    }
+}
