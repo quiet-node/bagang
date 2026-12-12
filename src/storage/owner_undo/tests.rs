@@ -710,6 +710,88 @@ fn undoing_an_approved_change_of_kind_gives_the_category_its_old_kind() {
     assert_eq!(category(&setup.path, DINING), before);
 }
 
+impl Setup {
+    /// A provider account holding one posted transaction classified directly into Dining out, and one into Paycheck.
+    fn dining_and_paycheck(&self) {
+        let connection = testing::add_connection(&self.path, "item-1", "token");
+        let account = testing::add_account(&self.path, connection, "account-1");
+        for (category, amount) in [(DINING, 2_000), (PAYCHECK, -9_000)] {
+            let transaction = testing::add_amount(&self.path, account, amount, "posted");
+            testing::classify(&self.path, transaction, category.0);
+        }
+    }
+}
+
+/// ADR-0009 decision 5: the owner's undo of an approved change of kind is refused while another category is merged into the category, naming the batch of that merge, because the transactions the merge moved would change kind with it. Once the owner undoes the merge, the change of kind is undone.
+#[test]
+fn the_undo_of_a_change_of_kind_is_refused_while_another_category_is_merged_into_it_until_the_owner_undoes_the_merge()
+ {
+    let setup = setup(0);
+    let key = setup.key();
+    setup.dining_and_paycheck();
+    let before = ledger(&setup.path);
+    let kind = setup
+        .approved(key, change_kind(DINING, CategoryKind::Income))
+        .unwrap();
+    let merging = setup.approved(key, merge(PAYCHECK, DINING)).unwrap();
+    let merged = ledger(&setup.path);
+    let written = (entries(&setup.path).len(), batches(&setup.path).len());
+
+    let error = setup.undo(kind).unwrap_err();
+
+    assert!(
+        matches!(error, StorageError::CategoryHoldsMerge { category, merged, batch } if category == DINING && merged == PAYCHECK && batch == merging),
+        "{error:?}"
+    );
+    let answer = crate::ops::OpError::from(error);
+    assert_eq!(answer.code(), "category_holds_merge");
+    assert!(
+        answer.to_string().contains(&format!("batch {}", merging.0)),
+        "{answer}"
+    );
+    assert_eq!(
+        answer.hint(),
+        "nothing changed; the owner undoes the merge first, with bagang undo <merge batch> --owner, and then this can be sent again"
+    );
+    assert_eq!(ledger(&setup.path), merged);
+    assert_eq!(
+        (entries(&setup.path).len(), batches(&setup.path).len()),
+        written
+    );
+
+    setup.undo(merging).unwrap();
+    let (_, undone) = setup.undo(kind).unwrap();
+    assert_eq!(undone.restored, 1);
+    assert_eq!(ledger(&setup.path), before);
+}
+
+/// The owner's undo of an approved change of kind of a category merged into another since moves no transaction: the merge moved them all to the category it kept. The undo of that merge then gives them back under the kind restored, as before both batches.
+#[test]
+fn the_undo_of_a_change_of_kind_of_a_category_merged_since_moves_nothing_and_the_merge_s_undo_restores_the_rest()
+ {
+    let setup = setup(0);
+    let key = setup.key();
+    setup.dining_and_paycheck();
+    let before = ledger(&setup.path);
+    let kind = setup
+        .approved(key, change_kind(DINING, CategoryKind::Income))
+        .unwrap();
+    let merging = setup.approved(key, merge(DINING, PAYCHECK)).unwrap();
+    let merged = ledger(&setup.path);
+
+    let (_, undone) = setup.undo(kind).unwrap();
+
+    assert_eq!(undone.restored, 1);
+    let after = ledger(&setup.path);
+    assert_eq!(
+        (after.transactions, after.totals),
+        (merged.transactions, merged.totals)
+    );
+    assert_eq!(category(&setup.path, DINING).1, "spending");
+    setup.undo(merging).unwrap();
+    assert_eq!(ledger(&setup.path), before);
+}
+
 #[test]
 fn a_category_renamed_again_since_is_left_as_it_is_and_reported() {
     let setup = setup(0);

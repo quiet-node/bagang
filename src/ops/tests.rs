@@ -185,6 +185,11 @@ fn every_error() -> Vec<OpError> {
         OpError::OldNameTaken {
             category: CategoryId(1),
         },
+        OpError::CategoryHoldsMerge {
+            category: CategoryId(1),
+            merged: CategoryId(3),
+            merge: BatchId(6),
+        },
     ];
     for error in &all {
         match error {
@@ -255,7 +260,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::CategoryKindUnchanged { .. }
             | OpError::CategoryChanged { .. }
             | OpError::CategoryMerged { .. }
-            | OpError::OldNameTaken { .. } => {}
+            | OpError::OldNameTaken { .. }
+            | OpError::CategoryHoldsMerge { .. } => {}
         }
     }
     all
@@ -282,6 +288,7 @@ fn codes_are_stable() {
             "batch_not_undoable",
             "category_changed",
             "category_differs",
+            "category_holds_merge",
             "category_kind_unchanged",
             "category_kinds_differ",
             "category_merged",

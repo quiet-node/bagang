@@ -318,7 +318,7 @@ impl Journal<'_> {
         Ok(request)
     }
 
-    /// Refuses `change` when it cannot apply to the categories as they are now: a category it names that does not exist or is merged into another, a name a category holds ignoring case (ADR-0009 decision 6), a merge of two categories of different kinds (ADR-0009 decision 7), or a change of kind to the kind the category has. A request is checked when it is made and again when it is approved.
+    /// Refuses `change` when it cannot apply to the categories as they are now: a category it names that does not exist or is merged into another, a name a category holds ignoring case (ADR-0009 decision 6), a merge of two categories of different kinds (ADR-0009 decision 7), a change of kind to the kind the category has, or a change of kind of a category that another category is merged into, as [`Journal::holds_no_merge`] says. A request is checked when it is made and again when it is approved.
     fn check_change(&self, change: &CategoryChange) -> Result<(), StorageError> {
         match change {
             CategoryChange::Create { name, .. } => self.name_free(name),
@@ -340,9 +340,32 @@ impl Journal<'_> {
                 if self.offered_category(*category)? == *kind {
                     Err(StorageError::CategoryKindUnchanged(*category))
                 } else {
-                    Ok(())
+                    self.holds_no_merge(*category)
                 }
             }
+        }
+    }
+
+    /// Refuses a change of the kind of `category`, or the owner's undo of one, while another category is merged into it, naming the newest such merge: the transactions the merge moved would change kind with it, though they came from a category of the old kind (ADR-0009 decisions 5 and 7). The owner undoes that merge first.
+    pub(super) fn holds_no_merge(&self, category: CategoryId) -> Result<(), StorageError> {
+        let merge: Option<(i64, i64)> = self
+            .tx
+            .query_row(
+                "SELECT categories.id, journal_entries.batch_id FROM categories
+                 JOIN journal_entries ON journal_entries.category_id = categories.id
+                 WHERE categories.merged_into_category_id = ?1 AND journal_entries.field = ?2
+                 ORDER BY journal_entries.id DESC LIMIT 1",
+                params![category.0, MERGED],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match merge {
+            Some((merged, batch)) => Err(StorageError::CategoryHoldsMerge {
+                category,
+                merged: CategoryId(merged),
+                batch: BatchId(batch),
+            }),
+            None => Ok(()),
         }
     }
 
