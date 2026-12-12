@@ -2306,29 +2306,41 @@ async fn the_owner_s_undos_of_a_change_of_kind_and_two_merges_in_every_order_end
     ] {
         let e = engine();
         let (start, batches) = a_change_of_kind_and_two_merges(&e).await;
-        let mut refused = false;
-        for (step, index) in order.into_iter().enumerate() {
+        let mut pending = order.map(|index| batches[index]).to_vec();
+        let mut refused = Vec::new();
+        while let Some(&batch) = pending.first() {
             let before = seen(&e);
-            let Err(error) = e.owner_undo(batches[index]).await else {
+            let Err(error) = e.owner_undo(batch).await else {
+                pending.remove(0);
                 continue;
             };
-            // A refusal changes nothing and names a batch of the chain that is still to be undone.
-            let OpError::CategoryMerged { merge, .. } = error else {
-                panic!("{order:?}, step {step}: {error:?}");
+            // A refusal changes nothing and names a batch of the chain that is still to be undone, which the owner then undoes first, as its hint says.
+            let (OpError::CategoryMerged { merge, .. } | OpError::CategoryHoldsMerge { merge, .. }) =
+                error
+            else {
+                panic!("{order:?}, {batch:?}: {error:?}");
             };
-            assert!(
-                order[step + 1..]
-                    .iter()
-                    .any(|later| batches[*later] == merge),
-                "{order:?}, step {step}: {merge:?}"
-            );
-            assert_eq!(seen(&e), before, "{order:?}, step {step}");
-            refused = true;
-            break;
+            assert_eq!(seen(&e), before, "{order:?}, {batch:?}");
+            let named = pending[1..]
+                .iter()
+                .position(|later| *later == merge)
+                .unwrap_or_else(|| panic!("{order:?}, {batch:?}: {merge:?}"));
+            pending.remove(named + 1);
+            pending.insert(0, merge);
+            refused.push((error.code(), batch, merge));
+            assert!(refused.len() < batches.len(), "{order:?}: {refused:?}");
         }
-        if !refused {
-            assert_eq!(seen(&e), start, "{order:?}");
-        }
+        assert_eq!(seen(&e), start, "{order:?}");
+        // Paycheck is merged into Refunds while M1 stands, so K's undo waits until M1 is undone (ADR-0009 decision 7).
+        let [kind, first, _] = batches;
+        let expected = if order.iter().position(|index| *index == 0)
+            < order.iter().position(|index| *index == 1)
+        {
+            vec![("category_holds_merge", kind, first)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(refused, expected, "{order:?}");
     }
 }
 
