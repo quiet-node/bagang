@@ -86,6 +86,8 @@ pub(crate) enum CountedTwice {
     Copies,
     /// The undo of a duplicate mark would count the marked transaction beside the other transactions named, copies of its purchase a source reported while the mark stood, which already count it as often as the live source that reports the most of them (ADR-0006 decision 9).
     Reported,
+    /// The undo of a duplicate mark would leave the transactions named, the counted copies of the purchase the kept transaction holds, the kept transaction among them and the marked transaction not, more of them than the live source that reports the most of them, because the marked transaction's source no longer reaches that purchase through the mark (ADR-0006 decision 9).
+    KeptCopies,
     /// The undo of a duplicate mark would count the first transaction named beside the second, which the kept transaction's later marks and moved links lead to (ADR-0006 decision 9).
     Kept,
 }
