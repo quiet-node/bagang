@@ -5090,6 +5090,69 @@ fn a_correction_keeps_the_provider_s_link_when_the_file_whose_row_is_marked_onto
     assert_eq!(setup.counted(), (2, 900));
 }
 
+#[test]
+fn a_correction_joins_a_copy_when_keeping_the_link_would_count_more_copies_than_any_source_reports()
+{
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    two_file_purchases_at_450(&setup, &bank);
+    setup.mark(TransactionId(2), TransactionId(1));
+    two_file_purchases_at_450(&setup, &bank);
+    assert_eq!(
+        amounts(&setup),
+        [(400, true), (450, false), (450, true), (450, true)],
+        "the second file's first row joins T3, its second is T4"
+    );
+
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        setup.counted(),
+        (2, 900),
+        "each file reports two purchases at 450, the provider one"
+    );
+}
+
+#[test]
+fn undoing_a_mark_across_amounts_after_a_correction_onto_the_file_s_other_purchase_is_refused_and_changes_nothing()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![
+                row(None, 470, "2026-12-01", "BUS"),
+                row(None, 450, "2026-12-01", "BUS"),
+            ],
+        )
+        .unwrap();
+    let marked = setup.mark(TransactionId(2), TransactionId(1));
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(setup.counted(), (2, 900));
+
+    let before = setup.snapshot();
+    let refused = setup.undo_mark(marked).unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice { transactions, .. }
+                if *transactions == [TransactionId(1), TransactionId(3)]
+        ),
+        "counting T2 again would count T1 and T3 at 450, which each source reports once: {refused:?}"
+    );
+    assert!(setup.snapshot() == before, "the refusal changes nothing");
+    assert_eq!(setup.counted(), (2, 900));
+}
+
 /// One step of the owner's and the provider's work around a file's two purchases of 450 and the provider's `p-1`, at 400 until a provider step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TwoRowsStep {
