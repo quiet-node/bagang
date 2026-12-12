@@ -1,7 +1,8 @@
 use super::{ActorKind, HistoryFilter};
 use crate::storage::{
-    AccountId, Actor, CategoryChange, CategoryKind, CategoryRequestId, DATABASE_FILE, Database,
-    EntryId, KeyId, KeyKind, Mode, NewBatch, Opened, Operation, Record, open,
+    AccountId, Actor, BatchId, CategoryChange, CategoryKind, CategoryRequestId, DATABASE_FILE,
+    Database, EntryId, KeyId, KeyKind, Mode, NewBatch, Opened, Operation, Record, StorageError,
+    open,
 };
 use serde_json::json;
 
@@ -248,6 +249,105 @@ fn history_filters_by_the_agent_s_key_name() {
         .collect();
     assert_eq!(names, [json!("Rent"), json!("Coffee")]);
     assert_eq!(history(&database, Some("nobody"), None, 50), (vec![], 0));
+}
+
+/// Saves an agent's undo at `at` that writes no journal entry, as an undo that finds its rule settled is saved (ADR-0003 decision 5).
+fn settled_at(database: &Database, key: KeyId, at: i64) -> BatchId {
+    database
+        .write(
+            batch_at(Actor::Agent(key), Operation::Undo, at),
+            Mode::Save,
+            |journal| {
+                journal.settle();
+                Ok::<_, StorageError>(())
+            },
+        )
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+        .0
+        .unwrap()
+}
+
+#[test]
+fn a_batch_with_no_entry_is_one_row_that_the_total_counts_and_the_agent_and_time_filters_keep() {
+    let (_dir, database) = database();
+    let claude = create_key(&database, "claude", 1);
+    let codex = create_key(&database, "codex", 2);
+    request_at(&database, claude, "Coffee", NOW + 1_000);
+    let mine = settled_at(&database, claude, NOW + 2_000);
+    let theirs = settled_at(&database, codex, NOW + 3_000);
+    request_at(&database, claude, "Rent", NOW + 4_000);
+    // Each row as its batch and its entry, which a batch with no entry has none of.
+    let rows = |filter| {
+        let (entries, total) = filtered(&database, filter, None, 50);
+        let places: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let shown = serde_json::to_value(entry).unwrap();
+                (entry.batch, shown["id"].as_i64())
+            })
+            .collect();
+        (places, total)
+    };
+
+    assert_eq!(
+        rows(HistoryFilter::default()),
+        (
+            vec![
+                (BatchId(6), Some(4)),
+                (theirs, None),
+                (mine, None),
+                (BatchId(3), Some(3)),
+                (BatchId(2), Some(2)),
+                (BatchId(1), Some(1)),
+            ],
+            6
+        )
+    );
+    let claude_only = HistoryFilter {
+        agent: Some("claude".to_owned()),
+        ..HistoryFilter::default()
+    };
+    assert_eq!(
+        rows(claude_only),
+        (
+            vec![(BatchId(6), Some(4)), (mine, None), (BatchId(3), Some(3))],
+            3
+        )
+    );
+    assert_eq!(
+        rows(between(Some(NOW + 2_000), Some(NOW + 4_000))),
+        (vec![(theirs, None), (mine, None)], 2)
+    );
+    let codex_since = HistoryFilter {
+        agent: Some("codex".to_owned()),
+        ..between(Some(NOW + 3_000), None)
+    };
+    assert_eq!(rows(codex_since), (vec![(theirs, None)], 1));
+    let (entries, _) = filtered(
+        &database,
+        between(Some(NOW + 2_000), Some(NOW + 3_000)),
+        None,
+        50,
+    );
+    let shown = serde_json::to_value(&entries[0]).unwrap();
+    assert_eq!(
+        shown,
+        json!({
+            "id": null,
+            "batch": mine.0,
+            "at": "2025-12-06T05:46:42Z",
+            "actor": "agent",
+            "agent": "claude",
+            "operation": "undo",
+            "record": null,
+            "field": null,
+            "old": null,
+            "new": null,
+            "undone_by": null,
+        })
+    );
 }
 
 #[test]
