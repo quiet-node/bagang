@@ -38,7 +38,7 @@ Every answer is one JSON object. A success is `{"ok": true, "data": ...}`. An er
 
 ## Paging
 
-A list returns at most 50 items, with a `total` and a `cursor`. The `cursor` is null on the last page; otherwise pass it back as `--cursor <value>` for the next page. `bagang category list` pages three lists, each with its own cursor: `--cursor`, `--rules-cursor`, `--requests-cursor`. Do not stop at the first page when `total` is larger. One `classify` call takes at most 50 transactions.
+A list returns at most 50 items, with a `total` and a `cursor`. The `cursor` is null on the last page; otherwise pass it back as `--cursor <value>` for the next page. `bagang category list` pages three lists, each with its own cursor: `--cursor`, `--rules-cursor`, `--requests-cursor`. The `bagang history` cursor is an object, such as `{"entry":12}` or `{"batch":7}`: pass it back quoted, as `--cursor '{"entry":12}'`. Do not stop at the first page when `total` is larger. One `classify` call takes at most 50 transactions.
 
 ## Preview
 
@@ -73,7 +73,7 @@ No key of any kind approves a request, so you cannot. A request is held and noth
 
 ## Undo and its limits
 
-Find the batch in `bagang history`, whose entries carry `batch`, `at`, `agent`, `operation`, and the old and new values. Then `bagang undo <batch>`, preferably with `--preview` first. Undo never means "the last batch".
+Find the batch in `bagang history`, whose entries carry `batch`, `at`, `agent`, `operation`, and the old and new values. An undo that changed nothing, because undos that stand had already put the rule back, is a row with no `id` or `record`; `undone_by` on each row names the batch that undid it, so follow it to see whether that undo was undone in turn. Then `bagang undo <batch>`, preferably with `--preview` first. Undo never means "the last batch".
 
 - You can undo only a batch made by `classify`, `correct`, or an earlier `undo`.
 - A batch from a bank sync, an owner command, or an approved category change cannot be undone by an agent key (`batch_not_undoable`). Tell the owner; the owner undoes an owner batch with `bagang undo <batch> --owner`, where the batch allows it: the exclusion of an import, the closing of an account, a duplicate mark, or an approved rename, merge, or change of kind. Each owner command that writes a batch answers with its `batch`. An approved new category is not undone; merge it into another.

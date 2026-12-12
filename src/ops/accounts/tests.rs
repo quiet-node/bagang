@@ -230,14 +230,14 @@ async fn history_shows_creating_and_closing_an_account() {
         .unwrap();
     assert_eq!(shown.total, 3);
     let closed = &shown.entries[0];
-    assert_eq!(closed.record, Record::Account(account.id));
+    assert_eq!(closed.record, Some(Record::Account(account.id)));
     assert_eq!(closed.operation, "close_account");
     assert_eq!(
         (closed.old.clone(), closed.new.clone()),
         (Some(json!(false)), Some(json!(true)))
     );
     let created = &shown.entries[1];
-    assert_eq!(created.record, Record::Account(account.id));
+    assert_eq!(created.record, Some(Record::Account(account.id)));
     assert_eq!(created.operation, "create_account");
     assert_eq!(created.new.as_ref().unwrap()["name"], json!("Savings"));
 }
