@@ -562,7 +562,7 @@ impl Journal<'_> {
         Ok((parse_category(replaced.as_deref())?, holder))
     }
 
-    /// The old value, as JSON text, of the first entry `batch` wrote on the category of `transaction`, with the transaction that holds it: `transaction`, or, when the batch's category reached it by a carry, the one the category first carried over from, through every carry. `None` when the journal holds neither. The first carry of the category to a transaction is the one followed: the transaction it came from held the category before, so the walk only goes back in time, and it is found by reading the journal forward from the batch.
+    /// The old value, as JSON text, of the first entry `batch` wrote on the category of `transaction`, with the transaction that holds it: `transaction`, or, when the batch's category reached it by a carry, the one the category carried from, through every carry. `None` when the journal holds neither.
     fn entry_of(
         &self,
         batch: BatchId,
@@ -587,11 +587,10 @@ impl Journal<'_> {
                 .tx
                 .query_row(
                     "SELECT json_extract(new_value, '$.carried_from') FROM journal_entries
-                     WHERE id > (SELECT min(id) FROM journal_entries WHERE batch_id = ?2)
-                         AND transaction_id = ?1 AND field = 'category'
+                     WHERE transaction_id = ?1 AND field = 'category'
                          AND json_extract(new_value, '$.set_by.batch') = ?2
                          AND json_extract(new_value, '$.carried_from') IS NOT NULL
-                     ORDER BY id LIMIT 1",
+                     ORDER BY id DESC LIMIT 1",
                     params![transaction.0, batch.0],
                     |row| row.get(0),
                 )
