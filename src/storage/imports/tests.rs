@@ -3129,6 +3129,7 @@ fn a_corrected_purchase_takes_the_category_of_the_copy_a_file_also_reports_wheth
     }
 }
 
+/// The owner's steps against the provider's, in every order that keeps the order within each, up to 4 steps after a purchase that the provider and a file report and that holds a category. The category is set before the steps, directly or by a rule: a classify placed among them names one transaction, so after the correction it reaches only that copy, whatever the rule.
 #[test]
 fn every_order_of_the_owner_s_and_the_provider_s_steps_ends_a_corrected_shared_purchase_with_the_same_counted_set_and_categories()
  {
