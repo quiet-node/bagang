@@ -43,7 +43,7 @@ pub(crate) use classify::{ClassifyRequest, classify};
 pub(crate) use correct::{CorrectRequest, Correction, correct};
 pub(crate) use duplicates::{MarkDuplicateRequest, mark_duplicate};
 pub(crate) use find::{FindRequest, find_transactions, parse_day};
-pub(crate) use history::{HistoryRequest, history, parse_time};
+pub(crate) use history::{HistoryRequest, history, parse_cursor, parse_time};
 pub(crate) use imports::{
     ExcludeImportRequest, ImportCsvRequest, ImportOfxRequest, exclude_import, import_csv,
     import_ofx,
