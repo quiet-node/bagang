@@ -3202,6 +3202,56 @@ fn every_order_of_the_owner_s_and_the_provider_s_steps_ends_a_corrected_shared_p
     );
 }
 
+#[test]
+fn the_category_a_corrected_purchase_takes_is_journaled_as_carried_and_undone_with_the_batch_that_set_it()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    let key = agent_key(&setup.path);
+    let classify = NewBatch {
+        actor: Actor::Agent(key),
+        operation: Operation::Classify,
+        now: now(),
+    };
+    let (classified, _) = setup
+        .database
+        .write(classify, Mode::Save, |journal| {
+            journal.classify(TransactionId(1), crate::storage::CategoryId(1), None)
+        })
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let classified = classified.unwrap();
+    let correction = correct_p1(&setup, &bank, &[]).batch.unwrap();
+    let carried: Vec<((&str, i64), serde_json::Value)> = entries(path(&setup))
+        .into_iter()
+        .filter(|entry| entry.batch == correction.0 && entry.field.as_deref() == Some("category"))
+        .map(|entry| {
+            (
+                entry.record,
+                serde_json::from_str(&entry.new.unwrap()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        carried,
+        [(
+            ("transaction_id", 2),
+            serde_json::json!({"category": 1, "set_by": {"batch": classified.0}, "carried_from": 1})
+        )],
+        "the copy at 450 takes the category while the copy at 400 stays counted, carried with the batch that set it"
+    );
+    let (_, undone) = agent_undo(&setup, key, classified);
+    assert!(undone.left.is_empty(), "{:?}", undone.left);
+    let categories = categories(&setup.path);
+    assert_eq!(
+        (categories[&1], categories[&2]),
+        ((None, None, None), (None, None, None)),
+        "the undo of the classify reaches the copy the category was carried to"
+    );
+}
+
 // An update that lists one identifier twice applies it once, from its later copy (ADR-0006 decision 14, issue #172).
 
 #[test]
@@ -4017,6 +4067,15 @@ fn every_order_gives_the_corrected_purchase_the_category_the_shared_copy_it_left
         Step::Classify(0, false),
         Step::Modify(0, (1, 1), None),
         Step::Exclude(0),
+    ])
+    .unwrap();
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Classify(0, false),
+        Step::Modify(0, (1, 1), None),
+        Step::Undo,
+        Step::Redo,
     ])
     .unwrap();
 }
