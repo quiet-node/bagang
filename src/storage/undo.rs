@@ -320,7 +320,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Gives `rule` back the category `old` that `target` changed to `new`, settled as [`Journal::rule_standing`] says, and moves every transaction whose current category the rule set to it, a later one included (ADR-0004 decision 11). A rule out of force, or whose category a batch after `target` changed, is left with its transactions, and all are reported. A category no longer offered refuses the undo.
+    /// Gives `rule` back the category `old` that `target` changed to `new`, settled as [`Journal::rule_standing`] says, and moves every transaction whose current category the rule set to it, a later one included (ADR-0004 decision 11). A rule out of force, or whose category a batch after `target` changed, is left with its transactions, and all are reported. A rule that already holds the settled category changes nothing and is neither restored nor reported (ADR-0003 decision 5). A category no longer offered refuses the undo.
     fn undo_rule_category(
         &mut self,
         target: BatchId,
@@ -354,6 +354,10 @@ impl Journal<'_> {
             return Ok(());
         }
         let old = self.rule_standing(target, rule, old)?;
+        if old == held {
+            // The undos that stand already gave the rule this category, so the rule and its transactions stay as they are.
+            return Ok(());
+        }
         self.restorable(old)?;
         let moved = self.set_rule_category(rule, new, old)?;
         undone.restored = undone
