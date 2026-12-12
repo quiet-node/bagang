@@ -3073,6 +3073,391 @@ fn undoing_an_exclusion_that_would_count_a_purchase_twice_is_refused_and_changes
     assert_eq!(setup.counted(), (1, 400));
 }
 
+// The owner's undo of a duplicate mark whose kept transaction a sync left with no live link (ADR-0006 decisions 9 and 11).
+
+impl Setup {
+    /// The owner's mark of `transaction` as a duplicate of `of`, and its batch.
+    fn mark(&self, transaction: TransactionId, of: TransactionId) -> crate::storage::BatchId {
+        self.database
+            .write(
+                owner(Operation::MarkDuplicate),
+                Mode::Save,
+                move |journal| journal.mark_duplicate(transaction, of),
+            )
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+            .0
+            .unwrap()
+    }
+
+    /// The owner's undo of `target`, a duplicate mark, and how many records it restored.
+    fn undo_mark(&self, target: crate::storage::BatchId) -> Result<u64, StorageError> {
+        let (_, undone) = self
+            .database
+            .write(owner(Operation::Undo), Mode::Save, move |journal| {
+                journal.owner_undo(target)
+            })
+            .blocking_recv()
+            .unwrap()?;
+        assert!(undone.left.is_empty(), "{:?}", undone.left);
+        Ok(undone.restored)
+    }
+
+    /// What an owner undo that changes nothing must leave as it is: every transaction, every duplicate mark, every link, and the count of journal entries and batches.
+    #[expect(clippy::type_complexity, reason = "a snapshot compared whole, once")]
+    fn snapshot(
+        &self,
+    ) -> (
+        Vec<crate::storage::testing::StoredTransaction>,
+        Vec<Option<TransactionId>>,
+        Vec<(i64, String, bool)>,
+        usize,
+        usize,
+    ) {
+        (
+            transactions(path(self)),
+            crate::storage::testing::duplicates(path(self)),
+            provider_links(path(self)),
+            entries(path(self)).len(),
+            batches(path(self)).len(),
+        )
+    }
+}
+
+/// Two provider copies of one purchase at 400 on 2026-12-01, T1 under p-1 and T2 under p-2; a file row the match links to T1; T3, a row of another account's file at 400, marked by the owner as a duplicate of T2; then the provider's removal of p-1, which moves its p-2 link from T2 to T1, so T2 is no longer counted. Returns the mark's batch.
+fn a_mark_whose_kept_transaction_s_link_moved(
+    setup: &Setup,
+    bank: &Bank,
+) -> crate::storage::BatchId {
+    setup.sync(
+        bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    let mark = setup.mark(TransactionId(3), TransactionId(2));
+    assert_eq!(setup.counted(), (2, 800));
+    setup.provider_update(bank, vec![], &["p-1"]);
+    assert_eq!(
+        provider_links(path(setup)),
+        [
+            (1, "p-1".to_owned(), false),
+            (2, "p-2".to_owned(), false),
+            (1, "p-2".to_owned(), true),
+        ],
+        "the provider's p-2 link moved from T2 to T1"
+    );
+    assert_eq!(
+        setup.counted(),
+        (1, 400),
+        "T1 counts the purchase, T2 has no live link, and T3 is marked"
+    );
+    mark
+}
+
+#[test]
+fn the_undo_of_a_mark_whose_kept_transaction_s_link_moved_to_another_copy_is_refused_naming_it_and_changes_nothing()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let mark = a_mark_whose_kept_transaction_s_link_moved(&setup, &bank);
+    let before = setup.snapshot();
+
+    let refused = setup.undo_mark(mark).unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice { batch, transactions }
+                if *batch == mark && *transactions == [TransactionId(3), TransactionId(1)]
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(setup.counted(), (1, 400), "T3 never counts beside T1");
+    assert_eq!(setup.snapshot(), before, "nothing changes");
+    assert_eq!(
+        count(
+            &setup.path,
+            "SELECT count(*) FROM batches WHERE undone_by_batch_id IS NOT NULL OR operation = 'undo'"
+        ),
+        0,
+        "no batch is written and the mark stays standing"
+    );
+}
+
+#[test]
+fn a_refused_undo_of_a_mark_whose_kept_transaction_s_link_moved_counts_the_purchase_once_and_its_hint_offers_no_import()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let mark = a_mark_whose_kept_transaction_s_link_moved(&setup, &bank);
+
+    let refused = setup.undo_mark(mark).unwrap_err();
+
+    assert_eq!(setup.counted(), (1, 400), "T1 counts the purchase once");
+    let hint = crate::ops::OpError::from(refused).hint();
+    let skill = include_str!("../../../skills/bagang/SKILL.md")
+        .lines()
+        .find(|line| line.starts_with("- `undo_would_count_twice`"))
+        .unwrap();
+    for text in [hint, skill] {
+        assert!(!text.contains("file again"), "{text}");
+        assert!(!text.contains("new copy"), "{text}");
+        assert!(!text.contains("imports its file"), "{text}");
+    }
+}
+
+#[test]
+fn the_undo_of_a_mark_whose_kept_transaction_s_link_moved_stays_refused_once_the_provider_removes_that_identifier_while_a_file_keeps_the_copy_counted()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let mark = a_mark_whose_kept_transaction_s_link_moved(&setup, &bank);
+    setup.provider_update(&bank, vec![], &["p-2"]);
+    assert_eq!(
+        setup.counted(),
+        (1, 400),
+        "the file still reports the purchase on T1"
+    );
+    let before = setup.snapshot();
+
+    let refused = setup.undo_mark(mark).unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice { batch, transactions }
+                if *batch == mark && *transactions == [TransactionId(3), TransactionId(1)]
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(setup.snapshot(), before, "nothing changes");
+}
+
+#[test]
+fn the_undo_of_a_mark_whose_kept_transaction_s_link_moved_is_accepted_once_the_kept_transaction_is_counted_again()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let mark = a_mark_whose_kept_transaction_s_link_moved(&setup, &bank);
+    setup.undo_mark(mark).unwrap_err();
+    setup.sync(
+        &bank,
+        vec![provider("p-3", 400, "2026-12-01", "BUS", false)],
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [
+            (1, "p-1".to_owned(), false),
+            (2, "p-2".to_owned(), false),
+            (1, "p-2".to_owned(), true),
+            (2, "p-3".to_owned(), true),
+        ],
+        "the provider's new copy links T2, so T2 is counted again"
+    );
+
+    assert_eq!(setup.undo_mark(mark).unwrap(), 1);
+
+    assert_eq!(
+        crate::storage::testing::duplicates(path(&setup)),
+        [None, None, None]
+    );
+    assert_eq!(
+        setup.counted(),
+        (3, 1200),
+        "the provider reports two purchases, on T1 and T2, and T3 is the owner's own"
+    );
+}
+
+#[test]
+fn the_undo_of_a_mark_whose_kept_transaction_s_link_moved_to_a_copy_marked_since_is_refused_naming_the_transaction_those_lead_to()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let mark = a_mark_whose_kept_transaction_s_link_moved(&setup, &bank);
+    setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-05", "BUS")],
+        )
+        .unwrap();
+    setup.mark(TransactionId(1), TransactionId(4));
+    let before = setup.snapshot();
+
+    let refused = setup.undo_mark(mark).unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice { batch, transactions }
+                if *batch == mark && *transactions == [TransactionId(3), TransactionId(4)]
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(setup.snapshot(), before, "nothing changes");
+}
+
+/// T1 holds p-1 and a file row, T2 holds p-2, and T3 is a row of another account's file, all at 400 on 2026-12-01. The provider's removal of p-1 moves its p-2 link from T2 to T1, then the provider's new copy p-3 links T2, so each is counted again, before any mark.
+fn a_move_then_a_new_copy(setup: &Setup, bank: &Bank) {
+    setup.sync(
+        bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup.provider_update(bank, vec![], &["p-1"]);
+    setup.sync(bank, vec![provider("p-3", 400, "2026-12-01", "BUS", false)]);
+    assert_eq!(
+        provider_links(path(setup)),
+        [
+            (1, "p-1".to_owned(), false),
+            (2, "p-2".to_owned(), false),
+            (1, "p-2".to_owned(), true),
+            (2, "p-3".to_owned(), true),
+        ]
+    );
+    assert_eq!(setup.counted(), (3, 1200));
+}
+
+/// One sequence that ends in the owner's undo of a duplicate mark, and returns the mark's batch.
+type Sequence = fn(&Setup, &Bank) -> crate::storage::BatchId;
+
+/// How the undo answers: accepted, with the count and the total of the counted set after it, or refused naming the transaction it would count again and the transaction the kept one leads to.
+type Answer = Result<(i64, i64), [TransactionId; 2]>;
+
+#[test]
+fn the_undo_of_a_mark_follows_only_the_link_moves_made_after_the_mark() {
+    let cases: [(&str, Sequence, Answer); 6] = [
+        (
+            "a move before the mark",
+            |setup, bank| {
+                a_move_then_a_new_copy(setup, bank);
+                let mark = setup.mark(TransactionId(3), TransactionId(2));
+                setup.provider_update(bank, vec![], &["p-3"]);
+                mark
+            },
+            Ok((2, 800)),
+        ),
+        (
+            "a plain removal with no other copy",
+            |setup, bank| {
+                setup.sync(bank, vec![provider("p-1", 400, "2026-12-01", "BUS", false)]);
+                setup
+                    .import(
+                        setup.account,
+                        Format::Csv,
+                        vec![row(None, 400, "2026-12-01", "BUS")],
+                    )
+                    .unwrap();
+                let mark = setup.mark(TransactionId(2), TransactionId(1));
+                setup.provider_update(bank, vec![], &["p-1"]);
+                mark
+            },
+            Ok((1, 400)),
+        ),
+        (
+            "a move after the mark",
+            a_mark_whose_kept_transaction_s_link_moved,
+            Err([TransactionId(3), TransactionId(1)]),
+        ),
+        (
+            "a move before the mark that leads back to the marked transaction",
+            |setup, bank| {
+                a_move_then_a_new_copy(setup, bank);
+                let mark = setup.mark(TransactionId(1), TransactionId(2));
+                setup.provider_update(bank, vec![], &["p-3"]);
+                mark
+            },
+            Ok((2, 800)),
+        ),
+        (
+            "a move after the mark to a transaction no longer counted",
+            |setup, bank| {
+                let mark = a_mark_whose_kept_transaction_s_link_moved(setup, bank);
+                setup.provider_update(bank, vec![], &["p-2"]);
+                let file = crate::storage::testing::file_imports(path(setup))[0].id;
+                setup.exclude(file).unwrap();
+                assert_eq!(setup.counted(), (0, 0));
+                mark
+            },
+            Err([TransactionId(3), TransactionId(1)]),
+        ),
+        (
+            "a move before the mark, then one after it",
+            |setup, bank| {
+                a_move_then_a_new_copy(setup, bank);
+                let mark = setup.mark(TransactionId(3), TransactionId(2));
+                setup.provider_update(bank, vec![], &["p-2"]);
+                assert_eq!(
+                    provider_links(path(setup))[4..],
+                    [(1, "p-3".to_owned(), true)],
+                    "the removal of p-2 moved p-3 from T2 to T1"
+                );
+                mark
+            },
+            Err([TransactionId(3), TransactionId(1)]),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, sequence, answer) in cases {
+        let setup = setup();
+        let bank = setup.bank();
+        let mark = sequence(&setup, &bank);
+        let before = setup.snapshot();
+        let got = match setup.undo_mark(mark) {
+            Ok(restored) => {
+                assert_eq!(restored, 1, "{case}");
+                Ok(setup.counted())
+            }
+            Err(StorageError::UndoWouldCountTwice {
+                batch,
+                transactions,
+            }) => {
+                assert_eq!(batch, mark, "{case}");
+                assert_eq!(setup.snapshot(), before, "{case}: nothing changes");
+                Err(transactions)
+            }
+            Err(other) => panic!("{case}: {other:?}"),
+        };
+        if got != answer.map_err(|named| named.to_vec()) {
+            wrong.push(format!("{case}: expected {answer:?}, got {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A file row at 400 on 2026-12-01 and the provider's copy of the same purchase on 2026-12-02, which no match links, with the copy `marked` marked by the owner as a duplicate of the other, and then the file excluded. Returns the exclusion's batch.
 fn a_marked_pair_then_the_file_excluded(
     setup: &Setup,

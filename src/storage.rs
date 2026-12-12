@@ -181,7 +181,7 @@ pub(crate) enum StorageError {
     /// The batch was undone already, by the batch `by` (ADR-0025 decision 15).
     #[error("the batch was undone already")]
     AlreadyUndone { batch: BatchId, by: BatchId },
-    /// The owner's undo of the exclusion `batch` would leave the copies `transactions` of one purchase counted more often than any live source reports it, and no link move repairs it (ADR-0006 decision 13).
+    /// The owner's undo of the exclusion `batch` would leave the copies `transactions` of one purchase counted more often than any live source reports it, and no link move repairs it (ADR-0006 decision 13); or the owner's undo of the duplicate mark `batch` would count the first of `transactions` again beside the second, which the marks and moved links of the kept transaction lead to (ADR-0006 decision 9).
     #[error("undoing the batch would count a purchase twice")]
     UndoWouldCountTwice {
         batch: BatchId,
