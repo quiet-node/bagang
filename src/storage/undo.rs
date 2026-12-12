@@ -164,7 +164,7 @@ pub(super) fn one_more(count: &mut u64) -> Result<(), StorageError> {
 }
 
 impl Journal<'_> {
-    /// Undoes `target`, a batch an agent made with classify, correct, or undo, in this batch (ADR-0003 decisions 5 and 8). Each record still holding the value the batch gave it gets its old value back with its journal entry; a record changed since is left as it is and reported.
+    /// Undoes `target`, a batch an agent made with classify, correct, or undo, in this batch (ADR-0003 decisions 5 and 8). Each record still holding the value the batch gave it gets its old value back with its journal entry; a record changed since is left as it is and reported. The undo is saved, and `target` counts as undone, unless it left every record, even when no record needed a new value.
     ///
     /// A rule the batch made leaves force, and every transaction whose current category it set returns to the work queue, a later one included (ADR-0004 decision 7). A transaction whose category carried over from one the batch set, directly or through other transactions it carried over to, follows it (ADR-0023 decision 28, ADR-0006 decision 11). An undo that would bring back a rule out of force, or a category no longer offered, is refused, and the caller's error rolls the whole batch back.
     pub(crate) fn undo(&mut self, target: BatchId) -> Result<Undone, StorageError> {
@@ -202,6 +202,10 @@ impl Journal<'_> {
             });
         }
         let undone = self.reverse(target, &changes)?;
+        if undone.left.is_empty() {
+            // Nothing was left, so the undo is saved and `target` is undone even when no record needed a new value.
+            self.settle();
+        }
         self.tx.execute(
             "UPDATE batches SET undone_by_batch_id = ?1 WHERE id = ?2",
             params![self.batch.0, target.0],
@@ -355,7 +359,8 @@ impl Journal<'_> {
         }
         let old = self.rule_standing(target, rule, old)?;
         if old == held {
-            // The undos that stand already gave the rule this category, so the rule and its transactions stay as they are.
+            // The undos that stand already gave the rule this category, so the rule and its transactions stay as they are, and the undo is saved with no entry for them.
+            self.settle();
             return Ok(());
         }
         self.restorable(old)?;
