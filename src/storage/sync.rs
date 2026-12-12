@@ -480,7 +480,7 @@ impl Journal<'_> {
             let reported = Facts::reported(account, transaction);
             let rematch = held.facts.amount != reported.amount
                 || held.facts.posted_date != reported.posted_date;
-            let refresh = if rematch && self.has_other_source(connection, held.transaction)? {
+            let refresh = if self.corrects_shared(connection, &held, &reported)? {
                 Refresh::Shared(held.transaction)
             } else {
                 if self.update(&held, &reported)? {
@@ -547,7 +547,8 @@ impl Journal<'_> {
                     }
                     (Some(held), _)
                         if held.removed_at.is_none()
-                            || !self.has_live_link(connection, held.transaction)? =>
+                            || (!self.has_live_link(connection, held.transaction)?
+                                && !self.corrects_shared(connection, &held, &reported)?) =>
                     {
                         if self.update(&held, &reported)? {
                             applied.updated += 1;
@@ -804,18 +805,22 @@ impl Journal<'_> {
         Ok(matched)
     }
 
-    /// Whether a source other than this connection links `transaction`, whatever the state of its link: a file import, excluded or not, or another provider connection, whether or not it removed the transaction (ADR-0006 decision 14).
-    fn has_other_source(
+    /// Whether `reported` changes the amount or posted date of the transaction `held` joins while a source other than this connection links it, whatever the state of that link: a file import, excluded or not, or another provider connection, whether or not it removed the transaction. Such a correction never rewrites the transaction (ADR-0006 decision 14).
+    fn corrects_shared(
         &self,
         connection: ConnectionId,
-        transaction: TransactionId,
+        held: &Held,
+        reported: &Facts,
     ) -> Result<bool, StorageError> {
+        if held.facts.amount == reported.amount && held.facts.posted_date == reported.posted_date {
+            return Ok(false);
+        }
         Ok(self.tx.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM transaction_links
                  WHERE transaction_id = ?1 AND (provider_connection_id IS NULL OR provider_connection_id <> ?2)
              )",
-            params![transaction.0, connection.0],
+            params![held.transaction.0, connection.0],
             |row| row.get(0),
         )?)
     }
