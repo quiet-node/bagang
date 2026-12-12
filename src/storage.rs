@@ -79,6 +79,17 @@ pub(crate) const READ_CONNECTIONS: usize = 4;
 /// The reply to one job. A synchronous caller waits with `blocking_recv`, an asynchronous one awaits it. Dropping it never cancels the job.
 pub(crate) type Reply<T> = tokio::sync::oneshot::Receiver<T>;
 
+/// Why an owner's undo would count a purchase twice, which decides what the owner does about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CountedTwice {
+    /// The undo of an exclusion would leave the transactions named, the counted copies of one purchase, more of them than the live source that reports the most of them (ADR-0006 decision 13).
+    Copies,
+    /// The undo of a duplicate mark would count the marked transaction beside the other transactions named, copies of its purchase a source reported while the mark stood, which already count it as often as the live source that reports the most of them (ADR-0006 decision 9).
+    Reported,
+    /// The undo of a duplicate mark would count the first transaction named beside the second, which the kept transaction's later marks and moved links lead to (ADR-0006 decision 9).
+    Kept,
+}
+
 /// Why a storage call failed.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StorageError {
@@ -181,11 +192,12 @@ pub(crate) enum StorageError {
     /// The batch was undone already, by the batch `by` (ADR-0025 decision 15).
     #[error("the batch was undone already")]
     AlreadyUndone { batch: BatchId, by: BatchId },
-    /// The owner's undo of the exclusion `batch` would leave the copies `transactions` of one purchase counted more often than any live source reports it, and no link move repairs it (ADR-0006 decision 13); or the owner's undo of the duplicate mark `batch` would count the first of `transactions` again beside the second, which the marks and moved links of the kept transaction lead to (ADR-0006 decision 9).
+    /// The owner's undo of `batch` would count a purchase twice on `transactions`, for the reason `cause` gives.
     #[error("undoing the batch would count a purchase twice")]
     UndoWouldCountTwice {
         batch: BatchId,
         transactions: Vec<TransactionId>,
+        cause: CountedTwice,
     },
     /// No transaction has this identifier.
     #[error("no transaction has this identifier")]

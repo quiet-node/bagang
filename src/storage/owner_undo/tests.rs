@@ -536,7 +536,7 @@ fn the_undo_of_a_mark_whose_kept_transaction_was_marked_since_is_refused_naming_
     let error = setup.undo(first).unwrap_err();
 
     assert!(
-        matches!(&error, StorageError::UndoWouldCountTwice { batch, transactions } if *batch == first && *transactions == vec![a, c]),
+        matches!(&error, StorageError::UndoWouldCountTwice { batch, transactions, .. } if *batch == first && *transactions == vec![a, c]),
         "{error:?}"
     );
     assert_eq!(
@@ -576,7 +576,7 @@ fn the_undo_of_a_mark_whose_kept_transaction_was_marked_of_one_no_longer_counted
     let error = setup.undo(first).unwrap_err();
 
     assert!(
-        matches!(&error, StorageError::UndoWouldCountTwice { batch, transactions } if *batch == first && *transactions == vec![a, c]),
+        matches!(&error, StorageError::UndoWouldCountTwice { batch, transactions, .. } if *batch == first && *transactions == vec![a, c]),
         "{error:?}"
     );
     assert_eq!(state(&setup.path, &setup.accounts), before);

@@ -939,6 +939,7 @@ impl Journal<'_> {
             Err(StorageError::UndoWouldCountTwice {
                 batch: exclusion,
                 transactions: twice,
+                cause: super::CountedTwice::Copies,
             })
         }
     }
