@@ -344,7 +344,7 @@ fn connect(
 impl Database {
     /// Writes one batch: the batch row, then `change`, which records each change and its journal entry through the [`Journal`], all in one immediate transaction on the write connection.
     ///
-    /// A change that writes no journal entry, and a preview, are rolled back, and the reply holds `None` for the batch. An error from `change`, its own or a storage error, rolls back everything.
+    /// A change that writes no journal entry, unless it is an undo that settled its target ([`Journal::settle`]), and a preview, are rolled back, and the reply holds `None` for the batch. An error from `change`, its own or a storage error, rolls back everything.
     pub(crate) fn write<T, E>(
         &self,
         batch: NewBatch,

@@ -1965,24 +1965,90 @@ async fn the_owner_s_undo_of_a_merge_after_the_classify_s_undo_stands_queues_the
 }
 
 #[tokio::test]
-async fn a_walk_back_to_a_category_set_by_a_rule_out_of_force_refuses_the_undo_and_nothing_changes()
-{
+async fn a_walk_back_through_a_merge_to_a_category_set_by_a_rule_out_of_force_returns_the_transaction_to_the_work_queue()
+ {
     let e = engine();
     let full = e.agent("claude", KeyKind::Full).await;
     let coffee = third(&e);
     let cafe = e.add("COFFEE SHOP 1");
     let tea = e.add("TEA");
-    e.classify(
-        &full,
-        vec![merchant(cafe, coffee, "COFFEE SHOP"), direct(tea, coffee)],
-    )
-    .await;
+    let classified = e
+        .classify(
+            &full,
+            vec![merchant(cafe, coffee, "COFFEE SHOP"), direct(tea, coffee)],
+        )
+        .await;
     let rule = testing::rules(&e.path)[0].id;
     // The rule leaves force while the transaction keeps the category it set, then the merge moves the transaction directly.
     testing::undo_rule(&e.path, rule);
     let merge = e.merged(&full, coffee, DINING).await;
     let corrected = e.correct_transaction(&full, cafe, DINING, GROCERIES).await;
     let first = e.owner_undo(merge).await.unwrap();
+    assert_eq!(first.left, vec![Record::Transaction(cafe)]);
+
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+
+    assert_eq!(undone.restored, 1);
+    assert!(undone.left.is_empty());
+    assert_eq!(e.category_of(cafe), (None, None, None));
+    assert_eq!(e.category_of(tea), (Some(coffee.0), Some(classified), None));
+}
+
+#[tokio::test]
+async fn a_walk_back_to_a_category_set_by_a_rule_out_of_force_returns_the_posted_copy_to_the_work_queue()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    e.sync(vec![provided("p-1", "CAFE", true)], &[])
+        .await
+        .unwrap();
+    let pending = e.id_of("CAFE");
+    let made = e
+        .classify(&full, vec![merchant(pending, coffee, "CAFE")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let corrected = e
+        .correct_transaction(&full, pending, coffee, GROCERIES)
+        .await;
+    let posted = post_the_pending_purchase(&e).await;
+    assert_eq!(
+        e.category_of(posted),
+        (Some(GROCERIES.0), Some(corrected), None)
+    );
+    let by_hand = e
+        .correct_transaction(&full, posted, GROCERIES, DINING)
+        .await;
+    let first = e.undo(&full, corrected, false).await.unwrap();
+    assert_eq!(first.left, vec![Record::Transaction(posted)]);
+    assert_eq!(e.category_of(pending), (Some(coffee.0), None, Some(rule)));
+    e.undo(&full, made, false).await.unwrap();
+    assert!(!testing::rules(&e.path)[0].in_force);
+    let grand = totals(&e).1;
+
+    let undone = e.undo(&full, by_hand, false).await.unwrap();
+
+    // The undo of the correction stands, and so does the undo of the batch that made the rule, which would have returned the copy to the work queue.
+    assert_eq!(undone.restored, 1);
+    assert!(undone.left.is_empty());
+    assert_eq!(
+        pending_and_posted(&e, pending, posted),
+        [(None, None, None); 2]
+    );
+    assert_eq!(totals(&e), ([].into(), grand));
+}
+
+#[tokio::test]
+async fn an_undo_whose_own_entry_gives_back_a_category_set_by_a_rule_out_of_force_is_refused_and_nothing_changes()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let cafe = e.add("COFFEE SHOP 1");
+    let made = e
+        .classify(&full, vec![merchant(cafe, DINING, "COFFEE SHOP")])
+        .await;
+    let corrected = e.correct_transaction(&full, cafe, DINING, GROCERIES).await;
+    let first = e.undo(&full, made, false).await.unwrap();
     assert_eq!(first.left, vec![Record::Transaction(cafe)]);
     let categories = e.categories();
     let batches = testing::batches(&e.path).len();
@@ -1995,4 +2061,405 @@ async fn a_walk_back_to_a_category_set_by_a_rule_out_of_force_refuses_the_undo_a
     );
     assert_eq!(e.categories(), categories);
     assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
+#[tokio::test]
+async fn a_value_read_from_a_merge_s_old_value_names_its_carry_so_undoing_the_batch_that_set_it_reaches_the_posted_copy()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    e.sync(vec![provided("p-1", "CAFE", true)], &[])
+        .await
+        .unwrap();
+    let pending = e.id_of("CAFE");
+    let classified = e.classify(&full, vec![direct(pending, coffee)]).await;
+    let corrected = e
+        .correct_transaction(&full, pending, coffee, GROCERIES)
+        .await;
+    let posted = post_the_pending_purchase(&e).await;
+    // The agent's undo gives the classify's category back to both, the copy's as carried from the pending purchase.
+    let agents_undo = e.undo(&full, corrected, false).await.unwrap();
+    assert_eq!(agents_undo.restored, 2);
+    let merge = e.merged(&full, coffee, DINING).await;
+    let by_hand = e
+        .correct_transaction(&full, posted, DINING, GROCERIES)
+        .await;
+    let owners_undo = e.owner_undo(merge).await.unwrap();
+    assert_eq!(owners_undo.left, vec![Record::Transaction(posted)]);
+    let undo_of_undo = e
+        .undo(&full, agents_undo.batch.unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(undo_of_undo.left, vec![Record::Transaction(posted)]);
+    // The merge's undo stands, so this undo reads the copy's value from the merge's old value.
+    let read = e.undo(&full, by_hand, false).await.unwrap();
+    assert_eq!(
+        e.category_of(posted),
+        (Some(coffee.0), Some(classified), None)
+    );
+
+    let undone = e.undo(&full, classified, false).await.unwrap();
+
+    assert_eq!(undone.left, vec![Record::Transaction(pending)]);
+    assert_eq!(undone.restored, 1);
+    assert_eq!(e.category_of(posted), (None, None, None));
+    assert_eq!(
+        e.category_of(pending),
+        (Some(GROCERIES.0), Some(corrected), None)
+    );
+    let entry = testing::entries(&e.path)
+        .into_iter()
+        .find(|entry| entry.batch == read.batch.unwrap().0)
+        .unwrap();
+    assert_eq!(
+        parsed(entry.new.as_ref()),
+        Some(
+            json!({"category": coffee.0, "set_by": {"batch": classified.0}, "carried_from": pending.0})
+        )
+    );
+}
+
+/// Coffee, with a rule and a transaction classified directly, merged into Snacks and Snacks into Dining out by the owner, with an agent's correction of the rule, undone, between the merges when `corrected_between`; returns Coffee, the classify batch, the two merges, the rule, the transaction the rule set, and the direct one.
+async fn merged_twice(
+    e: &Engine,
+    full: &Caller,
+    corrected_between: bool,
+) -> (
+    CategoryId,
+    BatchId,
+    [BatchId; 2],
+    RuleId,
+    TransactionId,
+    TransactionId,
+) {
+    let coffee = third(e);
+    let snacks = CategoryId(testing::add_spending_category(&e.path, "Snacks"));
+    let by_rule = e.add("COFFEE SHOP 1");
+    let cup = e.add("CUP");
+    let classified = e
+        .classify(
+            full,
+            vec![
+                merchant(by_rule, coffee, "COFFEE SHOP"),
+                direct(cup, coffee),
+            ],
+        )
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let first = e.merged(full, coffee, snacks).await;
+    if corrected_between {
+        // The undo gives the rule back Snacks, which the first merge set, not the undo.
+        let corrected = e.correct_rule(full, rule, snacks, GROCERIES).await;
+        e.undo(full, corrected, false).await.unwrap();
+        assert_eq!(e.rules(), vec![(snacks.0, true)]);
+    }
+    let second = e.merged(full, snacks, DINING).await;
+    assert_eq!(e.rules(), vec![(DINING.0, true)]);
+    (coffee, classified, [first, second], rule, by_rule, cup)
+}
+
+#[tokio::test]
+async fn two_merges_undone_in_either_order_give_the_rule_and_its_transactions_back_the_same_category()
+ {
+    the_rule_is_back_on_coffee_after_both_merges_are_undone_in_either_order(false).await;
+}
+
+#[tokio::test]
+async fn a_rule_category_an_undo_gave_back_between_two_merges_was_set_by_the_first_merge() {
+    the_rule_is_back_on_coffee_after_both_merges_are_undone_in_either_order(true).await;
+}
+
+/// Undoes the two merges of [`merged_twice`], newest first and then oldest first, and checks that both orders give the rule and the transactions back their first category.
+async fn the_rule_is_back_on_coffee_after_both_merges_are_undone_in_either_order(
+    corrected_between: bool,
+) {
+    for newest_first in [true, false] {
+        let e = engine();
+        let full = e.agent("claude", KeyKind::Full).await;
+        let (coffee, classified, [first, second], rule, by_rule, cup) =
+            merged_twice(&e, &full, corrected_between).await;
+
+        if newest_first {
+            e.owner_undo(second).await.unwrap();
+            e.owner_undo(first).await.unwrap();
+        } else {
+            let left = e.owner_undo(first).await.unwrap().left;
+            assert_eq!(
+                left,
+                vec![
+                    Record::Rule(rule),
+                    Record::Transaction(by_rule),
+                    Record::Transaction(cup)
+                ]
+            );
+            e.owner_undo(second).await.unwrap();
+        }
+
+        assert_eq!(e.rules(), vec![(coffee.0, true)], "{newest_first}");
+        assert_eq!(
+            e.category_of(by_rule),
+            (Some(coffee.0), None, Some(rule)),
+            "{newest_first}"
+        );
+        assert_eq!(
+            e.category_of(cup),
+            (Some(coffee.0), Some(classified), None),
+            "{newest_first}"
+        );
+    }
+}
+
+/// Starter income categories (step 3).
+const PAYCHECK: CategoryId = CategoryId(17);
+const OTHER_INCOME: CategoryId = CategoryId(19);
+
+/// What the owner sees: the rules, each transaction's category and what set it, each category's kind and the category it is merged into, and the counted totals by category and by kind.
+type Seen = (
+    Vec<(i64, bool)>,
+    Categories,
+    Vec<(String, Option<i64>)>,
+    (
+        std::collections::BTreeMap<i64, i64>,
+        std::collections::BTreeMap<String, i64>,
+    ),
+);
+
+fn seen(e: &Engine) -> Seen {
+    let categories = testing::categories(&e.path)
+        .into_iter()
+        .zip(testing::folded_names(&e.path))
+        .map(|((_, _, kind), (_, _, merged))| (kind, merged))
+        .collect();
+    (
+        e.rules(),
+        e.categories(),
+        categories,
+        testing::counted_totals(&e.path),
+    )
+}
+
+/// Changes the kind of `category` to `kind` on a request from `caller` that the owner approves, and returns the batch that applied it.
+async fn kind_changed(
+    e: &Engine,
+    caller: &Caller,
+    category: CategoryId,
+    kind: CategoryKind,
+) -> BatchId {
+    let request = EditCategoriesRequest {
+        change: Change::Kind,
+        category: Some(category),
+        into: None,
+        name: None,
+        kind: Some(kind),
+        preview: false,
+    };
+    let id = edit_categories(&e.database, caller.clone(), request, now())
+        .await
+        .unwrap()
+        .id;
+    approve_category_request(
+        &e.database,
+        Caller::Owner,
+        AnswerCategoryRequest { id },
+        now(),
+    )
+    .await
+    .unwrap()
+    .batch
+}
+
+/// Paycheck (income) holds a rule with the two pay transactions it set and one transaction classified directly, Refunds is spending, and Other income is income. The owner approves a change of Refunds to income (K), a merge of Paycheck into Refunds (M1), and a merge of Refunds into Other income (M2). Returns what the owner saw before K, and K, M1 and M2.
+async fn a_change_of_kind_and_two_merges(e: &Engine) -> (Seen, [BatchId; 3]) {
+    let full = e.agent("claude", KeyKind::Full).await;
+    let refunds = CategoryId(testing::add_spending_category(&e.path, "Refunds"));
+    let pay = testing::add_amount(&e.path, e.account, -4_500, "posted");
+    let more_pay = testing::add_amount(&e.path, e.account, -4_500, "posted");
+    e.classify(&full, vec![merchant(pay, PAYCHECK, "PURCHASE")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    assert_eq!(
+        e.category_of(more_pay),
+        (Some(PAYCHECK.0), None, Some(rule))
+    );
+    let tip = testing::add_amount(&e.path, e.account, -1_000, "posted");
+    e.classify(&full, vec![direct(tip, PAYCHECK)]).await;
+    let start = seen(e);
+    assert_eq!(start.3.1, [("income".to_owned(), -10_000)].into());
+    let kind = kind_changed(e, &full, refunds, CategoryKind::Income).await;
+    let first = e.merged(&full, PAYCHECK, refunds).await;
+    let second = e.merged(&full, refunds, OTHER_INCOME).await;
+    assert_eq!(e.rules(), vec![(OTHER_INCOME.0, true)]);
+    (start, [kind, first, second])
+}
+
+#[tokio::test]
+async fn the_owner_s_undos_of_a_change_of_kind_and_two_merges_in_every_order_end_where_the_chain_began_or_name_what_to_undo_first()
+ {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let e = engine();
+        let (start, batches) = a_change_of_kind_and_two_merges(&e).await;
+        let mut refused = false;
+        for (step, index) in order.into_iter().enumerate() {
+            let before = seen(&e);
+            let Err(error) = e.owner_undo(batches[index]).await else {
+                continue;
+            };
+            // A refusal changes nothing and names a batch of the chain that is still to be undone.
+            let OpError::CategoryMerged { merge, .. } = error else {
+                panic!("{order:?}, step {step}: {error:?}");
+            };
+            assert!(
+                order[step + 1..]
+                    .iter()
+                    .any(|later| batches[*later] == merge),
+                "{order:?}, step {step}: {merge:?}"
+            );
+            assert_eq!(seen(&e), before, "{order:?}, step {step}");
+            refused = true;
+            break;
+        }
+        if !refused {
+            assert_eq!(seen(&e), start, "{order:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_undo_that_would_give_a_rule_back_the_category_it_holds_writes_no_entry_and_still_counts_as_done()
+ {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let by_rule = e.add("COFFEE SHOP 1");
+    e.classify(&full, vec![merchant(by_rule, coffee, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let first = e.merged(&full, coffee, DINING).await;
+    let second = e.merged(&full, DINING, GROCERIES).await;
+    e.owner_undo(first).await.unwrap();
+    let corrected = e.correct_rule(&full, rule, GROCERIES, coffee).await;
+    e.owner_undo(second).await.unwrap();
+    assert_eq!(e.rules(), vec![(coffee.0, true)]);
+    let categories = e.categories();
+    let entries = testing::entries(&e.path).len();
+    let batches = testing::batches(&e.path).len();
+
+    // Both merges' undos stand, so the category the undo would give the rule back is Coffee, the one it holds.
+    let undone = e.undo(&full, corrected, false).await.unwrap();
+
+    let undo = undone
+        .batch
+        .expect("the undo is saved, so the correction counts as undone");
+    assert_eq!(undone.restored, 0);
+    assert!(undone.left.is_empty(), "{:?}", undone.left);
+    assert_eq!(e.rules(), vec![(coffee.0, true)]);
+    assert_eq!(e.categories(), categories);
+    assert_eq!(e.category_of(by_rule), (Some(coffee.0), None, Some(rule)));
+    assert_eq!(testing::entries(&e.path).len(), entries);
+    assert_eq!(testing::batches(&e.path).len(), batches + 1);
+    let error = e.undo(&full, corrected, false).await.unwrap_err();
+    assert!(
+        matches!(error, OpError::AlreadyUndone { batch, by } if batch == corrected && by == undo),
+        "{error:?}"
+    );
+    // Undoing that undo writes no entry either, and counts as done in turn.
+    let again = e.undo(&full, undo, false).await.unwrap();
+    let by = again.batch.expect("the undo of the undo is saved");
+    assert_eq!((again.restored, again.left.len()), (0, 0));
+    assert_eq!(e.rules(), vec![(coffee.0, true)]);
+    assert_eq!(e.categories(), categories);
+    assert_eq!(testing::entries(&e.path).len(), entries);
+    let error = e.undo(&full, undo, false).await.unwrap_err();
+    assert!(
+        matches!(error, OpError::AlreadyUndone { batch, by: done } if batch == undo && done == by),
+        "{error:?}"
+    );
+}
+
+/// The sequence of the review of #170 after a rule made on `start` and corrected to Coffee: Coffee merged into Dining out (M0) and Dining out into Groceries (M1), the owner's undo of M0, and an agent's correction of the rule from Groceries to Coffee (T).
+struct CorrectedAndMerged {
+    full: Caller,
+    coffee: CategoryId,
+    /// What the owner saw before the rule was made.
+    before: Seen,
+    made: BatchId,
+    to_coffee: BatchId,
+    second: BatchId,
+    corrected: BatchId,
+    rule: RuleId,
+    by_rule: TransactionId,
+}
+
+async fn corrected_to_coffee_and_merged_twice(e: &Engine, start: CategoryId) -> CorrectedAndMerged {
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(e);
+    let by_rule = e.add("COFFEE SHOP 1");
+    let before = seen(e);
+    let made = e
+        .classify(&full, vec![merchant(by_rule, start, "COFFEE SHOP")])
+        .await;
+    let rule = testing::rules(&e.path)[0].id;
+    let to_coffee = e.correct_rule(&full, rule, start, coffee).await;
+    let first = e.merged(&full, coffee, DINING).await;
+    let second = e.merged(&full, DINING, GROCERIES).await;
+    e.owner_undo(first).await.unwrap();
+    let corrected = e.correct_rule(&full, rule, GROCERIES, coffee).await;
+    CorrectedAndMerged {
+        full,
+        coffee,
+        before,
+        made,
+        to_coffee,
+        second,
+        corrected,
+        rule,
+        by_rule,
+    }
+}
+
+#[tokio::test]
+async fn every_change_before_an_undo_that_finds_its_rule_settled_undoes_back_to_the_start_as_newest_first_does()
+ {
+    for start in [HOUSING, GROCERIES] {
+        for newest_first in [true, false] {
+            let e = engine();
+            let s = corrected_to_coffee_and_merged_twice(&e, start).await;
+            if newest_first {
+                e.undo(&s.full, s.corrected, false).await.unwrap();
+                e.owner_undo(s.second).await.unwrap();
+            } else {
+                e.owner_undo(s.second).await.unwrap();
+                let settled = e.undo(&s.full, s.corrected, false).await.unwrap();
+                assert_eq!(settled.restored, 0, "{start:?}");
+            }
+            let at = format!("{start:?}, newest first: {newest_first}");
+            assert_eq!(e.rules(), vec![(s.coffee.0, true)], "{at}");
+
+            let undone = e.undo(&s.full, s.to_coffee, false).await.unwrap();
+
+            assert!(undone.left.is_empty(), "{at}: {:?}", undone.left);
+            assert_eq!(e.rules(), vec![(start.0, true)], "{at}");
+            assert_eq!(
+                e.category_of(s.by_rule),
+                (Some(start.0), None, Some(s.rule)),
+                "{at}"
+            );
+            e.undo(&s.full, s.made, false).await.unwrap();
+            assert_eq!(e.rules(), vec![(start.0, false)], "{at}");
+            let after = seen(&e);
+            assert_eq!(
+                (after.1, after.2, after.3),
+                (s.before.1, s.before.2, s.before.3),
+                "{at}"
+            );
+        }
+    }
 }

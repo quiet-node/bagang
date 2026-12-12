@@ -341,6 +341,57 @@ fn an_entry_that_an_agent_change_never_writes_is_an_internal_error() {
 }
 
 #[test]
+fn a_walk_back_to_a_batch_with_no_entry_on_the_transaction_and_no_carry_to_it_is_an_internal_error()
+{
+    let setup = setup(&["GROCER"]);
+    let conn = setup.raw();
+    let batch = |operation: &str| {
+        conn.execute(
+            "INSERT INTO batches (created_at, actor, agent_key_id, operation) VALUES (5, 'agent', ?1, ?2)",
+            params![setup.key.0, operation],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    // The batch that set the category wrote no entry on the transaction and carried none to it, and its undo stands.
+    let set = batch("classify");
+    let undo = batch("undo");
+    let corrected = batch("correct");
+    conn.execute(
+        "UPDATE batches SET undone_by_batch_id = ?1 WHERE id = ?2",
+        [undo, set],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value) VALUES (?1, 1, 'category', ?2, ?3)",
+        params![
+            corrected,
+            format!(r#"{{"category":2,"set_by":{{"batch":{set}}}}}"#),
+            format!(r#"{{"category":3,"set_by":{{"batch":{corrected}}}}}"#)
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE transactions SET category_id = 3, category_set_by_batch_id = ?1 WHERE id = 1",
+        [corrected],
+    )
+    .unwrap();
+    let before = state(&setup.path);
+
+    let error = setup.undo(BatchId(corrected)).unwrap_err();
+
+    let StorageError::Internal(source) = &error else {
+        panic!("{error:?}");
+    };
+    let message = source.to_string();
+    assert!(
+        message.contains(&format!("batch {set}")) && message.contains("transaction 1"),
+        "{message}"
+    );
+    assert_eq!(state(&setup.path), before);
+}
+
+#[test]
 fn a_repair_or_a_removal_of_a_connection_is_never_undone() {
     let setup = setup(&[]);
     let at = jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap();
