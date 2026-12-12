@@ -229,6 +229,29 @@ fn an_agent_command_without_a_running_engine_exits_3() {
 }
 
 #[test]
+fn history_takes_back_the_cursor_it_gives_and_a_bare_number_is_a_usage_error() {
+    let e = engine();
+    let from = agent(
+        &e.folders,
+        &e.read_only,
+        &["history", "--cursor", r#"{"entry":2}"#],
+    );
+    assert!(from.status.success(), "{from:?}");
+    let from = printed(&from);
+    let ids: Vec<_> = from["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].clone())
+        .collect();
+    assert_eq!(ids, [Value::from(2), Value::from(1)]);
+    assert_eq!(from["data"]["total"], 3);
+    let bare = agent(&e.folders, &e.read_only, &["history", "--cursor", "2"]);
+    assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+    assert!(stdout(&bare).is_empty());
+}
+
+#[test]
 fn a_category_command_with_an_unknown_kind_is_a_usage_error() {
     let folders = Folders::new();
     let output = folders.run(&["category", "create", "Rent", "--kind", "savings"]);

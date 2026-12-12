@@ -40,7 +40,9 @@ pub(crate) use category_requests::{
     RequestState,
 };
 pub(crate) use find::{Filter, FoundTransaction, TransactionState};
-pub(crate) use history::{Entry, EntryId, HistoryFilter};
+#[cfg(test)]
+pub(crate) use history::EntryId;
+pub(crate) use history::{Entry, HistoryFilter, Place};
 pub(crate) use imports::{Format, ImportId, ImportedRow};
 #[cfg(test)]
 pub(crate) use jobs::JobRecord;
