@@ -84,7 +84,7 @@ impl Flag {
 }
 
 impl Journal<'_> {
-    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction since. An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
+    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction since, or whose marked transaction, counted again, would count its purchase more often than the live source that reports the most of its copies. An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
     pub(crate) fn owner_undo(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let found: Option<(String, String, Option<i64>)> = self
             .tx
@@ -133,7 +133,8 @@ impl Journal<'_> {
             match flag {
                 Flag::Excluded(import) => self.nest_again(target, import)?,
                 Flag::Duplicate { transaction, of } => {
-                    self.counted_once(target, transaction, of)?
+                    self.counted_once(target, transaction, of)?;
+                    self.counted_as_reported(target, transaction)?;
                 }
                 Flag::Closed(_) => {}
             }
@@ -142,7 +143,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction since: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a link move cannot be undone, so it refuses the undo while the kept transaction is not counted.
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction since: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a link move cannot be undone, so it refuses the undo while the kept transaction is not counted, even while the transaction it leads to is not counted either: a source that counts the purchase again there would count it beside `transaction`.
     fn counted_once(
         &self,
         target: BatchId,
@@ -164,6 +165,44 @@ impl Journal<'_> {
             });
         }
         Ok(())
+    }
+
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate, when `transaction`, counted again, leaves its purchase counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them (ADR-0006 decisions 9 and 13): a copy is a counted transaction of the same account, amount and posted date. A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The refusal names the counted copies. Two purchases one source reports stay two.
+    fn counted_as_reported(
+        &self,
+        target: BatchId,
+        transaction: TransactionId,
+    ) -> Result<(), StorageError> {
+        let copies: Vec<TransactionId> = {
+            let mut statement = self.tx.prepare(
+                "WITH copies AS (
+                     SELECT copies.id FROM counted_transactions AS copies
+                     JOIN transactions AS marked ON marked.id = ?1
+                         AND copies.account_id = marked.account_id AND copies.amount = marked.amount
+                         AND copies.posted_date = marked.posted_date
+                 ),
+                 reported AS (
+                     SELECT count(*) AS copies FROM live_transaction_links
+                     WHERE transaction_id IN (SELECT id FROM copies)
+                     GROUP BY provider_connection_id, file_import_id
+                 )
+                 SELECT id FROM copies
+                 WHERE EXISTS (SELECT 1 FROM copies WHERE id = ?1)
+                     AND (SELECT count(*) FROM copies) > (SELECT max(copies) FROM reported)
+                 ORDER BY id",
+            )?;
+            let rows =
+                statement.query_map(params![transaction.0], |row| row.get(0).map(TransactionId))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        if copies.is_empty() {
+            Ok(())
+        } else {
+            Err(StorageError::UndoWouldCountTwice {
+                batch: target,
+                transactions: copies,
+            })
+        }
     }
 
     /// The transaction that holds the purchase `kept` held: the one it is marked as a duplicate of, or, when it is not counted, the one that holds the newest link of an identifier whose provider link to `kept` ended after `target`, as a link move leaves it (ADR-0006 decision 11), whether or not that newest link has ended since. A move made before `target`, the mark, is not followed: the mark was made with it in place. None when `kept` holds it still.
