@@ -196,6 +196,26 @@ The test of what counts as no terminal, or confined (Trust boundary above), run 
   - `/opt/homebrew/bin`: the dialog was declined.
 - **Result.** The Chat cannot run a program on the Mac. It still reaches the data folder, the backups, other agents' keys, and files the owner's account loads, once the owner allows a folder in one dialog. It is treated as having the owner's power. Two things stand in its way, and neither is a confinement the test can rely on: the owner refusing the dialog, and the app's own refusals.
 
+### Sandbox reach
+
+Whether a sandboxed command reaches the engine's local address, tested on macOS on 2026-12-13 for issue #39.
+
+**How it ran.** A development engine served a new data folder outside the repository at port 12611 from its `settings.json`. Each client ran headless in a new empty folder, with a read-only key in an environment variable, and its own shell tool ran `curl` against `http://127.0.0.1:12611/mcp` and `http://localhost:12611/mcp` with an MCP `initialize` request. Settings were passed on the command line only. "Reached" means the engine answered; the engine answers `localhost` with HTTP 403 `host_refused`, because it accepts only 127.0.0.1 ([ADR-0016](../decisions/0016-local-address-and-finding-the-engine.md)), so a 403 from it shows the connection got through.
+
+| Client | Sandbox settings | `127.0.0.1` | `localhost` |
+|---|---|---|---|
+| Claude Code 2.1.341 | `sandbox.enabled` true, `autoAllowBashIfSandboxed` true, `allowUnsandboxedCommands` false | Refused: `curl: (7) Failed to connect to 127.0.0.1 port 12611 after 0 ms: Couldn't connect to server` | Refused: same error for `localhost` |
+| Claude Code 2.1.341 | The same, plus `sandbox.network.allowLocalBinding` true | Reached, HTTP 200 | Reached, HTTP 403 `host_refused` |
+| OpenAI Codex CLI 0.174.0 | No sandbox flag, no `sandbox_mode` in the run's settings (`codex exec` default) | Refused: same `curl: (7)` error | Refused: same error |
+| OpenAI Codex CLI 0.174.0 | `--sandbox workspace-write` and `sandbox_workspace_write.network_access` true | Reached, HTTP 200 | Reached, HTTP 403 `host_refused` |
+
+- **The setting.** On macOS, Claude Code needs `sandbox.network.allowLocalBinding` set to `true`, and Codex needs `sandbox_workspace_write.network_access` set to `true` under `--sandbox workspace-write`. Each opens more than the engine's port. Claude Code's page says it "opens every localhost port to sandboxed commands". Codex's `network_access` turns on network access for its commands in general.
+- **Which address.** In both clients the sandbox treated `127.0.0.1` and `localhost` alike, so the address to use is 127.0.0.1, the only one the engine accepts.
+- **Sandbox off.** Claude Code's sandbox is off until the owner turns it on, and with it off the 2026-12-08 run reached the engine directly. That was not run again.
+- **MCP connection.** Not run again. The 2026-12-08 result stands: for both clients MCP reached the engine while the sandboxed shell could not.
+- **Linux.** Not tested. Claude Code's troubleshooting page, [A sandboxed command can't reach a server on localhost](https://code.claude.com/docs/en/sandbox-troubleshooting.md#a-command-fails-to-reach-a-server-on-localhost), checked on 2026-12-13, says: "**Linux and WSL2**: add a pattern for the command to the `sandbox.excludedCommands` list. Each sandboxed command gets a localhost separate from your computer's." The same page warns that a command matching an `excludedCommands` pattern "can run unsandboxed, with the same access to files and hosts that you have", so on Linux the only documented route removes the sandbox limits from that command. For macOS the page gives `sandbox.network.allowLocalBinding`. For Codex the [documentation](https://learn.chatgpt.com/docs/agent-approvals-security) says: "By default, `allow_local_binding = false` blocks loopback, link-local, and private destinations." It also names `allow_local_binding = true` and an exact `localhost` or IP rule under the `network_proxy` domains. Neither of those two was tried, and Codex was not run on Linux.
+- **Not covered.** The Claude desktop app was not tested. Codex with `--sandbox read-only` plus a network setting, and the Codex `permissions` profiles, were not tried.
+
 ### Design rules for operations
 
 - Operations are shaped around tasks, not database rows. One operation classifies many transactions at once.
@@ -246,7 +266,7 @@ See [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md).
 - Which agent platforms can connect to MCP only by starting a local helper program.
 - Which agent platforms beyond the four named above support MCP elicitation.
 - MCP support in each agent platform the project claims to support.
-- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and the Claude desktop app.
+- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. Tested on macOS on 2026-12-13 with Claude Code and OpenAI Codex CLI (see "Sandbox reach" above). Still open: Linux, where nothing was run, and the Claude desktop app, whose commands run in a virtual machine and cannot reach the engine in version 1 (section 6).
 - For each agent platform, the result of the test of what counts as no terminal, or confined, with the settings it was run under.
 - Which agents are supported. The owner chooses them from the agents whose test result is recorded.
 
