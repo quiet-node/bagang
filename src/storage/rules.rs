@@ -3,7 +3,7 @@
 use super::history::ActorKind;
 use super::journal::{BatchId, Journal, Record};
 use super::{AccountId, Category, CategoryId, CategoryKind, Reader, StorageError, TransactionId};
-use crate::bank_text::{BankText, RuleText};
+use crate::bank_text::{BankText, MatchingText, RuleText};
 use crate::money::Cents;
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
@@ -399,6 +399,8 @@ impl Journal<'_> {
     }
 
     /// Classifies each transaction left in the work queue that one of the rules `made` matches, in date order (ADR-0004 decision 10). Among every rule in force that matches it, the longest text wins and on a tie the older rule, as for a new transaction (ADR-0004 decision 1). Returns each rule that classified a transaction, whether of `made` or older, with its category and how many it classified, in the order each first classified one.
+    ///
+    /// With Q transactions in the queue and R rules in force, the sweep builds Q matching forms, one for each transaction, and R, one for each rule, then makes at most Q × R substring tests: O(Q × L + Q × R × L) for texts of length L. Folding a transaction's text again for each rule it is tested against would build Q × R matching forms, each one allocated.
     pub(crate) fn sweep_queue(
         &mut self,
         made: &[RuleId],
@@ -434,6 +436,8 @@ impl Journal<'_> {
     /// Gives each of `transactions` that has no category the category of the rule in force it matches, with the rule as what set it: the longest text wins, and on a tie the older rule (ADR-0004 decision 1). Returns how many it classified.
     ///
     /// Call it for new transactions only, once the category of a pending transaction has carried over (ADR-0023 decision 28). A file import calls it inside its batch, as the provider sync does.
+    ///
+    /// With T transactions and R rules in force, it builds T matching forms, one for each transaction, and R, one for each rule, then makes at most T × R substring tests: O(T × L + T × R × L) for texts of length L. Folding a transaction's text again for each rule it is tested against would build T × R matching forms, each one allocated.
     pub(crate) fn apply_rules(
         &mut self,
         transactions: &[TransactionId],
@@ -449,7 +453,7 @@ impl Journal<'_> {
             if category.is_some() {
                 continue;
             }
-            let description = BankText::new(description);
+            let description = BankText::new(description).matching();
             let matched = rules.iter().find(|(_, _, text)| description.matches(text));
             if let Some((rule, category, _)) = matched {
                 self.set_category(*transaction, *category, Setter::Rule(*rule), None)?;
@@ -475,13 +479,16 @@ impl Journal<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Every transaction of the work queue with its description, in date order.
-    fn queue(&self) -> Result<Vec<(TransactionId, BankText)>, StorageError> {
+    /// Every transaction of the work queue with its description in its matching form, in date order.
+    fn queue(&self) -> Result<Vec<(TransactionId, MatchingText)>, StorageError> {
         let mut statement = self
             .tx
             .prepare("SELECT id, description FROM work_queue ORDER BY posted_date, id")?;
         let rows = statement.query_map([], |row| {
-            Ok((TransactionId(row.get(0)?), BankText::new(row.get(1)?)))
+            Ok((
+                TransactionId(row.get(0)?),
+                BankText::new(row.get(1)?).matching(),
+            ))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
