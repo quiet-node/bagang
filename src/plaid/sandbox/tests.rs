@@ -157,7 +157,7 @@ fn a_token_inside_other_text_is_replaced_where_it_stands() {
     );
     assert_eq!(
         scrubbed[0]["error_message"],
-        "client client-id-placeholder-1, secret secret-placeholder-1"
+        "client key-placeholder-1, secret key-placeholder-2"
     );
     assert_no_secret(&scrubbed[0].to_string());
 }
@@ -464,6 +464,13 @@ fn a_failure_prints_a_code_and_never_its_text() {
         .code(),
         "INTERNAL"
     );
+    assert_eq!(Fail::from(RecordError::NotJson).code(), "NOT_JSON");
+    assert_eq!(Fail::from(RecordError::Remains).code(), "SCRUB_REFUSED");
+    let unwritable = RecordError::Io {
+        path: "sentinel-access-token".into(),
+        source: std::io::Error::other("sentinel-plaid-secret"),
+    };
+    assert_eq!(Fail::from(unwritable).code(), "WRITE_FAILED");
     assert_eq!(Fail::new("NO_PENDING").code(), "NO_PENDING");
     for unshaped in [
         "",
@@ -497,7 +504,7 @@ fn every_leg_line_is_one_the_workflow_prints() {
     let mut names = Vec::new();
     for leg in legs {
         let ok = line(leg, &Ok(()));
-        let failed = line(leg, &Err(Fail::new("NO_KEY_FILE")));
+        let failed = line(leg, &Err::<(), _>(Fail::new("NO_KEY_FILE")));
         assert!(printable(&ok), "{ok}");
         assert!(printable(&failed), "{failed}");
         assert!(failed.ends_with(" fail NO_KEY_FILE"), "{failed}");
@@ -515,7 +522,10 @@ fn every_leg_line_is_one_the_workflow_prints() {
             "LEG record ok"
         ]
     );
-    let unshaped = line(Leg::Connect, &Err(Fail::new("sentinel-access-token")));
+    let unshaped = line(
+        Leg::Connect,
+        &Err::<(), _>(Fail::new("sentinel-access-token")),
+    );
     assert_eq!(unshaped, "LEG connect fail UNSHAPED");
     assert!(!printable("LEG connect fail sentinel-access-token"));
 }
