@@ -861,3 +861,87 @@ async fn a_sorter_call_whose_rule_would_sweep_a_transaction_into_an_older_transf
     assert!(again.rules_in_force.is_empty());
     let _ = payment;
 }
+
+#[tokio::test]
+async fn a_sweep_folds_case_sharp_s_spaces_and_hidden_characters_and_keeps_rule_precedence_and_date_order()
+ {
+    let engine = engine();
+    let add = |date: &str, description: &str| {
+        testing::add_transaction(&engine.path, engine.account, date, description, "posted")
+    };
+    let market = add("2026-12-01", "STRASSE MARKT");
+    let nothing = add("2026-12-02", "NOTHING HERE");
+    let capital_sharp_s = add("2026-12-06", "hauptstra\u{1e9e}e 5");
+    let hidden = add("2026-12-03", "STRA\u{200b}SSE   9");
+    let split = add("2026-12-04", "stra  sse 4");
+    let tie = add("2026-12-07", "CAFEBAR STRASSE");
+    let longer = add("2026-12-05", "Stra\u{df}e Cafe 1");
+    let older_only = add("2026-12-02", "CAFEBAR ONLY");
+    // Each older rule has 7 characters in its matching form, as the new rule does, or more.
+    let cafebar = testing::add_rule(&engine.path, "CAFEBAR", GROCERIES.0);
+    let street_cafe = testing::add_rule(&engine.path, "STRASSE CAFE", PAYCHECK.0);
+    let caller = engine.agent(KeyKind::Full).await;
+
+    let answer = engine
+        .classify(
+            &caller,
+            vec![merchant(market, DINING, "Stra\u{df}e")],
+            false,
+        )
+        .await
+        .unwrap();
+    let rule = testing::rules(&engine.path)[2].id;
+    assert_eq!(
+        answer.rules,
+        [CreatedRule {
+            id: rule,
+            transactions: vec![market],
+            category: DINING,
+            classified: 3
+        }]
+    );
+    assert_eq!(
+        answer.rules_in_force,
+        [
+            RuleInForce {
+                id: street_cafe,
+                category: PAYCHECK,
+                classified: 1,
+            },
+            RuleInForce {
+                id: cafebar,
+                category: GROCERIES,
+                classified: 1,
+            },
+        ],
+        "each older rule is reported in the order it first classified one"
+    );
+    let by_rule =
+        |id: crate::storage::RuleId, category: CategoryId| (Some(category.0), None, Some(id.0));
+    assert_eq!(
+        engine.categories(),
+        [
+            by_rule(rule, DINING),
+            (None, None, None),
+            by_rule(rule, DINING),
+            by_rule(rule, DINING),
+            (None, None, None),
+            by_rule(cafebar, GROCERIES),
+            by_rule(street_cafe, PAYCHECK),
+            (None, None, None),
+        ],
+        "a row no rule matches, a row whose spaces split the text, and a row only an older rule matches stay in the queue"
+    );
+    let set: Vec<i64> = testing::entries(&engine.path)
+        .into_iter()
+        .filter(|entry| entry.batch == answer.batch.unwrap().0)
+        .skip(1)
+        .map(|entry| entry.record.1)
+        .collect();
+    assert_eq!(
+        set,
+        [market.0, hidden.0, longer.0, capital_sharp_s.0, tie.0],
+        "the sweep journals the queue in date order"
+    );
+    let _ = (nothing, split, older_only);
+}
