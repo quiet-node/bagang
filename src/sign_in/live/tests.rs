@@ -216,6 +216,20 @@ async fn a_first_sync_refused_as_passing_on_every_try_prints_that_refusal() {
 }
 
 #[tokio::test]
+async fn a_first_sync_that_skips_an_unreadable_transaction_fails_with_its_cause() {
+    let unreadable = r#"{"transaction_id": "tx-1", "account_id": "acc-1", "amount": 12.345, "iso_currency_code": "USD", "date": "2026-12-01", "name": "Coffee", "pending": false}"#;
+    let page = format!(
+        r#"{{"added": [{unreadable}], "modified": [], "removed": [], "next_cursor": "cursor-1", "has_more": false, "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE", "request_id": "request-1"}}"#
+    );
+    let fake = serve(vec![Reply::ok(page)]).await;
+    let live = live(&fake);
+    let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
+    let fail = live.first_sync(connection).await.unwrap_err();
+    assert_eq!(fail.code(), "UNREADABLE_AMOUNT_DECIMALS_3");
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn a_failed_sync_whose_refusal_is_gone_when_fetched_again_ends_the_leg() {
     let fake = serve(vec![
         rate_limited(),

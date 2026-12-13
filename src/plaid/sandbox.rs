@@ -1,4 +1,4 @@
-//! Test-only helpers for the live Sandbox runs of `crate::sign_in::live` (ADR-0013 decision 4): the calls only the Sandbox needs, a recorder of Plaid's answers, the scrubber that makes a recording safe to commit, the checks a run makes before it starts, and the only lines a run prints.
+//! Test-only helpers for the live Sandbox runs of `crate::sign_in::live` (ADR-0013 decision 4): the calls only the Sandbox needs, a recorder of Plaid's answers, the scrubber that makes a recording safe to commit, the cause of a transaction the client cannot read, found again in the answers kept, the checks a run makes before it starts, and the only lines a run prints.
 //!
 //! A leg prints only `LEG <name> ok` or `LEG <name> fail <CODE>`, and a code is shaped as a Plaid error code, so a failure never prints a token, a key, an identifier, or bank text (ADR-0007 decision 6). The by-hand run also shows the owner each hosted page's address, as `OPEN <address>` on the standard error.
 //!
@@ -7,9 +7,11 @@
 use super::link::HISTORY_DAYS;
 use super::{ForConnection, PlaidClient, PlaidCode, PlaidError, read_secret};
 use crate::key_file::{self, PlaidKeys};
+use crate::money::{Cents, ParseAmountError};
 use crate::ops::OpError;
 use crate::plaid::Environment;
 use crate::secret::Secret;
+use jiff::civil::Date;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::cmp::Reverse;
@@ -94,6 +96,15 @@ pub(crate) struct Recorder {
     answers: Mutex<Vec<Answer>>,
 }
 
+/// The lists of a `/transactions/sync` page, each transaction as its JSON text.
+#[derive(serde::Deserialize)]
+struct Lists<'a> {
+    #[serde(borrow, default)]
+    added: Vec<&'a RawValue>,
+    #[serde(borrow, default)]
+    modified: Vec<&'a RawValue>,
+}
+
 /// One answer: the path called, the status, and the body as received.
 struct Answer {
     path: String,
@@ -122,6 +133,24 @@ impl Recorder {
                 status,
                 body: body.to_vec(),
             });
+    }
+
+    /// The cause of the first transaction that cannot be read in the `/transactions/sync` pages kept, in the order they came, added before modified within a page, as `unreadable_cause` names it, or `UNREADABLE_UNKNOWN` when each one reads.
+    pub(crate) fn why_unreadable(&self) -> String {
+        let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        answers
+            .iter()
+            .filter(|answer| answer.path == "/transactions/sync" && answer.status == 200)
+            .find_map(|answer| {
+                let text = std::str::from_utf8(&answer.body).ok()?;
+                let lists: Lists<'_> = serde_json::from_str(text).ok()?;
+                lists
+                    .added
+                    .iter()
+                    .chain(&lists.modified)
+                    .find_map(|transaction| unreadable_cause(transaction.get()))
+            })
+            .unwrap_or_else(|| "UNREADABLE_UNKNOWN".to_owned())
     }
 
     /// Writes every answer kept, scrubbed, one file each in `dir`, named for its order, its path, and its status, and returns how many. Nothing is written unless every answer scrubs clean and `dir` holds nothing, and a file already there is never replaced.
@@ -536,6 +565,8 @@ pub(crate) enum Leg {
     Repair,
     SignInByHand,
     RepairByHand,
+    UnreadableCount,
+    UnreadableCause,
     Remove,
     Record,
 }
@@ -550,6 +581,8 @@ impl Leg {
             Self::Repair => "repair",
             Self::SignInByHand => "sign_in_by_hand",
             Self::RepairByHand => "repair_by_hand",
+            Self::UnreadableCount => "unreadable_count",
+            Self::UnreadableCause => "unreadable_cause",
             Self::Remove => "remove",
             Self::Record => "record",
         }
@@ -562,6 +595,109 @@ pub(crate) fn line<T>(leg: Leg, result: &Result<T, Fail>) -> String {
         Ok(_) => format!("LEG {} ok", leg.name()),
         Err(fail) => format!("LEG {} fail {}", leg.name(), fail.code()),
     }
+}
+
+/// Why the client cannot read the transaction whose JSON text is `transaction`, checked step by step as `read_transaction` reads one, or none when it reads or is skipped as not in US dollars. The cause is a code built from fixed words and a field's name only, never from a value: `UNREADABLE_NOT_OBJECT`; `UNREADABLE_MISSING_<FIELD>` for a required field absent or null; `UNREADABLE_TYPE_<FIELD>` for a field of another JSON type; `UNREADABLE_AMOUNT_EXPONENT`; `UNREADABLE_AMOUNT_DECIMALS_<n>`, with `n` the digits after the point, 9 at most; `UNREADABLE_AMOUNT_OTHER`; `UNREADABLE_DATE_FORMAT`; or `UNREADABLE_AUTHORIZED_DATE_FORMAT`.
+pub(crate) fn unreadable_cause(transaction: &str) -> Option<String> {
+    match Node::read(transaction) {
+        Ok(Node::Object(fields)) => check_transaction(&fields).err(),
+        _ => Some("UNREADABLE_NOT_OBJECT".to_owned()),
+    }
+}
+
+/// The checks of `unreadable_cause`, in the client's order: each field's presence and JSON type, then the currency, the amount, the date, and the authorized date.
+fn check_transaction(fields: &BTreeMap<String, Node<'_>>) -> Result<(), String> {
+    required_text(fields, "transaction_id")?;
+    required_text(fields, "account_id")?;
+    // The client takes the amount as any JSON value here, so only its absence fails this early.
+    let Some(amount) = fields.get("amount") else {
+        return Err(missing("amount"));
+    };
+    let currency = optional_text(fields, "iso_currency_code")?;
+    let date = required_text(fields, "date")?;
+    let authorized_date = optional_text(fields, "authorized_date")?;
+    required_text(fields, "name")?;
+    match fields.get("pending") {
+        Some(Node::Other(raw)) if matches!(raw.get(), "true" | "false") => {}
+        Some(node) if !is_null(node) => return Err(wrong_type("pending")),
+        _ => return Err(missing("pending")),
+    }
+    optional_text(fields, "pending_transaction_id")?;
+    if currency != Some("USD") {
+        return Ok(());
+    }
+    check_amount(amount)?;
+    date.parse::<Date>()
+        .map_err(|_| "UNREADABLE_DATE_FORMAT".to_owned())?;
+    if let Some(authorized_date) = authorized_date {
+        authorized_date
+            .parse::<Date>()
+            .map_err(|_| "UNREADABLE_AUTHORIZED_DATE_FORMAT".to_owned())?;
+    }
+    Ok(())
+}
+
+/// Whether an amount is exact cents, as the client parses one from its JSON text.
+fn check_amount(amount: &Node<'_>) -> Result<(), String> {
+    if is_null(amount) {
+        return Err(missing("amount"));
+    }
+    let Node::Other(raw) = amount else {
+        return Err(wrong_type("amount"));
+    };
+    let text = raw.get();
+    if !text.starts_with(|first: char| first == '-' || first.is_ascii_digit()) {
+        return Err(wrong_type("amount"));
+    }
+    match text.parse::<Cents>() {
+        Ok(_) => Ok(()),
+        Err(_) if text.contains(['e', 'E']) => Err("UNREADABLE_AMOUNT_EXPONENT".to_owned()),
+        Err(ParseAmountError::TooManyDecimals) => {
+            let decimals = text
+                .split_once('.')
+                .map_or(0, |(_, fraction)| fraction.len())
+                .min(9);
+            Err(format!("UNREADABLE_AMOUNT_DECIMALS_{decimals}"))
+        }
+        Err(_) => Err("UNREADABLE_AMOUNT_OTHER".to_owned()),
+    }
+}
+
+/// The text of the field `name`, or none when it is absent or null.
+fn optional_text<'f>(
+    fields: &'f BTreeMap<String, Node<'_>>,
+    name: &str,
+) -> Result<Option<&'f str>, String> {
+    match fields.get(name) {
+        Some(Node::Text(text)) => Ok(Some(text)),
+        Some(node) if !is_null(node) => Err(wrong_type(name)),
+        _ => Ok(None),
+    }
+}
+
+/// The text of the field `name`, which must be present and not null.
+fn required_text<'f>(
+    fields: &'f BTreeMap<String, Node<'_>>,
+    name: &str,
+) -> Result<&'f str, String> {
+    optional_text(fields, name)?.ok_or_else(|| missing(name))
+}
+
+fn is_null(node: &Node<'_>) -> bool {
+    matches!(node, Node::Other(raw) if raw.get() == "null")
+}
+
+fn missing(name: &str) -> String {
+    format!("UNREADABLE_MISSING_{}", name.to_ascii_uppercase())
+}
+
+fn wrong_type(name: &str) -> String {
+    format!("UNREADABLE_TYPE_{}", name.to_ascii_uppercase())
+}
+
+/// The code that carries a count: `N_<count>`, 9999 at most.
+pub(crate) fn count_code(count: usize) -> String {
+    format!("N_{}", count.min(9999))
 }
 
 /// The line that shows the owner a hosted page's address: `OPEN <address>`. It is printed on the standard error only, as the connect and repair commands print an address, and the Sandbox workflow never prints it.

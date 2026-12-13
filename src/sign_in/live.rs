@@ -2,7 +2,7 @@
 //!
 //! Both tests are ignored by default. `sandbox_round_trip`, which the Sandbox workflow runs and so may the owner, covers what runs with no person present: connecting, a first sync, a pending transaction that posts, and a repair after the Sandbox resets the login. Finishing a session on Plaid's hosted page needs a person, so its connect takes the public token from the Sandbox, and its repair ends once the session is made. `sandbox_by_hand`, which only the owner runs, finishes one sign-in and one repair on the hosted page: it shows each page's address on the standard error as `OPEN <address>`, as the connect and repair commands do, and the server's own watch of sign-ins finishes each session once the owner signs in.
 //!
-//! Each run reads the keys only through the key file of the data folder that `BAGANG_DATA_DIR` names, and refuses keys of any environment but the Sandbox. Its database lives in a temporary folder, so it writes nothing to the data folder. It prints one line per leg, `LEG <name> ok` or `LEG <name> fail <CODE>`, and nothing else of meaning, so no failure prints a token, a key, an identifier, or bank text. Plaid's answers are written, scrubbed, into the folder `BAGANG_SANDBOX_RECORD_DIR` names, which must hold nothing: by the round trip only when it names one, and by the by-hand run always, which refuses to start without one or away from a terminal. Whatever failed, the Sandbox connection a run made is removed at its end.
+//! Each run reads the keys only through the key file of the data folder that `BAGANG_DATA_DIR` names, and refuses keys of any environment but the Sandbox. Its database lives in a temporary folder, so it writes nothing to the data folder. It prints one line per leg, `LEG <name> ok` or `LEG <name> fail <CODE>`, and nothing else of meaning, so no failure prints a token, a key, an identifier, or bank text. A first sync that skips unreadable transactions also prints how many, and the cause of the first, found again in Plaid's answers and named by fixed words only. Plaid's answers are kept in memory for that, and written, scrubbed, into the folder `BAGANG_SANDBOX_RECORD_DIR` names, which must hold nothing: by the round trip only when it names one, and by the by-hand run always, which refuses to start without one or away from a terminal. Whatever failed, the Sandbox connection a run made is removed at its end.
 
 use super::{SignIns, Watch, store};
 use crate::key_file::PlaidKeys;
@@ -11,7 +11,7 @@ use crate::ops::{
     accounts_and_sync_status, connect_bank, repair_connection, settle,
 };
 use crate::plaid::sandbox::{
-    Fail, Leg, Recorder, by_hand_setup, empty, line, open_line, sandbox_keys,
+    Fail, Leg, Recorder, by_hand_setup, count_code, empty, line, open_line, sandbox_keys,
 };
 use crate::plaid::{
     Bank, ConnectionState, Environment, History, PlaidClient, SessionResult, Skipped,
@@ -69,7 +69,6 @@ const ENDED_WITHIN: SignedDuration = SignedDuration::from_mins(1);
 #[ignore = "calls the live Plaid Sandbox; run by the Sandbox workflow"]
 async fn sandbox_round_trip() {
     let record = std::env::var_os(RECORD_DIR).map(PathBuf::from);
-    let recorder = record.as_ref().map(|_| Arc::new(Recorder::default()));
     let data_dir = std::env::var_os("BAGANG_DATA_DIR").map(PathBuf::from);
     let started = record
         .as_deref()
@@ -77,7 +76,7 @@ async fn sandbox_round_trip() {
         .transpose()
         .map_err(Fail::from)
         .and_then(|_| sandbox_keys(data_dir.as_deref()))
-        .and_then(|keys| Ok((Live::start(&keys, recorder.clone(), ROUND_TRIP)?, keys)));
+        .and_then(|keys| Ok((Live::start(&keys, ROUND_TRIP)?, keys)));
     report(Leg::Setup, &started);
     let Ok((mut live, keys)) = started else {
         panic!("the Sandbox round trip could not start");
@@ -101,25 +100,18 @@ async fn sandbox_round_trip() {
         Err(_) => skipped(),
     };
     passed &= report(Leg::Repair, &repaired);
-    passed &= live
-        .end(record.as_deref().zip(recorder.as_deref()), &keys)
-        .await;
+    passed &= live.end(record.as_deref(), &keys).await;
     assert!(passed, "a leg of the Sandbox round trip failed");
 }
 
 #[tokio::test]
 #[ignore = "needs a person on Plaid's hosted page; the owner runs it"]
 async fn sandbox_by_hand() {
-    let recorder = Arc::new(Recorder::default());
     let record = std::env::var_os(RECORD_DIR).map(PathBuf::from);
     let data_dir = std::env::var_os("BAGANG_DATA_DIR").map(PathBuf::from);
     let started = by_hand_setup(std::io::stdin().is_terminal(), record).and_then(|record| {
         let keys = sandbox_keys(data_dir.as_deref())?;
-        Ok((
-            Live::start(&keys, Some(Arc::clone(&recorder)), BY_HAND)?,
-            keys,
-            record,
-        ))
+        Ok((Live::start(&keys, BY_HAND)?, keys, record))
     });
     report(Leg::Setup, &started);
     let Ok((mut live, keys, record)) = started else {
@@ -134,7 +126,7 @@ async fn sandbox_by_hand() {
         Err(_) => skipped(),
     };
     passed &= report(Leg::RepairByHand, &repaired);
-    passed &= live.end(Some((record.as_path(), &*recorder)), &keys).await;
+    passed &= live.end(Some(&record), &keys).await;
     assert!(passed, "a leg of the by-hand Sandbox run failed");
 }
 
@@ -157,13 +149,15 @@ fn skipped() -> Result<(), Fail> {
     Err(Fail::new("SKIPPED"))
 }
 
-/// One run's engine: a new database in a temporary folder, the Sandbox client, and the server's watch of sign-ins.
+/// One run's engine: a new database in a temporary folder, the Sandbox client, the answers it receives, and the server's watch of sign-ins.
 struct Live {
     _dir: tempfile::TempDir,
     path: PathBuf,
     database: Arc<Database>,
     bank: Arc<Bank>,
     client: Arc<PlaidClient>,
+    /// Every answer the client receives, in memory, written to disk only into a record folder the run names.
+    recorder: Arc<Recorder>,
     sign_ins: SignIns,
     pace: Pace,
     /// Shows the owner a hosted page's address.
@@ -175,19 +169,16 @@ struct Live {
 }
 
 impl Live {
-    fn start(keys: &PlaidKeys, recorder: Option<Arc<Recorder>>, pace: Pace) -> Result<Self, Fail> {
-        let mut client = PlaidClient::new(
+    fn start(keys: &PlaidKeys, pace: Pace) -> Result<Self, Fail> {
+        let client = PlaidClient::new(
             Environment::Sandbox,
             keys.client_id.clone(),
             keys.secret.clone(),
         )?;
-        if let Some(recorder) = recorder {
-            client = client.recording(recorder);
-        }
         Self::with(client, pace, open_on_stderr)
     }
 
-    /// A run's engine around `client`, at `pace`, showing each hosted page's address with `open`.
+    /// A run's engine around `client`, which keeps every answer it receives, at `pace`, showing each hosted page's address with `open`.
     fn with(client: PlaidClient, pace: Pace, open: fn(&Secret)) -> Result<Self, Fail> {
         let dir = tempfile::tempdir().map_err(|_| Fail::new("NO_TEMPORARY_FOLDER"))?;
         let path = dir.path().join(DATABASE_FILE);
@@ -195,6 +186,8 @@ impl Live {
             return Err(Fail::new("DATABASE_NOT_OPENED"));
         };
         let database = Arc::new(database);
+        let recorder = Arc::new(Recorder::default());
+        let client = client.recording(Arc::clone(&recorder));
         let bank = Arc::new(Bank::new(Some(client)));
         let client = bank.client().ok_or_else(|| Fail::new("NO_CLIENT"))?;
         let sign_ins = SignIns::new(Arc::clone(&database), Arc::clone(&bank), pace.watch);
@@ -204,6 +197,7 @@ impl Live {
             database,
             bank,
             client,
+            recorder,
             sign_ins,
             pace,
             open,
@@ -279,7 +273,7 @@ impl Live {
             match self.sync_once(connection).await {
                 Ok((applied, skipped, history)) => {
                     if skipped.unreadable > 0 {
-                        return Err(Fail::new("TRANSACTIONS_UNREADABLE"));
+                        return Err(self.unreadable(skipped.unreadable));
                     }
                     if applied.unknown_account > 0 {
                         return Err(Fail::new("UNKNOWN_ACCOUNTS"));
@@ -300,6 +294,17 @@ impl Live {
             tokio::time::sleep(self.pace.first_sync).await;
         }
         Err(ended)
+    }
+
+    /// Why a sync skipped `count` unreadable transactions: prints how many, capped at 9999, and the cause of the first one the answers kept show, and returns that cause as the leg's failure. Each line is a failed leg's, so the Sandbox workflow prints it, and holds fixed words and a count only.
+    fn unreadable(&self, count: usize) -> Fail {
+        let cause = self.recorder.why_unreadable();
+        report(
+            Leg::UnreadableCount,
+            &Err::<(), _>(Fail::new(&count_code(count))),
+        );
+        report(Leg::UnreadableCause, &Err::<(), _>(Fail::new(&cause)));
+        Fail::new(&cause)
     }
 
     /// A pending transaction that posts: every pending transaction gets a category, then a refresh and a sync run 35 seconds apart, at most 8 times, until a posted transaction replaces one of them, and each that did carries its category. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
@@ -484,7 +489,7 @@ impl Live {
     }
 
     /// Ends a run whatever failed: stops the server's watch, removes the Sandbox connection, and writes the scrubbed recording to `record` when it names a folder. Returns whether each step passed.
-    async fn end(&self, record: Option<(&Path, &Recorder)>, keys: &PlaidKeys) -> bool {
+    async fn end(&self, record: Option<&Path>, keys: &PlaidKeys) -> bool {
         self.sign_ins.stop().await;
         let mut passed = true;
         let removed = match self.token().await {
@@ -495,8 +500,8 @@ impl Live {
         if let Some(removed) = removed {
             passed &= report(Leg::Remove, &removed);
         }
-        if let Some((dir, recorder)) = record {
-            let written = recorder.write(dir, &[&keys.client_id, &keys.secret]);
+        if let Some(dir) = record {
+            let written = self.recorder.write(dir, &[&keys.client_id, &keys.secret]);
             passed &= report(Leg::Record, &written.map_err(Fail::from));
         }
         passed

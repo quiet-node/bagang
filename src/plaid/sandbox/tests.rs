@@ -1,7 +1,8 @@
 //! Offline tests of the Sandbox helpers: the scrubber, the recorder, the Sandbox-only calls, the key check, the by-hand run's checks before it starts, and the lines a run prints. No test here calls the network or reads a real key.
 
 use super::{
-    Fail, Leg, RecordError, Recorder, by_hand_setup, empty, line, open_line, sandbox_keys, scrub,
+    Fail, Leg, RecordError, Recorder, by_hand_setup, count_code, empty, line, open_line,
+    sandbox_keys, scrub, unreadable_cause,
 };
 use crate::key_file::{self, PlaidKeys};
 use crate::ops::OpError;
@@ -728,6 +729,8 @@ fn every_leg_line_is_one_the_workflow_prints() {
         Leg::Repair,
         Leg::SignInByHand,
         Leg::RepairByHand,
+        Leg::UnreadableCount,
+        Leg::UnreadableCause,
         Leg::Remove,
         Leg::Record,
     ];
@@ -750,6 +753,8 @@ fn every_leg_line_is_one_the_workflow_prints() {
             "LEG repair ok",
             "LEG sign_in_by_hand ok",
             "LEG repair_by_hand ok",
+            "LEG unreadable_count ok",
+            "LEG unreadable_cause ok",
             "LEG remove ok",
             "LEG record ok"
         ]
@@ -760,4 +765,267 @@ fn every_leg_line_is_one_the_workflow_prints() {
     );
     assert_eq!(unshaped, "LEG connect fail UNSHAPED");
     assert!(!printable("LEG connect fail sentinel-access-token"));
+}
+
+/// Each field of a transaction the client reads, and its value as JSON text.
+const READABLE: [(&str, &str); 9] = [
+    ("transaction_id", r#""tx-1""#),
+    ("account_id", r#""acc-1""#),
+    ("amount", "12.34"),
+    ("iso_currency_code", r#""USD""#),
+    ("date", r#""2026-12-01""#),
+    ("authorized_date", r#""2026-11-30""#),
+    ("name", r#""Coffee""#),
+    ("pending", "false"),
+    ("pending_transaction_id", "null"),
+];
+
+/// The JSON text of the readable transaction with the field `name` set to the JSON text `value`, or left out when `value` is `None`.
+fn changed(name: &str, value: Option<&str>) -> String {
+    let fields: Vec<String> = READABLE
+        .iter()
+        .filter_map(|&(field, text)| match (field == name, value) {
+            (false, _) => Some(format!("\"{field}\": {text}")),
+            (true, Some(value)) => Some(format!("\"{field}\": {value}")),
+            (true, None) => None,
+        })
+        .collect();
+    format!("{{{}}}", fields.join(", "))
+}
+
+fn cause(name: &str, value: Option<&str>) -> Option<String> {
+    unreadable_cause(&changed(name, value))
+}
+
+#[test]
+fn a_readable_transaction_or_one_in_another_currency_has_no_cause() {
+    assert_eq!(cause("none", None), None);
+    // Not in US dollars is skipped as such, never as unreadable, whatever its amount holds.
+    for currency in [Some(r#""EUR""#), Some("null"), None] {
+        assert_eq!(cause("iso_currency_code", currency), None);
+    }
+    let euros = changed("iso_currency_code", Some(r#""EUR""#)).replace("12.34", "1.5e2");
+    assert_eq!(unreadable_cause(&euros), None);
+    for optional in ["authorized_date", "pending_transaction_id"] {
+        assert_eq!(cause(optional, None), None, "{optional}");
+        assert_eq!(cause(optional, Some("null")), None, "{optional}");
+    }
+    assert_eq!(cause("pending_transaction_id", Some(r#""tx-0""#)), None);
+    for amount in ["-4.22", "12", "0.5", "-0", "1500.00"] {
+        assert_eq!(cause("amount", Some(amount)), None, "{amount}");
+    }
+}
+
+#[test]
+fn a_required_field_absent_or_null_is_named_as_missing() {
+    for (field, code) in [
+        ("transaction_id", "UNREADABLE_MISSING_TRANSACTION_ID"),
+        ("account_id", "UNREADABLE_MISSING_ACCOUNT_ID"),
+        ("amount", "UNREADABLE_MISSING_AMOUNT"),
+        ("date", "UNREADABLE_MISSING_DATE"),
+        ("name", "UNREADABLE_MISSING_NAME"),
+        ("pending", "UNREADABLE_MISSING_PENDING"),
+    ] {
+        assert_eq!(cause(field, None).as_deref(), Some(code), "{field} absent");
+        assert_eq!(
+            cause(field, Some("null")).as_deref(),
+            Some(code),
+            "{field} null"
+        );
+    }
+}
+
+#[test]
+fn a_field_of_another_json_type_is_named_as_such() {
+    for (field, value, code) in [
+        ("transaction_id", "7", "UNREADABLE_TYPE_TRANSACTION_ID"),
+        ("account_id", "true", "UNREADABLE_TYPE_ACCOUNT_ID"),
+        ("amount", r#""12.34""#, "UNREADABLE_TYPE_AMOUNT"),
+        ("amount", "{}", "UNREADABLE_TYPE_AMOUNT"),
+        (
+            "iso_currency_code",
+            "840",
+            "UNREADABLE_TYPE_ISO_CURRENCY_CODE",
+        ),
+        ("date", "20261201", "UNREADABLE_TYPE_DATE"),
+        ("authorized_date", "[]", "UNREADABLE_TYPE_AUTHORIZED_DATE"),
+        ("name", r#"["Coffee"]"#, "UNREADABLE_TYPE_NAME"),
+        ("pending", r#""false""#, "UNREADABLE_TYPE_PENDING"),
+        ("pending", "0", "UNREADABLE_TYPE_PENDING"),
+        (
+            "pending_transaction_id",
+            "1",
+            "UNREADABLE_TYPE_PENDING_TRANSACTION_ID",
+        ),
+    ] {
+        assert_eq!(cause(field, Some(value)).as_deref(), Some(code), "{field}");
+    }
+    assert_eq!(
+        unreadable_cause("[]").as_deref(),
+        Some("UNREADABLE_NOT_OBJECT")
+    );
+    assert_eq!(
+        unreadable_cause(r#""tx-1""#).as_deref(),
+        Some("UNREADABLE_NOT_OBJECT")
+    );
+}
+
+#[test]
+fn an_amount_with_an_exponent_is_named_as_such() {
+    for amount in ["1.5e2", "1E3", "-2e-1"] {
+        assert_eq!(
+            cause("amount", Some(amount)).as_deref(),
+            Some("UNREADABLE_AMOUNT_EXPONENT"),
+            "{amount}"
+        );
+    }
+}
+
+#[test]
+fn an_amount_with_more_than_two_decimals_names_how_many_up_to_9() {
+    for (amount, code) in [
+        ("12.345", "UNREADABLE_AMOUNT_DECIMALS_3"),
+        ("-0.0001", "UNREADABLE_AMOUNT_DECIMALS_4"),
+        ("4.123456789", "UNREADABLE_AMOUNT_DECIMALS_9"),
+        ("4.30000000000000004", "UNREADABLE_AMOUNT_DECIMALS_9"),
+    ] {
+        assert_eq!(
+            cause("amount", Some(amount)).as_deref(),
+            Some(code),
+            "{amount}"
+        );
+    }
+}
+
+#[test]
+fn an_amount_out_of_range_is_named_other() {
+    assert_eq!(
+        cause("amount", Some("99999999999999999999")).as_deref(),
+        Some("UNREADABLE_AMOUNT_OTHER")
+    );
+}
+
+#[test]
+fn a_date_or_an_authorized_date_not_shaped_as_a_day_is_named_as_such() {
+    for date in [r#""12/01/2026""#, r#""2026-13-01""#, r#""""#] {
+        assert_eq!(
+            cause("date", Some(date)).as_deref(),
+            Some("UNREADABLE_DATE_FORMAT"),
+            "{date}"
+        );
+        assert_eq!(
+            cause("authorized_date", Some(date)).as_deref(),
+            Some("UNREADABLE_AUTHORIZED_DATE_FORMAT"),
+            "{date}"
+        );
+    }
+}
+
+#[test]
+fn every_cause_is_a_code_built_from_fixed_words_and_never_from_a_value() {
+    let sentinel = r#""sentinel-access-token""#;
+    for field in READABLE.map(|(field, _)| field) {
+        for value in [Some(sentinel), Some("7"), Some("null"), None] {
+            if let Some(code) = cause(field, value) {
+                assert!(PlaidCode::parse(&code).is_some(), "{code}");
+                assert!(code.starts_with("UNREADABLE_"), "{code}");
+                assert_eq!(Fail::new(&code).code(), code);
+            }
+        }
+    }
+    assert_eq!(count_code(0), "N_0");
+    assert_eq!(count_code(37), "N_37");
+    assert_eq!(count_code(9999), "N_9999");
+    assert_eq!(count_code(123_456), "N_9999");
+}
+
+/// A `/transactions/sync` page that adds `added` and modifies `modified`, given as JSON texts.
+fn page(added: &[String], modified: &[String], has_more: bool) -> String {
+    format!(
+        r#"{{"added": [{}], "modified": [{}], "removed": [], "next_cursor": "cursor-{}", "has_more": {has_more}, "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE", "request_id": "request-1"}}"#,
+        added.join(", "),
+        modified.join(", "),
+        u8::from(has_more)
+    )
+}
+
+#[tokio::test]
+async fn the_recorder_names_the_cause_of_the_first_unreadable_transaction_it_holds() {
+    let readable = changed("none", None);
+    let fake = serve(vec![
+        Reply::ok(fixture("item_remove.json")),
+        Reply::status(429, fixture("error_rate_limit.json")),
+        Reply::ok(page(std::slice::from_ref(&readable), &[], true)),
+        Reply::ok(page(
+            std::slice::from_ref(&readable),
+            &[changed("name", None), changed("amount", Some("12.345"))],
+            false,
+        )),
+    ])
+    .await;
+    let recorder = Arc::new(Recorder::default());
+    let client = fake.client().recording(Arc::clone(&recorder));
+    assert_eq!(recorder.why_unreadable(), "UNREADABLE_UNKNOWN");
+    client.remove(&access_token()).await.unwrap();
+    client.fetch_changes(&access_token(), "").await.unwrap_err();
+    // Only answers that hold pages are read: a removal and a refusal hold no transaction.
+    assert_eq!(recorder.why_unreadable(), "UNREADABLE_UNKNOWN");
+    let changes = client.fetch_changes(&access_token(), "").await.unwrap();
+    assert_eq!(changes.skipped.unreadable, 2);
+    assert_eq!(recorder.why_unreadable(), "UNREADABLE_MISSING_NAME");
+}
+
+#[tokio::test]
+async fn a_transaction_has_a_cause_exactly_when_the_client_skips_it_as_unreadable() {
+    let mut cases = vec![
+        "[]".to_owned(),
+        r#""tx-1""#.to_owned(),
+        changed("none", None),
+    ];
+    for (field, _) in READABLE {
+        for value in [
+            None,
+            Some("null"),
+            Some("7"),
+            Some("true"),
+            Some(r#""text""#),
+            Some("[]"),
+            Some("{}"),
+        ] {
+            cases.push(changed(field, value));
+        }
+    }
+    for amount in [
+        "1.5e2",
+        "-2e-1",
+        "12.345",
+        "4.123456789",
+        "99999999999999999999",
+        "-4.22",
+        "12",
+    ] {
+        cases.push(changed("amount", Some(amount)));
+    }
+    for date in [r#""12/01/2026""#, r#""2026-13-01""#, r#""""#] {
+        cases.push(changed("date", Some(date)));
+        cases.push(changed("authorized_date", Some(date)));
+    }
+    cases.push(changed("iso_currency_code", Some(r#""EUR""#)).replace("12.34", "1.5e2"));
+    let fake = serve(
+        cases
+            .iter()
+            .map(|case| Reply::ok(page(std::slice::from_ref(case), &[], false)))
+            .collect(),
+    )
+    .await;
+    let client = fake.client();
+    for case in &cases {
+        let changes = client.fetch_changes(&access_token(), "").await.unwrap();
+        let cause = unreadable_cause(case);
+        assert_eq!(
+            changes.skipped.unreadable,
+            usize::from(cause.is_some()),
+            "{case} {cause:?}"
+        );
+    }
 }
