@@ -266,7 +266,7 @@ See [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md).
 - Which agent platforms can connect to MCP only by starting a local helper program.
 - Which agent platforms beyond the four named above support MCP elicitation.
 - MCP support in each agent platform the project claims to support.
-- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. Tested on macOS on 2026-12-13 with Claude Code and OpenAI Codex CLI (see "Sandbox reach" above). Still open: Linux, where nothing was run, and the Claude desktop app, whose commands run in a virtual machine and cannot reach the engine in version 1 (section 6).
+- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. Tested on macOS on 2026-12-13 with Claude Code and OpenAI Codex CLI (see "Sandbox reach" above). Still open: Linux, where nothing was run, and the Claude desktop app, whose commands run in a Linux virtual machine and not on the owner's machine (see the test of that app above); no test of reach from it has been run.
 - For each agent platform, the result of the test of what counts as no terminal, or confined, with the settings it was run under.
 - Which agents are supported. The owner chooses them from the agents whose test result is recorded.
 
