@@ -1,0 +1,78 @@
+name: Plaid Sandbox
+
+# Runs the live test of the bank client against Plaid's Sandbox, covering what runs with no person present: creating a sign-in session, storing a connection from a token the Sandbox issues, a first sync, a pending transaction that posts, the report that a connection needs repair, and creating the repair session (ADR-0013 decision 4). Only the owner starts it, by hand; it has no other trigger. It is not part of the required check: no job of ci.yml needs it.
+# The Sandbox keys are the repository secrets PLAID_SANDBOX_CLIENT_ID and PLAID_SANDBOX_SECRET. Only the step that writes the key file sees them, and the test is built before that file exists. The test's output goes to a file that is never printed; the log shows only each leg's result and the test summary. Nothing is uploaded.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time, and a run that is waiting never cancels the run in progress.
+concurrency:
+  group: plaid-sandbox
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sandbox:
+    name: sandbox
+    # A guard against starting a run by mistake on another branch. It is not a security boundary: a run on a branch uses that branch's copy of this file.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned compiler
+        run: rustup toolchain install
+      # The cached paths hold no key: the key file and the test's output live under the runner's temporary folder.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Build the tests before any key exists
+        run: cargo test --locked --no-run
+      # The only step that sees the Sandbox keys. jq reads them from its environment, so they never appear in a command line. The folder and the file are for the runner's account only, as the engine requires of a data folder.
+      - name: Write the Sandbox key file
+        shell: bash
+        env:
+          CLIENT_ID: ${{ secrets.PLAID_SANDBOX_CLIENT_ID }}
+          SECRET: ${{ secrets.PLAID_SANDBOX_SECRET }}
+        run: |
+          if [ -z "$CLIENT_ID" ] || [ -z "$SECRET" ]; then
+            echo "::error::Set the repository secrets PLAID_SANDBOX_CLIENT_ID and PLAID_SANDBOX_SECRET."
+            exit 1
+          fi
+          umask 077
+          dir="$RUNNER_TEMP/bagang"
+          mkdir -m 700 "$dir"
+          jq -n '{environment: "sandbox", client_id: env.CLIENT_ID, secret: env.SECRET}' > "$dir/plaid-keys.json"
+      # The test's output can hold tokens and addresses, so it goes to a file and only allow-listed lines are printed. --show-output puts each line the test prints on a line of its own, whether the test passes or fails. The step exits with the test's code, and fails when the test printed no leg result, as it does when no test matched the name.
+      - name: Run the live test and print only its leg results
+        shell: bash
+        run: |
+          export BAGANG_DATA_DIR="$RUNNER_TEMP/bagang"
+          log="$RUNNER_TEMP/live.log"
+          rc=0
+          cargo test --locked --lib sign_in::live::sandbox_round_trip -- --ignored --exact --test-threads 1 --color never --show-output > "$log" 2>&1 || rc=$?
+          grep -aE '^(LEG [a-z_]+ (ok|fail)( [A-Z0-9_]{1,64})?|test result: .*)$' "$log" || true
+          legs=0
+          grep -qaE '^LEG [a-z_]+ (ok|fail)( [A-Z0-9_]{1,64})?$' "$log" || legs=$?
+          if [ "$legs" -ne 0 ]; then
+            echo "::error::The live test printed no leg result."
+            if [ "$rc" -eq 0 ]; then
+              rc=1
+            fi
+          fi
+          exit "$rc"
+      - name: Remove the key file and the test's output
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/bagang" "$RUNNER_TEMP/live.log"
