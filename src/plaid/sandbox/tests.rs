@@ -2,7 +2,7 @@
 
 use super::{
     Fail, Leg, RecordError, Recorder, by_hand_setup, count_code, empty, line, open_line,
-    sandbox_keys, scrub, unreadable_cause,
+    sandbox_keys, scrub, unreadable_cause, unreadable_lines,
 };
 use crate::key_file::{self, PlaidKeys};
 use crate::ops::OpError;
@@ -12,6 +12,7 @@ use crate::plaid::tests::{
 use crate::plaid::{Environment, PlaidClient, PlaidCode, PlaidError};
 use crate::secret::Secret;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -736,6 +737,7 @@ fn every_leg_line_is_one_the_workflow_prints() {
         Leg::RepairByHand,
         Leg::UnreadableCount,
         Leg::UnreadableCause,
+        Leg::UnreadableCauseCount,
         Leg::Remove,
         Leg::Record,
     ];
@@ -760,6 +762,7 @@ fn every_leg_line_is_one_the_workflow_prints() {
             "LEG repair_by_hand ok",
             "LEG unreadable_count ok",
             "LEG unreadable_cause ok",
+            "LEG unreadable_cause_count ok",
             "LEG remove ok",
             "LEG record ok"
         ]
@@ -887,18 +890,75 @@ fn an_amount_with_an_exponent_is_named_as_such() {
 }
 
 #[test]
-fn an_amount_with_more_than_two_decimals_names_how_many_up_to_9() {
+fn an_amount_with_more_than_two_decimals_names_how_many_up_to_9_and_whether_its_tail_is_zero() {
     for (amount, code) in [
-        ("12.345", "UNREADABLE_AMOUNT_DECIMALS_3"),
-        ("-0.0001", "UNREADABLE_AMOUNT_DECIMALS_4"),
-        ("4.123456789", "UNREADABLE_AMOUNT_DECIMALS_9"),
-        ("4.30000000000000004", "UNREADABLE_AMOUNT_DECIMALS_9"),
+        ("12.345", "UNREADABLE_AMOUNT_DECIMALS_3_NONZERO_TAIL"),
+        ("12.340", "UNREADABLE_AMOUNT_DECIMALS_3_ZERO_TAIL"),
+        ("-0.100", "UNREADABLE_AMOUNT_DECIMALS_3_ZERO_TAIL"),
+        ("-0.0001", "UNREADABLE_AMOUNT_DECIMALS_4_NONZERO_TAIL"),
+        ("12.340000", "UNREADABLE_AMOUNT_DECIMALS_6_ZERO_TAIL"),
+        ("12.345678", "UNREADABLE_AMOUNT_DECIMALS_6_NONZERO_TAIL"),
+        ("12.340001", "UNREADABLE_AMOUNT_DECIMALS_6_NONZERO_TAIL"),
+        ("4.123456789", "UNREADABLE_AMOUNT_DECIMALS_9_NONZERO_TAIL"),
+        (
+            "4.30000000000000004",
+            "UNREADABLE_AMOUNT_DECIMALS_9_NONZERO_TAIL",
+        ),
+        (
+            "4.3000000000000000",
+            "UNREADABLE_AMOUNT_DECIMALS_9_ZERO_TAIL",
+        ),
     ] {
         assert_eq!(
             cause("amount", Some(amount)).as_deref(),
             Some(code),
             "{amount}"
         );
+    }
+}
+
+#[test]
+fn the_lines_of_an_unreadable_sync_hold_fixed_words_and_counts_only() {
+    let mut causes = BTreeMap::new();
+    causes.insert("UNREADABLE_MISSING_NAME".to_owned(), 2);
+    causes.insert("UNREADABLE_AMOUNT_DECIMALS_6_ZERO_TAIL".to_owned(), 35);
+    assert_eq!(
+        unreadable_lines(37, &causes),
+        [
+            "LEG unreadable_count fail N_37",
+            "LEG unreadable_cause fail UNREADABLE_AMOUNT_DECIMALS_6_ZERO_TAIL",
+            "LEG unreadable_cause_count fail UNREADABLE_AMOUNT_DECIMALS_6_ZERO_TAIL_N_35",
+            "LEG unreadable_cause fail UNREADABLE_MISSING_NAME",
+            "LEG unreadable_cause_count fail UNREADABLE_MISSING_NAME_N_2",
+        ]
+    );
+    assert_eq!(
+        unreadable_lines(1, &BTreeMap::new()),
+        [
+            "LEG unreadable_count fail N_1",
+            "LEG unreadable_cause fail UNREADABLE_UNKNOWN",
+        ]
+    );
+}
+
+#[test]
+fn the_lines_of_an_unreadable_sync_stop_at_8_causes_and_all_match_the_workflow_filter() {
+    let causes: BTreeMap<String, usize> = (0..12)
+        .map(|n| (format!("UNREADABLE_MISSING_FIELD{n:02}"), 20_000))
+        .collect();
+    let lines = unreadable_lines(30_000, &causes);
+    assert_eq!(lines.len(), 1 + 2 * 8);
+    assert_eq!(
+        lines[1],
+        "LEG unreadable_cause fail UNREADABLE_MISSING_FIELD00"
+    );
+    assert_eq!(
+        lines[2],
+        "LEG unreadable_cause_count fail UNREADABLE_MISSING_FIELD00_N_9999"
+    );
+    assert!(!lines.iter().any(|line| line.contains("FIELD08")));
+    for line in &lines {
+        assert!(printable(line), "{line}");
     }
 }
 
@@ -955,7 +1015,7 @@ fn page(added: &[String], modified: &[String], has_more: bool) -> String {
 }
 
 #[tokio::test]
-async fn the_recorder_names_the_cause_of_the_first_unreadable_transaction_it_holds() {
+async fn the_recorder_counts_the_unreadable_transactions_it_holds_by_cause() {
     let readable = changed("none", None);
     let fake = serve(vec![
         Reply::ok(fixture("item_remove.json")),
@@ -970,14 +1030,20 @@ async fn the_recorder_names_the_cause_of_the_first_unreadable_transaction_it_hol
     .await;
     let recorder = Arc::new(Recorder::default());
     let client = fake.client().recording(Arc::clone(&recorder));
-    assert_eq!(recorder.why_unreadable(), "UNREADABLE_UNKNOWN");
+    assert!(recorder.unreadable_causes().is_empty());
     client.remove(&access_token()).await.unwrap();
     client.fetch_changes(&access_token(), "").await.unwrap_err();
     // Only answers that hold pages are read: a removal and a refusal hold no transaction.
-    assert_eq!(recorder.why_unreadable(), "UNREADABLE_UNKNOWN");
+    assert!(recorder.unreadable_causes().is_empty());
     let changes = client.fetch_changes(&access_token(), "").await.unwrap();
     assert_eq!(changes.skipped.unreadable, 2);
-    assert_eq!(recorder.why_unreadable(), "UNREADABLE_MISSING_NAME");
+    assert_eq!(
+        recorder.unreadable_causes(),
+        BTreeMap::from([
+            ("UNREADABLE_AMOUNT_DECIMALS_3_NONZERO_TAIL".to_owned(), 1),
+            ("UNREADABLE_MISSING_NAME".to_owned(), 1),
+        ])
+    );
 }
 
 #[tokio::test]

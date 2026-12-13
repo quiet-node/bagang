@@ -227,7 +227,7 @@ async fn a_first_sync_that_skips_an_unreadable_transaction_fails_with_its_cause(
     let live = live(&fake);
     let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
     let fail = live.first_sync(connection).await.unwrap_err();
-    assert_eq!(fail.code(), "UNREADABLE_AMOUNT_DECIMALS_3");
+    assert_eq!(fail.code(), "UNREADABLE_AMOUNT_DECIMALS_3_NONZERO_TAIL");
     assert_eq!(fake.requests().len(), 1);
 }
 
