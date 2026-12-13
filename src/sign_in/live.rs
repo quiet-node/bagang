@@ -11,7 +11,7 @@ use crate::ops::{
     accounts_and_sync_status, connect_bank, repair_connection, settle,
 };
 use crate::plaid::sandbox::{
-    Fail, Leg, Recorder, by_hand_setup, count_code, empty, line, open_line, sandbox_keys,
+    Fail, Leg, Recorder, by_hand_setup, empty, line, open_line, sandbox_keys, unreadable_lines,
 };
 use crate::plaid::{
     Bank, ConnectionState, Environment, History, PlaidClient, SessionResult, Skipped,
@@ -296,15 +296,21 @@ impl Live {
         Err(ended)
     }
 
-    /// Why a sync skipped `count` unreadable transactions: prints how many, capped at 9999, and the cause of the first one the answers kept show, and returns that cause as the leg's failure. Each line is a failed leg's, so the Sandbox workflow prints it, and holds fixed words and a count only.
+    /// Why a sync skipped `count` unreadable transactions: prints how many, capped at 9999, and each cause the answers kept show with its count, 8 causes at most in sorted order, and returns the first cause as the leg's failure. Each line is a failed leg's, so the Sandbox workflow prints it, and holds fixed words and counts only.
     fn unreadable(&self, count: usize) -> Fail {
-        let cause = self.recorder.why_unreadable();
-        report(
-            Leg::UnreadableCount,
-            &Err::<(), _>(Fail::new(&count_code(count))),
-        );
-        report(Leg::UnreadableCause, &Err::<(), _>(Fail::new(&cause)));
-        Fail::new(&cause)
+        let causes = self.recorder.unreadable_causes();
+        let mut out = std::io::stdout().lock();
+        for line in unreadable_lines(count, &causes) {
+            // A line that cannot be printed changes nothing: the leg's own result still decides the run.
+            let _ = writeln!(out, "\n{line}");
+        }
+        let _ = out.flush();
+        Fail::new(
+            causes
+                .keys()
+                .next()
+                .map_or("UNREADABLE_UNKNOWN", String::as_str),
+        )
     }
 
     /// A pending transaction that posts: every pending transaction gets a category, then a refresh and a sync run 35 seconds apart, at most 8 times, until a posted transaction replaces one of them, and each that did carries its category. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
