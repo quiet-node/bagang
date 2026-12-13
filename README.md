@@ -8,9 +8,9 @@ The name comes from the three-span bag in the Vietnamese folk tale of the starfr
 
 ## Status
 
-Bagang is in early development. The engine is partly built and not usable yet. Early releases, below 1.0.0, are published as pre-releases to test installing and upgrading ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
+Bagang is in early development. The engine is partly built: it installs and runs, bank sync is being tested against Plaid's Sandbox, and it is not ready for a real bank yet. Early releases, below 1.0.0, are published as pre-releases to test installing and upgrading ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
 
-**Connect only Plaid's Sandbox for now.** Bank sync is built and tested against recorded and Sandbox answers, but it has not yet passed the owner's trial against a real bank. A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet.
+**Connect only Plaid's Sandbox for now.** Bank sync is built and tested against recorded answers, its test against Plaid's live Sandbox is not finished, and it has not yet passed the owner's trial against a real bank. A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet.
 
 The design is in the documents below, and progress is tracked in the repository's issues.
 
@@ -75,10 +75,10 @@ The Sandbox is Plaid's practice bank, with made-up accounts. It uses none of you
 1. Make the folder and name a port other than 12507, which the installed server uses:
 
    ```bash
-   mkdir -p ~/bagang-sandbox && echo '{"port": 12508}' > ~/bagang-sandbox/settings.json
+   mkdir -p -m 700 ~/bagang-sandbox && echo '{"port": 12508}' > ~/bagang-sandbox/settings.json
    ```
 
-   This makes an empty folder with a settings file in it. You should see no output.
+   This makes a folder only your account can open, with a settings file in it. The engine refuses a data folder that another account can open. You should see no output.
 2. In one terminal window, start the Sandbox server and leave it running:
 
    ```bash
@@ -129,13 +129,13 @@ The engine makes a backup every day and keeps the last 14. Make one now with:
 bagang backup
 ```
 
-Backups go in a `backups` folder inside the data folder. A backup holds your full transaction history and your bank tokens, so keep copies only in encrypted storage. To put backups on another disk, add `backups_folder` to `settings.json` in the data folder, then restart the server:
+Backups go in a `backups` folder inside the data folder. A backup holds your full transaction history and your bank tokens, so keep copies only in encrypted storage. To put backups on another disk, put `backups_folder` in `settings.json` in the data folder, creating the file if it is not there, then restart the server:
 
 ```json
 {"backups_folder": "/Volumes/Backup/bagang"}
 ```
 
-The data folder is `~/Library/Application Support/bagang` on macOS and `~/.local/share/bagang` on Linux. If the other disk is not connected, the daily backup fails, and `bagang sync-status` shows the failure. Keep the `port` line in the file if you set one. Restore a backup with `bagang restore <file>`: it backs up the current database first and asks before it loses a bank connection made after the backup.
+The data folder is `~/Library/Application Support/bagang` on macOS and `~/.local/share/bagang` on Linux. If the other disk is not connected, the daily backup fails, and `bagang sync-status` shows the failure. Keep the `port` line in the file if you set one. To restart the installed server, run `launchctl kickstart -k gui/$(id -u)/com.github.quiet-node.bagang` on macOS or `systemctl --user restart bagang.service` on Linux. Restore a backup with `bagang restore <file>`: it backs up the current database first and asks before it loses a bank connection made after the backup.
 
 ### 8. Repair or remove a connection
 
