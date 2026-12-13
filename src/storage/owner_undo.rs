@@ -5,7 +5,7 @@ use super::category_requests::MERGED;
 use super::journal::{BatchId, Journal, Operation, Record};
 use super::sync::TransactionId;
 use super::undo::{Change, Undone, change, one_more};
-use super::{AccountId, CategoryId, ImportId, StorageError};
+use super::{AccountId, CategoryId, CountedTwice, ImportId, StorageError};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -37,6 +37,45 @@ enum Flag {
         of: TransactionId,
     },
 }
+
+/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13). A source reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group. Since `duplicate_of_id` has no index, the rows marked as a duplicate of a copy are found in one pass over the links; every other step reads an index, and the copies are found once.
+pub(super) const COUNTED_BEYOND_REPORTED: &str = "WITH purchases AS (
+         SELECT DISTINCT account_id, amount, posted_date FROM transactions
+         WHERE id IN (SELECT value FROM json_each(?1))
+     ),
+     copies AS MATERIALIZED (
+         SELECT copies.id, copies.account_id, copies.amount, copies.posted_date
+         FROM purchases JOIN counted_transactions AS copies
+             ON copies.account_id = purchases.account_id AND copies.amount = purchases.amount
+                 AND copies.posted_date = purchases.posted_date
+     ),
+     reached AS (
+         SELECT links.provider_connection_id AS connection_id, links.file_import_id AS import_id,
+             copies.id, copies.account_id, copies.amount, copies.posted_date
+         FROM copies JOIN live_transaction_links AS links ON links.transaction_id = copies.id
+         UNION
+         SELECT links.provider_connection_id, links.file_import_id,
+             copies.id, copies.account_id, copies.amount, copies.posted_date
+         FROM copies JOIN transactions AS marked ON marked.duplicate_of_id = copies.id
+         JOIN live_transaction_links AS links ON links.transaction_id = marked.id
+     ),
+     reported AS (
+         SELECT account_id, amount, posted_date, count(*) AS copies FROM reached
+         GROUP BY account_id, amount, posted_date, connection_id, import_id
+     ),
+     most AS (
+         SELECT account_id, amount, posted_date, max(copies) AS copies FROM reported
+         GROUP BY account_id, amount, posted_date
+     ),
+     counted AS (
+         SELECT account_id, amount, posted_date, count(*) AS copies FROM copies
+         GROUP BY account_id, amount, posted_date
+     )
+     SELECT copies.id FROM copies
+     JOIN counted USING (account_id, amount, posted_date)
+     JOIN most USING (account_id, amount, posted_date)
+     WHERE counted.copies > most.copies
+     ORDER BY copies.id";
 
 /// One change to a category that the batch applying an approved request made.
 enum Applied {
@@ -84,7 +123,7 @@ impl Flag {
 }
 
 impl Journal<'_> {
-    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since. An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
+    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction since, or whose marked transaction, counted again, would count its purchase more often than the live source that reports the most of its copies. An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
     pub(crate) fn owner_undo(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let found: Option<(String, String, Option<i64>)> = self
             .tx
@@ -133,7 +172,8 @@ impl Journal<'_> {
             match flag {
                 Flag::Excluded(import) => self.nest_again(target, import)?,
                 Flag::Duplicate { transaction, of } => {
-                    self.counted_once(target, transaction, of)?
+                    self.counted_once(target, transaction, of)?;
+                    self.counted_as_reported(target, transaction, of)?;
                 }
                 Flag::Closed(_) => {}
             }
@@ -142,7 +182,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since: `transaction` would count again beside the transaction those marks lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes the later mark first.
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction since: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a link move cannot be undone, so it refuses the undo while the kept transaction is not counted, even while the transaction it leads to is not counted either: a source that counts the purchase again there would count it beside `transaction`. A path of link moves alone that leads to a counted copy of `transaction`'s own purchase refuses nothing here: the count decides, as [`Self::counted_beside`] says.
     fn counted_once(
         &self,
         target: BatchId,
@@ -150,20 +190,127 @@ impl Journal<'_> {
         of: TransactionId,
     ) -> Result<(), StorageError> {
         let mut kept = of;
+        let mut moves_only = true;
         let mut seen = BTreeSet::from([transaction, of]);
-        while let (Some(next), _) = self.marking(kept)? {
+        while let Some(next) = self.leads_to(target, kept)? {
             if !seen.insert(next) {
                 break;
             }
+            moves_only &= self.marking(kept)?.0.is_none();
             kept = next;
         }
-        if kept != of {
+        if kept != of && !(moves_only && self.counted_beside(transaction, kept)?) {
             return Err(StorageError::UndoWouldCountTwice {
                 batch: target,
                 transactions: vec![transaction, kept],
+                cause: CountedTwice::Kept,
             });
         }
         Ok(())
+    }
+
+    /// Whether `kept`, which bank link moves made after the mark of `transaction` lead to, is a counted copy of `transaction`'s own purchase, of its account, amount and posted date, and, with `transaction` counted again when it has a live link, no copy of that purchase is counted more often than the live source that reports the most of its copies ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). Then `kept` holds another purchase a source reports beside `transaction`'s, such as the other of a file's two purchases, and the undo counts both (decision 6: two purchases one source reports stay two). A copy of another purchase is beyond what the count can compare, so the moves decide.
+    fn counted_beside(
+        &self,
+        transaction: TransactionId,
+        kept: TransactionId,
+    ) -> Result<bool, StorageError> {
+        let copy: bool = self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM counted_transactions AS kept
+                 JOIN transactions AS marked ON marked.account_id = kept.account_id
+                     AND marked.amount = kept.amount AND marked.posted_date = kept.posted_date
+                 WHERE kept.id = ?1 AND marked.id = ?2
+             )",
+            params![kept.0, transaction.0],
+            |row| row.get(0),
+        )?;
+        Ok(copy && self.counted_beyond_reported(&[transaction])?.is_empty())
+    }
+
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `transaction`, counted again, leaves its purchase, or the purchase of `of`, which its source no longer reaches through the mark, counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The refusal names the counted copies, with the cause [`CountedTwice::Reported`] when `transaction` is among them, and [`CountedTwice::KeptCopies`] when only the purchase of `of` is counted too often, as when a mark across amounts kept a transaction a provider's correction then gave the amount of another copy the marked transaction's source reports. Two purchases one source reports stay two, even while the other is marked as a duplicate of a copy.
+    fn counted_as_reported(
+        &self,
+        target: BatchId,
+        transaction: TransactionId,
+        of: TransactionId,
+    ) -> Result<(), StorageError> {
+        let counted: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
+            params![transaction.0],
+            |row| row.get(0),
+        )?;
+        let copies = if counted {
+            self.counted_beyond_reported(&[transaction, of])?
+        } else {
+            Vec::new()
+        };
+        if copies.is_empty() {
+            Ok(())
+        } else {
+            let cause = if copies.contains(&transaction) {
+                CountedTwice::Reported
+            } else {
+                CountedTwice::KeptCopies
+            };
+            Err(StorageError::UndoWouldCountTwice {
+                batch: target,
+                transactions: copies,
+                cause,
+            })
+        }
+    }
+
+    /// The counted copies of the purchases of `transactions`, when more of a purchase's copies are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13), in one statement: [`COUNTED_BEYOND_REPORTED`].
+    pub(super) fn counted_beyond_reported(
+        &self,
+        transactions: &[TransactionId],
+    ) -> Result<Vec<TransactionId>, StorageError> {
+        let identifiers = Value::from_iter(transactions.iter().map(|transaction| transaction.0));
+        let mut statement = self.tx.prepare(COUNTED_BEYOND_REPORTED)?;
+        let rows = statement.query_map(params![identifiers.to_string()], |row| {
+            row.get(0).map(TransactionId)
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The transaction that holds the purchase `kept` held: the one it is marked as a duplicate of, or, when it is not counted, the one that holds the newest link of an identifier whose provider link to `kept` ended after `target`, as a link move leaves it (ADR-0006 decision 11), whether or not that newest link has ended since. A move made before `target`, the mark, is not followed: the mark was made with it in place. None when `kept` holds it still.
+    fn leads_to(
+        &self,
+        target: BatchId,
+        kept: TransactionId,
+    ) -> Result<Option<TransactionId>, StorageError> {
+        if let (Some(marked), _) = self.marking(kept)? {
+            return Ok(Some(marked));
+        }
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT newest.transaction_id
+                 FROM transaction_links AS ended
+                 JOIN transaction_links AS newest
+                     ON newest.provider_connection_id = ended.provider_connection_id
+                     AND newest.source_identifier = ended.source_identifier
+                 WHERE ended.transaction_id = ?1 AND ended.provider_connection_id IS NOT NULL
+                     AND ended.removed_at IS NOT NULL
+                     AND EXISTS (
+                         SELECT 1 FROM journal_entries
+                         WHERE journal_entries.transaction_link_id = ended.id
+                             AND journal_entries.field = 'removed_at' AND journal_entries.batch_id > ?2
+                     )
+                     AND newest.transaction_id <> ?1
+                     AND newest.id = (
+                         SELECT max(later.id) FROM transaction_links AS later
+                         WHERE later.provider_connection_id = ended.provider_connection_id
+                             AND later.source_identifier = ended.source_identifier
+                     )
+                     AND NOT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)
+                 ORDER BY newest.id DESC
+                 LIMIT 1",
+                params![kept.0, target.0],
+                |row| row.get(0).map(TransactionId),
+            )
+            .optional()?)
     }
 
     /// Undoes `target`, the batch that applied an approved category request (ADR-0009 decision 5): a rename, a change of kind, or a merge. A category whose name or kind a later batch changed is left as it is and reported. A change of kind is refused while another category is merged into the category, as [`Journal::holds_no_merge`] says. A merged category is offered again, each rule the merge re-pointed gets its category back with every transaction the rule still sets, and each transaction the merge moved gets its old category and what set it, through the rules and transactions it carried over to (ADR-0003 decision 5, ADR-0004 decision 12). The request stays approved, so it never applies again. A creation is refused: a category is never removed, and one made by mistake is merged into another.

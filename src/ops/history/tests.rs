@@ -1,9 +1,11 @@
-use super::{HistoryRequest, history, parse_time};
+use super::{HistoryRequest, history, parse_cursor, parse_time};
 use crate::ops::{
     Agent, Caller, Change, CreateKeyRequest, EditCategoriesRequest, OpError, PAGE, create_key,
     edit_categories,
 };
-use crate::storage::{self, CategoryKind, DATABASE_FILE, Database, EntryId, KeyKind, Opened};
+use crate::storage::{
+    self, CategoryKind, DATABASE_FILE, Database, EntryId, KeyKind, Opened, Place,
+};
 
 fn now() -> jiff::Timestamp {
     jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap()
@@ -55,7 +57,10 @@ fn later(seconds: i64) -> jiff::Timestamp {
 }
 
 fn ids(page: &super::History) -> Vec<i64> {
-    page.entries.iter().map(|entry| entry.id.0).collect()
+    page.entries
+        .iter()
+        .map(|entry| entry.id.unwrap().0)
+        .collect()
 }
 
 fn between(from: Option<jiff::Timestamp>, to: Option<jiff::Timestamp>) -> HistoryRequest {
@@ -78,15 +83,19 @@ async fn history_pages_50_entries_with_a_cursor_and_a_total() {
         .unwrap();
     assert_eq!(first.entries.len(), PAGE);
     assert_eq!(first.total, 53);
-    assert_eq!(first.entries[0].id, EntryId(53));
-    assert_eq!(first.cursor, Some(EntryId(3)));
+    assert_eq!(first.entries[0].id, Some(EntryId(53)));
+    assert_eq!(first.cursor, Some(Place::Entry(EntryId(3))));
     let request = HistoryRequest {
         cursor: first.cursor,
         ..HistoryRequest::default()
     };
     let second = history(&database, claude, request).await.unwrap();
     assert_eq!(
-        second.entries.iter().map(|e| e.id.0).collect::<Vec<_>>(),
+        second
+            .entries
+            .iter()
+            .map(|e| e.id.unwrap().0)
+            .collect::<Vec<_>>(),
         [3, 2, 1]
     );
     assert_eq!(second.cursor, None);
@@ -112,9 +121,36 @@ async fn history_filtered_by_agent_lists_only_that_key_s_batches() {
 }
 
 #[test]
+fn a_cursor_names_an_entry_or_a_batch_and_anything_else_is_refused_without_repeating_it() {
+    assert_eq!(
+        parse_cursor(r#"{"entry":12}"#),
+        Ok(Place::Entry(EntryId(12)))
+    );
+    assert_eq!(
+        parse_cursor(r#"{"batch":7}"#),
+        Ok(Place::Batch(storage::BatchId(7)))
+    );
+    for refused in [
+        "4096",
+        r#"{"row":1}"#,
+        r#"{"entry":1,"batch":2}"#,
+        "ZEBRA-CURSOR",
+    ] {
+        let error = parse_cursor(refused).unwrap_err();
+        assert!(!error.contains(refused), "{refused}: {error}");
+    }
+    assert_eq!(
+        serde_json::to_string(&Place::Batch(storage::BatchId(7))).unwrap(),
+        r#"{"batch":7}"#
+    );
+}
+
+#[test]
 fn the_request_refuses_an_unknown_field() {
     assert!(serde_json::from_str::<HistoryRequest>("{}").is_ok());
-    assert!(serde_json::from_str::<HistoryRequest>(r#"{"agent":"a","cursor":4}"#).is_ok());
+    assert!(
+        serde_json::from_str::<HistoryRequest>(r#"{"agent":"a","cursor":{"entry":4}}"#).is_ok()
+    );
     assert!(serde_json::from_str::<HistoryRequest>(r#"{"since":1}"#).is_err());
 }
 
@@ -130,10 +166,10 @@ async fn history_pages_a_time_range_with_a_cursor_and_a_total() {
     let first = history(&database, claude.clone(), range()).await.unwrap();
     assert_eq!(first.entries.len(), PAGE);
     assert_eq!(first.total, 55);
-    assert_eq!(first.entries[0].id, EntryId(110));
-    assert_eq!(first.entries[PAGE - 1].id, EntryId(12));
+    assert_eq!(first.entries[0].id, Some(EntryId(110)));
+    assert_eq!(first.entries[PAGE - 1].id, Some(EntryId(12)));
     assert!(ids(&first).iter().all(|id| id % 2 == 0), "{first:?}");
-    assert_eq!(first.cursor, Some(EntryId(10)));
+    assert_eq!(first.cursor, Some(Place::Entry(EntryId(10))));
     let request = HistoryRequest {
         cursor: first.cursor,
         ..range()

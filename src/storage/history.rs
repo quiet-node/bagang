@@ -1,10 +1,10 @@
-//! The change journal as read for History (ADR-0025 decision 1): each entry with its batch's time, actor, and operation, newest first.
+//! The change journal as read for History (ADR-0025 decision 1): each entry with its batch's time, actor, and operation, and each batch that wrote no entry as one row, newest first (ADR-0025 decision 30).
 
 use super::{
     AccountId, BatchId, CategoryId, CategoryRequestId, ConnectionId, ImportId, KeyId, LinkId,
     Reader, Record, RuleId, StorageError, TransactionId,
 };
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 /// A journal entry's identifier. It only grows.
 #[derive(
@@ -23,6 +23,24 @@ use rusqlite::params;
 #[schemars(crate = "rmcp::schemars")]
 #[serde(transparent)]
 pub(crate) struct EntryId(pub(crate) i64);
+
+/// The row where a page of History starts: an entry, or a batch that wrote no entry. History shows it as `{"entry": 12}` or `{"batch": 7}` (ADR-0025 decision 30).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Place {
+    Entry(EntryId),
+    Batch(BatchId),
+}
 
 /// Who made a batch, as History shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -47,21 +65,28 @@ impl ActorKind {
     }
 }
 
-/// One journal entry with its batch's facts. `agent` is the key's name when an agent made the batch. A value is JSON, and `None` is no value.
+/// One journal entry with its batch's facts, or a batch that wrote no entry, such as an undo that found its rule settled, with no `id`, `record`, `field`, or values (ADR-0025 decision 30). `agent` is the key's name when an agent made the batch. A value is JSON, and `None` is no value.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct Entry {
-    pub(crate) id: EntryId,
+    pub(crate) id: Option<EntryId>,
     pub(crate) batch: BatchId,
     pub(crate) at: jiff::Timestamp,
     pub(crate) actor: ActorKind,
     pub(crate) agent: Option<String>,
     pub(crate) operation: String,
-    pub(crate) record: Record,
+    pub(crate) record: Option<Record>,
     pub(crate) field: Option<String>,
     pub(crate) old: Option<serde_json::Value>,
     pub(crate) new: Option<serde_json::Value>,
     /// The batch that undid this entry's batch, if one did (ADR-0003 decision 5).
     pub(crate) undone_by: Option<BatchId>,
+}
+
+impl Entry {
+    /// The row a page starts at when it starts at this one.
+    pub(crate) fn place(&self) -> Place {
+        self.id.map_or(Place::Batch(self.batch), Place::Entry)
+    }
 }
 
 /// Which entries History lists: those of batches made by the key named `agent`, at or after `from`, and before `to`, each when given. The times are whole milliseconds, as batch times are stored.
@@ -83,67 +108,88 @@ impl HistoryFilter {
 }
 
 impl Reader<'_> {
-    /// At most `limit` entries that `filter` keeps, newest first, starting at the entry `from` when given.
+    /// At most `limit` rows that `filter` keeps, newest first, starting at the row `from` when given: each entry, and each batch that wrote no entry as one row. Rows are ordered by batch, then by entry, which is the order of the entries' identifiers.
     pub(crate) fn history(
         &self,
         filter: &HistoryFilter,
-        from: Option<EntryId>,
+        from: Option<Place>,
         limit: usize,
     ) -> Result<Vec<Entry>, StorageError> {
+        // Rows compare by batch and then by entry. A batch with no entry compares with the entry part of `from`, so it is kept when it is the batch of `from` or older.
+        let (batch, entry) = match from {
+            None => (i64::MAX, i64::MAX),
+            Some(Place::Batch(batch)) => (batch.0, i64::MAX),
+            Some(Place::Entry(entry)) => (self.batch_of(entry)?, entry.0),
+        };
         let mut statement = self.conn.prepare(
-            "SELECT journal_entries.id, batch_id, batches.created_at, batches.actor, keys.name, batches.operation,
+            "SELECT journal_entries.id, batches.id, batches.created_at, batches.actor, keys.name, batches.operation,
                     journal_entries.key_id, category_request_id, journal_entries.account_id,
                     journal_entries.provider_connection_id, journal_entries.transaction_id, transaction_link_id,
                     journal_entries.file_import_id, journal_entries.rule_id, journal_entries.category_id,
                     field, old_value, new_value, batches.undone_by_batch_id
-             FROM journal_entries
-             JOIN batches ON batches.id = journal_entries.batch_id
+             FROM batches
+             LEFT JOIN journal_entries ON journal_entries.batch_id = batches.id
              LEFT JOIN keys ON keys.id = batches.agent_key_id
              WHERE (?1 IS NULL OR keys.name = ?1)
                 AND (?2 IS NULL OR batches.created_at >= ?2)
                 AND (?3 IS NULL OR batches.created_at < ?3)
-                AND journal_entries.id <= ?4
-             ORDER BY journal_entries.id DESC LIMIT ?5",
+                AND (batches.id, coalesce(journal_entries.id, ?5)) <= (?4, ?5)
+             ORDER BY batches.id DESC, journal_entries.id DESC LIMIT ?6",
         )?;
         let (start, end) = filter.milliseconds();
-        let from = from.map_or(i64::MAX, |entry| entry.0);
         let limit =
             i64::try_from(limit).map_err(|error| StorageError::Internal(Box::new(error)))?;
-        let rows = statement.query_map(params![filter.agent, start, end, from, limit], |row| {
-            Ok(RawEntry {
-                id: row.get(0)?,
-                batch: row.get(1)?,
-                at: row.get(2)?,
-                actor: row.get(3)?,
-                agent: row.get(4)?,
-                operation: row.get(5)?,
-                records: [
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                    row.get(10)?,
-                    row.get(11)?,
-                    row.get(12)?,
-                    row.get(13)?,
-                    row.get(14)?,
-                ],
-                field: row.get(15)?,
-                old: row.get(16)?,
-                new: row.get(17)?,
-                undone_by: row.get(18)?,
-            })
-        })?;
+        let rows = statement.query_map(
+            params![filter.agent, start, end, batch, entry, limit],
+            |row| {
+                Ok(RawEntry {
+                    id: row.get(0)?,
+                    batch: row.get(1)?,
+                    at: row.get(2)?,
+                    actor: row.get(3)?,
+                    agent: row.get(4)?,
+                    operation: row.get(5)?,
+                    records: [
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                        row.get(11)?,
+                        row.get(12)?,
+                        row.get(13)?,
+                        row.get(14)?,
+                    ],
+                    field: row.get(15)?,
+                    old: row.get(16)?,
+                    new: row.get(17)?,
+                    undone_by: row.get(18)?,
+                })
+            },
+        )?;
         rows.map(|row| row?.into_entry()).collect()
     }
 
-    /// How many entries [`Reader::history`] lists for `filter` in all.
+    /// The batch of the newest entry at or before `entry`, or 0 when there is none, so a page that starts at an entry lists the batches with no entry older than it.
+    fn batch_of(&self, entry: EntryId) -> Result<i64, StorageError> {
+        let batch: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT batch_id FROM journal_entries WHERE id <= ?1 ORDER BY id DESC LIMIT 1",
+                params![entry.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(batch.unwrap_or(0))
+    }
+
+    /// How many rows [`Reader::history`] lists for `filter` in all.
     pub(crate) fn history_total(&self, filter: &HistoryFilter) -> Result<u64, StorageError> {
         let (start, end) = filter.milliseconds();
         let count: i64 = self.conn.query_row(
             "SELECT count(*)
-             FROM journal_entries
-             JOIN batches ON batches.id = journal_entries.batch_id
+             FROM batches
+             LEFT JOIN journal_entries ON journal_entries.batch_id = batches.id
              LEFT JOIN keys ON keys.id = batches.agent_key_id
              WHERE (?1 IS NULL OR keys.name = ?1)
                 AND (?2 IS NULL OR batches.created_at >= ?2)
@@ -155,9 +201,9 @@ impl Reader<'_> {
     }
 }
 
-/// An entry's row before its actor, record, time, and values are checked.
+/// An entry's row before its actor, record, time, and values are checked. A batch that wrote no entry has no `id` and no record.
 struct RawEntry {
-    id: i64,
+    id: Option<i64>,
     batch: i64,
     at: i64,
     actor: String,
@@ -176,28 +222,34 @@ impl RawEntry {
         let internal = |error: &'static str| StorageError::Internal(error.into());
         let actor = ActorKind::stored(&self.actor)?;
         let record = match self.records {
-            [Some(id), None, None, None, None, None, None, None, None] => Record::Key(KeyId(id)),
+            // A batch that wrote no entry names no record.
+            [None, None, None, None, None, None, None, None, None] if self.id.is_none() => None,
+            [Some(id), None, None, None, None, None, None, None, None] => {
+                Some(Record::Key(KeyId(id)))
+            }
             [None, Some(id), None, None, None, None, None, None, None] => {
-                Record::CategoryRequest(CategoryRequestId(id))
+                Some(Record::CategoryRequest(CategoryRequestId(id)))
             }
             [None, None, Some(id), None, None, None, None, None, None] => {
-                Record::Account(AccountId(id))
+                Some(Record::Account(AccountId(id)))
             }
             [None, None, None, Some(id), None, None, None, None, None] => {
-                Record::ProviderConnection(ConnectionId(id))
+                Some(Record::ProviderConnection(ConnectionId(id)))
             }
             [None, None, None, None, Some(id), None, None, None, None] => {
-                Record::Transaction(TransactionId(id))
+                Some(Record::Transaction(TransactionId(id)))
             }
             [None, None, None, None, None, Some(id), None, None, None] => {
-                Record::TransactionLink(LinkId(id))
+                Some(Record::TransactionLink(LinkId(id)))
             }
             [None, None, None, None, None, None, Some(id), None, None] => {
-                Record::FileImport(ImportId(id))
+                Some(Record::FileImport(ImportId(id)))
             }
-            [None, None, None, None, None, None, None, Some(id), None] => Record::Rule(RuleId(id)),
+            [None, None, None, None, None, None, None, Some(id), None] => {
+                Some(Record::Rule(RuleId(id)))
+            }
             [None, None, None, None, None, None, None, None, Some(id)] => {
-                Record::Category(CategoryId(id))
+                Some(Record::Category(CategoryId(id)))
             }
             _ => return Err(internal("a journal entry names no single record")),
         };
@@ -209,18 +261,18 @@ impl RawEntry {
         let mut old = value(self.old)?;
         let mut new = value(self.new)?;
         match record {
-            Record::Transaction(_) => {
+            Some(Record::Transaction(_)) => {
                 hide_bank_text(self.field.as_deref(), "description", &mut old);
                 hide_bank_text(self.field.as_deref(), "description", &mut new);
             }
-            Record::Rule(_) => {
+            Some(Record::Rule(_)) => {
                 hide_bank_text(self.field.as_deref(), "text", &mut old);
                 hide_bank_text(self.field.as_deref(), "text", &mut new);
             }
             _ => {}
         }
         Ok(Entry {
-            id: EntryId(self.id),
+            id: self.id.map(EntryId),
             batch: BatchId(self.batch),
             at: jiff::Timestamp::from_millisecond(self.at)
                 .map_err(|error| StorageError::Internal(Box::new(error)))?,

@@ -1,10 +1,10 @@
 //! History (ADR-0025 decision 1): the change journal, newest first, filtered by agent and by time. Each read is a line in the log (ADR-0003 decision 7).
 
 use super::{Caller, OpError, PAGE, gone};
-use crate::storage::{Database, Entry, EntryId, HistoryFilter, KeyKind, StorageError};
+use crate::storage::{Database, Entry, HistoryFilter, KeyKind, Place, StorageError};
 use jiff::Timestamp;
 
-/// The request of `history`. `agent` names a key; without it every entry is listed. `from` and `to` bound the time of an entry's batch, `from` included and `to` excluded. Without a cursor the list starts at the newest entry.
+/// The request of `history`. `agent` names a key; without it every entry is listed. `from` and `to` bound the time of an entry's batch, `from` included and `to` excluded. Without a cursor the list starts at the newest row.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
@@ -27,8 +27,9 @@ pub(crate) struct HistoryRequest {
     )]
     #[schemars(with = "Option<String>")]
     pub(crate) to: Option<Timestamp>,
+    /// The row where the page starts, as the previous page gave it: `{"entry": 12}` or `{"batch": 7}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) cursor: Option<EntryId>,
+    pub(crate) cursor: Option<Place>,
 }
 
 /// Why a filter's time was refused. It never repeats the text.
@@ -58,6 +59,14 @@ pub(crate) fn parse_time(text: &str) -> Result<Timestamp, &'static str> {
     text.parse().map_err(|_| NOT_A_TIME)
 }
 
+/// Why a cursor was refused. It never repeats the text.
+const NOT_A_CURSOR: &str = "a history cursor is written as the previous page gave it, such as {\"entry\":12} or {\"batch\":7}";
+
+/// A cursor written as History gives it: `{"entry": 12}` or `{"batch": 7}`.
+pub(crate) fn parse_cursor(text: &str) -> Result<Place, &'static str> {
+    serde_json::from_str(text).map_err(|_| NOT_A_CURSOR)
+}
+
 /// Reads an optional filter time with [`parse_time`].
 fn time<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Timestamp>, D::Error> {
     let text: Option<String> = serde::Deserialize::deserialize(deserializer)?;
@@ -65,15 +74,15 @@ fn time<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Time
         .transpose()
 }
 
-/// The answer of `history`: one page, the cursor of the next page if there is one, and how many entries the filtered list holds (ADR-0025 decision 10).
+/// The answer of `history`: one page, the cursor of the next page if there is one, and how many rows the filtered list holds (ADR-0025 decisions 10 and 30).
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub(crate) struct History {
     pub(crate) entries: Vec<Entry>,
-    pub(crate) cursor: Option<EntryId>,
+    pub(crate) cursor: Option<Place>,
     pub(crate) total: u64,
 }
 
-/// Lists the change journal, 50 entries at a time. A read-only or full key may read it (ADR-0025 decision 1).
+/// Lists the change journal, 50 rows at a time: each entry, and each batch that wrote no entry as one row (ADR-0025 decision 30). A read-only or full key may read it (ADR-0025 decision 1).
 pub(crate) async fn history(
     database: &Database,
     caller: Caller,
@@ -103,7 +112,7 @@ pub(crate) async fn history(
         .await
         .map_err(gone)??;
     let cursor = if entries.len() > PAGE {
-        entries.pop().map(|next| next.id)
+        entries.pop().map(|next| next.place())
     } else {
         None
     };

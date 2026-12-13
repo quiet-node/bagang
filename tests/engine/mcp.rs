@@ -489,6 +489,9 @@ fn the_history_tool_lists_the_changes_of_a_time_range() {
         "at or after from and before to",
         "in UTC as YYYY-MM-DDTHH:MM:SSZ with at most 3 decimal places of a second",
         "whose to is not after its from lists nothing",
+        "each batch that wrote no entry",
+        "as one row with no id or record",
+        r#"{"entry": 12} or {"batch": 7}"#,
     ] {
         assert!(description.contains(named), "{named}: {description}");
     }
@@ -515,6 +518,14 @@ fn the_history_tool_lists_the_changes_of_a_time_range() {
     );
     assert!(!is_error, "{inverted}");
     assert_eq!(inverted["data"]["total"], 0, "{inverted}");
+    // The cursor goes back as History gives it; a bare number is not a cursor.
+    let cursor = json!({"entry": newest["id"]});
+    let (page, is_error) = client.call("history", json!({"cursor": cursor}));
+    assert!(!is_error, "{page}");
+    assert_eq!(page["data"]["entries"][0], newest, "{page}");
+    let (bare, is_error) = client.call("history", json!({"cursor": newest["id"]}));
+    assert!(is_error, "{bare}");
+    assert_eq!(bare["error"]["code"], "invalid_request", "{bare}");
 
     let (bad, is_error) = client.call("history", json!({"to": "ZEBRA-TIME-SENTINEL"}));
     assert!(is_error);

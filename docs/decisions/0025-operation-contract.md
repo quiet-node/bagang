@@ -11,6 +11,7 @@
 - **Amended:** 2026-12-11, each history entry names the batch that undid its batch in `undone_by`; the code `old_name_taken` (review of #158)
 - **Amended:** 2026-12-11, the code `category_holds_merge`, the owner's undo of a change of kind of a category merged away since accepted, and a transaction left as changed since never refuses an undo with `category_merged` (issue #159)
 - **Amended:** 2026-12-12, the owner's undo of a change of kind of a category merged away since waits, like any change of kind, until no category is merged into it, and undoing the merges gives each transaction back the category it held before them (issue #159)
+- **Amended:** 2026-12-12, history lists a batch that wrote no entry as one row, and its cursor names an entry or such a batch ([#35](https://github.com/quiet-node/bagang/issues/35))
 
 ## Context
 
@@ -108,6 +109,8 @@ This record lists every operation once and sets the rules that hold for all of t
 28. **History filters by time with `from` and `to`, `from` included and `to` excluded.** Each is an instant in UTC, written in the exact form an entry's `at` takes: YYYY-MM-DDTHH:MM:SSZ, with a dot and 1 to 3 digits of a second when it has a fraction, such as `2026-03-01T00:00:00.5Z`. An entry is listed when its batch was made at or after `from` and before `to`. Either may be given alone, and both combine with `agent`. A value that is not of this form, such as one with another offset or with more than 3 decimal places of a second, is refused with `invalid_request`, and the error and the log never repeat it. A range whose `to` is not after its `from`, equal or reversed, lists nothing, with a total of 0. Find transactions and the overview take posted dates, both included; history takes instants, where a range that includes `from` and excludes `to` lets two adjacent windows meet without sharing an entry.
 
 29. **Each history entry names the batch that undid its batch.** An entry carries `undone_by`, the identifier of the batch that undid the entry's batch, or null when none did, so a batch that was applied and then undone, such as an approved category change the owner undid, reads as both ([ADR-0003](0003-change-journal-and-undo.md) decision 5).
+
+30. **History lists a batch that wrote no entry as one row.** An undo saved with no entry, because the undos that stand had already given its rule the category ([ADR-0003](0003-change-journal-and-undo.md) decision 5), and an undo of it, are each one row with the batch's identifier, time, actor, agent, operation, and `undone_by`, and a null `id`, `record`, `field`, `old`, and `new`, so the batch they undid reads as undone and, after the undo of its undo, as applied again. Rows are listed newest first by batch and then by entry, the order of the entries' identifiers, and the agent and time filters keep such a row as they keep the entries of its batch. The total counts it once. The cursor names the row where the next page starts: `{"entry": 12}` for an entry, or `{"batch": 7}` for a batch with no entry, so a page can end between two such batches without skipping or repeating a row.
 
 ## Alternatives considered
 

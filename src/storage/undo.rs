@@ -335,21 +335,9 @@ impl Journal<'_> {
         reached: &mut BTreeSet<TransactionId>,
     ) -> Result<(), StorageError> {
         let (held, in_force) = self.rule_state(rule)?;
-        // Later changes to the rule's category that still stand: a rule changed away and back since `target` still counts as changed. A later batch that was undone, and the undo of a batch later than `target`, cancel out, so corrections undone newest first each restore their step.
-        let later: i64 = self.tx.query_row(
-            "SELECT count(*) FROM journal_entries
-             JOIN batches ON batches.id = journal_entries.batch_id
-             WHERE journal_entries.rule_id = ?1 AND journal_entries.field = 'category'
-                 AND journal_entries.batch_id > ?2
-                 AND batches.undone_by_batch_id IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM batches AS reversed
-                     WHERE reversed.undone_by_batch_id = journal_entries.batch_id AND reversed.id > ?2)",
-            params![rule.0, target.0],
-            |row| row.get(0),
-        )?;
         let set = self.set_by_rule(rule)?;
         reached.extend(set.iter().map(|(transaction, _)| *transaction));
-        if !in_force || held != new || later > 0 {
+        if !in_force || held != new || self.rule_changed_since(target, rule)? {
             undone.left.push(Record::Rule(rule));
             undone.left.extend(
                 set.into_iter()
@@ -371,6 +359,25 @@ impl Journal<'_> {
             .and_then(|restored| restored.checked_add(1))
             .ok_or_else(|| StorageError::Internal("a count overflowed".into()))?;
         Ok(())
+    }
+
+    /// Whether a batch after `target` changed the category of `rule` and still stands, its own undo not standing as [`Journal::undo_stands`] says: a rule changed away and back since `target` still counts as changed, and so does one whose correction stands again because its undo was undone. The undo of a batch later than `target` is not a change of its own: it reverses that batch, which counts or not by the same test. So a correction whose undo stands cancels out, and corrections undone newest first each restore their step (ADR-0003 decision 5).
+    fn rule_changed_since(&self, target: BatchId, rule: RuleId) -> Result<bool, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT DISTINCT batch_id FROM journal_entries
+             WHERE rule_id = ?1 AND field = 'category' AND batch_id > ?2
+                 AND NOT EXISTS (SELECT 1 FROM batches AS reversed
+                     WHERE reversed.undone_by_batch_id = journal_entries.batch_id AND reversed.id > ?2)",
+        )?;
+        let later = statement
+            .query_map(params![rule.0, target.0], |row| row.get(0).map(BatchId))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for batch in later {
+            if !self.undo_stands(target, batch)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The category `old` that the entry of `target` on `rule` replaced, with each batch that set it whose undo stands replaced by what that batch's own entry on the rule replaced, as [`Journal::standing`] does for a transaction (ADR-0003 decision 5), so the undos of two merges give the rule the same category in either order. The category the rule was made with ends the walk.
@@ -612,7 +619,7 @@ impl Journal<'_> {
         Ok(None)
     }
 
-    /// Whether the undo of `batch` stands once this undo of `target` is done: following the batches that undid it, each undo reverses the one before, and `target` is undone by this batch.
+    /// Whether the undo of `batch` stands once this undo of `target` is done: following the batches that undid it, each undo reverses the one before, and `target` is undone by this batch. This is the one test of whether a batch's change stands, which it does exactly when its undo does not: the walk back of a value ([`Journal::standing`], [`Journal::rule_standing`]) and the later changes to a rule ([`Journal::rule_changed_since`]) both use it.
     fn undo_stands(&self, target: BatchId, batch: BatchId) -> Result<bool, StorageError> {
         let mut stands = false;
         let mut next = batch;
