@@ -319,12 +319,20 @@ impl Live {
         let token = self.polled(connection).await?.access_token;
         let mut ended = Fail::new("NOTHING_POSTED");
         for _ in 0..POST_TRIES {
-            let refreshed = self.client.refresh_transactions(&token).await;
-            // The wait follows every refresh, even a refused one, so the next stays inside Plaid's limit.
+            let refreshed = match self
+                .client
+                .refresh_transactions(&token)
+                .await
+                .map_err(Fail::from)
+            {
+                Err(fail) if !fail.is_passing() => return Err(fail),
+                refreshed => refreshed,
+            };
+            // The wait follows every refresh, even one refused as passing, so the next stays inside Plaid's limit.
             tokio::time::sleep(self.pace.post).await;
             let tried = match refreshed {
                 Ok(()) => self.sync_once(connection).await.map(drop),
-                Err(error) => Err(Fail::from(error)),
+                Err(fail) => Err(fail),
             };
             match tried {
                 Ok(()) => ended = Fail::new("NOTHING_POSTED"),
@@ -454,25 +462,23 @@ impl Live {
         }
     }
 
-    /// The access token of the run's Sandbox connection, if it made one: the token the round trip exchanged, or the one the server's watch got for the by-hand sign-in, stored with its connection or held while the sign-in waits for answers. Read once the watch is stopped, so no step of it still runs.
-    async fn token(&self) -> Option<Secret> {
+    /// The access token of the run's Sandbox connection, or none when it made none: the token the round trip exchanged, or the one the server's watch got for the by-hand sign-in, stored with its connection or held while the sign-in waits for answers. Read once the watch is stopped, so no step of it still runs. Fails when the sign-in or its token cannot be read.
+    async fn token(&self) -> Result<Option<Secret>, Fail> {
         if let Some(token) = &self.access_token {
-            return Some(token.clone());
+            return Ok(Some(token.clone()));
         }
-        let id = self.connecting?;
-        match self.sign_in(id).await.ok()?.connection {
-            Some(connection) => self
-                .polled(connection)
-                .await
-                .ok()
-                .map(|polled| polled.access_token),
+        let Some(id) = self.connecting else {
+            return Ok(None);
+        };
+        match self.sign_in(id).await?.connection {
+            Some(connection) => Ok(Some(self.polled(connection).await?.access_token)),
             None => match self
                 .database
                 .read(move |reader| reader.held_connection(id))
                 .await
             {
-                Ok(Ok(held)) => held.map(|held| held.access_token),
-                _ => None,
+                Ok(Ok(held)) => Ok(held.map(|held| held.access_token)),
+                _ => Err(Fail::new("HELD_CONNECTION_NOT_READ")),
             },
         }
     }
@@ -481,11 +487,13 @@ impl Live {
     async fn end(&self, record: Option<(&Path, &Recorder)>, keys: &PlaidKeys) -> bool {
         self.sign_ins.stop().await;
         let mut passed = true;
-        if let Some(token) = self.token().await {
-            passed &= report(
-                Leg::Remove,
-                &self.client.remove(&token).await.map_err(Fail::from),
-            );
+        let removed = match self.token().await {
+            Ok(None) => None,
+            Ok(Some(token)) => Some(self.client.remove(&token).await.map_err(Fail::from)),
+            Err(fail) => Some(Err(fail)),
+        };
+        if let Some(removed) = removed {
+            passed &= report(Leg::Remove, &removed);
         }
         if let Some((dir, recorder)) = record {
             let written = recorder.write(dir, &[&keys.client_id, &keys.secret]);

@@ -57,10 +57,10 @@ async fn sign_in(live: &Live, expires_at: &str) -> SignIn {
     live.database.start_sign_in(new).await.unwrap().unwrap().0
 }
 
-#[tokio::test]
-async fn a_by_hand_run_finishes_a_connect_and_a_repair_through_the_servers_watch() {
+/// Plaid's answers to a by-hand connect that the owner finishes, then to the repair forced on its connection: the reset, the refused sync and its second fetch, and the connection's state.
+fn connected_and_forced() -> Vec<Reply> {
     let login_required = || Reply::status(400, fixture("error_item_login_required.json"));
-    let fake = serve(vec![
+    vec![
         created(LATER),
         Reply::ok(fixture("link_token_get_connected.json")),
         Reply::ok(fixture("item_public_token_exchange.json")),
@@ -69,13 +69,20 @@ async fn a_by_hand_run_finishes_a_connect_and_a_repair_through_the_servers_watch
         login_required(),
         login_required(),
         Reply::ok(fixture("item_get_login_required.json")),
+    ]
+}
+
+#[tokio::test]
+async fn a_by_hand_run_finishes_a_connect_and_a_repair_through_the_servers_watch() {
+    let mut replies = connected_and_forced();
+    replies.extend([
         created(LATER),
         Reply::ok(fixture("link_token_get_repaired.json")),
         Reply::ok(fixture("transactions_sync_empty.json")),
         Reply::ok(fixture("item_get_healthy.json")),
         Reply::ok(fixture("item_remove.json")),
-    ])
-    .await;
+    ]);
+    let fake = serve(replies).await;
     let mut live = live(&fake);
     let connection = live.connect_by_hand().await.unwrap();
     live.repair_by_hand(connection).await.unwrap();
@@ -111,6 +118,26 @@ async fn a_by_hand_run_finishes_a_connect_and_a_repair_through_the_servers_watch
     );
     assert_eq!(
         requests[12].body["access_token"],
+        "access-token-placeholder-1"
+    );
+}
+
+#[tokio::test]
+async fn a_repair_that_never_finishes_still_ends_with_the_connection_removed() {
+    let expired = (Timestamp::now() - jiff::SignedDuration::from_secs(1)).to_string();
+    let mut replies = connected_and_forced();
+    replies.extend([created(&expired), Reply::ok(fixture("item_remove.json"))]);
+    let fake = serve(replies).await;
+    let mut live = live(&fake);
+    let connection = live.connect_by_hand().await.unwrap();
+    let fail = live.repair_by_hand(connection).await.unwrap_err();
+    assert_eq!(fail.code(), "SESSION_EXPIRED");
+    assert!(live.end(None, &keys()).await);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 10);
+    assert_eq!(requests[9].path, "/item/remove");
+    assert_eq!(
+        requests[9].body["access_token"],
         "access-token-placeholder-1"
     );
 }
@@ -223,4 +250,22 @@ async fn a_pending_post_lets_a_passing_refusal_use_up_a_try_and_ends_at_a_lastin
     let fail = live.pending_posts(connection).await.unwrap_err();
     assert_eq!(fail.code(), "INVALID_FIELD");
     assert_eq!(fake.requests().len(), 7);
+}
+
+#[tokio::test]
+async fn a_lasting_refusal_of_a_refresh_ends_the_leg_with_no_wait() {
+    let fake = serve(vec![invalid()]).await;
+    let slow = Pace {
+        post: Duration::from_secs(3600),
+        ..FAST
+    };
+    let live = Live::with(fake.client(), slow, |_| {}).unwrap();
+    let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
+    let account = add_account(&live.path, connection, "account-live");
+    add_transaction(&live.path, account, "2026-12-01", "Coffee", "pending");
+    let ended = tokio::time::timeout(Duration::from_secs(30), live.pending_posts(connection))
+        .await
+        .unwrap();
+    assert_eq!(ended.unwrap_err().code(), "INVALID_FIELD");
+    assert_eq!(fake.requests().len(), 1);
 }
