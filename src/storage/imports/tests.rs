@@ -6401,7 +6401,7 @@ fn expected_counts(
     Ok(expected)
 }
 
-/// Whether the owner's undos of up to three of `marks`, each mark's batch with the transaction it marked and the one it kept, one after another, the newest first, are accepted and leave `key` counted exactly as often as the live source that reports the most of it, by [`expected_counts`] on `reports` with those marks gone. The owner undoes a later mark of a chain first (ADR-0006 decision 9). Each try runs on a copy of the database, so nothing changes. This is the owner's way back from a purchase a live source reports that the count leaves out (ADR-0006 decision 9).
+/// Whether the owner's undos of any nonempty set of `marks`, each mark's batch with the transaction it marked and the one it kept, one after another, the newest first, are accepted and leave `key` counted exactly as often as the live source that reports the most of it, by [`expected_counts`] on `reports` with those marks gone. The owner undoes a later mark of a chain first (ADR-0006 decision 9). ADR-0006 decision 9 sets no limit on how many marks that way back undoes, so every set is tried; the property test's 11 steps at most make 10 marks, since a mark needs an earlier step that stores transactions, so at most 1023 sets. Each try runs on a copy of the database, so nothing changes. This is the owner's way back from a purchase a live source reports that the count leaves out (ADR-0006 decision 9).
 fn owner_repairs(
     setup: &Setup,
     marks: &[(crate::storage::BatchId, i64, i64)],
@@ -6409,9 +6409,6 @@ fn owner_repairs(
     key: (i64, u8),
 ) -> Result<bool, TestCaseError> {
     'tries: for chosen in 1_u32..(1 << marks.len()) {
-        if chosen.count_ones() > 3 {
-            continue;
-        }
         let picked = |place: usize| chosen & (1 << place) != 0;
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join(DATABASE_FILE);
@@ -7462,6 +7459,21 @@ fn every_order_lets_the_owner_undo_a_chain_of_marks_newest_first_when_the_provid
         Step::Modify(0, (0, 1), Some(0)),
         Step::UndoMark(1),
         Step::UndoMark(0),
+    ])
+    .unwrap();
+}
+
+/// The provider's four purchases at 1.00 and one at 1.01 on one day, over two updates; the owner marks each purchase at 1.00 as a duplicate of the one at 1.01, which the provider then removes. The four purchases the provider still reports are counted again only once the owner undoes all four marks, newest first, so the owner's way back undoes more than three marks (ADR-0006 decision 9).
+#[test]
+fn every_order_lets_the_owner_undo_four_marks_when_the_provider_removes_the_copy_they_kept() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false), (0, 1, false)]),
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Mark(0, 4),
+        Step::Mark(0, 3),
+        Step::Mark(0, 2),
+        Step::Mark(0, 1),
+        Step::Remove(4),
     ])
     .unwrap();
 }
