@@ -4,6 +4,8 @@
 
 mod item;
 mod link;
+#[cfg(test)]
+pub(crate) mod sandbox;
 mod transactions;
 
 pub(crate) use link::{SessionKind, SessionResult};
@@ -156,6 +158,9 @@ pub(crate) struct PlaidClient {
     base: String,
     client_id: HeaderValue,
     secret: HeaderValue,
+    /// Keeps every answer for the live Sandbox test's recordings. Test builds only.
+    #[cfg(test)]
+    recorder: Option<Arc<sandbox::Recorder>>,
 }
 
 impl PlaidClient {
@@ -197,6 +202,8 @@ impl PlaidClient {
             base,
             client_id: sensitive(&client_id)?,
             secret: sensitive(&secret)?,
+            #[cfg(test)]
+            recorder: None,
         })
     }
 
@@ -224,6 +231,8 @@ impl PlaidClient {
             .map_err(PlaidError::Transport)?;
         let status = response.status();
         let body = response.bytes().await.map_err(PlaidError::Transport)?;
+        #[cfg(test)]
+        self.tap(path, status, &body);
         if status.is_success() {
             Ok(body.to_vec())
         } else {
