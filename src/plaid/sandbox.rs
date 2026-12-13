@@ -1,14 +1,19 @@
-//! Test-only helpers for the live Sandbox round trip of `crate::sign_in::live` (ADR-0013 decision 4): the calls only the Sandbox needs, a recorder of Plaid's answers, the scrubber that makes a recording safe to commit, the check of the keys, and the one kind of line a leg prints.
+//! Test-only helpers for the live Sandbox runs of `crate::sign_in::live` (ADR-0013 decision 4): the calls only the Sandbox needs, a recorder of Plaid's answers, the scrubber that makes a recording safe to commit, the cause of a transaction the client cannot read, found again in the answers kept, the checks a run makes before it starts, and the only lines a run prints.
 //!
-//! A leg prints only `LEG <name> ok` or `LEG <name> fail <CODE>`, and a code is shaped as a Plaid error code, so a failure never prints a token, a key, an identifier, or bank text (ADR-0007 decision 6). A recording is written only once every token, key, identifier, and hosted-link address in it is replaced by a placeholder, and none of them, and no Sandbox or Production token shape, is left.
+//! A leg prints only `LEG <name> ok` or `LEG <name> fail <CODE>`, and a code is shaped as a Plaid error code, so a failure never prints a token, a key, an identifier, or bank text (ADR-0007 decision 6). The by-hand run also shows the owner each hosted page's address, as `OPEN <address>` on the standard error.
+//!
+//! A recording is written only into a folder that holds nothing, and only once these are replaced by placeholders: the Plaid keys, the text of every field `FIELDS` names, and every text that holds the host of a hosted-link address. None of them, and no Sandbox or Production token shape, may be left, or nothing is written. Every other text, every field name, and every number is kept as received, so each amount keeps its exact decimal text and never passes through a floating-point number (ADR-0023 decision 24).
 
+use super::link::HISTORY_DAYS;
 use super::{ForConnection, PlaidClient, PlaidCode, PlaidError, read_secret};
 use crate::key_file::{self, PlaidKeys};
+use crate::money::{Cents, ParseAmountError};
 use crate::ops::OpError;
 use crate::plaid::Environment;
 use crate::secret::Secret;
+use jiff::civil::Date;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::value::RawValue;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,21 +31,25 @@ const DYNAMIC_USER: &str = "user_transactions_dynamic";
 /// The dynamic user signs in with any password that is not blank.
 const DYNAMIC_PASSWORD: &str = "pass_good";
 
-/// The days of history the connection asks for, as every connect session does (ADR-0013 decision 5).
-const HISTORY_DAYS: u32 = 730;
-
-/// Each field whose text is a token or an identifier, and the kind its placeholder is named for. A transaction's identifier and the pending identifier of its posted copy share a kind, so the link between them survives.
-const FIELDS: [(&str, &str); 11] = [
+/// Each field whose text is a token or an identifier, and the kind its placeholder is named for. One original keeps one placeholder wherever it stands, so a transaction and its posted copy stay linked, and so do an account and a session's account, and a merchant and a counterparty. A code of Plaid's public category list, such as `category_id`, names no connection and is kept.
+const FIELDS: [(&str, &str); 17] = [
     ("access_token", "access-token"),
     ("public_token", "public-token"),
     ("link_token", "link-token"),
     ("item_id", "item"),
     ("account_id", "account"),
+    // A finished session names each account it added by its account identifier, in a field named `id`.
+    ("id", "account"),
     ("persistent_account_id", "persistent-account"),
     ("transaction_id", "transaction"),
     ("pending_transaction_id", "transaction"),
+    ("institution_id", "institution"),
+    ("merchant_entity_id", "entity"),
+    ("entity_id", "entity"),
+    ("ppd_id", "ppd"),
     ("request_id", "request"),
     ("link_session_id", "link-session"),
+    ("event_id", "event"),
     ("next_cursor", "cursor"),
 ];
 
@@ -72,6 +81,8 @@ pub(crate) enum RecordError {
         "a scrubbed answer still holds a token, a key, an identifier, or a hosted-link address; nothing was written"
     )]
     Remains,
+    #[error("the record folder already holds files; nothing was written, so name an empty folder")]
+    NotEmpty,
     #[error("{} cannot be written", path.display())]
     Io {
         path: PathBuf,
@@ -84,6 +95,15 @@ pub(crate) enum RecordError {
 #[derive(Default)]
 pub(crate) struct Recorder {
     answers: Mutex<Vec<Answer>>,
+}
+
+/// The lists of a `/transactions/sync` page, each transaction as its JSON text.
+#[derive(serde::Deserialize)]
+struct Lists<'a> {
+    #[serde(borrow, default)]
+    added: Vec<&'a RawValue>,
+    #[serde(borrow, default)]
+    modified: Vec<&'a RawValue>,
 }
 
 /// One answer: the path called, the status, and the body as received.
@@ -116,14 +136,60 @@ impl Recorder {
             });
     }
 
-    /// Writes every answer kept, scrubbed, one file each in `dir`, named for its order, its path, and its status, and returns how many. Nothing is written unless every answer scrubs clean, and a file already there is never replaced.
+    /// How many answers are kept.
+    pub(crate) fn kept(&self) -> usize {
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Plaid's refusal of the last call of `path` among the answers kept after the first `since`, read as the client reads a refusal, or none when no such call was refused.
+    pub(crate) fn refused_since(&self, since: usize, path: &str) -> Option<Fail> {
+        let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        let answer = answers
+            .iter()
+            .skip(since)
+            .rfind(|answer| answer.path == path)?;
+        let status = reqwest::StatusCode::from_u16(answer.status).ok()?;
+        (!status.is_success()).then(|| Fail::from(PlaidError::from_response(status, &answer.body)))
+    }
+
+    /// How many transactions of the `/transactions/sync` pages kept cannot be read, by cause as `unreadable_cause` names it, sorted by cause. Empty when each one reads.
+    pub(crate) fn unreadable_causes(&self) -> BTreeMap<String, usize> {
+        let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut causes = BTreeMap::new();
+        for answer in answers
+            .iter()
+            .filter(|answer| answer.path == "/transactions/sync" && answer.status == 200)
+        {
+            let Some(lists) = std::str::from_utf8(&answer.body)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Lists<'_>>(text).ok())
+            else {
+                continue;
+            };
+            for cause in lists
+                .added
+                .iter()
+                .chain(&lists.modified)
+                .filter_map(|transaction| unreadable_cause(transaction.get()))
+            {
+                *causes.entry(cause).or_insert(0) += 1;
+            }
+        }
+        causes
+    }
+
+    /// Writes every answer kept, scrubbed, one file each in `dir`, named for its order, its path, and its status, and returns how many. Nothing is written unless every answer scrubs clean and `dir` holds nothing, and a file already there is never replaced.
     pub(crate) fn write(&self, dir: &Path, keys: &[&Secret]) -> Result<usize, RecordError> {
         let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
         let bodies = answers
             .iter()
-            .map(|answer| serde_json::from_slice(&answer.body).map_err(|_| RecordError::NotJson))
-            .collect::<Result<Vec<Value>, _>>()?;
+            .map(|answer| std::str::from_utf8(&answer.body).map_err(|_| RecordError::NotJson))
+            .collect::<Result<Vec<&str>, _>>()?;
         let texts = scrub(&bodies, keys)?;
+        empty(dir)?;
         let io = |path: &Path| {
             let path = path.to_path_buf();
             move |source| RecordError::Io { path, source }
@@ -148,20 +214,77 @@ impl Recorder {
     }
 }
 
-/// Scrubs `bodies` together, so one original keeps one placeholder in all of them, and returns each as pretty JSON ending in a new line. `keys` are the Plaid keys, which no answer should hold. Refuses when any original, any key, the host of any hosted-link address, or any token shape is left in any of them.
-pub(crate) fn scrub(bodies: &[Value], keys: &[&Secret]) -> Result<Vec<String>, RecordError> {
+/// Scrubs the JSON texts `bodies` together, so one original keeps one placeholder in all of them, and returns each as pretty JSON ending in a new line. `keys` are the Plaid keys, which no answer should hold. Refuses when any original, any key, the host of any hosted-link address, or any token shape is left in any of them.
+pub(crate) fn scrub(bodies: &[&str], keys: &[&Secret]) -> Result<Vec<String>, RecordError> {
+    let bodies = bodies
+        .iter()
+        .map(|body| Node::read(body))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut learned = Learned::default();
     for key in keys {
         learned.learn(KEY, key.expose());
     }
-    for body in bodies {
+    for body in &bodies {
         learned.fields(body);
     }
-    for body in bodies {
+    for body in &bodies {
         learned.addresses(body);
     }
     let scrubber = learned.scrubber();
-    bodies.iter().map(|body| scrubber.scrub(body)).collect()
+    bodies
+        .into_iter()
+        .map(|body| scrubber.scrub(body))
+        .collect()
+}
+
+/// A JSON value as the scrubber reads it: each text and field name as its text, and any other value, a number included, as the text it was received in.
+enum Node<'a> {
+    Object(BTreeMap<String, Node<'a>>),
+    Array(Vec<Node<'a>>),
+    Text(String),
+    Other(&'a RawValue),
+}
+
+impl<'a> Node<'a> {
+    /// Reads the JSON text `body`.
+    fn read(body: &'a str) -> Result<Self, RecordError> {
+        Self::from_raw(parse(body)?)
+    }
+
+    fn from_raw(raw: &'a RawValue) -> Result<Self, RecordError> {
+        let text = raw.get();
+        Ok(match text.as_bytes().first() {
+            Some(b'{') => Self::Object(
+                parse::<BTreeMap<String, &RawValue>>(text)?
+                    .into_iter()
+                    .map(|(name, value)| Ok((name, Self::from_raw(value)?)))
+                    .collect::<Result<_, RecordError>>()?,
+            ),
+            Some(b'[') => Self::Array(
+                parse::<Vec<&RawValue>>(text)?
+                    .into_iter()
+                    .map(Self::from_raw)
+                    .collect::<Result<_, _>>()?,
+            ),
+            Some(b'"') => Self::Text(parse(text)?),
+            _ => Self::Other(raw),
+        })
+    }
+}
+
+impl Serialize for Node<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Object(map) => map.serialize(serializer),
+            Self::Array(items) => items.serialize(serializer),
+            Self::Text(text) => text.serialize(serializer),
+            Self::Other(raw) => raw.serialize(serializer),
+        }
+    }
+}
+
+fn parse<'a, T: serde::Deserialize<'a>>(text: &'a str) -> Result<T, RecordError> {
+    serde_json::from_str(text).map_err(|_| RecordError::NotJson)
 }
 
 /// The originals found so far, each with its placeholder.
@@ -191,11 +314,11 @@ impl Learned {
     }
 
     /// Learns the text of every field of `FIELDS` and every hosted-link address in `value`, with the address's host.
-    fn fields(&mut self, value: &Value) {
+    fn fields(&mut self, value: &Node<'_>) {
         match value {
-            Value::Object(map) => {
+            Node::Object(map) => {
                 for (name, field) in map {
-                    if let Value::String(text) = field {
+                    if let Node::Text(text) = field {
                         if name == ADDRESS_FIELD {
                             self.learn(ADDRESS, text);
                             self.host(text);
@@ -208,8 +331,8 @@ impl Learned {
                     self.fields(field);
                 }
             }
-            Value::Array(items) => items.iter().for_each(|item| self.fields(item)),
-            _ => {}
+            Node::Array(items) => items.iter().for_each(|item| self.fields(item)),
+            Node::Text(_) | Node::Other(_) => {}
         }
     }
 
@@ -225,14 +348,14 @@ impl Learned {
     }
 
     /// Learns, as a hosted-link address, every text in `value` that holds the host of one, so it is replaced whole.
-    fn addresses(&mut self, value: &Value) {
+    fn addresses(&mut self, value: &Node<'_>) {
         match value {
-            Value::String(text) if self.hosts.iter().any(|host| text.contains(host.as_str())) => {
+            Node::Text(text) if self.hosts.iter().any(|host| text.contains(host.as_str())) => {
                 self.learn(ADDRESS, text);
             }
-            Value::Object(map) => map.values().for_each(|field| self.addresses(field)),
-            Value::Array(items) => items.iter().for_each(|item| self.addresses(item)),
-            _ => {}
+            Node::Object(map) => map.values().for_each(|field| self.addresses(field)),
+            Node::Array(items) => items.iter().for_each(|item| self.addresses(item)),
+            Node::Text(_) | Node::Other(_) => {}
         }
     }
 
@@ -253,8 +376,7 @@ struct Scrubber {
 }
 
 impl Scrubber {
-    fn scrub(&self, body: &Value) -> Result<String, RecordError> {
-        let mut body = body.clone();
+    fn scrub(&self, mut body: Node<'_>) -> Result<String, RecordError> {
         self.replace(&mut body);
         let mut text = serde_json::to_string_pretty(&body).map_err(|_| RecordError::NotJson)?;
         text.push('\n');
@@ -273,12 +395,12 @@ impl Scrubber {
     }
 
     /// Replaces each original in every text of `value`. A field's name is never changed, so an original there is left and refused.
-    fn replace(&self, value: &mut Value) {
+    fn replace(&self, value: &mut Node<'_>) {
         match value {
-            Value::String(text) => *text = self.replaced(text),
-            Value::Object(map) => map.values_mut().for_each(|field| self.replace(field)),
-            Value::Array(items) => items.iter_mut().for_each(|item| self.replace(item)),
-            _ => {}
+            Node::Text(text) => *text = self.replaced(text),
+            Node::Object(map) => map.values_mut().for_each(|field| self.replace(field)),
+            Node::Array(items) => items.iter_mut().for_each(|item| self.replace(item)),
+            Node::Other(_) => {}
         }
     }
 
@@ -394,16 +516,28 @@ impl PlaidClient {
 
 /// Why a leg failed, as a code of 1 to 64 capital letters, digits, and underscores: the only text a failed leg prints.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Fail(PlaidCode);
+pub(crate) struct Fail {
+    code: PlaidCode,
+    /// Whether Plaid refused the call as passing: a rate limit (429) or a failure on its side (5xx), which a later try may not meet.
+    passing: bool,
+}
 
 impl Fail {
     /// The failure of `code`, or `UNSHAPED` when the text is not shaped as a code, so no other text is ever printed.
     pub(crate) fn new(code: &str) -> Self {
-        Self(PlaidCode::parse(code).unwrap_or_else(|| PlaidCode("UNSHAPED".to_owned())))
+        Self {
+            code: PlaidCode::parse(code).unwrap_or_else(|| PlaidCode("UNSHAPED".to_owned())),
+            passing: false,
+        }
     }
 
     pub(crate) fn code(&self) -> &str {
-        self.0.as_str()
+        self.code.as_str()
+    }
+
+    /// Whether a leg that tries again lets this failure use up a try instead of ending.
+    pub(crate) fn is_passing(&self) -> bool {
+        self.passing
     }
 }
 
@@ -416,10 +550,11 @@ impl From<PlaidError> for Fail {
             PlaidError::Unreadable => Self::new("UNREADABLE"),
             PlaidError::LoginRequired => Self::new("ITEM_LOGIN_REQUIRED"),
             PlaidError::ConnectionGone => Self::new("ITEM_NOT_FOUND"),
-            PlaidError::Refused {
-                code: Some(code), ..
-            } => Self(code),
-            PlaidError::Refused { status, code: None } => Self::new(&format!("HTTP_{status}")),
+            PlaidError::Refused { status, code } => Self {
+                code: code.unwrap_or_else(|| Self::new(&format!("HTTP_{status}")).code),
+                // As the owner commands judge a refusal: a rate limit or a failure on Plaid's side says nothing lasting.
+                passing: status == 429 || status >= 500,
+            },
         }
     }
 }
@@ -442,6 +577,7 @@ impl From<RecordError> for Fail {
         Self::new(match error {
             RecordError::NotJson => "NOT_JSON",
             RecordError::Remains => "SCRUB_REFUSED",
+            RecordError::NotEmpty => "RECORD_DIR_NOT_EMPTY",
             RecordError::Io { .. } => "WRITE_FAILED",
         })
     }
@@ -455,6 +591,11 @@ pub(crate) enum Leg {
     FirstSync,
     PendingPosts,
     Repair,
+    SignInByHand,
+    RepairByHand,
+    UnreadableCount,
+    UnreadableCause,
+    UnreadableCauseCount,
     Remove,
     Record,
 }
@@ -467,6 +608,11 @@ impl Leg {
             Self::FirstSync => "first_sync",
             Self::PendingPosts => "pending_posts",
             Self::Repair => "repair",
+            Self::SignInByHand => "sign_in_by_hand",
+            Self::RepairByHand => "repair_by_hand",
+            Self::UnreadableCount => "unreadable_count",
+            Self::UnreadableCause => "unreadable_cause",
+            Self::UnreadableCauseCount => "unreadable_cause_count",
             Self::Remove => "remove",
             Self::Record => "record",
         }
@@ -478,6 +624,163 @@ pub(crate) fn line<T>(leg: Leg, result: &Result<T, Fail>) -> String {
     match result {
         Ok(_) => format!("LEG {} ok", leg.name()),
         Err(fail) => format!("LEG {} fail {}", leg.name(), fail.code()),
+    }
+}
+
+/// Why the client cannot read the transaction whose JSON text is `transaction`, checked step by step as `read_transaction` reads one, or none when it reads or is skipped as not in US dollars. The cause is a code built from fixed words and a field's name only, never from a value: `UNREADABLE_NOT_OBJECT`; `UNREADABLE_MISSING_<FIELD>` for a required field absent or null; `UNREADABLE_TYPE_<FIELD>` for a field of another JSON type; `UNREADABLE_AMOUNT_EXPONENT`; `UNREADABLE_AMOUNT_DECIMALS_<n>_ZERO_TAIL` when every digit after the second decimal is `0`, or `UNREADABLE_AMOUNT_DECIMALS_<n>_NONZERO_TAIL` when one is not, with `n` the digits after the point, 9 at most; `UNREADABLE_AMOUNT_OTHER`; `UNREADABLE_DATE_FORMAT`; or `UNREADABLE_AUTHORIZED_DATE_FORMAT`.
+pub(crate) fn unreadable_cause(transaction: &str) -> Option<String> {
+    match Node::read(transaction) {
+        Ok(Node::Object(fields)) => check_transaction(&fields).err(),
+        _ => Some("UNREADABLE_NOT_OBJECT".to_owned()),
+    }
+}
+
+/// The checks of `unreadable_cause`, in the client's order: each field's presence and JSON type, then the currency, the amount, the date, and the authorized date.
+fn check_transaction(fields: &BTreeMap<String, Node<'_>>) -> Result<(), String> {
+    required_text(fields, "transaction_id")?;
+    required_text(fields, "account_id")?;
+    // The client takes the amount as any JSON value here, so only its absence fails this early.
+    let Some(amount) = fields.get("amount") else {
+        return Err(missing("amount"));
+    };
+    let currency = optional_text(fields, "iso_currency_code")?;
+    let date = required_text(fields, "date")?;
+    let authorized_date = optional_text(fields, "authorized_date")?;
+    required_text(fields, "name")?;
+    match fields.get("pending") {
+        Some(Node::Other(raw)) if matches!(raw.get(), "true" | "false") => {}
+        Some(node) if !is_null(node) => return Err(wrong_type("pending")),
+        _ => return Err(missing("pending")),
+    }
+    optional_text(fields, "pending_transaction_id")?;
+    if currency != Some("USD") {
+        return Ok(());
+    }
+    check_amount(amount)?;
+    date.parse::<Date>()
+        .map_err(|_| "UNREADABLE_DATE_FORMAT".to_owned())?;
+    if let Some(authorized_date) = authorized_date {
+        authorized_date
+            .parse::<Date>()
+            .map_err(|_| "UNREADABLE_AUTHORIZED_DATE_FORMAT".to_owned())?;
+    }
+    Ok(())
+}
+
+/// Whether an amount is exact cents, as the client parses one from its JSON text.
+fn check_amount(amount: &Node<'_>) -> Result<(), String> {
+    if is_null(amount) {
+        return Err(missing("amount"));
+    }
+    let Node::Other(raw) = amount else {
+        return Err(wrong_type("amount"));
+    };
+    let text = raw.get();
+    if !text.starts_with(|first: char| first == '-' || first.is_ascii_digit()) {
+        return Err(wrong_type("amount"));
+    }
+    match text.parse::<Cents>() {
+        Ok(_) => Ok(()),
+        Err(_) if text.contains(['e', 'E']) => Err("UNREADABLE_AMOUNT_EXPONENT".to_owned()),
+        Err(ParseAmountError::TooManyDecimals) => {
+            let fraction = text.split_once('.').map_or("", |(_, fraction)| fraction);
+            let decimals = fraction.len().min(9);
+            let tail = if fraction.bytes().skip(2).all(|digit| digit == b'0') {
+                "ZERO"
+            } else {
+                "NONZERO"
+            };
+            Err(format!("UNREADABLE_AMOUNT_DECIMALS_{decimals}_{tail}_TAIL"))
+        }
+        Err(_) => Err("UNREADABLE_AMOUNT_OTHER".to_owned()),
+    }
+}
+
+/// The text of the field `name`, or none when it is absent or null.
+fn optional_text<'f>(
+    fields: &'f BTreeMap<String, Node<'_>>,
+    name: &str,
+) -> Result<Option<&'f str>, String> {
+    match fields.get(name) {
+        Some(Node::Text(text)) => Ok(Some(text)),
+        Some(node) if !is_null(node) => Err(wrong_type(name)),
+        _ => Ok(None),
+    }
+}
+
+/// The text of the field `name`, which must be present and not null.
+fn required_text<'f>(
+    fields: &'f BTreeMap<String, Node<'_>>,
+    name: &str,
+) -> Result<&'f str, String> {
+    optional_text(fields, name)?.ok_or_else(|| missing(name))
+}
+
+fn is_null(node: &Node<'_>) -> bool {
+    matches!(node, Node::Other(raw) if raw.get() == "null")
+}
+
+fn missing(name: &str) -> String {
+    format!("UNREADABLE_MISSING_{}", name.to_ascii_uppercase())
+}
+
+fn wrong_type(name: &str) -> String {
+    format!("UNREADABLE_TYPE_{}", name.to_ascii_uppercase())
+}
+
+/// The lines that tell why a sync skipped `count` unreadable transactions: `LEG unreadable_count fail N_<count>`, then for each cause in sorted order, 8 at most, `LEG unreadable_cause fail <CODE>` and `LEG unreadable_cause_count fail <CODE>_N_<count>`. With no cause held, the one cause is `UNREADABLE_UNKNOWN`. Each holds fixed words and counts only.
+pub(crate) fn unreadable_lines(count: usize, causes: &BTreeMap<String, usize>) -> Vec<String> {
+    let mut lines = vec![line(
+        Leg::UnreadableCount,
+        &Err::<(), _>(Fail::new(&count_code(count))),
+    )];
+    if causes.is_empty() {
+        lines.push(line(
+            Leg::UnreadableCause,
+            &Err::<(), _>(Fail::new("UNREADABLE_UNKNOWN")),
+        ));
+    }
+    for (cause, held) in causes.iter().take(8) {
+        lines.push(line(Leg::UnreadableCause, &Err::<(), _>(Fail::new(cause))));
+        let counted = format!("{cause}_{}", count_code(*held));
+        lines.push(line(
+            Leg::UnreadableCauseCount,
+            &Err::<(), _>(Fail::new(&counted)),
+        ));
+    }
+    lines
+}
+
+/// The code that carries a count: `N_<count>`, 9999 at most.
+pub(crate) fn count_code(count: usize) -> String {
+    format!("N_{}", count.min(9999))
+}
+
+/// The line that shows the owner a hosted page's address: `OPEN <address>`. It is printed on the standard error only, as the connect and repair commands print an address, and the Sandbox workflow never prints it.
+pub(crate) fn open_line(url: &Secret) -> String {
+    format!("OPEN {}", url.expose())
+}
+
+/// The record folder of the by-hand run. Refuses unless a person is at a terminal, so no workflow ever shows an address or waits on one, and unless `record` names a folder that holds nothing, since the run exists to record a finished session.
+pub(crate) fn by_hand_setup(terminal: bool, record: Option<PathBuf>) -> Result<PathBuf, Fail> {
+    if !terminal {
+        return Err(Fail::new("NO_TERMINAL"));
+    }
+    let dir = record.ok_or_else(|| Fail::new("NO_RECORD_DIR"))?;
+    empty(&dir)?;
+    Ok(dir)
+}
+
+/// Refuses a record folder that holds anything, so the answers of two runs are never mixed. A folder not made yet is empty.
+pub(crate) fn empty(dir: &Path) -> Result<(), RecordError> {
+    match fs::read_dir(dir).map(|mut entries| entries.next().is_some()) {
+        Ok(true) => Err(RecordError::NotEmpty),
+        Ok(false) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(RecordError::Io {
+            path: dir.to_path_buf(),
+            source,
+        }),
     }
 }
 

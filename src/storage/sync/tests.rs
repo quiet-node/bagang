@@ -1372,6 +1372,38 @@ fn the_longest_matching_rule_wins_and_on_a_tie_the_older_one() {
 }
 
 #[test]
+fn a_new_transaction_matches_a_rule_ignoring_case_sharp_s_repeated_spaces_and_hidden_characters() {
+    let setup = setup();
+    let coffee = add_spending_category(path(&setup), "Test coffee");
+    let travel = add_spending_category(path(&setup), "Test travel");
+    let older = add_rule(path(&setup), "cafebar", coffee);
+    let street = add_rule(path(&setup), "Stra\u{df}e", travel);
+    setup.apply(
+        update(
+            vec![
+                posted("t-1", 900, "2026-12-01", "HAUPTSTRA\u{1e9e}E 5"),
+                posted("t-2", 900, "2026-12-01", "STRA\u{200b}SSE   9"),
+                posted("t-3", 900, "2026-12-01", "stra  sse 4"),
+                posted("t-4", 900, "2026-12-01", "CAFEBAR STRASSE"),
+                posted("t-5", 900, "2026-12-01", "NOTHING HERE"),
+            ],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    let set_by: Vec<_> = transactions(path(&setup))
+        .iter()
+        .map(|t| t.category_set_by_rule)
+        .collect();
+    assert_eq!(
+        set_by,
+        [Some(street), Some(street), None, Some(older), None]
+    );
+}
+
+#[test]
 fn a_new_pending_transaction_takes_the_rule_and_its_posted_version_carries_it() {
     let setup = setup();
     let coffee = add_spending_category(path(&setup), "Test coffee");

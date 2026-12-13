@@ -8,9 +8,9 @@ The name comes from the three-span bag in the Vietnamese folk tale of the starfr
 
 ## Status
 
-Bagang is in early development. The engine is partly built and not usable yet. Early releases, below 1.0.0, are published as pre-releases to test installing and upgrading ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
+Bagang is in early development. The engine is partly built: it installs and runs, bank sync is being tested against Plaid's Sandbox, and it is not ready for a real bank yet. Early releases, below 1.0.0, are published as pre-releases to test installing and upgrading ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
 
-**Do not connect a real bank account or use real financial data with this code.**
+**Connect only Plaid's Sandbox for now.** Bank sync is built and tested against recorded answers, its test against Plaid's live Sandbox is not finished, and it has not yet passed the owner's trial against a real bank. A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet.
 
 The design is in the documents below, and progress is tracked in the repository's issues.
 
@@ -53,9 +53,104 @@ systemctl --user daemon-reload
 
 This leaves the data folder, which holds the database and its backups, in place ([ADR-0017](docs/decisions/0017-data-folder-backups-and-upgrades.md)).
 
+## From install to a connected bank
+
+Run every command below in a terminal, under your own account. Each step has one command, then what it does and what you should see.
+
+### 1. Install and check the server
+
+1. Install, as in [Install](#install) above. The server starts at login and starts again after a failure.
+2. Check it:
+
+   ```bash
+   bagang status
+   ```
+
+   It asks the running server for its version and prints it. If it says it cannot reach the engine, the server is not running.
+
+### 2. Try a bank in Plaid's Sandbox first
+
+The Sandbox is Plaid's practice bank, with made-up accounts. It uses none of your ten real connections, and one data folder holds one Plaid environment, so the Sandbox gets a folder and a server of its own beside the real one. Do these two steps first, then steps 3 to 8 below in the same terminal talk to the Sandbox server.
+
+1. Make the folder and name a port other than 12507, which the installed server uses:
+
+   ```bash
+   mkdir -p -m 700 ~/bagang-sandbox && echo '{"port": 12508}' > ~/bagang-sandbox/settings.json
+   ```
+
+   This makes a folder only your account can open, with a settings file in it. The engine refuses a data folder that another account can open. You should see no output.
+2. In one terminal window, start the Sandbox server and leave it running:
+
+   ```bash
+   BAGANG_DATA_DIR=~/bagang-sandbox bagang serve
+   ```
+
+   In a second window, run `export BAGANG_DATA_DIR=~/bagang-sandbox`, then the commands below. Check that it answers with `bagang status`.
+
+### 3. Store the Plaid keys
+
+```bash
+bagang bank keys
+```
+
+The engine asks for the environment (`sandbox` or `production`), then your Plaid `client_id` and `secret` from the Keys page of the Plaid dashboard. Type them only into this prompt: they are not shown as you type, and never paste them into a chat, a file, a settings file or an agent's configuration. The engine checks them with Plaid first and keeps any keys it already holds unless the new ones work. Use `sandbox` and your Sandbox keys here.
+
+### 4. Create an agent key
+
+```bash
+bagang key create my-agent --kind read-only
+```
+
+This prints the key once. The kinds are `read-only`, `sorter` and `full`: pick the smallest one the agent needs. Set the key as the variable `BAGANG_API_KEY` in that agent's own settings, never as a literal in a config file or in your shell profile. `bagang key list` shows your keys without their values, and `bagang key remove <id>` removes one.
+
+### 5. Connect a bank
+
+```bash
+bagang bank connect
+```
+
+It prints an address on Plaid's hosted page. Open it in a browser, on any device, and sign in to the bank. In the Sandbox, Plaid shows test bank logins. The command waits, and then asks whether each new account is one you closed before. If you close the terminal, run the command again to resume the sign-in; `bagang bank cancel <id>` cancels a waiting one. A connection cannot be undone.
+
+**A real bank on the Trial plan uses one of ten connections that are never given back, even if you remove it. Repair a connection instead of connecting again.** Until the warning in [Status](#status) is lifted, connect only the Sandbox.
+
+### 6. See accounts and sync status
+
+```bash
+bagang account list
+```
+
+This lists your accounts, closed ones included. It needs no key. The engine then polls the bank about every 4 hours while it runs. To see each account's connection state and the last backup, run `bagang sync-status`. That command needs a key: for a one-off check, set `BAGANG_API_KEY` to a `read-only` key in that terminal window only. An account marked `needs_repair` needs step 8.
+
+### 7. Backups
+
+The engine makes a backup every day and keeps the last 14. Make one now with:
+
+```bash
+bagang backup
+```
+
+Backups go in a `backups` folder inside the data folder. A backup holds your full transaction history and your bank tokens, so keep copies only in encrypted storage. To put backups on another disk, put `backups_folder` in `settings.json` in the data folder, creating the file if it is not there, then restart the server:
+
+```json
+{"backups_folder": "/Volumes/Backup/bagang"}
+```
+
+The data folder is `~/Library/Application Support/bagang` on macOS and `~/.local/share/bagang` on Linux. If the other disk is not connected, the daily backup fails, and `bagang sync-status` shows the failure. Keep the `port` line in the file if you set one. To restart the installed server, run `launchctl kickstart -k gui/$(id -u)/com.github.quiet-node.bagang` on macOS or `systemctl --user restart bagang.service` on Linux. Restore a backup with `bagang restore <file>`: it backs up the current database first and asks before it loses a bank connection made after the backup.
+
+### 8. Repair or remove a connection
+
+- When the bank asks you to sign in again, `bagang sync-status` shows `needs_repair`. Run `bagang bank repair <connection>` with the connection's identifier from `bagang sync-status`. It prints an address to open in a browser. The stored connection is kept and no new one is used.
+- To stop a connection, run `bagang bank remove <connection>`. Polling stops and its accounts close, and their transactions stay counted. A removal cannot be undone, and a real connection's Trial slot is not given back.
+
+### Sleep, restart and logs
+
+- The server starts when you log in. On Linux it stops at your last logout unless lingering is on (see [Install](#install)).
+- The engine never keeps the machine awake and never wakes it. About once a minute it checks the clock, so a bank poll or a backup that fell due while the machine slept runs once after it wakes. A job that fails is tried again after 15 minutes.
+- The log files are in the `logs` folder inside the data folder, one file a day, the last 14 kept. The service's own output also goes to `~/Library/Logs/bagang.log` on macOS and to `journalctl --user -u bagang.service` on Linux.
+
 ## For agents
 
-The Agent Skill that teaches an agent to use the `bagang` command-line tool is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. Key limits hold only against an agent that cannot run programs under your account. An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under your account. The command-line tool is for you and for agents you supervise. Bagang cannot stop an agent from sending out data it was allowed to read, so an agent that reads bank text should also have no way to send messages or reach the web: that is a second setup rule beside the first, and the risk that remains if you ignore it ([ADR-0008](docs/decisions/0008-untrusted-bank-text.md)). The Skill tells an agent never to send transaction data anywhere and never to open a link found in bank text. No agent is listed as supported yet.
+Create each agent's key as in step 4 above. The Agent Skill that teaches an agent to use the `bagang` command-line tool is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. Key limits hold only against an agent that cannot run programs under your account. An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under your account. The command-line tool is for you and for agents you supervise. Bagang cannot stop an agent from sending out data it was allowed to read, so an agent that reads bank text should also have no way to send messages or reach the web: that is a second setup rule beside the first, and the risk that remains if you ignore it ([ADR-0008](docs/decisions/0008-untrusted-bank-text.md)). The Skill tells an agent never to send transaction data anywhere and never to open a link found in bank text. No agent is listed as supported yet.
 
 ## Documents
 

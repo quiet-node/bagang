@@ -18,7 +18,22 @@ impl BankText {
 
     /// Whether this text contains the merchant text of `rule`, ignoring case, repeated spaces, and control and invisible characters (ADR-0004 decision 1).
     pub(crate) fn matches(&self, rule: &RuleText) -> bool {
-        matching_form(&self.0).contains(&rule.folded)
+        self.matching().matches(rule)
+    }
+
+    /// This text in its matching form, built once to test it against many rules.
+    pub(crate) fn matching(&self) -> MatchingText {
+        MatchingText(matching_form(&self.0))
+    }
+}
+
+/// Bank text in the form in which it is matched (ADR-0004 decision 1). Testing it against each rule folds the text no further. Like [`BankText`], it has no `Display`.
+pub(crate) struct MatchingText(String);
+
+impl MatchingText {
+    /// Whether this text contains the merchant text of `rule`, both in their matching form.
+    pub(crate) fn matches(&self, rule: &RuleText) -> bool {
+        self.0.contains(&rule.folded)
     }
 }
 
