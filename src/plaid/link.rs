@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde::de::IgnoredAny;
 
 /// The days of transaction history every connect session asks for (ADR-0013 decision 5).
-const HISTORY_DAYS: u32 = 730;
+pub(super) const HISTORY_DAYS: u32 = 730;
 
 /// The name Plaid's page shows the owner.
 const CLIENT_NAME: &str = "Bagang";
