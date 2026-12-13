@@ -2,7 +2,7 @@
 //!
 //! Both tests are ignored by default. `sandbox_round_trip`, which the Sandbox workflow runs and so may the owner, covers what runs with no person present: connecting, a first sync, a pending transaction that posts, and a repair after the Sandbox resets the login. Finishing a session on Plaid's hosted page needs a person, so its connect takes the public token from the Sandbox, and its repair ends once the session is made. `sandbox_by_hand`, which only the owner runs, finishes one sign-in and one repair on the hosted page: it shows each page's address on the standard error as `OPEN <address>`, as the connect and repair commands do, and the server's own watch of sign-ins finishes each session once the owner signs in.
 //!
-//! Each run reads the keys only through the key file of the data folder that `BAGANG_DATA_DIR` names, and refuses keys of any environment but the Sandbox. Its database lives in a temporary folder, so it writes nothing to the data folder. It prints one line per leg, `LEG <name> ok` or `LEG <name> fail <CODE>`, and nothing else of meaning, so no failure prints a token, a key, an identifier, or bank text. A first sync that skips unreadable transactions also prints how many, and the cause of the first, found again in Plaid's answers and named by fixed words only. Plaid's answers are kept in memory for that, and written, scrubbed, into the folder `BAGANG_SANDBOX_RECORD_DIR` names, which must hold nothing: by the round trip only when it names one, and by the by-hand run always, which refuses to start without one or away from a terminal. Whatever failed, the Sandbox connection a run made is removed at its end.
+//! Each run reads the keys only through the key file of the data folder that `BAGANG_DATA_DIR` names, and refuses keys of any environment but the Sandbox. Its database lives in a temporary folder, so it writes nothing to the data folder. It prints one line per leg, `LEG <name> ok` or `LEG <name> fail <CODE>`, and nothing else of meaning, so no line prints a token, a key, an identifier, an amount, or bank text. The engine refuses an amount with more than two decimal places (ADR-0023 decision 24), so a first sync that refuses only amounts with a digit other than `0` past their cents passes and also prints how many, as `LEG refused_sub_cent ok N_<count>`. One that skips a transaction for any other cause fails, and prints how many it skipped and each cause with its count, found again in Plaid's answers and named by fixed words only. Plaid's answers are kept in memory for that, and written, scrubbed, into the folder `BAGANG_SANDBOX_RECORD_DIR` names, which must hold nothing: by the round trip only when it names one, and by the by-hand run always, which refuses to start without one or away from a terminal. Whatever failed, the Sandbox connection a run made is removed at its end.
 
 use super::{SignIns, Watch, store};
 use crate::key_file::PlaidKeys;
@@ -11,19 +11,21 @@ use crate::ops::{
     accounts_and_sync_status, connect_bank, repair_connection, settle,
 };
 use crate::plaid::sandbox::{
-    Fail, Leg, Recorder, by_hand_setup, empty, line, open_line, sandbox_keys, unreadable_lines,
+    Fail, Held, Leg, Recorder, accounted, by_hand_setup, empty, first_sync_lines, line, open_line,
+    sandbox_keys, sub_cent_refusals, unreadable_lines,
 };
 use crate::plaid::{
     Bank, ConnectionState, Environment, History, PlaidClient, SessionResult, Skipped,
 };
 use crate::secret::Secret;
-use crate::storage::testing::{add_spending_category, classify, repair_times, transactions};
+use crate::storage::testing::{add_spending_category, classify, links, repair_times, transactions};
 use crate::storage::{
     self, Applied, ConnectionId, DATABASE_FILE, Database, HeldConnection, KeyId, KeyKind, Opened,
     PolledConnection, SignIn, SignInId, SignInState, TransactionId,
 };
 use crate::sync::{Outcome, sync};
 use jiff::{SignedDuration, Timestamp};
+use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -89,9 +91,10 @@ async fn sandbox_round_trip() {
         Ok(connection) => live.first_sync(*connection).await,
         Err(_) => skipped(),
     };
-    passed &= report(Leg::FirstSync, &synced);
+    print(first_sync_lines(&synced));
+    passed &= synced.is_ok();
     let posted = match (&connected, &synced) {
-        (Ok(connection), Ok(())) => live.pending_posts(*connection).await,
+        (Ok(connection), Ok(_)) => live.pending_posts(*connection).await,
         _ => skipped(),
     };
     passed &= report(Leg::PendingPosts, &posted);
@@ -130,12 +133,20 @@ async fn sandbox_by_hand() {
     assert!(passed, "a leg of the by-hand Sandbox run failed");
 }
 
-/// Prints the line of `leg` straight to the standard output, which the test harness does not capture, on a line of its own after the harness's `test ... ` text, and returns whether the leg passed.
+/// Prints the line of `leg` and returns whether the leg passed.
 fn report<T>(leg: Leg, result: &Result<T, Fail>) -> bool {
+    print([line(leg, result)]);
+    result.is_ok()
+}
+
+/// Prints `lines` straight to the standard output, which the test harness does not capture, each on a line of its own after the harness's `test ... ` text.
+fn print(lines: impl IntoIterator<Item = String>) {
     let mut out = std::io::stdout().lock();
     // A line that cannot be printed changes nothing: the leg's own result still decides the run.
-    let _ = writeln!(out, "\n{}", line(leg, result)).and_then(|()| out.flush());
-    result.is_ok()
+    for line in lines {
+        let _ = writeln!(out, "\n{line}");
+    }
+    let _ = out.flush();
 }
 
 /// Shows the owner a hosted page's address: `OPEN <address>`, straight to the standard error, the channel the connect and repair commands print an address on, which the test harness does not capture.
@@ -145,8 +156,23 @@ fn open_on_stderr(url: &Secret) {
     let _ = writeln!(err, "\n{}", open_line(url)).and_then(|()| err.flush());
 }
 
-fn skipped() -> Result<(), Fail> {
+fn skipped<T>() -> Result<T, Fail> {
     Err(Fail::new("SKIPPED"))
+}
+
+/// The transactions `synced` skipped as unreadable, when each is refused for a sub-cent amount. Otherwise prints how many it skipped and each cause the pages show with its count, 8 causes at most in sorted order, and returns why it failed. Each line is a failed leg's, so the Sandbox workflow prints it, and holds fixed words and counts only.
+fn vetted(synced: &Synced) -> Result<usize, Fail> {
+    let count = synced.skipped.unreadable;
+    sub_cent_refusals(count, &synced.held.causes)
+        .inspect_err(|_| print(unreadable_lines(count, &synced.held.causes)))
+}
+
+/// One sync's report, and what Plaid's pages for it held.
+struct Synced {
+    applied: Applied,
+    skipped: Skipped,
+    history: History,
+    held: Held,
 }
 
 /// One run's engine: a new database in a temporary folder, the Sandbox client, the answers it receives, and the server's watch of sign-ins.
@@ -265,26 +291,26 @@ impl Live {
             .ok_or_else(|| Fail::new("CONNECT_NOT_FINISHED"))
     }
 
-    /// First sync: the poll's own sync, tried until Plaid reports the whole history loaded, for 3 minutes at most. Every transaction must be read and belong to a stored account, and some must be stored. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
-    async fn first_sync(&self, connection: ConnectionId) -> Result<(), Fail> {
-        let mut stored = 0;
+    /// First sync: the poll's own sync, tried until Plaid reports the whole history loaded, for 3 minutes at most. Each transaction it skips as unreadable must be refused for an amount with a digit other than `0` past its second decimal place, as ADR-0023 decision 24 requires, every transaction it reads must belong to a stored account, and some must be stored. The transactions the connection then links must be exactly those Plaid's pages held that read and are in US dollars, so none refused is stored and none that reads is lost. Returns how many it refused. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
+    async fn first_sync(&self, connection: ConnectionId) -> Result<usize, Fail> {
+        let (mut stored, mut refused) = (0, 0);
+        let mut read = BTreeSet::new();
         let mut ended = Fail::new("HISTORY_NOT_COMPLETE");
         for _ in 0..FIRST_SYNC_TRIES {
             match self.sync_once(connection).await {
-                Ok((applied, skipped, history)) => {
-                    if skipped.unreadable > 0 {
-                        return Err(self.unreadable(skipped.unreadable));
-                    }
-                    if applied.unknown_account > 0 {
+                Ok(synced) => {
+                    refused += vetted(&synced)?;
+                    if synced.applied.unknown_account > 0 {
                         return Err(Fail::new("UNKNOWN_ACCOUNTS"));
                     }
-                    stored += applied.added;
-                    if history == History::Complete {
-                        return if stored > 0 {
-                            Ok(())
-                        } else {
-                            Err(Fail::new("NO_TRANSACTIONS"))
-                        };
+                    stored += synced.applied.added;
+                    read.extend(synced.held.read);
+                    if synced.history == History::Complete {
+                        if stored == 0 {
+                            return Err(Fail::new("NO_TRANSACTIONS"));
+                        }
+                        accounted(&read, &self.linked(connection))?;
+                        return Ok(refused);
                     }
                     ended = Fail::new("HISTORY_NOT_COMPLETE");
                 }
@@ -296,37 +322,38 @@ impl Live {
         Err(ended)
     }
 
-    /// Why a sync skipped `count` unreadable transactions: prints how many, capped at 9999, and each cause the answers kept show with its count, 8 causes at most in sorted order, and returns the first cause as the leg's failure. Each line is a failed leg's, so the Sandbox workflow prints it, and holds fixed words and counts only.
-    fn unreadable(&self, count: usize) -> Fail {
-        let causes = self.recorder.unreadable_causes();
-        let mut out = std::io::stdout().lock();
-        for line in unreadable_lines(count, &causes) {
-            // A line that cannot be printed changes nothing: the leg's own result still decides the run.
-            let _ = writeln!(out, "\n{line}");
-        }
-        let _ = out.flush();
-        Fail::new(
-            causes
-                .keys()
-                .next()
-                .map_or("UNREADABLE_UNKNOWN", String::as_str),
-        )
+    /// The identifier of each transaction `connection` links, whether or not its source removed it. A link is never deleted.
+    fn linked(&self, connection: ConnectionId) -> BTreeSet<String> {
+        links(&self.path)
+            .into_iter()
+            .filter(|link| link.connection == connection)
+            .map(|link| link.identifier)
+            .collect()
     }
 
-    /// A pending transaction that posts: every pending transaction gets a category, then a refresh and a sync run 35 seconds apart, at most 8 times, until a posted transaction replaces one of them, and each that did carries its category. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
+    /// Gives `category` to each pending transaction stored that is not in `followed` and that no posted transaction replaced yet, and adds it to `followed`.
+    fn follow(&self, followed: &mut Vec<TransactionId>, category: i64) {
+        let stored = transactions(&self.path);
+        let replaced: Vec<TransactionId> = stored
+            .iter()
+            .filter_map(|transaction| transaction.replaced_pending)
+            .collect();
+        for transaction in stored {
+            if transaction.state == "pending"
+                && !followed.contains(&transaction.id)
+                && !replaced.contains(&transaction.id)
+            {
+                classify(&self.path, transaction.id, category);
+                followed.push(transaction.id);
+            }
+        }
+    }
+
+    /// A pending transaction that posts: every pending transaction stored gets a category, then a refresh and a sync run 35 seconds apart, at most 8 times, until a posted transaction replaces one of them, and each that did carries its category. A refresh makes new pending transactions, so each one a later sync stores is followed too. Plaid can send a pending transaction with an amount the engine refuses, which is never stored and so never followed: with none followed after the last try, the leg fails as `NO_READABLE_PENDING` when Plaid sent a pending transaction the engine refused, and as `NO_PENDING` when it sent none. Each transaction a sync skips as unreadable must be refused for a sub-cent amount, as in the first sync. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
     async fn pending_posts(&self, connection: ConnectionId) -> Result<(), Fail> {
         let category = add_spending_category(&self.path, "Sandbox");
-        let pending: Vec<TransactionId> = transactions(&self.path)
-            .into_iter()
-            .filter(|transaction| transaction.state == "pending")
-            .map(|transaction| transaction.id)
-            .collect();
-        if pending.is_empty() {
-            return Err(Fail::new("NO_PENDING"));
-        }
-        for id in &pending {
-            classify(&self.path, *id, category);
-        }
+        let mut pending = Vec::new();
+        self.follow(&mut pending, category);
         let token = self.polled(connection).await?.access_token;
         let mut ended = Fail::new("NOTHING_POSTED");
         for _ in 0..POST_TRIES {
@@ -342,11 +369,14 @@ impl Live {
             // The wait follows every refresh, even one refused as passing, so the next stays inside Plaid's limit.
             tokio::time::sleep(self.pace.post).await;
             let tried = match refreshed {
-                Ok(()) => self.sync_once(connection).await.map(drop),
+                Ok(()) => self.sync_once(connection).await,
                 Err(fail) => Err(fail),
             };
             match tried {
-                Ok(()) => ended = Fail::new("NOTHING_POSTED"),
+                Ok(synced) => {
+                    vetted(&synced)?;
+                    ended = Fail::new("NOTHING_POSTED");
+                }
                 Err(fail) if fail.is_passing() => {
                     ended = fail;
                     continue;
@@ -369,6 +399,15 @@ impl Live {
                     Err(Fail::new("CATEGORY_NOT_CARRIED"))
                 };
             }
+            self.follow(&mut pending, category);
+        }
+        if pending.is_empty() {
+            let code = if self.recorder.held_since(0).pending_refused > 0 {
+                "NO_READABLE_PENDING"
+            } else {
+                "NO_PENDING"
+            };
+            return Err(Fail::new(code));
         }
         Err(ended)
     }
@@ -513,11 +552,8 @@ impl Live {
         passed
     }
 
-    /// Syncs `connection` once, as the poll does. A failed sync's reason is words, so its failure is Plaid's refusal of the sync's own call when the answers kept hold one; otherwise, as after a transport failure or a page that cannot be read, the update is fetched once more to name the failure, and one that is fetched then was not saved.
-    async fn sync_once(
-        &self,
-        connection: ConnectionId,
-    ) -> Result<(Applied, Skipped, History), Fail> {
+    /// Syncs `connection` once, as the poll does, and reads what this sync's own pages held. A failed sync's reason is words, so its failure is Plaid's refusal of the sync's own call when the answers kept hold one; otherwise, as after a transport failure or a page that cannot be read, the update is fetched once more to name the failure, and one that is fetched then was not saved.
+    async fn sync_once(&self, connection: ConnectionId) -> Result<Synced, Fail> {
         let polled = self.polled(connection).await?;
         let (token, cursor) = (polled.access_token.clone(), polled.cursor.clone());
         let since = self.recorder.kept();
@@ -529,7 +565,12 @@ impl Live {
                 applied,
                 skipped,
                 history,
-            } => Ok((applied, skipped, history)),
+            } => Ok(Synced {
+                applied,
+                skipped,
+                history,
+                held: self.recorder.held_since(since),
+            }),
             Outcome::Failed { .. } => Err(
                 match self.recorder.refused_since(since, "/transactions/sync") {
                     Some(refused) => refused,

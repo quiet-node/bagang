@@ -1,8 +1,9 @@
-//! Offline tests of the live runs' own steps against a stand-in for Plaid: the by-hand sign-in and repair through the server's watch, waiting for a sign-in to end, the removal at a run's end, and the legs that try again. No test here calls the network or reads a real key.
+//! Offline tests of the live runs' own steps against a stand-in for Plaid: the by-hand sign-in and repair through the server's watch, waiting for a sign-in to end, the removal at a run's end, the legs that try again, and how the first sync and a pending transaction that posts judge the transactions the engine refuses. No test here calls the network or reads a real key.
 
-use super::{FIRST_SYNC_TRIES, Live, Pace};
+use super::{FIRST_SYNC_TRIES, Live, POST_TRIES, Pace};
 use crate::key_file::PlaidKeys;
 use crate::plaid::Environment;
+use crate::plaid::sandbox::Fail;
 use crate::plaid::tests::{ACCESS_TOKEN, CLIENT_ID, Fake, Reply, SECRET, fixture, serve};
 use crate::secret::Secret;
 use crate::storage::testing::{add_account, add_connection, add_transaction, repair_times};
@@ -43,6 +44,30 @@ fn rate_limited() -> Reply {
 
 fn invalid() -> Reply {
     Reply::status(400, r#"{"error_code": "INVALID_FIELD"}"#)
+}
+
+/// A transaction of the account `acc-1` in US dollars, as Plaid sends one, with `amount` as its JSON text.
+fn transaction(id: &str, amount: &str, pending: bool) -> String {
+    format!(
+        r#"{{"transaction_id": "{id}", "account_id": "acc-1", "amount": {amount}, "iso_currency_code": "USD", "date": "2026-12-01", "name": "Coffee", "pending": {pending}}}"#
+    )
+}
+
+/// A `/transactions/sync` page that ends an update with the whole history loaded: it adds `added` and removes the transactions `removed` names.
+fn page(added: &[String], removed: &[&str]) -> Reply {
+    let removed: Vec<String> = removed
+        .iter()
+        .map(|id| format!(r#"{{"transaction_id": "{id}"}}"#))
+        .collect();
+    Reply::ok(format!(
+        r#"{{"added": [{}], "modified": [], "removed": [{}], "next_cursor": "cursor-1", "has_more": false, "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE", "request_id": "request-1"}}"#,
+        added.join(", "),
+        removed.join(", ")
+    ))
+}
+
+fn refreshed() -> Reply {
+    Reply::ok(r#"{"request_id": "request-refresh"}"#)
 }
 
 /// A connect sign-in stored as Plaid made it, with no watch.
@@ -217,18 +242,70 @@ async fn a_first_sync_goes_on_after_a_passing_refusal_and_passes() {
     assert_eq!(fake.requests().len(), 2);
 }
 
-#[tokio::test]
-async fn a_first_sync_that_skips_an_unreadable_transaction_fails_with_its_cause() {
-    let unreadable = r#"{"transaction_id": "tx-1", "account_id": "acc-1", "amount": 12.345, "iso_currency_code": "USD", "date": "2026-12-01", "name": "Coffee", "pending": false}"#;
-    let page = format!(
-        r#"{{"added": [{unreadable}], "modified": [], "removed": [], "next_cursor": "cursor-1", "has_more": false, "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE", "request_id": "request-1"}}"#
-    );
-    let fake = serve(vec![Reply::ok(page)]).await;
+/// The first sync of `replies`, with the account `acc-1` stored, and how many requests it made.
+async fn first_sync(replies: Vec<Reply>) -> (Result<usize, Fail>, usize) {
+    let fake = serve(replies).await;
     let live = live(&fake);
     let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
-    let fail = live.first_sync(connection).await.unwrap_err();
-    assert_eq!(fail.code(), "UNREADABLE_AMOUNT_DECIMALS_3_NONZERO_TAIL");
-    assert_eq!(fake.requests().len(), 1);
+    add_account(&live.path, connection, "acc-1");
+    let synced = live.first_sync(connection).await;
+    (synced, fake.requests().len())
+}
+
+#[tokio::test]
+async fn a_first_sync_that_refuses_only_sub_cent_amounts_passes_and_counts_them() {
+    let euros = transaction("tx-4", "1.5", false).replace("USD", "EUR");
+    let (synced, requests) = first_sync(vec![page(
+        &[
+            transaction("tx-1", "12.34", false),
+            transaction("tx-2", "12.3456", false),
+            transaction("tx-3", "-0.0001", true),
+            euros,
+        ],
+        &[],
+    )])
+    .await;
+    assert_eq!(synced.unwrap(), 2);
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn a_first_sync_that_skips_a_transaction_for_any_cause_but_a_sub_cent_amount_fails_with_that_cause()
+ {
+    let nameless = transaction("tx-3", "1.00", false).replace(r#""name": "Coffee", "#, "");
+    let (synced, requests) = first_sync(vec![page(
+        &[
+            transaction("tx-1", "12.34", false),
+            transaction("tx-2", "12.345", false),
+            nameless,
+        ],
+        &[],
+    )])
+    .await;
+    assert_eq!(synced.unwrap_err().code(), "UNREADABLE_MISSING_NAME");
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn a_first_sync_that_refuses_an_amount_whose_extra_decimals_are_all_zero_fails() {
+    let (synced, _) = first_sync(vec![page(
+        &[
+            transaction("tx-1", "12.34", false),
+            transaction("tx-2", "12.340", false),
+        ],
+        &[],
+    )])
+    .await;
+    assert_eq!(
+        synced.unwrap_err().code(),
+        "UNREADABLE_AMOUNT_DECIMALS_3_ZERO_TAIL"
+    );
+}
+
+#[tokio::test]
+async fn a_first_sync_that_stores_nothing_fails_even_when_each_refusal_is_sub_cent() {
+    let (synced, _) = first_sync(vec![page(&[transaction("tx-1", "12.345", false)], &[])]).await;
+    assert_eq!(synced.unwrap_err().code(), "NO_TRANSACTIONS");
 }
 
 #[tokio::test]
@@ -291,4 +368,68 @@ async fn a_lasting_refusal_of_a_refresh_ends_the_leg_with_no_wait() {
         .unwrap();
     assert_eq!(ended.unwrap_err().code(), "INVALID_FIELD");
     assert_eq!(fake.requests().len(), 1);
+}
+
+/// A pending post of `replies` on a connection with the account `acc-1` and no transaction stored, and how many requests it made.
+async fn pending_posts(replies: Vec<Reply>) -> (Result<(), Fail>, usize) {
+    let fake = serve(replies).await;
+    let live = live(&fake);
+    let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
+    add_account(&live.path, connection, "acc-1");
+    let posted = live.pending_posts(connection).await;
+    (posted, fake.requests().len())
+}
+
+#[tokio::test]
+async fn a_pending_post_follows_a_pending_transaction_a_later_sync_stores() {
+    let posted = transaction("tx-q", "4.50", false).replace(
+        r#""pending": false"#,
+        r#""pending": false, "pending_transaction_id": "tx-p""#,
+    );
+    let (result, requests) = pending_posts(vec![
+        refreshed(),
+        page(&[transaction("tx-p", "4.50", true)], &[]),
+        refreshed(),
+        page(&[posted], &["tx-p"]),
+    ])
+    .await;
+    result.unwrap();
+    assert_eq!(requests, 4);
+}
+
+#[tokio::test]
+async fn a_pending_post_with_every_pending_transaction_refused_fails_as_no_readable_pending() {
+    let replies = (0..POST_TRIES)
+        .flat_map(|n| {
+            [
+                refreshed(),
+                page(&[transaction(&format!("tx-p{n}"), "3.211", true)], &[]),
+            ]
+        })
+        .collect();
+    let (result, requests) = pending_posts(replies).await;
+    assert_eq!(result.unwrap_err().code(), "NO_READABLE_PENDING");
+    assert_eq!(requests, 16);
+}
+
+#[tokio::test]
+async fn a_pending_post_with_no_pending_transaction_at_all_fails_as_no_pending() {
+    let replies = (0..POST_TRIES)
+        .flat_map(|_| [refreshed(), page(&[], &[])])
+        .collect();
+    let (result, requests) = pending_posts(replies).await;
+    assert_eq!(result.unwrap_err().code(), "NO_PENDING");
+    assert_eq!(requests, 16);
+}
+
+#[tokio::test]
+async fn a_pending_post_fails_at_a_refusal_for_any_cause_but_a_sub_cent_amount() {
+    let nameless = transaction("tx-3", "1.00", false).replace(r#""name": "Coffee", "#, "");
+    let (result, requests) = pending_posts(vec![
+        refreshed(),
+        page(&[transaction("tx-p", "4.50", true), nameless], &[]),
+    ])
+    .await;
+    assert_eq!(result.unwrap_err().code(), "UNREADABLE_MISSING_NAME");
+    assert_eq!(requests, 2);
 }
