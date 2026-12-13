@@ -6452,7 +6452,7 @@ fn owner_repairs(
     Ok(false)
 }
 
-/// The transactions of `marks` that a live source links at `key` and whose purchase #184 leaves counted nowhere: the provider's link left the transaction the mark kept for a counted transaction of another amount or day, so the mark leads to no counted copy, and the owner's undo of the mark is refused with [`crate::storage::CountedTwice::Kept`], naming the marked transaction and that counted transaction. A file's row marked onto a provider copy the provider corrects onto a second file's copy, or a provider copy marked onto its other copy the provider corrects onto a file's copy, ends so. Whether that undo is accepted is the owner's call in #184 (ADR-0006, open items), so the count of these rows' purchases is not checked until #184 decides it; every other purchase still is. Each undo is tried as a preview, so nothing changes.
+/// The transactions of `marks` that a live source links at `key` and whose purchase is left counted nowhere while #184 waits on the owner's decision: the provider's link left the transaction the mark kept for a counted transaction of another amount or day, by a correction (ADR-0006 decision 6) or by the link move of a removal (decision 11), so the mark leads to no counted copy, and the owner's undo of the mark is refused with [`crate::storage::CountedTwice::Kept`], naming the marked transaction and that counted transaction. A file's row marked onto a provider copy the provider corrects onto a second file's copy, a provider copy marked onto its other copy the provider corrects onto a file's copy, and a file's row marked onto a provider copy whose link moves to the provider's other copy when the provider removes that one, end so. Whether that undo is accepted is the owner's call in #184 (ADR-0006, open items), so the count of these rows' purchases is not checked until #184 decides it; every other purchase still is. Each undo is tried as a preview, so nothing changes.
 fn left_out_by_184(
     setup: &Setup,
     conn: &rusqlite::Connection,
@@ -6500,7 +6500,7 @@ fn left_out_by_184(
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
-    /// Syncs, removals by the provider, transactions the provider sends again or under a new identifier, imports, exclusions, classifications, corrections, their undo, a rule, and the owner's duplicate marks and their undo, in every order (ADR-0026 decision 1), as [`every_order`] checks them. It does not yet check the count of a marked row's purchase that a provider's correction of the kept transaction onto another amount or day leaves counted nowhere while the undo of the mark is refused, as [`left_out_by_184`] names them: #184 tracks those states.
+    /// Syncs, removals by the provider, transactions the provider sends again or under a new identifier, imports, exclusions, classifications, corrections, their undo, a rule, and the owner's duplicate marks and their undo, in every order (ADR-0026 decision 1), as [`every_order`] checks them. It does not yet check the count of a marked row's purchase that the provider's link leaving the kept transaction for a copy of another amount or day, by a correction or a removal, leaves counted nowhere while the undo of the mark is refused, as [`left_out_by_184`] names them: they wait on the owner's decision in #184.
     #[test]
     fn syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once(
         steps in prop::collection::vec(step(), 1..12),
@@ -7255,7 +7255,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             let held = counted.get(&key).copied().unwrap_or_default();
             // A purchase a live source reports and the count leaves out stands only while the owner's undo of a mark is accepted and counts it (ADR-0006 decision 9): a refusal there leaves it with no step back.
             let repaired = held < most && owner_repairs(&setup, &marks, &reports, key)?;
-            // The one exception waits on #184: a marked row's purchase left counted nowhere by a correction of the kept transaction onto another amount or day, and only that purchase.
+            // The one exception waits on #184: a marked row's purchase left counted nowhere when the provider's link left the kept transaction for a copy of another amount or day, and only that purchase.
             let waits_on_184 = held < most && !repaired && {
                 let left_out = left_out_by_184(&setup, &conn, &marks, key)?;
                 !left_out.is_empty()
@@ -7462,6 +7462,47 @@ fn every_order_lets_the_owner_undo_a_chain_of_marks_newest_first_when_the_provid
         Step::Modify(0, (0, 1), Some(0)),
         Step::UndoMark(1),
         Step::UndoMark(0),
+    ])
+    .unwrap();
+}
+
+/// #184, state 3, through the exception of [`left_out_by_184`]: the provider's copy at 1.00, a file's row at 1.01 the owner marks as a duplicate of it, and a second file's row at 1.00 on another day, onto which the provider then corrects its copy. The provider's link leaves its copy for the second file's, so the first file's purchase at 1.01 is counted nowhere and the owner's undo of the mark is refused; every other purchase is counted as its sources report it.
+#[test]
+fn every_order_waits_on_184_for_a_file_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_copy()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Import(vec![(0, 2)]),
+        Step::Mark(0, 0),
+        Step::Modify(0, (0, 2), None),
+    ])
+    .unwrap();
+}
+
+/// The case of #184 with no file row marked, through the exception of [`left_out_by_184`]: the provider's two copies at 1.00, the first marked by the owner as a duplicate of the second, a file's row at 1.01, and the provider's correction of the second copy to 1.01. The provider's link leaves the second copy for the file's, so the provider's first purchase at 1.00 is counted nowhere while the provider still reports it, and the owner's undo of the mark is refused.
+#[test]
+fn every_order_waits_on_184_for_a_provider_copy_marked_onto_its_other_copy_the_provider_corrects_onto_a_file_s_copy()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false)]),
+        Step::Mark(0, 1),
+        Step::Import(vec![(1, 1)]),
+        Step::Modify(1, (1, 1), None),
+    ])
+    .unwrap();
+}
+
+/// The same end reached by a removal, through the exception of [`left_out_by_184`]: the provider's two copies at 1.00, a file's row at 1.00 that joins the first, and a second file's row at 1.01 the owner marks as a duplicate of the provider's second copy. The provider removes its first copy, so its link leaves the second copy for the first (ADR-0006 decision 11), the second file's purchase at 1.01 is counted nowhere, and the owner's undo of the mark is refused.
+#[test]
+fn every_order_waits_on_184_for_a_file_row_marked_onto_a_provider_copy_whose_link_a_removal_moves()
+{
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Mark(1, 1),
+        Step::Remove(0),
     ])
     .unwrap();
 }
