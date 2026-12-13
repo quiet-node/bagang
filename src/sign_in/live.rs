@@ -401,7 +401,7 @@ impl Live {
             }
             self.follow(&mut pending, category);
         }
-        if pending.is_empty() {
+        if pending.is_empty() && ended.code() == "NOTHING_POSTED" {
             let code = if self.recorder.held_since(0).pending_refused > 0 {
                 "NO_READABLE_PENDING"
             } else {

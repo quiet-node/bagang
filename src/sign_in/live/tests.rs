@@ -55,12 +55,17 @@ fn transaction(id: &str, amount: &str, pending: bool) -> String {
 
 /// A `/transactions/sync` page that ends an update with the whole history loaded: it adds `added` and removes the transactions `removed` names.
 fn page(added: &[String], removed: &[&str]) -> Reply {
+    update(added, removed, "HISTORICAL_UPDATE_COMPLETE")
+}
+
+/// A `/transactions/sync` page that ends an update with `status` as its history's status: it adds `added` and removes the transactions `removed` names.
+fn update(added: &[String], removed: &[&str], status: &str) -> Reply {
     let removed: Vec<String> = removed
         .iter()
         .map(|id| format!(r#"{{"transaction_id": "{id}"}}"#))
         .collect();
     Reply::ok(format!(
-        r#"{{"added": [{}], "modified": [], "removed": [{}], "next_cursor": "cursor-1", "has_more": false, "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE", "request_id": "request-1"}}"#,
+        r#"{{"added": [{}], "modified": [], "removed": [{}], "next_cursor": "cursor-1", "has_more": false, "transactions_update_status": "{status}", "request_id": "request-1"}}"#,
         added.join(", "),
         removed.join(", ")
     ))
@@ -267,6 +272,29 @@ async fn a_first_sync_that_refuses_only_sub_cent_amounts_passes_and_counts_them(
     .await;
     assert_eq!(synced.unwrap(), 2);
     assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn a_first_sync_over_several_tries_counts_every_refusal_and_keeps_a_removed_transaction_as_stored()
+ {
+    let posted = transaction("tx-q", "4.50", false).replace(
+        r#""pending": false"#,
+        r#""pending": false, "pending_transaction_id": "tx-p""#,
+    );
+    let (synced, requests) = first_sync(vec![
+        update(
+            &[
+                transaction("tx-p", "4.50", true),
+                transaction("tx-1", "7.125", false),
+            ],
+            &[],
+            "INITIAL_UPDATE_COMPLETE",
+        ),
+        page(&[posted, transaction("tx-2", "-0.333", true)], &["tx-p"]),
+    ])
+    .await;
+    assert_eq!(synced.unwrap(), 2);
+    assert_eq!(requests, 2);
 }
 
 #[tokio::test]
