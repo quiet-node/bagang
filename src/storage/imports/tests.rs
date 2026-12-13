@@ -7433,3 +7433,16 @@ fn every_order_counts_a_provider_copy_marked_onto_its_other_copy_the_provider_co
     ])
     .unwrap();
 }
+
+/// Found by reading the exception the passing branch needs: the provider's two copies at 100, a file's row at 100 that joins the first, and a second file's row at 101 the owner marks as a duplicate of the provider's second copy. The provider removes its first copy, so its link leaves the second copy for the first (ADR-0006 decision 11), the mark leads to no counted copy, the second file's purchase at 101 is counted nowhere, and the owner's undo of the mark is refused.
+#[test]
+fn every_order_counts_a_file_row_marked_onto_a_provider_copy_whose_link_a_removal_moves() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Mark(1, 1),
+        Step::Remove(0),
+    ])
+    .unwrap();
+}
