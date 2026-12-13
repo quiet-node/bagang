@@ -155,22 +155,30 @@ impl Recorder {
         (!status.is_success()).then(|| Fail::from(PlaidError::from_response(status, &answer.body)))
     }
 
-    /// The cause of the first transaction that cannot be read in the `/transactions/sync` pages kept, in the order they came, added before modified within a page, as `unreadable_cause` names it, or `UNREADABLE_UNKNOWN` when each one reads.
-    pub(crate) fn why_unreadable(&self) -> String {
+    /// How many transactions of the `/transactions/sync` pages kept cannot be read, by cause as `unreadable_cause` names it, sorted by cause. Empty when each one reads.
+    pub(crate) fn unreadable_causes(&self) -> BTreeMap<String, usize> {
         let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
-        answers
+        let mut causes = BTreeMap::new();
+        for answer in answers
             .iter()
             .filter(|answer| answer.path == "/transactions/sync" && answer.status == 200)
-            .find_map(|answer| {
-                let text = std::str::from_utf8(&answer.body).ok()?;
-                let lists: Lists<'_> = serde_json::from_str(text).ok()?;
-                lists
-                    .added
-                    .iter()
-                    .chain(&lists.modified)
-                    .find_map(|transaction| unreadable_cause(transaction.get()))
-            })
-            .unwrap_or_else(|| "UNREADABLE_UNKNOWN".to_owned())
+        {
+            let Some(lists) = std::str::from_utf8(&answer.body)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Lists<'_>>(text).ok())
+            else {
+                continue;
+            };
+            for cause in lists
+                .added
+                .iter()
+                .chain(&lists.modified)
+                .filter_map(|transaction| unreadable_cause(transaction.get()))
+            {
+                *causes.entry(cause).or_insert(0) += 1;
+            }
+        }
+        causes
     }
 
     /// Writes every answer kept, scrubbed, one file each in `dir`, named for its order, its path, and its status, and returns how many. Nothing is written unless every answer scrubs clean and `dir` holds nothing, and a file already there is never replaced.
@@ -587,6 +595,7 @@ pub(crate) enum Leg {
     RepairByHand,
     UnreadableCount,
     UnreadableCause,
+    UnreadableCauseCount,
     Remove,
     Record,
 }
@@ -603,6 +612,7 @@ impl Leg {
             Self::RepairByHand => "repair_by_hand",
             Self::UnreadableCount => "unreadable_count",
             Self::UnreadableCause => "unreadable_cause",
+            Self::UnreadableCauseCount => "unreadable_cause_count",
             Self::Remove => "remove",
             Self::Record => "record",
         }
@@ -617,7 +627,7 @@ pub(crate) fn line<T>(leg: Leg, result: &Result<T, Fail>) -> String {
     }
 }
 
-/// Why the client cannot read the transaction whose JSON text is `transaction`, checked step by step as `read_transaction` reads one, or none when it reads or is skipped as not in US dollars. The cause is a code built from fixed words and a field's name only, never from a value: `UNREADABLE_NOT_OBJECT`; `UNREADABLE_MISSING_<FIELD>` for a required field absent or null; `UNREADABLE_TYPE_<FIELD>` for a field of another JSON type; `UNREADABLE_AMOUNT_EXPONENT`; `UNREADABLE_AMOUNT_DECIMALS_<n>`, with `n` the digits after the point, 9 at most; `UNREADABLE_AMOUNT_OTHER`; `UNREADABLE_DATE_FORMAT`; or `UNREADABLE_AUTHORIZED_DATE_FORMAT`.
+/// Why the client cannot read the transaction whose JSON text is `transaction`, checked step by step as `read_transaction` reads one, or none when it reads or is skipped as not in US dollars. The cause is a code built from fixed words and a field's name only, never from a value: `UNREADABLE_NOT_OBJECT`; `UNREADABLE_MISSING_<FIELD>` for a required field absent or null; `UNREADABLE_TYPE_<FIELD>` for a field of another JSON type; `UNREADABLE_AMOUNT_EXPONENT`; `UNREADABLE_AMOUNT_DECIMALS_<n>_ZERO_TAIL` when every digit after the second decimal is `0`, or `UNREADABLE_AMOUNT_DECIMALS_<n>_NONZERO_TAIL` when one is not, with `n` the digits after the point, 9 at most; `UNREADABLE_AMOUNT_OTHER`; `UNREADABLE_DATE_FORMAT`; or `UNREADABLE_AUTHORIZED_DATE_FORMAT`.
 pub(crate) fn unreadable_cause(transaction: &str) -> Option<String> {
     match Node::read(transaction) {
         Ok(Node::Object(fields)) => check_transaction(&fields).err(),
@@ -673,11 +683,14 @@ fn check_amount(amount: &Node<'_>) -> Result<(), String> {
         Ok(_) => Ok(()),
         Err(_) if text.contains(['e', 'E']) => Err("UNREADABLE_AMOUNT_EXPONENT".to_owned()),
         Err(ParseAmountError::TooManyDecimals) => {
-            let decimals = text
-                .split_once('.')
-                .map_or(0, |(_, fraction)| fraction.len())
-                .min(9);
-            Err(format!("UNREADABLE_AMOUNT_DECIMALS_{decimals}"))
+            let fraction = text.split_once('.').map_or("", |(_, fraction)| fraction);
+            let decimals = fraction.len().min(9);
+            let tail = if fraction.bytes().skip(2).all(|digit| digit == b'0') {
+                "ZERO"
+            } else {
+                "NONZERO"
+            };
+            Err(format!("UNREADABLE_AMOUNT_DECIMALS_{decimals}_{tail}_TAIL"))
         }
         Err(_) => Err("UNREADABLE_AMOUNT_OTHER".to_owned()),
     }
@@ -713,6 +726,29 @@ fn missing(name: &str) -> String {
 
 fn wrong_type(name: &str) -> String {
     format!("UNREADABLE_TYPE_{}", name.to_ascii_uppercase())
+}
+
+/// The lines that tell why a sync skipped `count` unreadable transactions: `LEG unreadable_count fail N_<count>`, then for each cause in sorted order, 8 at most, `LEG unreadable_cause fail <CODE>` and `LEG unreadable_cause_count fail <CODE>_N_<count>`. With no cause held, the one cause is `UNREADABLE_UNKNOWN`. Each holds fixed words and counts only.
+pub(crate) fn unreadable_lines(count: usize, causes: &BTreeMap<String, usize>) -> Vec<String> {
+    let mut lines = vec![line(
+        Leg::UnreadableCount,
+        &Err::<(), _>(Fail::new(&count_code(count))),
+    )];
+    if causes.is_empty() {
+        lines.push(line(
+            Leg::UnreadableCause,
+            &Err::<(), _>(Fail::new("UNREADABLE_UNKNOWN")),
+        ));
+    }
+    for (cause, held) in causes.iter().take(8) {
+        lines.push(line(Leg::UnreadableCause, &Err::<(), _>(Fail::new(cause))));
+        let counted = format!("{cause}_{}", count_code(*held));
+        lines.push(line(
+            Leg::UnreadableCauseCount,
+            &Err::<(), _>(Fail::new(&counted)),
+        ));
+    }
+    lines
 }
 
 /// The code that carries a count: `N_<count>`, 9999 at most.
