@@ -262,4 +262,6 @@ fn failed(error: &dyn std::error::Error, state: Watch) -> Watch {
 }
 
 #[cfg(test)]
+mod live;
+#[cfg(test)]
 mod tests;
