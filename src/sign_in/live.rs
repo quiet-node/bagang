@@ -1,51 +1,82 @@
-//! The live Sandbox round trip (ADR-0013 decision 4): the engine's own Plaid client, sign-in steps, and sync against Plaid's Sandbox, over connecting, a first sync, a pending transaction that posts, and a repair after the Sandbox resets the login.
+//! The live Sandbox runs (ADR-0013 decision 4): the engine's own Plaid client, sign-in steps, and sync against Plaid's Sandbox.
 //!
-//! The test is ignored by default; the Sandbox workflow runs it, and so may the owner. It reads the keys only through the key file of the data folder that `BAGANG_DATA_DIR` names, and refuses keys of any environment but the Sandbox. Its database lives in a temporary folder, so it writes nothing to the data folder. It prints one line per leg, `LEG <name> ok` or `LEG <name> fail <CODE>`, and nothing else of meaning, so no failure prints a token, a key, an identifier, or bank text. Finishing a session on Plaid's hosted page needs a person, so the connect takes its public token from the Sandbox, and the repair ends once its session is made. Only when `BAGANG_SANDBOX_RECORD_DIR` names a folder are Plaid's answers written there, scrubbed.
+//! Both tests are ignored by default. `sandbox_round_trip`, which the Sandbox workflow runs and so may the owner, covers what runs with no person present: connecting, a first sync, a pending transaction that posts, and a repair after the Sandbox resets the login. Finishing a session on Plaid's hosted page needs a person, so its connect takes the public token from the Sandbox, and its repair ends once the session is made. `sandbox_by_hand`, which only the owner runs, finishes one sign-in and one repair on the hosted page: it shows each page's address on the standard error as `OPEN <address>`, as the connect and repair commands do, and the server's own watch of sign-ins finishes each session once the owner signs in.
+//!
+//! Each run reads the keys only through the key file of the data folder that `BAGANG_DATA_DIR` names, and refuses keys of any environment but the Sandbox. Its database lives in a temporary folder, so it writes nothing to the data folder. It prints one line per leg, `LEG <name> ok` or `LEG <name> fail <CODE>`, and nothing else of meaning, so no failure prints a token, a key, an identifier, or bank text. A first sync that skips unreadable transactions also prints how many, and the cause of the first, found again in Plaid's answers and named by fixed words only. Plaid's answers are kept in memory for that, and written, scrubbed, into the folder `BAGANG_SANDBOX_RECORD_DIR` names, which must hold nothing: by the round trip only when it names one, and by the by-hand run always, which refuses to start without one or away from a terminal. Whatever failed, the Sandbox connection a run made is removed at its end.
 
 use super::{SignIns, Watch, store};
 use crate::key_file::PlaidKeys;
 use crate::ops::{
-    Caller, ConnectBankRequest, RepairConnectionRequest, connect_bank, repair_connection, settle,
+    Agent, Caller, ConnectBankRequest, RepairConnectionRequest, SyncStatusRequest,
+    accounts_and_sync_status, connect_bank, repair_connection, settle,
 };
-use crate::plaid::sandbox::{Fail, Leg, Recorder, line, sandbox_keys};
+use crate::plaid::sandbox::{
+    Fail, Leg, Recorder, by_hand_setup, count_code, empty, line, open_line, sandbox_keys,
+};
 use crate::plaid::{
     Bank, ConnectionState, Environment, History, PlaidClient, SessionResult, Skipped,
 };
 use crate::secret::Secret;
 use crate::storage::testing::{add_spending_category, classify, repair_times, transactions};
 use crate::storage::{
-    self, Applied, ConnectionId, DATABASE_FILE, Database, HeldConnection, Opened, PolledConnection,
-    SignIn, SignInId, SignInState, TransactionId,
+    self, Applied, ConnectionId, DATABASE_FILE, Database, HeldConnection, KeyId, KeyKind, Opened,
+    PolledConnection, SignIn, SignInId, SignInState, TransactionId,
 };
 use crate::sync::{Outcome, sync};
-use jiff::Timestamp;
-use std::io::Write;
-use std::path::PathBuf;
+use jiff::{SignedDuration, Timestamp};
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 /// The folder the owner names to keep the scrubbed answers of a local run.
 const RECORD_DIR: &str = "BAGANG_SANDBOX_RECORD_DIR";
 
-/// How long the server's own watch of a sign-in waits between its checks: longer than the round trip, so the test takes each step itself.
-const WATCH_EVERY: Duration = Duration::from_secs(3600);
+/// How long the server's watch and the legs that try again wait between their steps.
+#[derive(Clone, Copy)]
+struct Pace {
+    /// Between the watch's checks of a sign-in, and between the test's reads of where the sign-in stands.
+    watch: Duration,
+    /// Between the tries of a first sync.
+    first_sync: Duration,
+    /// Between a refresh and the sync after it, inside Plaid's limit of 2 refreshes a minute for one connection.
+    post: Duration,
+}
 
-/// The first sync is tried this many times, this far apart: 3 minutes at most.
+/// The round trip's pace. The watch waits longer than the whole run, so the test takes each step itself.
+const ROUND_TRIP: Pace = Pace {
+    watch: Duration::from_secs(3600),
+    first_sync: Duration::from_secs(10),
+    post: Duration::from_secs(35),
+};
+
+/// The by-hand run's pace. The watch finishes each session soon after the owner signs in.
+const BY_HAND: Pace = Pace {
+    watch: Duration::from_secs(10),
+    ..ROUND_TRIP
+};
+
+/// The first sync is tried this many times: 3 minutes at most at the round trip's pace.
 const FIRST_SYNC_TRIES: u32 = 18;
-const FIRST_SYNC_WAIT: Duration = Duration::from_secs(10);
 
-/// A refresh and a sync are tried this many times, this far apart, inside Plaid's limit of 2 refreshes a minute for one connection.
+/// A refresh and a sync are tried this many times.
 const POST_TRIES: u32 = 8;
-const POST_WAIT: Duration = Duration::from_secs(35);
+
+/// How long after a sign-in's address expired the watch may take to end it, before the test stops waiting.
+const ENDED_WITHIN: SignedDuration = SignedDuration::from_mins(1);
 
 #[tokio::test]
 #[ignore = "calls the live Plaid Sandbox; run by the Sandbox workflow"]
 async fn sandbox_round_trip() {
     let record = std::env::var_os(RECORD_DIR).map(PathBuf::from);
-    let recorder = record.as_ref().map(|_| Arc::new(Recorder::default()));
     let data_dir = std::env::var_os("BAGANG_DATA_DIR").map(PathBuf::from);
-    let started = sandbox_keys(data_dir.as_deref())
-        .and_then(|keys| Ok((Live::start(&keys, recorder.clone())?, keys)));
+    let started = record
+        .as_deref()
+        .map(empty)
+        .transpose()
+        .map_err(Fail::from)
+        .and_then(|_| sandbox_keys(data_dir.as_deref()))
+        .and_then(|keys| Ok((Live::start(&keys, ROUND_TRIP)?, keys)));
     report(Leg::Setup, &started);
     let Ok((mut live, keys)) = started else {
         panic!("the Sandbox round trip could not start");
@@ -69,19 +100,34 @@ async fn sandbox_round_trip() {
         Err(_) => skipped(),
     };
     passed &= report(Leg::Repair, &repaired);
-
-    live.sign_ins.stop().await;
-    if let Some(token) = &live.access_token {
-        passed &= report(
-            Leg::Remove,
-            &live.client.remove(token).await.map_err(Fail::from),
-        );
-    }
-    if let (Some(dir), Some(recorder)) = (record, recorder) {
-        let written = recorder.write(&dir, &[&keys.client_id, &keys.secret]);
-        passed &= report(Leg::Record, &written.map_err(Fail::from));
-    }
+    passed &= live.end(record.as_deref(), &keys).await;
     assert!(passed, "a leg of the Sandbox round trip failed");
+}
+
+#[tokio::test]
+#[ignore = "needs a person on Plaid's hosted page; the owner runs it"]
+async fn sandbox_by_hand() {
+    let record = std::env::var_os(RECORD_DIR).map(PathBuf::from);
+    let data_dir = std::env::var_os("BAGANG_DATA_DIR").map(PathBuf::from);
+    let started = by_hand_setup(std::io::stdin().is_terminal(), record).and_then(|record| {
+        let keys = sandbox_keys(data_dir.as_deref())?;
+        Ok((Live::start(&keys, BY_HAND)?, keys, record))
+    });
+    report(Leg::Setup, &started);
+    let Ok((mut live, keys, record)) = started else {
+        panic!("the by-hand Sandbox run could not start");
+    };
+
+    let mut passed = true;
+    let connected = live.connect_by_hand().await;
+    passed &= report(Leg::SignInByHand, &connected);
+    let repaired = match &connected {
+        Ok(connection) => live.repair_by_hand(*connection).await,
+        Err(_) => skipped(),
+    };
+    passed &= report(Leg::RepairByHand, &repaired);
+    passed &= live.end(Some(&record), &keys).await;
+    assert!(passed, "a leg of the by-hand Sandbox run failed");
 }
 
 /// Prints the line of `leg` straight to the standard output, which the test harness does not capture, on a line of its own after the harness's `test ... ` text, and returns whether the leg passed.
@@ -92,49 +138,71 @@ fn report<T>(leg: Leg, result: &Result<T, Fail>) -> bool {
     result.is_ok()
 }
 
+/// Shows the owner a hosted page's address: `OPEN <address>`, straight to the standard error, the channel the connect and repair commands print an address on, which the test harness does not capture.
+fn open_on_stderr(url: &Secret) {
+    let mut err = std::io::stderr().lock();
+    // A line that cannot be printed leaves the session unfinished, so its leg fails.
+    let _ = writeln!(err, "\n{}", open_line(url)).and_then(|()| err.flush());
+}
+
 fn skipped() -> Result<(), Fail> {
     Err(Fail::new("SKIPPED"))
 }
 
-/// One round trip's engine: a new database in a temporary folder, the Sandbox client, and the server's watch of sign-ins.
+/// One run's engine: a new database in a temporary folder, the Sandbox client, the answers it receives, and the server's watch of sign-ins.
 struct Live {
     _dir: tempfile::TempDir,
     path: PathBuf,
     database: Arc<Database>,
     bank: Arc<Bank>,
     client: Arc<PlaidClient>,
+    /// Every answer the client receives, in memory, written to disk only into a record folder the run names.
+    recorder: Arc<Recorder>,
     sign_ins: SignIns,
-    /// The Sandbox connection's access token once exchanged, so the connection is removed at the end whatever failed.
+    pace: Pace,
+    /// Shows the owner a hosted page's address.
+    open: fn(&Secret),
+    /// The Sandbox connection's access token once the round trip exchanged it, so the connection is removed at the end whatever failed.
     access_token: Option<Secret>,
+    /// The by-hand connect's sign-in, so the connection the server's watch makes from it is removed at the end whatever failed.
+    connecting: Option<SignInId>,
 }
 
 impl Live {
-    fn start(keys: &PlaidKeys, recorder: Option<Arc<Recorder>>) -> Result<Self, Fail> {
-        let mut client = PlaidClient::new(
+    fn start(keys: &PlaidKeys, pace: Pace) -> Result<Self, Fail> {
+        let client = PlaidClient::new(
             Environment::Sandbox,
             keys.client_id.clone(),
             keys.secret.clone(),
         )?;
-        if let Some(recorder) = recorder {
-            client = client.recording(recorder);
-        }
+        Self::with(client, pace, open_on_stderr)
+    }
+
+    /// A run's engine around `client`, which keeps every answer it receives, at `pace`, showing each hosted page's address with `open`.
+    fn with(client: PlaidClient, pace: Pace, open: fn(&Secret)) -> Result<Self, Fail> {
         let dir = tempfile::tempdir().map_err(|_| Fail::new("NO_TEMPORARY_FOLDER"))?;
         let path = dir.path().join(DATABASE_FILE);
         let Ok(Opened::Ready(database)) = storage::open(&path) else {
             return Err(Fail::new("DATABASE_NOT_OPENED"));
         };
         let database = Arc::new(database);
+        let recorder = Arc::new(Recorder::default());
+        let client = client.recording(Arc::clone(&recorder));
         let bank = Arc::new(Bank::new(Some(client)));
         let client = bank.client().ok_or_else(|| Fail::new("NO_CLIENT"))?;
-        let sign_ins = SignIns::new(Arc::clone(&database), Arc::clone(&bank), WATCH_EVERY);
+        let sign_ins = SignIns::new(Arc::clone(&database), Arc::clone(&bank), pace.watch);
         Ok(Self {
             _dir: dir,
             path,
             database,
             bank,
             client,
+            recorder,
             sign_ins,
+            pace,
+            open,
             access_token: None,
+            connecting: None,
         })
     }
 
@@ -178,31 +246,68 @@ impl Live {
         }
     }
 
-    /// First sync: the poll's own sync, tried until Plaid reports the whole history loaded, for 3 minutes at most. Every transaction must be read and belong to a stored account, and some must be stored.
-    async fn first_sync(&self, connection: ConnectionId) -> Result<(), Fail> {
-        let mut stored = 0;
-        for _ in 0..FIRST_SYNC_TRIES {
-            let (applied, skipped, history) = self.sync_once(connection).await?;
-            if skipped.unreadable > 0 {
-                return Err(Fail::new("TRANSACTIONS_UNREADABLE"));
-            }
-            if applied.unknown_account > 0 {
-                return Err(Fail::new("UNKNOWN_ACCOUNTS"));
-            }
-            stored += applied.added;
-            if history == History::Complete {
-                return if stored > 0 {
-                    Ok(())
-                } else {
-                    Err(Fail::new("NO_TRANSACTIONS"))
-                };
-            }
-            tokio::time::sleep(FIRST_SYNC_WAIT).await;
-        }
-        Err(Fail::new("HISTORY_NOT_COMPLETE"))
+    /// Sign-in by hand: the real `connect_bank` makes a hosted sign-in session and shows the owner its address. Once the owner signs in on Plaid's page, the server's own watch exchanges the public token, stores the connection, and settles it.
+    async fn connect_by_hand(&mut self) -> Result<ConnectionId, Fail> {
+        let started = connect_bank(
+            &self.database,
+            Caller::Owner,
+            ConnectBankRequest {},
+            &self.bank,
+            &self.sign_ins,
+            Timestamp::now(),
+        )
+        .await?;
+        self.connecting = Some(started.id);
+        (self.open)(&started.url);
+        let session = self.until_ended(started.id).await?;
+        session
+            .connection
+            .ok_or_else(|| Fail::new("CONNECT_NOT_FINISHED"))
     }
 
-    /// A pending transaction that posts: every pending transaction gets a category, then a refresh and a sync run 35 seconds apart, at most 8 times, until a posted transaction replaces one of them, and each that did carries its category.
+    /// First sync: the poll's own sync, tried until Plaid reports the whole history loaded, for 3 minutes at most. Every transaction must be read and belong to a stored account, and some must be stored. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
+    async fn first_sync(&self, connection: ConnectionId) -> Result<(), Fail> {
+        let mut stored = 0;
+        let mut ended = Fail::new("HISTORY_NOT_COMPLETE");
+        for _ in 0..FIRST_SYNC_TRIES {
+            match self.sync_once(connection).await {
+                Ok((applied, skipped, history)) => {
+                    if skipped.unreadable > 0 {
+                        return Err(self.unreadable(skipped.unreadable));
+                    }
+                    if applied.unknown_account > 0 {
+                        return Err(Fail::new("UNKNOWN_ACCOUNTS"));
+                    }
+                    stored += applied.added;
+                    if history == History::Complete {
+                        return if stored > 0 {
+                            Ok(())
+                        } else {
+                            Err(Fail::new("NO_TRANSACTIONS"))
+                        };
+                    }
+                    ended = Fail::new("HISTORY_NOT_COMPLETE");
+                }
+                Err(fail) if fail.is_passing() => ended = fail,
+                Err(fail) => return Err(fail),
+            }
+            tokio::time::sleep(self.pace.first_sync).await;
+        }
+        Err(ended)
+    }
+
+    /// Why a sync skipped `count` unreadable transactions: prints how many, capped at 9999, and the cause of the first one the answers kept show, and returns that cause as the leg's failure. Each line is a failed leg's, so the Sandbox workflow prints it, and holds fixed words and a count only.
+    fn unreadable(&self, count: usize) -> Fail {
+        let cause = self.recorder.why_unreadable();
+        report(
+            Leg::UnreadableCount,
+            &Err::<(), _>(Fail::new(&count_code(count))),
+        );
+        report(Leg::UnreadableCause, &Err::<(), _>(Fail::new(&cause)));
+        Fail::new(&cause)
+    }
+
+    /// A pending transaction that posts: every pending transaction gets a category, then a refresh and a sync run 35 seconds apart, at most 8 times, until a posted transaction replaces one of them, and each that did carries its category. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
     async fn pending_posts(&self, connection: ConnectionId) -> Result<(), Fail> {
         let category = add_spending_category(&self.path, "Sandbox");
         let pending: Vec<TransactionId> = transactions(&self.path)
@@ -217,10 +322,31 @@ impl Live {
             classify(&self.path, *id, category);
         }
         let token = self.polled(connection).await?.access_token;
+        let mut ended = Fail::new("NOTHING_POSTED");
         for _ in 0..POST_TRIES {
-            self.client.refresh_transactions(&token).await?;
-            tokio::time::sleep(POST_WAIT).await;
-            self.sync_once(connection).await?;
+            let refreshed = match self
+                .client
+                .refresh_transactions(&token)
+                .await
+                .map_err(Fail::from)
+            {
+                Err(fail) if !fail.is_passing() => return Err(fail),
+                refreshed => refreshed,
+            };
+            // The wait follows every refresh, even one refused as passing, so the next stays inside Plaid's limit.
+            tokio::time::sleep(self.pace.post).await;
+            let tried = match refreshed {
+                Ok(()) => self.sync_once(connection).await.map(drop),
+                Err(fail) => Err(fail),
+            };
+            match tried {
+                Ok(()) => ended = Fail::new("NOTHING_POSTED"),
+                Err(fail) if fail.is_passing() => {
+                    ended = fail;
+                    continue;
+                }
+                Err(fail) => return Err(fail),
+            }
             let carried: Vec<Option<i64>> = transactions(&self.path)
                 .into_iter()
                 .filter(|posted| {
@@ -238,11 +364,40 @@ impl Live {
                 };
             }
         }
-        Err(Fail::new("NOTHING_POSTED"))
+        Err(ended)
     }
 
-    /// Repair: the Sandbox resets the login, the poll's sync is refused and records that the connection needs repair, Plaid reports the connection's state as needing repair, and the real `repair_connection` makes a hosted session from the stored token.
+    /// Repair: the repair is forced, and the real `repair_connection` makes a hosted session from the stored token.
     async fn repair(&self, connection: ConnectionId) -> Result<(), Fail> {
+        self.force_repair(connection).await?;
+        if self.start_repair(connection).await?.state == SignInState::Waiting {
+            Ok(())
+        } else {
+            Err(Fail::new("REPAIR_NOT_WAITING"))
+        }
+    }
+
+    /// Repair by hand: the repair is forced, and the real `repair_connection` makes a hosted session from the stored token and shows the owner its address. Once the owner signs in again, the server's own watch finishes the repair. The connection then keeps its token, syncs, reads as healthy at Plaid, and records when it was repaired.
+    async fn repair_by_hand(&self, connection: ConnectionId) -> Result<(), Fail> {
+        let token = self.force_repair(connection).await?;
+        let started = self.start_repair(connection).await?;
+        (self.open)(&started.url);
+        self.until_ended(started.id).await?;
+        if self.polled(connection).await?.access_token.expose() != token.expose() {
+            return Err(Fail::new("TOKEN_CHANGED"));
+        }
+        self.sync_once(connection).await?;
+        if self.client.connection_state(&token).await? != ConnectionState::Healthy {
+            return Err(Fail::new("STATE_NOT_HEALTHY"));
+        }
+        if repair_times(&self.path, connection).1.is_none() {
+            return Err(Fail::new("REPAIR_NOT_FINISHED"));
+        }
+        Ok(())
+    }
+
+    /// Forces a repair: the Sandbox resets the login, the poll's sync is refused and records that the connection needs repair, Plaid reports the connection's state as needing repair, and so does the status an agent reads. Returns the connection's token.
+    async fn force_repair(&self, connection: ConnectionId) -> Result<Secret, Fail> {
         let token = self.polled(connection).await?.access_token;
         self.client.sandbox_reset_login(&token).await?;
         match self.sync_once(connection).await {
@@ -256,6 +411,33 @@ impl Live {
         if self.client.connection_state(&token).await? != ConnectionState::NeedsRepair {
             return Err(Fail::new("STATE_NOT_NEEDS_REPAIR"));
         }
+        if !self.status_needs_repair(connection).await? {
+            return Err(Fail::new("STATUS_NOT_NEEDS_REPAIR"));
+        }
+        Ok(token)
+    }
+
+    /// Whether `accounts_and_sync_status`, read with a read-only agent key, reports that `connection` needs repair on every account it supplies, and supplies at least one.
+    async fn status_needs_repair(&self, connection: ConnectionId) -> Result<bool, Fail> {
+        let reader = Caller::Agent(Agent {
+            id: KeyId(1),
+            name: "sandbox".to_owned(),
+            kind: KeyKind::ReadOnly,
+        });
+        let status =
+            accounts_and_sync_status(&self.database, reader, SyncStatusRequest::default()).await?;
+        let needs: Vec<bool> = status
+            .accounts
+            .iter()
+            .filter_map(|account| account.connection.as_ref())
+            .filter(|status| status.id == connection)
+            .map(|status| status.needs_repair)
+            .collect();
+        Ok(!needs.is_empty() && needs.iter().all(|needs| *needs))
+    }
+
+    /// The real `repair_connection` of `connection`, which makes a hosted session from the stored token and has the server watch it. Returns the repair's sign-in as stored.
+    async fn start_repair(&self, connection: ConnectionId) -> Result<SignIn, Fail> {
         let started = repair_connection(
             &self.database,
             Caller::Owner,
@@ -265,20 +447,74 @@ impl Live {
             Timestamp::now(),
         )
         .await?;
-        if started.state == SignInState::Waiting {
-            Ok(())
-        } else {
-            Err(Fail::new("REPAIR_NOT_WAITING"))
+        self.sign_in(started.id).await
+    }
+
+    /// Waits until the server's watch ends the sign-in `id`, and returns it once finished. Fails when it expired or was cancelled, or when the watch has not ended it a minute after its address expired.
+    async fn until_ended(&self, id: SignInId) -> Result<SignIn, Fail> {
+        loop {
+            let session = self.sign_in(id).await?;
+            match session.state {
+                SignInState::Finished => return Ok(session),
+                SignInState::Expired => return Err(Fail::new("SESSION_EXPIRED")),
+                SignInState::Cancelled => return Err(Fail::new("SESSION_CANCELLED")),
+                SignInState::Waiting | SignInState::Answering => {}
+            }
+            if Timestamp::now() >= session.expires_at + ENDED_WITHIN {
+                return Err(Fail::new("SESSION_NOT_ENDED"));
+            }
+            tokio::time::sleep(self.pace.watch).await;
         }
     }
 
-    /// Syncs `connection` once, as the poll does. A failed sync's reason is words, so the update is fetched once more to name Plaid's code.
+    /// The access token of the run's Sandbox connection, or none when it made none: the token the round trip exchanged, or the one the server's watch got for the by-hand sign-in, stored with its connection or held while the sign-in waits for answers. Read once the watch is stopped, so no step of it still runs. Fails when the sign-in or its token cannot be read.
+    async fn token(&self) -> Result<Option<Secret>, Fail> {
+        if let Some(token) = &self.access_token {
+            return Ok(Some(token.clone()));
+        }
+        let Some(id) = self.connecting else {
+            return Ok(None);
+        };
+        match self.sign_in(id).await?.connection {
+            Some(connection) => Ok(Some(self.polled(connection).await?.access_token)),
+            None => match self
+                .database
+                .read(move |reader| reader.held_connection(id))
+                .await
+            {
+                Ok(Ok(held)) => Ok(held.map(|held| held.access_token)),
+                _ => Err(Fail::new("HELD_CONNECTION_NOT_READ")),
+            },
+        }
+    }
+
+    /// Ends a run whatever failed: stops the server's watch, removes the Sandbox connection, and writes the scrubbed recording to `record` when it names a folder. Returns whether each step passed.
+    async fn end(&self, record: Option<&Path>, keys: &PlaidKeys) -> bool {
+        self.sign_ins.stop().await;
+        let mut passed = true;
+        let removed = match self.token().await {
+            Ok(None) => None,
+            Ok(Some(token)) => Some(self.client.remove(&token).await.map_err(Fail::from)),
+            Err(fail) => Some(Err(fail)),
+        };
+        if let Some(removed) = removed {
+            passed &= report(Leg::Remove, &removed);
+        }
+        if let Some(dir) = record {
+            let written = self.recorder.write(dir, &[&keys.client_id, &keys.secret]);
+            passed &= report(Leg::Record, &written.map_err(Fail::from));
+        }
+        passed
+    }
+
+    /// Syncs `connection` once, as the poll does. A failed sync's reason is words, so its failure is Plaid's refusal of the sync's own call when the answers kept hold one; otherwise, as after a transport failure or a page that cannot be read, the update is fetched once more to name the failure, and one that is fetched then was not saved.
     async fn sync_once(
         &self,
         connection: ConnectionId,
     ) -> Result<(Applied, Skipped, History), Fail> {
         let polled = self.polled(connection).await?;
         let (token, cursor) = (polled.access_token.clone(), polled.cursor.clone());
+        let since = self.recorder.kept();
         match sync(&self.database, &self.client, polled, Timestamp::now())
             .await
             .outcome
@@ -288,10 +524,15 @@ impl Live {
                 skipped,
                 history,
             } => Ok((applied, skipped, history)),
-            Outcome::Failed { .. } => Err(match self.client.fetch_changes(&token, &cursor).await {
-                Err(error) => Fail::from(error),
-                Ok(_) => Fail::new("SYNC_NOT_SAVED"),
-            }),
+            Outcome::Failed { .. } => Err(
+                match self.recorder.refused_since(since, "/transactions/sync") {
+                    Some(refused) => refused,
+                    None => match self.client.fetch_changes(&token, &cursor).await {
+                        Err(error) => Fail::from(error),
+                        Ok(_) => Fail::new("SYNC_NOT_SAVED"),
+                    },
+                },
+            ),
             Outcome::Removed => Err(Fail::new("CONNECTION_GONE")),
             Outcome::RemovedMeanwhile => Err(Fail::new("REMOVED_MEANWHILE")),
         }
@@ -318,3 +559,6 @@ impl Live {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
