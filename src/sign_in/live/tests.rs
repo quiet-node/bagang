@@ -57,17 +57,15 @@ async fn sign_in(live: &Live, expires_at: &str) -> SignIn {
     live.database.start_sign_in(new).await.unwrap().unwrap().0
 }
 
-/// Plaid's answers to a by-hand connect that the owner finishes, then to the repair forced on its connection: the reset, the refused sync and its second fetch, and the connection's state.
+/// Plaid's answers to a by-hand connect that the owner finishes, then to the repair forced on its connection: the reset, the refused sync, and the connection's state.
 fn connected_and_forced() -> Vec<Reply> {
-    let login_required = || Reply::status(400, fixture("error_item_login_required.json"));
     vec![
         created(LATER),
         Reply::ok(fixture("link_token_get_connected.json")),
         Reply::ok(fixture("item_public_token_exchange.json")),
         Reply::ok(fixture("accounts_get.json")),
         Reply::ok(r#"{"reset_login": true, "request_id": "request-1"}"#),
-        login_required(),
-        login_required(),
+        Reply::status(400, fixture("error_item_login_required.json")),
         Reply::ok(fixture("item_get_login_required.json")),
     ]
 }
@@ -102,7 +100,6 @@ async fn a_by_hand_run_finishes_a_connect_and_a_repair_through_the_servers_watch
             "/accounts/get",
             "/sandbox/item/reset_login",
             "/transactions/sync",
-            "/transactions/sync",
             "/item/get",
             "/link/token/create",
             "/link/token/get",
@@ -113,11 +110,11 @@ async fn a_by_hand_run_finishes_a_connect_and_a_repair_through_the_servers_watch
     );
     // The repair session is made from the token the connect stored, and the end removes that connection.
     assert_eq!(
-        requests[8].body["access_token"],
+        requests[7].body["access_token"],
         "access-token-placeholder-1"
     );
     assert_eq!(
-        requests[12].body["access_token"],
+        requests[11].body["access_token"],
         "access-token-placeholder-1"
     );
 }
@@ -134,10 +131,10 @@ async fn a_repair_that_never_finishes_still_ends_with_the_connection_removed() {
     assert_eq!(fail.code(), "SESSION_EXPIRED");
     assert!(live.end(None, &keys()).await);
     let requests = fake.requests();
-    assert_eq!(requests.len(), 10);
-    assert_eq!(requests[9].path, "/item/remove");
+    assert_eq!(requests.len(), 9);
+    assert_eq!(requests[8].path, "/item/remove");
     assert_eq!(
-        requests[9].body["access_token"],
+        requests[8].body["access_token"],
         "access-token-placeholder-1"
     );
 }
@@ -188,31 +185,36 @@ async fn the_end_removes_the_connection_a_sign_in_holds_while_it_waits_for_answe
 
 #[tokio::test]
 async fn a_first_sync_lets_a_passing_refusal_use_up_a_try_and_ends_at_a_lasting_one() {
-    // Each failed sync is fetched once more to name Plaid's code.
-    let fake = serve(vec![
-        rate_limited(),
-        rate_limited(),
-        Reply::status(503, "{}"),
-        Reply::status(503, "{}"),
-        invalid(),
-        invalid(),
-    ])
-    .await;
+    let fake = serve(vec![rate_limited(), Reply::status(503, "{}"), invalid()]).await;
     let live = live(&fake);
     let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
     let fail = live.first_sync(connection).await.unwrap_err();
     assert_eq!(fail.code(), "INVALID_FIELD");
-    assert_eq!(fake.requests().len(), 6);
+    assert_eq!(fake.requests().len(), 3);
 }
 
 #[tokio::test]
 async fn a_first_sync_refused_as_passing_on_every_try_prints_that_refusal() {
-    let fake = serve((0..2 * FIRST_SYNC_TRIES).map(|_| rate_limited()).collect()).await;
+    let fake = serve((0..FIRST_SYNC_TRIES).map(|_| rate_limited()).collect()).await;
     let live = live(&fake);
     let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
     let fail = live.first_sync(connection).await.unwrap_err();
     assert_eq!(fail.code(), "TRANSACTIONS_SYNC_LIMIT");
-    assert_eq!(fake.requests().len(), 36);
+    assert_eq!(fake.requests().len(), 18);
+}
+
+#[tokio::test]
+async fn a_first_sync_goes_on_after_a_passing_refusal_and_passes() {
+    let readable = r#"{"transaction_id": "tx-1", "account_id": "acc-1", "amount": 12.34, "iso_currency_code": "USD", "date": "2026-12-01", "name": "Coffee", "pending": false}"#;
+    let page = format!(
+        r#"{{"added": [{readable}], "modified": [], "removed": [], "next_cursor": "cursor-1", "has_more": false, "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE", "request_id": "request-1"}}"#
+    );
+    let fake = serve(vec![Reply::status(500, "{}"), Reply::ok(page)]).await;
+    let live = live(&fake);
+    let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
+    add_account(&live.path, connection, "acc-1");
+    live.first_sync(connection).await.unwrap();
+    assert_eq!(fake.requests().len(), 2);
 }
 
 #[tokio::test]
@@ -230,17 +232,26 @@ async fn a_first_sync_that_skips_an_unreadable_transaction_fails_with_its_cause(
 }
 
 #[tokio::test]
-async fn a_failed_sync_whose_refusal_is_gone_when_fetched_again_ends_the_leg() {
+async fn a_failed_sync_with_no_refusal_is_fetched_again_to_name_its_failure() {
+    // A page that cannot be read is no refusal, so the update is fetched once more.
     let fake = serve(vec![
-        rate_limited(),
+        Reply::ok("{}"),
+        Reply::ok("{}"),
+        Reply::ok("{}"),
         Reply::ok(fixture("transactions_sync_empty.json")),
     ])
     .await;
     let live = live(&fake);
     let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
-    let fail = live.first_sync(connection).await.unwrap_err();
-    assert_eq!(fail.code(), "SYNC_NOT_SAVED");
-    assert_eq!(fake.requests().len(), 2);
+    assert_eq!(
+        live.first_sync(connection).await.unwrap_err().code(),
+        "UNREADABLE"
+    );
+    assert_eq!(
+        live.first_sync(connection).await.unwrap_err().code(),
+        "SYNC_NOT_SAVED"
+    );
+    assert_eq!(fake.requests().len(), 4);
 }
 
 #[tokio::test]
@@ -249,11 +260,9 @@ async fn a_pending_post_lets_a_passing_refusal_use_up_a_try_and_ends_at_a_lastin
         // A refresh refused as passing.
         rate_limited(),
         Reply::ok(r#"{"request_id": "request-1"}"#),
-        // A sync refused as passing, and its second fetch.
-        Reply::status(500, "{}"),
+        // A sync refused as passing.
         Reply::status(500, "{}"),
         Reply::ok(r#"{"request_id": "request-2"}"#),
-        invalid(),
         invalid(),
     ])
     .await;
@@ -263,7 +272,7 @@ async fn a_pending_post_lets_a_passing_refusal_use_up_a_try_and_ends_at_a_lastin
     add_transaction(&live.path, account, "2026-12-01", "Coffee", "pending");
     let fail = live.pending_posts(connection).await.unwrap_err();
     assert_eq!(fail.code(), "INVALID_FIELD");
-    assert_eq!(fake.requests().len(), 7);
+    assert_eq!(fake.requests().len(), 5);
 }
 
 #[tokio::test]

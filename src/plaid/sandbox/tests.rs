@@ -273,7 +273,9 @@ fn every_identifier_of_a_finished_session_and_of_a_transaction_becomes_a_placeho
             "counterparties": [
                 {"entity_id": "entity-live-1", "name": "Merchant"},
                 {"entity_id": "entity-live-2", "name": "Other"}
-            ]
+            ],
+            "payment_meta": {"ppd_id": "ppd-live-1", "reference_number": null},
+            "category_id": "13005000"
         }],
         "item": {"item_id": "item-live-1", "institution_id": "ins_live_1"},
         "request_id": "request-live-3"
@@ -301,6 +303,9 @@ fn every_identifier_of_a_finished_session_and_of_a_transaction_becomes_a_placeho
         "institution-placeholder-1"
     );
     let added = &scrubbed[1]["added"][0];
+    assert_eq!(added["payment_meta"]["ppd_id"], "ppd-placeholder-1");
+    // A code of Plaid's public category list names no connection, so it is kept.
+    assert_eq!(added["category_id"], "13005000");
     assert_eq!(added["merchant_entity_id"], "entity-placeholder-1");
     assert_eq!(
         added["counterparties"][0]["entity_id"],

@@ -31,8 +31,8 @@ const DYNAMIC_USER: &str = "user_transactions_dynamic";
 /// The dynamic user signs in with any password that is not blank.
 const DYNAMIC_PASSWORD: &str = "pass_good";
 
-/// Each field whose text is a token or an identifier, and the kind its placeholder is named for. One original keeps one placeholder wherever it stands, so a transaction and its posted copy stay linked, and so do an account and a session's account, and a merchant and a counterparty.
-const FIELDS: [(&str, &str); 16] = [
+/// Each field whose text is a token or an identifier, and the kind its placeholder is named for. One original keeps one placeholder wherever it stands, so a transaction and its posted copy stay linked, and so do an account and a session's account, and a merchant and a counterparty. A code of Plaid's public category list, such as `category_id`, names no connection and is kept.
+const FIELDS: [(&str, &str); 17] = [
     ("access_token", "access-token"),
     ("public_token", "public-token"),
     ("link_token", "link-token"),
@@ -46,6 +46,7 @@ const FIELDS: [(&str, &str); 16] = [
     ("institution_id", "institution"),
     ("merchant_entity_id", "entity"),
     ("entity_id", "entity"),
+    ("ppd_id", "ppd"),
     ("request_id", "request"),
     ("link_session_id", "link-session"),
     ("event_id", "event"),
@@ -133,6 +134,25 @@ impl Recorder {
                 status,
                 body: body.to_vec(),
             });
+    }
+
+    /// How many answers are kept.
+    pub(crate) fn kept(&self) -> usize {
+        self.answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Plaid's refusal of the last call of `path` among the answers kept after the first `since`, read as the client reads a refusal, or none when no such call was refused.
+    pub(crate) fn refused_since(&self, since: usize, path: &str) -> Option<Fail> {
+        let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        let answer = answers
+            .iter()
+            .skip(since)
+            .rfind(|answer| answer.path == path)?;
+        let status = reqwest::StatusCode::from_u16(answer.status).ok()?;
+        (!status.is_success()).then(|| Fail::from(PlaidError::from_response(status, &answer.body)))
     }
 
     /// The cause of the first transaction that cannot be read in the `/transactions/sync` pages kept, in the order they came, added before modified within a page, as `unreadable_cause` names it, or `UNREADABLE_UNKNOWN` when each one reads.

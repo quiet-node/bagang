@@ -507,13 +507,14 @@ impl Live {
         passed
     }
 
-    /// Syncs `connection` once, as the poll does. A failed sync's reason is words, so the update is fetched once more to name Plaid's code.
+    /// Syncs `connection` once, as the poll does. A failed sync's reason is words, so its failure is Plaid's refusal of the sync's own call when the answers kept hold one; otherwise, as after a transport failure or a page that cannot be read, the update is fetched once more to name the failure, and one that is fetched then was not saved.
     async fn sync_once(
         &self,
         connection: ConnectionId,
     ) -> Result<(Applied, Skipped, History), Fail> {
         let polled = self.polled(connection).await?;
         let (token, cursor) = (polled.access_token.clone(), polled.cursor.clone());
+        let since = self.recorder.kept();
         match sync(&self.database, &self.client, polled, Timestamp::now())
             .await
             .outcome
@@ -523,10 +524,15 @@ impl Live {
                 skipped,
                 history,
             } => Ok((applied, skipped, history)),
-            Outcome::Failed { .. } => Err(match self.client.fetch_changes(&token, &cursor).await {
-                Err(error) => Fail::from(error),
-                Ok(_) => Fail::new("SYNC_NOT_SAVED"),
-            }),
+            Outcome::Failed { .. } => Err(
+                match self.recorder.refused_since(since, "/transactions/sync") {
+                    Some(refused) => refused,
+                    None => match self.client.fetch_changes(&token, &cursor).await {
+                        Err(error) => Fail::from(error),
+                        Ok(_) => Fail::new("SYNC_NOT_SAVED"),
+                    },
+                },
+            ),
             Outcome::Removed => Err(Fail::new("CONNECTION_GONE")),
             Outcome::RemovedMeanwhile => Err(Fail::new("REMOVED_MEANWHILE")),
         }
