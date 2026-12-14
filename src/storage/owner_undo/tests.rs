@@ -591,6 +591,245 @@ fn the_undo_of_a_mark_whose_kept_transaction_was_marked_of_one_no_longer_counted
     );
 }
 
+// The owner's undo of a mark between two purchases one provider connection reports, after the provider's link left the kept one (ADR-0006 decisions 6 and 9, #184).
+
+/// The provider's purchase `id` of `amount` cents, posted on 2026-12-01 in the account `acct-1`.
+fn purchase(id: &str, amount: i64) -> crate::plaid::Transaction {
+    crate::plaid::Transaction {
+        transaction_id: id.to_owned(),
+        account_id: "acct-1".to_owned(),
+        amount: Cents::new(amount),
+        date: "2026-12-01".parse().unwrap(),
+        authorized_date: None,
+        description: BankText::new("COFFEE".to_owned()),
+        pending: false,
+        pending_transaction_id: None,
+    }
+}
+
+impl Setup {
+    /// Adds a provider connection with one account, `acct-1`, and returns both.
+    fn bank(&self) -> (crate::storage::ConnectionId, AccountId) {
+        let connection = testing::add_connection(&self.path, "item-1", "token");
+        let account = testing::add_account(&self.path, connection, "acct-1");
+        (connection, account)
+    }
+
+    /// Applies one update of `connection` that adds `added`, sends `modified` again, and removes the purchases it supplied under `removed`.
+    fn provider_update(
+        &self,
+        connection: crate::storage::ConnectionId,
+        added: Vec<crate::plaid::Transaction>,
+        modified: Vec<crate::plaid::Transaction>,
+        removed: &[&str],
+    ) {
+        let from = testing::connection(&self.path, connection).cursor;
+        let changes = crate::plaid::Changes {
+            added,
+            modified,
+            removed: removed
+                .iter()
+                .map(|id| crate::plaid::Removed {
+                    transaction_id: (*id).to_owned(),
+                })
+                .collect(),
+            skipped: crate::plaid::Skipped::default(),
+            cursor: format!("{from}+"),
+            history: crate::plaid::History::Complete,
+        };
+        self.database
+            .apply_changes(connection, "item-1".to_owned(), from, changes, now())
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The count and the total, in cents, of the counted set.
+    fn counted(&self) -> (i64, i64) {
+        self.raw()
+            .query_row(
+                "SELECT count(*), coalesce(sum(amount), 0) FROM counted_transactions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// Each provider link as (transaction, identifier, live), in the order stored.
+    fn provider_links(&self) -> Vec<(i64, String, bool)> {
+        let conn = self.raw();
+        let mut statement = conn
+            .prepare(
+                "SELECT transaction_id, source_identifier, removed_at IS NULL FROM transaction_links
+                 WHERE provider_connection_id IS NOT NULL ORDER BY id",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+}
+
+/// The provider's two purchases at 1.00, `p-1` (T1) and `p-2` (T2), T1 marked by the owner as a duplicate of T2, a file's purchase at 1.01 (T3), and the provider's correction of `p-2` to 1.01, which moves its link from T2 to T3 (ADR-0006 decision 6). The provider's purchase at 1.00 is then counted nowhere. Returns the connection and the mark's batch.
+fn a_provider_copy_marked_onto_its_other_copy_the_provider_corrects_onto_a_file_s_copy(
+    setup: &Setup,
+) -> (crate::storage::ConnectionId, BatchId) {
+    let (connection, account) = setup.bank();
+    setup.provider_update(
+        connection,
+        vec![purchase("p-1", 100), purchase("p-2", 100)],
+        vec![],
+        &[],
+    );
+    let mark = setup
+        .mark(TransactionId(1), TransactionId(2))
+        .unwrap()
+        .unwrap();
+    setup.import(account, 101);
+    setup.provider_update(connection, vec![], vec![purchase("p-2", 101)], &[]);
+    assert_eq!(
+        setup.provider_links(),
+        [
+            (1, "p-1".to_owned(), true),
+            (2, "p-2".to_owned(), false),
+            (3, "p-2".to_owned(), true)
+        ],
+        "the correction moves p-2 onto T3, the file's copy"
+    );
+    assert_eq!(
+        setup.counted(),
+        (1, 101),
+        "the provider's purchase at 1.00 is counted nowhere"
+    );
+    (connection, mark)
+}
+
+#[test]
+fn undoing_a_mark_between_two_purchases_the_provider_reports_counts_both_after_its_link_left_the_kept_one()
+ {
+    let setup = setup(0);
+    let (_, mark) =
+        a_provider_copy_marked_onto_its_other_copy_the_provider_corrects_onto_a_file_s_copy(&setup);
+
+    let (batch, undone) = setup.undo(mark).unwrap();
+
+    assert_eq!(
+        undone,
+        Undone {
+            restored: 1,
+            left: Vec::new()
+        }
+    );
+    assert_eq!(undone_batch(&setup, mark), batch);
+    assert_eq!(
+        entries(&setup.path).last().unwrap(),
+        &StoredEntry {
+            batch: batch.unwrap().0,
+            record: ("transaction_id", 1),
+            field: Some("duplicate_of".to_owned()),
+            old: Some("2".to_owned()),
+            new: None,
+        }
+    );
+    assert_eq!(
+        setup.counted(),
+        (2, 201),
+        "the provider's purchases at 1.00 and 1.01, once each"
+    );
+    assert_eq!(
+        setup.provider_links(),
+        [
+            (1, "p-1".to_owned(), true),
+            (2, "p-2".to_owned(), false),
+            (3, "p-2".to_owned(), true)
+        ],
+        "the undo moves no link"
+    );
+}
+
+#[test]
+fn the_undo_of_a_mark_between_two_purchases_the_provider_reports_stays_refused_once_the_provider_removed_the_marked_one()
+ {
+    let setup = setup(0);
+    let (connection, mark) =
+        a_provider_copy_marked_onto_its_other_copy_the_provider_corrects_onto_a_file_s_copy(&setup);
+    setup.provider_update(connection, vec![], vec![], &["p-1"]);
+    assert_eq!(setup.counted(), (1, 101));
+    let before = (
+        state(&setup.path, &setup.accounts),
+        entries(&setup.path).len(),
+        batches(&setup.path).len(),
+    );
+
+    let error = setup.undo(mark).unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            StorageError::UndoWouldCountTwice {
+                batch,
+                transactions,
+                cause: crate::storage::CountedTwice::Kept,
+            } if *batch == mark && *transactions == [TransactionId(1), TransactionId(3)]
+        ),
+        "no source reports T1 any longer, so the moves decide: {error:?}"
+    );
+    assert_eq!(
+        (
+            state(&setup.path, &setup.accounts),
+            entries(&setup.path).len(),
+            batches(&setup.path).len(),
+        ),
+        before,
+        "the refusal changes nothing"
+    );
+}
+
+#[test]
+fn the_undo_of_a_mark_between_two_purchases_the_provider_reports_is_refused_when_its_purchase_would_count_beyond_what_a_source_reports()
+ {
+    let setup = setup(0);
+    let (_, mark) =
+        a_provider_copy_marked_onto_its_other_copy_the_provider_corrects_onto_a_file_s_copy(&setup);
+    let account = transactions(&setup.path)[0].account;
+    setup.import(account, 100);
+    assert_eq!(
+        setup.counted(),
+        (2, 201),
+        "the second file's row at 1.00 is T4: no match links the marked T1"
+    );
+    let before = (
+        state(&setup.path, &setup.accounts),
+        entries(&setup.path).len(),
+        batches(&setup.path).len(),
+    );
+
+    let error = setup.undo(mark).unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            StorageError::UndoWouldCountTwice {
+                batch,
+                transactions,
+                cause: crate::storage::CountedTwice::Reported,
+            } if *batch == mark && *transactions == [TransactionId(1), TransactionId(4)]
+        ),
+        "the provider and the second file each report one purchase at 1.00, which T4 counts: {error:?}"
+    );
+    assert_eq!(
+        (
+            state(&setup.path, &setup.accounts),
+            entries(&setup.path).len(),
+            batches(&setup.path).len(),
+        ),
+        before,
+        "the refusal changes nothing"
+    );
+}
+
 // The owner's undo of an approved category change (ADR-0003 decision 5, ADR-0009 decision 5).
 
 const GROCERIES: CategoryId = CategoryId(1);
