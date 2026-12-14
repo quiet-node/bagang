@@ -77,12 +77,20 @@ impl Setup {
 
     /// Imports one row of `amount` cents posted on `posted` into `account` and returns the import.
     fn import_on(&self, account: AccountId, amount: i64, posted: &str) -> ImportId {
-        let rows = vec![ImportedRow {
-            identifier: None,
-            posted: posted.parse().unwrap(),
-            amount: Cents::new(amount),
-            description: BankText::new("COFFEE".to_owned()),
-        }];
+        self.import_rows(account, &[amount], posted)
+    }
+
+    /// Imports one row of each of `amounts`, in cents, posted on `posted` into `account`, in one import, and returns the import.
+    fn import_rows(&self, account: AccountId, amounts: &[i64], posted: &str) -> ImportId {
+        let rows: Vec<_> = amounts
+            .iter()
+            .map(|amount| ImportedRow {
+                identifier: None,
+                posted: posted.parse().unwrap(),
+                amount: Cents::new(*amount),
+                description: BankText::new("COFFEE".to_owned()),
+            })
+            .collect();
         self.write(Actor::Owner, Operation::ImportFile, move |journal| {
             journal.import_file(account, "april.csv", Format::Csv, &rows)
         })
@@ -827,6 +835,40 @@ fn the_undo_of_a_mark_between_two_purchases_the_provider_reports_is_refused_when
         ),
         before,
         "the refusal changes nothing"
+    );
+}
+
+#[test]
+fn undoing_a_mark_of_one_of_a_file_s_two_purchases_counts_both_after_the_provider_s_link_lands_on_the_other()
+ {
+    let setup = setup(0);
+    let (connection, account) = setup.bank();
+    setup.provider_update(connection, vec![purchase("p-1", 400)], vec![], &[]);
+    setup.import_rows(account, &[470, 450], "2026-12-01");
+    let mark = setup
+        .mark(TransactionId(2), TransactionId(1))
+        .unwrap()
+        .unwrap();
+    setup.provider_update(connection, vec![], vec![], &["p-1"]);
+    setup.provider_update(connection, vec![purchase("p-1", 450)], vec![], &[]);
+    assert_eq!(
+        setup.provider_links(),
+        [(1, "p-1".to_owned(), false), (3, "p-1".to_owned(), true)],
+        "p-1 comes back on T3, the file's row at 4.50"
+    );
+    assert_eq!(
+        setup.counted(),
+        (1, 450),
+        "the file's 4.70 is counted nowhere"
+    );
+
+    let (_, undone) = setup.undo(mark).unwrap();
+
+    assert_eq!(undone.restored, 1);
+    assert_eq!(
+        setup.counted(),
+        (2, 920),
+        "the file's two purchases, once each"
     );
 }
 
