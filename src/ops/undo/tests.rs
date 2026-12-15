@@ -2817,6 +2817,8 @@ async fn run_sequence(subject: Subject, steps: &[Step]) -> Vec<Step> {
                 if later {
                     assert_eq!(undone.batch, None, "{shown}");
                     assert_eq!((e.rules(), e.categories()), before, "{shown}");
+                } else {
+                    assert!(undone.batch.is_some(), "{shown}: {undone:?}");
                 }
                 changed = undone.batch.is_some();
                 if let Some(batch) = undone.batch {
