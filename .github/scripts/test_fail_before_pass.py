@@ -113,6 +113,53 @@ E2E_CASES = [
 ]
 
 
+CARGO_TOML = BASE["Cargo.toml"]
+CARGO_LOCK = BASE["Cargo.lock"]
+
+# A crate with a binary and an integration test that runs it, as the engine's tests do.
+BIN_WRONG = 'fn main() {\n    println!("{}", 2 - 3);\n}\n'
+BIN_FIXED = BIN_WRONG.replace("2 - 3", "2 + 3")
+BIN_RUNS = '#[test]\nfn runs() {\n    assert!(std::process::Command::new(env!("CARGO_BIN_EXE_demo")).status().unwrap().success());\n}\n'
+BIN_PRINTS = BIN_RUNS + '\n#[test]\nfn prints_five() {\n    let out = std::process::Command::new(env!("CARGO_BIN_EXE_demo")).output().unwrap();\n    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "5");\n}\n'
+BIN_BASE = {"Cargo.toml": CARGO_TOML, "Cargo.lock": CARGO_LOCK, "src/main.rs": BIN_WRONG, "tests/cli.rs": BIN_RUNS}
+
+# A module whose first test file arrives with the fix, and the declaration of that module in a file the check does not copy.
+CALC_LIB = "pub mod calc;\n"
+CALC = "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n"
+CALC_DECLARED = CALC + "\n#[cfg(test)]\nmod tests;\n"
+CALC_TESTS = "use super::*;\n\n#[test]\nfn adds_two_numbers() {\n    assert_eq!(add(2, 3), 5);\n}\n"
+CALC_BASE = {"Cargo.toml": CARGO_TOML, "Cargo.lock": CARGO_LOCK, "src/lib.rs": CALC_LIB, "src/calc.rs": CALC}
+
+# A function that never returns until the fix, and a test of it.
+HANG_LIB = "pub fn add(a: i32, b: i32) -> i32 {\n    let _ = (a, b);\n    loop {\n        std::thread::sleep(std::time::Duration::from_millis(50));\n    }\n}\n\n#[cfg(test)]\nmod tests;\n"
+HANG_FIXED = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests;\n"
+HANG_TESTS = "use super::*;\n\n#[test]\nfn compiles() {}\n"
+HANG_TEST = HANG_TESTS + "\n#[test]\nfn adds() {\n    assert_eq!(add(2, 3), 5);\n}\n"
+HANG_BASE = {"Cargo.toml": CARGO_TOML, "Cargo.lock": CARGO_LOCK, "src/lib.rs": HANG_LIB, "src/tests.rs": HANG_TESTS}
+GUARD_SUBTRACTS = "Closes #1\n\nGuard tests:\n- tests::subtracts: it holds by design\n"
+
+# Each case: name, base files, commits on the branch, environment, expected exit code, text the output must hold.
+BASE_CASES = [
+    ("a CLI fix proved by an integration test that runs the binary",
+     BIN_BASE, [{"src/main.rs": BIN_FIXED, "tests/cli.rs": BIN_PRINTS}], {"PR_BRANCH": "fix/1-cli"}, 0, "| fail/fail | pass/pass |"),
+    ("a one-commit pull request whose tests need a new function, with no guard",
+     BASE, [{"src/lib.rs": SUB_FIXED_LIB, "src/tests.rs": SUB_TEST}], {"PR_BRANCH": "fix/1-sub"}, 1,
+     "head tests do not compile on old code or stub commit"),
+    ("a one-commit pull request whose tests need a new function, with a guard",
+     BASE, [{"src/lib.rs": SUB_FIXED_LIB, "src/tests.rs": SUB_TEST}], {"PR_BRANCH": "fix/1-sub", "PR_BODY": GUARD_SUBTRACTS}, 1,
+     "head tests do not compile on old code or stub commit"),
+    ("a module's first test file added after its declaration, in two commits",
+     CALC_BASE, [{"src/calc.rs": CALC_DECLARED, "src/calc/tests.rs": CALC_TESTS}, {"src/calc.rs": CALC_DECLARED.replace("a - b", "a + b")}],
+     {"PR_BRANCH": "fix/1-calc"}, 0, "| fail/fail | pass/pass |"),
+    ("a module's first test file in the same commit as the fix",
+     CALC_BASE, [{"src/calc.rs": CALC_DECLARED.replace("a - b", "a + b"), "src/calc/tests.rs": CALC_TESTS}],
+     {"PR_BRANCH": "fix/1-calc"}, 0, "| fail/fail | pass/pass |"),
+    ("a fix for a test that never returns",
+     HANG_BASE, [{"src/lib.rs": HANG_FIXED, "src/tests.rs": HANG_TEST}], {"PR_BRANCH": "fix/1-hang", "TEST_TIMEOUT": "5"}, 0,
+     "| fail/fail | pass/pass | timed out after 5 s |"),
+]
+
+
 # Each case: name, environment, and what the check appends to the output file when it only decides whether to run.
 TRIGGER_CASES = [
     ("a fix branch is triggered and nothing is built", {"PR_BRANCH": "fix/1-add"}, "triggered=true\n"),
@@ -135,13 +182,16 @@ def write(repo, files):
         (repo / path).write_text(text)
 
 
-def run_case(commits, environment, args=()):
-    """Build the case in a fresh repository, run the check, and return its exit code and output."""
+def run_case(commits, environment, args=(), base_files=None, timeout=900):
+    """Build the case in a fresh repository, run the check, and return its exit code and output.
+
+    base_files replaces BASE as the base commit. A run that exceeds timeout seconds returns the code "timeout".
+    """
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
         repo.mkdir()
         git(repo, "init", "-q", "-b", "main")
-        write(repo, BASE)
+        write(repo, base_files or BASE)
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "base")
         base = git(repo, "rev-parse", "HEAD").strip()
@@ -151,10 +201,13 @@ def run_case(commits, environment, args=()):
             git(repo, "add", "-A")
             git(repo, "commit", "-q", "-m", "change")
         head = git(repo, "rev-parse", "HEAD").strip()
-        result = subprocess.run(
-            [sys.executable, str(CHECK), *args], cwd=repo, capture_output=True, text=True,
-            env={**os.environ, "BASE_SHA": base, "HEAD_SHA": head, "PR_BODY": "Closes #1\n", "TICKET_LABELS": "bug", **environment},
-        )
+        try:
+            result = subprocess.run(
+                [sys.executable, str(CHECK), *args], cwd=repo, capture_output=True, text=True, timeout=timeout,
+                env={**os.environ, "BASE_SHA": base, "HEAD_SHA": head, "PR_BODY": "Closes #1\n", "TICKET_LABELS": "bug", **environment},
+            )
+        except subprocess.TimeoutExpired:
+            return "timeout", ""
         return result.returncode, result.stdout + result.stderr
 
 
@@ -171,6 +224,14 @@ def main():
     for name, commits, environment, expected, text in E2E_CASES:
         total += 1
         code, output = run_case(commits, environment)
+        ok = code == expected and text in output
+        print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
+        if not ok:
+            failures += 1
+            print(output)
+    for name, base_files, commits, environment, expected, text in BASE_CASES:
+        total += 1
+        code, output = run_case(commits, environment, base_files=base_files, timeout=300)
         ok = code == expected and text in output
         print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
         if not ok:
