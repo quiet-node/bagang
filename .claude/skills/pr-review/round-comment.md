@@ -29,6 +29,7 @@ Commit: `<head, all 40 characters>`. Class: <classes>. Scope: <the whole change 
 - `<path>:<line>`: <failure>. Shown on the default branch by: `<command>`. Ticket: <link, or "drafted below">.
 
 ### Waiting on the owner (<count>)
+An owned defect whose fix needs a product choice of the owner is listed here only.
 - `<path>:<line>`: <failure>. <Product choice: the ticket asks for it, but money is wrong or uncounted, or the owner has no step back. | Open: <why it could not be run>.>
 
 ### Refuted (<count>)

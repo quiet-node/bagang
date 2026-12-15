@@ -5,7 +5,7 @@ The lead fills every `{...}` and passes the text below the line as the prompt of
 - `{n}`, `{head}`, `{base}`, `{dir}`, `{ticket}`, `{scope}`: as in [reviewer-prompt.md](reviewer-prompt.md).
 - `{scratch}`: the verifier's own scratch checkout, detached at `{head}`, from step 5 of [SKILL.md](SKILL.md).
 - `{findings}`: every finding of the round, of every reviewer, of the breaker, and of the security check, whatever its grade, copied whole as the agent wrote it, renumbered `V1`, `V2`, and so on. `None.` when there is none.
-- `{fixes}`: in round 1, `None: round 1.` In every later round, a redesign round included, each commit of `<since>..<head>` with its subject, as step 4 of [SKILL.md](SKILL.md) lists them, and each defect of the last round comment that the pull request owns, with its line from that comment.
+- `{fixes}`: in round 1, `None: round 1.` In every later round, a redesign round included, each commit of `<since>..<head>` with its subject, as step 4 of [SKILL.md](SKILL.md) lists them, and each defect of the last round comment that the pull request owns and that the last round sent to the author to fix, with its line from that comment. A defect whose verdict was `owner: product choice` is not in this list: it waits on the owner.
 - `{open}`: each open item of earlier rounds from step 4.6 of [SKILL.md](SKILL.md), numbered `O1`, `O2`, and so on, with its line from its round comment, and any test committed since to decide it. `None.` when there is none.
 - `{contests}`: each `## Contest` comment posted on the pull request since the last round, whole, numbered `C1`, `C2`, and so on. `None.` when there is none.
 
@@ -76,7 +76,7 @@ One entry per open item (`### O<number>`, in the same form as `### V<number>`) a
 
 ### Fix <short hash>
 - Defect: <the line of the last round comment>
-- Before the fix: <command at the commit before the fix>: <failed as a test | passed | did not compile | exempt: flaky, <loaded rerun result> | exempt: text, <quoted line>>
+- Before the fix: <command at the commit before the fix>: <failed as a test | passed | did not compile | exempt: flaky, <loaded rerun result> | exempt: text, <quoted line>; pins: <the test command that pins any behavior it states, or none>>
 - At the head: <command>: <passed | failed>
 
 ### C<number>
