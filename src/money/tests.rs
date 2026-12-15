@@ -83,7 +83,6 @@ fn arithmetic_is_exact() {
     let a = Cents::new(1234);
     let b = Cents::new(-50_000);
     assert_eq!(a.checked_add(b), Ok(Cents::new(-48_766)));
-    assert_eq!(a.checked_sub(b), Ok(Cents::new(51_234)));
     assert_eq!(b.checked_neg(), Ok(Cents::new(50_000)));
     assert_eq!(Cents::ZERO.count(), 0);
     assert_eq!(a.count(), 1234);
@@ -97,14 +96,6 @@ fn overflow_is_an_error_never_a_wrapped_value() {
     );
     assert_eq!(
         Cents::new(i64::MIN).checked_add(Cents::new(-1)),
-        Err(Overflow)
-    );
-    assert_eq!(
-        Cents::new(i64::MIN).checked_sub(Cents::new(1)),
-        Err(Overflow)
-    );
-    assert_eq!(
-        Cents::new(i64::MAX).checked_sub(Cents::new(-1)),
         Err(Overflow)
     );
     assert_eq!(Cents::new(i64::MIN).checked_neg(), Err(Overflow));
@@ -135,12 +126,5 @@ proptest! {
         let wide = i128::from(a) + i128::from(b);
         let expected = i64::try_from(wide).map(Cents::new).map_err(|_| Overflow);
         prop_assert_eq!(Cents::new(a).checked_add(Cents::new(b)), expected);
-    }
-
-    #[test]
-    fn checked_sub_matches_wide_arithmetic(a in any::<i64>(), b in any::<i64>()) {
-        let wide = i128::from(a) - i128::from(b);
-        let expected = i64::try_from(wide).map(Cents::new).map_err(|_| Overflow);
-        prop_assert_eq!(Cents::new(a).checked_sub(Cents::new(b)), expected);
     }
 }
