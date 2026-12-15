@@ -209,19 +209,21 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Test the steps of this job
+        run: python3 .github/scripts/test_mutants_job.py
+      # The checkout of a pull_request event is a merge commit of the base and the head. The diff is that commit against its first parent, so each hunk matches the files that cargo-mutants reads, whatever the base branch changed above the hunk.
       - name: List what the pull request changes in money and matching files
         id: diff
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          git diff "$PR_BASE...$PR_HEAD" -- \
+          git diff HEAD^1 HEAD -- \
             src/money.rs src/money/ \
             src/bank_text.rs src/bank_text/ \
             src/import/ \
+            src/plaid/transactions.rs src/plaid/transactions/ \
             src/storage/imports.rs src/storage/imports/ \
             src/storage/duplicates.rs src/storage/duplicates/ \
             src/storage/overview.rs src/storage/overview/ \
+            src/storage/sync.rs src/storage/sync/ \
             ':(exclude)**/tests.rs' > "$RUNNER_TEMP/mutants.diff"
           if [ -s "$RUNNER_TEMP/mutants.diff" ]; then
             echo "any=true" >> "$GITHUB_OUTPUT"
@@ -244,7 +246,7 @@ jobs:
         if: steps.diff.outputs.any == 'true'
         with:
           tool: cargo-mutants@27.1.0
-      # cargo-mutants exits 0 when every mutant is caught, 2 when one survives, 3 on a timeout, and 4 when the tests fail before any mutation; `timeout` ends the run with 124 after 75 minutes, with the survivors found so far. The step ends with 0 whatever it returns: the summary says what happened.
+      # cargo-mutants exits 0 when every mutant is caught, 2 when one survives, 3 on a timeout, 4 when the tests fail before any mutation, 5 when the diff does not match the files, 6 when the diff cannot be parsed, and 70 on an internal error; `timeout` ends the run with 124 after 75 minutes, with the survivors found so far. The step ends with 0 whatever it returns: the summary says what happened, and says "No survivor." only after a run that finished with 0 or 2.
       - name: Mutate the changed lines and list the survivors
         if: steps.diff.outputs.any == 'true'
         shell: bash
@@ -254,7 +256,7 @@ jobs:
           {
             echo "## Mutation testing (advisory)"
             echo
-            echo "cargo-mutants exit code: $rc (0 all caught, 2 survivors, 3 timeouts, 4 the tests fail before any mutation, 124 stopped after 75 minutes, 1 cargo-mutants could not run)."
+            echo "cargo-mutants exit code: $rc (0 all caught, 2 survivors, 3 timeouts, 4 the tests fail before any mutation, 5 the diff does not match the source, 6 the diff could not be parsed, 70 internal error, 124 stopped after 75 minutes, 1 cargo-mutants could not run)."
             echo
             if [ -s mutants.out/missed.txt ]; then
               echo "Survivors: a planted bug that no test caught. Each is a gap in the tests or an equivalent mutant that no test could tell apart."
@@ -262,8 +264,15 @@ jobs:
               echo '```'
               cat mutants.out/missed.txt
               echo '```'
-            else
+            elif [ "$rc" = 0 ] || [ "$rc" = 2 ]; then
               echo "No survivor."
+            else
+              echo "No verdict: the run did not finish its mutants (exit code $rc), so it says nothing about survivors."
+              case "$rc" in
+                5) echo "The diff does not match the source files: cargo-mutants ran no mutant." ;;
+                6) echo "The diff could not be parsed: cargo-mutants ran no mutant." ;;
+                70) echo "cargo-mutants hit an internal error." ;;
+              esac
             fi
             if [ -s mutants.out/timeout.txt ]; then
               echo
