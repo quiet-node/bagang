@@ -1,12 +1,12 @@
 # Verifier prompt
 
-The lead fills every `{...}` and passes the text below the line as the prompt of one agent: Agent tool, `subagent_type: general-purpose`, `model: opus`, never a fork. The verifier is a new agent, never one of the reviewers or the breaker of the round. It runs every round, even when no finding came in: in a fix round it also checks the fixes and the contests, and every round it runs the open items of earlier rounds again.
+The lead fills every `{...}` and passes the text below the line as the prompt of one agent: Agent tool, `subagent_type: general-purpose`, `model: opus`, never a fork. The verifier is a new agent, never one of the reviewers or the breaker of the round. It runs every round, even when no finding came in: in every round after round 1 it also checks the fixes and the contests, and every round it runs the open items of earlier rounds again.
 
 - `{n}`, `{head}`, `{base}`, `{dir}`, `{ticket}`, `{scope}`: as in [reviewer-prompt.md](reviewer-prompt.md).
 - `{scratch}`: the verifier's own scratch checkout, detached at `{head}`, from step 5 of [SKILL.md](SKILL.md).
 - `{findings}`: every finding of the round, of every reviewer, of the breaker, and of the security check, whatever its grade, copied whole as the agent wrote it, renumbered `V1`, `V2`, and so on. `None.` when there is none.
-- `{fixes}`: in a whole-change round, `None: whole-change round.` In a fix round, each commit of `<since>..<head>` with its subject, as step 4 of [SKILL.md](SKILL.md) lists them, and each defect of the last round comment that the pull request owns, with its line from that comment.
-- `{open}`: each item of earlier rounds that step 4 of [SKILL.md](SKILL.md) found still open, with its line from its round comment, and any test committed since to decide it. `None.` when there is none.
+- `{fixes}`: in round 1, `None: round 1.` In every later round, a redesign round included, each commit of `<since>..<head>` with its subject, as step 4 of [SKILL.md](SKILL.md) lists them, and each defect of the last round comment that the pull request owns, with its line from that comment.
+- `{open}`: each open item of earlier rounds from step 4.6 of [SKILL.md](SKILL.md), numbered `O1`, `O2`, and so on, with its line from its round comment, and any test committed since to decide it. `None.` when there is none.
 - `{contests}`: each `## Contest` comment posted on the pull request since the last round, whole, numbered `C1`, `C2`, and so on. `None.` when there is none.
 
 ---
@@ -44,7 +44,7 @@ The fixes:
 
 {fixes}
 
-For each owned behavior defect of the last round, find the commit that adds its reproducing test and the commit that fixes it. Run that test on the commit before the fix: it must fail as a test, and a failure to compile does not count. Then run it at `{head}`: it must pass. A fix of a flaky test is exempt: run the rerun under load above at `{head}` instead. A fix to text, or to a second copy of a rule, cites the line it changed: quote it. A fix whose test does not fail before it, or that has no test, is a defect at `{head}`: the fix is not shown.
+For each owned behavior defect of the last round, find the commit that adds its reproducing test and the commit that fixes it. Run that test on the commit before the fix: it must fail as a test, and a failure to compile does not count. Then run it at `{head}`: it must pass. A fix of a flaky test is exempt: run the rerun under load above at `{head}` instead. A fix to text, or to a second copy of a rule, cites the line it changed: quote it, and when that text states a behavior, name the test that pins the behavior and run it at `{head}`; with no such test, the fix is not shown. A fix whose test does not fail before it, or that has no test, is a defect at `{head}`: the fix is not shown.
 
 The contests:
 
@@ -64,7 +64,7 @@ Run each one again at `{head}`, with any test committed since to decide it, and 
 
 ## Answer
 
-One entry per open item and per finding, in the same order, then one per fix, then one per contest, in this form. End with one line: `Model: <your exact model ID>`.
+One entry per open item (`### O<number>`, in the same form as `### V<number>`) and per finding, in the same order, then one per fix, then one per contest, in this form. End with one line: `Model: <your exact model ID>`.
 
 ```
 ### V<number>
