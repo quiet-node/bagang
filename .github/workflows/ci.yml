@@ -242,11 +242,40 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: python3 .github/scripts/loaded_reruns.py "$PR_BASE" "$PR_HEAD"
 
+  # Keel classes each pull request for review from .claude/keel.toml (ADR-0027 decision 2). The job runs Keel's own planner, at the Keel commit that .claude/settings.json pins, and fails when a change in an area of ADR-0026 decision 13 would not get the test-first panel, or when a file under src/ is in no area and is not named as outside every one. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped.
+  keel-config:
+    name: keel config
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the Keel commit that .claude/settings.json pins
+        id: pin
+        run: |
+          sha="$(jq -er '.extraKnownMarketplaces.keel.source.ref' .claude/settings.json)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Check out Keel at that commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: quiet-node/keel
+          ref: ${{ steps.pin.outputs.sha }}
+          path: .keel
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Check how Keel classes Bagang's changes
+        env:
+          KEEL_SCRIPTS: .keel/scripts
+        run: python3 .github/scripts/test_keel_config.py
+
   # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
   required:
     name: required
     if: always()
-    needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns]
+    needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns, keel-config]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

@@ -410,7 +410,7 @@ printf '// changed\n' >>src/b.rs
 run stop-checks.sh "$(stop false)"
 check "change to modules a and b: b's failing test blocks the stop" 0 stdout '"decision": "block"'
 check "change to modules a and b: the tests are scoped to both" 0 stdout "cargo test --locked -- a:: b::"
-check "change to modules a and b: the reason ends with the reviewer sentence" 0 stdout 'A reviewer, the breaker, or the verifier never changes the branch and reports this failure as a finding instead (ADR-0027 decision 1)."'
+check "change to modules a and b: the reason ends with the reviewer sentence" 0 stdout 'A reviewer, the breaker, or the verifier never changes the branch and reports this failure as a finding instead (Keel SPEC section 6.1, ADR-0027 decision 1)."'
 run stop-checks.sh "$(subagent_stop)"
 check "same failure on SubagentStop: the subagent's stop is blocked" 0 stdout '"decision": "block"'
 run stop-checks.sh "$(stop true)"
