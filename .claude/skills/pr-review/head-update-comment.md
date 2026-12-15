@@ -2,7 +2,7 @@
 
 "The clean round must cover the last commit of the pull request: any push after it needs a new round, except a push that only merges the default branch into the branch, with no conflict to resolve." That push needs a green CI run, or its recorded stand-in of ADR-0026 decision 27, "and no new round, and the agent that leads the work records the new head's full hash in a comment." (ADR-0027 decision 7)
 
-- `<round>` is the full hash named by the last clean `## Review round` comment.
+- `<round>` is the full hash named by the last clean `## Review round` comment, or by the last round that a `## After round` comment made clean.
 - `<clean>` is the last recorded head: the `New head` hash in the latest `## Head brought up to date` comment posted after that round, or `<round>` when there is none. So a second push that only merges the default branch is checked against the first one, and passes.
 - `<new>` is the full head hash now (`gh pr view <n> --repo quiet-node/bagang --json headRefOid --jq .headRefOid`).
 
