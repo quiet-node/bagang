@@ -1,0 +1,174 @@
+# Bagang's values for Keel (Keel SPEC section 8; schema: schema/keel.schema.json at the pinned Keel commit).
+# Every value comes from a Bagang record, named beside it. The record wins over this file.
+version = 1
+
+# Read by the ticket checker and the reviewers.
+records = [
+  "CLAUDE.md",
+  "docs/decisions/",
+  "docs/prd/product-requirements.md",
+]
+
+[project]
+repo = "quiet-node/bagang"
+default_branch = "main"
+owners = ["quiet-node"]                      # CLAUDE.md, Issues: an agent acts only on issues written by the owner
+
+# ADR-0027 decision 3 (the four money invariants), ADR-0026 decisions 1 and 19, ADR-0005.
+# release_blocking follows ADR-0027 decision 3: a money or count defect gets money-loss. The others are left out
+# until the owner decides (Keel SPEC 11.1 item 3).
+[[invariants]]
+id = "counted-once"
+text = "Each transaction is counted once, and two real purchases of the same amount stay two."
+release_blocking = true
+
+[[invariants]]
+id = "never-below-reported"
+text = "A total is never below what the bank reported."
+release_blocking = true
+
+[[invariants]]
+id = "journaled"
+text = "Every change is journaled, in the same database transaction as the change."
+
+[[invariants]]
+id = "undo-step-back"
+text = "The owner keeps a step back, an undo."
+
+[[invariants]]
+id = "key-scope"
+text = "A key acts only within its scope."
+
+[[invariants]]
+id = "no-secret-in-logs"
+text = "No log line holds a key, a token, bank text, or a category name written by a client."
+
+[tickets]
+milestones = [9, 11, 13, 19, 31, 32]         # ADR-0021 decision 12, and any ticket labeled owner-trial
+
+[tickets.types]
+feature = "feat"
+bug = "fix"
+docs = "docs"
+tidy-up = "refactor"
+rules = "chore"
+test = "test"
+perf = "perf"
+
+[labels]
+needs_rewrite = "needs-rewrite"
+needs_decision = "needs-decision"
+release_blocking = "money-loss"
+bug = "bug"
+owner_trial = "owner-trial"
+slice_plan = "slice-plan"
+
+[commits]
+types = ["feat", "fix", "docs", "refactor", "chore", "test", "perf"]
+scopes = []
+signoff = true
+
+# Pull request branches open when Bagang adopted Keel; they keep their names.
+[branches]
+grandfathered = [
+  "docs/align-review-records",
+  "feat/214-exemption-helper",
+  "harness/217-mutants-advisory",
+  "harness/216-nightly-run",
+  "feat/184-separate-purchases",
+  "feat/219-scaling-tests",
+  "harness/221-fail-before-pass",
+  "feat/216-proptest-cases",
+  "harness/213-required-test-registry",
+  "feat/19-overview-trial-tests",
+  "harness/207-keel-adoption",
+]
+
+[pull_requests.size]
+limit = 500
+product_paths = ["src/**"]
+exclude = ["src/**/tests.rs", "src/storage/testing.rs"]
+
+[paths]
+# ADR-0021 decision 15. harness_check_command decides the pull request check and the review's rules panel; this
+# list sorts paths into classes. test_harness_paths.py fails when it and harness_paths.py differ.
+harness = [
+  ".github/",
+  ".claude/",
+  ".cargo/",
+  ".github",
+  ".claude",
+  ".cargo",
+  "CLAUDE.md",
+  "CODEOWNERS",
+  "deny.toml",
+  "rust-toolchain.toml",
+  "rust-toolchain",
+  "clippy.toml",
+  ".clippy.toml",
+  "docs/decisions/0020-code-layout-and-rust-tools.md",
+  "docs/decisions/0021-gates-and-harness-build-order.md",
+  "docs/decisions/0026-test-strategy-and-engineering-standards.md",
+  "docs/decisions/0027-pull-request-review.md",
+]
+# A glob list cannot express the [lints] and [profile.*] split of Cargo.toml, names compared without regard to
+# case, or symbolic links, so Bagang keeps its own check.
+harness_check_command = "python3 .github/scripts/harness_paths.py {base} {head}"
+tests = ["src/**/tests.rs", "tests/"]
+docs = ["**/*.md"]
+
+# ADR-0026 decision 13: money; the journal and undo; keys and authorization; upgrades; backup and restore;
+# import and duplicate matching; secrets.
+[paths.test_first]
+money = ["src/money.rs", "src/money/", "src/storage/overview.rs", "src/storage/overview/", "src/ops/overview.rs", "src/ops/overview/"]
+journal_and_undo = ["src/storage/journal.rs", "src/storage/journal/", "src/storage/undo.rs", "src/storage/undo/", "src/storage/owner_undo.rs", "src/storage/owner_undo/", "src/ops/undo.rs", "src/ops/undo/", "src/ops/owner_undo.rs", "src/ops/owner_undo/"]
+keys_and_authorization = ["src/key_file.rs", "src/key_file/", "src/storage/keys.rs", "src/ops/keys.rs", "src/ops/keys/", "src/server.rs", "src/server/"]
+upgrades = ["src/storage/upgrade.rs", "src/storage/upgrade/", "tests/upgrades/", "tests/engine/upgrades.rs"]
+backup_and_restore = ["src/storage/backup.rs", "src/storage/backup/", "src/storage/restore.rs", "src/storage/restore/", "src/ops/backup.rs", "src/ops/restore.rs", "src/ops/restore/"]
+import_and_matching = ["src/import.rs", "src/import/", "src/storage/imports.rs", "src/storage/imports/", "src/storage/duplicates.rs", "src/storage/duplicates/", "src/ops/imports.rs", "src/ops/imports/", "src/ops/duplicates.rs", "src/ops/duplicates/", "src/sync.rs", "src/sync/", "src/storage/sync.rs", "src/storage/sync/"]
+secrets = ["src/secret.rs", "src/secret/", "src/ops/plaid_keys.rs", "src/ops/plaid_keys/"]
+
+# ADR-0027 decision 15: the fixed list of paths that start the security check.
+[paths.risky]
+keys_and_authorization = ["src/key_file.rs", "src/key_file/", "src/ops.rs", "src/ops/keys.rs", "src/ops/keys/", "src/ops/plaid_keys.rs", "src/ops/plaid_keys/", "src/client.rs", "src/client/", "src/main.rs", "src/app.rs"]
+secrets = ["src/secret.rs", "src/secret/", "src/ops/restore.rs", "src/ops/restore/", "src/data_folder.rs", "src/data_folder/"]
+sign_in = ["src/sign_in.rs", "src/sign_in/", "src/ops/bank.rs", "src/ops/bank/"]
+http_and_mcp_servers = ["src/server.rs", "src/server/"]
+plaid = ["src/plaid.rs", "src/plaid/", "src/sync.rs", "src/sync/"]
+bank_text_and_file_parsing = ["src/bank_text.rs", "src/bank_text/", "src/import.rs", "src/import/"]
+sql_text = ["src/storage.rs", "src/storage/"]
+
+# The run: commands of .github/workflows/ci.yml.
+[commands]
+fast = [
+  "cargo fmt --check",
+  "cargo clippy --all-targets --locked -- -D warnings",
+]
+test = "cargo test --locked"
+test_list = "cargo test --locked -- --list"
+coverage = "cargo llvm-cov --locked --fail-under-lines 85"
+deny = "cargo deny --locked check advisories licenses bans sources"
+
+[tests]
+invariant_model = "the every_order property tests in src/storage/imports/tests.rs (ADR-0026 decision 1)"
+assertions = ["assert!", "assert_eq!", "assert_ne!", "prop_assert!", "prop_assert_eq!", "prop_assert_ne!"]
+test_name_regex = ": test$"
+timing_patterns = ["tokio::time", "thread::sleep", "Instant", "reqwest", "TcpListener"]   # .github/scripts/loaded_reruns.py
+reruns = 20
+load = "two busy loops for each CPU core (.github/scripts/loaded_reruns.py)"
+coverage_floor_percent = 85                  # ADR-0026 decision 24
+
+[review]
+round_cap = 3                                # ADR-0027 decision 6: an owned defect open after round 3 means a split or redesign
+invariants_lens_text = "Can the change lose, duplicate, or miscount a transaction or a cent, and can a crash or a repeat leave a wrong state?"   # ADR-0027 decision 2
+breaker_invariants = ["counted-once", "never-below-reported", "journaled", "undo-step-back"]   # ADR-0027 decision 14
+single_source_rules = ["money", "count", "undo"]   # ADR-0027 decision 3
+
+# ADR-0027 decisions 2, 4, and 14. Keel fixes the verifier and the security check on Opus.
+[review.models]
+gate_weakening = "opus"
+records = "sonnet"
+correctness = { harness_or_test_first = "opus", otherwise = "sonnet" }
+tests_and_simplicity = "sonnet"
+invariants_lens = "opus"
+breaker = "opus"
