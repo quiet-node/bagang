@@ -118,15 +118,57 @@ tests = ["src/**/tests.rs", "tests/"]
 docs = ["**/*.md"]
 
 # ADR-0026 decision 13: money; the journal and undo; keys and authorization; upgrades; backup and restore;
-# import and duplicate matching; secrets.
+# import and duplicate matching; secrets; and any other change that can lose data. Each group lists the modules
+# whose code is in that area, read from the code: what holds or totals an amount or decides what is counted, what
+# writes the journal, and so on. .github/scripts/test_keel_config.py fails when a file under src/ is in no group
+# and is not named there as outside every area.
 [paths.test_first]
-money = ["src/money.rs", "src/money/", "src/storage/overview.rs", "src/storage/overview/", "src/ops/overview.rs", "src/ops/overview/"]
-journal_and_undo = ["src/storage/journal.rs", "src/storage/journal/", "src/storage/undo.rs", "src/storage/undo/", "src/storage/owner_undo.rs", "src/storage/owner_undo/", "src/ops/undo.rs", "src/ops/undo/", "src/ops/owner_undo.rs", "src/ops/owner_undo/"]
-keys_and_authorization = ["src/key_file.rs", "src/key_file/", "src/storage/keys.rs", "src/ops/keys.rs", "src/ops/keys/", "src/server.rs", "src/server/"]
+money = [
+  "src/money.rs", "src/money/", "src/storage/overview.rs", "src/storage/overview/", "src/ops/overview.rs", "src/ops/overview/",
+  "src/storage/find.rs", "src/ops/find.rs", "src/ops/find/", "src/ops/work_queue.rs", "src/ops/work_queue/",
+]
+journal_and_undo = [
+  "src/storage.rs", "src/storage/tests.rs", "src/storage/journal.rs", "src/storage/journal/",
+  "src/storage/undo.rs", "src/storage/undo/", "src/storage/owner_undo.rs", "src/storage/owner_undo/",
+  "src/ops/undo.rs", "src/ops/undo/", "src/ops/owner_undo.rs", "src/ops/owner_undo/",
+  "src/storage/accounts.rs", "src/storage/accounts/", "src/ops/accounts.rs", "src/ops/accounts/",
+  "src/storage/categories.rs", "src/storage/categories/", "src/ops/categories.rs", "src/ops/categories/",
+  "src/storage/category_requests.rs", "src/storage/category_requests/", "src/ops/category_requests.rs", "src/ops/category_requests/",
+  "src/storage/rules.rs", "src/storage/rules/", "src/ops/classify.rs", "src/ops/classify/",
+  "src/storage/correct.rs", "src/ops/correct.rs", "src/ops/correct/",
+  "tests/engine/operations.rs", "tests/engine/accounts.rs",
+]
+keys_and_authorization = [
+  "src/key_file.rs", "src/key_file/", "src/storage/keys.rs", "src/ops.rs", "src/ops/tests.rs",
+  "src/ops/keys.rs", "src/ops/keys/", "src/server.rs", "src/server/", "src/client.rs", "src/client/tests.rs",
+  "src/main.rs", "src/app.rs",
+  "tests/engine/keys.rs", "tests/engine/mcp.rs", "tests/engine/server.rs",
+]
 upgrades = ["src/storage/upgrade.rs", "src/storage/upgrade/", "tests/upgrades/", "tests/engine/upgrades.rs"]
-backup_and_restore = ["src/storage/backup.rs", "src/storage/backup/", "src/storage/restore.rs", "src/storage/restore/", "src/ops/backup.rs", "src/ops/restore.rs", "src/ops/restore/"]
-import_and_matching = ["src/import.rs", "src/import/", "src/storage/imports.rs", "src/storage/imports/", "src/storage/duplicates.rs", "src/storage/duplicates/", "src/ops/imports.rs", "src/ops/imports/", "src/ops/duplicates.rs", "src/ops/duplicates/", "src/sync.rs", "src/sync/", "src/storage/sync.rs", "src/storage/sync/"]
-secrets = ["src/secret.rs", "src/secret/", "src/ops/plaid_keys.rs", "src/ops/plaid_keys/"]
+backup_and_restore = [
+  "src/storage/backup.rs", "src/storage/backup/", "src/storage/restore.rs", "src/storage/restore/",
+  "src/ops/backup.rs", "src/ops/restore.rs", "src/ops/restore/",
+  "tests/engine/backup.rs", "tests/engine/restore.rs",
+]
+import_and_matching = [
+  "src/import.rs", "src/import/", "src/bank_text.rs", "src/bank_text/",
+  "src/storage/imports.rs", "src/storage/imports/", "src/storage/duplicates.rs", "src/storage/duplicates/",
+  "src/ops/imports.rs", "src/ops/imports/", "src/ops/duplicates.rs", "src/ops/duplicates/",
+  "src/sync.rs", "src/sync/", "src/storage/sync.rs", "src/storage/sync/", "src/plaid.rs", "src/plaid/",
+  "src/storage/testing.rs",
+  "tests/engine/imports.rs",
+]
+secrets = [
+  "src/secret.rs", "src/secret/", "src/ops/plaid_keys.rs", "src/ops/plaid_keys/",
+  "src/sign_in.rs", "src/sign_in/", "src/storage/sign_in.rs", "src/storage/sign_in/", "src/ops/bank.rs", "src/ops/bank/",
+  "tests/engine/bank.rs",
+]
+data_folder_and_storage = [
+  "src/data_folder.rs", "src/data_folder/", "src/settings.rs", "src/settings/",
+  "src/storage/connection.rs", "src/storage/worker.rs", "src/storage/jobs.rs", "src/storage/jobs/",
+  "src/scheduler.rs", "src/scheduler/",
+  "tests/engine/startup.rs",
+]
 
 # ADR-0027 decision 15: the fixed list of paths that start the security check.
 [paths.risky]
