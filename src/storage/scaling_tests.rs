@@ -1,0 +1,333 @@
+//! Scaling tests (issue #219): each busy storage operation runs on real SQLite at N and at 10N, and its work, counted as SQLite virtual machine steps, must grow by less than 25 times. Linear work grows by 10 times, quadratic by 100. A step count is the same on every machine and every run, so these tests read no clock.
+//!
+//! The scaling tests are ignored until they have run stable in CI (`cargo test -- --ignored`). The harness test at the end runs every scenario at a small size on each default test run, so the harness cannot rot while they are ignored.
+
+use super::journal::write_batch;
+use super::testing::add_rule;
+use super::upgrade;
+use super::{
+    AccountId, Actor, BatchId, CategoryId, Format, ImportedRow, KeyId, Mode, NewBatch, Operation,
+    Reader, StorageError, TransactionId, connection, imports,
+};
+use crate::bank_text::BankText;
+use crate::money::Cents;
+use jiff::civil::Date;
+use rusqlite::{Connection, params};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The most a 10-fold input may grow the steps: a count at 10N must be under this many times the count at N.
+const MAX_GROWTH: u64 = 25;
+
+/// A run that was stopped for going over its budget, or the steps it took.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Steps(u64),
+    OverBudget,
+}
+
+/// A database with one open account and one agent key, on a connection that counts steps.
+struct Bench {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    conn: Connection,
+    account: AccountId,
+    key: KeyId,
+}
+
+fn now() -> jiff::Timestamp {
+    jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap()
+}
+
+fn batch(actor: Actor, operation: Operation) -> NewBatch {
+    NewBatch {
+        actor,
+        operation,
+        now: now(),
+    }
+}
+
+impl Bench {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::DATABASE_FILE);
+        let mut conn = connection::open(&path, connection::Role::Writer).unwrap();
+        upgrade::run(&mut conn, upgrade::STEPS).unwrap();
+        let (_, account) = write_batch(
+            &mut conn,
+            &batch(Actor::Owner, Operation::CreateAccount),
+            Mode::Save,
+            |journal| journal.create_account("Checking"),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO batches (created_at, actor, operation) VALUES (1, 'owner', 'create_key')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO keys (name, kind, hash, created_batch_id) VALUES ('claude', 'full', zeroblob(32), last_insert_rowid())",
+            [],
+        )
+        .unwrap();
+        let key = KeyId(conn.last_insert_rowid());
+        Self {
+            _dir: dir,
+            path,
+            conn,
+            account,
+            key,
+        }
+    }
+
+    /// Stores `count` posted transactions of the account, each linked to one live file import, as one earlier import left them, with a distinct amount each: the posted date cycles through 28 days, so amount and date together name one transaction. A row whose number is a multiple of `every`, or a row with `every` of 0, reads like the merchant `NEWMERCHANT`; the others read `SHOP`. With `mixed`, every 5th transaction has no category, the others one of the first 20 categories, and every 7th is pending.
+    fn seed(&self, count: usize, every: usize, mixed: bool) {
+        let count = i64::try_from(count).unwrap();
+        let every = i64::try_from(every).unwrap();
+        self.conn
+            .execute(
+                "INSERT INTO batches (created_at, actor, operation) VALUES (2, 'owner', 'import_file')",
+                [],
+            )
+            .unwrap();
+        let seed_batch = self.conn.last_insert_rowid();
+        self.conn
+            .execute(
+                "INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (?1, 'earlier.csv', 'csv', 1)",
+                params![self.account.0],
+            )
+            .unwrap();
+        let import = self.conn.last_insert_rowid();
+        self.conn
+            .execute(
+                "WITH RECURSIVE numbers (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ?1)
+                 INSERT INTO transactions (account_id, amount, posted_date, description, state, category_id, category_set_by_batch_id)
+                 SELECT ?2, n, '2026-01-' || printf('%02d', 1 + n % 28),
+                        CASE WHEN ?3 > 0 AND n % ?3 = 0 THEN 'NEWMERCHANT ' || n ELSE 'SHOP ' || n END,
+                        CASE WHEN ?4 AND n % 7 = 0 THEN 'pending' ELSE 'posted' END,
+                        CASE WHEN ?4 AND n % 5 <> 0 THEN 1 + n % 20 END,
+                        CASE WHEN ?4 AND n % 5 <> 0 THEN ?5 END
+                 FROM numbers",
+                params![count, self.account.0, every, mixed, seed_batch],
+            )
+            .unwrap();
+        self.conn
+            .execute(
+                "INSERT INTO transaction_links (transaction_id, file_import_id) SELECT id, ?1 FROM transactions",
+                params![import],
+            )
+            .unwrap();
+    }
+
+    /// Runs `operation` on the connection with a step counter that stops it once it passes `budget` steps.
+    fn count<T>(
+        &mut self,
+        budget: u64,
+        operation: impl FnOnce(&mut Connection) -> Result<T, StorageError>,
+    ) -> Outcome {
+        let steps = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&steps);
+        // One call for every instruction: a statement of fewer instructions than the period would otherwise never reach it.
+        self.conn
+            .progress_handler(
+                1,
+                Some(move || counter.fetch_add(1, Ordering::Relaxed) + 1 > budget),
+            )
+            .unwrap();
+        let result = operation(&mut self.conn);
+        self.conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        let steps = steps.load(Ordering::Relaxed);
+        if steps > budget {
+            return Outcome::OverBudget;
+        }
+        result.unwrap();
+        Outcome::Steps(steps)
+    }
+}
+
+/// Runs `run` at a tenth of `size`, at `size`, and at ten times `size`, and fails unless the steps grew by less than [`MAX_GROWTH`] times from each run to the next. The pair `size` and ten times `size` is the gate; the run at a tenth of `size` only lets a quadratic operation fail early, because each run is stopped once it passes its limit instead of running on.
+fn assert_scales(what: &str, size: usize, run: impl Fn(usize, u64) -> Outcome) {
+    let mut previous: Option<(usize, u64)> = None;
+    for current in [size / 10, size, size * 10] {
+        let limit = previous.map_or(u64::MAX, |(_, steps)| steps * MAX_GROWTH);
+        let Outcome::Steps(steps) = run(current, limit) else {
+            let (before, base) = previous.unwrap();
+            panic!(
+                "{what}: {base} steps at {before}, over {limit} (more than {MAX_GROWTH} times) at {current}"
+            );
+        };
+        if let Some((before, base)) = previous {
+            assert!(
+                steps < limit,
+                "{what}: {base} steps at {before}, {steps} at {current}, not under {MAX_GROWTH} times"
+            );
+            println!(
+                "{what}: {before} -> {base} steps, {current} -> {steps} steps, growth {}.{:02} times",
+                steps * 100 / base / 100,
+                steps * 100 / base % 100,
+            );
+        }
+        previous = Some((current, steps));
+    }
+}
+
+/// The rows of the file an import stores: half read like a transaction the account holds (the same amount and date, in the order the earlier import stored them), and half are new, with an amount of their own.
+fn import_rows(count: usize) -> Vec<ImportedRow> {
+    (1..=count)
+        .map(|n| {
+            let amount = i64::try_from(n).unwrap();
+            let day = 1 + amount % 28;
+            ImportedRow {
+                identifier: None,
+                posted: format!("2026-01-{day:02}").parse::<Date>().unwrap(),
+                amount: Cents::new(if n % 2 == 0 { amount } else { -amount }),
+                description: BankText::new(format!("SHOP {n}")),
+            }
+        })
+        .collect()
+}
+
+/// `import_file` of `size` rows into an account that holds `size` transactions.
+fn import(size: usize, budget: u64) -> Outcome {
+    let mut bench = Bench::new();
+    bench.seed(size, 0, false);
+    let rows = import_rows(size);
+    let account = bench.account;
+    bench.count(budget, |conn| {
+        write_batch(
+            conn,
+            &batch(Actor::Owner, Operation::ImportFile),
+            Mode::Save,
+            |journal| journal.import_file(account, "march.csv", Format::Csv, &rows),
+        )
+    })
+}
+
+/// `sweep_queue` of a queue of `size` transactions, half of which the new rule matches, against 200 rules in force, the new one among them.
+fn sweep(size: usize, budget: u64) -> Outcome {
+    let mut bench = Bench::new();
+    bench.seed(size, 2, false);
+    for number in 1..200 {
+        add_rule(&bench.path, &format!("STORE {number:03}"), 1 + number % 16);
+    }
+    let new_rule = add_rule(&bench.path, "NEWMERCHANT", 2);
+    let key = bench.key;
+    bench.count(budget, |conn| {
+        write_batch(
+            conn,
+            &batch(Actor::Agent(key), Operation::Classify),
+            Mode::Save,
+            |journal| journal.sweep_queue(&[new_rule]),
+        )
+    })
+}
+
+/// `Reader::overview` over `size` transactions posted in the period asked for.
+fn overview(size: usize, budget: u64) -> Outcome {
+    let mut bench = Bench::new();
+    bench.seed(size, 0, true);
+    bench.count(budget, |conn| {
+        Reader { conn }.overview(
+            "2026-01-01".parse::<Date>().unwrap(),
+            "2026-01-31".parse::<Date>().unwrap(),
+        )
+    })
+}
+
+/// `Journal::undo` of an agent's batch that classified `size` transactions.
+fn undo(size: usize, budget: u64) -> Outcome {
+    let mut bench = Bench::new();
+    bench.seed(size, 0, false);
+    let key = bench.key;
+    let (made, ()) = write_batch(
+        &mut bench.conn,
+        &batch(Actor::Agent(key), Operation::Classify),
+        Mode::Save,
+        |journal| {
+            for number in 1..=size {
+                let transaction = TransactionId(i64::try_from(number).unwrap());
+                journal.classify(transaction, CategoryId(1), None)?;
+            }
+            Ok::<_, StorageError>(())
+        },
+    )
+    .unwrap();
+    let target: BatchId = made.unwrap();
+    bench.count(budget, |conn| {
+        write_batch(
+            conn,
+            &batch(Actor::Agent(key), Operation::Undo),
+            Mode::Save,
+            |journal| journal.undo(target),
+        )
+    })
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn importing_a_file_scales_linearly_with_the_rows_held_and_imported() {
+    assert_scales("import_file", 5_000, import);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn sweeping_the_queue_scales_linearly_with_the_queue() {
+    assert_scales("sweep_queue", 1_000, sweep);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn the_overview_scales_linearly_with_the_transactions_in_range() {
+    assert_scales("overview", 10_000, overview);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn an_undo_scales_linearly_with_the_changes_of_its_batch() {
+    assert_scales("undo", 1_000, undo);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn the_import_match_query_reads_an_index_and_scans_no_transactions() {
+    let bench = Bench::new();
+    let plan: Vec<String> = bench
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", imports::MATCH))
+        .unwrap()
+        .query_map(params![bench.account.0, 645, "2026-12-01", 1], |row| {
+            row.get(3)
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("INDEX transactions_by_match")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter().all(|step| {
+            let mut words = step.split_whitespace();
+            (words.next(), words.next()) != (Some("SCAN"), Some("transactions"))
+        }),
+        "{plan:?}"
+    );
+}
+
+/// Every scenario runs at a small size on each default test run: the steps are counted, and a run over its budget is stopped.
+#[test]
+fn every_scenario_counts_steps_at_a_small_size_and_stops_over_budget() {
+    for (what, run) in [
+        ("import", import as fn(usize, u64) -> Outcome),
+        ("sweep", sweep),
+        ("overview", overview),
+        ("undo", undo),
+    ] {
+        let Outcome::Steps(steps) = run(20, u64::MAX) else {
+            panic!("{what}: stopped without a budget");
+        };
+        assert!(steps > 0, "{what}");
+        assert_eq!(run(20, 1), Outcome::OverBudget, "{what}");
+    }
+}
