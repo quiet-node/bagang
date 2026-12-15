@@ -3,6 +3,7 @@ storage::imports::tests::syncs_removals_imports_and_exclusions_in_every_order_co
 storage::undo::tests::a_batch_applied_and_undone_leaves_the_state_as_it_was | ADR-0026 decision 2
 storage::undo::tests::a_correction_applied_and_undone_leaves_the_state_as_it_was | ADR-0026 decision 2
 storage::owner_undo::tests::an_owner_batch_applied_and_undone_leaves_the_state_as_it_was | ADR-0026 decision 2
+storage::owner_undo::tests::an_approved_category_change_applied_and_undone_leaves_the_ledger_as_it_was | ADR-0026 decision 2
 storage::journal::tests::every_change_has_its_journal_entry | ADR-0026 decision 3
 storage::sync::tests::every_change_from_the_provider_has_its_journal_entry | ADR-0026 decision 3
 storage::rules::tests::every_category_and_rule_has_its_entry_and_a_preview_or_refusal_writes_none | ADR-0026 decision 3
