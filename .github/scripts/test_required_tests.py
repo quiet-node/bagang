@@ -88,6 +88,30 @@ def run_case(registry, listing):
         return result.returncode, result.stdout + result.stderr
 
 
+REAL_REGISTRY = Path(__file__).resolve().parent.parent / "required-tests.txt"
+
+# Tests that carry the ADR-0026 decision 2 (undo restores the state) or decision 3 (every change has its journal entry) property.
+DECISION_2_AND_3_TESTS = [
+    "storage::undo::tests::a_batch_applied_and_undone_leaves_the_state_as_it_was",
+    "storage::journal::tests::every_change_has_its_journal_entry",
+    "storage::sync::tests::every_change_from_the_provider_has_its_journal_entry",
+    "storage::rules::tests::every_category_and_rule_has_its_entry_and_a_preview_or_refusal_writes_none",
+    "storage::category_requests::tests::every_change_an_approval_makes_has_its_journal_entry_and_the_grand_total_stays",
+    "storage::owner_undo::tests::an_owner_batch_applied_and_undone_leaves_the_state_as_it_was",
+    "storage::undo::tests::a_correction_applied_and_undone_leaves_the_state_as_it_was",
+]
+
+
+def real_registry_missing():
+    """Return the decision 2 and 3 tests that the real registry file does not list."""
+    listed = {
+        line.split("|")[0].strip()
+        for line in REAL_REGISTRY.read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    }
+    return [name for name in DECISION_2_AND_3_TESTS if name not in listed]
+
+
 def main():
     failures = 0
     for name, registry, listing, expected, text in CASES:
@@ -102,7 +126,14 @@ def main():
     ok = code == 2
     print(f"{'ok' if ok else 'FAIL':4} expected 2, got {code}: unreadable files")
     failures += 0 if ok else 1
-    print(f"{len(CASES) + 1 - failures} of {len(CASES) + 1} cases passed.")
+    missing = real_registry_missing()
+    ok = not missing
+    print(f"{'ok' if ok else 'FAIL':4} the real registry lists every test that names decision 2 or 3")
+    if not ok:
+        failures += 1
+        print("not listed: " + ", ".join(missing))
+    total = len(CASES) + 2
+    print(f"{total - failures} of {total} cases passed.")
     return 1 if failures else 0
 
 
