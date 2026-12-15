@@ -771,7 +771,7 @@ impl OpError {
                 cause: CountedTwice::Moved,
                 ..
             } => {
-                "nothing changed; the second transaction named holds the purchase the duplicate mark kept now, reached through bank link moves made after the mark, which cannot be undone, so the mark says the two transactions named are one purchase: while the second is counted, the purchase is counted through it; while it is not, nothing counts the purchase until a source reports it again, and when the import that reports it is excluded, undo that exclusion. When they are two separate purchases, confirm it with bagang separate <first> --from <second>, which ends the mark and counts both; undo that with bagang undo <batch> --owner. One purchase that a bank connected again reports in another account is one purchase: leave its mark"
+                "nothing changed; the second transaction named holds the purchase the duplicate mark kept now, reached through bank link moves made after the mark, which cannot be undone, so the mark stays and says the two transactions named are one purchase: while the second transaction named is counted, the purchase is counted through it; while it is not, nothing counts the purchase until a source reports it again, and when the import that reports it is excluded, undo that exclusion. When the two are separate purchases, confirm it with bagang separate <first> --from <second>, which ends the mark and counts both; undo that with bagang undo <batch> --owner. One purchase that a bank connected again reports in another account is one purchase: leave its mark"
             }
             Self::DuplicateOfItself { .. } => {
                 "name the copy to mark and, with --of, the other transaction to keep"

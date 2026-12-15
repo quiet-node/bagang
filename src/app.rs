@@ -131,7 +131,7 @@ pub enum Command {
         /// Show what would change, and save nothing.
         #[arg(long)]
         preview: bool,
-        /// Undo an owner batch instead: the exclusion of an import, the closing of an account, a duplicate mark, or an approved rename, merge, or change of kind of a category. Each command that writes such a batch prints its identifier. An owner command: it needs no key and runs over the owner socket. An approved new category is not undone; merge it into another. Any other owner batch, and a bank sync, cannot be undone.
+        /// Undo an owner batch instead: the exclusion of an import, the closing of an account, a duplicate mark, the separation of two purchases, or an approved rename, merge, or change of kind of a category. Each command that writes such a batch prints its identifier. An owner command: it needs no key and runs over the owner socket. An approved new category is not undone; merge it into another. Any other owner batch, and a bank sync, cannot be undone.
         #[arg(long, conflicts_with = "preview")]
         owner: bool,
     },

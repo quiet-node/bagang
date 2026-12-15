@@ -5553,7 +5553,7 @@ fn a_file_s_row_marked_onto_a_provider_copy_corrected_onto_another_file_s_amount
             &refused,
             StorageError::UndoWouldCountTwice {
                 transactions,
-                cause: crate::storage::CountedTwice::Kept,
+                cause: crate::storage::CountedTwice::Moved,
                 ..
             } if *transactions == [TransactionId(2), TransactionId(3)]
         ),
@@ -5606,7 +5606,7 @@ fn the_undo_of_a_mark_from_another_account_stays_refused_after_the_provider_remo
             &refused,
             StorageError::UndoWouldCountTwice {
                 transactions,
-                cause: crate::storage::CountedTwice::Kept,
+                cause: crate::storage::CountedTwice::Moved,
                 ..
             } if *transactions == [TransactionId(2), TransactionId(3)]
         ),
@@ -5679,7 +5679,7 @@ fn the_undo_of_a_mark_whose_kept_copy_came_back_on_another_file_s_copy_of_the_sa
             &refused,
             StorageError::UndoWouldCountTwice {
                 transactions,
-                cause: crate::storage::CountedTwice::Kept,
+                cause: crate::storage::CountedTwice::Moved,
                 ..
             } if *transactions == [TransactionId(2), TransactionId(3)]
         ),

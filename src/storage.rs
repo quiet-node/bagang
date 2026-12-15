@@ -91,10 +91,6 @@ pub(crate) enum CountedTwice {
     /// The undo of a duplicate mark would count the first transaction named beside the second, which the kept transaction's later marks, and moved links, lead to (ADR-0006 decision 9).
     Kept,
     /// The undo of a duplicate mark would count the first transaction named beside the second, which bank link moves made after the mark, and no later mark, lead to (ADR-0006 decision 9). Whether the two are one purchase is the owner's call, which the owner's separation of the two answers.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "refused by the undo of a mark, #184")
-    )]
     Moved,
 }
 
@@ -226,10 +222,6 @@ pub(crate) enum StorageError {
         of: TransactionId,
     },
     /// The owner's separation of `transaction` from `from` is refused: the duplicate mark of `transaction` does not lead to `from` through bank link moves alone (ADR-0006 decision 9).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "refused by the separation, #184")
-    )]
     #[error(
         "the duplicate mark does not lead to the transaction named through bank link moves alone"
     )]

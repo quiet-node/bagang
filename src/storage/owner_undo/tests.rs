@@ -799,7 +799,7 @@ fn the_undo_of_a_mark_between_two_purchases_the_provider_reports_stays_refused_o
             StorageError::UndoWouldCountTwice {
                 batch,
                 transactions,
-                cause: crate::storage::CountedTwice::Kept,
+                cause: crate::storage::CountedTwice::Moved,
             } if *batch == mark && *transactions == [TransactionId(1), TransactionId(3)]
         ),
         "no source reports T1 any longer, so the moves decide: {error:?}"
