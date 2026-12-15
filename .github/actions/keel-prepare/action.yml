@@ -1,0 +1,11 @@
+# Run by Keel's pull request check (quiet-node/keel .github/workflows/pr-check.yml) from the base commit, before it lists the tests with commands.test_list of .claude/keel.toml. That workflow checks the base commit out into base/, so the pinned compiler of base/rust-toolchain.toml is installed from there.
+name: Keel prepare
+description: Install the pinned Rust compiler that cargo test --list needs.
+
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned compiler
+      shell: bash
+      working-directory: base
+      run: rustup toolchain install

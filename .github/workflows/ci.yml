@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, edited, synchronize, reopened]
   push:
     branches: [main]
   workflow_dispatch:
@@ -272,16 +273,26 @@ jobs:
         run: python3 .github/scripts/test_keel_config.py
 
   # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
+  # Keel's pull request check (Keel README, "Adopting Keel in a project"). It reads keel.toml from the base commit, so a pull request cannot change the rules it is judged by.
+  keel:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    uses: quiet-node/keel/.github/workflows/pr-check.yml@51a967119fc6b080c4822e9eda63cef7e8f9f9cf
+
   required:
     name: required
     if: always()
-    needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns, keel-config]
+    needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns, keel-config, keel]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Fail unless every needed job succeeded
+      - name: Fail unless every needed job succeeded, except Keel's check, which runs only on pull requests
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
+          RESULTS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
         run: |
           echo "$RESULTS"
-          echo "$RESULTS" | jq -e 'all(. == "success")'
+          echo "$RESULTS" | jq -e --arg event "$EVENT" 'to_entries | all(.value.result == "success" or (.key == "keel" and $event != "pull_request" and .value.result == "skipped"))'

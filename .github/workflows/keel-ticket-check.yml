@@ -1,0 +1,15 @@
+# Copy to .github/workflows/keel-ticket-check.yml in the project.
+# Replace the zeros with the full 40-character Keel commit hash to adopt; `python3 scripts/pin.py move . --to <hash>` moves it later.
+name: Keel ticket check
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  ticket-check:
+    uses: quiet-node/keel/.github/workflows/ticket-check.yml@51a967119fc6b080c4822e9eda63cef7e8f9f9cf
