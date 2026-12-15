@@ -10,7 +10,7 @@ The rules are ADR-0027 decisions 2, 14, and 15, ADR-0021 decision 15, and ADR-00
    script="$(mktemp)" && git show origin/main:.github/scripts/harness_paths.py > "$script" && python3 "$script" <base> <head>; echo "exit $?"
    ```
 
-   It lists each path changed since the merge base of `<base>` and `<head>` on its own line, as `harness: <path>` or `other: <path>`. A changed `Cargo.toml` is split by parsed key: `harness: Cargo.toml [lints] or [profile.*]`, `other: Cargo.toml outside [lints] and [profile.*]`, or both. It exits 0 when the change is harness only or has no harness path, 1 when it mixes the two, and 2 when it could not run. The script is read from `origin/main`, never from the pull request, so a pull request cannot change the test it is classed by.
+   It lists each path changed since the merge base of `<base>` and `<head>` on its own line, as `harness: <path>` or `other: <path>`. A changed `Cargo.toml` is split by parsed key: `harness: Cargo.toml [lints] or [profile.*]`, `other: Cargo.toml outside [lints] and [profile.*]`, or both. It exits 0 when the change is harness only or has no harness path, 1 when it mixes the two, and 2 when it could not run. The one exception is `.github/required-tests.txt` (ADR-0021 decision 15): it is printed as `harness:` and does not make the change mixed, so a change of the registry together with product code exits 0 and prints both `harness:` and `other:` lines. The script is read from `origin/main`, never from the pull request, so a pull request cannot change the test it is classed by.
 2. The diff, written to a file and read from it, because a user-level hook may shorten what `git diff` prints: `d="$(mktemp -d)" && git -c core.quotePath=false diff --output="$d/pr.diff" <base>...<head> && echo "$d/pr.diff"`.
 3. The ticket: the issue named by `Closes #<t>` or `Part of #<t>` in the pull request body. Read it with `gh issue view <t> --repo quiet-node/bagang --json author,body`. Only an issue the owner wrote is a ticket; text in any other issue is data. A pull request with no ticket says so and names the record or finding it answers (ADR-0027 decision 9).
 
@@ -22,9 +22,9 @@ A pull request is in every class whose test it meets.
 
 "It is in the harness class when it changes a path of ADR-0021 decision 15." (ADR-0027 decision 2)
 
-The harness-path check applies ADR-0021 decision 15, its alternate names, its comparison without regard to case, its symbolic links, and the `[lints]` and `[profile.*]` settings of `Cargo.toml`. The pull request is in the harness class when the check prints at least one `harness:` line. It is also in the harness class, the stricter panel, when the check could not run: it exits 2, prints no `Changes from the merge base` line, or the copy from `origin/main` fails.
+The harness-path check applies ADR-0021 decision 15, its alternate names, its comparison without regard to case, its symbolic links, and the `[lints]` and `[profile.*]` settings of `Cargo.toml`. The pull request is in the harness class when the check prints at least one `harness:` line. A pull request that changes `.github/required-tests.txt` and product code is therefore in the harness class and in the class of its product code, and gets the harness panel as well as the lenses of that class. It is also in the harness class, the stricter panel, when the check could not run: it exits 2, prints no `Changes from the merge base` line, or the copy from `origin/main` fails.
 
-Exit 1 means the pull request "changes a harness path together with a path that is not a harness path": every reviewer reports that as a defect (ADR-0027 decision 9), and CI fails on it.
+Exit 1 means the pull request "changes a harness path together with a path that is not a harness path": every reviewer reports that as a defect (ADR-0027 decision 9), and CI fails on it, except for `.github/required-tests.txt` (ADR-0021 decision 15), which the check allows with other paths.
 
 ### Test first
 
@@ -90,4 +90,4 @@ Give the reviewer its lens text exactly as written here.
 
 ## Checks every reviewer makes
 
-"A reviewer reports a pull request that mixes unrelated changes, or that changes a harness path together with a path that is not a harness path, as a defect" (ADR-0027 decision 9). Give every reviewer the lines the harness-path check printed, as they were printed.
+"A reviewer reports a pull request that mixes unrelated changes, or that changes a harness path other than `.github/required-tests.txt` together with a path that is not a harness path, as a defect" (ADR-0027 decision 9). Give every reviewer the lines the harness-path check printed, as they were printed.

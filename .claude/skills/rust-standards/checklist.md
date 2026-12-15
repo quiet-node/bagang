@@ -26,7 +26,7 @@ Walk this list before a commit and in a review. The checklist passes only when e
 - Does `src/main.rs` do more than parse input and call into `src/lib.rs` (issue #7)?
 - Does the change touch a test-first area, and were its tests written first (ADR-0026 decision 13)?
 - Does the change add a package that no record names, and does the pull request say why (ADR-0020 decision 4)?
-- Does the pull request change a harness path of ADR-0021 decision 15 together with any other path?
+- Does the pull request change a harness path of ADR-0021 decision 15 together with any other path? (`.github/required-tests.txt` may change with product code.)
 
 ## Helper searches
 
