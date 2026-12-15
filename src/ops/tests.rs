@@ -12,7 +12,8 @@ use super::{
 use super::{CorrectRequest, Correction, correct};
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
 use super::{
-    MarkDuplicateRequest, OwnerUndoRequest, UndoRequest, mark_duplicate, owner_undo, undo,
+    MarkDuplicateRequest, OwnerUndoRequest, SeparatePurchasesRequest, UndoRequest, mark_duplicate,
+    owner_undo, separate_purchases, undo,
 };
 use super::{OverviewRequest, overview};
 use crate::import::csv::{CsvError, Problem, Unreadable};
@@ -166,6 +167,11 @@ fn every_error() -> Vec<OpError> {
             transactions: vec![TransactionId(1), TransactionId(2)],
             cause: crate::storage::CountedTwice::Kept,
         },
+        OpError::UndoWouldCountTwice {
+            batch: BatchId(2),
+            transactions: vec![TransactionId(1), TransactionId(2)],
+            cause: crate::storage::CountedTwice::Moved,
+        },
         OpError::DuplicateOfItself {
             transaction: TransactionId(5),
         },
@@ -178,6 +184,10 @@ fn every_error() -> Vec<OpError> {
         OpError::AlreadyMarked {
             transaction: TransactionId(5),
             of: TransactionId(4),
+        },
+        OpError::NotSeparable {
+            transaction: TransactionId(5),
+            from: TransactionId(4),
         },
         OpError::RuleNotFound { rule: RuleId(4) },
         OpError::CategoryDiffers {
@@ -270,7 +280,8 @@ fn every_error() -> Vec<OpError> {
             OpError::DuplicateOfItself { .. }
             | OpError::KeptNotCounted { .. }
             | OpError::TransactionPending { .. }
-            | OpError::AlreadyMarked { .. } => {}
+            | OpError::AlreadyMarked { .. }
+            | OpError::NotSeparable { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
             | OpError::CategoryKindUnchanged { .. }
@@ -294,7 +305,8 @@ fn codes_are_stable() {
                 OpError::UndoWouldCountTwice {
                     cause: crate::storage::CountedTwice::Reported
                         | crate::storage::CountedTwice::KeptCopies
-                        | crate::storage::CountedTwice::Kept,
+                        | crate::storage::CountedTwice::Kept
+                        | crate::storage::CountedTwice::Moved,
                     ..
                 }
             )
@@ -349,6 +361,7 @@ fn codes_are_stable() {
             "key_unknown",
             "merchant_category_conflict",
             "not_allowed",
+            "not_separable",
             "old_name_taken",
             "origin_refused",
             "plaid_environment_mismatch",
@@ -461,6 +474,13 @@ fn a_storage_error_maps_to_its_code() {
             of: TransactionId(4),
         }),
         "already_marked"
+    );
+    assert_eq!(
+        code(StorageError::NotSeparable {
+            transaction: TransactionId(5),
+            from: TransactionId(4),
+        }),
+        "not_separable"
     );
     let refused = OpError::from(StorageError::UndoWouldCountTwice {
         batch: BatchId(7),
@@ -879,6 +899,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("correct", [false, false, true, false]),
     ("owner_undo", [false, false, false, true]),
     ("mark_duplicate", [false, false, false, true]),
+    ("separate_purchases", [false, false, false, true]),
 ];
 
 /// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
@@ -1115,6 +1136,24 @@ async fn run(
                 of: kept,
             };
             mark_duplicate(database, caller, request, now)
+                .await
+                .map(drop)
+        }
+        "separate_purchases" => {
+            let kept = queued(database).await;
+            let copy = queued(database).await;
+            let request = MarkDuplicateRequest {
+                transaction: copy,
+                of: kept,
+            };
+            mark_duplicate(database, Caller::Owner, request, now)
+                .await
+                .unwrap();
+            let request = SeparatePurchasesRequest {
+                transaction: copy,
+                from: kept,
+            };
+            separate_purchases(database, caller, request, now)
                 .await
                 .map(drop)
         }

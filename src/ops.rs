@@ -41,7 +41,9 @@ pub(crate) use category_requests::{
 pub(crate) use classify::Classification;
 pub(crate) use classify::{ClassifyRequest, classify};
 pub(crate) use correct::{CorrectRequest, Correction, correct};
-pub(crate) use duplicates::{MarkDuplicateRequest, mark_duplicate};
+pub(crate) use duplicates::{
+    MarkDuplicateRequest, SeparatePurchasesRequest, mark_duplicate, separate_purchases,
+};
 pub(crate) use find::{FindRequest, find_transactions, parse_day};
 pub(crate) use history::{HistoryRequest, history, parse_cursor, parse_time};
 pub(crate) use imports::{
@@ -450,6 +452,12 @@ pub(crate) enum OpError {
         transaction: TransactionId,
         of: TransactionId,
     },
+    /// The owner's separation names a transaction that the duplicate mark does not lead to through bank link moves alone (ADR-0006 decision 9).
+    #[error("the duplicate mark of transaction {} does not lead to transaction {} through bank link moves alone", transaction.0, from.0)]
+    NotSeparable {
+        transaction: TransactionId,
+        from: TransactionId,
+    },
     /// No rule in force has this identifier.
     #[error("no rule in force has the identifier {}", rule.0)]
     RuleNotFound { rule: RuleId },
@@ -582,6 +590,7 @@ impl OpError {
             Self::KeptNotCounted { .. } => "kept_not_counted",
             Self::TransactionPending { .. } => "transaction_pending",
             Self::AlreadyMarked { .. } => "already_marked",
+            Self::NotSeparable { .. } => "not_separable",
             Self::RuleNotFound { .. } => "rule_not_found",
             Self::CategoryDiffers { .. } => "category_differs",
             Self::CategoryKindsDiffer { .. } => "category_kinds_differ",
@@ -756,7 +765,13 @@ impl OpError {
                 cause: CountedTwice::Kept,
                 ..
             } => {
-                "nothing changed; the second transaction named holds the purchase the duplicate mark kept now, reached through later duplicate marks and, while the kept transaction is not counted, bank link moves made after the mark: undo each later mark on that path, newest first, then undo again; a bank link move cannot be undone, so while one is on the path the mark stays and the undo stays refused as long as the transaction the mark kept is not counted: while the second transaction named is counted, the purchase is counted through it, and nothing is left to do; while it is not, nothing counts the purchase until a source reports it again, and when the import that reports it is excluded, undo that exclusion"
+                "nothing changed; the second transaction named holds the purchase the duplicate mark kept now, reached through later duplicate marks and, while the kept transaction is not counted, bank link moves made after the mark: undo each later mark on that path, newest first, then undo again"
+            }
+            Self::UndoWouldCountTwice {
+                cause: CountedTwice::Moved,
+                ..
+            } => {
+                "nothing changed; the second transaction named holds the purchase the duplicate mark kept now, reached through bank link moves made after the mark, which cannot be undone, so the mark stays and says the two transactions named are one purchase: while the second transaction named is counted, the purchase is counted through it; while it is not, nothing counts the purchase until a source reports it again, and when the import that reports it is excluded, undo that exclusion. When the two are separate purchases, confirm it with bagang separate <first> --from <second>, which ends the mark, so each counts while a live source reports it, unless that would count a purchase more often than a source reports it; undo that with bagang undo <batch> --owner. One purchase that a bank connected again reports in another account is one purchase: leave its mark"
             }
             Self::DuplicateOfItself { .. } => {
                 "name the copy to mark and, with --of, the other transaction to keep"
@@ -769,6 +784,9 @@ impl OpError {
             }
             Self::AlreadyMarked { .. } => {
                 "nothing to mark: to mark it as a duplicate of another transaction, undo the batch that marked it with bagang undo <batch> --owner first"
+            }
+            Self::NotSeparable { .. } => {
+                "nothing changed; name with --from the second transaction that bagang undo <batch> --owner names when it refuses to undo the mark, or, while no bank link moved after the mark, the transaction the mark kept; while a later duplicate mark is on that path, undo it first, newest first"
             }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {
@@ -870,6 +888,9 @@ impl From<StorageError> for OpError {
             }
             StorageError::AlreadyMarked { transaction, of } => {
                 Self::AlreadyMarked { transaction, of }
+            }
+            StorageError::NotSeparable { transaction, from } => {
+                Self::NotSeparable { transaction, from }
             }
             StorageError::TransactionNotFound(transaction) => {
                 Self::TransactionNotFound { transaction }

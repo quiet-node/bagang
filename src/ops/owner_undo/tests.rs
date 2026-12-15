@@ -2,8 +2,9 @@ use super::{OwnerUndoRequest, OwnerUndone, owner_undo};
 use crate::import::csv::{AmountColumns, DateFormat, Layout};
 use crate::ops::{
     Agent, Caller, CloseAccountRequest, CreateAccountRequest, CreateKeyRequest,
-    ExcludeImportRequest, ImportCsvRequest, MarkDuplicateRequest, OpError, UndoRequest,
-    close_account, create_account, create_key, exclude_import, import_csv, mark_duplicate, undo,
+    ExcludeImportRequest, ImportCsvRequest, MarkDuplicateRequest, OpError,
+    SeparatePurchasesRequest, UndoRequest, close_account, create_account, create_key,
+    exclude_import, import_csv, mark_duplicate, separate_purchases, undo,
 };
 use crate::storage::testing::{account_closed, batch_ids, transactions};
 use crate::storage::{
@@ -267,6 +268,26 @@ async fn each_owner_command_that_writes_a_batch_answers_with_it_and_with_none_wh
         serde_json::json!({"marked": false, "batch": null})
     );
 
+    let separate = || SeparatePurchasesRequest {
+        transaction: held[1].id,
+        from: held[0].id,
+    };
+    let separated = separate_purchases(&fixture.database, Caller::Owner, separate(), now())
+        .await
+        .unwrap();
+    let separation = fixture.last_batch();
+    assert_eq!(
+        serde_json::to_value(&separated).unwrap(),
+        serde_json::json!({"separated": true, "batch": separation.0})
+    );
+    let again = separate_purchases(&fixture.database, Caller::Owner, separate(), now())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&again).unwrap(),
+        serde_json::json!({"separated": false, "batch": null})
+    );
+
     let exclude = || ExcludeImportRequest { import };
     let excluded = exclude_import(&fixture.database, Caller::Owner, exclude(), now())
         .await
@@ -303,7 +324,7 @@ async fn each_owner_command_that_writes_a_batch_answers_with_it_and_with_none_wh
         serde_json::json!({"closed": false, "batch": null})
     );
 
-    for batch in [closing, exclusion, mark] {
+    for batch in [closing, exclusion, separation] {
         let undone = fixture.undo(Caller::Owner, batch).await.unwrap();
         assert_eq!(undone.restored, 1, "{batch:?}");
     }

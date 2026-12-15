@@ -318,7 +318,8 @@ fn operation_names_are_stable() {
         | Operation::ApproveCategoryRequest
         | Operation::DeclineCategoryRequest
         | Operation::Correct
-        | Operation::MarkDuplicate => operation.name(),
+        | Operation::MarkDuplicate
+        | Operation::SeparatePurchases => operation.name(),
     };
     let mut listed = [
         names(Operation::CreateKey),
@@ -339,6 +340,7 @@ fn operation_names_are_stable() {
         names(Operation::DeclineCategoryRequest),
         names(Operation::Correct),
         names(Operation::MarkDuplicate),
+        names(Operation::SeparatePurchases),
     ];
     listed.sort_unstable();
     assert_eq!(
@@ -361,6 +363,7 @@ fn operation_names_are_stable() {
             "remove_key",
             "repair_connection",
             "restore",
+            "separate_purchases",
             "undo"
         ]
     );

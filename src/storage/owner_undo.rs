@@ -11,15 +11,16 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 /// The operations whose owner batches the owner's undo accepts: their records say the owner can undo them (ADR-0006 decision 9, ADR-0009 decision 5, ADR-0024 decisions 13 and 14). Every other batch is refused: a provider sync is never undone, and key creation and removal, restore, account creation, an import, and connecting, repairing, or removing a connection cannot be undone (ADR-0003 decision 8).
-const OWNER_UNDOABLE: [Operation; 4] = [
+const OWNER_UNDOABLE: [Operation; 5] = [
     Operation::ExcludeImport,
     Operation::CloseAccount,
     Operation::MarkDuplicate,
+    Operation::SeparatePurchases,
     Operation::ApproveCategoryRequest,
 ];
 
 /// Why the owner's undo refuses a batch that no record lets the owner undo.
-pub(crate) const NOT_AN_OWNER_UNDO: &str = "the owner undoes only a batch that excluded an import, closed an account, marked a duplicate, or applied an approved category change";
+pub(crate) const NOT_AN_OWNER_UNDO: &str = "the owner undoes only a batch that excluded an import, closed an account, marked a duplicate, separated two purchases, or applied an approved category change";
 
 /// Why the owner's undo refuses the batch that applied an approved creation of a category: a category is never removed, and one made by mistake is merged into another (ADR-0003 decision 5, ADR-0009 decision 5).
 pub(crate) const CATEGORY_CREATED: &str =
@@ -33,6 +34,11 @@ enum Flag {
     Closed(AccountId),
     /// The batch marked this transaction as a duplicate of `of`.
     Duplicate {
+        transaction: TransactionId,
+        of: TransactionId,
+    },
+    /// The batch ended this transaction's mark as a duplicate of `of`, on the owner's word that it is a separate purchase.
+    Separated {
         transaction: TransactionId,
         of: TransactionId,
     },
@@ -115,7 +121,7 @@ impl Flag {
         match self {
             Self::Excluded(import) => (Record::FileImport(*import), "excluded"),
             Self::Closed(account) => (Record::Account(*account), "closed"),
-            Self::Duplicate { transaction, .. } => {
+            Self::Duplicate { transaction, .. } | Self::Separated { transaction, .. } => {
                 (Record::Transaction(*transaction), "duplicate_of")
             }
         }
@@ -123,7 +129,7 @@ impl Flag {
 }
 
 impl Journal<'_> {
-    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction since, or whose marked transaction, counted again, would count its purchase more often than the live source that reports the most of its copies. An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
+    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, separated two purchases, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction since, or whose marked transaction, counted again, would count its purchase more often than the live source that reports the most of its copies. A separation undone marks its transaction again, which counts no purchase more often. An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
     pub(crate) fn owner_undo(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let found: Option<(String, String, Option<i64>)> = self
             .tx
@@ -160,7 +166,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Undoes `target`, a batch that excluded an import, closed an account, or marked a duplicate.
+    /// Undoes `target`, a batch that excluded an import, closed an account, marked a duplicate, or separated two purchases.
     fn undo_flags(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let mut undone = Undone::default();
         for flag in self.flags(target)? {
@@ -175,7 +181,7 @@ impl Journal<'_> {
                     self.counted_once(target, transaction, of)?;
                     self.counted_as_reported(target, transaction, of)?;
                 }
-                Flag::Closed(_) => {}
+                Flag::Closed(_) | Flag::Separated { .. } => {}
             }
             one_more(&mut undone.restored)?;
         }
@@ -189,6 +195,33 @@ impl Journal<'_> {
         transaction: TransactionId,
         of: TransactionId,
     ) -> Result<(), StorageError> {
+        let (kept, moves_only) = self.leads_to_now(target, transaction, of)?;
+        if kept != of
+            && !(moves_only
+                && (self.counted_beside(transaction, kept)?
+                    || self.reported_beside(transaction, kept)?))
+        {
+            let cause = if moves_only {
+                CountedTwice::Moved
+            } else {
+                CountedTwice::Kept
+            };
+            return Err(StorageError::UndoWouldCountTwice {
+                batch: target,
+                transactions: vec![transaction, kept],
+                cause,
+            });
+        }
+        Ok(())
+    }
+
+    /// The transaction that holds now the purchase `of` held when `target` marked `transaction` as a duplicate of it, following the later marks and the bank link moves made after `target`, as [`Self::leads_to`] says, and whether link moves alone lead there, with no later mark on the path. The refusal of the undo names that transaction with the cause [`CountedTwice::Kept`] when a later mark is on the path, and [`CountedTwice::Moved`] when link moves alone lead there, which the owner's separation answers (ADR-0006 decision 9).
+    pub(super) fn leads_to_now(
+        &self,
+        target: BatchId,
+        transaction: TransactionId,
+        of: TransactionId,
+    ) -> Result<(TransactionId, bool), StorageError> {
         let mut kept = of;
         let mut moves_only = true;
         let mut seen = BTreeSet::from([transaction, of]);
@@ -199,18 +232,7 @@ impl Journal<'_> {
             moves_only &= self.marking(kept)?.0.is_none();
             kept = next;
         }
-        if kept != of
-            && !(moves_only
-                && (self.counted_beside(transaction, kept)?
-                    || self.reported_beside(transaction, kept)?))
-        {
-            return Err(StorageError::UndoWouldCountTwice {
-                batch: target,
-                transactions: vec![transaction, kept],
-                cause: CountedTwice::Kept,
-            });
-        }
-        Ok(())
+        Ok((kept, moves_only))
     }
 
     /// Whether `kept`, which bank link moves made after the mark of `transaction` lead to, is a counted copy of `transaction`'s own purchase, of its account, amount and posted date, and, with `transaction` counted again when it has a live link, no copy of that purchase is counted more often than the live source that reports the most of its copies ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). Then `kept` holds another purchase a source reports beside `transaction`'s, such as the other of a file's two purchases, and the undo counts both (decision 6: two purchases one source reports stay two). A copy of another purchase is beyond what the count can compare, so the moves decide.
@@ -253,7 +275,7 @@ impl Journal<'_> {
     }
 
     /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `transaction`, counted again, leaves its purchase, or the purchase of `of`, which its source no longer reaches through the mark, counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The refusal names the counted copies, with the cause [`CountedTwice::Reported`] when `transaction` is among them, and [`CountedTwice::KeptCopies`] when only the purchase of `of` is counted too often, as when a mark across amounts kept a transaction a provider's correction then gave the amount of another copy the marked transaction's source reports. Two purchases one source reports stay two, even while the other is marked as a duplicate of a copy.
-    fn counted_as_reported(
+    pub(super) fn counted_as_reported(
         &self,
         target: BatchId,
         transaction: TransactionId,
@@ -492,7 +514,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Every journal entry of `batch`, in the order written. Each must set an import's `excluded` or an account's `closed` from false to true, or mark a transaction that was marked as no duplicate.
+    /// Every journal entry of `batch`, in the order written. Each must set an import's `excluded` or an account's `closed` from false to true, mark a transaction that was marked as no duplicate, or end a transaction's mark.
     fn flags(&self, batch: BatchId) -> Result<Vec<Flag>, StorageError> {
         let mut statement = self.tx.prepare(
             "SELECT file_import_id, account_id, transaction_id, field, old_value, new_value
@@ -511,22 +533,30 @@ impl Journal<'_> {
         rows.map(|row| {
             let (import, account, transaction, field, old, new) = row?;
             let set = old.as_deref() == Some("false") && new.as_deref() == Some("true");
-            let marked = old.is_none().then(|| new.as_deref().and_then(|of| of.parse().ok())).flatten();
-            match (import, account, transaction, field.as_deref(), marked) {
-                (Some(import), None, None, Some("excluded"), _) if set => {
+            let id = |value: Option<&str>| value.and_then(|of| of.parse().ok()).map(TransactionId);
+            let marked = old.is_none().then(|| id(new.as_deref())).flatten();
+            let ended = new.is_none().then(|| id(old.as_deref())).flatten();
+            match (import, account, transaction, field.as_deref(), marked, ended) {
+                (Some(import), None, None, Some("excluded"), _, _) if set => {
                     Ok(Flag::Excluded(ImportId(import)))
                 }
-                (None, Some(account), None, Some("closed"), _) if set => {
+                (None, Some(account), None, Some("closed"), _, _) if set => {
                     Ok(Flag::Closed(AccountId(account)))
                 }
-                (None, None, Some(transaction), Some("duplicate_of"), Some(of)) => {
+                (None, None, Some(transaction), Some("duplicate_of"), Some(of), None) => {
                     Ok(Flag::Duplicate {
                         transaction: TransactionId(transaction),
-                        of: TransactionId(of),
+                        of,
+                    })
+                }
+                (None, None, Some(transaction), Some("duplicate_of"), None, Some(of)) => {
+                    Ok(Flag::Separated {
+                        transaction: TransactionId(transaction),
+                        of,
                     })
                 }
                 _ => Err(StorageError::Internal(
-                    "the batch holds a journal entry that excluding an import, closing an account, or marking a duplicate never writes".into(),
+                    "the batch holds a journal entry that excluding an import, closing an account, marking a duplicate, or separating two purchases never writes".into(),
                 )),
             }
         })
@@ -546,7 +576,7 @@ impl Journal<'_> {
                      WHERE account_id = ?1 AND field = 'closed' AND batch_id > ?2)",
                 account.0,
             ),
-            Flag::Duplicate { transaction, .. } => (
+            Flag::Duplicate { transaction, .. } | Flag::Separated { transaction, .. } => (
                 "SELECT EXISTS (SELECT 1 FROM journal_entries
                      WHERE transaction_id = ?1 AND field = 'duplicate_of' AND batch_id > ?2)",
                 transaction.0,
@@ -557,7 +587,7 @@ impl Journal<'_> {
             .query_row(statement, params![id, target.0], |row| row.get(0))?)
     }
 
-    /// Sets the value back to the one before the batch, false or no duplicate mark, with its journal entry.
+    /// Sets the value back to the one before the batch, false, no duplicate mark, or the mark a separation ended, with its journal entry.
     fn clear(&mut self, flag: &Flag) -> Result<(), StorageError> {
         let (record, field) = flag.record();
         match flag {
@@ -581,6 +611,13 @@ impl Journal<'_> {
                     params![transaction.0],
                 )?;
                 self.record(record, Some(field), Some(&json!(of.0)), None)
+            }
+            Flag::Separated { transaction, of } => {
+                self.tx.execute(
+                    "UPDATE transactions SET duplicate_of_id = ?1 WHERE id = ?2",
+                    params![of.0, transaction.0],
+                )?;
+                self.record(record, Some(field), None, Some(&json!(of.0)))
             }
         }
     }
