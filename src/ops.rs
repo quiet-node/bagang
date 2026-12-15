@@ -771,7 +771,7 @@ impl OpError {
                 cause: CountedTwice::Moved,
                 ..
             } => {
-                "nothing changed; the second transaction named holds the purchase the duplicate mark kept now, reached through bank link moves made after the mark, which cannot be undone, so the mark stays and says the two transactions named are one purchase: while the second transaction named is counted, the purchase is counted through it; while it is not, nothing counts the purchase until a source reports it again, and when the import that reports it is excluded, undo that exclusion. When the two are separate purchases, confirm it with bagang separate <first> --from <second>, which ends the mark and counts both; undo that with bagang undo <batch> --owner. One purchase that a bank connected again reports in another account is one purchase: leave its mark"
+                "nothing changed; the second transaction named holds the purchase the duplicate mark kept now, reached through bank link moves made after the mark, which cannot be undone, so the mark stays and says the two transactions named are one purchase: while the second transaction named is counted, the purchase is counted through it; while it is not, nothing counts the purchase until a source reports it again, and when the import that reports it is excluded, undo that exclusion. When the two are separate purchases, confirm it with bagang separate <first> --from <second>, which ends the mark, so each counts while a live source reports it, unless that would count a purchase more often than a source reports it; undo that with bagang undo <batch> --owner. One purchase that a bank connected again reports in another account is one purchase: leave its mark"
             }
             Self::DuplicateOfItself { .. } => {
                 "name the copy to mark and, with --of, the other transaction to keep"
@@ -786,7 +786,7 @@ impl OpError {
                 "nothing to mark: to mark it as a duplicate of another transaction, undo the batch that marked it with bagang undo <batch> --owner first"
             }
             Self::NotSeparable { .. } => {
-                "nothing changed; name with --from the second transaction that bagang undo <batch> --owner names when it refuses to undo the mark; while a later duplicate mark is on that path, undo it first, newest first"
+                "nothing changed; name with --from the second transaction that bagang undo <batch> --owner names when it refuses to undo the mark, or, while no bank link moved after the mark, the transaction the mark kept; while a later duplicate mark is on that path, undo it first, newest first"
             }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {

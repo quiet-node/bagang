@@ -57,11 +57,11 @@ pub enum Command {
         #[arg(long)]
         of: i64,
     },
-    /// Confirm that a transaction marked as a duplicate and the transaction its mark now leads to are two separate purchases, when bagang undo <batch> --owner refuses to undo the mark because bank link moves made after it lead to that transaction. The mark ends and both are counted, unless that would count a purchase more often than a source reports it. One purchase that a bank connected again reports in another account is one purchase: leave its mark. An owner command: it needs no key and runs over the owner socket. Undo it with bagang undo <batch> --owner.
+    /// Confirm that a transaction marked as a duplicate and the transaction its mark now leads to are two separate purchases, when bagang undo <batch> --owner refuses to undo the mark because bank link moves made after it lead to that transaction; while no link moved, name the transaction the mark kept. The mark ends, so each is counted while a live source reports it, unless that would count a purchase more often than a source reports it. One purchase that a bank connected again reports in another account is one purchase: leave its mark. An owner command: it needs no key and runs over the owner socket. Undo it with bagang undo <batch> --owner.
     Separate {
         /// The identifier of the transaction marked as a duplicate.
         transaction: i64,
-        /// The identifier of the transaction the refusal names second, which its mark leads to.
+        /// The identifier of the transaction the refusal names second, which its mark leads to, or the transaction the mark kept while no link moved.
         #[arg(long)]
         from: i64,
     },
