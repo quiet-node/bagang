@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The nightly property run: runs the whole suite at 10,000 cases and, on a failure, writes report/body.md (the failing tests, their minimal failing steps, and the seeds proptest saved) and report/money-loss when the failure text names a count. Run from the repository root by .github/workflows/nightly-properties.yml.
+# The nightly property run: runs the whole suite at 10,000 cases and, on a failure, writes report/body.md (the failing tests, their minimal failing steps, and the seeds proptest saved) and report/money-loss when a test in a module that holds money, counts, matching, or undo failed. Run from the repository root by .github/workflows/nightly-properties.yml.
 set -eo pipefail
 
 mkdir report
@@ -19,13 +19,17 @@ fi
   echo "Seeds that proptest saved (each \`cc\` line replays one failure):"
   echo
   echo '```text'
-  find proptest-regressions -type f 2>/dev/null | while IFS= read -r file; do
-    echo "# $file"
-    grep -E '^cc ' "$file" || true
-  done
+  if [ -d proptest-regressions ]; then
+    find proptest-regressions -type f | while IFS= read -r file; do
+      echo "# $file"
+      grep -E '^cc ' "$file" || true
+    done
+  fi
   echo '```'
 } > report/body.md
-if grep -E '^---- |panicked at|Test failed|minimal failing input' report/test.log | grep -qiE 'count|total|amount|cents|balance'; then
+# The label follows what failed, not the words of the output: a failed test in a module that holds money, counts, matching, or undo (the failing-test list that cargo prints last). The names are read from a file, so no pipe closes early under pipefail.
+grep -E '^    [A-Za-z0-9_:]+$' report/test.log > report/failed.txt || true
+if grep -qE '^    (money|storage::(overview|imports|sync|duplicates|undo|owner_undo))::' report/failed.txt; then
   touch report/money-loss
 fi
 exit "$rc"
