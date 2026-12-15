@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Fail a bug-fix pull request unless each new test fails on the old code and passes on the new.
+
+Usage: fail_before_pass.py [--trigger-only]
+
+With --trigger-only the script only decides whether the check runs: it appends
+`triggered=true` to the file named by GITHUB_OUTPUT when it does, and builds nothing.
+
+Environment: BASE_SHA and HEAD_SHA name the pull request's base and head commits;
+PR_BRANCH is its head branch and PR_BODY its description. TICKET_LABELS, a comma
+separated list, replaces the labels that `gh issue view` reads for the tickets the
+description names. CARGO names the cargo program, `cargo` by default.
+
+The check runs when a ticket named by `Closes #n` or `Part of #n` carries `bug` or
+`money-loss`, or the branch starts with `fix/`. It skips when the change touches no
+`src/` or `tests/` file, or a ticket carries `flaky-test`.
+
+New tests are the test IDs at the head commit that the merge base does not have. The
+old side is the merge base with the head's test files (`src/**/tests.rs`, `tests/**`)
+copied onto it, or, when that does not build, the pull request's first commit with
+the same copy. Each new test runs alone (`--exact`), twice on each side. It must fail
+both times on the old side and pass both times at the head. A test listed under
+`Guard tests:` in the description, with a reason, may pass on the old side.
+
+Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request,
+2 when the check could not run.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CARGO = os.environ.get("CARGO", "cargo")
+RUNS = 2
+TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)$")
+CODE_FILES = re.compile(r"^(?:src|tests)/")
+RESULT = re.compile(
+    r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; \d+ filtered out"
+)
+TRIGGER_LABELS = frozenset({"bug", "money-loss"})
+SKIP_LABEL = "flaky-test"
+REFUSED_OLD = frozenset({"absent", "ignored", "crashed", "unimplemented"})
+
+
+class CheckError(Exception):
+    """The check could not run."""
+
+
+class BuildError(Exception):
+    """The tests did not build."""
+
+
+def ticket_numbers(body):
+    """Return the ticket numbers that `Closes #n` or `Part of #n` names in the description."""
+    return [int(n) for n in re.findall(r"(?i)\b(?:closes|part of)\s+#(\d+)", body)]
+
+
+def decide_trigger(labels, branch, changed_paths):
+    """Return (runs, reason): whether the check runs, and why it skips when it does not."""
+    if SKIP_LABEL in labels:
+        return False, f"the ticket carries {SKIP_LABEL}"
+    if not any(CODE_FILES.match(path) for path in changed_paths):
+        return False, "the change touches no src/ or tests/ file"
+    if labels & TRIGGER_LABELS or branch.startswith("fix/"):
+        return True, ""
+    return False, "the ticket carries neither bug nor money-loss and the branch does not start with fix/"
+
+
+def guard_tests(body):
+    """Return {test path: reason} from the `Guard tests:` list of the description.
+
+    A row is `- <test path>: <reason>`; the list ends at the first line that is not a row.
+    """
+    guards = {}
+    lines = body.split("\n")
+    for index, line in enumerate(lines):
+        if re.match(r"\s*(?:\*\*)?Guard tests:?(?:\*\*)?:?\s*$", line):
+            for row in lines[index + 1 :]:
+                match = re.match(r"\s*[-*]\s+`?([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)`?\s*:\s+(\S.*)$", row)
+                if not match:
+                    if row.strip():
+                        break
+                    continue
+                guards[match.group(1)] = match.group(2).strip()
+    return guards
+
+
+def added_should_panic(diff):
+    """Return the added lines of a diff that hold `#[should_panic`."""
+    return [
+        line[1:].strip()
+        for line in diff.split("\n")
+        if line.startswith("+") and not line.startswith("+++") and re.search(r"#\[\s*should_panic", line)
+    ]
+
+
+def classify(returncode, output):
+    """Return (verdict, panic message) for one test run.
+
+    The verdicts: pass, fail, absent (no test ran), ignored, crashed (no result line),
+    and unimplemented (a `not yet implemented` or `not implemented` panic).
+    """
+    match = RESULT.search(output)
+    panic = ""
+    found = re.search(r"panicked at [^\n]*:\n([^\n]*)", output)
+    if found:
+        panic = found.group(1).strip()
+    if not match:
+        return "crashed", panic
+    passed, failed, ignored = (int(n) for n in match.groups())
+    if failed:
+        if re.search(r"not (?:yet )?implemented", panic):
+            return "unimplemented", panic
+        return "fail", panic
+    if passed:
+        return "pass", ""
+    if ignored:
+        return "ignored", ""
+    return "absent", ""
+
+
+def judge(old, head, guarded):
+    """Return the refusal for one test's verdicts, or "" when they are right.
+
+    old and head are lists of verdicts, one for each run.
+    """
+    for verdict in set(old):
+        if verdict in REFUSED_OLD:
+            return f"the old side's verdict is {verdict}"
+    if len(set(old)) > 1:
+        return "the old side's runs disagree"
+    if set(head) != {"pass"}:
+        return f"the test does not pass at the head ({', '.join(head)})"
+    if old[0] == "pass" and not guarded:
+        return "the test passes on the old code and is not listed under Guard tests:"
+    return ""
+
+
+def render_table(rows):
+    """Return the table of test, old verdict, head verdict, panic message, and result."""
+    lines = ["| test | old | head | panic on old | result |", "|---|---|---|---|---|"]
+    for name, old, head, panic, result in rows:
+        lines.append(f"| {name} | {'/'.join(old)} | {'/'.join(head)} | {panic or '-'} | {result or 'ok'} |")
+    return "\n".join(lines)
+
+
+def run(command, cwd, env=None, check=False):
+    """Run a command and return the completed process, text decoded leniently."""
+    result = subprocess.run(
+        command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env,
+    )
+    if check and result.returncode != 0:
+        raise CheckError(f"`{' '.join(command)}` failed: {result.stdout}{result.stderr}")
+    return result
+
+
+def git(cwd, *args):
+    """Run git in cwd and return its standard output, raising when git fails."""
+    return run(["git", *args], cwd, check=True).stdout
+
+
+def build(cwd, env):
+    """Build the test binaries and return {label: executable path}, raising BuildError on failure."""
+    result = run([CARGO, "test", "--locked", "--no-run", "--message-format=json"], cwd, env)
+    if result.returncode != 0:
+        raise BuildError(result.stderr[-4000:])
+    binaries = {}
+    for line in result.stdout.split("\n"):
+        if not line.startswith("{"):
+            continue
+        message = json.loads(line)
+        if message.get("reason") == "compiler-artifact" and message["profile"]["test"] and message.get("executable"):
+            target = message["target"]
+            binaries[f"{target['kind'][0]}:{target['name']}"] = message["executable"]
+    return binaries
+
+
+def list_tests(binaries, cwd):
+    """Return the set of (binary label, test path) that the test binaries list."""
+    tests = set()
+    for label, executable in binaries.items():
+        result = run([executable, "--list", "--format", "terse"], cwd, check=True)
+        for line in result.stdout.split("\n"):
+            if line.endswith(": test"):
+                tests.add((label, line[: -len(": test")]))
+    return tests
+
+
+def run_test(executable, name, cwd):
+    """Run one test alone and return (verdict, panic message)."""
+    result = run([executable, "--exact", name, "--test-threads=1", "--color", "never"], cwd)
+    return classify(result.returncode, result.stdout + result.stderr)
+
+
+def worktree(repo, directory, commit):
+    """Check out commit in a detached worktree at directory."""
+    git(repo, "worktree", "add", "--detach", "--force", str(directory), commit)
+
+
+def copy_head_tests(repo, head, directory):
+    """Copy the head's test files onto the worktree at directory."""
+    for path in git(repo, "ls-tree", "-r", "--name-only", head).split("\n"):
+        if TEST_FILES.match(path):
+            target = Path(directory) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(subprocess.run(["git", "show", f"{head}:{path}"], cwd=repo, capture_output=True, check=True).stdout)
+
+
+def ticket_labels(body):
+    """Return the labels of the tickets that the description names."""
+    override = os.environ.get("TICKET_LABELS")
+    if override is not None:
+        return {label.strip() for label in override.split(",") if label.strip()}
+    labels = set()
+    for number in ticket_numbers(body):
+        result = run(["gh", "issue", "view", str(number), "--json", "labels", "-q", ".labels[].name"], None)
+        if result.returncode != 0:
+            raise CheckError(f"could not read the labels of #{number}: {result.stderr}")
+        labels.update(result.stdout.split())
+    return labels
+
+
+def main():
+    base, head = os.environ.get("BASE_SHA"), os.environ.get("HEAD_SHA")
+    branch, body = os.environ.get("PR_BRANCH", ""), os.environ.get("PR_BODY", "")
+    if not base or not head:
+        print("::error::BASE_SHA and HEAD_SHA are required.")
+        return 2
+    repo = Path.cwd()
+    try:
+        merge_base = git(repo, "merge-base", base, head).strip()
+        changed = git(repo, "diff", "--name-only", f"{merge_base}...{head}").split("\n")
+        runs, reason = decide_trigger(ticket_labels(body), branch, changed)
+        if not runs:
+            print(f"Fail-before-pass check skipped: {reason}.")
+            return 0
+        if "--trigger-only" in sys.argv[1:]:
+            print("Fail-before-pass check triggered.")
+            output = os.environ.get("GITHUB_OUTPUT")
+            if output:
+                with open(output, "a", encoding="utf-8") as handle:
+                    handle.write("triggered=true\n")
+            return 0
+        added = added_should_panic(git(repo, "diff", "-U0", f"{merge_base}...{head}", "--", "src", "tests"))
+        if added:
+            print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + "; ".join(added))
+            return 1
+        env = {**os.environ, "CARGO_TARGET_DIR": str(repo / "target")}
+        git(repo, "checkout", "--detach", "-q", head)
+        head_binaries = build(repo, env)
+        head_tests = list_tests(head_binaries, repo)
+        scratch = Path(tempfile.mkdtemp(prefix="fail-before-pass-"))
+        # The builds of the old side share one target directory and give a binary the same path, so the head's binaries are copied out first.
+        kept = scratch / "head-binaries"
+        kept.mkdir()
+        head_binaries = {
+            label: shutil.copy2(executable, kept / label.replace(":", "-")) for label, executable in head_binaries.items()
+        }
+        commands = []
+        old_dir = scratch / "old"
+        worktree(repo, old_dir, merge_base)
+        merge_tests = list_tests(build(old_dir, env), old_dir)
+        new_tests = sorted(head_tests - merge_tests)
+        if not new_tests:
+            print("::error::The pull request adds no test, so nothing proves the bug is fixed.")
+            return 1
+        print(f"New tests: {len(new_tests)}")
+        old_binaries = None
+        first = git(repo, "rev-list", "--reverse", f"{merge_base}..{head}").split("\n")[0]
+        for attempt, onto in (("the merge base", merge_base), ("the first commit", first)):
+            if old_binaries:
+                break
+            if onto != merge_base:
+                shutil.rmtree(old_dir, ignore_errors=True)
+                git(repo, "worktree", "prune")
+                worktree(repo, old_dir, onto)
+            copy_head_tests(repo, head, old_dir)
+            try:
+                old_binaries = build(old_dir, env)
+                commands.append(f"old side: head's test files on {attempt} {onto}")
+            except BuildError as error:
+                print(f"The head's tests do not build on {attempt} ({onto}): {error}")
+        if not old_binaries:
+            print("::error::head tests do not compile on old code or stub commit")
+            return 1
+    except (CheckError, BuildError, subprocess.CalledProcessError) as error:
+        print(f"::error::The fail-before-pass check could not run: {error}")
+        return 2
+    guards = guard_tests(body)
+    rows, failed = [], False
+    for label, name in new_tests:
+        old = [run_test(old_binaries[label], name, old_dir) if label in old_binaries else ("absent", "") for _ in range(RUNS)]
+        new = [run_test(head_binaries[label], name, repo) for _ in range(RUNS)]
+        problem = judge([v for v, _ in old], [v for v, _ in new], name in guards)
+        failed = failed or bool(problem)
+        rows.append((f"{label} {name}", [v for v, _ in old], [v for v, _ in new], old[0][1], problem))
+    print(render_table(rows))
+    print("Commands: " + "; ".join(commands) + f"; each test: `<test binary> --exact <name>` run {RUNS} times on each side.")
+    unused = sorted(set(guards) - {name for _, name in new_tests})
+    if unused:
+        print("::warning::Guard tests that are not new tests: " + ", ".join(unused))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

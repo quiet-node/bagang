@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Test fail_before_pass.py: its pure functions in a table, and the whole check on small crates.
+
+Usage: test_fail_before_pass.py
+
+The first part checks each verdict and rule on text. The second part builds a
+throwaway git repository holding a small crate, applies a change on a branch, runs
+the check as CI does, and expects its exit code (0 passes or skips, 1 refuses, 2
+could not run) and text that the output must hold.
+"""
+
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CHECK = Path(__file__).resolve().with_name("fail_before_pass.py")
+spec = importlib.util.spec_from_file_location("fail_before_pass", CHECK)
+fbp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fbp)
+
+
+def result(passed=0, failed=0, ignored=0):
+    """Return the result line of a libtest run."""
+    return f"test result: ok. {passed} passed; {failed} failed; {ignored} ignored; 0 measured; 0 filtered out"
+
+
+PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
+
+# Each case: name, actual, expected.
+UNIT_CASES = [
+    ("a passing run", fbp.classify(0, result(passed=1)), ("pass", "")),
+    ("a failing run keeps its panic message", fbp.classify(101, PANIC + result(failed=1)), ("fail", "assertion `left == right` failed")),
+    ("a not yet implemented panic", fbp.classify(101, "panicked at src/lib.rs:2:5:\nnot yet implemented\n" + result(failed=1)), ("unimplemented", "not yet implemented")),
+    ("a not implemented panic", fbp.classify(101, "panicked at src/lib.rs:2:5:\nnot implemented: later\n" + result(failed=1)), ("unimplemented", "not implemented: later")),
+    ("an ignored test", fbp.classify(0, result(ignored=1)), ("ignored", "")),
+    ("a test that was not found", fbp.classify(0, result()), ("absent", "")),
+    ("a run with no result line", fbp.classify(-6, "memory allocation failed"), ("crashed", "")),
+    ("a ticket from Closes", fbp.ticket_numbers("Closes #12.\n"), [12]),
+    ("a ticket from Part of", fbp.ticket_numbers("Part of #7"), [7]),
+    ("a ticket named in a link is not a ticket", fbp.ticket_numbers("See #5 and issue 6"), []),
+    ("a bug ticket runs the check", fbp.decide_trigger({"bug"}, "feat/1-x", ["src/a.rs"]), (True, "")),
+    ("a money-loss ticket runs the check", fbp.decide_trigger({"money-loss"}, "feat/1-x", ["tests/a.rs"]), (True, "")),
+    ("a fix branch runs the check", fbp.decide_trigger(set(), "fix/1-x", ["src/a.rs"]), (True, "")),
+    ("a flaky-test ticket skips it", fbp.decide_trigger({"bug", "flaky-test"}, "fix/1-x", ["src/a.rs"]), (False, "the ticket carries flaky-test")),
+    ("a change with no src or tests file skips it", fbp.decide_trigger({"bug"}, "fix/1-x", ["README.md"]), (False, "the change touches no src/ or tests/ file")),
+    ("a feature ticket skips it", fbp.decide_trigger({"enhancement"}, "feat/1-x", ["src/a.rs"])[0], False),
+    ("a guard row", fbp.guard_tests("Intro\n\nGuard tests:\n- a::tests::keeps_x: it holds on old code by design\n\nMore"), {"a::tests::keeps_x": "it holds on old code by design"}),
+    ("a guard row with no reason is not a guard", fbp.guard_tests("Guard tests:\n- a::tests::keeps_x\n"), {}),
+    ("no guard section", fbp.guard_tests("Closes #1"), {}),
+    ("an added should_panic", fbp.added_should_panic("+#[should_panic]\n+fn x() {}\n"), ["#[should_panic]"]),
+    ("a should_panic that was already there", fbp.added_should_panic(" #[should_panic]\n-#[should_panic]\n"), []),
+    ("fail then fail, pass then pass", fbp.judge(["fail", "fail"], ["pass", "pass"], False), ""),
+    ("a pass on old code with no guard", fbp.judge(["pass", "pass"], ["pass", "pass"], False), "the test passes on the old code and is not listed under Guard tests:"),
+    ("a pass on old code with a guard", fbp.judge(["pass", "pass"], ["pass", "pass"], True), ""),
+    ("an old side that disagrees", fbp.judge(["fail", "pass"], ["pass", "pass"], True), "the old side's runs disagree"),
+    ("an absent test on old code", fbp.judge(["absent", "absent"], ["pass", "pass"], False), "the old side's verdict is absent"),
+    ("an ignored test on old code", fbp.judge(["ignored", "ignored"], ["pass", "pass"], False), "the old side's verdict is ignored"),
+    ("a crash on old code", fbp.judge(["crashed", "crashed"], ["pass", "pass"], False), "the old side's verdict is crashed"),
+    ("an unimplemented panic on old code", fbp.judge(["unimplemented", "unimplemented"], ["pass", "pass"], False), "the old side's verdict is unimplemented"),
+    ("a failure at the head", fbp.judge(["fail", "fail"], ["pass", "fail"], False), "the test does not pass at the head (pass, fail)"),
+    ("a guard does not excuse a refused verdict", fbp.judge(["absent", "absent"], ["pass", "pass"], True), "the old side's verdict is absent"),
+]
+
+LIB = "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]\nmod tests;\n"
+TESTS = "use super::*;\n\n#[test]\nfn adds_zero() {\n    assert_eq!(add(1, 0), 1);\n}\n"
+FIXED_LIB = LIB.replace("a - b", "a + b")
+FAILING_TEST = TESTS + "\n#[test]\nfn adds_two_numbers() {\n    assert_eq!(add(2, 3), 5);\n}\n"
+PASSING_TEST = TESTS + "\n#[test]\nfn adds_nothing_twice() {\n    assert_eq!(add(2, 0), 2);\n}\n"
+IGNORED_TEST = TESTS + "\n#[test]\n#[ignore]\nfn adds_two_numbers() {\n    assert_eq!(add(2, 3), 5);\n}\n"
+SHOULD_PANIC_TEST = FAILING_TEST + "\n#[test]\n#[should_panic]\nfn adds_to_a_panic() {\n    assert_eq!(add(1, 1), 3);\n}\n"
+# A new function the old code lacks: the head's tests do not compile there until a stub exists.
+SUB_FIXED_LIB = FIXED_LIB.replace("#[cfg(test)]", "pub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]")
+SUB_STUB_LIB = LIB.replace("#[cfg(test)]", "pub fn sub(_a: i32, _b: i32) -> i32 {\n    0\n}\n\n#[cfg(test)]")
+SUB_TEST = TESTS + "\n#[test]\nfn subtracts() {\n    assert_eq!(sub(5, 3), 2);\n}\n"
+BASE = {
+    "Cargo.toml": '[package]\nname = "demo"\nversion = "0.0.0"\nedition = "2021"\n',
+    "Cargo.lock": '# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = "demo"\nversion = "0.0.0"\n',
+    "src/lib.rs": LIB,
+    "src/tests.rs": TESTS,
+    "README.md": "# demo\n",
+}
+
+# Each case: name, commits on the branch (each {path: text}), environment, expected exit code, text the output must hold.
+E2E_CASES = [
+    ("a fix whose new test fails on the old code",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add"}, 0, "| fail/fail | pass/pass |"),
+    ("a new test that passes on the old code",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": PASSING_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "passes on the old code and is not listed under Guard tests:"),
+    ("a new test that passes on the old code and is a guard",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": PASSING_TEST + "\n"}],
+     {"PR_BRANCH": "fix/1-add", "PR_BODY": "Closes #1\n\nGuard tests:\n- tests::adds_nothing_twice: it holds on old code by design\n"}, 0, "| pass/pass | pass/pass |"),
+    ("a new test that is ignored",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": IGNORED_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "the old side's verdict is ignored"),
+    ("an added should_panic",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("a pull request with no new test",
+     [{"src/lib.rs": FIXED_LIB}], {"PR_BRANCH": "fix/1-add"}, 1, "adds no test"),
+    ("head tests that do not compile on old code, with no stub commit",
+     [{"src/tests.rs": SUB_TEST}, {"src/lib.rs": SUB_FIXED_LIB}], {"PR_BRANCH": "fix/1-sub"}, 1,
+     "head tests do not compile on old code or stub commit"),
+    ("a stub commit first lets the head's tests compile on the old side",
+     [{"src/lib.rs": SUB_STUB_LIB, "src/tests.rs": SUB_TEST}, {"src/lib.rs": SUB_FIXED_LIB}],
+     {"PR_BRANCH": "fix/1-sub"}, 0, "| fail/fail | pass/pass |"),
+    ("a feature branch with a feature ticket skips the check",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": PASSING_TEST}], {"PR_BRANCH": "feat/1-add", "TICKET_LABELS": "enhancement"}, 0, "skipped"),
+    ("a flaky-test ticket skips the check",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": PASSING_TEST}], {"PR_BRANCH": "fix/1-add", "TICKET_LABELS": "bug,flaky-test"}, 0, "carries flaky-test"),
+    ("a change that touches no src or tests file skips the check",
+     [{"README.md": "# changed\n"}], {"PR_BRANCH": "fix/1-add"}, 0, "touches no src/ or tests/ file"),
+]
+
+
+# Each case: name, environment, and what the check appends to the output file when it only decides whether to run.
+TRIGGER_CASES = [
+    ("a fix branch is triggered and nothing is built", {"PR_BRANCH": "fix/1-add"}, "triggered=true\n"),
+    ("a feature ticket is not triggered", {"PR_BRANCH": "feat/1-add", "TICKET_LABELS": "enhancement"}, ""),
+]
+
+
+def git(repo, *args):
+    """Run git in repo and return its standard output."""
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True,
+        env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"},
+    ).stdout
+
+
+def write(repo, files):
+    """Write each file into repo."""
+    for path, text in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+
+
+def run_case(commits, environment, args=()):
+    """Build the case in a fresh repository, run the check, and return its exit code and output."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        write(repo, BASE)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "base")
+        base = git(repo, "rev-parse", "HEAD").strip()
+        git(repo, "checkout", "-q", "-b", "change")
+        for files in commits:
+            write(repo, files)
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "change")
+        head = git(repo, "rev-parse", "HEAD").strip()
+        result = subprocess.run(
+            [sys.executable, str(CHECK), *args], cwd=repo, capture_output=True, text=True,
+            env={**os.environ, "BASE_SHA": base, "HEAD_SHA": head, "PR_BODY": "Closes #1\n", "TICKET_LABELS": "bug", **environment},
+        )
+        return result.returncode, result.stdout + result.stderr
+
+
+def main():
+    failures = 0
+    total = 0
+    for name, actual, expected in UNIT_CASES:
+        total += 1
+        ok = actual == expected
+        print(f"{'ok' if ok else 'FAIL':4} {name}")
+        if not ok:
+            failures += 1
+            print(f"     expected {expected!r}, got {actual!r}")
+    for name, commits, environment, expected, text in E2E_CASES:
+        total += 1
+        code, output = run_case(commits, environment)
+        ok = code == expected and text in output
+        print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
+        if not ok:
+            failures += 1
+            print(output)
+    for name, environment, expected_output in TRIGGER_CASES:
+        total += 1
+        output_file = Path(tempfile.mkdtemp()) / "output"
+        code, output = run_case(
+            [{"src/lib.rs": FIXED_LIB}], {**environment, "GITHUB_OUTPUT": str(output_file)}, args=("--trigger-only",)
+        )
+        written = output_file.read_text() if output_file.exists() else ""
+        ok = code == 0 and written == expected_output and "adds no test" not in output
+        print(f"{'ok' if ok else 'FAIL':4} trigger only: {name}")
+        if not ok:
+            failures += 1
+            print(code, repr(written), output)
+    print(f"{total - failures} of {total} cases passed.")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
