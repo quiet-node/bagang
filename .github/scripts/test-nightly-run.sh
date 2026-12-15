@@ -81,6 +81,34 @@ expect "a money failure is labeled" "$(has_label)" label
 run_case large "$work/large.log" 101
 expect "a large log is labeled" "$(has_label)" label
 
+# A failure in each other module that holds an amount, a row count, or a journal entry is labeled.
+for name in \
+  plaid::transactions::tests::any_amount_in_cents_is_read_exactly \
+  import::csv::tests::stray_quotes_in_descriptions_never_lose_a_row \
+  import::ofx::tests::an_amount_is_read_exactly \
+  storage::journal::tests::every_change_has_its_journal_entry; do
+  failing_log "$name" 'Test failed: a row is lost' > "$work/module.log"
+  run_case module "$work/module.log" 101
+  expect "a failure in $name is labeled" "$(has_label)" label
+done
+
+# Every module that holds a property test is either in the label list or named here as holding no money, count, or journal rule, so a new property module is never left out unseen.
+unlabeled='bank_text|storage::(accounts|category_requests|rules)'
+root=$(cd "$here/../.." && pwd)
+while IFS= read -r file; do
+  module=${file#"$root"/src/}
+  module=${module%/tests.rs}
+  module=${module//\//::}
+  if printf '    %s::x\n' "$module" | grep -qEf "$here/nightly-money-modules.txt"; then
+    continue
+  fi
+  if printf '%s\n' "$module" | grep -qE "^($unlabeled)\$"; then
+    continue
+  fi
+  echo "FAIL $module holds a property test and is in neither the label list nor the unlabeled list"
+  failures=$((failures + 1))
+done < <(grep -rl 'proptest!' "$root/src" --include=tests.rs)
+
 if [ "$failures" -ne 0 ]; then
   echo "$failures nightly-run test(s) failed." >&2
   exit 1
