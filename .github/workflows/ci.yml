@@ -244,17 +244,17 @@ jobs:
         if: steps.diff.outputs.any == 'true'
         with:
           tool: cargo-mutants@27.1.0
-      # cargo-mutants exits 0 when every mutant is caught, 2 when one survives, 3 on a timeout, and 4 when the tests fail before any mutation. The step ends with 0 whatever it returns: the summary says what happened.
+      # cargo-mutants exits 0 when every mutant is caught, 2 when one survives, 3 on a timeout, and 4 when the tests fail before any mutation; `timeout` ends the run with 124 after 75 minutes, with the survivors found so far. The step ends with 0 whatever it returns: the summary says what happened.
       - name: Mutate the changed lines and list the survivors
         if: steps.diff.outputs.any == 'true'
         shell: bash
         run: |
           rc=0
-          cargo mutants --cargo-arg=--locked --in-diff "$RUNNER_TEMP/mutants.diff" --no-shuffle || rc=$?
+          timeout 75m cargo mutants --cargo-arg=--locked --in-diff "$RUNNER_TEMP/mutants.diff" --no-shuffle || rc=$?
           {
             echo "## Mutation testing (advisory)"
             echo
-            echo "cargo-mutants exit code: $rc (0 all caught, 2 survivors, 3 timeouts, 4 the tests fail before any mutation, 1 cargo-mutants could not run)."
+            echo "cargo-mutants exit code: $rc (0 all caught, 2 survivors, 3 timeouts, 4 the tests fail before any mutation, 124 stopped after 75 minutes, 1 cargo-mutants could not run)."
             echo
             if [ -s mutants.out/missed.txt ]; then
               echo "Survivors: a planted bug that no test caught. Each is a gap in the tests or an equivalent mutant that no test could tell apart."
