@@ -202,6 +202,7 @@ coverage_floor_percent = 85                  # ADR-0026 decision 24
 
 [review]
 round_cap = 3                                # ADR-0027 decision 6: an owned defect open after round 3 means a split or redesign
+required_check = "required"                  # the CI job that combines every other job (.github/workflows/ci.yml)
 invariants_lens_text = "Can the change lose, duplicate, or miscount a transaction or a cent, and can a crash or a repeat leave a wrong state?"   # ADR-0027 decision 2
 breaker_invariants = ["counted-once", "never-below-reported", "journaled", "undo-step-back"]   # ADR-0027 decision 14
 single_source_rules = ["money", "count", "undo"]   # ADR-0027 decision 3
