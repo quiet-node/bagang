@@ -7,6 +7,7 @@
 - **Amended:** 2026-12-06, the version header, the route paths, and one request and response type per operation named, a port of 0 for tests (build-readiness audit)
 - **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository ([ADR-0022](0022-release-pipeline.md) decision 1, #11) (Alternatives, Consequences)
 - **Amended:** 2026-12-13, the port can be taken before the owner logs in (security audit) (Consequences)
+- **Amended:** 2026-12-13, sandbox reach tested on macOS with Claude Code and OpenAI Codex; two open items answered in part, one narrowed ([product requirements](../prd/product-requirements.md) section 5, "Sandbox reach", #39) (Open items)
 
 ## Context
 
@@ -90,7 +91,7 @@ The following was checked on 2026-12-05, for the names of the key variable and t
 
 ## Open items
 
-- For each supported agent: whether its sandbox lets a command reach the server, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and one chat application, before the documentation for any agent is written.
-- On Linux, Claude Code's `excludedCommands` setting is the only route for a sandboxed command to reach the server, and it removes the sandbox limits from that command.
-- Which address a sandboxed client must use where a sandbox treats `localhost` and `127.0.0.1` differently.
+- For each supported agent: whether its sandbox lets a command reach the server, the setting that allows it, and whether its MCP connection is affected. Tested on macOS on 2026-12-13 with Claude Code 2.1.341 (needs `sandbox.network.allowLocalBinding` true) and OpenAI Codex CLI 0.174.0 (needs `sandbox_workspace_write.network_access` true under `--sandbox workspace-write`); the MCP connection was tested on 2026-12-08. Still to be tested: one chat application, and Linux. Both must be done before the documentation for any agent is written.
+- On Linux, Claude Code's `excludedCommands` setting is the only route for a sandboxed command to reach the server, and it removes the sandbox limits from that command. This is Claude Code's documentation as of 2026-12-13; no test on Linux has been run.
+- Which address a sandboxed client must use where a sandbox treats `localhost` and `127.0.0.1` differently. On macOS, neither Claude Code's nor Codex's sandbox treated them differently on 2026-12-13, and the engine answers `localhost` with `host_refused`, so the answer there is 127.0.0.1. Linux and the chat application are untested.
 - The owner's own key has no safe home beyond an environment variable, which other programs under the owner's account can read.
