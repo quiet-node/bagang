@@ -9,7 +9,7 @@ With --trigger-only the script only decides whether the check runs: it appends
 Environment: BASE_SHA and HEAD_SHA name the pull request's base and head commits;
 PR_BRANCH is its head branch and PR_BODY its description. TICKET_LABELS, a comma
 separated list, replaces the labels that `gh issue view` reads for the tickets the
-description names. CARGO names the cargo program, `cargo` by default.
+description names. CARGO names the cargo program, `cargo` by default, and TEST_TIMEOUT the seconds a test may run.
 
 The check runs when a ticket named by `Closes #n` or `Part of #n` carries `bug` or
 `money-loss`, or the branch starts with `fix/`. It skips when the change touches no
@@ -18,8 +18,13 @@ The check runs when a ticket named by `Closes #n` or `Part of #n` carries `bug` 
 New tests are the test IDs at the head commit that the merge base does not have. The
 old side is the merge base with the head's test files (`src/**/tests.rs`, `tests/**`)
 copied onto it, or, when that does not build, the pull request's first commit with
-the same copy. Each new test runs alone (`--exact`), twice on each side. It must fail
-both times on the old side and pass both times at the head. A test listed under
+the same copy; a pull request of one commit has no such fallback. A copied
+`src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its parent module when the
+old code does not declare it. The head and the old side build in separate target
+directories, so a test that runs the crate's own binary runs that side's binary. Each
+new test runs alone (`--exact`), twice on each side, and a run that lasts longer than
+`TEST_TIMEOUT` seconds (120 by default) counts as a failure. It must fail both times on
+the old side and pass both times at the head. A test listed under
 `Guard tests:` in the description, with a reason, may pass on the old side.
 
 Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request,
@@ -37,6 +42,7 @@ from pathlib import Path
 
 CARGO = os.environ.get("CARGO", "cargo")
 RUNS = 2
+TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
 TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)$")
 CODE_FILES = re.compile(r"^(?:src|tests)/")
 RESULT = re.compile(
@@ -149,11 +155,14 @@ def render_table(rows):
     return "\n".join(lines)
 
 
-def run(command, cwd, env=None, check=False):
-    """Run a command and return the completed process, text decoded leniently."""
+def run(command, cwd, env=None, check=False, timeout=None):
+    """Run a command and return the completed process, text decoded leniently.
+
+    A command that runs past timeout seconds is killed and raises subprocess.TimeoutExpired.
+    """
     result = subprocess.run(
         command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        env=env,
+        env=env, timeout=timeout,
     )
     if check and result.returncode != 0:
         raise CheckError(f"`{' '.join(command)}` failed: {result.stdout}{result.stderr}")
@@ -193,14 +202,38 @@ def list_tests(binaries, cwd):
 
 
 def run_test(executable, name, cwd):
-    """Run one test alone and return (verdict, panic message)."""
-    result = run([executable, "--exact", name, "--test-threads=1", "--color", "never"], cwd)
+    """Run one test alone and return (verdict, panic message).
+
+    A test that runs past TEST_TIMEOUT seconds is killed and counts as a failure.
+    """
+    try:
+        result = run([executable, "--exact", name, "--test-threads=1", "--color", "never"], cwd, timeout=TEST_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return "fail", f"timed out after {TEST_TIMEOUT} s"
     return classify(result.returncode, result.stdout + result.stderr)
 
 
 def worktree(repo, directory, commit):
     """Check out commit in a detached worktree at directory."""
     git(repo, "worktree", "add", "--detach", "--force", str(directory), commit)
+
+
+def declare_tests_module(directory, path):
+    """Declare `mod tests;` in the parent module of a copied src/**/tests.rs, when the old code does not.
+
+    A module's first test file arrives with a `#[cfg(test)] mod tests;` line in a file that
+    is not a test file, so without the line the old side never compiles the test.
+    """
+    parts = Path(path).with_suffix("").parts[:-1]
+    candidates = [Path(directory, *parts).with_suffix(".rs"), Path(directory, *parts, "mod.rs")]
+    if parts == ("src",):
+        candidates = [Path(directory, "src", "lib.rs"), Path(directory, "src", "main.rs")]
+    for parent in candidates:
+        if parent.is_file():
+            text = parent.read_text(encoding="utf-8")
+            if not re.search(r"\bmod\s+tests\b", text):
+                parent.write_text(text.rstrip("\n") + "\n\n#[cfg(test)]\nmod tests;\n", encoding="utf-8")
+            return
 
 
 def copy_head_tests(repo, head, directory):
@@ -210,6 +243,8 @@ def copy_head_tests(repo, head, directory):
             target = Path(directory) / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(subprocess.run(["git", "show", f"{head}:{path}"], cwd=repo, capture_output=True, check=True).stdout)
+            if path == "src/tests.rs" or (path.startswith("src/") and path.endswith("/tests.rs")):
+                declare_tests_module(directory, path)
 
 
 def ticket_labels(body):
@@ -251,21 +286,18 @@ def main():
         if added:
             print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + "; ".join(added))
             return 1
-        env = {**os.environ, "CARGO_TARGET_DIR": str(repo / "target")}
-        git(repo, "checkout", "--detach", "-q", head)
-        head_binaries = build(repo, env)
-        head_tests = list_tests(head_binaries, repo)
+        # The head and the old side build in separate target directories: a test that runs a
+        # binary of the crate (CARGO_BIN_EXE_<name>) has the path of that side's binary built in.
         scratch = Path(tempfile.mkdtemp(prefix="fail-before-pass-"))
-        # The builds of the old side share one target directory and give a binary the same path, so the head's binaries are copied out first.
-        kept = scratch / "head-binaries"
-        kept.mkdir()
-        head_binaries = {
-            label: shutil.copy2(executable, kept / label.replace(":", "-")) for label, executable in head_binaries.items()
-        }
+        head_env = {**os.environ, "CARGO_TARGET_DIR": str(repo / "target")}
+        old_env = {**os.environ, "CARGO_TARGET_DIR": str(scratch / "old-target")}
+        git(repo, "checkout", "--detach", "-q", head)
+        head_binaries = build(repo, head_env)
+        head_tests = list_tests(head_binaries, repo)
         commands = []
         old_dir = scratch / "old"
         worktree(repo, old_dir, merge_base)
-        merge_tests = list_tests(build(old_dir, env), old_dir)
+        merge_tests = list_tests(build(old_dir, old_env), old_dir)
         new_tests = sorted(head_tests - merge_tests)
         if not new_tests:
             print("::error::The pull request adds no test, so nothing proves the bug is fixed.")
@@ -273,7 +305,10 @@ def main():
         print(f"New tests: {len(new_tests)}")
         old_binaries = None
         first = git(repo, "rev-list", "--reverse", f"{merge_base}..{head}").split("\n")[0]
-        for attempt, onto in (("the merge base", merge_base), ("the first commit", first)):
+        attempts = [("the merge base", merge_base)]
+        if first != head:
+            attempts.append(("the first commit", first))
+        for attempt, onto in attempts:
             if old_binaries:
                 break
             if onto != merge_base:
@@ -282,7 +317,7 @@ def main():
                 worktree(repo, old_dir, onto)
             copy_head_tests(repo, head, old_dir)
             try:
-                old_binaries = build(old_dir, env)
+                old_binaries = build(old_dir, old_env)
                 commands.append(f"old side: head's test files on {attempt} {onto}")
             except BuildError as error:
                 print(f"The head's tests do not build on {attempt} ({onto}): {error}")
