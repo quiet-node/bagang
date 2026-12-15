@@ -9,4 +9,5 @@ pub(crate) fn exempt_until_fixed(issue: u32, reason: &str, applies: bool) -> boo
     applies
 }
 
+#[cfg(test)]
 mod tests;
