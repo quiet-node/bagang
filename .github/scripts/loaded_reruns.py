@@ -10,8 +10,9 @@ attributes included, differs between the merge base of BASE and HEAD and HEAD.
 A test inside a `proptest!` block is a property test and is not rerun here.
 
 When the change holds no such test, the script ends at once. Otherwise it builds
-the tests, starts one busy loop for each CPU core, and runs each selected test
-RUNS times alone. A failure names the test and the run number. With
+the tests, starts two busy loops for each CPU core, and runs each selected test
+RUNS times alone, pinned to the first two cores where `taskset` exists, so that
+it shares those cores with the loops. A failure names the test and the run number. With
 --select-only, the script prints the names of the selected tests and runs
 nothing, so that a caller can skip the build when there are none.
 
@@ -23,6 +24,7 @@ failed, 2 when the check could not run.
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -218,15 +220,23 @@ def listed_tests():
 
 
 def start_load():
-    """Start one niced busy loop for each CPU core and return the processes."""
-    spin = "import os\nos.nice(10)\nwhile True:\n    pass\n"
-    return [subprocess.Popen([sys.executable, "-c", spin]) for _ in range(os.cpu_count() or 1)]
+    """Start two busy loops for each CPU core, at the usual priority, and return the processes."""
+    spin = "while True:\n    pass\n"
+    return [subprocess.Popen([sys.executable, "-c", spin]) for _ in range(2 * (os.cpu_count() or 1))]
+
+
+def pinned(command):
+    """Return the command run on the first two cores, or unchanged where `taskset` does not exist."""
+    taskset = shutil.which("taskset")
+    if taskset and (os.cpu_count() or 1) >= 2:
+        return [taskset, "-c", "0,1", *command]
+    return command
 
 
 def run_once(path):
     """Run one test alone and return (passed, output, ran)."""
     result = subprocess.run(
-        [CARGO, "test", "--locked", "--", "--exact", path, "--color", "never"],
+        pinned([CARGO, "test", "--locked", "--", "--exact", path, "--color", "never"]),
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     output = result.stdout + result.stderr
@@ -234,6 +244,7 @@ def run_once(path):
 
 
 def main(argv):
+    sys.stdout.reconfigure(line_buffering=True)
     select_only = argv[1:2] == ["--select-only"]
     args = argv[2:] if select_only else argv[1:]
     if len(args) != 2:
