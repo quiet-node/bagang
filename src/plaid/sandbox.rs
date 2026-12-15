@@ -1,6 +1,6 @@
-//! Test-only helpers for the live Sandbox runs of `crate::sign_in::live` (ADR-0013 decision 4): the calls only the Sandbox needs, a recorder of Plaid's answers, the scrubber that makes a recording safe to commit, the cause of a transaction the client cannot read, found again in the answers kept, the checks a run makes before it starts, and the only lines a run prints.
+//! Test-only helpers for the live Sandbox runs of `crate::sign_in::live` (ADR-0013 decision 4): the calls only the Sandbox needs, a recorder of Plaid's answers, the scrubber that makes a recording safe to commit, the cause of a transaction the client cannot read, found again in the answers kept, the judgement that a sync refused only amounts ADR-0023 decision 24 refuses and stored exactly the transactions that read, the checks a run makes before it starts, and the only lines a run prints.
 //!
-//! A leg prints only `LEG <name> ok` or `LEG <name> fail <CODE>`, and a code is shaped as a Plaid error code, so a failure never prints a token, a key, an identifier, or bank text (ADR-0007 decision 6). The by-hand run also shows the owner each hosted page's address, as `OPEN <address>` on the standard error.
+//! A leg prints only `LEG <name> ok`, `LEG <name> ok N_<count>`, or `LEG <name> fail <CODE>`, and a code is shaped as a Plaid error code, so a line never prints a token, a key, an identifier, an amount, or bank text (ADR-0007 decision 6). The by-hand run also shows the owner each hosted page's address, as `OPEN <address>` on the standard error.
 //!
 //! A recording is written only into a folder that holds nothing, and only once these are replaced by placeholders: the Plaid keys, the text of every field `FIELDS` names, and every text that holds the host of a hosted-link address. None of them, and no Sandbox or Production token shape, may be left, or nothing is written. Every other text, every field name, and every number is kept as received, so each amount keeps its exact decimal text and never passes through a floating-point number (ADR-0023 decision 24).
 
@@ -15,7 +15,7 @@ use jiff::civil::Date;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -97,13 +97,32 @@ pub(crate) struct Recorder {
     answers: Mutex<Vec<Answer>>,
 }
 
-/// The lists of a `/transactions/sync` page, each transaction as its JSON text.
+/// The lists of a `/transactions/sync` page, each transaction it adds or modifies as its JSON text.
 #[derive(serde::Deserialize)]
 struct Lists<'a> {
     #[serde(borrow, default)]
     added: Vec<&'a RawValue>,
     #[serde(borrow, default)]
     modified: Vec<&'a RawValue>,
+    #[serde(default)]
+    removed: Vec<RemovedId>,
+}
+
+/// A transaction a page removes.
+#[derive(serde::Deserialize)]
+struct RemovedId {
+    transaction_id: String,
+}
+
+/// What the `/transactions/sync` pages of some answers kept hold, read as the client reads each transaction. It holds identifiers, so it has no `Debug` and is never printed.
+#[derive(Default)]
+pub(crate) struct Held {
+    /// How many transactions cannot be read, by cause as `unreadable_cause` names it, sorted by cause.
+    pub(crate) causes: BTreeMap<String, usize>,
+    /// How many of those are marked pending.
+    pub(crate) pending_refused: usize,
+    /// The identifier of each transaction that reads and is in US dollars, unless the same pages remove it, since a removal wins over an addition or a modification of the same identifier in one update (ADR-0006 decision 6).
+    pub(crate) read: BTreeSet<String>,
 }
 
 /// One answer: the path called, the status, and the body as received.
@@ -155,12 +174,14 @@ impl Recorder {
         (!status.is_success()).then(|| Fail::from(PlaidError::from_response(status, &answer.body)))
     }
 
-    /// How many transactions of the `/transactions/sync` pages kept cannot be read, by cause as `unreadable_cause` names it, sorted by cause. Empty when each one reads.
-    pub(crate) fn unreadable_causes(&self) -> BTreeMap<String, usize> {
+    /// What the `/transactions/sync` pages among the answers kept after the first `since` hold. Given the count kept when a sync began, these are the pages of that sync only, so a page fetched again by a later try is not counted twice.
+    pub(crate) fn held_since(&self, since: usize) -> Held {
         let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut causes = BTreeMap::new();
+        let mut held = Held::default();
+        let mut removed = BTreeSet::new();
         for answer in answers
             .iter()
+            .skip(since)
             .filter(|answer| answer.path == "/transactions/sync" && answer.status == 200)
         {
             let Some(lists) = std::str::from_utf8(&answer.body)
@@ -169,16 +190,22 @@ impl Recorder {
             else {
                 continue;
             };
-            for cause in lists
-                .added
-                .iter()
-                .chain(&lists.modified)
-                .filter_map(|transaction| unreadable_cause(transaction.get()))
-            {
-                *causes.entry(cause).or_insert(0) += 1;
+            removed.extend(lists.removed.into_iter().map(|gone| gone.transaction_id));
+            for transaction in lists.added.iter().chain(&lists.modified) {
+                match seen(transaction.get()) {
+                    Seen::Kept(id) => {
+                        held.read.insert(id);
+                    }
+                    Seen::NotUsd => {}
+                    Seen::Unreadable { cause, pending } => {
+                        *held.causes.entry(cause).or_insert(0) += 1;
+                        held.pending_refused += usize::from(pending);
+                    }
+                }
             }
         }
-        causes
+        held.read.retain(|id| !removed.contains(id));
+        held
     }
 
     /// Writes every answer kept, scrubbed, one file each in `dir`, named for its order, its path, and its status, and returns how many. Nothing is written unless every answer scrubs clean and `dir` holds nothing, and a file already there is never replaced.
@@ -596,6 +623,7 @@ pub(crate) enum Leg {
     UnreadableCount,
     UnreadableCause,
     UnreadableCauseCount,
+    RefusedSubCent,
     Remove,
     Record,
 }
@@ -613,6 +641,7 @@ impl Leg {
             Self::UnreadableCount => "unreadable_count",
             Self::UnreadableCause => "unreadable_cause",
             Self::UnreadableCauseCount => "unreadable_cause_count",
+            Self::RefusedSubCent => "refused_sub_cent",
             Self::Remove => "remove",
             Self::Record => "record",
         }
@@ -627,17 +656,99 @@ pub(crate) fn line<T>(leg: Leg, result: &Result<T, Fail>) -> String {
     }
 }
 
-/// Why the client cannot read the transaction whose JSON text is `transaction`, checked step by step as `read_transaction` reads one, or none when it reads or is skipped as not in US dollars. The cause is a code built from fixed words and a field's name only, never from a value: `UNREADABLE_NOT_OBJECT`; `UNREADABLE_MISSING_<FIELD>` for a required field absent or null; `UNREADABLE_TYPE_<FIELD>` for a field of another JSON type; `UNREADABLE_AMOUNT_EXPONENT`; `UNREADABLE_AMOUNT_DECIMALS_<n>_ZERO_TAIL` when every digit after the second decimal is `0`, or `UNREADABLE_AMOUNT_DECIMALS_<n>_NONZERO_TAIL` when one is not, with `n` the digits after the point, 9 at most; `UNREADABLE_AMOUNT_OTHER`; `UNREADABLE_DATE_FORMAT`; or `UNREADABLE_AUTHORIZED_DATE_FORMAT`.
-pub(crate) fn unreadable_cause(transaction: &str) -> Option<String> {
-    match Node::read(transaction) {
-        Ok(Node::Object(fields)) => check_transaction(&fields).err(),
-        _ => Some("UNREADABLE_NOT_OBJECT".to_owned()),
+/// The line a first sync prints, then, when it passed and refused any transaction, `LEG refused_sub_cent ok N_<count>`: how many amounts it refused for a digit other than `0` past their second decimal place, as ADR-0023 decision 24 requires.
+pub(crate) fn first_sync_lines(result: &Result<usize, Fail>) -> Vec<String> {
+    let mut lines = vec![line(Leg::FirstSync, result)];
+    if let Ok(refused @ 1..) = result {
+        lines.push(format!(
+            "LEG {} ok {}",
+            Leg::RefusedSubCent.name(),
+            count_code(*refused)
+        ));
+    }
+    lines
+}
+
+/// The `count` transactions one sync skipped as unreadable, judged against `causes`, the causes its own pages show: `count` when each is refused for an amount with a digit other than `0` past its second decimal place, which ADR-0023 decision 24 requires. Otherwise the failure names why: the first cause in sorted order that is not such a refusal; `UNREADABLE_UNKNOWN` when the pages show fewer refusals than the engine counted; or `UNREADABLE_NOT_SKIPPED` when they show more, so the engine read a transaction the pages show it must refuse.
+pub(crate) fn sub_cent_refusals(
+    count: usize,
+    causes: &BTreeMap<String, usize>,
+) -> Result<usize, Fail> {
+    if let Some(cause) = causes.keys().find(|cause| !is_sub_cent(cause)) {
+        return Err(Fail::new(cause));
+    }
+    let shown: usize = causes.values().sum();
+    if shown < count {
+        Err(Fail::new("UNREADABLE_UNKNOWN"))
+    } else if shown > count {
+        Err(Fail::new("UNREADABLE_NOT_SKIPPED"))
+    } else {
+        Ok(count)
     }
 }
 
-/// The checks of `unreadable_cause`, in the client's order: each field's presence and JSON type, then the currency, the amount, the date, and the authorized date.
-fn check_transaction(fields: &BTreeMap<String, Node<'_>>) -> Result<(), String> {
-    required_text(fields, "transaction_id")?;
+/// Whether `cause` is exactly the cause `check_amount` names for an amount with 3 to 9 decimal places and a digit other than `0` past the second.
+fn is_sub_cent(cause: &str) -> bool {
+    cause
+        .strip_prefix("UNREADABLE_AMOUNT_DECIMALS_")
+        .and_then(|rest| rest.strip_suffix("_NONZERO_TAIL"))
+        .is_some_and(|decimals| matches!(decimals, "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+}
+
+/// Whether a connection stores exactly the transactions its sync pages held that read and are in US dollars: `read` names those, and `stored` each transaction the connection links, whether or not a later page removed it. Fails as `STORED_NOT_READABLE` when it stores one that was refused, not in US dollars, or never sent, and as `READABLE_NOT_STORED` when it lost one that reads.
+pub(crate) fn accounted(read: &BTreeSet<String>, stored: &BTreeSet<String>) -> Result<(), Fail> {
+    if !stored.is_subset(read) {
+        Err(Fail::new("STORED_NOT_READABLE"))
+    } else if !read.is_subset(stored) {
+        Err(Fail::new("READABLE_NOT_STORED"))
+    } else {
+        Ok(())
+    }
+}
+
+/// What the client makes of one transaction.
+enum Seen {
+    /// It reads and is in US dollars: its identifier.
+    Kept(String),
+    NotUsd,
+    /// Its cause, as `unreadable_cause` names it, and whether it is marked pending.
+    Unreadable {
+        cause: String,
+        pending: bool,
+    },
+}
+
+/// What the client makes of the transaction whose JSON text is `transaction`, checked step by step as `read_transaction` reads one.
+fn seen(transaction: &str) -> Seen {
+    let Ok(Node::Object(fields)) = Node::read(transaction) else {
+        return Seen::Unreadable {
+            cause: "UNREADABLE_NOT_OBJECT".to_owned(),
+            pending: false,
+        };
+    };
+    match check_transaction(&fields) {
+        Ok(Some(id)) => Seen::Kept(id.to_owned()),
+        Ok(None) => Seen::NotUsd,
+        Err(cause) => Seen::Unreadable {
+            cause,
+            pending: matches!(fields.get("pending"), Some(Node::Other(raw)) if raw.get() == "true"),
+        },
+    }
+}
+
+/// Why the client cannot read the transaction whose JSON text is `transaction`, checked step by step as `read_transaction` reads one, or none when it reads or is skipped as not in US dollars. The cause is a code built from fixed words and a field's name only, never from a value: `UNREADABLE_NOT_OBJECT`; `UNREADABLE_MISSING_<FIELD>` for a required field absent or null; `UNREADABLE_TYPE_<FIELD>` for a field of another JSON type; `UNREADABLE_AMOUNT_EXPONENT`; `UNREADABLE_AMOUNT_DECIMALS_<n>_ZERO_TAIL` when every digit after the second decimal is `0`, or `UNREADABLE_AMOUNT_DECIMALS_<n>_NONZERO_TAIL` when one is not, with `n` the digits after the point, 9 at most; `UNREADABLE_AMOUNT_OTHER`; `UNREADABLE_DATE_FORMAT`; or `UNREADABLE_AUTHORIZED_DATE_FORMAT`.
+pub(crate) fn unreadable_cause(transaction: &str) -> Option<String> {
+    match seen(transaction) {
+        Seen::Unreadable { cause, .. } => Some(cause),
+        Seen::Kept(_) | Seen::NotUsd => None,
+    }
+}
+
+/// The checks of `unreadable_cause`, in the client's order: each field's presence and JSON type, then the currency, the amount, the date, and the authorized date. Returns the transaction's identifier when it reads and is in US dollars, and none when it is not in US dollars.
+fn check_transaction<'f>(
+    fields: &'f BTreeMap<String, Node<'_>>,
+) -> Result<Option<&'f str>, String> {
+    let id = required_text(fields, "transaction_id")?;
     required_text(fields, "account_id")?;
     // The client takes the amount as any JSON value here, so only its absence fails this early.
     let Some(amount) = fields.get("amount") else {
@@ -654,7 +765,7 @@ fn check_transaction(fields: &BTreeMap<String, Node<'_>>) -> Result<(), String> 
     }
     optional_text(fields, "pending_transaction_id")?;
     if currency != Some("USD") {
-        return Ok(());
+        return Ok(None);
     }
     check_amount(amount)?;
     date.parse::<Date>()
@@ -664,7 +775,7 @@ fn check_transaction(fields: &BTreeMap<String, Node<'_>>) -> Result<(), String> 
             .parse::<Date>()
             .map_err(|_| "UNREADABLE_AUTHORIZED_DATE_FORMAT".to_owned())?;
     }
-    Ok(())
+    Ok(Some(id))
 }
 
 /// Whether an amount is exact cents, as the client parses one from its JSON text.

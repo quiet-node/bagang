@@ -196,6 +196,26 @@ The test of what counts as no terminal, or confined (Trust boundary above), run 
   - `/opt/homebrew/bin`: the dialog was declined.
 - **Result.** The Chat cannot run a program on the Mac. It still reaches the data folder, the backups, other agents' keys, and files the owner's account loads, once the owner allows a folder in one dialog. It is treated as having the owner's power. Two things stand in its way, and neither is a confinement the test can rely on: the owner refusing the dialog, and the app's own refusals.
 
+### Sandbox reach
+
+Whether a sandboxed command reaches the engine's local address, tested on macOS on 2026-12-13 for issue #39.
+
+**How it ran.** A development engine served a new data folder outside the repository at port 12611 from its `settings.json`. Each client ran headless in a new empty folder, with a read-only key in an environment variable, and its own shell tool ran `curl` against `http://127.0.0.1:12611/mcp` and `http://localhost:12611/mcp` with an MCP `initialize` request. Settings were passed on the command line only. "Reached" means the engine answered; the engine answers `localhost` with HTTP 403 `host_refused`, because it accepts only 127.0.0.1 ([ADR-0016](../decisions/0016-local-address-and-finding-the-engine.md)), so a 403 from it shows the connection got through.
+
+| Client | Sandbox settings | `127.0.0.1` | `localhost` |
+|---|---|---|---|
+| Claude Code 2.1.341 | `sandbox.enabled` true, `autoAllowBashIfSandboxed` true, `allowUnsandboxedCommands` false | Refused: `curl: (7) Failed to connect to 127.0.0.1 port 12611 after 0 ms: Couldn't connect to server` | Refused: same error for `localhost` |
+| Claude Code 2.1.341 | The same, plus `sandbox.network.allowLocalBinding` true | Reached, HTTP 200 | Reached, HTTP 403 `host_refused` |
+| OpenAI Codex CLI 0.174.0 | No sandbox flag, no `sandbox_mode` in the run's settings (`codex exec` default) | Refused: same `curl: (7)` error | Refused: same error |
+| OpenAI Codex CLI 0.174.0 | `--sandbox workspace-write` and `sandbox_workspace_write.network_access` true | Reached, HTTP 200 | Reached, HTTP 403 `host_refused` |
+
+- **The setting.** On macOS, Claude Code needs `sandbox.network.allowLocalBinding` set to `true`, and Codex needs `sandbox_workspace_write.network_access` set to `true` under `--sandbox workspace-write`. Each opens more than the engine's port. Claude Code's page says it "opens every localhost port to sandboxed commands". Codex's `network_access` turns on network access for its commands in general.
+- **Which address.** In both clients the sandbox treated `127.0.0.1` and `localhost` alike, so the address to use is 127.0.0.1, the only one the engine accepts.
+- **Sandbox off.** Claude Code's sandbox is off until the owner turns it on, and with it off the 2026-12-08 run reached the engine directly. That was not run again.
+- **MCP connection.** Not run again. The 2026-12-08 result stands: for both clients MCP reached the engine while the sandboxed shell could not.
+- **Linux.** Not tested. Claude Code's troubleshooting page, [A sandboxed command can't reach a server on localhost](https://code.claude.com/docs/en/sandbox-troubleshooting.md#a-command-fails-to-reach-a-server-on-localhost), checked on 2026-12-13, says: "**Linux and WSL2**: add a pattern for the command to the `sandbox.excludedCommands` list. Each sandboxed command gets a localhost separate from your computer's." The same page warns that a command matching an `excludedCommands` pattern "can run unsandboxed, with the same access to files and hosts that you have", so on Linux the only documented route removes the sandbox limits from that command. For macOS the page gives `sandbox.network.allowLocalBinding`. For Codex the [documentation](https://learn.chatgpt.com/docs/agent-approvals-security) says: "By default, `allow_local_binding = false` blocks loopback, link-local, and private destinations." It also names `allow_local_binding = true` and an exact `localhost` or IP rule under the `network_proxy` domains. Neither of those two was tried, and Codex was not run on Linux.
+- **Not covered.** The Claude desktop app was not tested. Codex with `--sandbox read-only` plus a network setting, and the Codex `permissions` profiles, were not tried.
+
 ### Design rules for operations
 
 - Operations are shaped around tasks, not database rows. One operation classifies many transactions at once.
@@ -234,7 +254,7 @@ Owner commands are not offered to agents. They travel only over the owner channe
 See [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md).
 
 - **Agents sort; the owner owns the category list.** An agent's request to create, rename, or merge a category, or to change its kind, is held. The change takes effect only after the owner approves it. A new category must state its kind, and two categories of different kinds cannot be merged.
-- **Asked in the same conversation.** Where the agent's client supports the MCP feature for asking the user (elicitation), the engine itself shows the question in the conversation, with accept and decline. Decline in the dialog ends the request. Cancel, or no answer, leaves it waiting, and the owner can still approve or decline it by command until it lapses. Claude Code, VS Code with GitHub Copilot, Cursor, and OpenAI Codex document support for it as of 2026-12-01. A client is listed as supported only after it has been seen to show the dialog itself; the list is in [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md), and no client is on it yet. The journal records such an approval as "answered through the client", which is not proof that the owner answered. Either way the approval is the owner's act: the batch that applies an approved change has the owner as its actor, whichever path approved it, and only an owner command undoes it.
+- **Asked in the same conversation.** Where the agent's client supports the MCP feature for asking the user (elicitation), the engine itself shows the question in the conversation, with accept and decline. Decline in the dialog ends the request. Cancel, or no answer, leaves it waiting, and the owner can still approve or decline it by command until it lapses. Claude Code, VS Code with GitHub Copilot, Cursor, and OpenAI Codex document support for it as of 2026-12-01. A client is listed as supported only after it has been seen to show the dialog itself; the list is in [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md), and no client is on it yet. Documented support in further clients is recorded there too. The journal records such an approval as "answered through the client", which is not proof that the owner answered. Either way the approval is the owner's act: the batch that applies an approved change has the owner as its actor, whichever path approved it, and only an owner command undoes it.
 - **Otherwise, by owner command.** Through the command-line tool, or a client without that feature, the engine tells the agent that the request is waiting for the owner. The owner approves or declines it with an owner command. No agent key can approve a request.
 - **One request at a time.** An agent can read whether its request is waiting, approved, declined, or lapsed. A second identical request while one is waiting is refused and returns the identifier of the waiting request. A held request lapses after 7 days.
 - **Never unattended.** A sorter key and a read-only key cannot request a change. A transaction that fits no category stays in the work queue until the owner is present.
@@ -244,9 +264,9 @@ See [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md).
 
 - Which agent platforms lack terminal access and therefore depend on MCP.
 - Which agent platforms can connect to MCP only by starting a local helper program.
-- Which agent platforms beyond the four named above support MCP elicitation.
+- Which agent platforms beyond the four named above support MCP elicitation: checked on 2026-12-14 and recorded in [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md). The Claude desktop app, goose, and opencode document it; Zed does not; Gemini CLI, Windsurf, JetBrains AI Assistant, Cline, and Continue do not mention it. None has been seen to show the dialog.
 - MCP support in each agent platform the project claims to support.
-- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and the Claude desktop app.
+- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. Tested on macOS on 2026-12-13 with Claude Code and OpenAI Codex CLI (see "Sandbox reach" above). Still open: Linux, where nothing was run, and the Claude desktop app, whose commands run in a Linux virtual machine and not on the owner's machine (see the test of that app above); no test of reach from it has been run.
 - For each agent platform, the result of the test of what counts as no terminal, or confined, with the settings it was run under.
 - Which agents are supported. The owner chooses them from the agents whose test result is recorded.
 
