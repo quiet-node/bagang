@@ -198,6 +198,84 @@ jobs:
           fi
           python3 "$script" "$base" "$head"
 
+  # Advisory: mutation testing plants small deliberate bugs in the lines a pull request changes (for example `>=` becomes `>`) and runs the tests on each. A planted bug that no test catches is a survivor and points at a gap in the tests. The job runs only on a pull request that changes a money or matching file, lists its survivors in the job summary, and never fails the pull request. It is not in the `required` job's needs, so it slows no required check. It becomes a gate only by a later decision, after the calibration log `.github/mutants-calibration.md` shows that most survivors were real test gaps.
+  mutants:
+    name: mutation testing (advisory)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: List what the pull request changes in money and matching files
+        id: diff
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git diff "$PR_BASE...$PR_HEAD" -- \
+            src/money.rs src/money/ \
+            src/bank_text.rs src/bank_text/ \
+            src/import/ \
+            src/storage/imports.rs src/storage/imports/ \
+            src/storage/duplicates.rs src/storage/duplicates/ \
+            src/storage/overview.rs src/storage/overview/ \
+            ':(exclude)**/tests.rs' > "$RUNNER_TEMP/mutants.diff"
+          if [ -s "$RUNNER_TEMP/mutants.diff" ]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "The pull request changes no money or matching file. Nothing to mutate."
+          fi
+      - name: Install the pinned compiler
+        if: steps.diff.outputs.any == 'true'
+        run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.diff.outputs.any == 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        if: steps.diff.outputs.any == 'true'
+        with:
+          tool: cargo-mutants@27.1.0
+      # cargo-mutants exits 0 when every mutant is caught, 2 when one survives, 3 on a timeout, and 4 when the tests fail before any mutation. The step ends with 0 whatever it returns: the summary says what happened.
+      - name: Mutate the changed lines and list the survivors
+        if: steps.diff.outputs.any == 'true'
+        shell: bash
+        run: |
+          rc=0
+          cargo mutants --cargo-arg=--locked --in-diff "$RUNNER_TEMP/mutants.diff" --no-shuffle || rc=$?
+          {
+            echo "## Mutation testing (advisory)"
+            echo
+            echo "cargo-mutants exit code: $rc (0 all caught, 2 survivors, 3 timeouts, 4 the tests fail before any mutation, 1 cargo-mutants could not run)."
+            echo
+            if [ -s mutants.out/missed.txt ]; then
+              echo "Survivors: a planted bug that no test caught. Each is a gap in the tests or an equivalent mutant that no test could tell apart."
+              echo
+              echo '```'
+              cat mutants.out/missed.txt
+              echo '```'
+            else
+              echo "No survivor."
+            fi
+            if [ -s mutants.out/timeout.txt ]; then
+              echo
+              echo "Timeouts:"
+              echo
+              echo '```'
+              cat mutants.out/timeout.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
   # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
   required:
     name: required
