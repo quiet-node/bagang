@@ -12,7 +12,7 @@ The rules that bind Rust code in this repository, each quoted from the record or
 ## When to Use
 
 - Before writing or changing a `.rs` file, `Cargo.toml`, or a test.
-- When reviewing a pull request that changes Rust code. The review itself runs as [ADR-0027](../../../docs/decisions/0027-pull-request-review.md) sets out, with the review skill of issue #48.
+- When reviewing a pull request that changes Rust code. The review itself runs as [ADR-0027](../../../docs/decisions/0027-pull-request-review.md) sets out, with Keel review (`/keel:review <n>`).
 - Together with `money-correctness` when the code touches an amount, a total, the journal, or bank facts.
 
 ## Process
