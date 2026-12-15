@@ -205,11 +205,55 @@ jobs:
           fi
           python3 "$script" "$base" "$head"
 
+  # E08 failed 12 of 70 runs, only under CPU load, and once in CI, so a plain rerun on an idle runner misses a timing-sensitive test that is wrong. On a pull request, each test that the change adds or alters, and whose body uses `tokio::time`, `thread::sleep`, `Instant`, `reqwest` or `TcpListener`, runs 20 times while one busy loop per core runs. A property test is not rerun. The selection reads only the source text, so a change with no such test skips the toolchain and the build and ends within seconds. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped; on any event but a pull request its steps do nothing.
+  loaded-reruns:
+    name: loaded reruns
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test the loaded-rerun check
+        run: python3 .github/scripts/test_loaded_reruns.py
+      - name: Select the timing-sensitive tests the change adds or alters
+        id: select
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          names="$(python3 .github/scripts/loaded_reruns.py --select-only "$PR_BASE" "$PR_HEAD")"
+          echo "$names"
+          if [ -n "$names" ]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install the pinned compiler
+        if: steps.select.outputs.any == 'true'
+        run: rustup toolchain install
+      # Only the cache the tests job saves is restored, so that this job never saves a cache of its own.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.select.outputs.any == 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Rerun each of them 20 times under CPU load
+        if: steps.select.outputs.any == 'true'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/loaded_reruns.py "$PR_BASE" "$PR_HEAD"
+
   # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
   required:
     name: required
     if: always()
-    needs: [fmt, clippy, test, deny, coverage, harness-paths]
+    needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
