@@ -1,8 +1,9 @@
 //! Offline tests of the Sandbox helpers: the scrubber, the recorder, the Sandbox-only calls, the key check, the by-hand run's checks before it starts, and the lines a run prints. No test here calls the network or reads a real key.
 
 use super::{
-    Fail, Leg, RecordError, Recorder, by_hand_setup, count_code, empty, line, open_line,
-    sandbox_keys, scrub, unreadable_cause, unreadable_lines,
+    Fail, Leg, RecordError, Recorder, accounted, by_hand_setup, count_code, empty,
+    first_sync_lines, is_sub_cent, line, open_line, sandbox_keys, scrub, sub_cent_refusals,
+    unreadable_cause, unreadable_lines,
 };
 use crate::key_file::{self, PlaidKeys};
 use crate::ops::OpError;
@@ -12,7 +13,7 @@ use crate::plaid::tests::{
 use crate::plaid::{Environment, PlaidClient, PlaidCode, PlaidError};
 use crate::secret::Secret;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -54,7 +55,7 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// Whether `text` is a line the Sandbox workflow prints: `LEG <name> ok` or `LEG <name> fail <CODE>`.
+/// Whether `text` is a line the Sandbox workflow prints: `LEG <name> ok`, `LEG <name> ok <CODE>`, or `LEG <name> fail <CODE>`.
 fn printable(text: &str) -> bool {
     let Some(rest) = text.strip_prefix("LEG ") else {
         return false;
@@ -64,7 +65,7 @@ fn printable(text: &str) -> bool {
     let named = !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
     match (words.next(), words.next(), words.next()) {
         (Some("ok"), None, None) => named,
-        (Some("fail"), Some(code), None) => named && PlaidCode::parse(code).is_some(),
+        (Some("ok" | "fail"), Some(code), None) => named && PlaidCode::parse(code).is_some(),
         _ => false,
     }
 }
@@ -738,6 +739,7 @@ fn every_leg_line_is_one_the_workflow_prints() {
         Leg::UnreadableCount,
         Leg::UnreadableCause,
         Leg::UnreadableCauseCount,
+        Leg::RefusedSubCent,
         Leg::Remove,
         Leg::Record,
     ];
@@ -763,6 +765,7 @@ fn every_leg_line_is_one_the_workflow_prints() {
             "LEG unreadable_count ok",
             "LEG unreadable_cause ok",
             "LEG unreadable_cause_count ok",
+            "LEG refused_sub_cent ok",
             "LEG remove ok",
             "LEG record ok"
         ]
@@ -962,6 +965,143 @@ fn the_lines_of_an_unreadable_sync_stop_at_8_causes_and_all_match_the_workflow_f
     }
 }
 
+/// The cause of an amount with `decimals` decimal places and a digit other than `0` past the second.
+fn sub_cent(decimals: u8) -> String {
+    format!("UNREADABLE_AMOUNT_DECIMALS_{decimals}_NONZERO_TAIL")
+}
+
+#[test]
+fn a_cause_is_a_sub_cent_refusal_only_for_an_amount_with_a_digit_other_than_0_past_its_cents() {
+    for decimals in 3..=9 {
+        assert!(is_sub_cent(&sub_cent(decimals)), "{decimals}");
+        let zero = format!("UNREADABLE_AMOUNT_DECIMALS_{decimals}_ZERO_TAIL");
+        assert!(!is_sub_cent(&zero), "{zero}");
+    }
+    for other in [
+        "UNREADABLE_AMOUNT_DECIMALS_2_NONZERO_TAIL",
+        "UNREADABLE_AMOUNT_DECIMALS_10_NONZERO_TAIL",
+        "UNREADABLE_AMOUNT_DECIMALS__NONZERO_TAIL",
+        "UNREADABLE_AMOUNT_DECIMALS_3_NONZERO_TAIL_N_1",
+        "X_UNREADABLE_AMOUNT_DECIMALS_3_NONZERO_TAIL",
+        "UNREADABLE_AMOUNT_EXPONENT",
+        "UNREADABLE_AMOUNT_OTHER",
+        "UNREADABLE_MISSING_AMOUNT",
+        "UNREADABLE_UNKNOWN",
+        "",
+    ] {
+        assert!(!is_sub_cent(other), "{other}");
+    }
+    for (amount, refused_as_sub_cent) in [
+        ("12.345", true),
+        ("-0.0001", true),
+        ("12.340001", true),
+        ("4.30000000000000004", true),
+        ("12.340", false),
+        ("12.340000", false),
+        ("1.5e2", false),
+    ] {
+        let cause = cause("amount", Some(amount)).unwrap();
+        assert_eq!(is_sub_cent(&cause), refused_as_sub_cent, "{amount}");
+    }
+}
+
+#[test]
+fn only_sub_cent_refusals_pass_and_the_first_sync_prints_how_many() {
+    let causes = BTreeMap::from([
+        (sub_cent(4), 1),
+        (sub_cent(5), 15),
+        (sub_cent(6), 14),
+        (sub_cent(7), 5),
+    ]);
+    assert_eq!(sub_cent_refusals(35, &causes), Ok(35));
+    assert_eq!(sub_cent_refusals(0, &BTreeMap::new()), Ok(0));
+    let passed = first_sync_lines(&Ok(35));
+    assert_eq!(
+        passed,
+        ["LEG first_sync ok", "LEG refused_sub_cent ok N_35"]
+    );
+    for line in &passed {
+        assert!(printable(line), "{line}");
+    }
+    assert_eq!(first_sync_lines(&Ok(0)), ["LEG first_sync ok"]);
+    assert_eq!(
+        first_sync_lines(&Ok(123_456)),
+        ["LEG first_sync ok", "LEG refused_sub_cent ok N_9999"]
+    );
+    assert_eq!(
+        first_sync_lines(&Err(Fail::new("UNREADABLE_MISSING_NAME"))),
+        ["LEG first_sync fail UNREADABLE_MISSING_NAME"]
+    );
+}
+
+#[test]
+fn a_refusal_for_any_other_cause_fails_with_that_cause() {
+    let mixed = BTreeMap::from([(sub_cent(3), 2), ("UNREADABLE_MISSING_NAME".to_owned(), 1)]);
+    assert_eq!(
+        sub_cent_refusals(3, &mixed).unwrap_err().code(),
+        "UNREADABLE_MISSING_NAME"
+    );
+    // A zero tail sorts after a nonzero one, so every cause is judged, never the first alone.
+    let zero = BTreeMap::from([
+        (sub_cent(3), 1),
+        ("UNREADABLE_AMOUNT_DECIMALS_3_ZERO_TAIL".to_owned(), 1),
+    ]);
+    assert_eq!(
+        sub_cent_refusals(2, &zero).unwrap_err().code(),
+        "UNREADABLE_AMOUNT_DECIMALS_3_ZERO_TAIL"
+    );
+    let many: BTreeMap<String, usize> = (3..=9)
+        .map(|decimals| (sub_cent(decimals), 1))
+        .chain([("UNREADABLE_TYPE_NAME".to_owned(), 1)])
+        .collect();
+    assert_eq!(
+        sub_cent_refusals(8, &many).unwrap_err().code(),
+        "UNREADABLE_TYPE_NAME"
+    );
+}
+
+#[test]
+fn refusals_the_answers_do_not_account_for_fail() {
+    let one = BTreeMap::from([(sub_cent(3), 1)]);
+    // The engine refused more than the answers show a cause for.
+    assert_eq!(
+        sub_cent_refusals(2, &one).unwrap_err().code(),
+        "UNREADABLE_UNKNOWN"
+    );
+    assert_eq!(
+        sub_cent_refusals(1, &BTreeMap::new()).unwrap_err().code(),
+        "UNREADABLE_UNKNOWN"
+    );
+    // The answers show a cause for more than the engine refused, so it read an amount it must refuse.
+    assert_eq!(
+        sub_cent_refusals(0, &one).unwrap_err().code(),
+        "UNREADABLE_NOT_SKIPPED"
+    );
+}
+
+#[test]
+fn the_transactions_stored_must_be_exactly_those_that_read() {
+    let set =
+        |ids: &[&str]| -> BTreeSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    assert_eq!(
+        accounted(&set(&["tx-1", "tx-2"]), &set(&["tx-1", "tx-2"])),
+        Ok(())
+    );
+    assert_eq!(accounted(&set(&[]), &set(&[])), Ok(()));
+    assert_eq!(
+        accounted(&set(&["tx-1"]), &set(&["tx-1", "tx-2"]))
+            .unwrap_err()
+            .code(),
+        "STORED_NOT_READABLE"
+    );
+    assert_eq!(
+        accounted(&set(&["tx-1", "tx-2"]), &set(&["tx-1"]))
+            .unwrap_err()
+            .code(),
+        "READABLE_NOT_STORED"
+    );
+}
+
 #[test]
 fn an_amount_out_of_range_is_named_other() {
     assert_eq!(
@@ -1006,44 +1146,90 @@ fn every_cause_is_a_code_built_from_fixed_words_and_never_from_a_value() {
 
 /// A `/transactions/sync` page that adds `added` and modifies `modified`, given as JSON texts.
 fn page(added: &[String], modified: &[String], has_more: bool) -> String {
+    page_removing(added, modified, &[], has_more)
+}
+
+/// A `/transactions/sync` page that adds `added`, modifies `modified`, and removes the transactions `removed` names.
+fn page_removing(
+    added: &[String],
+    modified: &[String],
+    removed: &[&str],
+    has_more: bool,
+) -> String {
+    let removed: Vec<String> = removed
+        .iter()
+        .map(|id| format!(r#"{{"transaction_id": "{id}"}}"#))
+        .collect();
     format!(
-        r#"{{"added": [{}], "modified": [{}], "removed": [], "next_cursor": "cursor-{}", "has_more": {has_more}, "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE", "request_id": "request-1"}}"#,
+        r#"{{"added": [{}], "modified": [{}], "removed": [{}], "next_cursor": "cursor-{}", "has_more": {has_more}, "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE", "request_id": "request-1"}}"#,
         added.join(", "),
         modified.join(", "),
+        removed.join(", "),
         u8::from(has_more)
     )
 }
 
+/// The JSON text `transaction` with its identifier `tx-1` replaced by `id`.
+fn with_id(transaction: &str, id: &str) -> String {
+    transaction.replace(r#""tx-1""#, &format!(r#""{id}""#))
+}
+
 #[tokio::test]
-async fn the_recorder_counts_the_unreadable_transactions_it_holds_by_cause() {
+async fn the_recorder_reads_the_pages_kept_since_a_sync_began_as_the_client_reads_them() {
     let readable = changed("none", None);
+    let pending_sub_cent = with_id(
+        &changed("amount", Some("12.345")).replace(r#""pending": false"#, r#""pending": true"#),
+        "tx-2",
+    );
+    let first = page(&[readable.clone(), pending_sub_cent], &[], true);
     let fake = serve(vec![
         Reply::ok(fixture("item_remove.json")),
         Reply::status(429, fixture("error_rate_limit.json")),
-        Reply::ok(page(std::slice::from_ref(&readable), &[], true)),
-        Reply::ok(page(
-            std::slice::from_ref(&readable),
-            &[changed("name", None), changed("amount", Some("12.345"))],
+        Reply::ok(first.clone()),
+        Reply::status(500, "{}"),
+        Reply::ok(first),
+        Reply::ok(page_removing(
+            &[with_id(&changed("name", None), "tx-3")],
+            &[
+                with_id(&changed("iso_currency_code", Some(r#""EUR""#)), "tx-4"),
+                with_id(&readable, "tx-5"),
+            ],
+            &["tx-5"],
             false,
         )),
     ])
     .await;
     let recorder = Arc::new(Recorder::default());
     let client = fake.client().recording(Arc::clone(&recorder));
-    assert!(recorder.unreadable_causes().is_empty());
     client.remove(&access_token()).await.unwrap();
     client.fetch_changes(&access_token(), "").await.unwrap_err();
     // Only answers that hold pages are read: a removal and a refusal hold no transaction.
-    assert!(recorder.unreadable_causes().is_empty());
+    let none = recorder.held_since(0);
+    assert!(none.causes.is_empty());
+    assert_eq!(none.pending_refused, 0);
+    assert!(none.read.is_empty());
+    let since = recorder.kept();
+    // A fetch that fails after its first page keeps that page, and the sync tried again fetches it once more.
+    client.fetch_changes(&access_token(), "").await.unwrap_err();
+    let retry = recorder.kept();
     let changes = client.fetch_changes(&access_token(), "").await.unwrap();
     assert_eq!(changes.skipped.unreadable, 2);
+    assert_eq!(changes.skipped.not_usd, 1);
+    let held = recorder.held_since(retry);
     assert_eq!(
-        recorder.unreadable_causes(),
-        BTreeMap::from([
-            ("UNREADABLE_AMOUNT_DECIMALS_3_NONZERO_TAIL".to_owned(), 1),
-            ("UNREADABLE_MISSING_NAME".to_owned(), 1),
-        ])
+        held.causes,
+        BTreeMap::from([(sub_cent(3), 1), ("UNREADABLE_MISSING_NAME".to_owned(), 1)])
     );
+    assert_eq!(held.pending_refused, 1);
+    // A transaction the same pages remove is not stored, and one not in US dollars is skipped.
+    assert_eq!(held.read, BTreeSet::from(["tx-1".to_owned()]));
+    // Counted from before the failed fetch, its page is counted twice.
+    let twice = recorder.held_since(since);
+    assert_eq!(
+        twice.causes,
+        BTreeMap::from([(sub_cent(3), 2), ("UNREADABLE_MISSING_NAME".to_owned(), 1)])
+    );
+    assert_eq!(twice.pending_refused, 2);
 }
 
 #[tokio::test]
