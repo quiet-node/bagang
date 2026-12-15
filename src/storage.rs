@@ -17,6 +17,8 @@ mod journal;
 mod keys;
 mod overview;
 mod owner_undo;
+#[cfg(test)]
+mod proptest_cases;
 mod restore;
 mod rules;
 mod sign_in;

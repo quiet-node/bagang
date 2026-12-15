@@ -176,7 +176,7 @@ fn classify(setup: &Setup, items: Vec<Item>) -> Option<BatchId> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(crate::storage::proptest_cases::config(48))]
 
     /// The undo property of ADR-0026 decision 2: a batch applied and then undone leaves the state as it was before the batch.
     #[test]
@@ -301,7 +301,7 @@ fn correct(setup: &Setup, fix: Fix) -> Option<BatchId> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(crate::storage::proptest_cases::config(48))]
 
     /// The undo property of ADR-0026 decision 2 for a correction: a correction batch applied and then undone leaves the state as it was before the batch.
     #[test]
