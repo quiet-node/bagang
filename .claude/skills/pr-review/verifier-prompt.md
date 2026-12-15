@@ -1,11 +1,12 @@
 # Verifier prompt
 
-The lead fills every `{...}` and passes the text below the line as the prompt of one agent: Agent tool, `subagent_type: general-purpose`, `model: opus`, never a fork. The verifier is a new agent, never one of the reviewers or the breaker of the round. It runs every round, even when no finding came in: from round 2 on it also checks the fixes and the contests.
+The lead fills every `{...}` and passes the text below the line as the prompt of one agent: Agent tool, `subagent_type: general-purpose`, `model: opus`, never a fork. The verifier is a new agent, never one of the reviewers or the breaker of the round. It runs every round, even when no finding came in: in a fix round it also checks the fixes and the contests, and every round it runs the open items of earlier rounds again.
 
 - `{n}`, `{head}`, `{base}`, `{dir}`, `{ticket}`, `{scope}`: as in [reviewer-prompt.md](reviewer-prompt.md).
 - `{scratch}`: the verifier's own scratch checkout, detached at `{head}`, from step 5 of [SKILL.md](SKILL.md).
 - `{findings}`: every finding of the round, of every reviewer, of the breaker, and of the security check, whatever its grade, copied whole as the agent wrote it, renumbered `V1`, `V2`, and so on. `None.` when there is none.
-- `{fixes}`: round 1, `None: round 1.` From round 2 on, each commit of `<since>..<head>` with its subject, as step 4 of [SKILL.md](SKILL.md) lists them, and each defect of the last round comment that the pull request owns, with its line from that comment.
+- `{fixes}`: in a whole-change round, `None: whole-change round.` In a fix round, each commit of `<since>..<head>` with its subject, as step 4 of [SKILL.md](SKILL.md) lists them, and each defect of the last round comment that the pull request owns, with its line from that comment.
+- `{open}`: each item of earlier rounds that step 4 of [SKILL.md](SKILL.md) found still open, with its line from its round comment, and any test committed since to decide it. `None.` when there is none.
 - `{contests}`: each `## Contest` comment posted on the pull request since the last round, whole, numbered `C1`, `C2`, and so on. `None.` when there is none.
 
 ---
@@ -28,8 +29,8 @@ Read first: the rules as they stand on the default branch, `git show origin/main
 Every verdict names the command you ran or the line you quoted. Reason from what you ran, not from how sure the reviewer sounds.
 
 - **Confirmed** only with a scratch test or a command that fails at `{head}`. A claim about timing or the order of steps is shown with a test that forces that order, or with a rerun under induced load: `yes >/dev/null & y1=$!; yes >/dev/null & y2=$!; for i in $(seq 20); do cargo test --locked <filter> || break; done; kill $y1 $y2`. A claim that a test cannot show, such as the text of a pull request body or a hint, is confirmed by quoting the line. A performance claim is confirmed only on a big input, such as an import of 10,000 transactions.
-- **Refuted** only in one of two cases. First, a run at `{head}` passes, and that run reaches the state the finding names; name the step where it does. Second, a quoted record line permits the behavior, and no money invariant breaks. The money invariants (ADR-0027 decision 3): each transaction is counted once; a total is never below what the bank reported; every change is journaled; the owner keeps a step back, an undo. A dismissal with no run and no record line is not allowed.
-- **Owner: product choice** when the ticket or a record asks for the behavior, but the behavior leaves money wrong or uncounted, or leaves the owner no step back. "The ticket asks for it" never refutes such a finding.
+- **Refuted** only in one of two cases. First, a run at `{head}` passes, and that run reaches the state the finding names; name the step where it does. For a claim about timing or the order of steps, that run forces the order, or is the rerun under induced load above. Second, a quoted record line permits the behavior, and no money invariant breaks. The money invariants (ADR-0027 decision 3): each transaction is counted once; a total is never below what the bank reported; every change is journaled; the owner keeps a step back, an undo. A dismissal with no run and no record line is not allowed.
+- **Owner: product choice** when the ticket or a record asks for the behavior, but the behavior leaves money wrong or uncounted, or leaves the owner no step back. "The ticket asks for it" never refutes such a finding. Also when a defect the pull request owns can be fixed only after a product choice of the owner (ADR-0027 decision 3).
 - **Open** when you can neither reproduce nor refute the claim. Give the reason it could not be run. It never becomes a suggestion by default.
 - **Suggestion** when the finding claims no behavior at all, only naming, structure, or simplicity.
 
@@ -49,7 +50,13 @@ The contests:
 
 {contests}
 
-A contest stands only with a test that passes at `{head}` and reaches the claimed state, or with a quoted record line that permits the behavior with no money invariant broken. A rebuttal in prose carries no weight. Each defect may be contested once.
+A contest stands only with a test that passes at `{head}` and reaches the claimed state (for a claim about timing or the order of steps, a test that forces the order, or the rerun under load above), or with a quoted record line that permits the behavior with no money invariant broken. A rebuttal in prose carries no weight. Each defect may be contested once.
+
+## Open items of earlier rounds
+
+Run each one again at `{head}`, with any test committed since to decide it, and give it a verdict like a finding.
+
+{open}
 
 ## The findings
 
@@ -57,7 +64,7 @@ A contest stands only with a test that passes at `{head}` and reaches the claime
 
 ## Answer
 
-One entry per finding, in the same order, then one per fix, then one per contest, in this form. End with one line: `Model: <your exact model ID>`.
+One entry per open item and per finding, in the same order, then one per fix, then one per contest, in this form. End with one line: `Model: <your exact model ID>`.
 
 ```
 ### V<number>

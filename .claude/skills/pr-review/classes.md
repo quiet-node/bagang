@@ -61,21 +61,21 @@ The fixed list. A path is on it when it matches, without regard to case:
 
 | Area | Paths |
 | --- | --- |
-| Keys and authorization | `src/key_file.rs`, `src/key_file/`, `src/ops.rs`, `src/ops/keys.rs`, `src/ops/keys/`, `src/ops/plaid_keys.rs`, `src/ops/plaid_keys/` |
-| Secrets | `src/secret.rs`, `src/secret/` |
-| Sign-in | `src/sign_in.rs`, `src/sign_in/` |
+| Keys and authorization | `src/key_file.rs`, `src/key_file/`, `src/ops.rs`, `src/ops/keys.rs`, `src/ops/keys/`, `src/ops/plaid_keys.rs`, `src/ops/plaid_keys/`, `src/client.rs`, `src/client/`, `src/main.rs`, `src/app.rs` |
+| Secrets | `src/secret.rs`, `src/secret/`, `src/ops/restore.rs`, `src/ops/restore/` |
+| Sign-in | `src/sign_in.rs`, `src/sign_in/`, `src/ops/bank.rs`, `src/ops/bank/` |
 | The HTTP and MCP servers | `src/server.rs`, `src/server/` |
-| Plaid | `src/plaid.rs`, `src/plaid/`, `src/sync.rs` |
+| Plaid | `src/plaid.rs`, `src/plaid/`, `src/sync.rs`, `src/sync/` |
 | Bank text and file parsing | `src/bank_text.rs`, `src/bank_text/`, `src/import.rs`, `src/import/` |
 | SQL text | `src/storage.rs`, `src/storage/` |
 
-Round 1 tests the whole change; rounds 2 and later test the fix commits, `<since>..<head>`. The command prints each listed path the range touches, and `exit 0` when it touches one:
+A whole-change round tests the whole change; a fix round tests the fix commits. The command prints each listed path the range touches, and `exit 0` when it touches one:
 
 ```sh
-f="$(mktemp)" && git -c core.quotePath=false diff --no-renames --name-only --output="$f" <range> && grep -i -E '^src/((key_file|secret|sign_in|server|plaid|bank_text|import|storage|ops/keys|ops/plaid_keys)(\.rs$|/)|(ops|sync)\.rs$)' "$f"; echo "exit $?"
+f="$(mktemp)" && git -c core.quotePath=false diff --no-renames --name-only --output="$f" <range> && grep -i -E '^src/((key_file|secret|sign_in|server|plaid|sync|bank_text|import|storage|client|ops/keys|ops/plaid_keys|ops/restore|ops/bank)(\.rs$|/)|(ops|main|app)\.rs$)' "$f"; echo "exit $?"
 ```
 
-`<range>` is `<base>...<head>` in round 1 and `<since>..<head>` later. The check runs when the command exits 0, when the ticket's Test first section names the change sensitive for security, or when the change is otherwise sensitive for security (ADR-0026 decision 13). **Skill's own test:** a new module, under any name, that holds input from outside the engine (a request, a file, bank text, a reply from Plaid) counts as listed until a harness pull request adds it: "A new module that holds input from outside the engine joins the list, in a harness pull request of its own; until it joins, the check runs on a change to it, since it is unsure." (ADR-0027 decision 15)
+`<range>` is `<base>...<head>` in a whole-change round and `<since>..<head>` in a fix round (step 4 of [SKILL.md](SKILL.md)). The check runs when the command exits 0, when the ticket's Test first section names the change sensitive for security, or when the change is otherwise sensitive for security (ADR-0026 decision 13). **Skill's own test:** a new module, under any name, that holds input from outside the engine (a request, a file, bank text, a reply from Plaid) counts as listed until a harness pull request adds it, and the round comment drafts the ticket for that pull request: "A new module that holds input from outside the engine joins the list, in a harness pull request of its own; until it joins, the check runs on a change to it, since it is unsure." (ADR-0027 decision 15)
 
 ## The text of each lens
 

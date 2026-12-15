@@ -7,7 +7,7 @@ The lead fills the template, writes it to a file outside the repository, and pos
 - Each line is at most 2 short sentences, plus its evidence. No praise, no recap, no em dash or en dash.
 - Agents: one line each, with the exact model ID and the tokens from step 7 or step 8 of [SKILL.md](SKILL.md). The security check's line gives the tokens of each model in its `.modelUsage`.
 - Every finding of every agent is listed once, under the heading of the verifier's verdict, with the command it ran or the line it quoted. None is dropped.
-- Fixed: for round 1, `Nothing: round 1.` From round 2 on, each commit of `git rev-list --parents --format='%s' <previous round's head>..<head> ^<base>` with the defect it fixes and the verifier's before-the-fix run; a commit with two parents, one on the default branch, is listed as a merge of the default branch. For a pull request that closes a milestone ticket, name each commit after the trial that changes behavior the owner tried.
+- Fixed: in a whole-change round, `Nothing: whole-change round.` In a fix round, each commit of `git rev-list --parents --format='%s' <previous round's head>..<head> ^<base>` with the defect it fixes and the verifier's before-the-fix run; a commit with two parents, one on the default branch, is listed as a merge of the default branch. For a pull request that closes a milestone ticket, name each commit after the trial that changes behavior the owner tried.
 
 ## Template
 
@@ -32,19 +32,20 @@ Commit: `<head, all 40 characters>`. Class: <classes>. Scope: <the whole change 
 - `<path>:<line>`: <failure>. <Product choice: the ticket asks for it, but money is wrong or uncounted, or the owner has no step back. | Open: <why it could not be run>.>
 
 ### Refuted (<count>)
-- `<path>:<line>`: <finding>. Refuted by: <the run at the head and the step where it reaches the claimed state | the quoted record line>.
+- **<defect | suggestion>** `<path>:<line>`: <finding>. Refuted by: <the run at the head and the step where it reaches the claimed state | the quoted record line>.
 
 ### Suggestions (<count>)
-- `<path>:<line>`: <suggestion>.
+- `<path>:<line>`: <suggestion>. Verifier: <suggestion, no behavior claimed | confirmed as a suggestion>, shown by <the command or quoted line>.
 
 ### Contests (<count>)
 - <finding>: <upheld | rejected | not heard: a second contest>. Shown by: <the command or quoted line>.
 
 ### Fixed
-- `<commit hash>` <subject>: <defect it fixes>. Test failed before the fix: `<command>` at `<commit before the fix>`. <or: Exempt: <flaky, rerun under load | text, the line it changed>.>
+- `<commit hash>` <subject>: <defect it fixes>. Test failed before the fix: `<command>` at `<commit before the fix>`. <or: Exempt: <flaky, rerun under load | text, the line it changed>.> <or: Fix not shown: the test <passed | did not compile> before the fix, so the defect stays under the defects this pull request owns.>
 
 ### Tickets drafted
 - **<title>**. <one or two sentences: the failure, where, and how to show it>. <Label: money-loss, when it is a money or count defect.>
+- When the security check ran because a new module holds input from outside the engine: **Add `<path>` to the security path list of classes.md**, a harness ticket.
 
 ### Result
 <one of:>

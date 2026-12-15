@@ -30,7 +30,7 @@ The session that leads the round may be the author: it runs the steps and posts 
 
 ## 2. Pin the head, and refuse a change to the review rules
 
-1. `gh pr view <n> --repo quiet-node/bagang --json headRefOid`. Write down `headRefOid` as `<head>`, in full. The steps below read the change at `<head>`; step 9 checks that the pull request's head has not moved.
+1. `gh pr view <n> --repo quiet-node/bagang --json headRefOid`. Write down `headRefOid` as `<head>`, in full. The steps below read the change at `<head>`; step 10 checks that the pull request's head has not moved.
 2. `git fetch origin main "pull/<n>/head"`, then `git cat-file -t <head>` must print `commit`. Write down `git rev-parse origin/main` as `<base>`, in full. The pull request's `baseRefOid` is not used: GitHub can leave it behind the default branch, and a head that has merged a newer default branch would then show the default branch's own commits as changes.
 3. List the changed paths that touch a skill or the rules an agent session loads, compared without regard to case, and every symbolic link the pull request adds, deletes, or changes:
 
@@ -65,9 +65,10 @@ Follow ADR-0027 decision 13. Run the harness-path check of [classes.md](classes.
 
 1. `gh pr view <n> --repo quiet-node/bagang --json comments`. Find every comment whose first line starts with `## Review round`. Every comment is posted from the owner's account, so the author login does not tell a round apart: only that heading does. After the owner's decision (a `## After round` comment), the owner names the next step, and the lead follows it.
 2. This round's number is one more than the highest earlier `## Review round` number, or 1 if there is none.
-3. "There is no cap on rounds, and the count never restarts." (ADR-0027 decision 6) If the latest round's result is `**Split or redesign.**`, run this round only on a redesign of the same pull request, and review the whole change, as round 1 does; a split opens new pull requests, each reviewed from round 1.
-4. Round 1 reviews the whole change. From round 2 on, write down the head named by the latest `## Review round` comment as `<since>`. Those rounds read the fix commits, `<since>..<head>`, in full, plus every function and every test function they add or change and the helpers those tests call. List the fix commits for the verifier: `git rev-list --parents --format='%s' <since>..<head> ^<base>`; a commit with two parents, one on the default branch, is a merge of the default branch, not a fix.
-5. Find every comment whose first line starts with `## Contest` posted after the latest `## Review round` comment. Each is a contest by the author of one confirmed defect (template in [round-comment.md](round-comment.md)). "The author may contest a confirmed defect once" (ADR-0027 decision 5): a second contest of the same defect is listed in the round comment as not heard, and does not go to the verifier.
+3. "There is no cap on rounds, and the count never restarts." (ADR-0027 decision 6) If the latest round's result is `**Split or redesign.**`, run this round only on a redesign of the same pull request; a split opens new pull requests, each reviewed from round 1.
+4. A whole-change round is round 1, or the round after a `**Split or redesign.**` result. It reviews the whole change, `<base>...<head>`, and wherever this skill or its files say "round 1", a whole-change round follows that rule. Every other round is a fix round: write down the head named by the latest `## Review round` comment as `<since>`. Those rounds read the fix commits, `<since>..<head>`, in full, plus every function and every test function they add or change and the helpers those tests call. List the fix commits for the verifier: `git rev-list --parents --format='%s' <since>..<head> ^<base>`; a commit with two parents, one on the default branch, is a merge of the default branch, not a fix.
+5. Find every comment whose first line starts with `## Contest` posted after the latest `## Review round` comment. Each is a contest by the author of one confirmed defect (template in [round-comment.md](round-comment.md)). "The author may contest a confirmed defect once" (ADR-0027 decision 5): a second contest of the same defect is listed in the round comment as not heard, and does not go to the verifier. An upheld contest refutes the defect; a rejected one leaves it open, and it is listed again under the defects the pull request owns.
+6. Gather every item of earlier round comments that is still open: each defect the pull request owns, each product choice and open claim that no `## After round` comment has settled, and each drafted ticket the owner has not filed. Each goes to the verifier again (step 9), with any test committed since to decide it, and stays in the round comment until it is settled.
 
 ## 5. Make the review checkout
 
@@ -79,7 +80,7 @@ git worktree add --detach ".claude/worktrees/review-<n>-<first 12 characters of 
 git worktree add --detach ".claude/worktrees/review-<n>-<first 12 characters of head>-verifier" <head>
 ```
 
-On a test-first pull request (step 6), also make the breaker's: `git worktree add --detach ".claude/worktrees/review-<n>-<first 12 characters of head>-breaker" <head>`. Use the absolute path of each folder in the prompts.
+On a test-first pull request, also make the breaker's, in the same folder as the others. The class comes from step 6, which needs only `<base>`, `<head>`, and the ticket, so decide it before this step when unsure: `git worktree add --detach ".claude/worktrees/review-<n>-<first 12 characters of head>-breaker" <head>`. Use the absolute path of each folder in the prompts.
 
 Step 2 stopped every pull request that changes a path in `.claude/skills/`, `.claude/commands/`, `.claude/rules/`, or `.claude/agents/`, a path with a component named `.claude` below the root, a `CLAUDE.md`, `CLAUDE.local.md`, or `AGENTS.md` at any depth, or a symbolic link. So every skill, command, rule, agent, and instruction file in `<dir>` and in each scratch checkout at `<head>` is the same file as at the merge base, a commit of the default branch, never one from the pull request. With the step 2 check of the main working tree, which covers `.claude/worktrees/` itself and the folders above, the skills and rules that load when an agent reads files in `<dir>` are therefore the default branch's, as of the merge base.
 
@@ -118,7 +119,7 @@ It takes several minutes: on #146's head `c1499c98bea2c0bbb012ec949adea995314e98
 
 ## 9. Start the verifier
 
-Every round, with or without findings: "One more agent, on Opus, runs every round." (ADR-0027 decision 4) Start it the same way, `model: opus`, filled from [verifier-prompt.md](verifier-prompt.md) with `{scratch}` set to `<scratch-verifier>`, every finding of the reviewers, the breaker, and the security check, numbered, whatever its grade, the fix commits of step 4, and the contests of step 4. It is never a reviewer or the breaker of the round.
+Every round, with or without findings: "One more agent, on Opus, runs every round." (ADR-0027 decision 4) Start it the same way, `model: opus`, filled from [verifier-prompt.md](verifier-prompt.md) with `{scratch}` set to `<scratch-verifier>`, every finding of the reviewers, the breaker, and the security check, numbered, whatever its grade, the open items of earlier rounds from step 4, the fix commits of step 4, and the contests of step 4. It is never a reviewer or the breaker of the round.
 
 Copy each verdict as the verifier returned it. A verdict that names no command and no quoted line is no verdict. A verifier that answers `Empty diff:`, or gives no verdict for a finding, a fix, or a contest, does not void the round: find out why, then start a new verifier the same way with each item that has no verdict. No finding is dropped.
 
@@ -133,15 +134,15 @@ If any check fails, the round is void: post nothing, find out what changed the b
 
 1. Fill [round-comment.md](round-comment.md). The result follows ADR-0027 decisions 3 and 6:
    - **Clean** when no defect the pull request owns is open, no claim is open, no product choice waits on the owner, and every other defect has its ticket.
-   - **Waiting on the owner** when nothing the pull request owns is open, but a product choice, an open claim, or a ticket to file waits on the owner. For each defect the pull request does not own, the lead drafts a ticket in the round comment; the owner files it, since agents act only on issues the owner wrote. A money or count defect gets the `money-loss` label.
-   - **Not clean** when a defect the pull request owns is open, in round 1 or 2. A fix whose test did not fail before it counts as an open defect.
-   - **Split or redesign** when a defect the pull request owns is still open after round 3: in round 3 or later, the result would be Not clean. It never counts as clean with a follow-up issue.
+   - **Waiting on the owner** when nothing the pull request owns is open, or the only owned defects open need a product choice of the owner to fix (ADR-0027 decision 3), but a product choice, an open claim, or a ticket to file waits on the owner. For each defect the pull request does not own, the lead drafts a ticket in the round comment; the owner files it, since agents act only on issues the owner wrote. A money or count defect gets the `money-loss` label.
+   - **Not clean** when a defect the pull request owns is open, in round 1 or 2. A fix whose test did not fail before it, or a defect with no fix and no upheld contest, counts as an open defect, listed again under the defects the pull request owns. Any item that also waits on the owner is listed too, and is sent to the owner now.
+   - **Split or redesign** when a defect the pull request owns is still open after round 3: in round 3 or later, the result would be Not clean. An owned defect whose fix needs a product choice of the owner waits on the owner instead. It never counts as clean with a follow-up issue.
 2. Run `mktemp -d` and note the absolute folder it prints. Write the comment to `round.md` in that folder, outside the repository, and post it with `gh pr comment <n> --repo quiet-node/bagang --body-file <that folder>/round.md`. Never pass the comment as inline text.
 3. Leave `<dir>`: `cd` back to the checkout where this session started, then `git worktree remove --force <dir>`, and the same for `<scratch-verifier>` and, when it exists, `<scratch-breaker>`.
 
 ## 12. After the round
 
 - Not clean: hand each owned defect to the author with the verifier's reproduction. "Every fix of a behavior defect commits its reproducing test, which fails, in a commit before the fix." (ADR-0027 decision 5) The author may contest a confirmed defect once, with a `## Contest` comment. Run this skill again on the new head.
-- Waiting on the owner: the owner decides each product choice and open claim, and files each drafted ticket. Record the decision from the template in [round-comment.md](round-comment.md). When the decision settles every item with no change to the code, the round counts as clean for its head; a change to the code needs a new round.
+- Waiting on the owner: the owner decides each product choice and open claim, and files each drafted ticket. Record the decision from the template in [round-comment.md](round-comment.md). When the decision settles every item with no change to the code, the round counts as clean for its head (ADR-0027 decision 6); a change to the code needs a new round.
 - Split or redesign: the lead splits the pull request into smaller ones, each reviewed from round 1, or redesigns it on the same pull request, reviewed whole in its next round (ADR-0027 decision 6).
 - Clean: the merge pins `<head>` with `--match-head-commit`, as ADR-0021 decision 21 rule 8 sets out. Any later push needs a new round, except a push that only merges the default branch into the branch, with no conflict to resolve: for that push, follow [head-update-comment.md](head-update-comment.md).

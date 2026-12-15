@@ -5,13 +5,13 @@ The lead fills every `{...}` and passes the text below the line as the prompt of
 - `{n}`: the pull request number.
 - `{head}`: the full head hash pinned for this round.
 - `{base}`: the full hash of `origin/main` pinned for this round.
-- `{since}`: from round 2 on, `<since>` from step 4 of [SKILL.md](SKILL.md).
+- `{since}`: in a fix round, `<since>` from step 4 of [SKILL.md](SKILL.md).
 - `{dir}`: the review checkout, detached at `{head}`.
 - `{lens}`: the lens name from [classes.md](classes.md).
 - `{lens_text}`: the text of that lens from [classes.md](classes.md), every text the lens joins.
 - `{ticket}`: `#<t>`, or `none: <the record or finding the pull request names>`.
 - `{paths}`: the lines the harness-path check of [classes.md](classes.md) printed, as printed, and its exit code; or, when it could not run, the changed paths and that fact.
-- `{scope}`: for round 1, `Round 1: review the whole change, and report every finding you have now.` From round 2 on, `Fix round: read the commits since {since}, the head of the last round, in full, plus every function and every test function those commits add or change, and the helpers those tests call, not whole test files. Check that each owned defect of the last round comment is fixed and that the fix breaks nothing. A defect you find here counts at its full grade, whatever caused it (ADR-0027 decision 6).`
+- `{scope}`: for a whole-change round (round 1, or the round after a `**Split or redesign.**` result, step 4 of [SKILL.md](SKILL.md)), `Whole-change round: review the whole change, and report every finding you have now.` For a fix round, `Fix round: read the commits since {since}, the head of the last round, in full, plus every function and every test function those commits add or change, and the helpers those tests call, not whole test files. Check that each owned defect of the last round comment is fixed and that the fix breaks nothing. A defect you find here counts at its full grade, whatever caused it (ADR-0027 decision 6).`
 
 ---
 
