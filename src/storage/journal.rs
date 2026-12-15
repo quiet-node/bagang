@@ -65,6 +65,8 @@ pub(crate) enum Operation {
     Correct,
     /// The owner's batch that marks one transaction as a duplicate of another (ADR-0006 decision 9). The owner undo command undoes it.
     MarkDuplicate,
+    /// The owner's batch that ends a duplicate mark on the owner's word that the marked transaction and the transaction the mark leads to through bank link moves are two purchases (ADR-0006 decision 9). The owner undo command undoes it.
+    SeparatePurchases,
 }
 
 impl Operation {
@@ -89,6 +91,7 @@ impl Operation {
             Self::DeclineCategoryRequest => "decline_category_request",
             Self::Correct => "correct",
             Self::MarkDuplicate => "mark_duplicate",
+            Self::SeparatePurchases => "separate_purchases",
         }
     }
 }

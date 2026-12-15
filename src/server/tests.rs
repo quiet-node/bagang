@@ -292,6 +292,13 @@ async fn each_code_has_its_status() {
             },
             StatusCode::CONFLICT,
         ),
+        (
+            OpError::NotSeparable {
+                transaction: TransactionId(5),
+                from: TransactionId(4),
+            },
+            StatusCode::CONFLICT,
+        ),
     ];
     for (error, expected) in cases {
         let code = error.code();

@@ -131,6 +131,17 @@ impl Setup {
         .map(|(batch, _)| batch)
     }
 
+    /// Separates `transaction` from `from` on the owner's word, and returns the batch, or none when nothing changes, and whether the mark ended.
+    fn separate(
+        &self,
+        transaction: TransactionId,
+        from: TransactionId,
+    ) -> Result<(Option<BatchId>, bool), StorageError> {
+        self.write(Actor::Owner, Operation::SeparatePurchases, move |journal| {
+            journal.separate_purchases(transaction, from)
+        })
+    }
+
     fn undo(&self, target: BatchId) -> Result<(Option<BatchId>, Undone), StorageError> {
         self.write(Actor::Owner, Operation::Undo, move |journal| {
             journal.owner_undo(target)
@@ -371,6 +382,7 @@ fn every_batch_but_an_owner_s_exclusion_or_close_is_refused_and_nothing_is_writt
         "exclude_import",
         "close_account",
         "mark_duplicate",
+        "separate_purchases",
     ] {
         refused.push(setup.seed("agent", Some(key), operation));
     }
@@ -449,12 +461,13 @@ fn an_account_reopened_since_the_batch_is_left_as_it_is_and_reported() {
     assert!(!account_closed(&setup.path, account));
 }
 
-/// One owner change of the property test: exclude the import of an account, close an account, or mark one transaction as a duplicate of another, by index.
+/// One owner change of the property test: exclude the import of an account, close an account, mark one transaction as a duplicate of another, or separate one transaction from another, by index.
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Exclude(usize),
     Close(usize),
     Mark(usize, usize),
+    Separate(usize, usize),
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -462,6 +475,7 @@ fn step() -> impl Strategy<Value = Step> {
         (0..3usize).prop_map(Step::Exclude),
         (0..3usize).prop_map(Step::Close),
         (0..3usize, 0..3usize).prop_map(|(transaction, of)| Step::Mark(transaction, of)),
+        (0..3usize, 0..3usize).prop_map(|(transaction, from)| Step::Separate(transaction, from)),
     ]
 }
 
@@ -492,6 +506,12 @@ impl Setup {
             Step::Mark(transaction, of) => {
                 let held = transactions(&self.path);
                 self.mark(held[transaction].id, held[of].id).ok().flatten()
+            }
+            Step::Separate(transaction, from) => {
+                let held = transactions(&self.path);
+                self.separate(held[transaction].id, held[from].id)
+                    .ok()
+                    .and_then(|(batch, _)| batch)
             }
         }
     }
@@ -870,6 +890,416 @@ fn undoing_a_mark_of_one_of_a_file_s_two_purchases_counts_both_after_the_provide
         (2, 920),
         "the file's two purchases, once each"
     );
+}
+
+// The owner's separation of two purchases a duplicate mark joined through bank link moves made after it (ADR-0006 decision 9, #184, option C).
+
+/// What a refusal tells the owner to do.
+fn hint(error: StorageError) -> &'static str {
+    crate::ops::OpError::from(error).hint()
+}
+
+/// What the owner's separation and its undo change: the state, the journal entries, and the batches.
+fn snapshot(setup: &Setup) -> (State, usize, usize) {
+    (
+        state(&setup.path, &setup.accounts),
+        entries(&setup.path).len(),
+        batches(&setup.path).len(),
+    )
+}
+
+/// The identifiers of the counted transactions.
+fn counted_ids(setup: &Setup) -> Vec<i64> {
+    transactions(&setup.path)
+        .iter()
+        .filter(|stored| stored.counted)
+        .map(|stored| stored.id.0)
+        .collect()
+}
+
+/// The step the refusal of the owner's undo names when bank link moves alone lead from the kept transaction (#184).
+const SEPARATE: &str = "bagang separate <first> --from <second>";
+
+/// Asserts the owner's undo of `mark` is refused, naming `marked` and `moved_to`, which link moves alone lead to, with the hint that names the separation, and that the refusal changes nothing.
+fn assert_refused_naming_the_separation(
+    setup: &Setup,
+    mark: BatchId,
+    marked: TransactionId,
+    moved_to: TransactionId,
+) {
+    let before = snapshot(setup);
+
+    let refused = setup.undo(mark).unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice {
+                batch,
+                transactions,
+                cause: crate::storage::CountedTwice::Moved,
+            } if *batch == mark && *transactions == [marked, moved_to]
+        ),
+        "link moves alone lead from the kept transaction: {refused:?}"
+    );
+    assert!(
+        hint(refused).contains(SEPARATE),
+        "the hint names the owner's separation"
+    );
+    assert_eq!(snapshot(setup), before, "the refusal changes nothing");
+}
+
+/// Separates `marked` from `from`, and asserts the separation is one owner batch whose one entry ends the mark of `marked` onto `of`.
+fn assert_separated(
+    setup: &Setup,
+    marked: TransactionId,
+    from: TransactionId,
+    of: TransactionId,
+) -> BatchId {
+    let (batch, separated) = setup.separate(marked, from).unwrap();
+
+    assert!(separated);
+    let batch = batch.unwrap();
+    let last = batches(&setup.path).pop().unwrap();
+    assert_eq!(
+        (last.actor.as_str(), last.operation.as_str()),
+        ("owner", "separate_purchases")
+    );
+    assert_eq!(
+        entries(&setup.path)
+            .into_iter()
+            .filter(|entry| entry.batch == batch.0)
+            .collect::<Vec<_>>(),
+        [StoredEntry {
+            batch: batch.0,
+            record: ("transaction_id", marked.0),
+            field: Some("duplicate_of".to_owned()),
+            old: Some(of.0.to_string()),
+            new: None,
+        }]
+    );
+    batch
+}
+
+/// State 3 of #184: the provider's `p-1` at 4.00 (T1), a file's purchase at 4.50 (T2) that the owner marks as a duplicate of T1, a second file's purchase at 5.00 (T3), and the provider's correction of `p-1` to 5.00, which moves its link from T1 to T3 (ADR-0006 decision 6). The first file's 4.50 is then counted nowhere. Returns the mark's batch.
+fn a_file_s_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_amount(
+    setup: &Setup,
+) -> BatchId {
+    let (connection, account) = setup.bank();
+    setup.provider_update(connection, vec![purchase("p-1", 400)], vec![], &[]);
+    setup.import(account, 450);
+    setup.import(account, 500);
+    let mark = setup
+        .mark(TransactionId(2), TransactionId(1))
+        .unwrap()
+        .unwrap();
+    setup.provider_update(connection, vec![], vec![purchase("p-1", 500)], &[]);
+    assert_eq!(
+        setup.provider_links(),
+        [(1, "p-1".to_owned(), false), (3, "p-1".to_owned(), true)],
+        "the correction moves p-1 onto T3, the second file's copy"
+    );
+    assert_eq!(
+        setup.counted(),
+        (1, 500),
+        "the first file's 4.50 is counted nowhere"
+    );
+    mark
+}
+
+#[test]
+fn the_owner_separates_a_file_s_row_from_the_copy_a_correction_moved_the_provider_s_link_to_and_both_purchases_count()
+ {
+    let setup = setup(0);
+    let mark =
+        a_file_s_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_amount(
+            &setup,
+        );
+    assert_refused_naming_the_separation(&setup, mark, TransactionId(2), TransactionId(3));
+
+    assert_separated(&setup, TransactionId(2), TransactionId(3), TransactionId(1));
+
+    assert_eq!(
+        setup.counted(),
+        (2, 950),
+        "the first file's 4.50 and the 5.00 the second file and the provider report, once each"
+    );
+    assert_eq!(counted_ids(&setup), [2, 3]);
+    assert_eq!(
+        setup.provider_links(),
+        [(1, "p-1".to_owned(), false), (3, "p-1".to_owned(), true)],
+        "the separation moves no link"
+    );
+}
+
+#[test]
+fn the_owner_separates_two_purchases_the_provider_reports_after_its_correction_moved_the_kept_one_s_link()
+ {
+    let setup = setup(0);
+    let (_, _) =
+        a_provider_copy_marked_onto_its_other_copy_the_provider_corrects_onto_a_file_s_copy(&setup);
+
+    // The owner's undo of the mark is accepted here (#211): the provider reports both purchases. The separation reaches the same count.
+    assert_separated(&setup, TransactionId(1), TransactionId(3), TransactionId(2));
+
+    assert_eq!(
+        setup.counted(),
+        (2, 201),
+        "the provider's purchase at 1.00, and the 1.01 the provider and the file report, once each"
+    );
+    assert_eq!(counted_ids(&setup), [1, 3]);
+    assert_eq!(
+        setup.provider_links(),
+        [
+            (1, "p-1".to_owned(), true),
+            (2, "p-2".to_owned(), false),
+            (3, "p-2".to_owned(), true)
+        ],
+        "the separation moves no link"
+    );
+}
+
+/// The removal case of #184: the provider's two purchases at 1.00, `p-1` (T1) and `p-2` (T2); a file's 1.00, which joins T1; a second file's 1.01 (T3), which the owner marks as a duplicate of T2; and the provider's removal of `p-1`, which moves the link of `p-2` from T2 to T1 (ADR-0006 decision 11). The second file's 1.01 is then counted nowhere. Returns the mark's batch.
+fn a_file_s_row_marked_onto_a_provider_copy_whose_link_a_removal_moves_onto_another_file_s_copy(
+    setup: &Setup,
+) -> BatchId {
+    let (connection, account) = setup.bank();
+    setup.provider_update(
+        connection,
+        vec![purchase("p-1", 100), purchase("p-2", 100)],
+        vec![],
+        &[],
+    );
+    setup.import(account, 100);
+    setup.import(account, 101);
+    let mark = setup
+        .mark(TransactionId(3), TransactionId(2))
+        .unwrap()
+        .unwrap();
+    setup.provider_update(connection, vec![], vec![], &["p-1"]);
+    assert_eq!(
+        setup.provider_links(),
+        [
+            (1, "p-1".to_owned(), false),
+            (2, "p-2".to_owned(), false),
+            (1, "p-2".to_owned(), true)
+        ],
+        "the removal moves p-2 onto T1, which the first file reports"
+    );
+    assert_eq!(
+        setup.counted(),
+        (1, 100),
+        "the second file's 1.01 is counted nowhere"
+    );
+    mark
+}
+
+#[test]
+fn the_owner_separates_a_file_s_row_from_the_copy_a_removal_moved_the_provider_s_link_to_and_both_purchases_count()
+ {
+    let setup = setup(0);
+    let mark =
+        a_file_s_row_marked_onto_a_provider_copy_whose_link_a_removal_moves_onto_another_file_s_copy(
+            &setup,
+        );
+    assert_refused_naming_the_separation(&setup, mark, TransactionId(3), TransactionId(1));
+
+    assert_separated(&setup, TransactionId(3), TransactionId(1), TransactionId(2));
+
+    assert_eq!(
+        setup.counted(),
+        (2, 201),
+        "the 1.00 the provider and the first file report, and the second file's 1.01, once each"
+    );
+    assert_eq!(counted_ids(&setup), [1, 3]);
+    assert_eq!(
+        setup.provider_links(),
+        [
+            (1, "p-1".to_owned(), false),
+            (2, "p-2".to_owned(), false),
+            (1, "p-2".to_owned(), true)
+        ],
+        "the separation moves no link"
+    );
+}
+
+#[test]
+fn the_owner_s_undo_of_a_separation_marks_the_row_again_and_the_owner_can_separate_it_again() {
+    let setup = setup(0);
+    let mark =
+        a_file_s_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_amount(
+            &setup,
+        );
+    let marked = snapshot(&setup);
+    let separation = assert_separated(&setup, TransactionId(2), TransactionId(3), TransactionId(1));
+
+    let (batch, undone) = setup.undo(separation).unwrap();
+
+    assert_eq!(
+        undone,
+        Undone {
+            restored: 1,
+            left: Vec::new()
+        }
+    );
+    assert_eq!(undone_batch(&setup, separation), batch);
+    assert_eq!(
+        entries(&setup.path).last().unwrap(),
+        &StoredEntry {
+            batch: batch.unwrap().0,
+            record: ("transaction_id", 2),
+            field: Some("duplicate_of".to_owned()),
+            old: None,
+            new: Some("1".to_owned()),
+        }
+    );
+    assert_eq!(
+        state(&setup.path, &setup.accounts),
+        marked.0,
+        "T2 is marked as a duplicate of T1 again, and counted nowhere, as before the separation"
+    );
+    assert_eq!(setup.counted(), (1, 500), "no purchase is counted twice");
+    assert_eq!(
+        setup.provider_links(),
+        [(1, "p-1".to_owned(), false), (3, "p-1".to_owned(), true)]
+    );
+    assert_eq!(
+        setup.undo(mark).unwrap().1.left,
+        [Record::Transaction(TransactionId(2))],
+        "the separation and its undo changed the mark since the mark's batch"
+    );
+    assert_separated(&setup, TransactionId(2), TransactionId(3), TransactionId(1));
+    assert_eq!(setup.counted(), (2, 950));
+}
+
+#[test]
+fn the_undo_of_the_mark_after_the_separation_leaves_the_transaction_as_it_is() {
+    let setup = setup(0);
+    let mark =
+        a_file_s_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_amount(
+            &setup,
+        );
+    assert_separated(&setup, TransactionId(2), TransactionId(3), TransactionId(1));
+    let before = state(&setup.path, &setup.accounts);
+
+    let (_, undone) = setup.undo(mark).unwrap();
+
+    assert_eq!(
+        undone,
+        Undone {
+            restored: 0,
+            left: vec![Record::Transaction(TransactionId(2))]
+        }
+    );
+    assert_eq!(state(&setup.path, &setup.accounts), before);
+    assert_eq!(setup.counted(), (2, 950));
+}
+
+#[test]
+fn a_separation_sent_again_changes_nothing_and_writes_no_batch() {
+    let setup = setup(0);
+    a_file_s_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_amount(
+        &setup,
+    );
+    assert_separated(&setup, TransactionId(2), TransactionId(3), TransactionId(1));
+    let before = snapshot(&setup);
+
+    let again = setup.separate(TransactionId(2), TransactionId(3)).unwrap();
+
+    assert_eq!(again, (None, false));
+    assert_eq!(snapshot(&setup), before);
+    assert_eq!(setup.counted(), (2, 950));
+}
+
+#[test]
+fn a_transaction_marked_as_a_duplicate_of_none_is_not_separated_and_nothing_is_written() {
+    let setup = setup(1);
+    setup.import(setup.accounts[0], 1234);
+    setup.import_on(setup.accounts[0], 1234, "2026-12-02");
+    let before = snapshot(&setup);
+
+    let answer = setup.separate(TransactionId(1), TransactionId(2)).unwrap();
+
+    assert_eq!(answer, (None, false));
+    assert_eq!(snapshot(&setup), before);
+}
+
+#[test]
+fn a_separation_from_a_transaction_the_mark_does_not_lead_to_through_link_moves_is_refused_and_nothing_changes()
+ {
+    let setup = setup(0);
+    a_file_s_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_amount(
+        &setup,
+    );
+    let before = snapshot(&setup);
+
+    for from in [TransactionId(1), TransactionId(2)] {
+        let refused = setup.separate(TransactionId(2), from).unwrap_err();
+
+        assert!(
+            matches!(
+                &refused,
+                StorageError::NotSeparable { transaction, from: named }
+                    if *transaction == TransactionId(2) && *named == from
+            ),
+            "the mark leads to T3: {refused:?}"
+        );
+        assert_eq!(snapshot(&setup), before, "the refusal changes nothing");
+    }
+}
+
+#[test]
+fn a_separation_is_refused_while_a_later_mark_is_on_the_path_and_nothing_changes() {
+    let setup = setup(1);
+    let account = setup.accounts[0];
+    for posted in ["2026-12-01", "2026-12-02", "2026-12-03"] {
+        setup.import_on(account, 1234, posted);
+    }
+    let held = transactions(&setup.path);
+    let (a, b, c) = (held[0].id, held[1].id, held[2].id);
+    setup.mark(a, b).unwrap().unwrap();
+    setup.mark(b, c).unwrap().unwrap();
+    let before = snapshot(&setup);
+
+    let refused = setup.separate(a, c).unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::NotSeparable { transaction, from } if *transaction == a && *from == c
+        ),
+        "the owner's own mark says B is C's purchase: {refused:?}"
+    );
+    assert!(hint(refused).contains("undo it first"));
+    assert_eq!(snapshot(&setup), before, "the refusal changes nothing");
+}
+
+#[test]
+fn a_separation_that_would_count_a_purchase_beyond_what_a_source_reports_is_refused_and_nothing_changes()
+ {
+    let setup = setup(0);
+    a_provider_copy_marked_onto_its_other_copy_the_provider_corrects_onto_a_file_s_copy(&setup);
+    let account = transactions(&setup.path)[0].account;
+    setup.import(account, 100);
+    let before = snapshot(&setup);
+
+    let refused = setup
+        .separate(TransactionId(1), TransactionId(3))
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice {
+                transactions,
+                cause: crate::storage::CountedTwice::Reported,
+                ..
+            } if *transactions == [TransactionId(1), TransactionId(4)]
+        ),
+        "the provider and the second file each report one purchase at 1.00, which T4 counts: {refused:?}"
+    );
+    assert_eq!(snapshot(&setup), before, "the refusal changes nothing");
+    assert_eq!(setup.counted(), (2, 201));
 }
 
 // The owner's undo of an approved category change (ADR-0003 decision 5, ADR-0009 decision 5).

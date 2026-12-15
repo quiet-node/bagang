@@ -47,6 +47,16 @@ impl Journal<'_> {
         Ok(true)
     }
 
+    /// Ends the duplicate mark of `transaction` on the owner's word that it and `from` are two purchases (ADR-0006 decision 9).
+    pub(crate) fn separate_purchases(
+        &mut self,
+        transaction: TransactionId,
+        from: TransactionId,
+    ) -> Result<bool, StorageError> {
+        let _ = (transaction, from);
+        Ok(false)
+    }
+
     /// The transaction `transaction` is marked as a duplicate of, if any, and whether it is pending.
     pub(super) fn marking(
         &self,

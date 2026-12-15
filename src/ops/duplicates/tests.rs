@@ -1,4 +1,7 @@
-use super::{MarkDuplicateRequest, MarkedDuplicate, mark_duplicate};
+use super::{
+    MarkDuplicateRequest, MarkedDuplicate, SeparatePurchasesRequest, Separated, mark_duplicate,
+    separate_purchases,
+};
 use crate::ops::{
     Agent, Caller, CreateKeyRequest, OpError, OwnerUndoRequest, UndoRequest, create_key,
     owner_undo, undo,
@@ -52,6 +55,16 @@ impl Fixture {
     ) -> Result<MarkedDuplicate, OpError> {
         let request = MarkDuplicateRequest { transaction, of };
         mark_duplicate(&self.database, caller, request, now()).await
+    }
+
+    async fn separate(
+        &self,
+        caller: Caller,
+        transaction: TransactionId,
+        from: TransactionId,
+    ) -> Result<Separated, OpError> {
+        let request = SeparatePurchasesRequest { transaction, from };
+        separate_purchases(&self.database, caller, request, now()).await
     }
 
     fn counted(&self) -> Vec<bool> {
@@ -187,6 +200,82 @@ fn the_request_names_both_transactions_and_takes_no_preview_flag() {
     ] {
         assert!(
             serde_json::from_str::<MarkDuplicateRequest>(refused).is_err(),
+            "{refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_owner_separates_two_purchases_a_mark_joined_answers_with_the_batch_and_undoes_it() {
+    let fixture = fixture();
+    let request = CreateKeyRequest {
+        name: "agent".to_owned(),
+        kind: KeyKind::Full,
+    };
+    create_key(&fixture.database, Caller::Owner, request, now())
+        .await
+        .unwrap();
+    let kept = fixture.posted("2026-12-01");
+    let copy = fixture.posted("2026-12-03");
+    fixture.mark(Caller::Owner, copy, kept).await.unwrap();
+    for kind in [KeyKind::ReadOnly, KeyKind::Sorter, KeyKind::Full] {
+        let error = fixture.separate(agent(kind), copy, kept).await.unwrap_err();
+        assert!(matches!(error, OpError::NotAllowed), "{kind:?}: {error:?}");
+    }
+    let refused = fixture
+        .separate(Caller::Owner, copy, copy)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "not_separable");
+    assert_eq!(fixture.counted(), [true, false]);
+
+    let answer = fixture.separate(Caller::Owner, copy, kept).await.unwrap();
+
+    let separated = BatchId(*batch_ids(&fixture.path).last().unwrap());
+    assert_eq!(
+        serde_json::to_value(&answer).unwrap(),
+        serde_json::json!({"separated": true, "batch": separated.0})
+    );
+    assert_eq!(fixture.counted(), [true, true]);
+    assert_eq!(
+        fixture.separate(Caller::Owner, copy, kept).await.unwrap(),
+        Separated {
+            separated: false,
+            batch: None
+        }
+    );
+    let request = UndoRequest {
+        batch: separated,
+        preview: false,
+    };
+    let error = undo(&fixture.database, agent(KeyKind::Full), request, now())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "batch_not_undoable");
+    let request = OwnerUndoRequest { batch: separated };
+    let undone = owner_undo(&fixture.database, Caller::Owner, request, now())
+        .await
+        .unwrap();
+    assert_eq!(undone.restored, 1);
+    assert_eq!(fixture.counted(), [true, false]);
+    assert_eq!(duplicates(&fixture.path), [None, Some(kept)]);
+}
+
+#[test]
+fn the_separation_names_both_transactions_and_takes_no_preview_flag() {
+    let request: SeparatePurchasesRequest =
+        serde_json::from_str(r#"{"transaction": 7, "from": 3}"#).unwrap();
+    assert_eq!(
+        (request.transaction, request.from),
+        (TransactionId(7), TransactionId(3))
+    );
+    for refused in [
+        r#"{"transaction": 7, "from": 3, "preview": true}"#,
+        r#"{"transaction": 7}"#,
+        r#"{"from": 3}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<SeparatePurchasesRequest>(refused).is_err(),
             "{refused}"
         );
     }

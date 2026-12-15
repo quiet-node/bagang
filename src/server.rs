@@ -369,7 +369,8 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::DuplicateOfItself { .. } => StatusCode::BAD_REQUEST,
         OpError::KeptNotCounted { .. }
         | OpError::TransactionPending { .. }
-        | OpError::AlreadyMarked { .. } => StatusCode::CONFLICT,
+        | OpError::AlreadyMarked { .. }
+        | OpError::NotSeparable { .. } => StatusCode::CONFLICT,
         OpError::RuleNotFound { .. } => StatusCode::NOT_FOUND,
         OpError::CategoryDiffers { .. }
         | OpError::CategoryKindsDiffer { .. }

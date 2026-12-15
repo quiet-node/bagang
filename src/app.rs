@@ -57,6 +57,14 @@ pub enum Command {
         #[arg(long)]
         of: i64,
     },
+    /// Confirm that a transaction marked as a duplicate and the transaction its mark now leads to are two separate purchases, when bagang undo <batch> --owner refuses to undo the mark because bank link moves made after it lead to that transaction. The mark ends and both are counted, unless that would count a purchase more often than a source reports it. One purchase that a bank connected again reports in another account is one purchase: leave its mark. An owner command: it needs no key and runs over the owner socket. Undo it with bagang undo <batch> --owner.
+    Separate {
+        /// The identifier of the transaction marked as a duplicate.
+        transaction: i64,
+        /// The identifier of the transaction the refusal names second, which its mark leads to.
+        #[arg(long)]
+        from: i64,
+    },
     /// Back up the database into the backups folder now. An owner command. The file holds your full transaction history and the bank tokens: keep it in encrypted storage.
     Backup,
     /// Replace the database with a backup the engine made. An owner command. It cannot be undone: the database as it is now is backed up first, and the command lists every key that is active afterward. When the restore would lose a bank connection made after the backup, the command asks first, and with no terminal it refuses unless given --yes.
@@ -485,6 +493,9 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
         Command::Import(command) => client_runtime()?.block_on(client::import(&settings, command)),
         Command::Duplicate { transaction, of } => {
             client_runtime()?.block_on(client::mark_duplicate(&settings, transaction, of))
+        }
+        Command::Separate { transaction, from } => {
+            client_runtime()?.block_on(client::separate_purchases(&settings, transaction, from))
         }
         Command::Backup => client_runtime()?.block_on(client::backup(&settings)),
         Command::Restore { file, yes } => {
