@@ -8,6 +8,7 @@ check, and expects its exit code (0 passes, 1 names a missing test, 2 means the
 check could not run) and the text that the output must hold.
 """
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -90,26 +91,42 @@ def run_case(registry, listing):
 
 REAL_REGISTRY = Path(__file__).resolve().parent.parent / "required-tests.txt"
 
-# Tests that carry the ADR-0026 decision 2 (undo restores the state) or decision 3 (every change has its journal entry) property.
-DECISION_2_AND_3_TESTS = [
-    "storage::undo::tests::a_batch_applied_and_undone_leaves_the_state_as_it_was",
-    "storage::journal::tests::every_change_has_its_journal_entry",
-    "storage::sync::tests::every_change_from_the_provider_has_its_journal_entry",
-    "storage::rules::tests::every_category_and_rule_has_its_entry_and_a_preview_or_refusal_writes_none",
-    "storage::category_requests::tests::every_change_an_approval_makes_has_its_journal_entry_and_the_grand_total_stays",
-    "storage::owner_undo::tests::an_owner_batch_applied_and_undone_leaves_the_state_as_it_was",
-    "storage::undo::tests::a_correction_applied_and_undone_leaves_the_state_as_it_was",
-]
+SRC = Path(__file__).resolve().parent.parent.parent / "src"
+DECISION_NAMED = re.compile(r"ADR-0026 decisions? ((?:\d+(?:,? and |, )?)+)")
+FUNCTION = re.compile(r"\s*(?:pub(?:\([a-z]+\))? )?(?:async )?fn (\w+)")
+
+
+def tests_naming_decision_2_or_3():
+    """Return the full path of the first `#[test]` fn after each comment in src that names ADR-0026 decision 2 or 3."""
+    found = set()
+    for file in sorted(SRC.rglob("tests.rs")):
+        parts = file.relative_to(SRC).with_suffix("").parts
+        lines = file.read_text().splitlines()
+        for number, line in enumerate(lines):
+            comment = line.strip().startswith("//")
+            named = DECISION_NAMED.search(line) if comment else None
+            if not named or not {"2", "3"} & set(re.findall(r"\d+", named.group(1))):
+                continue
+            test_at = next((i for i in range(number + 1, len(lines)) if lines[i].strip() == "#[test]"), None)
+            if test_at is None:
+                continue
+            for later in lines[test_at + 1:]:
+                match = FUNCTION.match(later)
+                if match:
+                    found.add("::".join(parts) + "::" + match.group(1))
+                    break
+    return found
 
 
 def real_registry_missing():
-    """Return the decision 2 and 3 tests that the real registry file does not list."""
+    """Return the tests naming decision 2 or 3 in src that the real registry file does not list."""
     listed = {
         line.split("|")[0].strip()
         for line in REAL_REGISTRY.read_text().splitlines()
         if line.strip() and not line.startswith("#")
     }
-    return [name for name in DECISION_2_AND_3_TESTS if name not in listed]
+    expected = tests_naming_decision_2_or_3()
+    return sorted(expected - listed) if expected else ["(no test in src names decision 2 or 3)"]
 
 
 def main():
@@ -128,7 +145,7 @@ def main():
     failures += 0 if ok else 1
     missing = real_registry_missing()
     ok = not missing
-    print(f"{'ok' if ok else 'FAIL':4} the real registry lists every test that names decision 2 or 3")
+    print(f"{'ok' if ok else 'FAIL':4} the real registry lists every test in src that names decision 2 or 3")
     if not ok:
         failures += 1
         print("not listed: " + ", ".join(missing))
