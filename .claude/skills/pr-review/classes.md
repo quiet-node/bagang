@@ -65,4 +65,4 @@ Give the reviewer its lens text exactly as written here.
 
 ## Checks every reviewer makes
 
-"A reviewer reports a pull request that mixes unrelated changes, or that changes a harness path together with a path that is not a harness path, as a blocker" (ADR-0027 decision 9). Give every reviewer the lines the harness-path check printed, as they were printed.
+"A reviewer reports a pull request that mixes unrelated changes, or that changes a harness path other than `.github/required-tests.txt` together with a path that is not a harness path, as a blocker" (ADR-0027 decision 9). Give every reviewer the lines the harness-path check printed, as they were printed.

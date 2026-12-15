@@ -48,7 +48,7 @@ Review the change through your lens:
 
 > {lens_text}
 
-Also check, whatever your lens: "A reviewer reports a pull request that mixes unrelated changes, or that changes a harness path together with a path that is not a harness path, as a blocker" (ADR-0027 decision 9).
+Also check, whatever your lens: "A reviewer reports a pull request that mixes unrelated changes, or that changes a harness path other than `.github/required-tests.txt` together with a path that is not a harness path, as a blocker" (ADR-0027 decision 9).
 
 ## Step 3
 
