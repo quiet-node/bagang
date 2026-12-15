@@ -59,6 +59,10 @@ impl Cents {
         self.0.checked_sub(other.0).map(Self).ok_or(Overflow)
     }
 
+    pub(crate) fn is_large(self) -> bool {
+        self.0 >= 1_000_000
+    }
+
     pub(crate) fn checked_neg(self) -> Result<Self, Overflow> {
         self.0.checked_neg().map(Self).ok_or(Overflow)
     }

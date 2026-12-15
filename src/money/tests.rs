@@ -144,3 +144,8 @@ proptest! {
         prop_assert_eq!(Cents::new(a).checked_sub(Cents::new(b)), expected);
     }
 }
+
+#[test]
+fn a_large_amount_is_large() {
+    assert!(Cents::new(2_000_000).is_large());
+}
