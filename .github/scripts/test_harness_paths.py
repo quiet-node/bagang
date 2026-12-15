@@ -41,6 +41,7 @@ BASE_FILES = {
     "CODEOWNERS": "* @owner\n",
     "clippy.toml": "allow-unwrap-in-tests = true\n",
     ".github/workflows/ci.yml": "name: CI\n",
+    ".github/required-tests.txt": "a::tests::kept | ADR-0026 decision 1\n",
     ".claude/settings.json": "{}\n",
     "docs/decisions/0019-license-and-repository.md": "# ADR-0019\n",
     "docs/decisions/0020-code-layout-and-rust-tools.md": "# ADR-0020\n",
@@ -57,6 +58,8 @@ PROFILE_AND_DEPENDENCY = DEPENDENCY.replace("overflow-checks = true", "overflow-
 DOTTED_PROFILE = CARGO.replace("[package]\n", "profile.dev.overflow-checks = false\n\n[package]\n")
 COMMENT = CARGO.replace("[lints.rust]\n", "[lints.rust]\n# A comment.\n")
 CAP_LINTS = '[build]\nrustflags = ["--cap-lints", "allow"]\n'
+
+REGISTRY = "a::tests::kept | ADR-0026 decision 1\na::tests::new | ADR-0026 decision 2\n"
 
 
 # Each case: name, changes as {path: new text, or None to delete, or ("rename", new path),
@@ -108,6 +111,17 @@ CASES = [
     ("rust-toolchain and src", {"rust-toolchain": "1.88.0\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
     ("harness only, base branch moved on with product code", {".github/workflows/ci.yml": "name: CI 2\n"}, {"src/lib.rs": "//! On main.\n"}, 0),
     ("no change", {}, None, 0),
+    ("registry only", {".github/required-tests.txt": REGISTRY}, None, 0),
+    ("registry and src", {".github/required-tests.txt": REGISTRY, "src/lib.rs": "//! Changed.\n"}, None, 0),
+    ("registry and README", {".github/required-tests.txt": REGISTRY, "README.md": "# Changed\n"}, None, 0),
+    ("registry and another harness file", {".github/required-tests.txt": REGISTRY, ".github/workflows/ci.yml": "name: CI 2\n"}, None, 0),
+    ("registry, another harness file and src", {".github/required-tests.txt": REGISTRY, ".github/workflows/ci.yml": "name: CI 2\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
+    ("registry, CLAUDE.md and src", {".github/required-tests.txt": REGISTRY, "CLAUDE.md": "# Changed\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
+    ("registry, a gate record and src", {".github/required-tests.txt": REGISTRY, "docs/decisions/0027-pull-request-review.md": "# Changed\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
+    ("registry as a symbolic link, with src", {".github/required-tests.txt": ("symlink", "../src/rows.txt"), "src/lib.rs": "//! Changed.\n"}, None, 1),
+    ("a file that only starts like the registry, with src", {".github/required-tests.txt.bak": "x\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
+    ("the registry name outside .github, with .github", {"docs/required-tests.txt": "x\n", ".github/workflows/ci.yml": "name: CI 2\n"}, None, 1),
+    ("registry renamed within .github, with src", {".github/required-tests.txt": ("rename", ".github/rows.txt"), "src/lib.rs": "//! Changed.\n"}, None, 1),
 ]
 
 # Case variants of harness names, each added with a src change. Each must fail as mixed and be
@@ -195,6 +209,12 @@ def main():
         code, output = run_case({path: ("index", text), "src/lib.rs": "//! Changed.\n"}, None)
         report(f"case variant {path} and src", 1, code, output,
                code == 1 and f"harness: {path}\n" in output)
+    code, output = run_case({".github/required-tests.txt": REGISTRY, "src/lib.rs": "//! Changed.\n"}, None)
+    report("registry and src: the registry is listed as harness and src as other", 0, code, output,
+           code == 0 and "harness: .github/required-tests.txt\n" in output
+           and "other:   src/lib.rs\n" in output)
+    code, output = run_case({".GitHub/Required-Tests.txt": ("index", REGISTRY), "src/lib.rs": "//! Changed.\n"}, None)
+    report("registry name in another case, with src", 0, code, output, code == 0)
     code, output = run_case({}, None, base="0" * 40)
     report("unknown base commit", 2, code, output, code == 2)
     print(f"{total - failures} of {total} cases passed.")
