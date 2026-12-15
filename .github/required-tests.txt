@@ -1,7 +1,12 @@
 # Tests that a decision record requires, one per line: the test's full path (module path and function name), a vertical bar, and the decision that requires it. CI fails when a listed test does not exist (ADR-0026, Required tests). A decision that requires a test adds its row in the same pull request.
 storage::imports::tests::syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once | ADR-0026 decision 1
 storage::undo::tests::a_batch_applied_and_undone_leaves_the_state_as_it_was | ADR-0026 decision 2
+storage::undo::tests::a_correction_applied_and_undone_leaves_the_state_as_it_was | ADR-0026 decision 2
+storage::owner_undo::tests::an_owner_batch_applied_and_undone_leaves_the_state_as_it_was | ADR-0026 decision 2
 storage::journal::tests::every_change_has_its_journal_entry | ADR-0026 decision 3
+storage::sync::tests::every_change_from_the_provider_has_its_journal_entry | ADR-0026 decision 3
+storage::rules::tests::every_category_and_rule_has_its_entry_and_a_preview_or_refusal_writes_none | ADR-0026 decision 3
+storage::category_requests::tests::every_change_an_approval_makes_has_its_journal_entry_and_the_grand_total_stays | ADR-0026 decision 3
 money::tests::decimal_text_becomes_the_exact_count | ADR-0026 decision 4
 money::tests::more_than_two_decimal_places_is_refused | ADR-0026 decision 4
 bank_text::tests::the_served_copy_holds_no_hidden_character_and_at_most_200_characters | ADR-0026 decision 5
