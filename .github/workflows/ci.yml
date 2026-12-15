@@ -92,6 +92,13 @@ jobs:
             echo "::error::The test output could not be read."
             exit 2
           fi
+      # A test that a decision record requires and that does not exist is invisible, so on Linux CI compares the registry `.github/required-tests.txt` with the tests that `cargo test -- --list` finds and fails, naming each listed test that is absent (ADR-0026, Required tests). The step also runs the check's own tests.
+      - name: Check that every required test exists
+        if: runner.os == 'Linux'
+        run: |
+          python3 .github/scripts/test_required_tests.py
+          cargo test --locked -- --list > "$RUNNER_TEMP/test-list.txt"
+          python3 .github/scripts/required_tests.py .github/required-tests.txt "$RUNNER_TEMP/test-list.txt"
       # The hook tests build throwaway crates outside the repository, where rust-toolchain.toml does not apply, so the step points them at the pinned toolchain, which has clippy and rustfmt.
       - name: Test the local hooks
         shell: bash

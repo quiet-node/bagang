@@ -38,6 +38,8 @@ A property test states a rule that must always hold and checks it against many g
 11. **Plaid client.** It is tested on every pull request against recorded responses. Calls to the live Sandbox run in a separate workflow that the owner starts, and they are not part of the required check ([ADR-0013](0013-bank-client-and-connecting-a-bank.md)).
 12. **Tests never touch real data.** They use a temporary data folder and a port of their own. How a test gets them is set in [ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 18.
 
+The tests that these decisions require are listed in `.github/required-tests.txt`, one row for each test: its full path (module path and function name) and the decision that requires it. CI fails, naming the test, when a listed test does not exist. A decision that requires a test adds its row in the same pull request.
+
 ### Areas always written test first
 
 13. **These areas are written test first:** money; the journal and undo; keys and authorization; upgrades; backup and restore; import and duplicate matching; secrets. A change that touches one of them is written test first because of the list, not because of the agent's judgment. Any other change that is sensitive for security, can lose data, or is hard to reverse is also written test first ([ADR-0021](0021-gates-and-harness-build-order.md), decision 13).

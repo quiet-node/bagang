@@ -1,0 +1,11 @@
+# Tests that a decision record requires, one per line: the test's full path (module path and function name), a vertical bar, and the decision that requires it. CI fails when a listed test does not exist (ADR-0026, Required tests). A decision that requires a test adds its row in the same pull request.
+storage::imports::tests::syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once | ADR-0026 decision 1
+storage::undo::tests::a_batch_applied_and_undone_leaves_the_state_as_it_was | ADR-0026 decision 2
+storage::journal::tests::every_change_has_its_journal_entry | ADR-0026 decision 3
+money::tests::decimal_text_becomes_the_exact_count | ADR-0026 decision 4
+money::tests::more_than_two_decimal_places_is_refused | ADR-0026 decision 4
+bank_text::tests::the_served_copy_holds_no_hidden_character_and_at_most_200_characters | ADR-0026 decision 5
+ops::tests::the_authorization_table_has_a_row_for_every_operation | ADR-0026 decision 6
+ops::tests::each_caller_may_run_exactly_what_the_authorization_table_allows | ADR-0026 decision 6
+upgrades::the_stored_database_of_every_release_upgrades_to_the_current_schema | ADR-0026 decision 7
+storage::restore::tests::a_round_trip_finds_the_data_as_it_was_at_the_backup | ADR-0026 decision 8
