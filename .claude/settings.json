@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "extraKnownMarketplaces": {
     "keel": {
-      "source": { "source": "github", "repo": "quiet-node/keel", "ref": "51a967119fc6b080c4822e9eda63cef7e8f9f9cf" }
+      "source": { "source": "github", "repo": "quiet-node/keel", "ref": "5d5dde27355c46c27100e84824ca8e6a03a27d4b" }
     }
   },
   "enabledPlugins": { "keel@keel": true },

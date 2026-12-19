@@ -23,11 +23,11 @@ Until the going-public checklist of [ADR-0019](docs/decisions/0019-license-and-r
 
 ## Review
 
-Every pull request gets Keel review, configured in `.claude/keel.toml`: section 6 of Keel's SPEC, at the commit `.claude/settings.json` pins, sets the process. [ADR-0027](docs/decisions/0027-pull-request-review.md) keeps Bagang's choices. The records win over this summary.
+Every pull request gets Keel review: the section "Review rules" of Keel's README, at the commit `.claude/settings.json` pins, sets the process. [ADR-0027](docs/decisions/0027-pull-request-review.md) keeps Bagang's choices. The records win over this summary.
 
-- The agent that leads the work runs each round with `/keel:review <n>` from a clean checkout of the default branch, and it posts the round comment.
+- The agent that leads the work runs each round with `/keel:review <n>` from a clean checkout of the default branch; Keel posts the round as a pull request review.
 - The money invariants: each transaction is counted once; a total is never below what the bank reported; every change is journaled; and the owner keeps a step back, an undo. "The ticket asks for it" never refutes a finding that breaks one of them: that goes to the owner as a product choice before the merge.
-- When it runs. Documents or harness, and no product code: once CI is green, or its recorded stand-in ([ADR-0026](docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 27). Product code: after the tests and coverage are added and, for a pull request that closes a milestone ticket, after the owner's trial. A fix made after a trial that changes behavior the owner tried is named in the round comment, and the merge waits until the owner has tried that fix and confirmed it.
+- When it runs. Documents or harness, and no product code: once CI is green, or its recorded stand-in ([ADR-0026](docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 27). Product code: after the tests and coverage are added and, for a pull request that closes a milestone ticket, after the owner's trial. A fix made after a trial that changes behavior the owner tried is named in a pull request comment, and the merge waits until the owner has tried that fix and confirmed it.
 
 ## Models
 
@@ -35,13 +35,13 @@ Every pull request gets Keel review, configured in `.claude/keel.toml`: section 
 - Sonnet: any other code, documents, harness wording, the release workflow, and ticket edits.
 - Haiku: mechanical lookups and searches.
 - A session that starts another session or a subagent names the model in that call. It never omits it, so no expensive model is inherited by default.
-- Review rounds pick a model per seat, as `[review.models]` in `.claude/keel.toml` sets out; Keel runs the verifier and the security check on Opus.
+- Review rounds use Keel's fixed models: the verifier and the security reviewer on Opus, the other reviewers on Sonnet.
 
 ## Git
 
 - An agent never pushes to the default branch and never uses a force push.
 - Only the owner creates a version tag. An agent never creates or pushes one.
-- Tickets, branch names, commits, and pull requests follow sections 3 to 5 of Keel's SPEC: write a ticket with `/keel:ticket`, commit with `/keel:commit`, and check a pull request with `/keel:pr-check` before a push. Branches open when Bagang adopted Keel keep their names (`branches.grandfathered` in `.claude/keel.toml`).
+- Tickets, branch names, commits, and pull requests follow Keel's README ("Types and ticket sections" and "Pull request rules"): write a ticket with `/keel:ticket`, commit with `/keel:commit`, and check a pull request with `/keel:pr-check` before a push. Branches open when Bagang adopted Keel keep their names (`branches.grandfathered` in `.claude/keel.toml`).
 - For a pull request that closes a milestone ticket, the description says what the owner runs to try the change, and what the owner should see. A description carries no tooling attribution.
 
 ## Commands
@@ -87,8 +87,8 @@ Load the skill before the task it names. A skill quotes the records; when a skil
 | Writing or checking a ticket | `/keel:ticket` |
 | Checking a pull request before a push | `/keel:pr-check` |
 | Running a review round on a pull request | `/keel:review <n>` |
+| Adding Keel's CI check and its required-check ruleset | `/keel:setup` |
 | Writing a commit title and committing | `/keel:commit` |
-| Printing the project's Keel config, `.claude/keel.toml` | `/keel:config` |
 
 ## Where the design lives
 

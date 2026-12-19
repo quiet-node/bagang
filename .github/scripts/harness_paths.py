@@ -14,8 +14,7 @@ Cargo.toml is split by meaning: its lint and profile settings (`[lints]` and
 Cargo.toml change that alters no setting at all, such as a comment, is counted
 as a harness change, so that the check fails closed.
 
-Output, the contract of Keel's `paths.harness_check_command` (Keel SPEC
-section 8.1): standard output holds each changed harness path, each followed by
+Output: standard output holds each changed harness path, each followed by
 a NUL, and nothing else; standard error holds the listing for a person. Exit
 codes: 0 when the change is harness only or has no harness path, 1 when the
 change mixes the two, 2 when the check could not run, with nothing on standard

@@ -5,11 +5,10 @@ Usage: test_harness_paths.py
 
 Each case starts from the same base commit, applies its changes on a branch,
 and expects the exit code of the check: 0 passes, 1 fails as mixed, and 2 means
-the check could not run. Every case also checks the output contract of Keel's
-`paths.harness_check_command`: standard output holds only the changed harness
-paths, each followed by a NUL, and nothing when the check could not run. A last
-check fails when `paths.harness` in `.claude/keel.toml` names other paths than
-the check does.
+the check could not run. Every case also checks the output contract: standard output holds only the
+changed harness paths, each followed by a NUL, and nothing when the check could
+not run. A last check fails when `paths.rules` in `.claude/keel.toml` names
+other paths than the check does.
 """
 
 import importlib.util
@@ -206,12 +205,12 @@ def printed_paths(stdout):
 
 
 def keel_list_differences():
-    """Return the paths that only paths.harness of keel.toml, or only harness_paths.py, names."""
+    """Return the paths that only paths.rules of keel.toml, or only harness_paths.py, names."""
     spec = importlib.util.spec_from_file_location("harness_paths", CHECK)
     check = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(check)
     named = set(check.HARNESS_DIRS) | check.HARNESS_FILES
-    listed = set(tomllib.loads(KEEL_CONFIG.read_text())["paths"]["harness"])
+    listed = set(tomllib.loads(KEEL_CONFIG.read_text())["paths"]["rules"])
     return sorted(listed ^ named)
 
 
@@ -243,7 +242,7 @@ def main():
     report("unknown base commit prints nothing", 2, code, repr(stdout) + "\n" + stderr,
            code == 2 and stdout == "")
     differences = keel_list_differences()
-    report("keel.toml paths.harness names the paths harness_paths.py names", "no difference",
+    report("keel.toml paths.rules names the paths harness_paths.py names", "no difference",
            differences, "", not differences)
     print(f"{total - failures} of {total} cases passed.")
     return 1 if failures else 0
