@@ -53,7 +53,7 @@ fail() {
   else
     jq -n --arg r "\`$1\` failed in $root. Fix it, run it again until it passes, then stop. Last lines of its output:
 $tail_out
-A reviewer, the breaker, or the verifier never changes the branch and reports this failure as a finding instead (Keel SPEC section 6.1, ADR-0027 decision 1)." '{decision: "block", reason: $r}'
+A reviewer or the verifier never changes the branch and reports this failure as a finding instead (ADR-0027 decision 1)." '{decision: "block", reason: $r}'
   fi
   exit 0
 }
