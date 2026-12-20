@@ -53,6 +53,8 @@ UNIT_CASES = [
     ("a blank line ends the guard list", fbp.guard_tests("Guard tests:\n- a::t: r\n\n- b::u: x\n"), {"a::t": "r"}),
     ("a blank line before the first guard row", fbp.guard_tests("**Guard tests:**\n\n- a::t: r\n"), {"a::t": "r"}),
     ("an added should_panic", fbp.added_should_panic("+#[should_panic]\n+fn x() {}\n"), ["#[should_panic]"]),
+    ("an added should_panic in cfg_attr", fbp.added_should_panic("+#[cfg_attr(test, should_panic)]\n"), ["#[cfg_attr(test, should_panic)]"]),
+    ("an added should_panic in a cfg_attr over several lines", fbp.added_should_panic("+#[cfg_attr(\n+    test,\n+    should_panic\n+)]\n"), ["should_panic"]),
     ("a should_panic that was already there", fbp.added_should_panic(" #[should_panic]\n-#[should_panic]\n"), []),
     ("fail then fail, pass then pass", fbp.judge(["fail", "fail"], ["pass", "pass"], False), ""),
     ("a pass on old code with no guard", fbp.judge(["pass", "pass"], ["pass", "pass"], False), "the test passes on the old code and is not listed under Guard tests:"),
