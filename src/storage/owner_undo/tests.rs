@@ -1489,6 +1489,41 @@ fn the_undo_of_the_mark_after_the_separation_leaves_the_transaction_as_it_is() {
 }
 
 #[test]
+fn a_separation_follows_only_the_link_moves_made_after_the_newest_mark_not_those_after_an_earlier_mark_the_owner_undid()
+ {
+    let setup = setup(0);
+    let (connection, account) = setup.bank();
+    setup.provider_update(connection, vec![purchase("p-1", 400)], vec![], &[]);
+    let first = setup.import(account, 400);
+    setup.import(account, 450);
+    setup.import(account, 500);
+    assert_eq!(counted_ids(&setup), [1, 2, 3], "the file's 4.00 joins T1");
+    let earlier = setup
+        .mark(TransactionId(2), TransactionId(1))
+        .unwrap()
+        .unwrap();
+    setup.undo(earlier).unwrap();
+    setup.provider_update(connection, vec![], vec![purchase("p-1", 500)], &[]);
+    assert_eq!(
+        setup.provider_links(),
+        [(1, "p-1".to_owned(), false), (3, "p-1".to_owned(), true)],
+        "the correction moves p-1 onto T3, after the earlier mark"
+    );
+    assert_eq!(counted_ids(&setup), [1, 2, 3], "the file still counts T1");
+    setup
+        .mark(TransactionId(2), TransactionId(1))
+        .unwrap()
+        .unwrap();
+    setup.exclude(first);
+    assert_eq!(counted_ids(&setup), [3], "T1 is not counted");
+
+    // No link moved after the newest mark, so the mark leads to T1 itself, not to T3.
+    assert_separated(&setup, TransactionId(2), TransactionId(1), TransactionId(1));
+
+    assert_eq!(counted_ids(&setup), [2, 3]);
+}
+
+#[test]
 fn a_separation_sent_again_changes_nothing_and_writes_no_batch() {
     let setup = setup(0);
     a_file_s_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_amount(
