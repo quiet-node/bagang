@@ -15,6 +15,22 @@ exit "$FIXTURE_RC"
 SHIM
 chmod +x "$work/bin/cargo"
 
+# A stand-in `gh`: it logs each call to $GHLOG and answers the three reads the issue script makes from fixture files. `issue list` runs the script's own --jq filter over $ISSUES, so the filter is the real one.
+cat > "$work/bin/gh" <<'SHIM'
+#!/usr/bin/env bash
+echo "$*" >> "$GHLOG"
+case "$1 $2" in
+  "issue list")
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--jq" ]; then jq -r "$2" "$ISSUES"; fi
+      shift
+    done
+    ;;
+  "api --paginate") cat "$EVENTS" ;;
+esac
+SHIM
+chmod +x "$work/bin/gh"
+
 # A cargo test log in which the test named by $1 fails with the panic text $2, then the summary list of failed tests.
 failing_log() {
   printf 'running 1 test\ntest %s ... FAILED\n\nfailures:\n\n---- %s stdout ----\n\nthread %s panicked at src/x.rs:1:1:\n%s\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed\n' "$1" "$1" "'$1'" "$2" "$1"
@@ -75,6 +91,56 @@ expect "a large log keeps the exit code" "$rc" 101
 expect "a large log gives a complete body" "$(body_closed)" closed
 expect "a large log gives a bounded body" "$([ "$(wc -l < "$dir/report/body.md")" -lt 120 ] && echo bounded || echo long)" bounded
 expect "a large log keeps the seed" "$(body_has 'cc 0a1b')" yes
+
+has_marker() { [ -f "$dir/report/money-loss" ] && echo marked || echo unmarked; }
+
+# The money-loss marker follows a failed property (proptest's "minimal failing input"), never a plain test failure or a run that wrote no test log.
+run_case prop "$work/prop.log" 101 'cc 0a1b # shrinks to v = [0, 0]'
+expect "a failing property is marked" "$(has_marker)" marked
+run_case plain "$work/plain.log" 101
+expect "a plain test failure is not marked" "$(has_marker)" unmarked
+run_case large "$work/large.log" 101
+expect "a failing property in a large log is marked" "$(has_marker)" marked
+printf 'error: could not compile `bagang`\n' > "$work/build.log"
+run_case build "$work/build.log" 101
+expect "a build failure is not marked" "$(has_marker)" unmarked
+
+# run_issue <name> <marker: yes|no> <issues json> <events json>: runs nightly-issue.sh in a fresh folder with the stand-in gh and sets rc, dir; the gh calls are in $dir/gh.log.
+run_issue() {
+  dir=$(mktemp -d "$work/issue.XXXXXX")
+  mkdir "$dir/report"
+  echo body > "$dir/report/body.md"
+  [ "$2" = yes ] && touch "$dir/report/money-loss"
+  echo "$3" > "$dir/issues.json"
+  echo "$4" > "$dir/events.json"
+  (cd "$dir" && GHLOG="$dir/gh.log" ISSUES="$dir/issues.json" EVENTS="$dir/events.json" GH_TOKEN=x REPO=o/r RUN_URL=u COMMIT=c PATH="$work/bin:$PATH" bash -eo pipefail "$here/nightly-issue.sh" >/dev/null 2>&1)
+  rc=$?
+}
+calls() { grep -c -- "$1" "$dir/gh.log" 2>/dev/null; }
+none='[]'
+ours='[{"number":7,"title":"Nightly property run failed","author":{"login":"app/github-actions"}}]'
+theirs='[{"number":9,"title":"Nightly property run failed","author":{"login":"someone"}}]'
+cleared='[[{"event":"unlabeled","label":{"name":"money-loss"}}]]'
+nothing='[[]]'
+
+run_issue new-prop yes "$none" "$nothing"
+expect "a failed property opens a labeled issue" "$(calls 'issue create.*--label money-loss')" 1
+run_issue new-plain no "$none" "$nothing"
+expect "a plain failure opens an unlabeled issue" "$(calls 'issue create')" 1
+expect "a plain failure opens no labeled issue" "$(calls 'money-loss')" 0
+run_issue foreign yes "$theirs" "$nothing"
+expect "an issue by another author gets no comment" "$(calls 'issue comment')" 0
+expect "an issue by another author gets no label" "$(calls 'issue edit')" 0
+expect "the report opens its own issue" "$(calls 'issue create')" 1
+run_issue later-prop yes "$ours" "$nothing"
+expect "a failed property comments on the open issue" "$(calls 'issue comment 7')" 1
+expect "a failed property labels an open issue that lacks the label" "$(calls 'issue edit 7 .*--add-label money-loss')" 1
+run_issue later-plain no "$ours" "$nothing"
+expect "a plain failure comments on the open issue" "$(calls 'issue comment 7')" 1
+expect "a plain failure adds no label" "$(calls 'issue edit')" 0
+run_issue cleared yes "$ours" "$cleared"
+expect "a label the owner cleared is not put back" "$(calls 'issue edit')" 0
+expect "a cleared issue still gets the comment" "$(calls 'issue comment 7')" 1
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures nightly-run test(s) failed." >&2
