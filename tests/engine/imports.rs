@@ -234,3 +234,115 @@ fn the_owner_marks_a_copy_from_a_second_file_as_a_duplicate_and_undoes_the_mark(
     assert_eq!(printed(&undone)["data"]["restored"], 1);
     assert_eq!(uncategorized(), 3);
 }
+
+/// A month of a checking account: a coffee, a paycheck, a card payment, a grocery purchase, and a grocery refund.
+const DECEMBER: &str = "Date,Description,Debit,Credit\n12/1/2026,COFFEE SHOP,4.50,\n12/2/2026,PAYROLL,,2500.00\n12/3/2026,CARD PAYMENT,300.00,\n12/4/2026,GROCER,85.20,\n12/5/2026,GROCER REFUND,,10.00\n";
+
+#[test]
+fn the_overview_drops_what_only_an_excluded_import_supplied_and_the_owner_s_undo_brings_it_back() {
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    point_at(&folders, &server);
+    let account =
+        printed(&folders.run(&["account", "create", "Checking"]))["data"]["id"].to_string();
+    let work = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        folders
+            .command(args)
+            .current_dir(work.path())
+            .output()
+            .unwrap()
+    };
+    std::fs::write(work.path().join("april.csv"), DECEMBER).unwrap();
+    let first = printed(&run(&csv_args(&account, "USD")));
+    assert_eq!(first["data"]["added"], 5, "{first}");
+    let import = first["data"]["import"].to_string();
+    // A second file reports the grocery purchase again: it is linked, and stays counted while this file is live.
+    std::fs::write(
+        work.path().join("april.csv"),
+        "Date,Description,Debit,Credit\n12/4/2026,GROCER,85.20,\n",
+    )
+    .unwrap();
+    let second = printed(&run(&csv_args(&account, "USD")));
+    assert_eq!(second["data"]["added"], 0, "{second}");
+    assert_eq!(second["data"]["linked"], 1, "{second}");
+
+    let full = create_key(&folders, "claude", "full");
+    let reader = create_key(&folders, "reader", "read-only");
+    // Dining out, Paycheck, Credit card payment, and Groceries, by the identifiers the starter set gives them.
+    for (transactions, category) in [
+        (&["1"][..], "2"),
+        (&["2"], "17"),
+        (&["3"], "20"),
+        (&["4", "5"], "1"),
+    ] {
+        let mut args = vec!["classify"];
+        args.extend(transactions);
+        args.extend(["--category", category, "--only-this"]);
+        let classified = folders
+            .command(&args)
+            .env("BAGANG_API_KEY", &full)
+            .output()
+            .unwrap();
+        assert!(classified.status.success(), "{classified:?}");
+    }
+    let overview = || {
+        let output = folders
+            .command(&["overview", "--from", "2026-12-01", "--to", "2026-12-31"])
+            .env("BAGANG_API_KEY", &reader)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        printed(&output)["data"].clone()
+    };
+    let before = overview();
+    assert_eq!(
+        before,
+        serde_json::json!({
+            "spending": [
+                {"category": 1, "name": "Groceries", "total": 7520},
+                {"category": 2, "name": "Dining out", "total": 450},
+            ],
+            "cursor": null,
+            "total": 2,
+            "income": -250000,
+            "transfers": {"total": 30000, "count": 1},
+            "pending": {"total": 0, "count": 0},
+            "uncategorized": {"total": 0, "count": 0},
+        })
+    );
+
+    let excluded = run(&["import", "exclude", &import]);
+    assert!(excluded.status.success(), "{excluded:?}");
+    assert_eq!(printed(&excluded)["data"]["excluded"], true);
+    // The grocery purchase stays, through the second file; the refund, the coffee, the paycheck, and the card payment go.
+    assert_eq!(
+        overview(),
+        serde_json::json!({
+            "spending": [{"category": 1, "name": "Groceries", "total": 8520}],
+            "cursor": null,
+            "total": 1,
+            "income": 0,
+            "transfers": {"total": 0, "count": 0},
+            "pending": {"total": 0, "count": 0},
+            "uncategorized": {"total": 0, "count": 0},
+        })
+    );
+
+    let history = folders
+        .command(&["history"])
+        .env("BAGANG_API_KEY", &reader)
+        .output()
+        .unwrap();
+    let history = printed(&history);
+    let batch = history["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["operation"] == "exclude_import")
+        .unwrap()["batch"]
+        .to_string();
+    let undone = run(&["undo", &batch, "--owner"]);
+    assert!(undone.status.success(), "{undone:?}");
+    assert_eq!(overview(), before);
+}
