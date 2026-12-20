@@ -111,17 +111,19 @@ def mismatched_hunks(repo, diff):
     return bad
 
 
-def run_mutate_step(rc, missed, tmp):
+def run_mutate_step(rc, missed, tmp, timeouts=""):
     """Run the mutate step with a stub cargo that exits with rc, and return the step's exit code and summary."""
     work = Path(tmp) / "work"
     stubs = Path(tmp) / "stubs"
     work.mkdir()
     stubs.mkdir()
     (stubs / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
-    write_missed = ""
+    writes = ""
     if missed:
-        write_missed = f"mkdir -p mutants.out\nprintf '%s\\n' '{missed}' > mutants.out/missed.txt\n"
-    (stubs / "cargo").write_text(f"#!/bin/sh\n{write_missed}exit {rc}\n")
+        writes += f"mkdir -p mutants.out\nprintf '%s\\n' '{missed}' > mutants.out/missed.txt\n"
+    if timeouts:
+        writes += f"mkdir -p mutants.out\nprintf '%s\\n' '{timeouts}' > mutants.out/timeout.txt\n"
+    (stubs / "cargo").write_text(f"#!/bin/sh\n{writes}exit {rc}\n")
     for name in ("timeout", "cargo"):
         (stubs / name).chmod(stubs.joinpath(name).stat().st_mode | stat.S_IXUSR)
     summary = Path(tmp) / "summary"
@@ -137,6 +139,19 @@ def run_mutate_step(rc, missed, tmp):
     return result.returncode, summary.read_text()
 
 
+# One file and one file under the directory for every path of the diff step's pathspec.
+MUTATED_PATHS = (
+    "src/money.rs", "src/money/cents.rs",
+    "src/bank_text.rs", "src/bank_text/clean.rs",
+    "src/import/csv.rs",
+    "src/plaid/transactions.rs", "src/plaid/transactions/map.rs",
+    "src/storage/imports.rs", "src/storage/imports/run.rs",
+    "src/storage/duplicates.rs", "src/storage/duplicates/key.rs",
+    "src/storage/overview.rs", "src/storage/overview/total.rs",
+    "src/storage/sync.rs", "src/storage/sync/helpers.rs",
+)
+
+
 def diff_cases():
     """Yield (name, passed, detail) for the diff step."""
     base = numbered(12, "base")
@@ -149,7 +164,7 @@ def diff_cases():
         yield ("a money file changed on the pull request and above it on main: any=true", "any=true" in out, printed)
         bad = mismatched_hunks(repo, diff)
         yield ("the diff matches the merge commit's files line by line", bool(diff) and not bad, f"{bad}\n{diff}")
-    for path in ("src/storage/sync.rs", "src/plaid/transactions.rs", "src/storage/sync/helpers.rs", "src/money.rs"):
+    for path in MUTATED_PATHS:
         with tempfile.TemporaryDirectory() as tmp:
             repo, b, h = merge_commit_repo(tmp, path, base, main, pr)
             out, _, printed = run_diff_step(repo, b, h, tmp)
@@ -161,11 +176,12 @@ def diff_cases():
             yield (f"a change to {path} is not mutated", "any=true" not in out, printed)
 
 
-# Each case: stub exit code, survivors the stub writes, text the summary must hold, text it must not hold.
+# Each case: stub exit code, survivors the stub writes, text the summary must hold, text it must not hold, timeouts the stub writes.
 MUTATE_CASES = [
     (0, "", ["exit code: 0", "No survivor."], []),
     (2, "src/money.rs:63:9: replace Cents::is_large -> bool with true", ["exit code: 2", "src/money.rs:63:9"], ["No survivor."]),
-    (3, "", ["exit code: 3"], ["No survivor."]),
+    (3, "", ["exit code: 3", "No survivor."], ["did not finish", "No verdict"], "src/money.rs:70:5: replace Cents::negate -> Cents with Default::default()"),
+    (3, "", ["Timeouts:", "src/money.rs:70:5"], [], "src/money.rs:70:5: replace Cents::negate -> Cents with Default::default()"),
     (1, "", ["exit code: 1"], ["No survivor."]),
     (4, "", ["exit code: 4"], ["No survivor."]),
     (5, "", ["exit code: 5", "does not match the source"], ["No survivor."]),
@@ -177,9 +193,9 @@ MUTATE_CASES = [
 
 def mutate_cases():
     """Yield (name, passed, detail) for the mutate step."""
-    for rc, missed, holds, lacks in MUTATE_CASES:
+    for rc, missed, holds, lacks, *timeouts in MUTATE_CASES:
         with tempfile.TemporaryDirectory() as tmp:
-            code, summary = run_mutate_step(rc, missed, tmp)
+            code, summary = run_mutate_step(rc, missed, tmp, *timeouts)
         ok = code == 0 and all(t in summary for t in holds) and not any(t in summary for t in lacks)
         yield (f"cargo-mutants exit code {rc}: the step ends 0 and the summary says what happened", ok, f"exit {code}\n{summary}")
 
