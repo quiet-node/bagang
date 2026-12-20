@@ -77,7 +77,8 @@ FIXED_LIB = LIB.replace("a - b", "a + b")
 FAILING_TEST = TESTS + "\n#[test]\nfn adds_two_numbers() {\n    assert_eq!(add(2, 3), 5);\n}\n"
 PASSING_TEST = TESTS + "\n#[test]\nfn adds_nothing_twice() {\n    assert_eq!(add(2, 0), 2);\n}\n"
 IGNORED_TEST = TESTS + "\n#[test]\n#[ignore]\nfn adds_two_numbers() {\n    assert_eq!(add(2, 3), 5);\n}\n"
-SHOULD_PANIC_TEST = FAILING_TEST + "\n#[test]\n#[should_panic]\nfn adds_to_a_panic() {\n    assert_eq!(add(1, 1), 3);\n}\n"
+TOKENLESS_TEST = TESTS + '\n#[test]\nfn adds_without_a_token() {\n    assert!(std::env::var_os("GH_TOKEN").is_none() && std::env::var_os("GITHUB_TOKEN").is_none());\n    assert_eq!(add(2, 3), 5);\n}\n'
+SHOULD_PANIC_TEST =FAILING_TEST + "\n#[test]\n#[should_panic]\nfn adds_to_a_panic() {\n    assert_eq!(add(1, 1), 3);\n}\n"
 # A new function the old code lacks: the head's tests do not compile there until a stub exists.
 SUB_FIXED_LIB = FIXED_LIB.replace("#[cfg(test)]", "pub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]")
 SUB_STUB_LIB = LIB.replace("#[cfg(test)]", "pub fn sub(_a: i32, _b: i32) -> i32 {\n    0\n}\n\n#[cfg(test)]")
@@ -121,6 +122,9 @@ E2E_CASES = [
      "passes on the old code and is not listed under Guard tests:"),
     ("a change that touches no src or tests file skips the check",
      [{"README.md": "# changed\n"}], {"PR_BRANCH": "fix/1-add"}, 0, "touches no src/ or tests/ file"),
+    ("the pull request's tests never see a GitHub token",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": TOKENLESS_TEST}],
+     {"PR_BRANCH": "fix/1-add", "GH_TOKEN": "secret", "GITHUB_TOKEN": "secret"}, 0, "| fail/fail | pass/pass |"),
     ("a missing cargo means the check could not run",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "/nonexistent"}, 2, "could not run"),
     ("cargo output that is not JSON means the check could not run",
