@@ -383,7 +383,7 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    #![proptest_config(crate::storage::proptest_cases::config(64))]
+    #![proptest_config(crate::proptest_cases::config(64))]
 
     #[test]
     fn every_change_has_its_journal_entry(batches in prop::collection::vec(prop::collection::vec(step(), 1..4), 1..12)) {

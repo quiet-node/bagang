@@ -9,6 +9,8 @@ mod key_file;
 mod money;
 mod ops;
 mod plaid;
+#[cfg(test)]
+mod proptest_cases;
 mod scheduler;
 pub mod secret;
 mod server;

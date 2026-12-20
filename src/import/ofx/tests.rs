@@ -903,6 +903,7 @@ fn piece() -> impl Strategy<Value = Vec<u8>> {
 }
 
 proptest! {
+    #![proptest_config(crate::proptest_cases::config(256))]
     #[test]
     fn any_bytes_give_a_result_or_a_refusal(bytes in prop::collection::vec(any::<u8>(), 0..2048)) {
         let _ = parse(&bytes);

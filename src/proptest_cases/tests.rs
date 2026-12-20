@@ -20,8 +20,11 @@ fn cases_run(config: Config) -> u32 {
 
 #[test]
 fn a_set_value_is_the_case_count() {
-    assert_eq!(cases(256, Some("3")), 3);
-    assert_eq!(cases_run(Config::with_cases(cases(256, Some("3")))), 3);
+    assert_eq!(cases(256, Some(OsStr::new("3"))), 3);
+    assert_eq!(
+        cases_run(Config::with_cases(cases(256, Some(OsStr::new("3"))))),
+        3
+    );
 }
 
 #[test]
@@ -34,7 +37,7 @@ fn an_unset_value_keeps_the_default() {
 fn a_value_that_is_not_a_positive_whole_number_stops_the_run() {
     for value in ["", "0", "-1", "ten", "1.5", " 3"] {
         assert!(
-            std::panic::catch_unwind(|| cases(48, Some(value))).is_err(),
+            std::panic::catch_unwind(|| cases(48, Some(OsStr::new(value)))).is_err(),
             "{value:?} was accepted"
         );
     }
