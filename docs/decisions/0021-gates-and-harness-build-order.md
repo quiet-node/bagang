@@ -23,6 +23,7 @@
 - **Amended:** 2026-12-13, by the owner's decision in chat, "Yes, lock it": the ruleset accepts the required check only when GitHub Actions posts it (decisions 7 and 22; ticket #208)
 - **Amended:** 2026-12-15, a reviewer reports a breach of decision 15 as a defect, which blocks the merge, since [ADR-0027](0027-pull-request-review.md) replaced the grades blocker, should fix, and note with defect and suggestion (decision 15)
 - **Amended:** 2026-12-20, with the move to Keel v0.1.0 (issue #207): the gate-weakening reviewer and the harness panel are Keel's rules-weakening reviewer, which [ADR-0027](0027-pull-request-review.md) decision 2 names (decision 15)
+- **Amended:** 2026-12-20, the build order names the pull request review, not a review skill, since review is Keel's ([ADR-0027](0027-pull-request-review.md) decisions 1 and 12; decision 14)
 
 ## Context
 
@@ -85,7 +86,7 @@ A decision marked "Deferred until the repository is public" is the design that r
     2. An empty package with one test and the pinned compiler.
     3. CI with the one required job.
     4. `CLAUDE.md`, the deny rule, and the two hooks, each tried once.
-    5. The review skill ([ADR-0027](0027-pull-request-review.md)).
+    5. The pull request review ([ADR-0027](0027-pull-request-review.md)).
     6. The Rust standards skill and the money correctness skill (ADR-0001).
     7. The harness-path check, and a pull request that proves the lints of [ADR-0020](0020-code-layout-and-rust-tools.md) fail the required check. The lints themselves were set with step 2.
     8. The first sprint ([product requirements](../prd/product-requirements.md), section 8), as product code in small pull requests.
