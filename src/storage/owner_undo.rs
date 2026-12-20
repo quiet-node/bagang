@@ -129,7 +129,7 @@ impl Flag {
 }
 
 impl Journal<'_> {
-    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, separated two purchases, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction since, or whose marked transaction, counted again, would count its purchase more often than the live source that reports the most of its copies. A separation undone marks its transaction again, which counts no purchase more often. An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
+    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, separated two purchases, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction since, or whose marked transaction, counted again, would count its purchase more often than the live source that reports the most of its copies. A separation undone marks its transaction again, which counts no purchase more often, and is refused while the transaction that mark keeps is not counted, as a new mark is (ADR-0006 decision 9). An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
     pub(crate) fn owner_undo(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let found: Option<(String, String, Option<i64>)> = self
             .tx
@@ -166,7 +166,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Undoes `target`, a batch that excluded an import, closed an account, marked a duplicate, or separated two purchases.
+    /// Undoes `target`, a batch that excluded an import, closed an account, marked a duplicate, or separated two purchases. The undo of a separation is refused while the transaction its mark keeps is not counted: the mark would keep a purchase nothing counts, such as two transactions each marked as a duplicate of the other.
     fn undo_flags(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let mut undone = Undone::default();
         for flag in self.flags(target)? {
@@ -181,7 +181,16 @@ impl Journal<'_> {
                     self.counted_once(target, transaction, of)?;
                     self.counted_as_reported(target, transaction, of)?;
                 }
-                Flag::Closed(_) | Flag::Separated { .. } => {}
+                Flag::Separated { transaction, of } => {
+                    if !self.counted(of)? {
+                        return Err(StorageError::UndoKeptNotCounted {
+                            batch: target,
+                            transaction,
+                            of,
+                        });
+                    }
+                }
+                Flag::Closed(_) => {}
             }
             one_more(&mut undone.restored)?;
         }

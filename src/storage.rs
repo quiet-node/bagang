@@ -230,10 +230,6 @@ pub(crate) enum StorageError {
         from: TransactionId,
     },
     /// The owner's undo of `batch`, a separation, would mark `transaction` again as a duplicate of `of`, which is not counted (ADR-0006 decision 9).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "refused by the undo of a separation, #184")
-    )]
     #[error("undoing the separation would keep a transaction that is not counted")]
     UndoKeptNotCounted {
         batch: BatchId,
