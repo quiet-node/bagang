@@ -347,17 +347,17 @@ def main():
         if not old_binaries:
             print("::error::head tests do not compile on old code or stub commit")
             return 1
+        guards = guard_tests(body)
+        rows, failed = [], False
+        for label, name in new_tests:
+            old = [run_test(old_binaries[label], name, old_dir) if label in old_binaries else ("absent", "") for _ in range(RUNS)]
+            new = [run_test(head_binaries[label], name, repo) for _ in range(RUNS)]
+            problem = judge([v for v, _ in old], [v for v, _ in new], name in guards)
+            failed = failed or bool(problem)
+            rows.append((f"{label} {name}", [v for v, _ in old], [v for v, _ in new], old[0][1], problem))
     except (CheckError, BuildError, subprocess.CalledProcessError, OSError, ValueError, LookupError) as error:
         print(f"::error::The fail-before-pass check could not run: {error}")
         return 2
-    guards = guard_tests(body)
-    rows, failed = [], False
-    for label, name in new_tests:
-        old = [run_test(old_binaries[label], name, old_dir) if label in old_binaries else ("absent", "") for _ in range(RUNS)]
-        new = [run_test(head_binaries[label], name, repo) for _ in range(RUNS)]
-        problem = judge([v for v, _ in old], [v for v, _ in new], name in guards)
-        failed = failed or bool(problem)
-        rows.append((f"{label} {name}", [v for v, _ in old], [v for v, _ in new], old[0][1], problem))
     print(render_table(rows))
     print("Commands: " + "; ".join(commands) + f"; each test: `<test binary> --exact <name>` run {RUNS} times on each side.")
     unused = sorted(set(guards) - {name for _, name in new_tests})
