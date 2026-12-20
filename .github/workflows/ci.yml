@@ -242,7 +242,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: python3 .github/scripts/loaded_reruns.py "$PR_BASE" "$PR_HEAD"
 
-  # A test that passes on the old code does not prove a bug is fixed. On a pull request whose ticket carries `bug` or `money-loss`, or whose branch starts with `fix/`, each new test must fail twice on the old code and pass twice at the head (ADR-0026). The check runs from the base commit's copy of the script, or the head's when the base has none, so a pull request cannot weaken its own check. A pull request that triggers nothing runs only the check's own tests and the trigger decision: the compiler, the cache and the builds are skipped. The pull request body and branch reach the script through environment variables, never inline.
+  # A test that passes on the old code does not prove a bug is fixed. On a pull request whose ticket carries `bug` or `money-loss`, or whose branch starts with `fix/`, each new test must fail twice on the old code and pass twice at the head (ADR-0026). The check runs from the base commit's copy of the script, or the head's when the base has none, so a pull request cannot weaken its own check. A pull request that triggers nothing runs only the trigger decision, and the check's own tests only when it changes the script or those tests: the compiler, the cache and the builds are skipped. A push to the default branch, or a run started by hand, runs the check's own tests. The pull request body and branch reach the script through environment variables, never inline.
   fail-before-pass:
     name: fail before pass
     runs-on: ubuntu-latest
@@ -256,8 +256,6 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Test the fail-before-pass check
-        run: python3 .github/scripts/test_fail_before_pass.py
       # The description is read when the job runs, not from the event, so a re-run after an edit to it sees the edit.
       - name: Take the check as the base commit has it
         id: script
@@ -270,6 +268,9 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           script=.github/scripts/fail_before_pass.py
+          if ! git diff --quiet "$PR_BASE...$PR_HEAD" -- "$script" .github/scripts/test_fail_before_pass.py; then
+            echo "tests=true" >> "$GITHUB_OUTPUT"
+          fi
           gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json body -q .body > "$RUNNER_TEMP/pr-body"
           if git cat-file -e "$PR_BASE:$script" 2>/dev/null; then
             echo "Running $script as the base commit $PR_BASE has it."
@@ -279,6 +280,9 @@ jobs:
             cp "$script" "$RUNNER_TEMP/fail_before_pass.py"
           fi
           BASE_SHA="$PR_BASE" HEAD_SHA="$PR_HEAD" PR_BODY="$(cat "$RUNNER_TEMP/pr-body")" python3 "$RUNNER_TEMP/fail_before_pass.py" --trigger-only
+      - name: Test the fail-before-pass check
+        if: github.event_name != 'pull_request' || steps.script.outputs.tests == 'true'
+        run: python3 .github/scripts/test_fail_before_pass.py
       - name: Install the pinned compiler
         if: steps.script.outputs.triggered == 'true'
         run: rustup toolchain install
