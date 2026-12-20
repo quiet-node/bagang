@@ -110,6 +110,10 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": PASSING_TEST}], {"PR_BRANCH": "fix/1-add", "TICKET_LABELS": "bug,flaky-test"}, 0, "carries flaky-test"),
     ("a change that touches no src or tests file skips the check",
      [{"README.md": "# changed\n"}], {"PR_BRANCH": "fix/1-add"}, 0, "touches no src/ or tests/ file"),
+    ("a missing cargo means the check could not run",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "/nonexistent"}, 2, "could not run"),
+    ("cargo output that is not JSON means the check could not run",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "BAD_CARGO"}, 2, "could not run"),
 ]
 
 
@@ -201,6 +205,12 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900):
             git(repo, "add", "-A")
             git(repo, "commit", "-q", "-m", "change")
         head = git(repo, "rev-parse", "HEAD").strip()
+        if environment.get("CARGO") == "BAD_CARGO":
+            # A cargo that succeeds and prints a line that is not JSON.
+            fake = Path(tmp) / "cargo"
+            fake.write_text("#!/bin/sh\necho '{not json'\n")
+            fake.chmod(0o755)
+            environment = {**environment, "CARGO": str(fake)}
         try:
             result = subprocess.run(
                 [sys.executable, str(CHECK), *args], cwd=repo, capture_output=True, text=True, timeout=timeout,
