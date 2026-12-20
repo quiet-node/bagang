@@ -324,7 +324,7 @@ def main():
         if not old_binaries:
             print("::error::head tests do not compile on old code or stub commit")
             return 1
-    except (CheckError, BuildError, subprocess.CalledProcessError) as error:
+    except (CheckError, BuildError, subprocess.CalledProcessError, OSError, ValueError, LookupError) as error:
         print(f"::error::The fail-before-pass check could not run: {error}")
         return 2
     guards = guard_tests(body)
