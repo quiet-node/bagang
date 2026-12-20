@@ -50,6 +50,8 @@ UNIT_CASES = [
     ("a guard row", fbp.guard_tests("Intro\n\nGuard tests:\n- a::tests::keeps_x: it holds on old code by design\n\nMore"), {"a::tests::keeps_x": "it holds on old code by design"}),
     ("a guard row with no reason is not a guard", fbp.guard_tests("Guard tests:\n- a::tests::keeps_x\n"), {}),
     ("no guard section", fbp.guard_tests("Closes #1"), {}),
+    ("a blank line ends the guard list", fbp.guard_tests("Guard tests:\n- a::t: r\n\n- b::u: x\n"), {"a::t": "r"}),
+    ("a blank line before the first guard row", fbp.guard_tests("**Guard tests:**\n\n- a::t: r\n"), {"a::t": "r"}),
     ("an added should_panic", fbp.added_should_panic("+#[should_panic]\n+fn x() {}\n"), ["#[should_panic]"]),
     ("a should_panic that was already there", fbp.added_should_panic(" #[should_panic]\n-#[should_panic]\n"), []),
     ("fail then fail, pass then pass", fbp.judge(["fail", "fail"], ["pass", "pass"], False), ""),
