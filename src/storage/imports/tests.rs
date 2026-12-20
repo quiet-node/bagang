@@ -6126,6 +6126,10 @@ enum Step {
     Modify(usize, (i64, u8), Option<usize>),
     /// The owner's removal of the connection, then a new connection to the same bank that reopens its account; later provider updates come from the new connection.
     Reconnect,
+    /// The owner's mark of one posted transaction not marked yet, the first chosen, as a duplicate of one counted transaction, the second chosen, whatever their sources, amounts and days (ADR-0006 decision 9).
+    Mark(usize, usize),
+    /// The owner's undo of one mark not undone yet.
+    UndoMark(usize),
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -6149,6 +6153,8 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (any::<usize>(), (0_i64..2, 1_u8..3), prop::option::of(any::<usize>()))
             .prop_map(|(modified, key, removed)| Step::Modify(modified, key, removed)),
         1 => Just(Step::Reconnect),
+        2 => (any::<usize>(), any::<usize>()).prop_map(|(marked, kept)| Step::Mark(marked, kept)),
+        2 => any::<usize>().prop_map(Step::UndoMark),
     ]
 }
 
@@ -6288,10 +6294,210 @@ fn count(path: &Path, sql: &str) -> i64 {
         .unwrap()
 }
 
+/// A source of the property test as its links name it: a provider connection, or a file import.
+type Source = (Option<i64>, Option<i64>);
+
+/// The (amount, day) of `transaction`, and the sources that link it live.
+fn facts_and_live_sources(
+    conn: &rusqlite::Connection,
+    transaction: i64,
+) -> ((i64, u8), std::collections::BTreeSet<Source>) {
+    let (amount, posted): (i64, String) = conn
+        .query_row(
+            "SELECT amount, posted_date FROM transactions WHERE id = ?1",
+            [transaction],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT provider_connection_id, file_import_id FROM live_transaction_links
+             WHERE transaction_id = ?1",
+        )
+        .unwrap();
+    let sources = statement
+        .query_map([transaction], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    ((amount - 100, posted[8..].parse().unwrap()), sources)
+}
+
+/// How many transactions of each (amount, day) are counted.
+fn counted_counts(conn: &rusqlite::Connection) -> Counts {
+    let mut statement = conn
+        .prepare("SELECT amount, posted_date FROM counted_transactions")
+        .unwrap();
+    let counted: Vec<(i64, u8)> = statement
+        .query_map([], |row| {
+            let posted: String = row.get(1)?;
+            Ok((row.get::<_, i64>(0)? - 100, posted[8..].parse().unwrap()))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    tally(&counted)
+}
+
+/// Each transaction marked as a duplicate, with the transaction its mark keeps.
+fn marked_in(conn: &rusqlite::Connection) -> std::collections::BTreeMap<i64, i64> {
+    let mut statement = conn
+        .prepare("SELECT id, duplicate_of_id FROM transactions WHERE duplicate_of_id IS NOT NULL")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// For each (amount, day), the most transactions any live source reports, with the owner's marks in `marks`, each marked transaction with the transaction its mark keeps, applied to what each source in `reports` reports. A marked row a live source links is the owner saying it is the purchase of the transaction its marks lead to, the one the last mark of the chain keeps (ADR-0006 decision 9). While that transaction is counted, the source reaches it (ADR-0006 decision 13): the source no longer reports a purchase at the row's own amount and day, and reports that purchase instead, at the amount and day of that transaction, once however many of its rows lead there, and not again when it links that transaction itself. While it is not counted, the mark leads to no counted copy, and the source still reports its row's purchase at the row's own amount and day, so a purchase the count leaves out shows, except for a marked row in `left_out`, whose purchase the source is taken to report nowhere, as [`left_out_by_184`] says. Fails when a source the model does not count as live links a marked row, or a source links a marked row at an amount and day it does not report.
+fn expected_counts(
+    conn: &rusqlite::Connection,
+    mut reports: std::collections::BTreeMap<Source, Counts>,
+    marks: &std::collections::BTreeMap<i64, i64>,
+    left_out: &std::collections::BTreeSet<i64>,
+) -> Result<Counts, String> {
+    let mut reached = std::collections::BTreeSet::new();
+    for (&marked, &kept) in marks {
+        let mut last = kept;
+        while let Some(&next) = marks.get(&last) {
+            last = next;
+        }
+        let (row, sources) = facts_and_live_sources(conn, marked);
+        let (purchase, kept_sources) = facts_and_live_sources(conn, last);
+        let kept_counted: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
+                [last],
+                |row| row.get(0),
+            )
+            .unwrap();
+        for source in sources {
+            let reported = reports.get_mut(&source).ok_or_else(|| {
+                format!("{source:?} links {marked} live but is not a live source")
+            })?;
+            let at_row = reported
+                .get_mut(&row)
+                .filter(|count| **count > 0)
+                .ok_or_else(|| format!("{source:?} links {marked} at {row:?} but reports none"))?;
+            if kept_counted {
+                *at_row -= 1;
+                if !kept_sources.contains(&source) && reached.insert((source, last)) {
+                    *reported.entry(purchase).or_default() += 1;
+                }
+            } else if left_out.contains(&marked) {
+                *at_row -= 1;
+            }
+        }
+    }
+    let mut expected = Counts::new();
+    for counts in reports.into_values() {
+        for (key, count) in counts {
+            let most = expected.entry(key).or_default();
+            *most = (*most).max(count);
+        }
+    }
+    Ok(expected)
+}
+
+/// Whether the owner's undos of any nonempty set of `marks`, each mark's batch with the transaction it marked and the one it kept, one after another, the newest first, are accepted and leave `key` counted exactly as often as the live source that reports the most of it, by [`expected_counts`] on `reports` with those marks gone. The owner undoes a later mark of a chain first (ADR-0006 decision 9). ADR-0006 decision 9 sets no limit on how many marks that way back undoes, so every set is tried; the property test's 11 steps make at most 8 marks, since a step stores at most 3 transactions and a mark needs one transaction marked and another kept, so at most 255 sets. Each try runs on a copy of the database, so nothing changes. This is the owner's way back from a purchase a live source reports that the count leaves out (ADR-0006 decision 9).
+fn owner_repairs(
+    setup: &Setup,
+    marks: &[(crate::storage::BatchId, i64, i64)],
+    reports: &std::collections::BTreeMap<Source, Counts>,
+    key: (i64, u8),
+) -> Result<bool, TestCaseError> {
+    'tries: for chosen in 1_u32..(1 << marks.len()) {
+        let picked = |place: usize| chosen & (1 << place) != 0;
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join(DATABASE_FILE);
+        rusqlite::Connection::open(&setup.path)
+            .unwrap()
+            .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        let Opened::Ready(database) = open(&copy).unwrap() else {
+            panic!("a copy is never newer");
+        };
+        for place in (0..marks.len()).rev().filter(|place| picked(*place)) {
+            let batch = marks[place].0;
+            let answer = database
+                .write(owner(Operation::Undo), Mode::Save, move |journal| {
+                    journal.owner_undo(batch)
+                })
+                .blocking_recv()
+                .unwrap();
+            match answer {
+                Ok((_, undone)) => prop_assert!(undone.left.is_empty(), "{:?}", undone.left),
+                Err(StorageError::UndoWouldCountTwice { .. }) => continue 'tries,
+                Err(error) => prop_assert!(false, "{error:?}"),
+            }
+        }
+        drop(database);
+        let others: std::collections::BTreeMap<i64, i64> = (0..marks.len())
+            .filter(|place| !picked(*place))
+            .map(|place| (marks[place].1, marks[place].2))
+            .collect();
+        let conn = rusqlite::Connection::open(&copy).unwrap();
+        let expected = expected_counts(&conn, reports.clone(), &others, &Default::default())
+            .map_err(TestCaseError::fail)?;
+        let held = counted_counts(&conn).get(&key).copied().unwrap_or_default();
+        if held == expected.get(&key).copied().unwrap_or_default() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The transactions of `marks` that a live source links at `key` and whose purchase is left counted nowhere while #184 waits on the owner's decision: the provider's link left the transaction the mark kept for a counted transaction of another amount or day, by a correction (ADR-0006 decision 6) or by the link move of a removal (decision 11), so the mark leads to no counted copy, and the owner's undo of the mark is refused with [`crate::storage::CountedTwice::Kept`], naming the marked transaction and that counted transaction. A file's row marked onto a provider copy the provider corrects onto a second file's copy, a provider copy marked onto its other copy the provider corrects onto a file's copy, and a file's row marked onto a provider copy whose link moves to the provider's other copy when the provider removes that one, end so. Whether that undo is accepted is the owner's call in #184 (ADR-0006, open items), so the count of these rows' purchases is not checked until #184 decides it; every other purchase still is. Each undo is tried as a preview, so nothing changes.
+fn left_out_by_184(
+    setup: &Setup,
+    conn: &rusqlite::Connection,
+    marks: &[(crate::storage::BatchId, i64, i64)],
+    key: (i64, u8),
+) -> Result<std::collections::BTreeSet<i64>, TestCaseError> {
+    let mut left_out = std::collections::BTreeSet::new();
+    for &(batch, marked, _) in marks {
+        let (row, sources) = facts_and_live_sources(conn, marked);
+        if row != key || sources.is_empty() {
+            continue;
+        }
+        let answer = setup
+            .database
+            .write(owner(Operation::Undo), Mode::Preview, move |journal| {
+                journal.owner_undo(batch)
+            })
+            .blocking_recv()
+            .unwrap();
+        let Err(StorageError::UndoWouldCountTwice {
+            transactions,
+            cause: crate::storage::CountedTwice::Kept,
+            ..
+        }) = answer
+        else {
+            continue;
+        };
+        prop_assert_eq!(transactions.len(), 2, "{:?}", transactions);
+        prop_assert_eq!(transactions[0].0, marked);
+        let landed = transactions[1].0;
+        let landed_counted: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
+                [landed],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if landed_counted && facts_and_live_sources(conn, landed).0 != key {
+            left_out.insert(marked);
+        }
+    }
+    Ok(left_out)
+}
+
 proptest! {
     #![proptest_config(crate::storage::proptest_cases::config(256))]
 
-    /// Syncs, removals by the provider, transactions the provider sends again or under a new identifier, imports, exclusions, classifications, corrections, their undo, and a rule, in every order (ADR-0026 decision 1), as [`every_order`] checks them.
+    /// Syncs, removals by the provider, transactions the provider sends again or under a new identifier, imports, exclusions, classifications, corrections, their undo, a rule, and the owner's duplicate marks and their undo, in every order (ADR-0026 decision 1), as [`every_order`] checks them. It does not yet check the count of a marked row's purchase that the provider's link leaving the kept transaction for a copy of another amount or day, by a correction or a removal, leaves counted nowhere while the undo of the mark is refused, as [`left_out_by_184`] names them: they wait on the owner's decision in #184.
     #[test]
     fn syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once(
         steps in prop::collection::vec(step(), 1..12),
@@ -6594,7 +6800,7 @@ fn sent_by(provided: &[Provided], connection: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6 and 11); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
+/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, with the owner's marks applied as [`expected_counts`] says, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 9, 11 and 13); fewer are counted only while the owner's undo of marks counts the purchase left out, as [`owner_repairs`] checks, or, until #184 decides it, when the purchase left out is a marked row's that [`left_out_by_184`] names, with every other purchase of that amount and date still counted as its sources report it; and an undo the engine refuses changes nothing (ADR-0006 decisions 9 and 13); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
 fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let setup = setup();
     let mut bank = setup.bank();
@@ -6610,8 +6816,12 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let mut undos: Vec<crate::storage::BatchId> = Vec::new();
     // Each exclusion not undone yet, with the place of its import.
     let mut exclusions: Vec<(crate::storage::BatchId, usize)> = Vec::new();
+    // Each connection, by its number.
+    let mut connections = vec![bank.connection];
+    // Each mark not undone yet: its batch, the transaction it marked, and the transaction it kept.
+    let mut marks: Vec<(crate::storage::BatchId, i64, i64)> = Vec::new();
     let mut rule_made = false;
-    for step in steps {
+    for (done, step) in steps.into_iter().enumerate() {
         // Only a removal, a match again, or an import included again moves a provider's link, and only these steps do those.
         let removes = matches!(
             step,
@@ -6722,13 +6932,16 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             Step::Include(chosen) => {
                 if !exclusions.is_empty() {
                     let (batch, place) = exclusions[chosen % exclusions.len()];
+                    let before = setup.snapshot();
                     match setup.undo_exclusion(batch) {
                         Ok(_) => {
                             exclusions.retain(|exclusion| exclusion.0 != batch);
                             imports[place].2 = true;
                         }
-                        // Refused: the import stays excluded, and the undo can be sent again later.
-                        Err(StorageError::UndoWouldCountTwice { .. }) => {}
+                        // Refused: the import stays excluded, nothing changes, and the undo can be sent again later.
+                        Err(StorageError::UndoWouldCountTwice { .. }) => {
+                            prop_assert!(setup.snapshot() == before, "a refusal changed the data");
+                        }
                         Err(error) => prop_assert!(false, "{error:?}"),
                     }
                 }
@@ -6846,6 +7059,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             }
             Step::Reconnect => {
                 bank = setup.reconnect(&bank, &format!("item-{}", current + 2));
+                connections.push(bank.connection);
                 // The removed connection's posted transactions stay reported; its pending ones can never post.
                 for transaction in &mut provided {
                     if transaction.4 == current && !transaction.2 {
@@ -6853,6 +7067,47 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     }
                 }
                 current += 1;
+            }
+            Step::Mark(chosen, kept) => {
+                let stored = transactions(path(&setup));
+                let counted: Vec<i64> = stored
+                    .iter()
+                    .filter(|transaction| transaction.counted)
+                    .map(|transaction| transaction.id.0)
+                    .collect();
+                if !counted.is_empty() {
+                    let of = counted[kept % counted.len()];
+                    let markable: Vec<i64> = stored
+                        .iter()
+                        .filter(|transaction| {
+                            transaction.state == "posted"
+                                && transaction.id.0 != of
+                                && marks.iter().all(|mark| mark.1 != transaction.id.0)
+                        })
+                        .map(|transaction| transaction.id.0)
+                        .collect();
+                    if !markable.is_empty() {
+                        let marked = markable[chosen % markable.len()];
+                        let batch = setup.mark(TransactionId(marked), TransactionId(of));
+                        marks.push((batch, marked, of));
+                    }
+                }
+            }
+            Step::UndoMark(chosen) => {
+                if !marks.is_empty() {
+                    let place = chosen % marks.len();
+                    let before = setup.snapshot();
+                    match setup.undo_mark(marks[place].0) {
+                        Ok(_) => {
+                            marks.remove(place);
+                        }
+                        // Refused: the mark stands, nothing changes, and the undo can be sent again later.
+                        Err(StorageError::UndoWouldCountTwice { .. }) => {
+                            prop_assert!(setup.snapshot() == before, "a refusal changed the data");
+                        }
+                        Err(error) => prop_assert!(false, "{error:?}"),
+                    }
+                }
             }
         }
         let pending_reported: Vec<(i64, u8)> = provided
@@ -6965,45 +7220,56 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 );
             }
         }
-        let mut expected = Counts::new();
-        let synced = (0..=current).map(|connection| {
+        let mut reports = std::collections::BTreeMap::new();
+        for (number, connection) in connections.iter().enumerate() {
             let reported: Vec<(i64, u8)> = provided
                 .iter()
-                .filter(|transaction| transaction.2 && transaction.3 && transaction.4 == connection)
+                .filter(|transaction| transaction.2 && transaction.3 && transaction.4 == number)
                 .map(|transaction| transaction.1)
                 .collect();
-            tally(&reported)
-        });
-        let files = imports
+            reports.insert((Some(connection.0), None), tally(&reported));
+        }
+        for import in imports.iter().filter(|import| import.2) {
+            reports.insert((None, Some(import.0.0)), import.1.clone());
+        }
+        let conn = rusqlite::Connection::open(&setup.path).unwrap();
+        let standing: std::collections::BTreeMap<i64, i64> = marks
             .iter()
-            .filter(|import| import.2)
-            .map(|import| import.1.clone());
-        for counts in synced.chain(files) {
-            for (key, count) in counts {
-                let most = expected.entry(key).or_default();
-                *most = (*most).max(count);
-            }
-        }
-        let mut counted = Counts::new();
-        for transaction in transactions(path(&setup))
-            .into_iter()
-            .filter(|transaction| transaction.counted)
-        {
-            let day: u8 = transaction.posted_date[8..].parse().unwrap();
-            *counted.entry((transaction.amount - 100, day)).or_default() += 1;
-        }
+            .map(|&(_, marked, kept)| (marked, kept))
+            .collect();
+        prop_assert_eq!(
+            marked_in(&conn),
+            standing.clone(),
+            "the marks are the owner's marks not undone"
+        );
+        let expected = expected_counts(&conn, reports.clone(), &standing, &Default::default())
+            .map_err(TestCaseError::fail)?;
+        let counted = counted_counts(&conn);
         let keys: std::collections::BTreeSet<_> =
             expected.keys().chain(counted.keys()).copied().collect();
         for key in keys {
             let most = expected.get(&key).copied().unwrap_or_default();
             let held = counted.get(&key).copied().unwrap_or_default();
-            prop_assert_eq!(
-                held,
-                most,
-                "{:?}: {} counted, a live source reports {}",
+            // A purchase a live source reports and the count leaves out stands only while the owner's undo of a mark is accepted and counts it (ADR-0006 decision 9): a refusal there leaves it with no step back.
+            let repaired = held < most && owner_repairs(&setup, &marks, &reports, key)?;
+            // The one exception waits on #184: a marked row's purchase left counted nowhere when the provider's link left the kept transaction for a copy of another amount or day, and only that purchase.
+            let waits_on_184 = held < most && !repaired && {
+                let left_out = left_out_by_184(&setup, &conn, &marks, key)?;
+                !left_out.is_empty()
+                    && expected_counts(&conn, reports.clone(), &standing, &left_out)
+                        .map_err(TestCaseError::fail)?
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_default()
+                        == held
+            };
+            prop_assert!(
+                held == most || repaired || waits_on_184,
+                "{:?}: {} counted, a live source reports {}, after step {}",
                 key,
                 held,
-                most
+                most,
+                done
             );
         }
     }
@@ -7133,4 +7399,122 @@ fn a_file_s_two_purchases_a_second_file_s_copy_of_one_a_mark_and_a_provider_step
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #184, state 1, in two updates: a file's two rows at 101, one marked as a duplicate of the provider's copy at 100, which the provider removes and later sends again at 101 under a new identifier. The copy joins the file's row not marked, and the file's other purchase counts again once the owner undoes the mark.
+#[test]
+fn every_order_lets_the_owner_count_a_marked_row_again_when_the_provider_sends_the_kept_purchase_again_at_the_row_s_amount()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 1), (1, 1)]),
+        Step::Mark(0, 0),
+        Step::Remove(0),
+        Step::Sync(vec![(1, 1, false)]),
+        Step::UndoMark(0),
+    ])
+    .unwrap();
+}
+
+/// #184, state 2: a file's two rows at 101, one marked as a duplicate of the provider's copy at 100, a second file's row at 101, and the provider's correction to 101 while the first file is excluded. Once the file is included again, the file's other purchase counts again when the owner undoes the mark.
+#[test]
+fn every_order_lets_the_owner_count_a_marked_row_again_after_a_correction_while_its_file_was_excluded()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 1), (1, 1)]),
+        Step::Mark(0, 0),
+        Step::Import(vec![(1, 1)]),
+        Step::Exclude(0),
+        Step::Modify(0, (1, 1), None),
+        Step::Include(0),
+        Step::UndoMark(0),
+    ])
+    .unwrap();
+}
+
+/// A file's row marked as a duplicate of a provider copy at another amount, which the provider removes in the update that corrects its copy of the file's other row onto the marked row's amount. The mark leads to no counted copy, and the provider's corrected copy counts the marked row's purchase, so the owner's undo of the mark, which would count it twice, is refused and nothing is left out.
+#[test]
+fn every_order_counts_a_marked_row_through_a_copy_of_its_own_amount_once_the_copy_it_kept_is_removed()
+ {
+    every_order(vec![
+        Step::Import(vec![(0, 2), (0, 1)]),
+        Step::Sync(vec![(1, 1, false), (0, 1, false)]),
+        Step::Mark(0, 2),
+        Step::Modify(1, (0, 2), Some(0)),
+        Step::UndoMark(0),
+    ])
+    .unwrap();
+}
+
+/// Three provider copies of one amount and day; the owner marks the second as a duplicate of the first, the provider removes the first, the owner marks the first as a duplicate of the third, and the provider removes the third. The purchase the provider still reports is counted again once the owner undoes the later mark first, then the earlier one (ADR-0006 decision 9).
+#[test]
+fn every_order_lets_the_owner_undo_a_chain_of_marks_newest_first_when_the_provider_removes_each_copy_kept()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false), (0, 1, false)]),
+        Step::Mark(0, 0),
+        Step::Modify(1, (0, 1), Some(0)),
+        Step::Mark(0, 0),
+        Step::Modify(0, (0, 1), Some(0)),
+        Step::UndoMark(1),
+        Step::UndoMark(0),
+    ])
+    .unwrap();
+}
+
+/// The provider's four purchases at 1.00 and one at 1.01 on one day, over two updates; the owner marks each purchase at 1.00 as a duplicate of the one at 1.01, which the provider then removes. The four purchases the provider still reports are counted again only once the owner undoes all four marks, newest first, so the owner's way back undoes more than three marks (ADR-0006 decision 9).
+#[test]
+fn every_order_lets_the_owner_undo_four_marks_when_the_provider_removes_the_copy_they_kept() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false), (0, 1, false)]),
+        Step::Sync(vec![(0, 1, false), (1, 1, false)]),
+        Step::Mark(0, 4),
+        Step::Mark(0, 3),
+        Step::Mark(0, 2),
+        Step::Mark(0, 1),
+        Step::Remove(4),
+    ])
+    .unwrap();
+}
+
+/// #184, state 3, through the exception of [`left_out_by_184`]: the provider's copy at 1.00, a file's row at 1.01 the owner marks as a duplicate of it, and a second file's row at 1.00 on another day, onto which the provider then corrects its copy. The provider's link leaves its copy for the second file's, so the first file's purchase at 1.01 is counted nowhere and the owner's undo of the mark is refused; every other purchase is counted as its sources report it.
+#[test]
+fn every_order_waits_on_184_for_a_file_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_copy()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Import(vec![(0, 2)]),
+        Step::Mark(0, 0),
+        Step::Modify(0, (0, 2), None),
+    ])
+    .unwrap();
+}
+
+/// The case of #184 with no file row marked, through the exception of [`left_out_by_184`]: the provider's two copies at 1.00, the first marked by the owner as a duplicate of the second, a file's row at 1.01, and the provider's correction of the second copy to 1.01. The provider's link leaves the second copy for the file's, so the provider's first purchase at 1.00 is counted nowhere while the provider still reports it, and the owner's undo of the mark is refused.
+#[test]
+fn every_order_waits_on_184_for_a_provider_copy_marked_onto_its_other_copy_the_provider_corrects_onto_a_file_s_copy()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false)]),
+        Step::Mark(0, 1),
+        Step::Import(vec![(1, 1)]),
+        Step::Modify(1, (1, 1), None),
+    ])
+    .unwrap();
+}
+
+/// The same end reached by a removal, through the exception of [`left_out_by_184`]: the provider's two copies at 1.00, a file's row at 1.00 that joins the first, and a second file's row at 1.01 the owner marks as a duplicate of the provider's second copy. The provider removes its first copy, so its link leaves the second copy for the first (ADR-0006 decision 11), the second file's purchase at 1.01 is counted nowhere, and the owner's undo of the mark is refused.
+#[test]
+fn every_order_waits_on_184_for_a_file_row_marked_onto_a_provider_copy_whose_link_a_removal_moves()
+{
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (0, 1, false)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Mark(1, 1),
+        Step::Remove(0),
+    ])
+    .unwrap();
 }
