@@ -55,7 +55,7 @@ pub(crate) struct Separated {
     pub(crate) batch: Option<BatchId>,
 }
 
-/// Ends the duplicate mark of a transaction in one owner batch, on the owner's word that it and the transaction its mark leads to through bank link moves made after the mark are two purchases, so both are counted (ADR-0006 decision 9). Refused while the count would then count a purchase more often than the live source that reports the most of its copies, as the owner's undo of the mark is. A transaction marked as a duplicate of none changes nothing and writes no batch. The owner undo command undoes the batch, which marks the transaction again. An owner command.
+/// Ends the duplicate mark of a transaction in one owner batch, on the owner's word that it and the transaction its mark leads to through bank link moves made after the mark are two purchases, so both are counted (ADR-0006 decision 9). Refused with `separation_would_count_twice` while the count would then count a purchase more often than the live source that reports the most of its copies. A transaction marked as a duplicate of none changes nothing and writes no batch. The owner undo command undoes the batch, which marks the transaction again. An owner command.
 pub(crate) async fn separate_purchases(
     database: &Database,
     caller: Caller,
