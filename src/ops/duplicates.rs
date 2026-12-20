@@ -1,4 +1,4 @@
-//! The owner's mark of a duplicate the engine did not match (ADR-0006 decision 9, ADR-0025 decision 3).
+//! The owner's mark of a duplicate the engine did not match, and the owner's separation of two purchases a mark joined through bank link moves (ADR-0006 decision 9, ADR-0025 decision 3).
 
 use super::{Caller, OpError, gone, owner_only};
 use crate::storage::{Actor, BatchId, Database, Mode, NewBatch, Operation, TransactionId};
@@ -38,6 +38,43 @@ pub(crate) async fn mark_duplicate(
         .await
         .map_err(gone)??;
     Ok(MarkedDuplicate { marked, batch })
+}
+
+/// The request of `separate_purchases`: the transaction marked as a duplicate, and the transaction its mark leads to through bank link moves, which the owner confirms is a separate purchase.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SeparatePurchasesRequest {
+    pub(crate) transaction: TransactionId,
+    pub(crate) from: TransactionId,
+}
+
+/// The answer of `separate_purchases`: false when the transaction was marked as a duplicate of none, and nothing changed; and the owner batch that ended the mark, which the owner undo command names, or none when nothing changed.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Separated {
+    pub(crate) separated: bool,
+    pub(crate) batch: Option<BatchId>,
+}
+
+/// Ends the duplicate mark of a transaction in one owner batch, on the owner's word that it and the transaction its mark leads to through bank link moves made after the mark are two purchases, so both are counted (ADR-0006 decision 9). Refused with `separation_would_count_twice` while the count would then count a purchase more often than the live source that reports the most of its copies. A transaction marked as a duplicate of none changes nothing and writes no batch. The owner undo command undoes the batch, which marks the transaction again. An owner command.
+pub(crate) async fn separate_purchases(
+    database: &Database,
+    caller: Caller,
+    request: SeparatePurchasesRequest,
+    now: jiff::Timestamp,
+) -> Result<Separated, OpError> {
+    owner_only(&caller)?;
+    let batch = NewBatch {
+        actor: Actor::Owner,
+        operation: Operation::SeparatePurchases,
+        now,
+    };
+    let (batch, separated) = database
+        .write(batch, Mode::Save, move |journal| {
+            journal.separate_purchases(request.transaction, request.from)
+        })
+        .await
+        .map_err(gone)??;
+    Ok(Separated { separated, batch })
 }
 
 #[cfg(test)]

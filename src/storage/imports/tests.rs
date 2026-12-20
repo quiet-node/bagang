@@ -5157,6 +5157,78 @@ fn undoing_a_mark_across_amounts_after_a_correction_onto_the_file_s_other_purcha
     assert_kept_copies_hint(refused);
 }
 
+#[test]
+fn a_separation_of_a_mark_across_amounts_after_a_correction_onto_the_file_s_other_purchase_is_refused_until_the_owner_marks_the_other_copy()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![
+                row(None, 470, "2026-12-01", "BUS"),
+                row(None, 450, "2026-12-01", "BUS"),
+            ],
+        )
+        .unwrap();
+    setup.mark(TransactionId(2), TransactionId(1));
+    correct_p1(&setup, &bank, &[]);
+    let separate = || {
+        setup
+            .database
+            .write(
+                owner(Operation::SeparatePurchases),
+                Mode::Save,
+                move |journal| journal.separate_purchases(TransactionId(2), TransactionId(1)),
+            )
+            .blocking_recv()
+            .unwrap()
+    };
+
+    let before = setup.snapshot();
+    let refused = separate().unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            StorageError::SeparationWouldCountTwice {
+                transaction: TransactionId(2),
+                from: TransactionId(1),
+                transactions,
+                cause: crate::storage::CountedTwice::KeptCopies,
+            } if *transactions == [TransactionId(1), TransactionId(3)]
+        ),
+        "counting T2 again would count T1 and T3 at 450, which each source reports once: {refused:?}"
+    );
+    assert!(setup.snapshot() == before, "the refusal changes nothing");
+    let hint = crate::ops::OpError::from(refused).hint();
+    assert!(hint.contains("the mark stays"), "{hint}");
+    assert!(
+        hint.contains("mark one copy named, never the transaction the mark kept, as a duplicate of another copy named, with bagang duplicate <copy> --of <other>, then separate again"),
+        "{hint}"
+    );
+    assert!(
+        !hint.contains("is among them"),
+        "after a link move the kept transaction may not be counted: {hint}"
+    );
+
+    setup.mark(TransactionId(3), TransactionId(1));
+    let (_, separated) = separate().unwrap();
+    assert!(
+        separated,
+        "the hint's step lets the separation end the mark"
+    );
+    assert_eq!(
+        setup.counted(),
+        (2, 920),
+        "the file's 470 counts once and its 450 once, through T1"
+    );
+}
+
 /// What the hint and the Skill line say of a refused undo of a mark whose copies named are of the purchase the mark kept, the marked transaction not among them: mark one copy named, never the kept transaction, as a duplicate of the kept transaction, undo again, and repeat only while the undo is refused. They never say the mark stays, that nothing is left to do, or to exclude an import.
 fn assert_kept_copies_hint(refused: StorageError) {
     const SKILL_STEP: &str = "marks one copy named, never the kept transaction, as a duplicate of the kept transaction, then undoes again, and repeats only while the undo is refused";
@@ -5553,7 +5625,7 @@ fn a_file_s_row_marked_onto_a_provider_copy_corrected_onto_another_file_s_amount
             &refused,
             StorageError::UndoWouldCountTwice {
                 transactions,
-                cause: crate::storage::CountedTwice::Kept,
+                cause: crate::storage::CountedTwice::Moved,
                 ..
             } if *transactions == [TransactionId(2), TransactionId(3)]
         ),
@@ -5606,7 +5678,7 @@ fn the_undo_of_a_mark_from_another_account_stays_refused_after_the_provider_remo
             &refused,
             StorageError::UndoWouldCountTwice {
                 transactions,
-                cause: crate::storage::CountedTwice::Kept,
+                cause: crate::storage::CountedTwice::Moved,
                 ..
             } if *transactions == [TransactionId(2), TransactionId(3)]
         ),
@@ -5679,7 +5751,7 @@ fn the_undo_of_a_mark_whose_kept_copy_came_back_on_another_file_s_copy_of_the_sa
             &refused,
             StorageError::UndoWouldCountTwice {
                 transactions,
-                cause: crate::storage::CountedTwice::Kept,
+                cause: crate::storage::CountedTwice::Moved,
                 ..
             } if *transactions == [TransactionId(2), TransactionId(3)]
         ),
@@ -6351,12 +6423,11 @@ fn marked_in(conn: &rusqlite::Connection) -> std::collections::BTreeMap<i64, i64
         .unwrap()
 }
 
-/// For each (amount, day), the most transactions any live source reports, with the owner's marks in `marks`, each marked transaction with the transaction its mark keeps, applied to what each source in `reports` reports. A marked row a live source links is the owner saying it is the purchase of the transaction its marks lead to, the one the last mark of the chain keeps (ADR-0006 decision 9). While that transaction is counted, the source reaches it (ADR-0006 decision 13): the source no longer reports a purchase at the row's own amount and day, and reports that purchase instead, at the amount and day of that transaction, once however many of its rows lead there, and not again when it links that transaction itself. While it is not counted, the mark leads to no counted copy, and the source still reports its row's purchase at the row's own amount and day, so a purchase the count leaves out shows, except for a marked row in `left_out`, whose purchase the source is taken to report nowhere, as [`left_out_by_184`] says. Fails when a source the model does not count as live links a marked row, or a source links a marked row at an amount and day it does not report.
+/// For each (amount, day), the most transactions any live source reports, with the owner's marks in `marks`, each marked transaction with the transaction its mark keeps, applied to what each source in `reports` reports. A marked row a live source links is the owner saying it is the purchase of the transaction its marks lead to, the one the last mark of the chain keeps (ADR-0006 decision 9). While that transaction is counted, the source reaches it (ADR-0006 decision 13): the source no longer reports a purchase at the row's own amount and day, and reports that purchase instead, at the amount and day of that transaction, once however many of its rows lead there, and not again when it links that transaction itself. While it is not counted, the mark leads to no counted copy, and the source still reports its row's purchase at the row's own amount and day, so a purchase the count leaves out shows. Fails when a source the model does not count as live links a marked row, or a source links a marked row at an amount and day it does not report.
 fn expected_counts(
     conn: &rusqlite::Connection,
     mut reports: std::collections::BTreeMap<Source, Counts>,
     marks: &std::collections::BTreeMap<i64, i64>,
-    left_out: &std::collections::BTreeSet<i64>,
 ) -> Result<Counts, String> {
     let mut reached = std::collections::BTreeSet::new();
     for (&marked, &kept) in marks {
@@ -6386,8 +6457,6 @@ fn expected_counts(
                 if !kept_sources.contains(&source) && reached.insert((source, last)) {
                     *reported.entry(purchase).or_default() += 1;
                 }
-            } else if left_out.contains(&marked) {
-                *at_row -= 1;
             }
         }
     }
@@ -6401,7 +6470,7 @@ fn expected_counts(
     Ok(expected)
 }
 
-/// Whether the owner's undos of any nonempty set of `marks`, each mark's batch with the transaction it marked and the one it kept, one after another, the newest first, are accepted and leave `key` counted exactly as often as the live source that reports the most of it, by [`expected_counts`] on `reports` with those marks gone. The owner undoes a later mark of a chain first (ADR-0006 decision 9). ADR-0006 decision 9 sets no limit on how many marks that way back undoes, so every set is tried; the property test's 11 steps make at most 8 marks, since a step stores at most 3 transactions and a mark needs one transaction marked and another kept, so at most 255 sets. Each try runs on a copy of the database, so nothing changes. This is the owner's way back from a purchase a live source reports that the count leaves out (ADR-0006 decision 9).
+/// Whether the owner's undos of any nonempty set of `marks`, each mark's batch with the transaction it marked and the one it kept, one after another, the newest first, are accepted and leave `key` counted exactly as often as the live source that reports the most of it, by [`expected_counts`] on `reports` with those marks gone. The owner undoes a later mark of a chain first (ADR-0006 decision 9). Where the undo of a mark is refused because bank link moves alone, made after the mark, lead from the transaction it kept to another counted transaction ([`crate::storage::CountedTwice::Moved`]), the owner's separation of the two purchases the refusal names ends that mark instead, as its hint says (ADR-0006 decision 9). ADR-0006 decision 9 sets no limit on how many marks that way back undoes, so every set is tried; the property test's 11 steps make at most 8 marks, since a step stores at most 3 transactions and a mark needs one transaction marked and another kept, so at most 255 sets. Each try runs on a copy of the database, so nothing changes. This is the owner's way back from a purchase a live source reports that the count leaves out (ADR-0006 decision 9).
 fn owner_repairs(
     setup: &Setup,
     marks: &[(crate::storage::BatchId, i64, i64)],
@@ -6429,6 +6498,55 @@ fn owner_repairs(
                 .unwrap();
             match answer {
                 Ok((_, undone)) => prop_assert!(undone.left.is_empty(), "{:?}", undone.left),
+                Err(StorageError::UndoWouldCountTwice {
+                    transactions,
+                    cause: crate::storage::CountedTwice::Moved,
+                    ..
+                }) => {
+                    prop_assert_eq!(transactions.len(), 2, "{:?}", transactions);
+                    prop_assert_eq!(transactions[0].0, marks[place].1);
+                    let (marked, from) = (transactions[0], transactions[1]);
+                    let separated = database
+                        .write(
+                            owner(Operation::SeparatePurchases),
+                            Mode::Save,
+                            move |journal| journal.separate_purchases(marked, from),
+                        )
+                        .blocking_recv()
+                        .unwrap();
+                    match separated {
+                        Ok((separation, ended)) => {
+                            prop_assert!(ended, "the mark the undo refused is in place");
+                            // The transaction the mark kept is not counted, since link moves are followed only from a transaction that is not counted, so the owner's undo of the separation is refused and changes nothing (ADR-0006 decision 9).
+                            let separation = separation.unwrap();
+                            let read = || {
+                                let conn = rusqlite::Connection::open(&copy).unwrap();
+                                (marked_in(&conn), counted_counts(&conn))
+                            };
+                            let before = read();
+                            let undone = database
+                                .write(owner(Operation::Undo), Mode::Save, move |journal| {
+                                    journal.owner_undo(separation)
+                                })
+                                .blocking_recv()
+                                .unwrap();
+                            prop_assert!(
+                                matches!(
+                                    undone,
+                                    Err(StorageError::UndoKeptNotCounted { batch, transaction, of })
+                                        if batch == separation
+                                            && transaction == marked
+                                            && of.0 == marks[place].2
+                                ),
+                                "{:?}",
+                                undone
+                            );
+                            prop_assert_eq!(read(), before, "the refusal changes nothing");
+                        }
+                        Err(StorageError::SeparationWouldCountTwice { .. }) => continue 'tries,
+                        Err(error) => prop_assert!(false, "{error:?}"),
+                    }
+                }
                 Err(StorageError::UndoWouldCountTwice { .. }) => continue 'tries,
                 Err(error) => prop_assert!(false, "{error:?}"),
             }
@@ -6439,8 +6557,8 @@ fn owner_repairs(
             .map(|place| (marks[place].1, marks[place].2))
             .collect();
         let conn = rusqlite::Connection::open(&copy).unwrap();
-        let expected = expected_counts(&conn, reports.clone(), &others, &Default::default())
-            .map_err(TestCaseError::fail)?;
+        let expected =
+            expected_counts(&conn, reports.clone(), &others).map_err(TestCaseError::fail)?;
         let held = counted_counts(&conn).get(&key).copied().unwrap_or_default();
         if held == expected.get(&key).copied().unwrap_or_default() {
             return Ok(true);
@@ -6449,55 +6567,10 @@ fn owner_repairs(
     Ok(false)
 }
 
-/// The transactions of `marks` that a live source links at `key` and whose purchase is left counted nowhere while #184 waits on the owner's decision: the provider's link left the transaction the mark kept for a counted transaction of another amount or day, by a correction (ADR-0006 decision 6) or by the link move of a removal (decision 11), so the mark leads to no counted copy, and the owner's undo of the mark is refused with [`crate::storage::CountedTwice::Kept`], naming the marked transaction and that counted transaction. A file's row marked onto a provider copy the provider corrects onto a second file's copy, a provider copy marked onto its other copy the provider corrects onto a file's copy, and a file's row marked onto a provider copy whose link moves to the provider's other copy when the provider removes that one, end so. Whether that undo is accepted is the owner's call in #184 (ADR-0006, open items), so the count of these rows' purchases is not checked until #184 decides it; every other purchase still is. Each undo is tried as a preview, so nothing changes.
-fn left_out_by_184(
-    setup: &Setup,
-    conn: &rusqlite::Connection,
-    marks: &[(crate::storage::BatchId, i64, i64)],
-    key: (i64, u8),
-) -> Result<std::collections::BTreeSet<i64>, TestCaseError> {
-    let mut left_out = std::collections::BTreeSet::new();
-    for &(batch, marked, _) in marks {
-        let (row, sources) = facts_and_live_sources(conn, marked);
-        if row != key || sources.is_empty() {
-            continue;
-        }
-        let answer = setup
-            .database
-            .write(owner(Operation::Undo), Mode::Preview, move |journal| {
-                journal.owner_undo(batch)
-            })
-            .blocking_recv()
-            .unwrap();
-        let Err(StorageError::UndoWouldCountTwice {
-            transactions,
-            cause: crate::storage::CountedTwice::Kept,
-            ..
-        }) = answer
-        else {
-            continue;
-        };
-        prop_assert_eq!(transactions.len(), 2, "{:?}", transactions);
-        prop_assert_eq!(transactions[0].0, marked);
-        let landed = transactions[1].0;
-        let landed_counted: bool = conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
-                [landed],
-                |row| row.get(0),
-            )
-            .unwrap();
-        if landed_counted && facts_and_live_sources(conn, landed).0 != key {
-            left_out.insert(marked);
-        }
-    }
-    Ok(left_out)
-}
-
 proptest! {
     #![proptest_config(crate::proptest_cases::config(256))]
 
-    /// Syncs, removals by the provider, transactions the provider sends again or under a new identifier, imports, exclusions, classifications, corrections, their undo, a rule, and the owner's duplicate marks and their undo, in every order (ADR-0026 decision 1), as [`every_order`] checks them. It does not yet check the count of a marked row's purchase that the provider's link leaving the kept transaction for a copy of another amount or day, by a correction or a removal, leaves counted nowhere while the undo of the mark is refused, as [`left_out_by_184`] names them: they wait on the owner's decision in #184.
+    /// Syncs, removals by the provider, transactions the provider sends again or under a new identifier, imports, exclusions, classifications, corrections, their undo, a rule, and the owner's duplicate marks and their undo, in every order (ADR-0026 decision 1), as [`every_order`] checks them.
     #[test]
     fn syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once(
         steps in prop::collection::vec(step(), 1..12),
@@ -6800,7 +6873,7 @@ fn sent_by(provided: &[Provided], connection: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, with the owner's marks applied as [`expected_counts`] says, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 9, 11 and 13); fewer are counted only while the owner's undo of marks counts the purchase left out, as [`owner_repairs`] checks, or, until #184 decides it, when the purchase left out is a marked row's that [`left_out_by_184`] names, with every other purchase of that amount and date still counted as its sources report it; and an undo the engine refuses changes nothing (ADR-0006 decisions 9 and 13); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
+/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, with the owner's marks applied as [`expected_counts`] says, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 9, 11 and 13); fewer are counted only while the owner's undo of marks, or the owner's separation of two purchases that a refused undo names, counts the purchase left out, as [`owner_repairs`] checks; and an undo the engine refuses changes nothing (ADR-0006 decisions 9 and 13); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
 fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let setup = setup();
     let mut bank = setup.bank();
@@ -7242,29 +7315,18 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             standing.clone(),
             "the marks are the owner's marks not undone"
         );
-        let expected = expected_counts(&conn, reports.clone(), &standing, &Default::default())
-            .map_err(TestCaseError::fail)?;
+        let expected =
+            expected_counts(&conn, reports.clone(), &standing).map_err(TestCaseError::fail)?;
         let counted = counted_counts(&conn);
         let keys: std::collections::BTreeSet<_> =
             expected.keys().chain(counted.keys()).copied().collect();
         for key in keys {
             let most = expected.get(&key).copied().unwrap_or_default();
             let held = counted.get(&key).copied().unwrap_or_default();
-            // A purchase a live source reports and the count leaves out stands only while the owner's undo of a mark is accepted and counts it (ADR-0006 decision 9): a refusal there leaves it with no step back.
+            // A purchase a live source reports and the count leaves out stands only while the owner's undo of a mark, or the separation its refusal names, is accepted and counts it (ADR-0006 decision 9): a refusal there leaves it with no step back.
             let repaired = held < most && owner_repairs(&setup, &marks, &reports, key)?;
-            // The one exception waits on #184: a marked row's purchase left counted nowhere when the provider's link left the kept transaction for a copy of another amount or day, and only that purchase.
-            let waits_on_184 = held < most && !repaired && {
-                let left_out = left_out_by_184(&setup, &conn, &marks, key)?;
-                !left_out.is_empty()
-                    && expected_counts(&conn, reports.clone(), &standing, &left_out)
-                        .map_err(TestCaseError::fail)?
-                        .get(&key)
-                        .copied()
-                        .unwrap_or_default()
-                        == held
-            };
             prop_assert!(
-                held == most || repaired || waits_on_184,
+                held == most || repaired,
                 "{:?}: {} counted, a live source reports {}, after step {}",
                 key,
                 held,
@@ -7478,9 +7540,9 @@ fn every_order_lets_the_owner_undo_four_marks_when_the_provider_removes_the_copy
     .unwrap();
 }
 
-/// #184, state 3, through the exception of [`left_out_by_184`]: the provider's copy at 1.00, a file's row at 1.01 the owner marks as a duplicate of it, and a second file's row at 1.00 on another day, onto which the provider then corrects its copy. The provider's link leaves its copy for the second file's, so the first file's purchase at 1.01 is counted nowhere and the owner's undo of the mark is refused; every other purchase is counted as its sources report it.
+/// #184, state 3: the provider's copy at 1.00, a file's row at 1.01 the owner marks as a duplicate of it, and a second file's row at 1.00 on another day, onto which the provider then corrects its copy. The provider's link leaves its copy for the second file's, so the first file's purchase at 1.01 is counted nowhere and the owner's undo of the mark is refused; the owner's separation of the two purchases the refusal names counts it again, as [`owner_repairs`] checks (ADR-0006 decision 9).
 #[test]
-fn every_order_waits_on_184_for_a_file_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_copy()
+fn every_order_separates_a_file_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_copy()
  {
     every_order(vec![
         Step::Sync(vec![(0, 1, false)]),
@@ -7492,9 +7554,9 @@ fn every_order_waits_on_184_for_a_file_row_marked_onto_a_provider_copy_the_provi
     .unwrap();
 }
 
-/// The case of #184 with no file row marked, through the exception of [`left_out_by_184`]: the provider's two copies at 1.00, the first marked by the owner as a duplicate of the second, a file's row at 1.01, and the provider's correction of the second copy to 1.01. The provider's link leaves the second copy for the file's, so the provider's first purchase at 1.00 is counted nowhere while the provider still reports it, and the owner's undo of the mark is refused.
+/// The case of #184 with no file row marked: the provider's two copies at 1.00, the first marked by the owner as a duplicate of the second, a file's row at 1.01, and the provider's correction of the second copy to 1.01. The provider's link leaves the second copy for the file's, so the provider's first purchase at 1.00 is counted nowhere while the provider still reports it; the owner's undo of the mark is accepted, since one live source, the provider, links both purchases (ADR-0006 decisions 6 and 9), and counts it again, as [`owner_repairs`] checks.
 #[test]
-fn every_order_waits_on_184_for_a_provider_copy_marked_onto_its_other_copy_the_provider_corrects_onto_a_file_s_copy()
+fn every_order_undoes_a_provider_copy_marked_onto_its_other_copy_the_provider_corrects_onto_a_file_s_copy()
  {
     every_order(vec![
         Step::Sync(vec![(0, 1, false), (0, 1, false)]),
@@ -7505,10 +7567,9 @@ fn every_order_waits_on_184_for_a_provider_copy_marked_onto_its_other_copy_the_p
     .unwrap();
 }
 
-/// The same end reached by a removal, through the exception of [`left_out_by_184`]: the provider's two copies at 1.00, a file's row at 1.00 that joins the first, and a second file's row at 1.01 the owner marks as a duplicate of the provider's second copy. The provider removes its first copy, so its link leaves the second copy for the first (ADR-0006 decision 11), the second file's purchase at 1.01 is counted nowhere, and the owner's undo of the mark is refused.
+/// The same end reached by a removal: the provider's two copies at 1.00, a file's row at 1.00 that joins the first, and a second file's row at 1.01 the owner marks as a duplicate of the provider's second copy. The provider removes its first copy, so its link leaves the second copy for the first (ADR-0006 decision 11), the second file's purchase at 1.01 is counted nowhere, and the owner's undo of the mark is refused; the owner's separation of the two purchases the refusal names counts it again, as [`owner_repairs`] checks (ADR-0006 decision 9).
 #[test]
-fn every_order_waits_on_184_for_a_file_row_marked_onto_a_provider_copy_whose_link_a_removal_moves()
-{
+fn every_order_separates_a_file_row_marked_onto_a_provider_copy_whose_link_a_removal_moves() {
     every_order(vec![
         Step::Sync(vec![(0, 1, false), (0, 1, false)]),
         Step::Import(vec![(0, 1)]),

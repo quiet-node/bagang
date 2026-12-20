@@ -12,7 +12,8 @@ use super::{
 use super::{CorrectRequest, Correction, correct};
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
 use super::{
-    MarkDuplicateRequest, OwnerUndoRequest, UndoRequest, mark_duplicate, owner_undo, undo,
+    MarkDuplicateRequest, OwnerUndoRequest, SeparatePurchasesRequest, UndoRequest, mark_duplicate,
+    owner_undo, separate_purchases, undo,
 };
 use super::{OverviewRequest, overview};
 use crate::import::csv::{CsvError, Problem, Unreadable};
@@ -166,6 +167,11 @@ fn every_error() -> Vec<OpError> {
             transactions: vec![TransactionId(1), TransactionId(2)],
             cause: crate::storage::CountedTwice::Kept,
         },
+        OpError::UndoWouldCountTwice {
+            batch: BatchId(2),
+            transactions: vec![TransactionId(1), TransactionId(2)],
+            cause: crate::storage::CountedTwice::Moved,
+        },
         OpError::DuplicateOfItself {
             transaction: TransactionId(5),
         },
@@ -176,6 +182,27 @@ fn every_error() -> Vec<OpError> {
             transaction: TransactionId(5),
         },
         OpError::AlreadyMarked {
+            transaction: TransactionId(5),
+            of: TransactionId(4),
+        },
+        OpError::NotSeparable {
+            transaction: TransactionId(5),
+            from: TransactionId(4),
+        },
+        OpError::SeparationWouldCountTwice {
+            transaction: TransactionId(5),
+            from: TransactionId(4),
+            transactions: vec![TransactionId(5), TransactionId(6)],
+            cause: crate::storage::CountedTwice::Reported,
+        },
+        OpError::SeparationWouldCountTwice {
+            transaction: TransactionId(5),
+            from: TransactionId(4),
+            transactions: vec![TransactionId(4), TransactionId(6)],
+            cause: crate::storage::CountedTwice::KeptCopies,
+        },
+        OpError::UndoKeptNotCounted {
+            batch: BatchId(3),
             transaction: TransactionId(5),
             of: TransactionId(4),
         },
@@ -270,7 +297,10 @@ fn every_error() -> Vec<OpError> {
             OpError::DuplicateOfItself { .. }
             | OpError::KeptNotCounted { .. }
             | OpError::TransactionPending { .. }
-            | OpError::AlreadyMarked { .. } => {}
+            | OpError::AlreadyMarked { .. }
+            | OpError::NotSeparable { .. }
+            | OpError::SeparationWouldCountTwice { .. }
+            | OpError::UndoKeptNotCounted { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
             | OpError::CategoryKindUnchanged { .. }
@@ -285,7 +315,7 @@ fn every_error() -> Vec<OpError> {
 
 #[test]
 fn codes_are_stable() {
-    // One entry per code: `every_error` lists `UndoWouldCountTwice` once per cause.
+    // One entry per code: `every_error` lists `UndoWouldCountTwice` and `SeparationWouldCountTwice` once per cause.
     let mut codes: Vec<&str> = every_error()
         .iter()
         .filter(|error| {
@@ -294,7 +324,11 @@ fn codes_are_stable() {
                 OpError::UndoWouldCountTwice {
                     cause: crate::storage::CountedTwice::Reported
                         | crate::storage::CountedTwice::KeptCopies
-                        | crate::storage::CountedTwice::Kept,
+                        | crate::storage::CountedTwice::Kept
+                        | crate::storage::CountedTwice::Moved,
+                    ..
+                } | OpError::SeparationWouldCountTwice {
+                    cause: crate::storage::CountedTwice::KeptCopies,
                     ..
                 }
             )
@@ -349,6 +383,7 @@ fn codes_are_stable() {
             "key_unknown",
             "merchant_category_conflict",
             "not_allowed",
+            "not_separable",
             "old_name_taken",
             "origin_refused",
             "plaid_environment_mismatch",
@@ -361,6 +396,7 @@ fn codes_are_stable() {
             "rule_not_found",
             "rule_text_does_not_match",
             "rule_text_too_short",
+            "separation_would_count_twice",
             "sign_in_answers_invalid",
             "sign_in_not_found",
             "sign_in_not_waiting",
@@ -371,6 +407,7 @@ fn codes_are_stable() {
             "transaction_not_in_queue",
             "transaction_pending",
             "transfer_needs_full_key",
+            "undo_kept_not_counted",
             "undo_would_count_twice",
             "unknown_operation",
             "unreadable_rows",
@@ -461,6 +498,32 @@ fn a_storage_error_maps_to_its_code() {
             of: TransactionId(4),
         }),
         "already_marked"
+    );
+    assert_eq!(
+        code(StorageError::NotSeparable {
+            transaction: TransactionId(5),
+            from: TransactionId(4),
+        }),
+        "not_separable"
+    );
+    assert_eq!(
+        code(StorageError::UndoKeptNotCounted {
+            batch: BatchId(3),
+            transaction: TransactionId(5),
+            of: TransactionId(4),
+        }),
+        "undo_kept_not_counted"
+    );
+    let separation = OpError::from(StorageError::SeparationWouldCountTwice {
+        transaction: TransactionId(1),
+        from: TransactionId(3),
+        transactions: vec![TransactionId(1), TransactionId(4)],
+        cause: crate::storage::CountedTwice::Reported,
+    });
+    assert_eq!(separation.code(), "separation_would_count_twice");
+    assert_eq!(
+        separation.to_string(),
+        "separating transaction 1 from transaction 3 would count one purchase more often than a live source reports it, on transactions 1, 4"
     );
     let refused = OpError::from(StorageError::UndoWouldCountTwice {
         batch: BatchId(7),
@@ -879,6 +942,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("correct", [false, false, true, false]),
     ("owner_undo", [false, false, false, true]),
     ("mark_duplicate", [false, false, false, true]),
+    ("separate_purchases", [false, false, false, true]),
 ];
 
 /// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
@@ -1115,6 +1179,24 @@ async fn run(
                 of: kept,
             };
             mark_duplicate(database, caller, request, now)
+                .await
+                .map(drop)
+        }
+        "separate_purchases" => {
+            let kept = queued(database).await;
+            let copy = queued(database).await;
+            let request = MarkDuplicateRequest {
+                transaction: copy,
+                of: kept,
+            };
+            mark_duplicate(database, Caller::Owner, request, now)
+                .await
+                .unwrap();
+            let request = SeparatePurchasesRequest {
+                transaction: copy,
+                from: kept,
+            };
+            separate_purchases(database, caller, request, now)
                 .await
                 .map(drop)
         }

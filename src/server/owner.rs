@@ -45,6 +45,7 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/import_csv", post(import_csv))
         .route("/owner/exclude_import", post(exclude_import))
         .route("/owner/mark_duplicate", post(mark_duplicate))
+        .route("/owner/separate_purchases", post(separate_purchases))
         .route(
             "/owner/list_category_requests",
             post(list_category_requests),
@@ -335,6 +336,16 @@ async fn mark_duplicate(State(database): State<Arc<Database>>, body: Bytes) -> R
     let result = match request(&body) {
         Ok(request) => {
             ops::mark_duplicate(&database, Caller::Owner, request, jiff::Timestamp::now()).await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn separate_purchases(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::separate_purchases(&database, Caller::Owner, request, jiff::Timestamp::now()).await
         }
         Err(error) => Err(error),
     };

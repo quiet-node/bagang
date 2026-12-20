@@ -90,8 +90,10 @@ pub(crate) enum CountedTwice {
     Reported,
     /// The undo of a duplicate mark would leave the transactions named, the counted copies of the purchase the kept transaction holds, the kept transaction among them and the marked transaction not, more of them than the live source that reports the most of them, because the marked transaction's source no longer reaches that purchase through the mark (ADR-0006 decision 9).
     KeptCopies,
-    /// The undo of a duplicate mark would count the first transaction named beside the second, which the kept transaction's later marks and moved links lead to (ADR-0006 decision 9).
+    /// The undo of a duplicate mark would count the first transaction named beside the second, which the kept transaction's later marks, and moved links, lead to (ADR-0006 decision 9).
     Kept,
+    /// The undo of a duplicate mark would count the first transaction named beside the second, which bank link moves made after the mark, and no later mark, lead to (ADR-0006 decision 9). Whether the two are one purchase is the owner's call, which the owner's separation of the two answers.
+    Moved,
 }
 
 /// Why a storage call failed.
@@ -218,6 +220,29 @@ pub(crate) enum StorageError {
     /// The transaction is marked as a duplicate of `of` already.
     #[error("the transaction is marked as a duplicate already")]
     AlreadyMarked {
+        transaction: TransactionId,
+        of: TransactionId,
+    },
+    /// The owner's separation of `transaction` from `from` is refused: the duplicate mark of `transaction` does not lead to `from` through bank link moves alone (ADR-0006 decision 9).
+    #[error(
+        "the duplicate mark does not lead to the transaction named through bank link moves alone"
+    )]
+    NotSeparable {
+        transaction: TransactionId,
+        from: TransactionId,
+    },
+    /// The owner's separation of `transaction` from `from` would count a purchase on `transactions` more often than the live source that reports the most of its copies, for the reason `cause` gives (ADR-0006 decision 9).
+    #[error("separating the purchases would count a purchase more often than a source reports it")]
+    SeparationWouldCountTwice {
+        transaction: TransactionId,
+        from: TransactionId,
+        transactions: Vec<TransactionId>,
+        cause: CountedTwice,
+    },
+    /// The owner's undo of `batch`, a separation, would mark `transaction` again as a duplicate of `of`, which is not counted (ADR-0006 decision 9).
+    #[error("undoing the separation would keep a transaction that is not counted")]
+    UndoKeptNotCounted {
+        batch: BatchId,
         transaction: TransactionId,
         of: TransactionId,
     },

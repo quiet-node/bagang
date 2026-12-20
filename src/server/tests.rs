@@ -4,7 +4,7 @@ use super::{
 };
 use crate::ops::OpError;
 use crate::settings::Settings;
-use crate::storage::{CategoryId, DATABASE_FILE, RuleId, TransactionId};
+use crate::storage::{BatchId, CategoryId, DATABASE_FILE, RuleId, TransactionId};
 use axum::http::StatusCode;
 use std::path::Path;
 
@@ -287,6 +287,30 @@ async fn each_code_has_its_status() {
         ),
         (
             OpError::AlreadyMarked {
+                transaction: TransactionId(5),
+                of: TransactionId(4),
+            },
+            StatusCode::CONFLICT,
+        ),
+        (
+            OpError::NotSeparable {
+                transaction: TransactionId(5),
+                from: TransactionId(4),
+            },
+            StatusCode::CONFLICT,
+        ),
+        (
+            OpError::SeparationWouldCountTwice {
+                transaction: TransactionId(5),
+                from: TransactionId(4),
+                transactions: vec![TransactionId(5), TransactionId(6)],
+                cause: crate::storage::CountedTwice::Reported,
+            },
+            StatusCode::CONFLICT,
+        ),
+        (
+            OpError::UndoKeptNotCounted {
+                batch: BatchId(3),
                 transaction: TransactionId(5),
                 of: TransactionId(4),
             },
