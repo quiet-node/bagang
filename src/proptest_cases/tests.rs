@@ -52,16 +52,19 @@ fn the_config_reads_the_process_environment() {
     assert_eq!(cases_run(config(7)), expected);
 }
 
-/// Runs only this module's test `name` in a child process whose `PROPTEST_CASES` is `value`.
-fn run_in_a_child(name: &str, value: &OsStr) -> Output {
+/// A child process of the test binary that runs only this module's test `name`.
+fn a_child(name: &str) -> Command {
     let module = module_path!()
         .split_once("::")
         .map_or(module_path!(), |(_, rest)| rest);
-    Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &format!("{module}::{name}")])
-        .env("PROPTEST_CASES", value)
-        .output()
-        .unwrap()
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", &format!("{module}::{name}")]);
+    child
+}
+
+/// Runs only this module's test `name` in a child process whose `PROPTEST_CASES` is `value`.
+fn run_in_a_child(name: &str, value: &OsStr) -> Output {
+    a_child(name).env("PROPTEST_CASES", value).output().unwrap()
 }
 
 #[test]
@@ -86,6 +89,20 @@ fn a_value_that_is_not_unicode_stops_the_run() {
     assert!(
         !child.status.success()
             && stdout.contains("PROPTEST_CASES must be a positive whole number"),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_unicode_check_holds_when_test_output_is_not_captured() {
+    let child = a_child("a_value_that_is_not_unicode_stops_the_run")
+        .env("RUST_TEST_NOCAPTURE", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
         "{stdout}"
     );
 }
@@ -119,4 +136,17 @@ fn every_property_test_takes_its_case_count_from_the_config() {
         &mut found,
     );
     assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn a_qualified_proptest_block_without_the_config_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tests.rs"),
+        "proptest::proptest! {\n    #![proptest_config(Config::with_cases(5))]\n}\n",
+    )
+    .unwrap();
+    let mut found = Vec::new();
+    blocks_without_the_config(dir.path(), &mut found);
+    assert_eq!(found.len(), 1, "{found:#?}");
 }
