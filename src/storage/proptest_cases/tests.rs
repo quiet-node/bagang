@@ -1,6 +1,9 @@
 use super::{cases, config};
 use proptest::test_runner::{Config, TestRunner};
 use std::cell::Cell;
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::{Command, Output};
 
 /// How many cases a property test with `config` runs.
 fn cases_run(config: Config) -> u32 {
@@ -43,4 +46,74 @@ fn the_config_reads_the_process_environment() {
         .ok()
         .map_or(7, |value| value.parse().unwrap());
     assert_eq!(config(7).cases, expected);
+    assert_eq!(cases_run(config(7)), expected);
+}
+
+/// Runs only this module's test `name` in a child process whose `PROPTEST_CASES` is `value`.
+fn run_in_a_child(name: &str, value: &OsStr) -> Output {
+    let module = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, rest)| rest);
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::{name}")])
+        .env("PROPTEST_CASES", value)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_child_given_three_cases_runs_three() {
+    let child = run_in_a_child("the_config_reads_the_process_environment", OsStr::new("3"));
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_value_that_is_not_unicode_stops_the_run() {
+    use std::os::unix::ffi::OsStrExt;
+    let child = run_in_a_child(
+        "the_config_reads_the_process_environment",
+        OsStr::from_bytes(b"\xff"),
+    );
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        !child.status.success()
+            && stdout.contains("PROPTEST_CASES must be a positive whole number"),
+        "{stdout}"
+    );
+}
+
+/// The `proptest!` blocks under `dir` whose first line does not take the configuration from `config`.
+fn blocks_without_the_config(dir: &Path, found: &mut Vec<String>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            blocks_without_the_config(&path, found);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for (at, line) in lines.iter().enumerate() {
+                let first = lines.get(at + 1).map_or("", |next| next.trim());
+                if line.trim_end() == "proptest! {"
+                    && !first.starts_with("#![proptest_config(crate::proptest_cases::config(")
+                {
+                    found.push(format!("{}:{}", path.display(), at + 1));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_property_test_takes_its_case_count_from_the_config() {
+    let mut found = Vec::new();
+    blocks_without_the_config(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut found,
+    );
+    assert!(found.is_empty(), "{found:#?}");
 }
