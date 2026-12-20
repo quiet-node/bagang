@@ -316,3 +316,28 @@ proptest! {
         prop_assert_eq!(matching_form(&noisy), matching_form(&plain));
     }
 }
+
+proptest! {
+    /// The matching form built once for a transaction matches exactly the rules that folding the text again for each rule matches.
+    #[test]
+    fn the_matching_form_built_once_matches_as_folding_for_each_rule(
+        text in mixed_text(),
+        start in 0..400usize,
+        len in 0..40usize,
+        other in mixed_text(),
+    ) {
+        let chars: Vec<char> = text.chars().collect();
+        let start = start.min(chars.len());
+        let end = start.saturating_add(len).min(chars.len());
+        let inside: String = chars[start..end].iter().collect();
+        let matching = BankText::new(text.clone()).matching();
+        for merchant in [inside, other] {
+            let Ok(rule) = RuleText::new(&merchant) else {
+                continue;
+            };
+            let folded_again = matching_form(&text).contains(rule.folded());
+            prop_assert_eq!(matching.matches(&rule), folded_again);
+            prop_assert_eq!(BankText::new(text.clone()).matches(&rule), folded_again);
+        }
+    }
+}

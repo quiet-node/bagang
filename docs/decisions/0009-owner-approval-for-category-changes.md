@@ -10,6 +10,7 @@
 - **Amended:** 2026-12-11, on 2025-11-25 the engine cancels its question with `notifications/cancelled` whenever it stops waiting before the client answered (issue #18)
 - **Amended:** 2026-12-11, a change of kind, its approval, and the owner's undo of an approved change of kind are refused with `category_holds_merge` while another category is merged into the category, and the owner's undo of a change of kind of a category merged away since is accepted (issue #159)
 - **Amended:** 2026-12-12, the owner's undo of a change of kind of a category merged away since waits, like any change of kind, until no category is merged into it, and undoing the merges gives each transaction back the category it held before them (issue #159)
+- **Amended:** 2026-12-14, documented elicitation support in further clients recorded, and the Claude desktop app open item answered (issue [#39](https://github.com/quiet-node/bagang/issues/39))
 
 ## Context
 
@@ -18,6 +19,22 @@ Agents sort transactions into categories. An agent that also creates categories 
 The engine cannot tell the owner from an agent on a request that carries a key ([ADR-0005](0005-agent-keys.md)). The approval must therefore reach the owner by a path the model does not answer, and it must not depend on a feature of one agent vendor, because the engine serves agents from any vendor. The owner prefers to approve in the conversation where the work is happening, not in a separate tool.
 
 The Model Context Protocol, the engine's second interface, defines elicitation: a server can request information from the user through the client, and the user accepts, declines, or cancels. The following was checked on 2026-12-01. The protocol revision dated 2026-07-28 defines it. Claude Code, VS Code with GitHub Copilot (since release 1.102), Cursor (since release 1.5), and OpenAI Codex document support for it. The Gemini CLI documentation does not mention it. The Harness MCP Server uses elicitation to confirm every write operation. A study of approval in MCP servers and hosts (arXiv 2611.02527, November 2026) found that most servers that use elicitation proceed, or fall back to a flag the model can set, when the host cannot relay the question, and that 32 of 41 hosts and agent toolkits have no approval step by default.
+
+Further clients were checked on 2026-12-14, each at the client's own documentation, and the record is documented support only: no client in it has been seen to show the dialog, and the list under "Clients seen to show the dialog" stays empty.
+
+| Client | Documents elicitation | Version | Source |
+|---|---|---|---|
+| Claude desktop app | Yes, in chat conversations when the call declares `elicitation`, and in local sessions of the Code tab; not in Cowork where separate from chat | Not stated; the page applies to protocol revision 2026-07-28 and says not to rely on forms or links on 2025-11-25 and earlier | [Claude connectors, elicitation](https://claude.com/docs/connectors/building/elicitation); [changelog, 2026-11-24](https://claude.com/changelog/mcp-elicitation) |
+| goose | Yes, form requests, inline in the desktop app and as a terminal prompt in the CLI | Not stated | [goose, MCP elicitation](https://goose-docs.ai/docs/guides/mcp-elicitation) |
+| opencode | Yes, shown as a form, or as a link for URL requests | Not stated; the latest changelog page names no release for it | [opencode, MCP servers](https://opencode.ai/docs/mcp-servers/) |
+| Zed | No: the page lists only tools and prompts, and names elicitation as feature coverage it welcomes contributions for | Not stated | [Zed, MCP](https://zed.dev/docs/ai/mcp) |
+| Gemini CLI | Not documented | Not stated | [Gemini CLI, MCP servers](https://geminicli.com/docs/tools/mcp-server/) |
+| Windsurf | Not documented | Not stated | [Windsurf, Cascade MCP](https://docs.devin.ai/desktop/cascade/mcp) |
+| JetBrains AI Assistant | Not documented | Not stated | [JetBrains, MCP](https://www.jetbrains.com/help/ai-assistant/mcp.html) |
+| Cline | Not documented | Not stated | [Cline, MCP](https://docs.cline.bot/mcp/mcp-overview) |
+| Continue | Not documented | Not stated | [Continue, MCP](https://docs.continue.dev/customize/deep-dives/mcp) |
+
+"Not documented" means the page named was read and does not mention elicitation; it is not a statement that the client lacks it. The JetBrains page was read in full. The Cline documentation index lists no elicitation page.
 
 ## Decision
 
@@ -65,4 +82,4 @@ A client is listed here only after it has been seen to show the question in its 
 
 ## Open items
 
-- Elicitation support in Claude Desktop, for which no official statement was found on 2026-12-01.
+None. Elicitation support in the Claude desktop app, which no official statement covered on 2026-12-01, is documented since: see the table in Context.

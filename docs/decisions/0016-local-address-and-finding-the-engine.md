@@ -6,6 +6,8 @@
 - **Amended:** 2026-12-06, status needs no key, data folder override, port and sandbox consequences corrected ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the version header, the route paths, and one request and response type per operation named, a port of 0 for tests (build-readiness audit)
 - **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository ([ADR-0022](0022-release-pipeline.md) decision 1, #11) (Alternatives, Consequences)
+- **Amended:** 2026-12-13, the port can be taken before the owner logs in (security audit) (Consequences)
+- **Amended:** 2026-12-13, sandbox reach tested on macOS with Claude Code and OpenAI Codex; two open items answered in part, one narrowed ([product requirements](../prd/product-requirements.md) section 5, "Sandbox reach", #39) (Open items)
 
 ## Context
 
@@ -80,7 +82,7 @@ The following was checked on 2026-12-05, for the names of the key variable and t
 
 - An agent whose commands run in a sandbox may be unable to reach the server until its settings allow the local address. The documentation gives the setting where one exists, and each supported agent is tested from start to finish.
 - An agent that runs inside a container or a virtual machine cannot reach the server in version 1. Reaching it belongs to the remote interface.
-- The connection is plain HTTP on the loopback address, so nothing proves which program answers on port 12507. If the server is stopped, another program on the machine could take the port and receive a key sent to it. That program may belong to another user of the same machine, who does not have the owner's power, so this goes beyond the limit recorded in ADR-0010. The server refuses to start while the port is taken.
+- The connection is plain HTTP on the loopback address, so nothing proves which program answers on port 12507. If the server is stopped, another program on the machine could take the port and receive a key sent to it. That program may belong to another user of the same machine, who does not have the owner's power, so this goes beyond the limit recorded in ADR-0010. The server refuses to start while the port is taken, and the service starts only when the owner logs in, so another login account on the same machine can bind the port before that and hold it: the server then stops with `PortTaken` and the service manager keeps restarting it, so the hold lasts as long as that account wants. This needs a second login account on the machine, so the owner's machine should have no other login account that is not trusted.
 - A key in an environment variable can be read by other programs running under the owner's account. That is the same limit.
 - After each upgrade every command fails until the owner restarts the server. The error states the command.
 - The owner holds a key of their own for everyday commands.
@@ -89,7 +91,7 @@ The following was checked on 2026-12-05, for the names of the key variable and t
 
 ## Open items
 
-- For each supported agent: whether its sandbox lets a command reach the server, the setting that allows it, and whether its MCP connection is affected. To be tested with Claude Code, OpenAI Codex, and one chat application, before the documentation for any agent is written.
-- On Linux, Claude Code's `excludedCommands` setting is the only route for a sandboxed command to reach the server, and it removes the sandbox limits from that command.
-- Which address a sandboxed client must use where a sandbox treats `localhost` and `127.0.0.1` differently.
+- For each supported agent: whether its sandbox lets a command reach the server, the setting that allows it, and whether its MCP connection is affected. Tested on macOS on 2026-12-13 with Claude Code 2.1.341 (needs `sandbox.network.allowLocalBinding` true) and OpenAI Codex CLI 0.174.0 (needs `sandbox_workspace_write.network_access` true under `--sandbox workspace-write`); the MCP connection was tested on 2026-12-08. Still to be tested: one chat application, and Linux. Both must be done before the documentation for any agent is written.
+- On Linux, Claude Code's `excludedCommands` setting is the only route for a sandboxed command to reach the server, and it removes the sandbox limits from that command. This is Claude Code's documentation as of 2026-12-13; no test on Linux has been run.
+- Which address a sandboxed client must use where a sandbox treats `localhost` and `127.0.0.1` differently. On macOS, neither Claude Code's nor Codex's sandbox treated them differently on 2026-12-13, and the engine answers `localhost` with `host_refused`, so the answer there is 127.0.0.1. Linux and the chat application are untested.
 - The owner's own key has no safe home beyond an environment variable, which other programs under the owner's account can read.
