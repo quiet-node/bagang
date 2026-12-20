@@ -1638,6 +1638,10 @@ fn a_separation_that_would_count_a_purchase_beyond_what_a_source_reports_is_refu
     let hint = refused.hint();
     assert!(hint.contains("the mark stays"), "{hint}");
     assert!(
+        !hint.contains("the mark is right"),
+        "the engine cannot tell the mark is right: {hint}"
+    );
+    assert!(
         !hint.contains("undo"),
         "the separation names no undo: {hint}"
     );

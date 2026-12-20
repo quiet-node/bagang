@@ -5208,8 +5208,12 @@ fn a_separation_of_a_mark_across_amounts_after_a_correction_onto_the_file_s_othe
     let hint = crate::ops::OpError::from(refused).hint();
     assert!(hint.contains("the mark stays"), "{hint}");
     assert!(
-        hint.contains("never the transaction the mark kept, as a duplicate of the transaction the mark kept with bagang duplicate <copy> --of <kept>, then separate again"),
+        hint.contains("mark one copy named, never the transaction the mark kept, as a duplicate of another copy named, with bagang duplicate <copy> --of <other>, then separate again"),
         "{hint}"
+    );
+    assert!(
+        !hint.contains("is among them"),
+        "after a link move the kept transaction may not be counted: {hint}"
     );
 
     setup.mark(TransactionId(3), TransactionId(1));
