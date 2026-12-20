@@ -101,7 +101,7 @@ run_case plain "$work/plain.log" 101
 expect "a plain test failure is not marked" "$(has_marker)" unmarked
 run_case large "$work/large.log" 101
 expect "a failing property in a large log is marked" "$(has_marker)" marked
-printf 'error: could not compile `bagang`\n' > "$work/build.log"
+echo 'error: could not compile the package' > "$work/build.log"
 run_case build "$work/build.log" 101
 expect "a build failure is not marked" "$(has_marker)" unmarked
 
@@ -112,8 +112,8 @@ run_issue() {
   echo body > "$dir/report/body.md"
   [ "$2" = yes ] && touch "$dir/report/money-loss"
   echo "$3" > "$dir/issues.json"
-  echo "$4" > "$dir/events.json"
-  (cd "$dir" && GHLOG="$dir/gh.log" ISSUES="$dir/issues.json" EVENTS="$dir/events.json" GH_TOKEN=x REPO=o/r RUN_URL=u COMMIT=c PATH="$work/bin:$PATH" bash -eo pipefail "$here/nightly-issue.sh" >/dev/null 2>&1)
+  echo "$4" > "$dir/events-fixture.json"
+  (cd "$dir" && GHLOG="$dir/gh.log" ISSUES="$dir/issues.json" EVENTS="$dir/events-fixture.json" GH_TOKEN=x REPO=o/r RUN_URL=u COMMIT=c PATH="$work/bin:$PATH" bash -eo pipefail "$here/nightly-issue.sh" >/dev/null 2>&1)
   rc=$?
 }
 calls() { grep -c -- "$1" "$dir/gh.log" 2>/dev/null; }
