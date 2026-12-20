@@ -181,7 +181,10 @@ BASE_CASES = [
 
 # Each case: name, environment, and what the check appends to the output file when it only decides whether to run.
 TRIGGER_CASES = [
-    ("a fix branch is triggered and nothing is built", {"PR_BRANCH": "fix/1-add"}, "triggered=true\n"),
+    ("a fix branch is triggered and nothing is built", {"PR_BRANCH": "fix/1-add"}, "labels=bug\ntriggered=true\n"),
+    ("the labels of each ticket are passed on",
+     {"PR_BRANCH": "feat/1-add", "PR_BODY": "Closes #1\nPart of #2\n", "TICKET_LABELS": None, "GH_LABELS": {1: "money-loss bug", 2: "flaky-test"}},
+     "labels=bug,money-loss;flaky-test\ntriggered=true\n"),
     ("a feature ticket is not triggered", {"PR_BRANCH": "feat/1-add", "TICKET_LABELS": "enhancement"}, ""),
 ]
 
