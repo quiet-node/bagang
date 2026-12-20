@@ -85,11 +85,15 @@ fn a_value_that_is_not_unicode_stops_the_run() {
         "the_config_reads_the_process_environment",
         OsStr::from_bytes(b"\xff"),
     );
-    let stdout = String::from_utf8_lossy(&child.stdout);
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
     assert!(
         !child.status.success()
-            && stdout.contains("PROPTEST_CASES must be a positive whole number"),
-        "{stdout}"
+            && output.contains("PROPTEST_CASES must be a positive whole number"),
+        "{output}"
     );
 }
 
@@ -118,7 +122,7 @@ fn blocks_without_the_config(dir: &Path, found: &mut Vec<String>) {
             let lines: Vec<&str> = text.lines().collect();
             for (at, line) in lines.iter().enumerate() {
                 let first = lines.get(at + 1).map_or("", |next| next.trim());
-                if line.trim_end() == "proptest! {"
+                if line.trim_end().ends_with("proptest! {")
                     && !first.starts_with("#![proptest_config(crate::proptest_cases::config(")
                 {
                     found.push(format!("{}:{}", path.display(), at + 1));
