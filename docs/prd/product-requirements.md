@@ -9,6 +9,7 @@
 - **Amended:** 2026-12-08, the owner's answers to the version 1 questions recorded: file import kept and built after the Plaid path, approval by owner command accepted, the Linux install a ticket of its own, and the detailed boundaries approved ([#21](https://github.com/quiet-node/bagang/issues/21))
 - **Amended:** 2026-12-08, the test of an agent also covers other agents' keys and the files the owner's account runs or loads, and states what it cannot cover (section 5, ADR-0005 decision 9; readiness audit, finding SEC-3)
 - **Amended:** 2026-12-08, the owner tries each milestone, not each pull request ([ADR-0021](../decisions/0021-gates-and-harness-build-order.md) decision 12, by the owner's decision in chat), and what makes that gate durable state on GitHub (section 7)
+- **Amended:** 2026-12-20, pull request review is Keel's, with at most 4 rounds ([ADR-0027](../decisions/0027-pull-request-review.md))
 - **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository, and the Linux programs need glibc 2.34 or later (deployment, packaging, release pipeline, first sprint steps 8 and 9; [ADR-0022](../decisions/0022-release-pipeline.md))
 - **Amended:** 2026-12-11, restore asks before it loses a bank connection made after the backup ([ADR-0017](../decisions/0017-data-folder-backups-and-upgrades.md) decision 15, #151)
 
@@ -380,7 +381,7 @@ Decided so far:
 
 - **Test strategy and engineering standards:** property tests for the money invariants, an upgrade test from every released version, a backup and restore round trip, and an authorization table with one row for every operation and kind of key. SQL uses bound parameters only, a panic ends the process, line coverage is at least 85%, and CI runs on Linux and macOS. See [ADR-0026](../decisions/0026-test-strategy-and-engineering-standards.md).
 
-- **Pull request review:** every pull request is reviewed by a panel of agents with fresh context, other than its author; the panel follows what the pull request changes ([ADR-0027](../decisions/0027-pull-request-review.md) decision 2). A verifier agent checks each finding by running it, and a finding counts only when a run proves it. The author fixes each defect the pull request owns, and the panel reviews again until a round ends clean. There is no cap on rounds; if a defect the pull request owns is still open after round 3, the pull request is split or redesigned. Each round is recorded as a comment on the pull request. Only Claude Code's own commands and subagents are used. See [ADR-0027](../decisions/0027-pull-request-review.md).
+- **Pull request review:** every pull request gets Keel review, run by the owner's Keel plugin ([ADR-0027](../decisions/0027-pull-request-review.md) decisions 1 and 12). Fresh agents review it: correctness, security, and tests every round, and a rules-weakening reviewer when the pull request changes a rules path (a harness path of [ADR-0021](../decisions/0021-gates-and-harness-build-order.md) decision 15). A verifier proves or refutes each claim by running it or quoting the line, and a claim counts only when it is proven. The author fixes each proven defect the pull request owns, with a failing test first, and the review runs again until a round ends clean: at most 4 rounds, and after a fourth round that is not clean the owner decides. Each round is one review on the pull request. Only Claude Code's own commands and subagents are used. See [ADR-0027](../decisions/0027-pull-request-review.md).
 
 Open items are listed in each decision record.
 
@@ -388,7 +389,7 @@ Open items are listed in each decision record.
 
 ### Before product code
 
-The harness is built first, in this order: an empty package, CI, `CLAUDE.md` with the deny rule and the two hooks, the review skill ([ADR-0027](../decisions/0027-pull-request-review.md)), the Rust standards skill and the money correctness skill, and the harness-path check. The lints were set with the empty package. Other skills are added one at a time, when a recorded failure shows the need. The separate identity for agents and the rulesets are steps of the checklist for making the repository public ([ADR-0019](../decisions/0019-license-and-repository.md)). See [ADR-0001](../decisions/0001-agent-harness.md) and [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
+The harness is built first, in this order: an empty package, CI, `CLAUDE.md` with the deny rule and the two hooks, the Keel review plugin ([ADR-0027](../decisions/0027-pull-request-review.md)), the Rust standards skill and the money correctness skill, and the harness-path check. The lints were set with the empty package. Other skills are added one at a time, when a recorded failure shows the need. The separate identity for agents and the rulesets are steps of the checklist for making the repository public ([ADR-0019](../decisions/0019-license-and-repository.md)). See [ADR-0001](../decisions/0001-agent-harness.md) and [ADR-0021](../decisions/0021-gates-and-harness-build-order.md).
 
 ### First sprint
 

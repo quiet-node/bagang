@@ -1,0 +1,46 @@
+# Bagang's values for Keel v0.1.0 (Keel README "Settings"; schema: shared/keel.schema.json at the Keel commit
+# .claude/settings.json pins). Every value comes from a Bagang record, named beside it. The record wins over this file.
+# Keys left out are off on purpose: no record sets commit scopes, a pull request size limit, or a slice-plan label.
+version = 1
+
+[project]
+owners = ["quiet-node"]   # CLAUDE.md, Issues: an agent acts only on issues written by the owner
+
+# Keel README, "Adopting Keel in a project": every pull request branch open when Bagang adopted Keel v0.1.0 keeps its name.
+[branches]
+grandfathered = [
+  "docs/align-review-records",
+  "feat/214-exemption-helper",
+  "harness/217-mutants-advisory",
+  "harness/216-nightly-run",
+  "feat/184-separate-purchases",
+  "feat/219-scaling-tests",
+  "harness/221-fail-before-pass",
+  "feat/216-proptest-cases",
+  "harness/213-required-test-registry",
+  "feat/19-overview-trial-tests",
+]
+
+# ADR-0021 decision 15: the harness paths. The lint and profile settings of Cargo.toml ([lints] and [profile.*]) are
+# harness paths a glob cannot express; Bagang's harness-paths CI job (.github/scripts/harness_paths.py) checks them.
+# .github/scripts/test_harness_paths.py fails when this list and harness_paths.py differ.
+[paths]
+rules = [
+  ".github/",
+  ".claude/",
+  ".cargo/",
+  ".github",
+  ".claude",
+  ".cargo",
+  "CLAUDE.md",
+  "CODEOWNERS",
+  "deny.toml",
+  "rust-toolchain.toml",
+  "rust-toolchain",
+  "clippy.toml",
+  ".clippy.toml",
+  "docs/decisions/0020-code-layout-and-rust-tools.md",
+  "docs/decisions/0021-gates-and-harness-build-order.md",
+  "docs/decisions/0026-test-strategy-and-engineering-standards.md",
+  "docs/decisions/0027-pull-request-review.md",
+]
