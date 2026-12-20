@@ -80,7 +80,7 @@ impl Bench {
         }
     }
 
-    /// Stores `count` posted transactions of the account, each linked to one live file import, as one earlier import left them, with a distinct amount each: the posted date cycles through 28 days, so amount and date together name one transaction. A row whose number is a multiple of `every`, or a row with `every` of 0, reads like the merchant `NEWMERCHANT`; the others read `SHOP`. With `mixed`, every 5th transaction has no category, the others one of the first 20 categories, and every 7th is pending.
+    /// Stores `count` posted transactions of the account, each linked to one live file import, as one earlier import left them, with a distinct amount each: the posted date cycles through 28 days, so amount and date together name one transaction. A row whose number is a multiple of `every` reads like the merchant `NEWMERCHANT` when `every` is above 0; the others read `SHOP`. With `mixed`, every 5th transaction has no category, the others one of the first 20 categories, and every 7th is pending.
     fn seed(&self, count: usize, every: usize, mixed: bool) {
         let count = i64::try_from(count).unwrap();
         let every = i64::try_from(every).unwrap();
@@ -266,7 +266,7 @@ fn undo(size: usize, budget: u64) -> Outcome {
 #[test]
 #[ignore = "advisory until stable"]
 fn importing_a_file_scales_linearly_with_the_rows_held_and_imported() {
-    assert_scales("import_file", 5_000, import);
+    assert_scales("import_file", 10_000, import);
 }
 
 #[test]
