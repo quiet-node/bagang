@@ -111,6 +111,7 @@ fn overflow_is_an_error_never_a_wrapped_value() {
 }
 
 proptest! {
+    #![proptest_config(crate::proptest_cases::config(256))]
     #[test]
     fn decimal_text_becomes_the_exact_count(count in any::<i64>()) {
         prop_assert_eq!(two_places(count).parse::<Cents>(), Ok(Cents::new(count)));
