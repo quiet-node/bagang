@@ -5,16 +5,22 @@ Usage: test_harness_paths.py
 
 Each case starts from the same base commit, applies its changes on a branch,
 and expects the exit code of the check: 0 passes, 1 fails as mixed, and 2 means
-the check could not run.
+the check could not run. Every case also checks the output contract: standard output holds only the
+changed harness paths, each followed by a NUL, and nothing when the check could
+not run. A last check fails when `paths.rules` in `.claude/keel.toml` names
+other paths than the check does.
 """
 
+import importlib.util
 import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().with_name("harness_paths.py")
+KEEL_CONFIG = CHECK.parents[2] / ".claude" / "keel.toml"
 
 CARGO = """[package]
 name = "bagang"
@@ -110,6 +116,18 @@ CASES = [
     ("no change", {}, None, 0),
 ]
 
+# Cases whose standard output is checked exactly: name, changes, and the harness paths the check
+# prints, in order, each followed by a NUL.
+OUTPUT_CASES = [
+    ("product only prints nothing", {"src/lib.rs": "//! Changed.\n"}, []),
+    ("harness only prints the path", {".github/workflows/ci.yml": "name: CI 2\n"}, [".github/workflows/ci.yml"]),
+    ("mixed prints only the harness path", {".github/workflows/ci.yml": "name: CI 2\n", "src/lib.rs": "//! Changed.\n"}, [".github/workflows/ci.yml"]),
+    ("Cargo.toml lint change prints the bare name", {"Cargo.toml": LINT, "src/lib.rs": "//! Changed.\n"}, ["Cargo.toml"]),
+    ("Cargo.toml dependency change prints nothing", {"Cargo.toml": DEPENDENCY}, []),
+    ("symlink prints the bare name", {"docs/readme-link.md": ("symlink", "../README.md")}, ["docs/readme-link.md"]),
+    ("rename within .github prints both names", {".github/workflows/ci.yml": ("rename", ".github/workflows/main.yml")}, [".github/workflows/ci.yml", ".github/workflows/main.yml"]),
+]
+
 # Case variants of harness names, each added with a src change. Each must fail as mixed and be
 # listed as a harness path. They are staged in the index only, so that a case-insensitive file
 # system does not fold them into the base files of the same name.
@@ -156,7 +174,7 @@ def write(repo, files):
 
 
 def run_case(changes, base_moves, base="main"):
-    """Build the case in a fresh repository and return the check's exit code and output."""
+    """Build the case in a fresh repository and return the check's exit code, standard output, and standard error."""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
         git(repo, "init", "-q", "-b", "main")
@@ -173,7 +191,27 @@ def run_case(changes, base_moves, base="main"):
             [sys.executable, str(CHECK), base, "change"],
             cwd=repo, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
         )
-        return result.returncode, result.stdout + result.stderr
+        return result.returncode, result.stdout, result.stderr
+
+
+def printed_paths(stdout):
+    """Return the paths of a NUL-separated standard output, or None when it breaks the contract.
+
+    The contract: empty, or paths that each end with a NUL and hold no line break.
+    """
+    if stdout and not stdout.endswith("\0") or "\n" in stdout:
+        return None
+    return stdout.split("\0")[:-1]
+
+
+def keel_list_differences():
+    """Return the paths that only paths.rules of keel.toml, or only harness_paths.py, names."""
+    spec = importlib.util.spec_from_file_location("harness_paths", CHECK)
+    check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check)
+    named = set(check.HARNESS_DIRS) | check.HARNESS_FILES
+    listed = set(tomllib.loads(KEEL_CONFIG.read_text())["paths"]["rules"])
+    return sorted(listed ^ named)
 
 
 def main():
@@ -189,14 +227,23 @@ def main():
             print(output)
 
     for name, changes, base_moves, expected in CASES:
-        code, output = run_case(changes, base_moves)
-        report(name, expected, code, output, code == expected)
+        code, stdout, stderr = run_case(changes, base_moves)
+        report(name, expected, code, stdout + stderr,
+               code == expected and printed_paths(stdout) is not None)
+    for name, changes, paths in OUTPUT_CASES:
+        code, stdout, stderr = run_case(changes, None)
+        report(name, f"0 or 1 printing {paths}", code, repr(stdout) + "\n" + stderr,
+               code in (0, 1) and printed_paths(stdout) == paths)
     for path, text in CASE_VARIANTS:
-        code, output = run_case({path: ("index", text), "src/lib.rs": "//! Changed.\n"}, None)
-        report(f"case variant {path} and src", 1, code, output,
-               code == 1 and f"harness: {path}\n" in output)
-    code, output = run_case({}, None, base="0" * 40)
-    report("unknown base commit", 2, code, output, code == 2)
+        code, stdout, stderr = run_case({path: ("index", text), "src/lib.rs": "//! Changed.\n"}, None)
+        report(f"case variant {path} and src", 1, code, repr(stdout) + "\n" + stderr,
+               code == 1 and printed_paths(stdout) == [path])
+    code, stdout, stderr = run_case({}, None, base="0" * 40)
+    report("unknown base commit prints nothing", 2, code, repr(stdout) + "\n" + stderr,
+           code == 2 and stdout == "")
+    differences = keel_list_differences()
+    report("keel.toml paths.rules names the paths harness_paths.py names", "no difference",
+           differences, "", not differences)
     print(f"{total - failures} of {total} cases passed.")
     return 1 if failures else 0
 
