@@ -168,6 +168,23 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "UNSTARTABLE_CARGO"}, 2, "could not run"),
 ]
 
+BUILD = "cargo test --locked --no-run --message-format=json"
+BINARY = r"/debug/deps/demo-[0-9a-f]+"
+RUN_ADDS = "--exact tests::adds_two_numbers --test-threads=1 --color never"
+
+# Each case: name, commits on the branch, environment, and a pattern for each command the output must list after "Commands".
+COMMAND_CASES = [
+    ("the output lists each command it ran, with its directory and paths",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add"},
+     [rf"head build: cd (\S+) && CARGO_TARGET_DIR=\1/target {BUILD}\n",
+      rf"merge base build: cd (\S+)/old && CARGO_TARGET_DIR=\1/old-target {BUILD}\n",
+      rf"old side build, the head's test files on the merge base [0-9a-f]{{40}}: cd (\S+)/old && CARGO_TARGET_DIR=\1/old-target {BUILD}\n",
+      rf"head list: cd (\S+) && \1/target{BINARY} --list --format terse\n",
+      rf"merge base list: cd (\S+)/old && \1/old-target{BINARY} --list --format terse\n",
+      rf"old run: cd (\S+)/old && \1/old-target{BINARY} {RUN_ADDS}\n",
+      rf"head run: cd (\S+) && \1/target{BINARY} {RUN_ADDS}\n"]),
+]
+
 
 CARGO_TOML = BASE["Cargo.toml"]
 CARGO_LOCK = BASE["Cargo.lock"]
@@ -325,6 +342,16 @@ def main():
         if not ok:
             failures += 1
             print(output)
+    for name, commits, environment, patterns in COMMAND_CASES:
+        total += 1
+        code, output = run_case(commits, environment)
+        commands = output.partition("Commands")[2]
+        missing = [pattern for pattern in patterns if not re.search(pattern, commands)]
+        ok = code == 0 and commands != "" and not missing and "<" not in commands
+        print(f"{'ok' if ok else 'FAIL':4} commands: {name}")
+        if not ok:
+            failures += 1
+            print(missing, output)
     for name, base_files, commits, environment, expected, text in BASE_CASES:
         total += 1
         code, output = run_case(commits, environment, base_files=base_files, timeout=300)
