@@ -100,11 +100,15 @@ def guard_tests(body):
 
 
 def added_should_panic(diff):
-    """Return the added lines of a diff that hold `#[should_panic`."""
+    """Return the added lines of a diff that name `should_panic`.
+
+    Any added line that holds the word counts, so `#[cfg_attr(test, should_panic)]` and an
+    attribute written over several lines are caught as well as `#[should_panic]`.
+    """
     return [
         line[1:].strip()
         for line in diff.split("\n")
-        if line.startswith("+") and not line.startswith("+++") and re.search(r"#\[\s*should_panic", line)
+        if line.startswith("+") and not line.startswith("+++") and re.search(r"\bshould_panic\b", line)
     ]
 
 
