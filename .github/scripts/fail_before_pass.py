@@ -37,6 +37,7 @@ Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,7 @@ import tempfile
 from pathlib import Path
 
 CARGO = os.environ.get("CARGO", "cargo")
+BUILD = [CARGO, "test", "--locked", "--no-run", "--message-format=json"]
 RUNS = 2
 TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
 TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)$")
@@ -187,6 +189,22 @@ def run(command, cwd, env=None, check=False, timeout=None):
     return result
 
 
+def shown(cwd, command, target_dir=None):
+    """Return command as a shell line that runs it in cwd, with CARGO_TARGET_DIR when given."""
+    target = f"CARGO_TARGET_DIR={shlex.quote(str(target_dir))} " if target_dir else ""
+    return f"cd {shlex.quote(str(cwd))} && {target}{shlex.join(command)}"
+
+
+def list_command(executable):
+    """Return the command that lists the tests of a test binary."""
+    return [executable, "--list", "--format", "terse"]
+
+
+def test_command(executable, name):
+    """Return the command that runs one test of a test binary alone."""
+    return [executable, "--exact", name, "--test-threads=1", "--color", "never"]
+
+
 def git(cwd, *args):
     """Run git in cwd and return its standard output, raising when git fails."""
     return run(["git", *args], cwd, check=True).stdout
@@ -194,7 +212,7 @@ def git(cwd, *args):
 
 def build(cwd, env):
     """Build the test binaries and return {label: executable path}, raising BuildError on failure."""
-    result = run([CARGO, "test", "--locked", "--no-run", "--message-format=json"], cwd, env)
+    result = run(BUILD, cwd, env)
     if result.returncode != 0:
         raise BuildError(result.stderr[-4000:])
     binaries = {}
@@ -212,7 +230,7 @@ def list_tests(binaries, cwd):
     """Return the set of (binary label, test path) that the test binaries list."""
     tests = set()
     for label, executable in binaries.items():
-        result = run([executable, "--list", "--format", "terse"], cwd, check=True)
+        result = run(list_command(executable), cwd, check=True)
         for line in result.stdout.split("\n"):
             if line.endswith(": test"):
                 tests.add((label, line[: -len(": test")]))
@@ -225,7 +243,7 @@ def run_test(executable, name, cwd):
     A test that runs past TEST_TIMEOUT seconds is killed and counts as a failure.
     """
     try:
-        result = run([executable, "--exact", name, "--test-threads=1", "--color", "never"], cwd, timeout=TEST_TIMEOUT)
+        result = run(test_command(executable, name), cwd, timeout=TEST_TIMEOUT)
     except subprocess.TimeoutExpired:
         return "fail", f"timed out after {TEST_TIMEOUT} s"
     return classify(result.returncode, result.stdout + result.stderr)
@@ -317,11 +335,17 @@ def main():
         git(repo, "checkout", "--detach", "-q", head)
         head_binaries = build(repo, head_env)
         head_tests = list_tests(head_binaries, repo)
-        commands = []
+        commands = [f"head build: {shown(repo, BUILD, head_env['CARGO_TARGET_DIR'])}"]
         old_dir = scratch / "old"
         worktree(repo, old_dir, merge_base)
-        merge_tests = list_tests(build(old_dir, old_env), old_dir)
+        merge_binaries = build(old_dir, old_env)
+        merge_tests = list_tests(merge_binaries, old_dir)
+        commands.append(f"merge base build: {shown(old_dir, BUILD, old_env['CARGO_TARGET_DIR'])}")
         new_tests = sorted(head_tests - merge_tests)
+        for label in sorted({label for label, _ in new_tests}):
+            commands.append(f"head list: {shown(repo, list_command(head_binaries[label]))}")
+            if label in merge_binaries:
+                commands.append(f"merge base list: {shown(old_dir, list_command(merge_binaries[label]))}")
         if not new_tests:
             print("::error::The pull request adds no test, so nothing proves the bug is fixed.")
             return 1
@@ -341,7 +365,7 @@ def main():
             copy_head_tests(repo, head, old_dir)
             try:
                 old_binaries = build(old_dir, old_env)
-                commands.append(f"old side: head's test files on {attempt} {onto}")
+                commands.append(f"old side build, the head's test files on {attempt} {onto}: {shown(old_dir, BUILD, old_env['CARGO_TARGET_DIR'])}")
             except BuildError as error:
                 print(f"The head's tests do not build on {attempt} ({onto}): {error}")
         if not old_binaries:
@@ -359,7 +383,11 @@ def main():
         print(f"::error::The fail-before-pass check could not run: {error}")
         return 2
     print(render_table(rows))
-    print("Commands: " + "; ".join(commands) + f"; each test: `<test binary> --exact <name>` run {RUNS} times on each side.")
+    for label, name in new_tests:
+        if label in old_binaries:
+            commands.append(f"old run: {shown(old_dir, test_command(old_binaries[label], name))}")
+        commands.append(f"head run: {shown(repo, test_command(head_binaries[label], name))}")
+    print(f"Commands (each run command runs {RUNS} times):\n" + "\n".join(f"- {command}" for command in commands))
     unused = sorted(set(guards) - {name for _, name in new_tests})
     if unused:
         print("::warning::Guard tests that are not new tests: " + ", ".join(unused))
