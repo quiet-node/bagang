@@ -111,7 +111,7 @@ def mismatched_hunks(repo, diff):
     return bad
 
 
-def run_mutate_step(rc, missed, tmp, timeouts=""):
+def run_mutate_step(rc, missed, tmp, timeouts="", ran=True):
     """Run the mutate step with a stub cargo that exits with rc, and return the step's exit code and summary."""
     work = Path(tmp) / "work"
     stubs = Path(tmp) / "stubs"
@@ -119,6 +119,8 @@ def run_mutate_step(rc, missed, tmp, timeouts=""):
     stubs.mkdir()
     (stubs / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
     writes = ""
+    if ran:
+        writes += "mkdir -p mutants.out\necho '{}' > mutants.out/outcomes.json\n"
     if missed:
         writes += f"mkdir -p mutants.out\nprintf '%s\\n' '{missed}' > mutants.out/missed.txt\n"
     if timeouts:
@@ -176,12 +178,13 @@ def diff_cases():
             yield (f"a change to {path} is not mutated", "any=true" not in out, printed)
 
 
-# Each case: stub exit code, survivors the stub writes, text the summary must hold, text it must not hold, timeouts the stub writes.
+# Each case: stub exit code, survivors the stub writes, text the summary must hold, text it must not hold, timeouts the stub writes, whether the stub ran any mutant (cargo-mutants writes mutants.out/outcomes.json only then).
 MUTATE_CASES = [
     (0, "", ["exit code: 0", "No survivor."], []),
     (2, "src/money.rs:63:9: replace Cents::is_large -> bool with true", ["exit code: 2", "src/money.rs:63:9"], ["No survivor."]),
     (3, "", ["exit code: 3", "No survivor."], ["did not finish", "No verdict"], "src/money.rs:70:5: replace Cents::negate -> Cents with Default::default()"),
     (3, "", ["Timeouts:", "src/money.rs:70:5"], [], "src/money.rs:70:5: replace Cents::negate -> Cents with Default::default()"),
+    (0, "", ["exit code: 0", "No mutant was generated for the changed lines."], ["No survivor."], "", False),
     (1, "", ["exit code: 1"], ["No survivor."]),
     (4, "", ["exit code: 4"], ["No survivor."]),
     (5, "", ["exit code: 5", "does not match the source"], ["No survivor."]),
