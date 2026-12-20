@@ -169,7 +169,7 @@ E2E_CASES = [
 ]
 
 BUILD = "cargo test --locked --no-run --message-format=json"
-BINARY = r"/debug/deps/demo-[0-9a-f]+"
+BINARY = r"/debug/\S+/demo-[0-9a-f]+"
 RUN_ADDS = "--exact tests::adds_two_numbers --test-threads=1 --color never"
 
 # Each case: name, commits on the branch, environment, and a pattern for each command the output must list after "Commands".
