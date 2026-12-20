@@ -1267,7 +1267,7 @@ fn stored(path: &Path) -> BTreeMap<i64, (serde_json::Value, bool)> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(crate::proptest_cases::config(48))]
 
     #[test]
     fn every_change_from_the_provider_has_its_journal_entry(updates in prop::collection::vec(prop::collection::vec(change(), 0..5), 1..5)) {

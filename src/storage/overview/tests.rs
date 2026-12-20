@@ -316,7 +316,7 @@ fn sources(index: u8) -> Sources {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    #![proptest_config(crate::proptest_cases::config(32))]
 
     /// Every line equals the same total worked out from the generated transactions with the predicate of ADR-0023 decision 29, for any period.
     #[test]

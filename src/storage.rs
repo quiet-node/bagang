@@ -19,6 +19,8 @@ mod overview;
 mod owner_undo;
 mod restore;
 mod rules;
+#[cfg(test)]
+mod scaling_tests;
 mod sign_in;
 mod sync;
 mod sync_status;

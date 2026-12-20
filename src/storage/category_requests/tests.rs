@@ -246,7 +246,7 @@ fn rebuilt(path: &std::path::Path) -> std::collections::BTreeMap<i64, serde_json
 }
 
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+    #![proptest_config(crate::proptest_cases::config(32))]
 
     #[test]
     fn every_held_request_has_its_journal_entry_and_a_repeat_changes_nothing(
@@ -627,7 +627,7 @@ fn step() -> impl proptest::strategy::Strategy<Value = (Step, i64)> {
 }
 
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+    #![proptest_config(crate::proptest_cases::config(32))]
 
     #[test]
     fn every_answer_and_every_category_an_approval_made_has_its_journal_entry(
@@ -1543,7 +1543,7 @@ fn change() -> impl proptest::strategy::Strategy<Value = CategoryChange> {
 type Rebuilt = std::collections::BTreeMap<i64, (String, String, Option<i64>)>;
 
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+    #![proptest_config(crate::proptest_cases::config(32))]
 
     /// ADR-0026 decision 3: every change an approval makes has its journal entry, so the categories and each transaction's category are rebuilt from the starting state and the journal, and no approval changes the counted grand total. Through requests and approvals, a category merged into another keeps that category's kind (ADR-0009 decision 7). No owner undo runs here: the owner's undo of a change of kind of a category merged away since is accepted and leaves the two kinds apart, and the owner_undo tests pin it.
     #[test]
