@@ -518,7 +518,7 @@ impl Setup {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(crate::proptest_cases::config(48))]
 
     /// ADR-0026 decision 2: an owner batch applied and then undone leaves the state as it was.
     #[test]
@@ -2033,7 +2033,7 @@ fn approved_change() -> impl Strategy<Value = CategoryChange> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    #![proptest_config(crate::proptest_cases::config(32))]
 
     /// ADR-0026 decision 2: an approved rename, merge, or change of kind, approved by owner command or through the client's dialog, applied and then undone by the owner leaves the categories, the rules, each transaction's category and what set it, and every counted total as they were.
     #[test]

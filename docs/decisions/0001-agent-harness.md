@@ -9,6 +9,7 @@
 - **Amended:** 2026-12-08, the repository is public: the ruleset binds the merge gate since 2026-12-07, and the rest of the merge rules stay guidance until the going-public checklist is done (readiness audit, findings DEP-03 and F2)
 - **Amended:** 2026-12-06, reviewers enforce the harness-path rule until the harness-path check of ticket #8 exists (build-readiness audit)
 - **Amended:** 2026-12-08, the owner tries each milestone, not each pull request ([ADR-0021](0021-gates-and-harness-build-order.md) decision 12, by the owner's decision in chat), and what makes that gate durable state on GitHub (decision 7)
+- **Amended:** 2026-12-20, pull request review is Keel's, so no review skill is written here (decision 3, [ADR-0027](0027-pull-request-review.md))
 
 ## Context
 
@@ -31,7 +32,7 @@ We evaluated [addyosmani/agent-skills](https://github.com/addyosmani/agent-skill
    - Human-only skills (2): `interview-me`, `idea-refine`, marked `disable-model-invocation: true` when added.
    - For `CLAUDE.md` (1): the core rules of `using-agent-skills`, which would be folded into `CLAUDE.md` rather than added as a skill.
    - Not taken (3): `frontend-ui-engineering`, `accessibility-engineering`, `browser-testing-with-devtools`.
-3. **Skills authored here.** Rust standards (unsafe policy, error types, crate boundaries) and money correctness (integer minor units, checked arithmetic, ledger invariants). A third skill written here runs the review of every pull request ([ADR-0027](0027-pull-request-review.md)). The harness starts with `CLAUDE.md` and these three skills.
+3. **Skills authored here.** Rust standards (unsafe policy, error types, crate boundaries) and money correctness (integer minor units, checked arithmetic, ledger invariants). Pull request review is Keel's, run by the owner's Keel plugin at the commit `.claude/settings.json` pins ([ADR-0027](0027-pull-request-review.md) decisions 1 and 12), so no review skill is written here. The harness starts with `CLAUDE.md` and these two skills.
 4. **Size budget.** `CLAUDE.md` stays under 200 lines. Each `SKILL.md` targets 250 lines or fewer, with long checklists in side files loaded on demand. Skill descriptions stay near 300 characters.
 5. **Three enforcement layers.**
    - Guidance: `CLAUDE.md` with a task-to-skill routing table, `.claude/rules/`, and skills. The model can ignore these.

@@ -329,6 +329,7 @@ async fn a_page_that_repeats_its_cursor_ends_the_update_as_unreadable() {
 }
 
 proptest! {
+    #![proptest_config(crate::proptest_cases::config(256))]
     #[test]
     fn any_amount_in_cents_is_read_exactly(count in any::<i64>()) {
         prop_assert_eq!(read_amount(&two_places(count)), Ok(Cents::new(count)));

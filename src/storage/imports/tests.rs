@@ -364,7 +364,7 @@ fn stored(path: &Path) -> Vec<(serde_json::Value, Vec<i64>)> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
+    #![proptest_config(crate::proptest_cases::config(32))]
 
     #[test]
     fn every_imported_transaction_and_link_has_its_journal_entry(
@@ -6568,7 +6568,7 @@ fn owner_repairs(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(crate::proptest_cases::config(256))]
 
     /// Syncs, removals by the provider, transactions the provider sends again or under a new identifier, imports, exclusions, classifications, corrections, their undo, a rule, and the owner's duplicate marks and their undo, in every order (ADR-0026 decision 1), as [`every_order`] checks them.
     #[test]
