@@ -300,6 +300,15 @@ async fn each_code_has_its_status() {
             StatusCode::CONFLICT,
         ),
         (
+            OpError::SeparationWouldCountTwice {
+                transaction: TransactionId(5),
+                from: TransactionId(4),
+                transactions: vec![TransactionId(5), TransactionId(6)],
+                cause: crate::storage::CountedTwice::Reported,
+            },
+            StatusCode::CONFLICT,
+        ),
+        (
             OpError::UndoKeptNotCounted {
                 batch: BatchId(3),
                 transaction: TransactionId(5),

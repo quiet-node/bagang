@@ -189,6 +189,18 @@ fn every_error() -> Vec<OpError> {
             transaction: TransactionId(5),
             from: TransactionId(4),
         },
+        OpError::SeparationWouldCountTwice {
+            transaction: TransactionId(5),
+            from: TransactionId(4),
+            transactions: vec![TransactionId(5), TransactionId(6)],
+            cause: crate::storage::CountedTwice::Reported,
+        },
+        OpError::SeparationWouldCountTwice {
+            transaction: TransactionId(5),
+            from: TransactionId(4),
+            transactions: vec![TransactionId(4), TransactionId(6)],
+            cause: crate::storage::CountedTwice::KeptCopies,
+        },
         OpError::UndoKeptNotCounted {
             batch: BatchId(3),
             transaction: TransactionId(5),
@@ -287,6 +299,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::TransactionPending { .. }
             | OpError::AlreadyMarked { .. }
             | OpError::NotSeparable { .. }
+            | OpError::SeparationWouldCountTwice { .. }
             | OpError::UndoKeptNotCounted { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
@@ -302,7 +315,7 @@ fn every_error() -> Vec<OpError> {
 
 #[test]
 fn codes_are_stable() {
-    // One entry per code: `every_error` lists `UndoWouldCountTwice` once per cause.
+    // One entry per code: `every_error` lists `UndoWouldCountTwice` and `SeparationWouldCountTwice` once per cause.
     let mut codes: Vec<&str> = every_error()
         .iter()
         .filter(|error| {
@@ -313,6 +326,9 @@ fn codes_are_stable() {
                         | crate::storage::CountedTwice::KeptCopies
                         | crate::storage::CountedTwice::Kept
                         | crate::storage::CountedTwice::Moved,
+                    ..
+                } | OpError::SeparationWouldCountTwice {
+                    cause: crate::storage::CountedTwice::KeptCopies,
                     ..
                 }
             )
@@ -380,6 +396,7 @@ fn codes_are_stable() {
             "rule_not_found",
             "rule_text_does_not_match",
             "rule_text_too_short",
+            "separation_would_count_twice",
             "sign_in_answers_invalid",
             "sign_in_not_found",
             "sign_in_not_waiting",
@@ -496,6 +513,17 @@ fn a_storage_error_maps_to_its_code() {
             of: TransactionId(4),
         }),
         "undo_kept_not_counted"
+    );
+    let separation = OpError::from(StorageError::SeparationWouldCountTwice {
+        transaction: TransactionId(1),
+        from: TransactionId(3),
+        transactions: vec![TransactionId(1), TransactionId(4)],
+        cause: crate::storage::CountedTwice::Reported,
+    });
+    assert_eq!(separation.code(), "separation_would_count_twice");
+    assert_eq!(
+        separation.to_string(),
+        "separating transaction 1 from transaction 3 would count one purchase more often than a live source reports it, on transactions 1, 4"
     );
     let refused = OpError::from(StorageError::UndoWouldCountTwice {
         batch: BatchId(7),

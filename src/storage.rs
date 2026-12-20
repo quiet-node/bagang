@@ -231,6 +231,18 @@ pub(crate) enum StorageError {
         transaction: TransactionId,
         from: TransactionId,
     },
+    /// The owner's separation of `transaction` from `from` would count a purchase on `transactions` more often than the live source that reports the most of its copies, for the reason `cause` gives (ADR-0006 decision 9).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "refused by the owner's separation, #184")
+    )]
+    #[error("separating the purchases would count a purchase more often than a source reports it")]
+    SeparationWouldCountTwice {
+        transaction: TransactionId,
+        from: TransactionId,
+        transactions: Vec<TransactionId>,
+        cause: CountedTwice,
+    },
     /// The owner's undo of `batch`, a separation, would mark `transaction` again as a duplicate of `of`, which is not counted (ADR-0006 decision 9).
     #[error("undoing the separation would keep a transaction that is not counted")]
     UndoKeptNotCounted {

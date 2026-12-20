@@ -458,6 +458,14 @@ pub(crate) enum OpError {
         transaction: TransactionId,
         from: TransactionId,
     },
+    /// The owner's separation would count a purchase more often than the live source that reports the most of its copies, on the transactions named, for the reason `cause` gives (ADR-0006 decision 9).
+    #[error("separating transaction {} from transaction {} would count one purchase more often than a live source reports it, on transactions {}", transaction.0, from.0, transactions.iter().map(|transaction| transaction.0.to_string()).collect::<Vec<_>>().join(", "))]
+    SeparationWouldCountTwice {
+        transaction: TransactionId,
+        from: TransactionId,
+        transactions: Vec<TransactionId>,
+        cause: CountedTwice,
+    },
     /// The owner's undo of a separation would mark the transaction again as a duplicate of a transaction that is not counted (ADR-0006 decision 9).
     #[error("undoing batch {} would mark transaction {} again as a duplicate of transaction {}, which is not counted", batch.0, transaction.0, of.0)]
     UndoKeptNotCounted {
@@ -598,6 +606,7 @@ impl OpError {
             Self::TransactionPending { .. } => "transaction_pending",
             Self::AlreadyMarked { .. } => "already_marked",
             Self::NotSeparable { .. } => "not_separable",
+            Self::SeparationWouldCountTwice { .. } => "separation_would_count_twice",
             Self::UndoKeptNotCounted { .. } => "undo_kept_not_counted",
             Self::RuleNotFound { .. } => "rule_not_found",
             Self::CategoryDiffers { .. } => "category_differs",
@@ -796,6 +805,15 @@ impl OpError {
             Self::NotSeparable { .. } => {
                 "nothing changed; name with --from the second transaction that bagang undo <batch> --owner names when it refuses to undo the mark, or, while no bank link moved after the mark, the transaction the mark kept; while a later duplicate mark is on that path, undo it first, newest first"
             }
+            Self::SeparationWouldCountTwice {
+                cause: CountedTwice::KeptCopies,
+                ..
+            } => {
+                "nothing changed, and the mark stays; the transactions named are counted copies of the purchase the mark kept, of its amount and posted date, more than any live source reports once the mark no longer joins the separated transaction's source to it; the transaction the mark kept is among them and the separated transaction is not: mark one copy named, never the transaction the mark kept, as a duplicate of the transaction the mark kept with bagang duplicate <copy> --of <kept>, then separate again"
+            }
+            Self::SeparationWouldCountTwice { .. } => {
+                "nothing changed, and the mark stays; separating would count the separated transaction's purchase more often than any live source reports it: besides the separated transaction, the transactions named already count its row as often as a live source reports it, so they hold its purchase and the mark is right"
+            }
             Self::UndoKeptNotCounted { .. } => {
                 "nothing changed; undoing the separation would mark the first transaction named again as a duplicate of the second, which is not counted now, so the separation stays. While a later duplicate mark made the second transaction a duplicate, undo each later mark first with bagang undo <batch> --owner, newest first, then undo again; while its import is excluded, undo that exclusion first, then undo again. While bank link moves made after the mark took its link and no live source links it, the way back is a new mark: when the first transaction is one purchase with the transaction the separation named with --from, or with another counted transaction that holds that purchase now, mark it with bagang duplicate <first> --of <transaction>, which the owner can undo"
             }
@@ -903,6 +921,17 @@ impl From<StorageError> for OpError {
             StorageError::NotSeparable { transaction, from } => {
                 Self::NotSeparable { transaction, from }
             }
+            StorageError::SeparationWouldCountTwice {
+                transaction,
+                from,
+                transactions,
+                cause,
+            } => Self::SeparationWouldCountTwice {
+                transaction,
+                from,
+                transactions,
+                cause,
+            },
             StorageError::UndoKeptNotCounted {
                 batch,
                 transaction,

@@ -5157,6 +5157,74 @@ fn undoing_a_mark_across_amounts_after_a_correction_onto_the_file_s_other_purcha
     assert_kept_copies_hint(refused);
 }
 
+#[test]
+fn a_separation_of_a_mark_across_amounts_after_a_correction_onto_the_file_s_other_purchase_is_refused_until_the_owner_marks_the_other_copy()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![
+                row(None, 470, "2026-12-01", "BUS"),
+                row(None, 450, "2026-12-01", "BUS"),
+            ],
+        )
+        .unwrap();
+    setup.mark(TransactionId(2), TransactionId(1));
+    correct_p1(&setup, &bank, &[]);
+    let separate = || {
+        setup
+            .database
+            .write(
+                owner(Operation::SeparatePurchases),
+                Mode::Save,
+                move |journal| journal.separate_purchases(TransactionId(2), TransactionId(1)),
+            )
+            .blocking_recv()
+            .unwrap()
+    };
+
+    let before = setup.snapshot();
+    let refused = separate().unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            StorageError::SeparationWouldCountTwice {
+                transaction: TransactionId(2),
+                from: TransactionId(1),
+                transactions,
+                cause: crate::storage::CountedTwice::KeptCopies,
+            } if *transactions == [TransactionId(1), TransactionId(3)]
+        ),
+        "counting T2 again would count T1 and T3 at 450, which each source reports once: {refused:?}"
+    );
+    assert!(setup.snapshot() == before, "the refusal changes nothing");
+    let hint = crate::ops::OpError::from(refused).hint();
+    assert!(hint.contains("the mark stays"), "{hint}");
+    assert!(
+        hint.contains("never the transaction the mark kept, as a duplicate of the transaction the mark kept with bagang duplicate <copy> --of <kept>, then separate again"),
+        "{hint}"
+    );
+
+    setup.mark(TransactionId(3), TransactionId(1));
+    let (_, separated) = separate().unwrap();
+    assert!(
+        separated,
+        "the hint's step lets the separation end the mark"
+    );
+    assert_eq!(
+        setup.counted(),
+        (2, 920),
+        "the file's 470 counts once and its 450 once, through T1"
+    );
+}
+
 /// What the hint and the Skill line say of a refused undo of a mark whose copies named are of the purchase the mark kept, the marked transaction not among them: mark one copy named, never the kept transaction, as a duplicate of the kept transaction, undo again, and repeat only while the undo is refused. They never say the mark stays, that nothing is left to do, or to exclude an import.
 fn assert_kept_copies_hint(refused: StorageError) {
     const SKILL_STEP: &str = "marks one copy named, never the kept transaction, as a duplicate of the kept transaction, then undoes again, and repeats only while the undo is refused";
@@ -6471,7 +6539,7 @@ fn owner_repairs(
                             );
                             prop_assert_eq!(read(), before, "the refusal changes nothing");
                         }
-                        Err(StorageError::UndoWouldCountTwice { .. }) => continue 'tries,
+                        Err(StorageError::SeparationWouldCountTwice { .. }) => continue 'tries,
                         Err(error) => prop_assert!(false, "{error:?}"),
                     }
                 }

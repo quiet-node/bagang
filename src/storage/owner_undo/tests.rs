@@ -1618,16 +1618,30 @@ fn a_separation_that_would_count_a_purchase_beyond_what_a_source_reports_is_refu
     assert!(
         matches!(
             &refused,
-            StorageError::UndoWouldCountTwice {
+            StorageError::SeparationWouldCountTwice {
+                transaction: TransactionId(1),
+                from: TransactionId(3),
                 transactions,
                 cause: crate::storage::CountedTwice::Reported,
-                ..
             } if *transactions == [TransactionId(1), TransactionId(4)]
         ),
         "the provider and the second file each report one purchase at 1.00, which T4 counts: {refused:?}"
     );
     assert_eq!(snapshot(&setup), before, "the refusal changes nothing");
     assert_eq!(setup.counted(), (2, 201));
+    let refused = crate::ops::OpError::from(refused);
+    assert_eq!(refused.code(), "separation_would_count_twice");
+    assert_eq!(
+        refused.to_string(),
+        "separating transaction 1 from transaction 3 would count one purchase more often than a live source reports it, on transactions 1, 4"
+    );
+    let hint = refused.hint();
+    assert!(hint.contains("the mark stays"), "{hint}");
+    assert!(
+        !hint.contains("undo"),
+        "the separation names no undo: {hint}"
+    );
+    assert!(!hint.contains("COFFEE"), "no bank text: {hint}");
 }
 
 // The owner's undo of an approved category change (ADR-0003 decision 5, ADR-0009 decision 5).
