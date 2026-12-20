@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# The nightly property run: runs the whole suite at 10,000 cases and, on a failure, writes report/body.md (the failing tests, their minimal failing steps, and the seeds proptest saved) and exits with the test run's code. Run from the repository root by .github/workflows/nightly-properties.yml. It chooses no label: every failure of this run gets `money-loss` in the workflow.
+set -eo pipefail
+
+mkdir -p report
+rc=0
+PROPTEST_CASES=10000 cargo test --locked -- --color never > report/test.log 2>&1 || rc=$?
+tail -n 40 report/test.log
+if [ "$rc" -eq 0 ]; then
+  exit 0
+fi
+# Each step reads a file, never a pipe that closes early, so a large log cannot make a step fail under pipefail.
+grep -E '^---- |panicked at|Test failed|minimal failing input|^failures:|^    [A-Za-z0-9_:]+$' report/test.log > report/failed.txt || true
+{
+  echo "Failing tests and their minimal failing steps:"
+  echo
+  echo '```text'
+  head -n 80 report/failed.txt
+  echo '```'
+  echo
+  echo "Seeds that proptest saved (each \`cc\` line replays one failure):"
+  echo
+  echo '```text'
+  if [ -d proptest-regressions ]; then
+    find proptest-regressions -type f > report/seed-files.txt
+    while IFS= read -r file; do
+      echo "# $file"
+      grep -E '^cc ' "$file" || true
+    done < report/seed-files.txt
+  fi
+  echo '```'
+} > report/body.md
+exit "$rc"
