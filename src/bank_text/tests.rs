@@ -129,6 +129,7 @@ fn hidden_char() -> impl Strategy<Value = char> {
 }
 
 proptest! {
+    #![proptest_config(crate::proptest_cases::config(256))]
     #[test]
     fn the_served_copy_holds_no_hidden_character_and_at_most_200_characters(text in any::<String>()) {
         let served = served(&text);
@@ -297,6 +298,7 @@ fn merchant_text_an_agent_sends_is_read_as_bank_text() {
 }
 
 proptest! {
+    #![proptest_config(crate::proptest_cases::config(256))]
     #[test]
     fn the_matching_form_holds_no_hidden_character_and_no_repeated_space(text in mixed_text()) {
         let form = matching_form(&text);
@@ -318,6 +320,7 @@ proptest! {
 }
 
 proptest! {
+    #![proptest_config(crate::proptest_cases::config(256))]
     /// The matching form built once for a transaction matches exactly the rules that folding the text again for each rule matches.
     #[test]
     fn the_matching_form_built_once_matches_as_folding_for_each_rule(

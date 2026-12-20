@@ -157,7 +157,7 @@ fn last_categories(entries: &[StoredEntry]) -> BTreeMap<i64, serde_json::Value> 
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(crate::proptest_cases::config(48))]
 
     #[test]
     fn every_category_and_rule_has_its_entry_and_a_preview_or_refusal_writes_none(
