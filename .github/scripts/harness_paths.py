@@ -14,14 +14,11 @@ Cargo.toml is split by meaning: its lint and profile settings (`[lints]` and
 Cargo.toml change that alters no setting at all, such as a comment, is counted
 as a harness change, so that the check fails closed.
 
-One harness path is allowed to change together with other paths: the registry of
-required tests, `.github/required-tests.txt` (ADR-0021 decision 15). It is
-still listed as a harness path, so that the pull request gets the harness
-panel, but it does not make the change mixed. Any other harness path changed
-together with a path that is not a harness path still fails.
-
-Exit codes: 0 when the change is harness only or has no harness path, 1 when
-the change mixes the two, 2 when the check could not run.
+Output: standard output holds each changed harness path, each followed by
+a NUL, and nothing else; standard error holds the listing for a person. Exit
+codes: 0 when the change is harness only or has no harness path, 1 when the
+change mixes the two, 2 when the check could not run, with nothing on standard
+output.
 """
 
 import subprocess
@@ -57,7 +54,6 @@ HARNESS_FILES = frozenset(
 )
 SYMLINK_MODE = "120000"
 CARGO_TOML = "Cargo.toml"
-REGISTRY = ".github/required-tests.txt"
 FOLDED_DIRS = tuple(name.casefold() for name in HARNESS_DIRS)
 FOLDED_FILES = frozenset(name.casefold() for name in HARNESS_FILES | {CARGO_TOML})
 CARGO_HARNESS_KEYS = ("lints", "profile")
@@ -115,53 +111,59 @@ def is_harness(path):
 
 
 def classify(base, head):
-    """Split the paths changed since the merge base into harness paths, other paths, and the registry of required tests.
+    """Split the paths changed since the merge base into harness paths and other paths.
 
-    The registry is a harness path that may change with other paths.
+    Each list holds (path, note) pairs: the bare path, and the reason it is in that list
+    when the path alone does not show it, or an empty note.
     """
     base = git("merge-base", base, head).strip()
-    harness, other, registry = [], [], []
+    harness, other = [], []
     for path, symlink in changed_entries(base, head):
         if symlink:
-            harness.append(f"{path} (symbolic link)")
+            harness.append((path, "symbolic link"))
         elif path == CARGO_TOML:
             lints_or_profile, rest = cargo_parts(base, head)
             if lints_or_profile:
-                harness.append(f"{path} [lints] or [profile.*]")
+                harness.append((path, "[lints] or [profile.*]"))
             if rest:
-                other.append(f"{path} outside [lints] and [profile.*]")
+                other.append((path, "outside [lints] and [profile.*]"))
         elif is_harness(path):
-            (registry if path.casefold() == REGISTRY else harness).append(path)
+            harness.append((path, ""))
         else:
-            other.append(path)
-    return harness, other, registry
+            other.append((path, ""))
+    return harness, other
+
+
+def listing(kind, entries):
+    """Return one line for a person for each (path, note) pair, labelled with its kind."""
+    return [f"  {kind} {path}" + (f" ({note})" if note else "") for path, note in entries]
 
 
 def main(argv):
+    """Print the changed harness paths for Keel and the listing for a person; return the exit code."""
     if len(argv) != 3:
         print("usage: harness_paths.py BASE HEAD", file=sys.stderr)
         return 2
     base, head = argv[1], argv[2]
     try:
-        harness, other, registry = classify(base, head)
+        harness, other = classify(base, head)
     except (subprocess.CalledProcessError, tomllib.TOMLDecodeError, UnicodeDecodeError) as err:
         detail = getattr(err, "stderr", "") or str(err)
-        print(f"::error::The harness-path check could not run: {detail.strip()}")
+        print(f"::error::The harness-path check could not run: {detail.strip()}", file=sys.stderr)
         return 2
-    print(f"Changes from the merge base of {base} and {head}:")
-    for path in harness + registry:
-        print(f"  harness: {path}")
-    for path in other:
-        print(f"  other:   {path}")
+    lines = [f"Changes from the merge base of {base} and {head}:"]
+    lines += listing("harness:", harness) + listing("other:  ", other)
     if harness and other:
-        print(
+        lines.append(
             "::error::This change touches a harness path and another path. "
             "A pull request that changes a harness path changes nothing else "
             "(ADR-0021 decision 15)."
         )
-        return 1
-    print("Harness-path check passed.")
-    return 0
+    else:
+        lines.append("Harness-path check passed.")
+    print("\n".join(lines), file=sys.stderr)
+    sys.stdout.write("".join(f"{path}\0" for path, _ in harness))
+    return 1 if harness and other else 0
 
 
 if __name__ == "__main__":

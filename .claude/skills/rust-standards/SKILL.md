@@ -12,7 +12,7 @@ The rules that bind Rust code in this repository, each quoted from the record or
 ## When to Use
 
 - Before writing or changing a `.rs` file, `Cargo.toml`, or a test.
-- When reviewing a pull request that changes Rust code. The review itself runs as [ADR-0027](../../../docs/decisions/0027-pull-request-review.md) sets out, with the review skill of issue #48.
+- When reviewing a pull request that changes Rust code. The review itself runs as [ADR-0027](../../../docs/decisions/0027-pull-request-review.md) sets out, with Keel review (`/keel:review <n>`).
 - Together with `money-correctness` when the code touches an amount, a total, the journal, or bank facts.
 
 ## Process
@@ -39,7 +39,7 @@ The rules that bind Rust code in this repository, each quoted from the record or
 - "No `unwrap` or `expect` outside tests. A lint refuses them." ([ADR-0026](../../../docs/decisions/0026-test-strategy-and-engineering-standards.md) decision 15)
 - "An `allow` attribute and an ignored test each need a written reason. Built-in lints enforce it." (ADR-0026 decision 20)
 - "A panic ends the process with a non-zero code, and the service manager restarts it. A server never runs on after a panic." (ADR-0026 decision 17)
-- "A pull request that changes a harness path changes nothing else." ([ADR-0021](../../../docs/decisions/0021-gates-and-harness-build-order.md) decision 15) That decision lists the harness paths, among them the lint and profile settings in `Cargo.toml`, `deny.toml`, and `.cargo/`; read the list there before changing any file outside `src/` and `tests/`. The one exception is `.github/required-tests.txt`, which may change with product code.
+- "A pull request that changes a harness path changes nothing else." ([ADR-0021](../../../docs/decisions/0021-gates-and-harness-build-order.md) decision 15) That decision lists the harness paths, among them the lint and profile settings in `Cargo.toml`, `deny.toml`, and `.cargo/`; read the list there before changing any file outside `src/` and `tests/`.
 
 ### Errors
 

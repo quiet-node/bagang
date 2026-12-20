@@ -1,4 +1,4 @@
-# Tests that a decision record requires, one per line: the test's full path (module path and function name), a vertical bar, and the decision that requires it. CI fails when a listed test does not exist (ADR-0026, Required tests). A decision that requires a test adds its row in the same pull request.
+# Tests that a decision record requires, one per line: the test's full path (module path and function name), a vertical bar, and the decision that requires it. CI fails when a listed test does not exist (ADR-0026, Required tests). The test is added by the pull request that changes product code; its row is added afterwards by a pull request that changes harness paths alone, and a row is deleted or changed only by such a pull request.
 storage::imports::tests::syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once | ADR-0026 decision 1
 storage::undo::tests::a_batch_applied_and_undone_leaves_the_state_as_it_was | ADR-0026 decision 2
 storage::undo::tests::a_correction_applied_and_undone_leaves_the_state_as_it_was | ADR-0026 decision 2

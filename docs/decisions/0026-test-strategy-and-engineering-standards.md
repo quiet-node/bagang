@@ -38,7 +38,7 @@ A property test states a rule that must always hold and checks it against many g
 11. **Plaid client.** It is tested on every pull request against recorded responses. Calls to the live Sandbox run in a separate workflow that the owner starts, and they are not part of the required check ([ADR-0013](0013-bank-client-and-connecting-a-bank.md)).
 12. **Tests never touch real data.** They use a temporary data folder and a port of their own. How a test gets them is set in [ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 18.
 
-The tests that these decisions require are listed in `.github/required-tests.txt`, one row for each test: its full path (module path and function name) and the decision that requires it. CI fails, naming the test, when a listed test does not exist. A decision that requires a test adds its row in the same pull request.
+The tests that these decisions require are listed in `.github/required-tests.txt`, one row for each test: its full path (module path and function name) and the decision that requires it. CI fails, naming the test, when a listed test does not exist. The registry is a harness path ([ADR-0021](0021-gates-and-harness-build-order.md) decision 15), so it never changes in the same pull request as product code: the pull request that changes product code adds the test, and a later pull request that changes harness paths alone adds the row and names the decision. A row is deleted or changed only in such a pull request, which gets the rules-weakening review.
 
 ### Areas always written test first
 

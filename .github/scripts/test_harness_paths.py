@@ -5,16 +5,22 @@ Usage: test_harness_paths.py
 
 Each case starts from the same base commit, applies its changes on a branch,
 and expects the exit code of the check: 0 passes, 1 fails as mixed, and 2 means
-the check could not run.
+the check could not run. Every case also checks the output contract: standard output holds only the
+changed harness paths, each followed by a NUL, and nothing when the check could
+not run. A last check fails when `paths.rules` in `.claude/keel.toml` names
+other paths than the check does.
 """
 
+import importlib.util
 import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().with_name("harness_paths.py")
+KEEL_CONFIG = CHECK.parents[2] / ".claude" / "keel.toml"
 
 CARGO = """[package]
 name = "bagang"
@@ -41,7 +47,6 @@ BASE_FILES = {
     "CODEOWNERS": "* @owner\n",
     "clippy.toml": "allow-unwrap-in-tests = true\n",
     ".github/workflows/ci.yml": "name: CI\n",
-    ".github/required-tests.txt": "a::tests::kept | ADR-0026 decision 1\n",
     ".claude/settings.json": "{}\n",
     "docs/decisions/0019-license-and-repository.md": "# ADR-0019\n",
     "docs/decisions/0020-code-layout-and-rust-tools.md": "# ADR-0020\n",
@@ -58,8 +63,6 @@ PROFILE_AND_DEPENDENCY = DEPENDENCY.replace("overflow-checks = true", "overflow-
 DOTTED_PROFILE = CARGO.replace("[package]\n", "profile.dev.overflow-checks = false\n\n[package]\n")
 COMMENT = CARGO.replace("[lints.rust]\n", "[lints.rust]\n# A comment.\n")
 CAP_LINTS = '[build]\nrustflags = ["--cap-lints", "allow"]\n'
-
-REGISTRY = "a::tests::kept | ADR-0026 decision 1\na::tests::new | ADR-0026 decision 2\n"
 
 
 # Each case: name, changes as {path: new text, or None to delete, or ("rename", new path),
@@ -111,17 +114,18 @@ CASES = [
     ("rust-toolchain and src", {"rust-toolchain": "1.88.0\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
     ("harness only, base branch moved on with product code", {".github/workflows/ci.yml": "name: CI 2\n"}, {"src/lib.rs": "//! On main.\n"}, 0),
     ("no change", {}, None, 0),
-    ("registry only", {".github/required-tests.txt": REGISTRY}, None, 0),
-    ("registry and src", {".github/required-tests.txt": REGISTRY, "src/lib.rs": "//! Changed.\n"}, None, 0),
-    ("registry and README", {".github/required-tests.txt": REGISTRY, "README.md": "# Changed\n"}, None, 0),
-    ("registry and another harness file", {".github/required-tests.txt": REGISTRY, ".github/workflows/ci.yml": "name: CI 2\n"}, None, 0),
-    ("registry, another harness file and src", {".github/required-tests.txt": REGISTRY, ".github/workflows/ci.yml": "name: CI 2\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
-    ("registry, CLAUDE.md and src", {".github/required-tests.txt": REGISTRY, "CLAUDE.md": "# Changed\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
-    ("registry, a gate record and src", {".github/required-tests.txt": REGISTRY, "docs/decisions/0027-pull-request-review.md": "# Changed\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
-    ("registry as a symbolic link, with src", {".github/required-tests.txt": ("symlink", "../src/rows.txt"), "src/lib.rs": "//! Changed.\n"}, None, 1),
-    ("a file that only starts like the registry, with src", {".github/required-tests.txt.bak": "x\n", "src/lib.rs": "//! Changed.\n"}, None, 1),
-    ("the registry name outside .github, with .github", {"docs/required-tests.txt": "x\n", ".github/workflows/ci.yml": "name: CI 2\n"}, None, 1),
-    ("registry renamed within .github, with src", {".github/required-tests.txt": ("rename", ".github/rows.txt"), "src/lib.rs": "//! Changed.\n"}, None, 1),
+]
+
+# Cases whose standard output is checked exactly: name, changes, and the harness paths the check
+# prints, in order, each followed by a NUL.
+OUTPUT_CASES = [
+    ("product only prints nothing", {"src/lib.rs": "//! Changed.\n"}, []),
+    ("harness only prints the path", {".github/workflows/ci.yml": "name: CI 2\n"}, [".github/workflows/ci.yml"]),
+    ("mixed prints only the harness path", {".github/workflows/ci.yml": "name: CI 2\n", "src/lib.rs": "//! Changed.\n"}, [".github/workflows/ci.yml"]),
+    ("Cargo.toml lint change prints the bare name", {"Cargo.toml": LINT, "src/lib.rs": "//! Changed.\n"}, ["Cargo.toml"]),
+    ("Cargo.toml dependency change prints nothing", {"Cargo.toml": DEPENDENCY}, []),
+    ("symlink prints the bare name", {"docs/readme-link.md": ("symlink", "../README.md")}, ["docs/readme-link.md"]),
+    ("rename within .github prints both names", {".github/workflows/ci.yml": ("rename", ".github/workflows/main.yml")}, [".github/workflows/ci.yml", ".github/workflows/main.yml"]),
 ]
 
 # Case variants of harness names, each added with a src change. Each must fail as mixed and be
@@ -170,7 +174,7 @@ def write(repo, files):
 
 
 def run_case(changes, base_moves, base="main"):
-    """Build the case in a fresh repository and return the check's exit code and output."""
+    """Build the case in a fresh repository and return the check's exit code, standard output, and standard error."""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
         git(repo, "init", "-q", "-b", "main")
@@ -187,7 +191,27 @@ def run_case(changes, base_moves, base="main"):
             [sys.executable, str(CHECK), base, "change"],
             cwd=repo, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"},
         )
-        return result.returncode, result.stdout + result.stderr
+        return result.returncode, result.stdout, result.stderr
+
+
+def printed_paths(stdout):
+    """Return the paths of a NUL-separated standard output, or None when it breaks the contract.
+
+    The contract: empty, or paths that each end with a NUL and hold no line break.
+    """
+    if stdout and not stdout.endswith("\0") or "\n" in stdout:
+        return None
+    return stdout.split("\0")[:-1]
+
+
+def keel_list_differences():
+    """Return the paths that only paths.rules of keel.toml, or only harness_paths.py, names."""
+    spec = importlib.util.spec_from_file_location("harness_paths", CHECK)
+    check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check)
+    named = set(check.HARNESS_DIRS) | check.HARNESS_FILES
+    listed = set(tomllib.loads(KEEL_CONFIG.read_text())["paths"]["rules"])
+    return sorted(listed ^ named)
 
 
 def main():
@@ -203,20 +227,23 @@ def main():
             print(output)
 
     for name, changes, base_moves, expected in CASES:
-        code, output = run_case(changes, base_moves)
-        report(name, expected, code, output, code == expected)
+        code, stdout, stderr = run_case(changes, base_moves)
+        report(name, expected, code, stdout + stderr,
+               code == expected and printed_paths(stdout) is not None)
+    for name, changes, paths in OUTPUT_CASES:
+        code, stdout, stderr = run_case(changes, None)
+        report(name, f"0 or 1 printing {paths}", code, repr(stdout) + "\n" + stderr,
+               code in (0, 1) and printed_paths(stdout) == paths)
     for path, text in CASE_VARIANTS:
-        code, output = run_case({path: ("index", text), "src/lib.rs": "//! Changed.\n"}, None)
-        report(f"case variant {path} and src", 1, code, output,
-               code == 1 and f"harness: {path}\n" in output)
-    code, output = run_case({".github/required-tests.txt": REGISTRY, "src/lib.rs": "//! Changed.\n"}, None)
-    report("registry and src: the registry is listed as harness and src as other", 0, code, output,
-           code == 0 and "harness: .github/required-tests.txt\n" in output
-           and "other:   src/lib.rs\n" in output)
-    code, output = run_case({".GitHub/Required-Tests.txt": ("index", REGISTRY), "src/lib.rs": "//! Changed.\n"}, None)
-    report("registry name in another case, with src", 0, code, output, code == 0)
-    code, output = run_case({}, None, base="0" * 40)
-    report("unknown base commit", 2, code, output, code == 2)
+        code, stdout, stderr = run_case({path: ("index", text), "src/lib.rs": "//! Changed.\n"}, None)
+        report(f"case variant {path} and src", 1, code, repr(stdout) + "\n" + stderr,
+               code == 1 and printed_paths(stdout) == [path])
+    code, stdout, stderr = run_case({}, None, base="0" * 40)
+    report("unknown base commit prints nothing", 2, code, repr(stdout) + "\n" + stderr,
+           code == 2 and stdout == "")
+    differences = keel_list_differences()
+    report("keel.toml paths.rules names the paths harness_paths.py names", "no difference",
+           differences, "", not differences)
     print(f"{total - failures} of {total} cases passed.")
     return 1 if failures else 0
 
