@@ -3,8 +3,9 @@
 
 Usage: fail_before_pass.py [--trigger-only]
 
-With --trigger-only the script only decides whether the check runs: it appends
-`triggered=true` to the file named by GITHUB_OUTPUT when it does, and builds nothing.
+With --trigger-only the script only decides whether the check runs: when it does, it
+appends `triggered=true` and `labels=` with the tickets' labels in the TICKET_LABELS
+form to the file named by GITHUB_OUTPUT, and it builds nothing.
 
 Environment: BASE_SHA and HEAD_SHA name the pull request's base and head commits;
 PR_BRANCH is its head branch and PR_BODY its description. TICKET_LABELS replaces the
@@ -300,8 +301,9 @@ def main():
             print("Fail-before-pass check triggered.")
             output = os.environ.get("GITHUB_OUTPUT")
             if output:
+                labels = ";".join(",".join(sorted(ticket)) for ticket in tickets)
                 with open(output, "a", encoding="utf-8") as handle:
-                    handle.write("triggered=true\n")
+                    handle.write(f"labels={labels}\ntriggered=true\n")
             return 0
         added = added_should_panic(git(repo, "diff", "-U0", f"{merge_base}...{head}", "--", "src", "tests"))
         if added:
