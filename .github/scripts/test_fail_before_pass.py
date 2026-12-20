@@ -164,6 +164,8 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "/nonexistent"}, 2, "could not run"),
     ("cargo output that is not JSON means the check could not run",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "BAD_CARGO"}, 2, "could not run"),
+    ("an old-side test binary that cannot start means the check could not run",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "UNSTARTABLE_CARGO"}, 2, "could not run"),
 ]
 
 
@@ -262,6 +264,22 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900):
             # A cargo that succeeds and prints a line that is not JSON.
             fake = Path(tmp) / "cargo"
             fake.write_text("#!/bin/sh\necho '{not json'\n")
+            fake.chmod(0o755)
+            environment = {**environment, "CARGO": str(fake)}
+        if environment.get("CARGO") == "UNSTARTABLE_CARGO":
+            # A cargo whose builds give, in turn: a head binary that lists one test, a merge-base
+            # binary that lists none, and an old-side binary that cannot be executed.
+            stubs = Path(tmp) / "stubs"
+            stubs.mkdir()
+            for n, (text, mode) in enumerate([("#!/bin/sh\necho 't: test'\n", 0o755), ("#!/bin/sh\n", 0o755), ("x", 0o644)], 1):
+                (stubs / f"bin{n}").write_text(text)
+                (stubs / f"bin{n}").chmod(mode)
+            fake = stubs / "cargo"
+            fake.write_text(
+                f'#!/bin/sh\nn=$(($(cat {stubs}/count 2>/dev/null || echo 0) + 1))\necho $n > {stubs}/count\n'
+                f'echo "{{\\"reason\\":\\"compiler-artifact\\",\\"profile\\":{{\\"test\\":true}},'
+                f'\\"target\\":{{\\"kind\\":[\\"lib\\"],\\"name\\":\\"demo\\"}},\\"executable\\":\\"{stubs}/bin$n\\"}}"\n'
+            )
             fake.chmod(0o755)
             environment = {**environment, "CARGO": str(fake)}
         if "GH_LABELS" in environment:
