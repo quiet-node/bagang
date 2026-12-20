@@ -41,12 +41,15 @@ UNIT_CASES = [
     ("a ticket from Closes", fbp.ticket_numbers("Closes #12.\n"), [12]),
     ("a ticket from Part of", fbp.ticket_numbers("Part of #7"), [7]),
     ("a ticket named in a link is not a ticket", fbp.ticket_numbers("See #5 and issue 6"), []),
-    ("a bug ticket runs the check", fbp.decide_trigger({"bug"}, "feat/1-x", ["src/a.rs"]), (True, "")),
-    ("a money-loss ticket runs the check", fbp.decide_trigger({"money-loss"}, "feat/1-x", ["tests/a.rs"]), (True, "")),
-    ("a fix branch runs the check", fbp.decide_trigger(set(), "fix/1-x", ["src/a.rs"]), (True, "")),
-    ("a flaky-test ticket skips it", fbp.decide_trigger({"bug", "flaky-test"}, "fix/1-x", ["src/a.rs"]), (False, "the ticket carries flaky-test")),
-    ("a change with no src or tests file skips it", fbp.decide_trigger({"bug"}, "fix/1-x", ["README.md"]), (False, "the change touches no src/ or tests/ file")),
-    ("a feature ticket skips it", fbp.decide_trigger({"enhancement"}, "feat/1-x", ["src/a.rs"])[0], False),
+    ("a bug ticket runs the check", fbp.decide_trigger([{"bug"}], "feat/1-x", ["src/a.rs"]), (True, "")),
+    ("a money-loss ticket runs the check", fbp.decide_trigger([{"money-loss"}], "feat/1-x", ["tests/a.rs"]), (True, "")),
+    ("a fix branch runs the check", fbp.decide_trigger([], "fix/1-x", ["src/a.rs"]), (True, "")),
+    ("a flaky-test ticket skips it", fbp.decide_trigger([{"bug", "flaky-test"}], "fix/1-x", ["src/a.rs"]), (False, "the ticket carries flaky-test")),
+    ("a fix branch whose only ticket is flaky-test skips it", fbp.decide_trigger([{"flaky-test"}], "fix/1-x", ["src/a.rs"]), (False, "the ticket carries flaky-test")),
+    ("another ticket's flaky-test does not skip a bug ticket", fbp.decide_trigger([{"bug"}, {"flaky-test"}], "feat/1-x", ["src/a.rs"]), (True, "")),
+    ("another ticket's flaky-test does not skip a fix branch", fbp.decide_trigger([{"enhancement"}, {"flaky-test"}], "fix/1-x", ["src/a.rs"]), (True, "")),
+    ("a change with no src or tests file skips it", fbp.decide_trigger([{"bug"}], "fix/1-x", ["README.md"]), (False, "the change touches no src/ or tests/ file")),
+    ("a feature ticket skips it", fbp.decide_trigger([{"enhancement"}], "feat/1-x", ["src/a.rs"])[0], False),
     ("a guard row", fbp.guard_tests("Intro\n\nGuard tests:\n- a::tests::keeps_x: it holds on old code by design\n\nMore"), {"a::tests::keeps_x": "it holds on old code by design"}),
     ("a guard row with no reason is not a guard", fbp.guard_tests("Guard tests:\n- a::tests::keeps_x\n"), {}),
     ("no guard section", fbp.guard_tests("Closes #1"), {}),
@@ -112,6 +115,10 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": PASSING_TEST}], {"PR_BRANCH": "feat/1-add", "TICKET_LABELS": "enhancement"}, 0, "skipped"),
     ("a flaky-test ticket skips the check",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": PASSING_TEST}], {"PR_BRANCH": "fix/1-add", "TICKET_LABELS": "bug,flaky-test"}, 0, "carries flaky-test"),
+    ("naming another ticket that carries flaky-test does not skip the check",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": PASSING_TEST}],
+     {"PR_BRANCH": "feat/1-add", "PR_BODY": "Closes #1\nPart of #2\n", "TICKET_LABELS": None, "GH_LABELS": {1: "bug", 2: "flaky-test"}}, 1,
+     "passes on the old code and is not listed under Guard tests:"),
     ("a change that touches no src or tests file skips the check",
      [{"README.md": "# changed\n"}], {"PR_BRANCH": "fix/1-add"}, 0, "touches no src/ or tests/ file"),
     ("a missing cargo means the check could not run",
@@ -215,10 +222,20 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900):
             fake.write_text("#!/bin/sh\necho '{not json'\n")
             fake.chmod(0o755)
             environment = {**environment, "CARGO": str(fake)}
+        if "GH_LABELS" in environment:
+            # A gh that prints the labels of each ticket, as `gh issue view <n> --json labels` does.
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            cases = "".join(f"  {number}) echo {labels};;\n" for number, labels in environment["GH_LABELS"].items())
+            (bin_dir / "gh").write_text(f'#!/bin/sh\ncase "$3" in\n{cases}esac\n')
+            (bin_dir / "gh").chmod(0o755)
+            environment = {key: value for key, value in environment.items() if key != "GH_LABELS"}
+            environment["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+        env = {**os.environ, "BASE_SHA": base, "HEAD_SHA": head, "PR_BODY": "Closes #1\n", "TICKET_LABELS": "bug", **environment}
         try:
             result = subprocess.run(
                 [sys.executable, str(CHECK), *args], cwd=repo, capture_output=True, text=True, timeout=timeout,
-                env={**os.environ, "BASE_SHA": base, "HEAD_SHA": head, "PR_BODY": "Closes #1\n", "TICKET_LABELS": "bug", **environment},
+                env={key: value for key, value in env.items() if value is not None},
             )
         except subprocess.TimeoutExpired:
             return "timeout", ""
