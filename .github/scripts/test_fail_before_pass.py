@@ -3,7 +3,11 @@
 
 Usage: test_fail_before_pass.py
 
-The first part checks each verdict and rule on text. The second part builds a
+CI_WORKFLOW names the workflow file whose fail-before-pass job is checked,
+`.github/workflows/ci.yml` by default.
+
+The first part checks each verdict and rule on text, and the shape of the job in the
+workflow. The second part builds a
 throwaway git repository holding a small crate, applies a change on a branch, runs
 the check as CI does, and expects its exit code (0 passes or skips, 1 refuses, 2
 could not run) and text that the output must hold.
@@ -11,6 +15,7 @@ could not run) and text that the output must hold.
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -20,6 +25,7 @@ CHECK = Path(__file__).resolve().with_name("fail_before_pass.py")
 spec = importlib.util.spec_from_file_location("fail_before_pass", CHECK)
 fbp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fbp)
+WORKFLOW = Path(os.environ.get("CI_WORKFLOW", CHECK.parents[1] / "workflows" / "ci.yml"))
 
 
 def result(passed=0, failed=0, ignored=0):
@@ -70,6 +76,32 @@ UNIT_CASES = [
     ("a failure at the head", fbp.judge(["fail", "fail"], ["pass", "fail"], False), "the test does not pass at the head (pass, fail)"),
     ("a guard does not excuse a refused verdict", fbp.judge(["absent", "absent"], ["pass", "pass"], True), "the old side's verdict is absent"),
 ]
+
+
+def job_steps(workflow, job):
+    """Return the text of each step of a job in the workflow text."""
+    match = re.search(rf"^  {job}:\n(.*?)(?=^  \S|\Z)", workflow, re.M | re.S)
+    return re.split(r"^      - ", match.group(1), flags=re.M)[1:] if match else []
+
+
+def workflow_cases(workflow):
+    """Return (name, holds) for each rule on the fail-before-pass job in the workflow text."""
+    steps = job_steps(workflow, "fail-before-pass")
+    script = next((step for step in steps if "id: script" in step), None)
+    tests = [i for i, step in enumerate(steps) if "run: python3 .github/scripts/test_fail_before_pass.py" in step]
+    readers = [step for step in steps if 'PR_BODY="$(cat "$RUNNER_TEMP/pr-body")"' in step]
+    return [
+        ("the description is read when the job runs, not from the event",
+         script is not None and "github.event.pull_request.body" not in "".join(steps)
+         and re.search(r'gh pr view "\$PR_NUMBER" [^\n]*--json body[^\n]*> "\$RUNNER_TEMP/pr-body"', script) is not None),
+        ("the trigger step and the check step both read the description from that file",
+         len(readers) == 2 and script in readers),
+        ("the check's own tests run on a pull request only when it changes the script or those tests",
+         script is not None and len(tests) == 1 and steps.index(script) < tests[0]
+         and "if: github.event_name != 'pull_request' || steps.script.outputs.tests == 'true'" in steps[tests[0]]
+         and re.search(r'git diff --quiet "\$PR_BASE\.\.\.\$PR_HEAD" -- "\$script" \.github/scripts/test_fail_before_pass\.py; then\n\s*echo "tests=true" >> "\$GITHUB_OUTPUT"', script) is not None),
+    ]
+
 
 LIB = "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]\nmod tests;\n"
 TESTS = "use super::*;\n\n#[test]\nfn adds_zero() {\n    assert_eq!(add(1, 0), 1);\n}\n"
@@ -259,6 +291,11 @@ def main():
         if not ok:
             failures += 1
             print(f"     expected {expected!r}, got {actual!r}")
+    for name, holds in workflow_cases(WORKFLOW.read_text()):
+        total += 1
+        print(f"{'ok' if holds else 'FAIL':4} workflow: {name}")
+        if not holds:
+            failures += 1
     for name, commits, environment, expected, text in E2E_CASES:
         total += 1
         code, output = run_case(commits, environment)
