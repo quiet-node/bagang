@@ -6443,8 +6443,33 @@ fn owner_repairs(
                         .blocking_recv()
                         .unwrap();
                     match separated {
-                        Ok((_, ended)) => {
-                            prop_assert!(ended, "the mark the undo refused is in place")
+                        Ok((separation, ended)) => {
+                            prop_assert!(ended, "the mark the undo refused is in place");
+                            // The transaction the mark kept is not counted, since link moves are followed only from a transaction that is not counted, so the owner's undo of the separation is refused and changes nothing (ADR-0006 decision 9).
+                            let separation = separation.unwrap();
+                            let read = || {
+                                let conn = rusqlite::Connection::open(&copy).unwrap();
+                                (marked_in(&conn), counted_counts(&conn))
+                            };
+                            let before = read();
+                            let undone = database
+                                .write(owner(Operation::Undo), Mode::Save, move |journal| {
+                                    journal.owner_undo(separation)
+                                })
+                                .blocking_recv()
+                                .unwrap();
+                            prop_assert!(
+                                matches!(
+                                    undone,
+                                    Err(StorageError::UndoKeptNotCounted { batch, transaction, of })
+                                        if batch == separation
+                                            && transaction == marked
+                                            && of.0 == marks[place].2
+                                ),
+                                "{:?}",
+                                undone
+                            );
+                            prop_assert_eq!(read(), before, "the refusal changes nothing");
                         }
                         Err(StorageError::UndoWouldCountTwice { .. }) => continue 'tries,
                         Err(error) => prop_assert!(false, "{error:?}"),

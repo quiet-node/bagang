@@ -280,3 +280,38 @@ fn the_separation_names_both_transactions_and_takes_no_preview_flag() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_owner_s_undo_of_a_separation_is_refused_after_the_kept_transaction_was_marked_onto_the_separated_one()
+ {
+    let fixture = fixture();
+    let kept = fixture.posted("2026-12-01");
+    let copy = fixture.posted("2026-12-03");
+    fixture.mark(Caller::Owner, copy, kept).await.unwrap();
+    let answer = fixture.separate(Caller::Owner, copy, kept).await.unwrap();
+    let separated = answer.batch.unwrap();
+    fixture.mark(Caller::Owner, kept, copy).await.unwrap();
+    let batches = batch_ids(&fixture.path).len();
+
+    let request = OwnerUndoRequest { batch: separated };
+    let error = owner_undo(&fixture.database, Caller::Owner, request, now())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), "undo_kept_not_counted");
+    assert!(
+        matches!(
+            error,
+            OpError::UndoKeptNotCounted { batch, transaction, of }
+                if batch == separated && transaction == copy && of == kept
+        ),
+        "{error:?}"
+    );
+    assert_eq!(fixture.counted(), [false, true], "the purchase counts once");
+    assert_eq!(duplicates(&fixture.path), [Some(copy), None]);
+    assert_eq!(
+        batch_ids(&fixture.path).len(),
+        batches,
+        "no batch is written"
+    );
+}

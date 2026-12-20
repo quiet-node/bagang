@@ -189,6 +189,11 @@ fn every_error() -> Vec<OpError> {
             transaction: TransactionId(5),
             from: TransactionId(4),
         },
+        OpError::UndoKeptNotCounted {
+            batch: BatchId(3),
+            transaction: TransactionId(5),
+            of: TransactionId(4),
+        },
         OpError::RuleNotFound { rule: RuleId(4) },
         OpError::CategoryDiffers {
             current: Some(CategoryId(2)),
@@ -281,7 +286,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::KeptNotCounted { .. }
             | OpError::TransactionPending { .. }
             | OpError::AlreadyMarked { .. }
-            | OpError::NotSeparable { .. } => {}
+            | OpError::NotSeparable { .. }
+            | OpError::UndoKeptNotCounted { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
             | OpError::CategoryKindUnchanged { .. }
@@ -384,6 +390,7 @@ fn codes_are_stable() {
             "transaction_not_in_queue",
             "transaction_pending",
             "transfer_needs_full_key",
+            "undo_kept_not_counted",
             "undo_would_count_twice",
             "unknown_operation",
             "unreadable_rows",
@@ -481,6 +488,14 @@ fn a_storage_error_maps_to_its_code() {
             from: TransactionId(4),
         }),
         "not_separable"
+    );
+    assert_eq!(
+        code(StorageError::UndoKeptNotCounted {
+            batch: BatchId(3),
+            transaction: TransactionId(5),
+            of: TransactionId(4),
+        }),
+        "undo_kept_not_counted"
     );
     let refused = OpError::from(StorageError::UndoWouldCountTwice {
         batch: BatchId(7),

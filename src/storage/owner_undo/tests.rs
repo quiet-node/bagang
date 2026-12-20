@@ -535,12 +535,74 @@ proptest! {
         }
         let before = state(&setup.path, &setup.accounts);
         if let Some(batch) = setup.apply(tested, &imports) {
-            prop_assert_ne!(&state(&setup.path, &setup.accounts), &before);
-            let (_, undone) = setup.undo(batch).unwrap();
-            prop_assert!(undone.left.is_empty());
+            let applied = state(&setup.path, &setup.accounts);
+            prop_assert_ne!(&applied, &before);
+            match setup.undo(batch) {
+                Ok((_, undone)) => prop_assert!(undone.left.is_empty()),
+                // The undo of a separation whose kept transaction is not counted, as when its import is excluded, is refused and changes nothing (ADR-0006 decision 9).
+                Err(StorageError::UndoKeptNotCounted { of, .. }) => {
+                    prop_assert!(matches!(tested, Step::Separate(..)));
+                    prop_assert!(!transactions(&setup.path).iter().any(|stored| stored.id == of && stored.counted));
+                    prop_assert_eq!(state(&setup.path, &setup.accounts), applied);
+                    return Ok(());
+                }
+                Err(error) => prop_assert!(false, "{error:?}"),
+            }
         }
         prop_assert_eq!(state(&setup.path, &setup.accounts), before);
     }
+
+    /// ADR-0006 decision 9: after any later owner changes, the owner's undo of a separation either marks the transaction again onto a kept transaction that is counted, or leaves a transaction marked since as it is, or is refused while the kept transaction is not counted and changes nothing, so it never builds a mark onto a transaction that is not counted, such as two transactions marked as duplicates of each other.
+    #[test]
+    fn the_owner_s_undo_of_a_separation_after_later_changes_never_keeps_a_transaction_that_is_not_counted(
+        earlier in steps(),
+        (marked, kept) in (0..3usize, 0..3usize),
+        later in steps(),
+    ) {
+        let setup = setup(3);
+        let imports: Vec<ImportId> = setup
+            .accounts
+            .iter()
+            .zip([1234, 1234, -500])
+            .map(|(account, amount)| setup.import(*account, amount))
+            .collect();
+        for step in earlier {
+            setup.apply(step, &imports);
+        }
+        let Some(_) = setup.apply(Step::Mark(marked, kept), &imports) else {
+            return Ok(());
+        };
+        let held = transactions(&setup.path);
+        let (marked, kept) = (held[marked].id, held[kept].id);
+        let separation = setup.separate(marked, kept).unwrap().0.unwrap();
+        for step in later {
+            setup.apply(step, &imports);
+        }
+        let before = snapshot(&setup);
+
+        match setup.undo(separation) {
+            Ok((_, undone)) if undone.left.is_empty() => {
+                prop_assert_eq!(duplicates(&setup.path)[index(marked)], Some(kept));
+                prop_assert!(transactions(&setup.path)[index(kept)].counted, "the kept transaction is counted");
+            }
+            Ok((_, undone)) => {
+                prop_assert_eq!(undone.left, [Record::Transaction(marked)]);
+                prop_assert_eq!(snapshot(&setup).0, before.0, "a transaction marked since is left as it is");
+            }
+            Err(StorageError::UndoKeptNotCounted { batch, transaction, of }) => {
+                prop_assert_eq!((batch, transaction, of), (separation, marked, kept));
+                prop_assert!(!transactions(&setup.path)[index(kept)].counted);
+                prop_assert_eq!(snapshot(&setup), before, "the refusal changes nothing");
+                prop_assert_eq!(undone_batch(&setup, separation), None);
+            }
+            Err(error) => prop_assert!(false, "{error:?}"),
+        }
+    }
+}
+
+/// The place of `transaction` among the stored transactions, which are numbered from 1.
+fn index(transaction: TransactionId) -> usize {
+    usize::try_from(transaction.0 - 1).unwrap()
 }
 
 #[test]
@@ -1123,15 +1185,69 @@ fn the_owner_separates_a_file_s_row_from_the_copy_a_removal_moved_the_provider_s
     );
 }
 
+/// Two purchases of 12.34 that one file each reports, T1 on 2026-12-01 and T2 on 2026-12-02, T2 marked by the owner as a duplicate of T1, and the owner's separation of T2 from T1 while no link moved. Returns the imports of T1 and T2, the mark's batch, and the separation's batch.
+fn a_mark_separated_while_no_link_moved(setup: &Setup) -> (ImportId, ImportId, BatchId, BatchId) {
+    let account = setup.accounts[0];
+    let first = setup.import_on(account, 1234, "2026-12-01");
+    let second = setup.import_on(account, 1234, "2026-12-02");
+    let mark = setup
+        .mark(TransactionId(2), TransactionId(1))
+        .unwrap()
+        .unwrap();
+    let separation = assert_separated(setup, TransactionId(2), TransactionId(1), TransactionId(1));
+    assert_eq!(counted_ids(setup), [1, 2]);
+    (first, second, mark, separation)
+}
+
+/// Asserts the owner's undo of `separation` is refused, naming `transaction` and `of`, the transaction its mark kept, which is not counted, and that the refusal changes nothing.
+fn assert_undo_of_separation_refused(
+    setup: &Setup,
+    separation: BatchId,
+    transaction: TransactionId,
+    of: TransactionId,
+) -> StorageError {
+    let before = snapshot(setup);
+    let count = setup.counted();
+    assert!(
+        !transactions(&setup.path)
+            .iter()
+            .any(|stored| stored.id == of && stored.counted),
+        "the kept transaction is not counted"
+    );
+
+    let refused = setup.undo(separation).unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoKeptNotCounted { batch, transaction: named, of: kept }
+                if *batch == separation && *named == transaction && *kept == of
+        ),
+        "the restored mark would keep a transaction that is not counted: {refused:?}"
+    );
+    assert_eq!(snapshot(setup), before, "the refusal changes nothing");
+    assert_eq!(setup.counted(), count);
+    assert_eq!(
+        undone_batch(setup, separation),
+        None,
+        "the separation stands"
+    );
+    refused
+}
+
 #[test]
 fn the_owner_s_undo_of_a_separation_marks_the_row_again_and_the_owner_can_separate_it_again() {
-    let setup = setup(0);
-    let mark =
-        a_file_s_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_amount(
-            &setup,
-        );
+    let setup = setup(1);
+    let account = setup.accounts[0];
+    setup.import_on(account, 1234, "2026-12-01");
+    setup.import_on(account, 1234, "2026-12-02");
+    let mark = setup
+        .mark(TransactionId(2), TransactionId(1))
+        .unwrap()
+        .unwrap();
     let marked = snapshot(&setup);
-    let separation = assert_separated(&setup, TransactionId(2), TransactionId(3), TransactionId(1));
+    let separation = assert_separated(&setup, TransactionId(2), TransactionId(1), TransactionId(1));
+    assert_eq!(setup.counted(), (2, 2468));
 
     let (batch, undone) = setup.undo(separation).unwrap();
 
@@ -1156,20 +1272,197 @@ fn the_owner_s_undo_of_a_separation_marks_the_row_again_and_the_owner_can_separa
     assert_eq!(
         state(&setup.path, &setup.accounts),
         marked.0,
-        "T2 is marked as a duplicate of T1 again, and counted nowhere, as before the separation"
+        "T2 is marked as a duplicate of T1 again, which is counted, as before the separation"
     );
-    assert_eq!(setup.counted(), (1, 500), "no purchase is counted twice");
-    assert_eq!(
-        setup.provider_links(),
-        [(1, "p-1".to_owned(), false), (3, "p-1".to_owned(), true)]
-    );
+    assert_eq!(setup.counted(), (1, 1234), "no purchase is counted twice");
     assert_eq!(
         setup.undo(mark).unwrap().1.left,
         [Record::Transaction(TransactionId(2))],
         "the separation and its undo changed the mark since the mark's batch"
     );
-    assert_separated(&setup, TransactionId(2), TransactionId(3), TransactionId(1));
+    assert_separated(&setup, TransactionId(2), TransactionId(1), TransactionId(1));
+    assert_eq!(setup.counted(), (2, 2468));
+}
+
+#[test]
+fn the_undo_of_a_separation_after_a_link_move_is_refused_while_the_kept_transaction_is_not_counted_and_nothing_changes()
+ {
+    let setup = setup(0);
+    a_file_s_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_amount(
+        &setup,
+    );
+    let separation = assert_separated(&setup, TransactionId(2), TransactionId(3), TransactionId(1));
     assert_eq!(setup.counted(), (2, 950));
+
+    let refused =
+        assert_undo_of_separation_refused(&setup, separation, TransactionId(2), TransactionId(1));
+
+    assert_eq!(
+        setup.counted(),
+        (2, 950),
+        "the file's 4.50 stays counted, not counted nowhere"
+    );
+    assert_eq!(
+        setup.provider_links(),
+        [(1, "p-1".to_owned(), false), (3, "p-1".to_owned(), true)]
+    );
+    let message = crate::ops::OpError::from(refused).to_string();
+    assert!(
+        message.contains("transaction 2") && message.contains("transaction 1"),
+        "{message}"
+    );
+    assert!(!message.contains("COFFEE"), "{message}");
+}
+
+#[test]
+fn after_the_refused_undo_of_a_separation_the_owner_s_step_back_is_a_new_mark_onto_the_transaction_named_which_the_owner_can_undo()
+ {
+    let setup = setup(0);
+    a_file_s_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_amount(
+        &setup,
+    );
+    let separation = assert_separated(&setup, TransactionId(2), TransactionId(3), TransactionId(1));
+    assert_undo_of_separation_refused(&setup, separation, TransactionId(2), TransactionId(1));
+
+    let back = setup
+        .mark(TransactionId(2), TransactionId(3))
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        setup.counted(),
+        (1, 500),
+        "T2 is one purchase with T3 again, on the owner's word"
+    );
+    assert_eq!(
+        setup.provider_links(),
+        [(1, "p-1".to_owned(), false), (3, "p-1".to_owned(), true)],
+        "the mark moves no link"
+    );
+    let (_, undone) = setup.undo(back).unwrap();
+    assert_eq!(
+        undone,
+        Undone {
+            restored: 1,
+            left: Vec::new()
+        }
+    );
+    assert_eq!(setup.counted(), (2, 950));
+}
+
+#[test]
+fn the_undo_of_a_separation_is_refused_after_the_kept_transaction_was_marked_onto_the_separated_one_and_nothing_changes()
+ {
+    let setup = setup(1);
+    let (_, _, _, separation) = a_mark_separated_while_no_link_moved(&setup);
+    setup
+        .mark(TransactionId(1), TransactionId(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(counted_ids(&setup), [2]);
+
+    assert_undo_of_separation_refused(&setup, separation, TransactionId(2), TransactionId(1));
+
+    assert_eq!(
+        duplicates(&setup.path),
+        [Some(TransactionId(2)), None],
+        "no two transactions are duplicates of each other"
+    );
+    assert_eq!(counted_ids(&setup), [2], "the purchase is counted once");
+}
+
+#[test]
+fn the_undo_of_a_separation_is_refused_when_later_marks_lead_from_the_kept_transaction_back_to_the_separated_one()
+ {
+    let setup = setup(1);
+    let (_, _, _, separation) = a_mark_separated_while_no_link_moved(&setup);
+    setup.import_on(setup.accounts[0], 1234, "2026-12-03");
+    setup
+        .mark(TransactionId(1), TransactionId(3))
+        .unwrap()
+        .unwrap();
+    setup
+        .mark(TransactionId(3), TransactionId(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(counted_ids(&setup), [2]);
+
+    let refused =
+        assert_undo_of_separation_refused(&setup, separation, TransactionId(2), TransactionId(1));
+
+    assert!(hint(refused).contains("newest first"));
+    assert_eq!(counted_ids(&setup), [2], "the purchase is counted once");
+}
+
+#[test]
+fn the_undo_of_a_separation_is_refused_when_a_later_mark_chains_through_the_separated_row_and_nothing_changes()
+ {
+    let setup = setup(0);
+    a_file_s_row_marked_onto_a_provider_copy_the_provider_corrects_onto_another_file_s_amount(
+        &setup,
+    );
+    let separation = assert_separated(&setup, TransactionId(2), TransactionId(3), TransactionId(1));
+    let account = transactions(&setup.path)[0].account;
+    setup.import_on(account, 450, "2026-12-02");
+    setup
+        .mark(TransactionId(4), TransactionId(2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(setup.counted(), (2, 950));
+
+    assert_undo_of_separation_refused(&setup, separation, TransactionId(2), TransactionId(1));
+
+    assert_eq!(
+        setup.counted(),
+        (2, 950),
+        "the 4.50 that T2 and T4 hold stays counted once"
+    );
+}
+
+#[test]
+fn the_undo_of_a_separation_is_refused_while_the_kept_transaction_s_import_is_excluded_and_accepted_once_the_owner_includes_it()
+ {
+    let setup = setup(1);
+    let (first, _, _, separation) = a_mark_separated_while_no_link_moved(&setup);
+    let excluded = setup.exclude(first);
+    assert_eq!(counted_ids(&setup), [2]);
+
+    let refused =
+        assert_undo_of_separation_refused(&setup, separation, TransactionId(2), TransactionId(1));
+    assert!(hint(refused).contains("undo that exclusion first"));
+
+    setup.undo(excluded).unwrap();
+    let (_, undone) = setup.undo(separation).unwrap();
+
+    assert_eq!(
+        undone,
+        Undone {
+            restored: 1,
+            left: Vec::new()
+        }
+    );
+    assert_eq!(duplicates(&setup.path), [None, Some(TransactionId(1))]);
+    assert_eq!(counted_ids(&setup), [1]);
+}
+
+#[test]
+fn the_hint_of_a_refused_undo_of_a_separation_names_the_owner_s_step_back_by_identifier_only() {
+    let refused = hint(StorageError::UndoKeptNotCounted {
+        batch: BatchId(5),
+        transaction: TransactionId(2),
+        of: TransactionId(1),
+    });
+
+    for named in [
+        "nothing changed",
+        "bagang duplicate <first> --of <transaction>",
+        "--from",
+        "undo each later mark first with bagang undo <batch> --owner, newest first",
+        "undo that exclusion first",
+    ] {
+        assert!(refused.contains(named), "{named}: {refused}");
+    }
+    assert!(!refused.contains("COFFEE"));
 }
 
 #[test]

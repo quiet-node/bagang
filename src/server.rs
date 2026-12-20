@@ -370,7 +370,8 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::KeptNotCounted { .. }
         | OpError::TransactionPending { .. }
         | OpError::AlreadyMarked { .. }
-        | OpError::NotSeparable { .. } => StatusCode::CONFLICT,
+        | OpError::NotSeparable { .. }
+        | OpError::UndoKeptNotCounted { .. } => StatusCode::CONFLICT,
         OpError::RuleNotFound { .. } => StatusCode::NOT_FOUND,
         OpError::CategoryDiffers { .. }
         | OpError::CategoryKindsDiffer { .. }

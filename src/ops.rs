@@ -458,6 +458,13 @@ pub(crate) enum OpError {
         transaction: TransactionId,
         from: TransactionId,
     },
+    /// The owner's undo of a separation would mark the transaction again as a duplicate of a transaction that is not counted (ADR-0006 decision 9).
+    #[error("undoing batch {} would mark transaction {} again as a duplicate of transaction {}, which is not counted", batch.0, transaction.0, of.0)]
+    UndoKeptNotCounted {
+        batch: BatchId,
+        transaction: TransactionId,
+        of: TransactionId,
+    },
     /// No rule in force has this identifier.
     #[error("no rule in force has the identifier {}", rule.0)]
     RuleNotFound { rule: RuleId },
@@ -591,6 +598,7 @@ impl OpError {
             Self::TransactionPending { .. } => "transaction_pending",
             Self::AlreadyMarked { .. } => "already_marked",
             Self::NotSeparable { .. } => "not_separable",
+            Self::UndoKeptNotCounted { .. } => "undo_kept_not_counted",
             Self::RuleNotFound { .. } => "rule_not_found",
             Self::CategoryDiffers { .. } => "category_differs",
             Self::CategoryKindsDiffer { .. } => "category_kinds_differ",
@@ -788,6 +796,9 @@ impl OpError {
             Self::NotSeparable { .. } => {
                 "nothing changed; name with --from the second transaction that bagang undo <batch> --owner names when it refuses to undo the mark, or, while no bank link moved after the mark, the transaction the mark kept; while a later duplicate mark is on that path, undo it first, newest first"
             }
+            Self::UndoKeptNotCounted { .. } => {
+                "nothing changed; undoing the separation would mark the first transaction named again as a duplicate of the second, which is not counted now, so the separation stays. While a later duplicate mark made the second transaction a duplicate, undo each later mark first with bagang undo <batch> --owner, newest first, then undo again; while its import is excluded, undo that exclusion first, then undo again. While bank link moves made after the mark took its link, the way back is a new mark: when the first transaction is one purchase with the transaction the separation named with --from, or with another counted transaction that holds that purchase now, mark it with bagang duplicate <first> --of <transaction>, which the owner can undo"
+            }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {
                 "read the record's current category and send it as expected; a transaction with no category is classified, not corrected; a correction already made is not made twice"
@@ -892,6 +903,15 @@ impl From<StorageError> for OpError {
             StorageError::NotSeparable { transaction, from } => {
                 Self::NotSeparable { transaction, from }
             }
+            StorageError::UndoKeptNotCounted {
+                batch,
+                transaction,
+                of,
+            } => Self::UndoKeptNotCounted {
+                batch,
+                transaction,
+                of,
+            },
             StorageError::TransactionNotFound(transaction) => {
                 Self::TransactionNotFound { transaction }
             }
