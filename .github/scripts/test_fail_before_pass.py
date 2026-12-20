@@ -87,10 +87,13 @@ def job_steps(workflow, job):
 def workflow_cases(workflow):
     """Return (name, holds) for each rule on the fail-before-pass job in the workflow text."""
     steps = job_steps(workflow, "fail-before-pass")
+    pull_request = re.search(r"^  pull_request:\n((?:    .*\n)*)", workflow, re.M)
     script = next((step for step in steps if "id: script" in step), None)
     tests = [i for i, step in enumerate(steps) if "run: python3 .github/scripts/test_fail_before_pass.py" in step]
     readers = [step for step in steps if 'PR_BODY="$(cat "$RUNNER_TEMP/pr-body")"' in step]
     return [
+        ("an edit of a pull request does not run CI again",
+         pull_request is not None and "edited" not in pull_request.group(1)),
         ("the description is read when the job runs, not from the event",
          script is not None and "github.event.pull_request.body" not in "".join(steps)
          and re.search(r'gh pr view "\$PR_NUMBER" [^\n]*--json body[^\n]*> "\$RUNNER_TEMP/pr-body"', script) is not None),
