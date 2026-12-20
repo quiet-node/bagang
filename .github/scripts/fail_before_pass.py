@@ -52,6 +52,7 @@ RESULT = re.compile(
 )
 TRIGGER_LABELS = frozenset({"bug", "money-loss"})
 SKIP_LABEL = "flaky-test"
+TOKENS = ("GH_TOKEN", "GITHUB_TOKEN")
 REFUSED_OLD = frozenset({"absent", "ignored", "crashed", "unimplemented"})
 
 
@@ -287,7 +288,11 @@ def main():
     try:
         merge_base = git(repo, "merge-base", base, head).strip()
         changed = git(repo, "diff", "--name-only", f"{merge_base}...{head}").split("\n")
-        runs, reason = decide_trigger(ticket_labels(body), branch, changed)
+        tickets = ticket_labels(body)
+        # The token only reads the labels; the pull request's build scripts and tests never get it.
+        for name in TOKENS:
+            os.environ.pop(name, None)
+        runs, reason = decide_trigger(tickets, branch, changed)
         if not runs:
             print(f"Fail-before-pass check skipped: {reason}.")
             return 0
