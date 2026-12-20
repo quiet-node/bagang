@@ -10,7 +10,6 @@ them. It runs the check and expects its exit code (0 passes, 1 names a missing t
 """
 
 import json
-import os
 import stat
 import subprocess
 import sys
