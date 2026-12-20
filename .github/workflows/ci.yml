@@ -290,7 +290,7 @@ jobs:
         if: steps.diff.outputs.any == 'true'
         with:
           tool: cargo-mutants@27.1.0
-      # cargo-mutants exits 0 when every mutant is caught, 2 when one survives, 3 on a timeout, 4 when the tests fail before any mutation, 5 when the diff does not match the files, 6 when the diff cannot be parsed, and 70 on an internal error; `timeout` ends the run with 124 after 75 minutes, with the survivors found so far. The step ends with 0 whatever it returns: the summary says what happened, and says "No survivor." only after a run that finished with 0, 2 or 3.
+      # cargo-mutants exits 0 when every mutant is caught, 2 when one survives, 3 on a timeout, 4 when the tests fail before any mutation, 5 when the diff does not match the files, 6 when the diff cannot be parsed, and 70 on an internal error; `timeout` ends the run with 124 after 75 minutes, with the survivors found so far. The step ends with 0 whatever it returns: the summary says what happened, and says "No survivor." only after a run that finished with 0, 2 or 3 and ran at least one mutant (cargo-mutants writes `mutants.out/outcomes.json` only then).
       - name: Mutate the changed lines and list the survivors
         if: steps.diff.outputs.any == 'true'
         shell: bash
@@ -308,6 +308,8 @@ jobs:
               echo '```'
               cat mutants.out/missed.txt
               echo '```'
+            elif [ "$rc" = 0 ] && [ ! -s mutants.out/outcomes.json ]; then
+              echo "No mutant was generated for the changed lines."
             elif [ "$rc" = 0 ] || [ "$rc" = 2 ] || [ "$rc" = 3 ]; then
               echo "No survivor."
             else
