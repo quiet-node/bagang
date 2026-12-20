@@ -829,6 +829,7 @@ fn lines_not_blank(bytes: &[u8]) -> usize {
 }
 
 proptest! {
+    #![proptest_config(crate::proptest_cases::config(256))]
     #[test]
     fn arbitrary_bytes_give_rows_or_a_refusal(bytes in prop::collection::vec(any::<u8>(), 0..400), layout in any_layout()) {
         let _ = parse(&bytes, &layout);

@@ -92,6 +92,13 @@ jobs:
             echo "::error::The test output could not be read."
             exit 2
           fi
+      # A test that a decision record requires and that does not exist is invisible, so on Linux CI compares the registry `.github/required-tests.txt` with the tests that each test binary of `cargo test` lists, in the binary of the source file the row names, and fails, naming each listed test that is absent (ADR-0026, Required tests). The step also runs the check's own tests.
+      - name: Check that every required test exists
+        if: runner.os == 'Linux'
+        run: |
+          python3 .github/scripts/test_required_tests.py
+          cargo test --locked --no-run --message-format=json > "$RUNNER_TEMP/test-build.json"
+          python3 .github/scripts/required_tests.py .github/required-tests.txt "$RUNNER_TEMP/test-build.json"
       # The hook tests build throwaway crates outside the repository, where rust-toolchain.toml does not apply, so the step points them at the pinned toolchain, which has clippy and rustfmt.
       - name: Test the local hooks
         shell: bash
@@ -243,6 +250,95 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: python3 .github/scripts/loaded_reruns.py "$PR_BASE" "$PR_HEAD"
+
+  # Advisory: mutation testing plants small deliberate bugs in the lines a pull request changes (for example `>=` becomes `>`) and runs the tests on each. A planted bug that no test catches is a survivor and points at a gap in the tests. The job runs only on a pull request that changes a money or matching file, lists its survivors in the job summary, and never fails the pull request. It is not in the `required` job's needs, so it slows no required check. It becomes a gate only by a later decision, after the calibration log `.github/mutants-calibration.md` shows that most survivors were real test gaps.
+  mutants:
+    name: mutation testing (advisory)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test the steps of this job
+        run: python3 .github/scripts/test_mutants_job.py
+      # The checkout of a pull_request event is a merge commit of the base and the head. The diff is that commit against its first parent, so each hunk matches the files that cargo-mutants reads, whatever the base branch changed above the hunk.
+      - name: List what the pull request changes in money and matching files
+        id: diff
+        run: |
+          git diff HEAD^1 HEAD -- \
+            src/money.rs src/money/ \
+            src/bank_text.rs src/bank_text/ \
+            src/import/ \
+            src/plaid/transactions.rs src/plaid/transactions/ \
+            src/storage/imports.rs src/storage/imports/ \
+            src/storage/duplicates.rs src/storage/duplicates/ \
+            src/storage/overview.rs src/storage/overview/ \
+            src/storage/sync.rs src/storage/sync/ \
+            ':(exclude)**/tests.rs' > "$RUNNER_TEMP/mutants.diff"
+          if [ -s "$RUNNER_TEMP/mutants.diff" ]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "The pull request changes no money or matching file. Nothing to mutate."
+          fi
+      - name: Install the pinned compiler
+        if: steps.diff.outputs.any == 'true'
+        run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.diff.outputs.any == 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        if: steps.diff.outputs.any == 'true'
+        with:
+          tool: cargo-mutants@27.1.0
+      # cargo-mutants exits 0 when every mutant is caught, 2 when one survives, 3 on a timeout, 4 when the tests fail before any mutation, 5 when the diff does not match the files, 6 when the diff cannot be parsed, and 70 on an internal error; `timeout` ends the run with 124 after 75 minutes, with the survivors found so far. The step ends with 0 whatever it returns: the summary says what happened, and says "No survivor." only after a run that finished with 0, 2 or 3 and ran at least one mutant (cargo-mutants writes `mutants.out/outcomes.json` only then).
+      - name: Mutate the changed lines and list the survivors
+        if: steps.diff.outputs.any == 'true'
+        shell: bash
+        run: |
+          rc=0
+          timeout 75m cargo mutants --cargo-arg=--locked --in-diff "$RUNNER_TEMP/mutants.diff" --no-shuffle || rc=$?
+          {
+            echo "## Mutation testing (advisory)"
+            echo
+            echo "cargo-mutants exit code: $rc (0 all caught, 2 survivors, 3 timeouts, 4 the tests fail before any mutation, 5 the diff does not match the source, 6 the diff could not be parsed, 70 internal error, 124 stopped after 75 minutes, 1 cargo-mutants could not run)."
+            echo
+            if [ -s mutants.out/missed.txt ]; then
+              echo "Survivors: a planted bug that no test caught. Each is a gap in the tests or an equivalent mutant that no test could tell apart."
+              echo
+              echo '```'
+              cat mutants.out/missed.txt
+              echo '```'
+            elif [ "$rc" = 0 ] && [ ! -s mutants.out/outcomes.json ]; then
+              echo "No mutant was generated for the changed lines."
+            elif [ "$rc" = 0 ] || [ "$rc" = 2 ] || [ "$rc" = 3 ]; then
+              echo "No survivor."
+            else
+              echo "No verdict: the run did not finish its mutants (exit code $rc), so it says nothing about survivors."
+              case "$rc" in
+                5) echo "The diff does not match the source files: cargo-mutants ran no mutant." ;;
+                6) echo "The diff could not be parsed: cargo-mutants ran no mutant." ;;
+                70) echo "cargo-mutants hit an internal error." ;;
+              esac
+            fi
+            if [ -s mutants.out/timeout.txt ]; then
+              echo
+              echo "Timeouts:"
+              echo
+              echo '```'
+              cat mutants.out/timeout.txt
+              echo '```'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 0
 
   # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
   required:
