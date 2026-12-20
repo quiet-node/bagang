@@ -250,6 +250,7 @@ jobs:
     permissions:
       contents: read
       issues: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -257,17 +258,19 @@ jobs:
           fetch-depth: 0
       - name: Test the fail-before-pass check
         run: python3 .github/scripts/test_fail_before_pass.py
+      # The description is read when the job runs, not from the event, so a re-run after an edit to it sees the edit.
       - name: Take the check as the base commit has it
         id: script
         if: github.event_name == 'pull_request'
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           GH_TOKEN: ${{ github.token }}
-          PR_BODY: ${{ github.event.pull_request.body }}
           PR_BRANCH: ${{ github.head_ref }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           script=.github/scripts/fail_before_pass.py
+          gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json body -q .body > "$RUNNER_TEMP/pr-body"
           if git cat-file -e "$PR_BASE:$script" 2>/dev/null; then
             echo "Running $script as the base commit $PR_BASE has it."
             git show "$PR_BASE:$script" > "$RUNNER_TEMP/fail_before_pass.py"
@@ -275,7 +278,7 @@ jobs:
             echo "Running $script as the head commit has it."
             cp "$script" "$RUNNER_TEMP/fail_before_pass.py"
           fi
-          BASE_SHA="$PR_BASE" HEAD_SHA="$PR_HEAD" python3 "$RUNNER_TEMP/fail_before_pass.py" --trigger-only
+          BASE_SHA="$PR_BASE" HEAD_SHA="$PR_HEAD" PR_BODY="$(cat "$RUNNER_TEMP/pr-body")" python3 "$RUNNER_TEMP/fail_before_pass.py" --trigger-only
       - name: Install the pinned compiler
         if: steps.script.outputs.triggered == 'true'
         run: rustup toolchain install
@@ -295,10 +298,9 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_BODY: ${{ github.event.pull_request.body }}
           PR_BRANCH: ${{ github.head_ref }}
           TICKET_LABELS: ${{ steps.script.outputs.labels }}
-        run: python3 "$RUNNER_TEMP/fail_before_pass.py"
+        run: PR_BODY="$(cat "$RUNNER_TEMP/pr-body")" python3 "$RUNNER_TEMP/fail_before_pass.py"
 
   # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
   required:
