@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   workflow_dispatch:
@@ -9,9 +10,9 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels the run it replaces. Other runs are never cancelled or replaced: each has a group of its own, so every push to the default branch is checked.
+# A new push to a pull request cancels the run it replaces. An edit of a pull request runs CI again, so the fail-before-pass job reads the new description, in a group apart from push runs: an edit run never cancels a push run or is cancelled by one, and a newer edit run cancels only an older edit run. Other runs are never cancelled or replaced: each has a group of its own, so every push to the default branch is checked.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'edited' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
