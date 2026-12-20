@@ -16,6 +16,8 @@ mod settings;
 mod sign_in;
 mod storage;
 mod sync;
+#[cfg(test)]
+mod testing;
 
 #[cfg(test)]
 mod tests {
