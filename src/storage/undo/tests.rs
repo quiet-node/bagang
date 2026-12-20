@@ -147,7 +147,7 @@ fn items() -> impl Strategy<Value = Vec<Item>> {
     )
 }
 
-/// Classifies `items` in one agent batch, as the classify operation does: each item first, then the new rules sweep the queue. A rule's category follows its text, so one call never names a text with two categories, and an item whose text a rule in force holds classifies its transaction only. A refusal saves nothing and gives no batch.
+/// Classifies `items` in one agent batch, as the classify operation does: each item first, then the new rules sweep the queue. A rule's category follows its text, so one call never names a text with two categories, and an item whose text a rule in force holds classifies its transaction only, so no item is refused: an error fails the test. Returns the batch when anything changed.
 fn classify(setup: &Setup, items: Vec<Item>) -> Option<BatchId> {
     let result = setup.write(Operation::Classify, move |journal| {
         let mut made = Vec::new();
@@ -172,7 +172,7 @@ fn classify(setup: &Setup, items: Vec<Item>) -> Option<BatchId> {
         journal.sweep_queue(&made)?;
         Ok(())
     });
-    result.ok().and_then(|(batch, ())| batch)
+    result.unwrap().0
 }
 
 proptest! {
@@ -189,6 +189,8 @@ proptest! {
             let (undone, answer) = setup.undo(batch).unwrap();
             prop_assert!(undone.is_some());
             prop_assert!(answer.left.is_empty());
+            prop_assert_eq!(state(&setup.path), before);
+        } else {
             prop_assert_eq!(state(&setup.path), before);
         }
     }
@@ -262,7 +264,7 @@ fn fix() -> impl Strategy<Value = Fix> {
     (prop::option::of(0..DESCRIPTIONS.len()), 1..4i64)
 }
 
-/// Makes `fix` in one agent batch, expecting the category its record holds, as the correct operation does. A record with no category, or no rule in force, is passed over. Returns the batch when anything changed.
+/// Makes `fix` in one agent batch, expecting the category its record holds, as the correct operation does. A record with no category, or no rule in force, is passed over, so no correction is refused: an error fails the test. Returns the batch when anything changed.
 fn correct(setup: &Setup, fix: Fix) -> Option<BatchId> {
     let result = setup.write(Operation::Correct, move |journal| {
         {
@@ -297,7 +299,7 @@ fn correct(setup: &Setup, fix: Fix) -> Option<BatchId> {
         }
         Ok(())
     });
-    result.ok().and_then(|(batch, ())| batch)
+    result.unwrap().0
 }
 
 proptest! {
@@ -314,6 +316,8 @@ proptest! {
             let (undone, answer) = setup.undo(batch).unwrap();
             prop_assert!(undone.is_some());
             prop_assert!(answer.left.is_empty());
+            prop_assert_eq!(state(&setup.path), before);
+        } else {
             prop_assert_eq!(state(&setup.path), before);
         }
     }
