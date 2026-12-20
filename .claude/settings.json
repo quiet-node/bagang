@@ -2,10 +2,16 @@
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "extraKnownMarketplaces": {
     "keel": {
-      "source": { "source": "github", "repo": "quiet-node/keel", "ref": "5d5dde27355c46c27100e84824ca8e6a03a27d4b" }
+      "source": {
+        "source": "github",
+        "repo": "quiet-node/keel",
+        "ref": "6420b50182222fd728dd08bf806211a75d10b565"
+      }
     }
   },
-  "enabledPlugins": { "keel@keel": true },
+  "enabledPlugins": {
+    "keel@keel": true
+  },
   "permissions": {
     "deny": [
       "Bash(git push *main)"
@@ -19,7 +25,9 @@
           {
             "type": "command",
             "command": "bash",
-            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/commit-checks.sh"],
+            "args": [
+              "${CLAUDE_PROJECT_DIR}/.claude/hooks/commit-checks.sh"
+            ],
             "onFailure": "block"
           }
         ]
@@ -31,7 +39,9 @@
           {
             "type": "command",
             "command": "bash",
-            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/stop-checks.sh"]
+            "args": [
+              "${CLAUDE_PROJECT_DIR}/.claude/hooks/stop-checks.sh"
+            ]
           }
         ]
       }
@@ -43,7 +53,9 @@
           {
             "type": "command",
             "command": "bash",
-            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/stop-checks.sh"]
+            "args": [
+              "${CLAUDE_PROJECT_DIR}/.claude/hooks/stop-checks.sh"
+            ]
           }
         ]
       }
