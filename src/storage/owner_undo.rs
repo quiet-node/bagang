@@ -179,7 +179,13 @@ impl Journal<'_> {
                 Flag::Excluded(import) => self.nest_again(target, import)?,
                 Flag::Duplicate { transaction, of } => {
                     self.counted_once(target, transaction, of)?;
-                    self.counted_as_reported(target, transaction, of)?;
+                    if let Some((transactions, cause)) = self.counted_too_often(transaction, of)? {
+                        return Err(StorageError::UndoWouldCountTwice {
+                            batch: target,
+                            transactions,
+                            cause,
+                        });
+                    }
                 }
                 Flag::Separated { transaction, of } => {
                     if !self.counted(of)? {
@@ -197,7 +203,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction since: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a link move cannot be undone, so it refuses the undo while the kept transaction is not counted, even while the transaction it leads to is not counted either: a source that counts the purchase again there would count it beside `transaction`. A path of link moves alone that leads to a counted copy of `transaction`'s own purchase refuses nothing here: the count decides, as [`Self::counted_beside`] says. Nor does a path of link moves alone that leads to a counted transaction one live source links beside `transaction`: that source reports two purchases, which stay two, so [`Self::counted_as_reported`] decides, as [`Self::reported_beside`] says.
+    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction since: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a link move cannot be undone, so it refuses the undo while the kept transaction is not counted, even while the transaction it leads to is not counted either: a source that counts the purchase again there would count it beside `transaction`. A path of link moves alone that leads to a counted copy of `transaction`'s own purchase refuses nothing here: the count decides, as [`Self::counted_beside`] says. Nor does a path of link moves alone that leads to a counted transaction one live source links beside `transaction`: that source reports two purchases, which stay two, so [`Self::counted_too_often`] decides, as [`Self::reported_beside`] says.
     fn counted_once(
         &self,
         target: BatchId,
@@ -263,7 +269,7 @@ impl Journal<'_> {
         Ok(copy && self.counted_beyond_reported(&[transaction])?.is_empty())
     }
 
-    /// Whether `kept`, which bank link moves made after the mark of `transaction` lead to, is counted, and one live source, the same provider connection or the same file import, links both it and `transaction`. That source reports them as two purchases, which stay two, so undoing a mark made by mistake on one of them is accepted (ADR-0006 decisions 6 and 9): for example, the provider's two purchases at 1.00, the first marked as a duplicate of the second, whose link the provider's correction to 1.01 moved onto a file's copy at 1.01. The undo is still refused when `transaction`, counted again, would count its purchase more often than the live source that reports the most of its copies, as [`Self::counted_as_reported`] checks after.
+    /// Whether `kept`, which bank link moves made after the mark of `transaction` lead to, is counted, and one live source, the same provider connection or the same file import, links both it and `transaction`. That source reports them as two purchases, which stay two, so undoing a mark made by mistake on one of them is accepted (ADR-0006 decisions 6 and 9): for example, the provider's two purchases at 1.00, the first marked as a duplicate of the second, whose link the provider's correction to 1.01 moved onto a file's copy at 1.01. The undo is still refused when `transaction`, counted again, would count its purchase more often than the live source that reports the most of its copies, as [`Self::counted_too_often`] checks after.
     fn reported_beside(
         &self,
         transaction: TransactionId,
@@ -283,13 +289,12 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `transaction`, counted again, leaves its purchase, or the purchase of `of`, which its source no longer reaches through the mark, counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13). A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The refusal names the counted copies, with the cause [`CountedTwice::Reported`] when `transaction` is among them, and [`CountedTwice::KeptCopies`] when only the purchase of `of` is counted too often, as when a mark across amounts kept a transaction a provider's correction then gave the amount of another copy the marked transaction's source reports. Two purchases one source reports stay two, even while the other is marked as a duplicate of a copy.
-    pub(super) fn counted_as_reported(
+    /// The counted copies, and the cause, when `transaction`, counted again once its mark as a duplicate of `of` ends, by the owner's undo of the mark or separation, leaves its purchase, or the purchase of `of`, which its source no longer reaches through the mark, counted more often than the live source that reports the most of its copies, as the undo of an exclusion counts them ([`Journal::counted_beyond_reported`], ADR-0006 decisions 9 and 13); each caller refuses with its own error. A source that reported the marked transaction again while it was marked, such as its file imported again, added a new copy, because no match links a marked transaction (decision 2). The cause is [`CountedTwice::Reported`] when `transaction` is among the copies, and [`CountedTwice::KeptCopies`] when only the purchase of `of` is counted too often, as when a mark across amounts kept a transaction a provider's correction then gave the amount of another copy the marked transaction's source reports. Two purchases one source reports stay two, even while the other is marked as a duplicate of a copy.
+    pub(super) fn counted_too_often(
         &self,
-        target: BatchId,
         transaction: TransactionId,
         of: TransactionId,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Option<(Vec<TransactionId>, CountedTwice)>, StorageError> {
         let counted: bool = self.tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
             params![transaction.0],
@@ -301,19 +306,14 @@ impl Journal<'_> {
             Vec::new()
         };
         if copies.is_empty() {
-            Ok(())
-        } else {
-            let cause = if copies.contains(&transaction) {
-                CountedTwice::Reported
-            } else {
-                CountedTwice::KeptCopies
-            };
-            Err(StorageError::UndoWouldCountTwice {
-                batch: target,
-                transactions: copies,
-                cause,
-            })
+            return Ok(None);
         }
+        let cause = if copies.contains(&transaction) {
+            CountedTwice::Reported
+        } else {
+            CountedTwice::KeptCopies
+        };
+        Ok(Some((copies, cause)))
     }
 
     /// The counted copies of the purchases of `transactions`, when more of a purchase's copies are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13), in one statement: [`COUNTED_BEYOND_REPORTED`].
