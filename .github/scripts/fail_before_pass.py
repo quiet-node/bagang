@@ -7,13 +7,15 @@ With --trigger-only the script only decides whether the check runs: it appends
 `triggered=true` to the file named by GITHUB_OUTPUT when it does, and builds nothing.
 
 Environment: BASE_SHA and HEAD_SHA name the pull request's base and head commits;
-PR_BRANCH is its head branch and PR_BODY its description. TICKET_LABELS, a comma
-separated list, replaces the labels that `gh issue view` reads for the tickets the
-description names. CARGO names the cargo program, `cargo` by default, and TEST_TIMEOUT the seconds a test may run.
+PR_BRANCH is its head branch and PR_BODY its description. TICKET_LABELS replaces the
+labels that `gh issue view` reads for the tickets the description names: one entry for
+each ticket, separated by `;`, each a comma separated list of labels. CARGO names the
+cargo program, `cargo` by default, and TEST_TIMEOUT the seconds a test may run.
 
 The check runs when a ticket named by `Closes #n` or `Part of #n` carries `bug` or
 `money-loss`, or the branch starts with `fix/`. It skips when the change touches no
-`src/` or `tests/` file, or a ticket carries `flaky-test`.
+`src/` or `tests/` file, or when every ticket that carries `bug` or `money-loss` also
+carries `flaky-test` (every named ticket, when none carries those labels).
 
 New tests are the test IDs at the head commit that the merge base does not have. The
 old side is the merge base with the head's test files (`src/**/tests.rs`, `tests/**`)
@@ -66,13 +68,20 @@ def ticket_numbers(body):
     return [int(n) for n in re.findall(r"(?i)\b(?:closes|part of)\s+#(\d+)", body)]
 
 
-def decide_trigger(labels, branch, changed_paths):
-    """Return (runs, reason): whether the check runs, and why it skips when it does not."""
-    if SKIP_LABEL in labels:
+def decide_trigger(tickets, branch, changed_paths):
+    """Return (runs, reason): whether the check runs, and why it skips when it does not.
+
+    tickets holds the set of labels of each ticket the description names. The skip label
+    counts only when every ticket that carries a trigger label carries it too, or, when no
+    ticket carries a trigger label, every named ticket does; naming another ticket never
+    switches the check off.
+    """
+    triggering = [labels for labels in tickets if labels & TRIGGER_LABELS] or tickets
+    if triggering and all(SKIP_LABEL in labels for labels in triggering):
         return False, f"the ticket carries {SKIP_LABEL}"
     if not any(CODE_FILES.match(path) for path in changed_paths):
         return False, "the change touches no src/ or tests/ file"
-    if labels & TRIGGER_LABELS or branch.startswith("fix/"):
+    if any(labels & TRIGGER_LABELS for labels in tickets) or branch.startswith("fix/"):
         return True, ""
     return False, "the ticket carries neither bug nor money-loss and the branch does not start with fix/"
 
@@ -255,17 +264,17 @@ def copy_head_tests(repo, head, directory):
 
 
 def ticket_labels(body):
-    """Return the labels of the tickets that the description names."""
+    """Return the set of labels of each ticket that the description names."""
     override = os.environ.get("TICKET_LABELS")
     if override is not None:
-        return {label.strip() for label in override.split(",") if label.strip()}
-    labels = set()
+        return [{label.strip() for label in ticket.split(",") if label.strip()} for ticket in override.split(";")]
+    tickets = []
     for number in ticket_numbers(body):
         result = run(["gh", "issue", "view", str(number), "--json", "labels", "-q", ".labels[].name"], None)
         if result.returncode != 0:
             raise CheckError(f"could not read the labels of #{number}: {result.stderr}")
-        labels.update(result.stdout.split())
-    return labels
+        tickets.append(set(result.stdout.split()))
+    return tickets
 
 
 def main():
