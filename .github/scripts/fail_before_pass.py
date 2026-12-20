@@ -81,17 +81,20 @@ def guard_tests(body):
     """Return {test path: reason} from the `Guard tests:` list of the description.
 
     A row is `- <test path>: <reason>`; the list ends at the first line that is not a row.
+    Blank lines before the first row are skipped.
     """
     guards = {}
     lines = body.split("\n")
     for index, line in enumerate(lines):
         if re.match(r"\s*(?:\*\*)?Guard tests:?(?:\*\*)?:?\s*$", line):
+            rows = 0
             for row in lines[index + 1 :]:
                 match = re.match(r"\s*[-*]\s+`?([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)`?\s*:\s+(\S.*)$", row)
                 if not match:
-                    if row.strip():
+                    if row.strip() or rows:
                         break
                     continue
+                rows += 1
                 guards[match.group(1)] = match.group(2).strip()
     return guards
 
