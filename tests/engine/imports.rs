@@ -235,6 +235,64 @@ fn the_owner_marks_a_copy_from_a_second_file_as_a_duplicate_and_undoes_the_mark(
     assert_eq!(uncategorized(), 3);
 }
 
+#[test]
+fn the_owner_separates_a_marked_copy_from_the_transaction_its_mark_kept_and_undoes_the_separation()
+{
+    let folders = Folders::new();
+    let server = Server::start(&folders);
+    point_at(&folders, &server);
+    let account =
+        printed(&folders.run(&["account", "create", "Checking"]))["data"]["id"].to_string();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("april.csv"), APRIL).unwrap();
+    let run = |args: &[&str]| {
+        folders
+            .command(args)
+            .current_dir(work.path())
+            .output()
+            .unwrap()
+    };
+    assert!(run(&csv_args(&account, "USD")).status.success());
+    // A second coffee of the same amount, posted two days later by the second file: the engine does not match it.
+    std::fs::write(
+        work.path().join("april.csv"),
+        "Date,Description,Debit,Credit\n12/3/2026,COFFEE SHOP,12.34,\n",
+    )
+    .unwrap();
+    assert!(run(&csv_args(&account, "USD")).status.success());
+    let key = create_key(&folders, "reader", "read-only");
+    let uncategorized = || {
+        let output = folders
+            .command(&["overview", "--from", "2026-12-01", "--to", "2026-12-31"])
+            .env("BAGANG_API_KEY", &key)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        printed(&output)["data"]["uncategorized"]["count"].clone()
+    };
+    let marked = run(&["duplicate", "3", "--of", "1"]);
+    assert!(marked.status.success(), "{marked:?}");
+    assert_eq!(uncategorized(), 2);
+
+    // No bank link moved after the mark, so the separation names the transaction the mark kept.
+    let separated = run(&["separate", "3", "--from", "1"]);
+    assert!(separated.status.success(), "{separated:?}");
+    let answer = printed(&separated);
+    assert_eq!(answer["data"]["separated"], true, "{answer}");
+    let batch = answer["data"]["batch"].to_string();
+    assert!(answer["data"]["batch"].is_u64(), "{answer}");
+    assert_eq!(uncategorized(), 3);
+    let again = printed(&run(&["separate", "3", "--from", "1"]));
+    assert_eq!(again["data"]["separated"], false, "{again}");
+    assert!(again["data"]["batch"].is_null(), "{again}");
+
+    // The transaction the mark kept is counted, so the undo marks the copy again.
+    let undone = run(&["undo", &batch, "--owner"]);
+    assert!(undone.status.success(), "{undone:?}");
+    assert_eq!(printed(&undone)["data"]["restored"], 1);
+    assert_eq!(uncategorized(), 2);
+}
+
 /// A month of a checking account: a coffee, a paycheck, a card payment, a grocery purchase, and a grocery refund.
 const DECEMBER: &str = "Date,Description,Debit,Credit\n12/1/2026,COFFEE SHOP,4.50,\n12/2/2026,PAYROLL,,2500.00\n12/3/2026,CARD PAYMENT,300.00,\n12/4/2026,GROCER,85.20,\n12/5/2026,GROCER REFUND,,10.00\n";
 
