@@ -19,6 +19,10 @@ chmod +x "$work/bin/cargo"
 cat > "$work/bin/gh" <<'SHIM'
 #!/usr/bin/env bash
 echo "$*" >> "$GHLOG"
+for arg in "$@"; do
+  if [ "$prev" = "--body-file" ]; then cat "$arg" >> "$GHLOG"; fi
+  prev=$arg
+done
 case "$1 $2" in
   "issue list")
     while [ $# -gt 0 ]; do
@@ -113,18 +117,22 @@ run_issue() {
   [ "$2" = yes ] && touch "$dir/report/money-loss"
   echo "$3" > "$dir/issues.json"
   echo "$4" > "$dir/events-fixture.json"
-  (cd "$dir" && GHLOG="$dir/gh.log" ISSUES="$dir/issues.json" EVENTS="$dir/events-fixture.json" GH_TOKEN=x REPO=o/r RUN_URL=u COMMIT=c PATH="$work/bin:$PATH" bash -eo pipefail "$here/nightly-issue.sh" >/dev/null 2>&1)
+  (cd "$dir" && GHLOG="$dir/gh.log" ISSUES="$dir/issues.json" EVENTS="$dir/events-fixture.json" GH_TOKEN=x OWNER=quiet-node REPO=o/r RUN_URL=u COMMIT=c PATH="$work/bin:$PATH" bash -eo pipefail "$here/nightly-issue.sh" >/dev/null 2>&1)
   rc=$?
 }
 calls() { grep -c -- "$1" "$dir/gh.log" 2>/dev/null; }
 none='[]'
 ours='[{"number":7,"title":"Nightly property run failed","author":{"login":"app/github-actions"}}]'
 theirs='[{"number":9,"title":"Nightly property run failed","author":{"login":"someone"}}]'
-cleared='[[{"event":"unlabeled","label":{"name":"money-loss"}}]]'
+cleared='[[{"event":"unlabeled","actor":{"login":"quiet-node"},"label":{"name":"money-loss"}}]]'
+clearedbyother='[[{"event":"unlabeled","actor":{"login":"someone"},"label":{"name":"money-loss"}}]]'
+othertitle='[{"number":8,"title":"Dependabot alert","author":{"login":"app/github-actions"}}]'
 nothing='[[]]'
 
 run_issue new-prop yes "$none" "$nothing"
 expect "a failed property opens a labeled issue" "$(calls 'issue create.*--label money-loss')" 1
+expect "a new issue has the exact title" "$(calls 'issue create .*--title Nightly property run failed --body-file')" 1
+expect "a new issue says no agent acts on it" "$(calls 'No agent acts on this issue until the owner adopts it')" 1
 run_issue new-plain no "$none" "$nothing"
 expect "a plain failure opens an unlabeled issue" "$(calls 'issue create')" 1
 expect "a plain failure opens no labeled issue" "$(calls 'money-loss')" 0
@@ -135,12 +143,19 @@ expect "the report opens its own issue" "$(calls 'issue create')" 1
 run_issue later-prop yes "$ours" "$nothing"
 expect "a failed property comments on the open issue" "$(calls 'issue comment 7')" 1
 expect "a failed property labels an open issue that lacks the label" "$(calls 'issue edit 7 .*--add-label money-loss')" 1
+expect "a comment says no agent acts on the issue" "$(calls 'No agent acts on this issue until the owner adopts it')" 1
 run_issue later-plain no "$ours" "$nothing"
 expect "a plain failure comments on the open issue" "$(calls 'issue comment 7')" 1
 expect "a plain failure adds no label" "$(calls 'issue edit')" 0
 run_issue cleared yes "$ours" "$cleared"
 expect "a label the owner cleared is not put back" "$(calls 'issue edit')" 0
 expect "a cleared issue still gets the comment" "$(calls 'issue comment 7')" 1
+run_issue cleared-other yes "$ours" "$clearedbyother"
+expect "a label someone but the owner removed is put back" "$(calls 'issue edit 7 .*--add-label money-loss')" 1
+run_issue other-title yes "$othertitle" "$nothing"
+expect "an open issue with another title gets no comment" "$(calls 'issue comment')" 0
+expect "an open issue with another title gets no label" "$(calls 'issue edit')" 0
+expect "the report opens its own issue beside another title" "$(calls 'issue create')" 1
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures nightly-run test(s) failed." >&2
