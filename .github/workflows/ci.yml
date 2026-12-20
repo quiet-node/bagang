@@ -166,6 +166,8 @@ jobs:
           fetch-depth: 0
       - name: Test the harness-path check
         run: python3 .github/scripts/test_harness_paths.py
+      - name: Test the nightly property run script
+        run: bash .github/scripts/test-nightly-run.sh
       - name: Check that a harness change stands alone
         env:
           EVENT: ${{ github.event_name }}
