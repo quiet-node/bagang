@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Opens or extends the one issue "Nightly property run failed" from the report that nightly-run.sh wrote (report/body.md, and report/money-loss when a property failed). Run from the repository root by the report job of .github/workflows/nightly-properties.yml with GH_TOKEN, REPO, RUN_URL and COMMIT set. The report is test output, so it goes into the issue only through a file, never into a command line.
+# Opens or extends the one issue "Nightly property run failed" from the report that nightly-run.sh wrote (report/body.md, and report/money-loss when a property failed). Run from the repository root by the report job of .github/workflows/nightly-properties.yml with GH_TOKEN, OWNER, REPO, RUN_URL and COMMIT set. The report is test output, so it goes into the issue only through a file, never into a command line.
 set -eo pipefail
 
 title="Nightly property run failed"
@@ -27,10 +27,10 @@ if [ -z "$number" ]; then
   exit 0
 fi
 gh issue comment "$number" --repo "$REPO" --body-file issue.md
-# A failed property puts money-loss on an open issue that lacks it, unless the owner took it off: that choice stands.
+# A failed property puts money-loss on an open issue that lacks it, unless the owner took it off: only the owner's removal stands, since anyone else with triage rights could otherwise keep the label off.
 if [ -f report/money-loss ]; then
   gh api --paginate --slurp "repos/$REPO/issues/$number/events" > events.json
-  if ! jq -e 'add // [] | any(.[]; .event == "unlabeled" and .label.name == "money-loss")' events.json > /dev/null; then
+  if ! jq -e --arg owner "$OWNER" 'add // [] | any(.[]; .event == "unlabeled" and .actor.login == $owner and .label.name == "money-loss")' events.json > /dev/null; then
     gh issue edit "$number" --repo "$REPO" --add-label money-loss
   fi
 fi

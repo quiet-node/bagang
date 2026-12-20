@@ -1,6 +1,6 @@
 name: Nightly properties
 
-# A scheduled run always uses the default branch. Every property test runs 10,000 cases (issue #216); the pull request run of ci.yml keeps each test's own count.
+# A scheduled run always uses the default branch. The run sets PROPTEST_CASES=10000 (issue #216): a property test uses that count once it reads the variable (the pull request that adds the read, #223), and the pull request run of ci.yml keeps each test's own count.
 on:
   schedule:
     - cron: "23 3 * * *"
@@ -37,7 +37,7 @@ jobs:
             target/
           key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       # The whole suite runs, so a new property test is covered with no list to keep: only a property test reads PROPTEST_CASES. The script sets the case count and writes the report on a failure.
-      - name: Run the tests at 10,000 cases
+      - name: Run the tests with PROPTEST_CASES=10000
         run: bash .github/scripts/nightly-run.sh
       - name: Keep the report
         if: failure()
@@ -73,4 +73,5 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           COMMIT: ${{ github.sha }}
+          OWNER: ${{ github.repository_owner }}
         run: bash .github/scripts/nightly-issue.sh

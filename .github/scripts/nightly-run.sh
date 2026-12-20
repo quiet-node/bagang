@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The nightly property run: runs the whole suite at 10,000 cases and, on a failure, writes report/body.md (the failing tests, their minimal failing steps, and the seeds proptest saved) and exits with the test run's code. It also writes the empty file report/money-loss when a property test failed, which is the run's only labeling decision (nightly-issue.sh reads it). Run from the repository root by .github/workflows/nightly-properties.yml.
+# The nightly property run: runs the whole suite with PROPTEST_CASES=10000 and, on a failure, writes report/body.md (the failing tests, their minimal failing steps, and the seeds proptest saved) and exits with the test run's code. It also writes the empty file report/money-loss when a property test failed, which is the run's only labeling decision (nightly-issue.sh reads it). Run from the repository root by .github/workflows/nightly-properties.yml.
 set -eo pipefail
 
 mkdir -p report
