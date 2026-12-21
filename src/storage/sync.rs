@@ -448,6 +448,16 @@ fn state(name: &str) -> rusqlite::Result<&'static str> {
 }
 
 /// A journal value for an absent value: `None` when JSON null.
+/// A refusal keeps no empty text: an empty identifier or account is no identifier or account.
+fn stored_text(text: Option<&str>) -> Option<&str> {
+    text.filter(|text| !text.is_empty())
+}
+
+/// A refusal keeps its date only as `YYYY-MM-DD` with a four-digit year; a date outside years 0000 to 9999 is kept as no date, so the refusal is still kept.
+fn stored_date(date: jiff::civil::Date) -> Option<String> {
+    (0..=9999).contains(&date.year()).then(|| date.to_string())
+}
+
 fn value(value: serde_json::Value) -> Option<serde_json::Value> {
     (!value.is_null()).then_some(value)
 }
@@ -634,10 +644,10 @@ impl Journal<'_> {
             self.refuse(
                 connection,
                 NewRefusal {
-                    identifier: refusal.transaction_id.as_deref(),
-                    account: refusal.account_id.as_deref(),
+                    identifier: stored_text(refusal.transaction_id.as_deref()),
+                    account: stored_text(refusal.account_id.as_deref()),
                     amount_text: refusal.amount_text.clone(),
-                    posted_date: refusal.date.map(|date| date.to_string()),
+                    posted_date: refusal.date.and_then(stored_date),
                     reason: refusal.reason.into(),
                 },
             )?;
@@ -656,10 +666,10 @@ impl Journal<'_> {
             self.refuse(
                 connection,
                 NewRefusal {
-                    identifier: Some(&transaction.transaction_id),
-                    account: Some(&transaction.account_id),
+                    identifier: stored_text(Some(&transaction.transaction_id)),
+                    account: stored_text(Some(&transaction.account_id)),
                     amount_text: Some(refusals::amount_text(transaction.amount)),
-                    posted_date: Some(transaction.date.to_string()),
+                    posted_date: stored_date(transaction.date),
                     reason: refusals::Reason::UnknownAccount,
                 },
             )?;

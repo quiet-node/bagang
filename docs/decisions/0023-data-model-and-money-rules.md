@@ -8,6 +8,7 @@
 - **Amended:** 2026-12-11, removing a provider connection ends its links to pending transactions, and keeps its links to posted transactions live ([#155](https://github.com/quiet-node/bagang/issues/155))
 - **Amended:** 2026-12-21, a Plaid transaction that the engine refuses is kept as a refusal and shown in sync status until the bank's latest word resolves it, so the bookmark never moves past a lost transaction (decision 36, [#257](https://github.com/quiet-node/bagang/issues/257))
 - **Amended:** 2026-12-21, a provider connection's removal of a transaction, or its correction of the amount or posted date, also ends a removed connection's link to it ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 13) ([#288](https://github.com/quiet-node/bagang/issues/288))
+- **Amended:** 2026-12-21, a Plaid transaction that the engine refuses is kept as a refusal and shown in sync status until the bank's latest word resolves it, so the bookmark never moves past a lost transaction (decision 36, [#257](https://github.com/quiet-node/bagang/issues/257))
 
 ## Context
 

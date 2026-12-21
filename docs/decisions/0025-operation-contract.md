@@ -16,6 +16,7 @@
 - **Amended:** 2026-12-20, the owner's undo of a separation refused with `undo_kept_not_counted` while the transaction its restored mark keeps is not counted, and the separation refused with `separation_would_count_twice` while it would count a purchase more often than a source reports it ([ADR-0006](0006-duplicate-removal.md) decision 9, [#184](https://github.com/quiet-node/bagang/issues/184))
 - **Amended:** 2026-12-21, accounts and sync status lists the refused Plaid transactions still open, per connection and reason, with a warning (decision 27, [ADR-0023](0023-data-model-and-money-rules.md) decision 36, [#257](https://github.com/quiet-node/bagang/issues/257))
 - **Amended:** 2026-12-21, the owner reads accounts and sync status on the owner socket with no key ([#191](https://github.com/quiet-node/bagang/issues/191))
+- **Amended:** 2026-12-21, accounts and sync status lists the refused Plaid transactions still open, per connection and reason, with a warning (decision 27, [ADR-0023](0023-data-model-and-money-rules.md) decision 36, [#257](https://github.com/quiet-node/bagang/issues/257))
 
 ## Context
 

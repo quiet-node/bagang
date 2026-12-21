@@ -8,6 +8,7 @@
 - **Amended:** 2026-12-21, a transaction for an account the engine does not know, or one it cannot read, is kept as a refusal and shown in sync status, under [ADR-0023](0023-data-model-and-money-rules.md) decision 36 (decision 10, [#257](https://github.com/quiet-node/bagang/issues/257))
 - **Amended:** 2026-12-21, an account a connection reports after connect is added only on the owner's command, which asks the closed-account question of connect and makes the next sync read the whole history again, so each transaction refused for that account is counted once (decisions 5 and 14, the open item on a new `account_id`, [#273](https://github.com/quiet-node/bagang/issues/273))
 - **Amended:** 2026-12-21, by the owner's decision in chat on 2026-12-21 the bank, through the live connection, is the one source of truth: a provider's removal of a transaction, or its correction of the amount or posted date, ends every link to it from a removed connection, each journaled in the same batch, so a purchase the bank deletes after a reconnect stops being counted and one it corrects is counted only at the corrected facts; a posted transaction the live connection never sent again stays counted as history (decision 13) ([#288](https://github.com/quiet-node/bagang/issues/288))
+- **Amended:** 2026-12-21, a transaction for an account the engine does not know, or one it cannot read, is kept as a refusal and shown in sync status, under [ADR-0023](0023-data-model-and-money-rules.md) decision 36 (decision 10, [#257](https://github.com/quiet-node/bagang/issues/257))
 
 ## Context
 
