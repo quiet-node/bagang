@@ -1,6 +1,6 @@
 //! Syncs on the hand-written responses in `tests/fixtures/plaid/sync/`, through a local stand-in for Plaid: a first sync, a pending transaction that posts, a correction, a removal, a failure partway, and a connection the provider no longer knows (#32).
 
-use super::{Outcome, poll, sync};
+use super::{Outcome, poll, sync, sync_and_note_consent};
 use crate::ops::{Agent, Caller, SyncStatusRequest, accounts_and_sync_status};
 use crate::plaid::tests::{Fake, Reply, fixture, serve};
 use crate::plaid::{History, Skipped};
@@ -71,14 +71,19 @@ impl Setup {
         (report, fake)
     }
 
-    /// Polls once against a stand-in that answers with `replies`, and returns the connection's report and the stand-in.
+    /// Syncs the setup's connection and reads its state, as a poll does for it, against a stand-in that answers with `replies`.
     async fn poll_once(&self, replies: Vec<Reply>, minute: i64) -> (super::Report, Fake) {
         let fake = serve(replies).await;
-        let mut reports = poll(&self.database, &fake.client(), at(minute))
+        let mut polled = self
+            .database
+            .read(|reader| reader.connections_to_poll())
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(reports.len(), 1);
-        (reports.remove(0), fake)
+        let report =
+            sync_and_note_consent(&self.database, &fake.client(), polled.remove(0), at(minute))
+                .await;
+        (report, fake)
     }
 }
 

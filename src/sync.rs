@@ -124,6 +124,21 @@ pub(crate) async fn sync(
     }
 }
 
+/// Syncs `connection`, then reads its state once unless the sync found it removed.
+async fn sync_and_note_consent(
+    database: &Database,
+    client: &PlaidClient,
+    connection: PolledConnection,
+    now: Timestamp,
+) -> Report {
+    let (id, access_token) = (connection.id, connection.access_token.clone());
+    let report = sync(database, client, connection, now).await;
+    if !matches!(report.outcome, Outcome::Removed | Outcome::RemovedMeanwhile) {
+        note_consent(database, client, id, &access_token).await;
+    }
+    report
+}
+
 /// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). The poll makes this one call per connection, after its sync; a sync run on its own reads nothing. A failed read or write is logged and changes nothing else: the sync's own result stands.
 async fn note_consent(
     database: &Database,
@@ -192,11 +207,7 @@ pub(crate) async fn poll(
     let connections = stored(database.read(|reader| reader.connections_to_poll()).await)?;
     let mut reports = Vec::with_capacity(connections.len());
     for connection in connections {
-        let (id, access_token) = (connection.id, connection.access_token.clone());
-        let report = sync(database, client, connection, now).await;
-        if !matches!(report.outcome, Outcome::Removed | Outcome::RemovedMeanwhile) {
-            note_consent(database, client, id, &access_token).await;
-        }
+        let report = sync_and_note_consent(database, client, connection, now).await;
         match &report.outcome {
             Outcome::Synced { applied, .. } => {
                 let count = applied.added + applied.linked + applied.updated + applied.removed;
