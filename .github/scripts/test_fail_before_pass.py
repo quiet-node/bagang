@@ -214,6 +214,24 @@ HANG_TEST = HANG_TESTS + "\n#[test]\nfn adds() {\n    assert_eq!(add(2, 3), 5);\
 HANG_BASE = {"Cargo.toml": CARGO_TOML, "Cargo.lock": CARGO_LOCK, "src/lib.rs": HANG_LIB, "src/tests.rs": HANG_TESTS}
 GUARD_SUBTRACTS = "Closes #1\n\nGuard tests:\n- tests::subtracts: it holds by design\n"
 
+# A branch whose first commit adds a stub and a new test in a file of its own, and a change on
+# main, merged into the branch, that adds a function and a test of it in a test file main owns.
+MUL = "pub fn mul(a: i32, b: i32) -> i32 {\n    a * b\n}\n\n"
+SUB_TEST_FILE = "use demo::sub;\n\n#[test]\nfn subtracts() {\n    assert_eq!(sub(5, 3), 2);\n}\n"
+MAIN_MUL = {"src/lib.rs": MUL + LIB, "src/tests.rs": TESTS + "\n#[test]\nfn multiplies() {\n    assert_eq!(mul(2, 3), 6);\n}\n"}
+SUB_RIGHT_LIB = LIB.replace("#[cfg(test)]", "pub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]")
+
+# Each case: name, commits on the branch before main moves, commits on main, commits on the branch
+# after it merges main, environment, expected exit code, text the output must hold.
+MERGE_CASES = [
+    ("a stub commit first, then a merge of main that changed a test file",
+     [{"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
+     {"PR_BRANCH": "fix/1-sub"}, 0, "| fail/fail | pass/pass |"),
+    ("a first commit whose new test already passes, then a merge of main that changed a test file",
+     [{"src/lib.rs": SUB_RIGHT_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
+     {"PR_BRANCH": "fix/1-sub"}, 1, "passes on the old code and is not listed under Guard tests:"),
+]
+
 # Each case: name, base files, commits on the branch, environment, expected exit code, text the output must hold.
 BASE_CASES = [
     ("a CLI fix proved by an integration test that runs the binary",
@@ -261,10 +279,20 @@ def write(repo, files):
         (repo / path).write_text(text)
 
 
-def run_case(commits, environment, args=(), base_files=None, timeout=900):
+def commit_all(repo, commits):
+    """Write and commit each set of files in turn."""
+    for files in commits:
+        write(repo, files)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "change")
+
+
+def run_case(commits, environment, args=(), base_files=None, timeout=900, main_commits=(), after_merge=()):
     """Build the case in a fresh repository, run the check, and return its exit code and output.
 
-    base_files replaces BASE as the base commit. A run that exceeds timeout seconds returns the code "timeout".
+    base_files replaces BASE as the base commit. main_commits land on main after the branch's
+    commits; the branch then merges main and adds after_merge, and the base is main's tip. A run
+    that exceeds timeout seconds returns the code "timeout".
     """
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
@@ -275,10 +303,14 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900):
         git(repo, "commit", "-q", "-m", "base")
         base = git(repo, "rev-parse", "HEAD").strip()
         git(repo, "checkout", "-q", "-b", "change")
-        for files in commits:
-            write(repo, files)
-            git(repo, "add", "-A")
-            git(repo, "commit", "-q", "-m", "change")
+        commit_all(repo, commits)
+        if main_commits:
+            git(repo, "checkout", "-q", "main")
+            commit_all(repo, main_commits)
+            base = git(repo, "rev-parse", "HEAD").strip()
+            git(repo, "checkout", "-q", "change")
+            git(repo, "merge", "-q", "--no-edit", "main")
+            commit_all(repo, after_merge)
         head = git(repo, "rev-parse", "HEAD").strip()
         if environment.get("CARGO") == "BAD_CARGO":
             # A cargo that succeeds and prints a line that is not JSON.
@@ -358,6 +390,14 @@ def main():
     for name, base_files, commits, environment, expected, text in BASE_CASES:
         total += 1
         code, output = run_case(commits, environment, base_files=base_files, timeout=300)
+        ok = code == expected and text in output
+        print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
+        if not ok:
+            failures += 1
+            print(output)
+    for name, commits, main_commits, after_merge, environment, expected, text in MERGE_CASES:
+        total += 1
+        code, output = run_case(commits, environment, timeout=300, main_commits=main_commits, after_merge=after_merge)
         ok = code == expected and text in output
         print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
         if not ok:

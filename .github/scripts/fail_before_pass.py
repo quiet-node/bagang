@@ -20,8 +20,11 @@ carries `flaky-test` (every named ticket, when none carries those labels).
 
 New tests are the test IDs at the head commit that the merge base does not have. The
 old side is the merge base with the head's test files (`src/**/tests.rs`, `tests/**`)
-copied onto it, or, when that does not build, the pull request's first commit with
-the same copy; a pull request of one commit has no such fallback. A copied
+copied onto it, or, when that does not build, the merge base with the changes that the pull
+request's first commit made to other files applied, and the same copy. The fallback replays the
+first commit on the merge base, not the commit itself, so a change of the default branch that the
+pull request merged stays on the old side with the head's test files that hold its tests. A pull
+request of one commit has no such fallback, and merge commits are never its first commit. A copied
 `src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its parent module when the
 old code does not declare it. The head and the old side build in separate target
 directories, so a test that runs the crate's own binary runs that side's binary. Each
@@ -283,6 +286,24 @@ def copy_head_tests(repo, head, directory):
                 declare_tests_module(directory, path)
 
 
+def apply_first_commit(repo, commit, directory):
+    """Apply the changes commit made to files other than test files onto the worktree at directory.
+
+    Raises BuildError when the changes do not apply.
+    """
+    patch = subprocess.run(
+        ["git", "diff", "--binary", f"{commit}^", commit, "--", ".", ":(exclude)tests", ":(exclude,glob)src/**/tests.rs"],
+        cwd=repo, capture_output=True, check=True,
+    ).stdout
+    if not patch:
+        return
+    patch_file = Path(directory).parent / "first-commit.patch"
+    patch_file.write_bytes(patch)
+    result = run(["git", "apply", "--3way", str(patch_file)], directory)
+    if result.returncode != 0:
+        raise BuildError(f"its changes do not apply on the merge base: {result.stdout}{result.stderr}")
+
+
 def ticket_labels(body):
     """Return the set of labels of each ticket that the description names."""
     override = os.environ.get("TICKET_LABELS")
@@ -351,19 +372,20 @@ def main():
             return 1
         print(f"New tests: {len(new_tests)}")
         old_binaries = None
-        first = git(repo, "rev-list", "--reverse", f"{merge_base}..{head}").split("\n")[0]
+        first = git(repo, "rev-list", "--reverse", "--no-merges", f"{merge_base}..{head}").split("\n")[0]
         attempts = [("the merge base", merge_base)]
-        if first != head:
-            attempts.append(("the first commit", first))
+        if first and first != head:
+            attempts.append(("the first commit replayed on the merge base", first))
         for attempt, onto in attempts:
             if old_binaries:
                 break
-            if onto != merge_base:
-                shutil.rmtree(old_dir, ignore_errors=True)
-                git(repo, "worktree", "prune")
-                worktree(repo, old_dir, onto)
-            copy_head_tests(repo, head, old_dir)
             try:
+                if onto != merge_base:
+                    shutil.rmtree(old_dir, ignore_errors=True)
+                    git(repo, "worktree", "prune")
+                    worktree(repo, old_dir, merge_base)
+                    apply_first_commit(repo, onto, old_dir)
+                copy_head_tests(repo, head, old_dir)
                 old_binaries = build(old_dir, old_env)
                 commands.append(f"old side build, the head's test files on {attempt} {onto}: {shown(old_dir, BUILD, old_env['CARGO_TARGET_DIR'])}")
             except BuildError as error:
