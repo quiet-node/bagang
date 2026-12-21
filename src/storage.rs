@@ -17,6 +17,7 @@ mod journal;
 mod keys;
 mod overview;
 mod owner_undo;
+mod refusals;
 mod restore;
 mod rules;
 #[cfg(test)]
@@ -52,6 +53,7 @@ pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
 pub(crate) use keys::{Key, KeyId, KeyKind};
 pub(crate) use overview::{CategorySpending, Line};
+pub(crate) use refusals::RefusedCount;
 pub(crate) use restore::{LostConnection, RestoreError, named_connections};
 #[cfg(test)]
 pub(crate) use rules::SetBy;
@@ -61,7 +63,7 @@ pub(crate) use sign_in::{
     SignInKind, SignInState,
 };
 pub(crate) use sync::{
-    Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, TransactionId,
+    Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId, TransactionId,
 };
 pub(crate) use sync_status::AccountStatus;
 #[cfg(test)]

@@ -1,10 +1,10 @@
 //! Fetching transaction changes: every page of one update, held together (ADR-0013 decisions 3, 9, and 10).
 //!
-//! Plaid's sign rule is the engine's, positive means money left the account, so an amount is stored as received (ADR-0023 decision 23). Each amount is read from its JSON text, never through a floating-point number. An amount that is not exact cents, a transaction that is not in US dollars, and a transaction missing a field the engine uses are skipped and counted, never rounded or guessed (ADR-0023 decisions 24 and 25).
+//! Plaid's sign rule is the engine's, positive means money left the account, so an amount is stored as received (ADR-0023 decision 23). Each amount is read from its JSON text, never through a floating-point number. A transaction that is not in US dollars is skipped and counted (ADR-0023 decision 25). An amount that is not exact cents, and a transaction missing a field the engine uses, are refused, never rounded or guessed, and each refusal keeps what could be read of it so the sync can store it (ADR-0023 decisions 24 and 36).
 
 use super::{PlaidClient, PlaidError};
 use crate::bank_text::BankText;
-use crate::money::Cents;
+use crate::money::{Cents, ParseAmountError};
 use crate::secret::Secret;
 use jiff::civil::Date;
 use serde::Serialize;
@@ -42,8 +42,38 @@ pub(crate) struct Removed {
 pub(crate) struct Skipped {
     /// Not in US dollars.
     pub(crate) not_usd: usize,
-    /// Missing a field the engine uses, or holding an amount that is not exact cents.
+    /// Missing a field the engine uses, or holding an amount that is not exact cents: each one is also a [`Refusal`].
     pub(crate) unreadable: usize,
+}
+
+/// Why the engine refused a transaction it read (ADR-0023 decision 36).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The amount has more than two decimal places (ADR-0023 decision 24).
+    MoreThanTwoDecimals,
+    /// A field the engine uses is missing or cannot be read.
+    Unreadable,
+}
+
+/// The list of an update a transaction came in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum List {
+    Added,
+    Modified,
+}
+
+/// A transaction the engine refused, with what could be read of it and no description (ADR-0023 decision 36).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) transaction_id: Option<String>,
+    pub(crate) account_id: Option<String>,
+    /// The amount exactly as the bank wrote it, kept only when it is shaped as a number.
+    pub(crate) amount_text: Option<String>,
+    pub(crate) date: Option<Date>,
+    pub(crate) reason: Refused,
+    pub(crate) list: List,
+    /// How many readable transactions of its list the whole update holds before it.
+    pub(crate) place: usize,
 }
 
 /// Whether Plaid has loaded the connection's whole history (ADR-0013 decision 9).
@@ -61,6 +91,7 @@ pub(crate) struct Changes {
     pub(crate) modified: Vec<Transaction>,
     pub(crate) removed: Vec<Removed>,
     pub(crate) skipped: Skipped,
+    pub(crate) refused: Vec<Refusal>,
     pub(crate) cursor: String,
     pub(crate) history: History,
 }
@@ -72,6 +103,7 @@ struct Page {
     modified: Vec<Transaction>,
     removed: Vec<Removed>,
     skipped: Skipped,
+    refused: Vec<Refusal>,
     next_cursor: String,
     has_more: bool,
     history: History,
@@ -117,31 +149,69 @@ struct WireTransaction<'a> {
     pending_transaction_id: Option<String>,
 }
 
+/// The fields a refusal keeps, read one by one so that one bad field loses only itself.
+#[derive(Default, serde::Deserialize)]
+struct WireFields<'a> {
+    #[serde(borrow, default)]
+    transaction_id: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    account_id: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    amount: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    iso_currency_code: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    date: Option<&'a RawValue>,
+}
+
+/// The fields of a transaction that is a JSON object, or nothing for any other value.
+fn read_fields(raw: &RawValue) -> Option<WireFields<'_>> {
+    if !raw.get().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(raw.get()).ok()
+}
+
+/// The longest amount text a refusal keeps.
+const AMOUNT_TEXT_MAX: usize = 40;
+
 /// What became of one transaction of a page.
 enum Read {
     Kept(Transaction),
     NotUsd,
-    Unreadable,
+    Refused(Refused),
 }
 
 /// Reads one transaction. The currency is checked before the amount, so an amount in another currency is counted as not in US dollars.
 fn read_transaction(raw: &RawValue) -> Read {
     let Ok(wire) = serde_json::from_str::<WireTransaction<'_>>(raw.get()) else {
-        return Read::Unreadable;
+        // Only an object holds fields: serde would also read an array as a list of fields.
+        let Some(fields) = read_fields(raw) else {
+            return Read::Refused(Refused::Unreadable);
+        };
+        return if plainly_not_usd(&fields) {
+            Read::NotUsd
+        } else {
+            Read::Refused(Refused::Unreadable)
+        };
     };
     if wire.iso_currency_code.as_deref() != Some("USD") {
         return Read::NotUsd;
     }
-    let Ok(amount) = wire.amount.get().parse::<Cents>() else {
-        return Read::Unreadable;
+    let amount = match wire.amount.get().parse::<Cents>() {
+        Ok(amount) => amount,
+        Err(ParseAmountError::TooManyDecimals) => {
+            return Read::Refused(Refused::MoreThanTwoDecimals);
+        }
+        Err(_) => return Read::Refused(Refused::Unreadable),
     };
     let Ok(date) = wire.date.parse::<Date>() else {
-        return Read::Unreadable;
+        return Read::Refused(Refused::Unreadable);
     };
     let authorized_date = match wire.authorized_date.map(|text| text.parse::<Date>()) {
         None => None,
         Some(Ok(date)) => Some(date),
-        Some(Err(_)) => return Read::Unreadable,
+        Some(Err(_)) => return Read::Refused(Refused::Unreadable),
     };
     Read::Kept(Transaction {
         transaction_id: wire.transaction_id,
@@ -155,14 +225,55 @@ fn read_transaction(raw: &RawValue) -> Read {
     })
 }
 
-/// Reads the transactions of one list of a page, counting those it skips.
-fn read_list(list: &[&RawValue], skipped: &mut Skipped) -> Vec<Transaction> {
-    let mut kept = Vec::with_capacity(list.len());
-    for raw in list {
+/// A field read as a non-empty string, or `None`.
+fn text_field(raw: Option<&RawValue>) -> Option<String> {
+    raw.and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        .filter(|text| !text.is_empty())
+}
+
+/// Whether a transaction that could not be read whole is plainly in another currency: its currency is missing, null, or text other than US dollars. Such a transaction is not stored (ADR-0023 decision 25).
+fn plainly_not_usd(fields: &WireFields<'_>) -> bool {
+    match fields.iso_currency_code {
+        None => true,
+        Some(raw) => serde_json::from_str::<String>(raw.get()).is_ok_and(|code| code != "USD"),
+    }
+}
+
+/// Keeps what can be read of a refused transaction: never its description.
+fn refusal(raw: &RawValue, reason: Refused, list: List, place: usize) -> Refusal {
+    let fields = read_fields(raw).unwrap_or_default();
+    let amount_text = fields.amount.map(RawValue::get).filter(|text| {
+        (1..=AMOUNT_TEXT_MAX).contains(&text.len())
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || b".eE+-".contains(&byte))
+    });
+    Refusal {
+        transaction_id: text_field(fields.transaction_id),
+        account_id: text_field(fields.account_id),
+        amount_text: amount_text.map(str::to_owned),
+        date: text_field(fields.date).and_then(|text| text.parse::<Date>().ok()),
+        reason,
+        list,
+        place,
+    }
+}
+
+/// Reads the transactions of one list of a page, counting those it skips and keeping those it refuses.
+fn read_list(
+    raws: &[&RawValue],
+    list: List,
+    skipped: &mut Skipped,
+    refused: &mut Vec<Refusal>,
+) -> Vec<Transaction> {
+    let mut kept = Vec::with_capacity(raws.len());
+    for raw in raws {
         match read_transaction(raw) {
             Read::Kept(transaction) => kept.push(transaction),
             Read::NotUsd => skipped.not_usd += 1,
-            Read::Unreadable => skipped.unreadable += 1,
+            Read::Refused(reason) => {
+                skipped.unreadable += 1;
+            }
         }
     }
     kept
@@ -172,8 +283,9 @@ fn read_list(list: &[&RawValue], skipped: &mut Skipped) -> Vec<Transaction> {
 fn read_page(body: &[u8]) -> Result<Page, PlaidError> {
     let wire: WirePage<'_> = serde_json::from_slice(body).map_err(|_| PlaidError::Unreadable)?;
     let mut skipped = Skipped::default();
-    let added = read_list(&wire.added, &mut skipped);
-    let modified = read_list(&wire.modified, &mut skipped);
+    let mut refused = Vec::new();
+    let added = read_list(&wire.added, List::Added, &mut skipped, &mut refused);
+    let modified = read_list(&wire.modified, List::Modified, &mut skipped, &mut refused);
     let history = if wire.transactions_update_status.as_deref() == Some(HISTORY_COMPLETE) {
         History::Complete
     } else {
@@ -190,6 +302,7 @@ fn read_page(body: &[u8]) -> Result<Page, PlaidError> {
             })
             .collect(),
         skipped,
+        refused,
         next_cursor: wire.next_cursor,
         has_more: wire.has_more,
         history,
@@ -208,6 +321,7 @@ impl PlaidClient {
             modified: Vec::new(),
             removed: Vec::new(),
             skipped: Skipped::default(),
+            refused: Vec::new(),
             cursor: cursor.to_owned(),
             history: History::Loading,
         };
@@ -222,6 +336,17 @@ impl PlaidClient {
             if page.has_more && page.next_cursor == changes.cursor {
                 return Err(PlaidError::Unreadable);
             }
+            let (added_before, modified_before) = (changes.added.len(), changes.modified.len());
+            changes
+                .refused
+                .extend(page.refused.into_iter().map(|refusal| Refusal {
+                    place: refusal.place
+                        + match refusal.list {
+                            List::Added => added_before,
+                            List::Modified => modified_before,
+                        },
+                    ..refusal
+                }));
             changes.added.extend(page.added);
             changes.modified.extend(page.modified);
             changes.removed.extend(page.removed);

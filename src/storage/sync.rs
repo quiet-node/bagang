@@ -1,10 +1,11 @@
 //! Provider connections, transactions, and their links as stored, and one provider update applied whole (ADR-0013 decisions 3, 10, 11 and 13, ADR-0023 decisions 2, 4, 5 and 28).
 
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
+use super::refusals::{self, NewRefusal, Resolution};
 use super::rules::Setter;
 use super::undo::Category;
 use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageError};
-use crate::plaid::{Changes, Environment, History};
+use crate::plaid::{Changes, Environment, History, List};
 use crate::secret::Secret;
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -58,6 +59,11 @@ pub(crate) struct TransactionId(pub(crate) i64);
 #[serde(transparent)]
 pub(crate) struct LinkId(pub(crate) i64);
 
+/// A stored refusal's identifier (ADR-0023 decision 36).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct RefusalId(pub(crate) i64);
+
 /// A connection the poll fetches: one that is not removed. Its `Debug` prints the token as `[redacted]`.
 #[derive(Debug)]
 pub(crate) struct PolledConnection {
@@ -91,8 +97,10 @@ pub(crate) struct Applied {
     pub(crate) removed: usize,
     /// Posted transactions linked to the pending transaction they replaced.
     pub(crate) replaced_pending: usize,
-    /// Transactions not stored because their account is not one of this connection's accounts.
+    /// Transactions not stored because their account is not one of this connection's accounts: each is kept as a refusal.
     pub(crate) unknown_account: usize,
+    /// Refused transactions kept, those for an unknown account included (ADR-0023 decision 36).
+    pub(crate) refused: usize,
 }
 
 impl Reader<'_> {

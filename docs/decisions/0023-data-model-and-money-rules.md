@@ -6,6 +6,7 @@
 - **Amended:** 2026-12-08, a CSV file in another currency is refused whole, as [ADR-0024](0024-file-import.md) decision 5 sets out (readiness audit, finding DEP-01)
 - **Amended:** 2026-12-11, a provider link is unique among the links not removed, so a connection can link again a transaction it removed, and links are indexed by their transaction ([ADR-0006](0006-duplicate-removal.md) decisions 6 and 11, [#144](https://github.com/quiet-node/bagang/issues/144))
 - **Amended:** 2026-12-11, removing a provider connection ends its links to pending transactions, and keeps its links to posted transactions live ([#155](https://github.com/quiet-node/bagang/issues/155))
+- **Amended:** 2026-12-21, a Plaid transaction that the engine refuses is kept as a refusal and shown in sync status until the bank's latest word resolves it, so the bookmark never moves past a lost transaction (decision 36, [#257](https://github.com/quiet-node/bagang/issues/257))
 
 ## Context
 
@@ -83,6 +84,15 @@ This record sets the entities and their invariants, the money rules, and the ind
 
 34. **The exact table definitions are written with the storage foundation ticket, test first, and must satisfy this record.** A test checks each invariant of decisions 14 to 21 against the real schema. A later change goes through an upgrade ([ADR-0017](0017-data-folder-backups-and-upgrades.md)).
 35. **The storage boundary of [ADR-0002](0002-sqlite-storage.md) is a module boundary.** It is not a trait, and no second database is designed for.
+
+### Refused provider transactions
+
+36. **A Plaid transaction that the engine refuses is kept as a refusal, never lost past the bookmark.** Added 2026-12-21 ([#257](https://github.com/quiet-node/bagang/issues/257)). Plaid sends each change once: after the bookmark moves past it, the change never comes back. A transaction in US dollars is refused for one of three reasons: its amount has more than two decimal places (decision 24), it cannot be read, or it names an account the engine does not know (decision 1). The refusal of decision 24 stands: a refused transaction is never stored as a transaction, never counted, and never given a guessed amount. Instead the sync stores one refusal for it and still moves the bookmark, so one bad transaction never stops every later sync.
+    - **What a refusal holds.** The connection, Plaid's transaction identifier, Plaid's account identifier, the amount exactly as the bank wrote the number, the date, and the reason, each as received and each empty when it is missing or cannot be read. The amount is kept only when it is written as a number and the date only when it has the form YYYY-MM-DD; the schema refuses anything else. A refusal holds no description and no other bank text ([ADR-0008](0008-untrusted-bank-text.md)).
+    - **A refusal is not a bank fact.** The bank facts of decision 4 belong to a transaction that is counted and classified. A refusal is neither: it is the engine's record that the bank reported something it could not take in. Its received fields are still frozen, as evidence of what the bank sent, and only the provider sync writes or resolves a refusal. No client changes one.
+    - **The bank's latest word resolves it.** When the same identifier later arrives in a readable form, the transaction is taken in as usual and the refusal is marked resolved as readable. When the bank removes the identifier, the refusal is marked resolved as removed. When it is refused again, the open refusal is marked resolved as refused again and a new refusal is stored. Inside one update the later word wins: a removal of the identifier wins over its refusal, and a readable copy sent after the refusal wins over it. At most one refusal per identifier and connection is open. A refusal is never deleted; its resolution is set once.
+    - **Every change is journaled.** Storing a refusal and resolving one are changes in the provider sync's batch, each with its journal entry in the same database transaction (ADR-0003 decisions 1 and 4). The batch is never undone, like every provider sync.
+    - **The owner sees it.** Accounts and sync status lists, per connection and reason, the count of refusals still open, with a plain warning that those transactions are not counted, so totals can be lower than the bank reports ([ADR-0025](0025-operation-contract.md)). It serves no identifier, amount, or date of a refusal. A transaction that is not in US dollars stays skipped and unstored, as decision 25 sets.
 
 ## Alternatives considered
 
