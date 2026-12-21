@@ -73,7 +73,7 @@ CALL = re.compile(r"\bexempt_until_fixed\s*\(\s*([0-9]+)?(\s*,)?")
 RENAME = re.compile(r"\bexempt_until_fixed\s+as\b")
 USE_STATEMENT = re.compile(r"\s*(?:#!?\s*\[[^\[\]]*\]\s*)*(?:pub(?:\s*\([^()]*\))?\s+)?use(?!\w)[\w\s:{},]*")
 USE_TREE_BRACE = re.compile(r"(?:::|(?<![\w#])use)\s*$")
-MACRO_BODY = re.compile(r"(?:!|\bmacro_rules\s*!\s*(?:r#)?\w+)\s*$")
+MACRO_BODY = re.compile(r"(?:\w\s*!|\bmacro_rules\s*!\s*(?:r#)?\w+)\s*$")
 DEPENDENCY_TABLES = frozenset({"dependencies", "dev-dependencies", "dev_dependencies", "build-dependencies", "build_dependencies"})
 PASTING_CRATES = frozenset({"paste", "pastey", "concat-idents"})
 DEFINITION = re.compile(r"(?:^|[^A-Za-z0-9_])fn\s+$")
@@ -220,23 +220,18 @@ def is_use_item(text, end):
     return bool(USE_STATEMENT.fullmatch(statement)) and outside_macros(text, end - len(statement))
 
 
-def manifest_problem(value):
-    """Return why a manifest value, at any depth, makes a proc macro crate or depends on a crate that pastes identifiers."""
-    if isinstance(value, list):
-        return next((problem for problem in map(manifest_problem, value) if problem), None)
+def pasting_dependency(value):
+    """Return why a manifest value, at any depth, depends on a crate that pastes identifiers, or None."""
     if not isinstance(value, dict):
         return None
     for key, item in value.items():
-        kinds = item if isinstance(item, list) else [item]
-        if (key in ("proc-macro", "proc_macro") and item is not False) or (key in ("crate-type", "crate_type") and "proc-macro" in kinds):
-            return "is a proc macro crate, which can generate code that this scan cannot read; revisit the money-loss check before adding one"
         if key in DEPENDENCY_TABLES and isinstance(item, dict):
             for name, spec in item.items():
                 crate = spec.get("package", name) if isinstance(spec, dict) else name
                 crate = crate.lower().replace("_", "-") if isinstance(crate, str) else None
                 if crate in PASTING_CRATES:
                     return f"depends on {crate}, which pastes identifiers together where this scan cannot read them; revisit the money-loss check before adding it"
-        problem = manifest_problem(item)
+        problem = pasting_dependency(item)
         if problem:
             return problem
     return None
@@ -264,7 +259,13 @@ def generator_problem(path, data):
             raise CannotRun(f"cannot read {path}: [{table}] is not a table")
         if package.get("build", False) is not False:
             return "names a build script, which can generate code that this scan cannot read; revisit the money-loss check before adding one"
-    return manifest_problem(manifest)
+    library = manifest.get("lib", {})
+    if not isinstance(library, dict):
+        raise CannotRun(f"cannot read {path}: [lib] is not a table")
+    kinds = library.get("crate-type", library.get("crate_type", []))
+    if library.get("proc-macro", library.get("proc_macro", False)) is not False or "proc-macro" in (kinds if isinstance(kinds, list) else [kinds]):
+        return "is a proc macro crate, which can generate code that this scan cannot read; revisit the money-loss check before adding one"
+    return pasting_dependency(manifest)
 
 
 def listed_files():
