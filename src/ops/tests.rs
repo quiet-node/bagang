@@ -1073,6 +1073,7 @@ async fn run(
                 &crate::plaid::Bank::default(),
                 backups.parent().unwrap(),
                 |keys| Ok(fake.client_for(keys)),
+                now,
             )
             .await
             .map(drop)

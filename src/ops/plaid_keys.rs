@@ -5,6 +5,7 @@ use crate::key_file::{self, PlaidKeys};
 use crate::plaid::{Bank, Environment, PlaidClient, PlaidError, SessionKind};
 use crate::secret::Secret;
 use crate::storage::Database;
+use jiff::Timestamp;
 use std::path::Path;
 
 /// The request of `set_plaid_keys`: the environment and the two keys, as the guided prompt read them. Its `Debug` prints each key as `[redacted]`.
@@ -28,7 +29,7 @@ pub(crate) struct KeysStored {
 
 /// Checks the keys with Plaid at once and, only when they work, stores them in the key file of `data_dir` and gives the server a client of them. A refusal or a failure leaves the stored keys and the held client as they were. Keys of an environment other than that of the stored provider connections are refused before any call, because one data folder holds one environment. An owner command.
 ///
-/// `connect` builds the client of the new keys: [`PlaidClient::new`] in the server.
+/// `connect` builds the client of the new keys: [`PlaidClient::new`] in the server. `now` is the time of the check's sign-in session.
 pub(crate) async fn set_plaid_keys(
     database: &Database,
     caller: Caller,
@@ -36,6 +37,7 @@ pub(crate) async fn set_plaid_keys(
     bank: &Bank,
     data_dir: &Path,
     connect: impl FnOnce(&PlaidKeys) -> Result<PlaidClient, PlaidError>,
+    now: Timestamp,
 ) -> Result<KeysStored, OpError> {
     owner_only(&caller)?;
     let keys = PlaidKeys {
@@ -53,7 +55,7 @@ pub(crate) async fn set_plaid_keys(
     let client = connect(&keys).map_err(refused)?;
     // Creating a sign-in session is the one call of the seven that needs nothing but the keys. The session is left to expire.
     client
-        .create_session(SessionKind::Connect)
+        .create_session(SessionKind::Connect, now)
         .await
         .map_err(refused)?;
     let _turn = bank.turn().await;

@@ -1,0 +1,11 @@
+{
+  "error_type": "ITEM_ERROR",
+  "error_code": "ITEM_LOCKED",
+  "error_message": "the account is locked at the institution",
+  "display_message": null,
+  "request_id": "request-placeholder-41",
+  "causes": [],
+  "status": 400,
+  "documentation_url": "https://plaid.com/docs/errors/",
+  "suggested_action": null
+}
