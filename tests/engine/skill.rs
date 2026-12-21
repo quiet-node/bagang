@@ -12,22 +12,52 @@ fn bagang_commands() -> Vec<Vec<&'static str>> {
         .skip(1)
         .step_by(2)
         .filter_map(|span| span.strip_prefix("bagang "))
-        .map(|rest| rest.split_whitespace().collect())
+        .map(words)
         .collect()
+}
+
+/// The words of a command, where a `<placeholder with spaces>` is one word.
+fn words(command: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut start = None;
+    let mut open = false;
+    for (index, c) in command.char_indices() {
+        match c {
+            '<' => open = true,
+            '>' => open = false,
+            c if c.is_whitespace() && !open => {
+                if let Some(from) = start.take() {
+                    words.push(&command[from..index]);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        start.get_or_insert(index);
+    }
+    if let Some(from) = start {
+        words.push(&command[from..]);
+    }
+    words
 }
 
 /// Why the words after `bagang` are not a real command of the tool, or `None` when they are.
 fn problem(words: &[&str]) -> Option<String> {
     let mut command = Cli::command();
     let mut at_subcommands = true;
+    let mut values = 0;
+    let mut valued_options = 0;
     for word in words {
         if let Some(flag) = word.strip_prefix("--") {
             at_subcommands = false;
-            if !command.get_arguments().any(|a| a.get_long() == Some(flag)) {
-                return Some(format!(
-                    "--{flag}, which `{}` does not have",
-                    command.get_name()
-                ));
+            match command.get_arguments().find(|a| a.get_long() == Some(flag)) {
+                Some(option) => valued_options += usize::from(option.get_action().takes_values()),
+                None => {
+                    return Some(format!(
+                        "--{flag}, which `{}` does not have",
+                        command.get_name()
+                    ));
+                }
             }
         } else if at_subcommands && command.has_subcommands() {
             match command.find_subcommand(word).cloned() {
@@ -41,7 +71,18 @@ fn problem(words: &[&str]) -> Option<String> {
             }
         } else {
             at_subcommands = false;
+            values += 1;
         }
+    }
+    let positionals: Vec<_> = command.get_positionals().collect();
+    let open_ended = positionals
+        .iter()
+        .any(|a| a.get_num_args().is_some_and(|range| range.max_values() > 1));
+    if !open_ended && values > positionals.len() + valued_options {
+        return Some(format!(
+            "{values} values, which is more than `{}` takes",
+            command.get_name()
+        ));
     }
     None
 }
