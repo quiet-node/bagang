@@ -528,25 +528,3 @@ async fn the_owner_reads_each_connection_s_last_sync_and_the_reason_of_a_failure
     );
     assert_eq!(failed["needs_repair"], true);
 }
-
-#[tokio::test]
-async fn the_owner_s_read_of_accounts_and_sync_status_is_a_line_in_the_log_with_no_token() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    let setup = setup();
-    accounts_and_sync_status(&setup.database, Caller::Owner, SyncStatusRequest::default())
-        .await
-        .unwrap();
-    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-    let line = log
-        .lines()
-        .find(|line| line.contains("op=\"accounts_and_sync_status\""))
-        .unwrap_or_else(|| panic!("the owner's read is logged: {log}"));
-    assert!(line.contains("count=1"), "{line}");
-    assert!(!log.contains(TOKEN), "{log}");
-}

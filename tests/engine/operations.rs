@@ -881,6 +881,38 @@ fn the_owner_reads_accounts_and_sync_status_with_no_key_and_without_owner_a_key_
         with_key.status.success(),
         "the owner command ignores an agent key: {with_key:?}"
     );
+    let Engine {
+        folders,
+        server,
+        full,
+        read_only,
+        sorter,
+    } = e;
+    assert!(server.stop().success());
+    let log = logs(&folders);
+    let reads: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("accounts_and_sync_status") && line.contains("count=1"))
+        .collect();
+    let owner_reads = reads
+        .iter()
+        .filter(|line| line.contains("owner read") && !line.contains("agent="))
+        .count();
+    assert_eq!(
+        owner_reads, 2,
+        "each owner read is a line naming no agent: {log}"
+    );
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|line| line.contains("agent=reader"))
+            .count(),
+        1,
+        "{log}"
+    );
+    for key in [&full, &read_only, &sorter] {
+        assert!(!log.contains(key.as_str()), "{log}");
+    }
 }
 
 #[test]
