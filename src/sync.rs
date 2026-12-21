@@ -2,7 +2,7 @@
 
 use crate::plaid::{History, PlaidClient, PlaidError, Skipped};
 use crate::scheduler::sources;
-use crate::storage::{Applied, ConnectionId, Database, PolledConnection, StorageError};
+use crate::storage::{Applied, ConnectionId, Database, Job, PolledConnection, StorageError};
 use jiff::Timestamp;
 
 /// What one connection's sync did.
@@ -83,6 +83,7 @@ pub(crate) async fn sync(
         provider_item,
         access_token,
         cursor,
+        ..
     } = connection;
     let outcome = match client.fetch_changes(&access_token, &cursor).await {
         Ok(changes) => {
@@ -144,7 +145,12 @@ async fn failed(database: &Database, connection: ConnectionId, reason: String) -
     Outcome::Failed { reason }
 }
 
-/// Syncs every connection not removed, one after another, and returns a report for each. One connection's failure never stops the others. Fails only when the connections cannot be read.
+/// Whether `connection` is synced at `now`.
+fn due(_connection: &PolledConnection, _now: Timestamp) -> bool {
+    true
+}
+
+/// Syncs every connection not removed that is due, one after another, and returns a report for each. One connection's failure never stops the others. Fails only when the connections cannot be read.
 pub(crate) async fn poll(
     database: &Database,
     client: &PlaidClient,
@@ -152,7 +158,7 @@ pub(crate) async fn poll(
 ) -> Result<Vec<Report>, String> {
     let connections = stored(database.read(|reader| reader.connections_to_poll()).await)?;
     let mut reports = Vec::with_capacity(connections.len());
-    for connection in connections {
+    for connection in connections.into_iter().filter(|c| due(c, now)) {
         let report = sync(database, client, connection, now).await;
         match &report.outcome {
             Outcome::Synced { applied, .. } => {
