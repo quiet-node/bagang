@@ -2,15 +2,18 @@
 """Keep a skipped money check tied to an open money-loss ticket (ADR-0026 decision 29).
 
 Usage:
-  money_loss.py exemptions ROOT...
+  money_loss.py exemptions [ROOT...]
   money_loss.py open
 
-`exemptions` finds every call of `exempt_until_fixed(<issue>, ...)` in the Rust files
+`exemptions` with no ROOT reads every Rust file the build can compile: all of `src/`, `tests/`,
+`benches/` and `examples/` (the folders that exist) and `build.rs`. It finds every call of `exempt_until_fixed(<issue>, ...)` in the Rust files
 under each ROOT, and fails when the issue is not open with the label `money-loss`, when
 it does not exist, is a pull request, or when the call has no integer literal as its first
 argument. A call may wrap onto the next line, or name its path (`testing::exempt_until_fixed(`).
-The helper's own file `src/testing.rs` and the folder `src/testing/` are left out: their tests
-cite numbers that name no ticket. Comments (line, and block comments that nest) and the text
+Only the helper's definition file `src/testing.rs` and its own test file `src/testing/tests.rs`
+are left out: those tests cite numbers that name no ticket. Any other file, `src/testing/`
+included, is checked. `include!` and `#[path]` fail, because they pull in a file the scan
+does not read by its name. Comments (line, and block comments that nest) and the text
 of string, raw string and character literals are not code and are not searched; a small
 scanner blanks them. The name may appear without a call only in a `use` line, and never
 renamed with `as`, so the helper cannot be called under another name.
@@ -33,8 +36,11 @@ import sys
 from pathlib import Path
 
 LABEL = "money-loss"
-HELPER_FILE = Path("src/testing.rs")
-HELPER_DIR = Path("src/testing")
+LEFT_OUT = frozenset({Path("src/testing.rs"), Path("src/testing/tests.rs")})
+DEFAULT_FOLDERS = ("src", "tests", "benches", "examples")
+DEFAULT_FILES = ("build.rs",)
+INCLUDE = re.compile(r"\binclude\s*!")
+PATH_ATTRIBUTE = re.compile(r"#\s*!?\s*\[\s*path\b")
 NAME = re.compile(r"\bexempt_until_fixed\b")
 CALL = re.compile(r"\bexempt_until_fixed\s*\(\s*([0-9]+)?(\s*,)?")
 RENAME = re.compile(r"\bexempt_until_fixed\s+as\b")
@@ -45,11 +51,6 @@ MISSING = "Could not resolve to an issue"
 
 class CannotRun(Exception):
     """The check could not run; the text says why."""
-
-
-def is_helper_source(path):
-    """Return True for the helper's own file and the files under its folder."""
-    return path == HELPER_FILE or HELPER_DIR in path.parents
 
 
 def blank(text, start, end):
@@ -126,36 +127,52 @@ def code_only(text):
     return "".join(out)
 
 
+def rust_files(roots):
+    """Return the Rust files to read: the files under each root, or the default targets that exist."""
+    if not roots:
+        found = [Path(name) for name in DEFAULT_FILES if Path(name).is_file()]
+        for folder in DEFAULT_FOLDERS:
+            if Path(folder).is_dir():
+                found.extend(sorted(Path(folder).rglob("*.rs")))
+        return found
+    found = []
+    for root in roots:
+        if not Path(root).is_dir():
+            raise CannotRun(f"{root} is not a folder")
+        found.extend(sorted(Path(root).rglob("*.rs")))
+    return found
+
+
 def find_calls(roots):
-    """Return ([(issue, path, line)], [failure line], call count) for the Rust files under the roots."""
+    """Return ([(issue, path, line)], [failure line], call count) for the Rust files to read."""
     cited = []
     failures = []
     calls = 0
-    for root in roots:
-        base = Path(root)
-        if not base.is_dir():
-            raise CannotRun(f"{root} is not a folder")
-        for path in sorted(base.rglob("*.rs")):
-            if is_helper_source(path):
-                continue
-            try:
-                text = code_only(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError) as error:
-                raise CannotRun(f"cannot read {path}: {error}")
-            for name in NAME.finditer(text):
-                line = text.count("\n", 0, name.start()) + 1
-                where = f"{path}:{line}"
-                call = CALL.match(text, name.start())
-                if RENAME.match(text, name.start()):
-                    failures.append(f"{where}: exempt_until_fixed is renamed with `as`, so its calls would not be checked.")
-                elif call:
-                    calls += 1
-                    if call.group(1) and call.group(2):
-                        cited.append((int(call.group(1)), path, line))
-                    else:
-                        failures.append(f"{where}: exempt_until_fixed has no integer literal as its first argument.")
-                elif not USE_LINE.search(text[text.rfind(";", 0, name.start()) + 1 : name.start()]):
-                    failures.append(f"{where}: exempt_until_fixed is named but not called, so its calls would not be checked.")
+    for path in rust_files(roots):
+        if path in LEFT_OUT:
+            continue
+        try:
+            text = code_only(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as error:
+            raise CannotRun(f"cannot read {path}: {error}")
+        for pattern, what in ((INCLUDE, "include!"), (PATH_ATTRIBUTE, "#[path]")):
+            for found in pattern.finditer(text):
+                line = text.count("\n", 0, found.start()) + 1
+                failures.append(f"{path}:{line}: {what} pulls in a file the scan does not read by its name.")
+        for name in NAME.finditer(text):
+            line = text.count("\n", 0, name.start()) + 1
+            where = f"{path}:{line}"
+            call = CALL.match(text, name.start())
+            if RENAME.match(text, name.start()):
+                failures.append(f"{where}: exempt_until_fixed is renamed with `as`, so its calls would not be checked.")
+            elif call:
+                calls += 1
+                if call.group(1) and call.group(2):
+                    cited.append((int(call.group(1)), path, line))
+                else:
+                    failures.append(f"{where}: exempt_until_fixed has no integer literal as its first argument.")
+            elif not USE_LINE.search(text[text.rfind(";", 0, name.start()) + 1 : name.start()]):
+                failures.append(f"{where}: exempt_until_fixed is named but not called, so its calls would not be checked.")
     return cited, failures, calls
 
 
@@ -222,7 +239,7 @@ def check_open():
 
 def main(argv):
     try:
-        if len(argv) >= 3 and argv[1] == "exemptions":
+        if len(argv) >= 2 and argv[1] == "exemptions":
             failures = check_exemptions(argv[2:])
         elif len(argv) == 2 and argv[1] == "open":
             failures = check_open()
