@@ -627,3 +627,73 @@ async fn a_restore_whose_only_lost_connection_was_already_removed_asks_nothing_w
         served.stop().await;
     }
 }
+
+/// Stores a sign-in of `kind` in the served database and ends it as expired; returns the answer of the command that started it.
+async fn expired(served: &Served, kind: crate::storage::SignInKind) -> super::Answered {
+    let crate::storage::Opened::Ready(database) = crate::storage::open(&served.database()).unwrap()
+    else {
+        panic!("the served database is never newer");
+    };
+    let new = crate::storage::NewSignIn {
+        kind,
+        link_token: crate::secret::Secret::new("sentinel-link-token".to_owned()),
+        url: crate::secret::Secret::new(
+            "https://hosted.plaid.example/link/placeholder-1".to_owned(),
+        ),
+        expires_at: "2099-01-01T00:00:00Z".parse().unwrap(),
+        now: jiff::Timestamp::now(),
+    };
+    let stored = database.start_sign_in(new).await.unwrap().unwrap().0;
+    database
+        .end_sign_in(
+            stored.id,
+            crate::storage::Ending::Expired,
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    super::Answered {
+        ok: true,
+        body: serde_json::json!({"data": {
+            "id": stored.id,
+            "url": "https://hosted.plaid.example/link/placeholder-1",
+            "expires_at": "2099-01-01T00:00:00Z",
+        }}),
+    }
+}
+
+#[tokio::test]
+async fn following_an_expired_connect_or_repair_ends_at_once_as_an_engine_error() {
+    let served = Served::start().await;
+    let connection =
+        crate::storage::testing::add_connection(&served.database(), "item-r", "sentinel-token-r");
+    for (kind, resume, connects) in [
+        (
+            crate::storage::SignInKind::Connect,
+            "bagang bank connect",
+            true,
+        ),
+        (
+            crate::storage::SignInKind::Repair(connection),
+            "bagang bank repair 1",
+            false,
+        ),
+    ] {
+        let started = expired(&served, kind).await;
+        // A sign-in still waiting would be asked about again after 5 seconds.
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            super::follow(&served.settings, &started, resume, connects),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            code,
+            std::process::ExitCode::from(super::ENGINE_ERROR),
+            "{resume}"
+        );
+    }
+    served.stop().await;
+}

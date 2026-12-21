@@ -362,6 +362,34 @@ async fn a_finished_connect_whose_public_token_plaid_refuses_ends_after_one_exch
 }
 
 #[tokio::test]
+async fn a_finished_connect_whose_exchange_plaid_refuses_with_another_code_is_exchanged_again() {
+    let setup = setup();
+    let fake = serve(vec![
+        connected(),
+        Reply::status(400, fixture("error_invalid_api_keys.json")),
+        connected(),
+        exchanged(),
+        accounts(),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(LATER).await;
+    watcher.resume().await;
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    assert_eq!(
+        paths(fake),
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/accounts/get"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_cancelled_sign_in_is_no_longer_watched() {
     let setup = setup();
     let fake = serve(vec![waiting()]).await;
