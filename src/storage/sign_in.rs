@@ -201,6 +201,21 @@ impl Reader<'_> {
             .optional()?)
     }
 
+    /// Each account of connection `connection`, closed ones included, by Plaid's identifier for it.
+    pub(crate) fn connection_accounts(
+        &self,
+        connection: ConnectionId,
+    ) -> Result<Vec<(String, AccountId)>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT provider_account, id FROM accounts
+             WHERE provider_connection_id = ?1 AND provider_account IS NOT NULL ORDER BY id",
+        )?;
+        let rows = statement.query_map([connection.0], |row| {
+            Ok((row.get(0)?, AccountId(row.get(1)?)))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// The closed accounts of `institution` whose last four digits are `last_four`, in the order made. A missing institution or last four matches nothing.
     pub(crate) fn closed_matches(
         &self,
@@ -369,6 +384,30 @@ impl Database {
 }
 
 impl Database {
+    /// Adds `accounts`, which the bank of connection `connection` reports after connect, in one owner batch that cannot be undone (ADR-0013 decision 14): creates each, or reopens the closed account the owner named and joins it to the connection, and empties the connection's bookmark so the next sync reads the whole history again. An account the connection already holds is skipped; when nothing is added, nothing is saved and the bookmark is kept. Answers each account created or reopened, in order.
+    ///
+    /// An unknown connection is refused with [`StorageError::ConnectionNotFound`], a removed one with [`StorageError::ConnectionRemoved`], and an account to reopen that does not fit with [`StorageError::SignInAnswersInvalid`]; then nothing is saved.
+    pub(crate) fn add_accounts(
+        &self,
+        connection: ConnectionId,
+        accounts: Vec<NewAccount>,
+        now: Timestamp,
+    ) -> Reply<Result<Vec<AccountId>, StorageError>> {
+        let batch = NewBatch {
+            actor: Actor::Owner,
+            operation: Operation::AddAccounts,
+            now,
+        };
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let written = journal::write_batch(conn, &batch, Mode::Save, |journal| {
+                journal.add_accounts(connection, &accounts)
+            });
+            let _ = reply.send(written.map(|(_, added)| added));
+        }));
+        receiver
+    }
+
     /// Finishes the waiting repair session `id`, which Plaid reports finished in update mode, in one owner batch that cannot be undone (ADR-0013 decisions 6 and 13): journals the time of the repair on its connection, clears the connection's need of repair and its error, and marks the session finished. The connection's access token is kept, and no connection is made.
     pub(crate) fn finish_repair(
         &self,
@@ -480,6 +519,47 @@ impl super::Journal<'_> {
             connection,
             accounts: made,
         })
+    }
+
+    fn add_accounts(
+        &mut self,
+        connection: ConnectionId,
+        accounts: &[NewAccount],
+    ) -> Result<Vec<AccountId>, StorageError> {
+        let removed: bool = self
+            .tx
+            .query_row(
+                "SELECT removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
+                [connection.0],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::ConnectionNotFound)?;
+        if removed {
+            return Err(StorageError::ConnectionRemoved);
+        }
+        let mut added = Vec::with_capacity(accounts.len());
+        for account in accounts {
+            let held: bool = self.tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM accounts WHERE provider_connection_id = ?1 AND provider_account = ?2)",
+                params![connection.0, account.provider_account],
+                |row| row.get(0),
+            )?;
+            if held {
+                continue;
+            }
+            added.push(match account.reopen {
+                Some(closed) => self.reopen_account(closed, connection, account)?,
+                None => self.connected_account(connection, account)?,
+            });
+        }
+        if !added.is_empty() {
+            self.tx.execute(
+                "UPDATE provider_connections SET cursor = '' WHERE id = ?1",
+                [connection.0],
+            )?;
+        }
+        Ok(added)
     }
 
     /// Creates an open account of `connection`, and journals the new row.

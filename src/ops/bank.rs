@@ -278,26 +278,152 @@ pub(crate) async fn remove_connection(
     Ok(RemovedConnection { removed })
 }
 
-/// Lists the accounts Plaid reports for `connection` that it does not hold (ADR-0013 decision 14). Not built yet.
+/// Lists each account Plaid reports for `connection` that the connection does not hold, with its closed matches (ADR-0013 decision 14). An owner command that changes nothing. An unknown connection is refused, and a removed one, before Plaid is called.
 pub(crate) async fn new_accounts(
-    _database: &Database,
-    _caller: Caller,
-    _request: NewAccountsRequest,
-    _bank: &Bank,
-    _now: Timestamp,
+    database: &Database,
+    caller: Caller,
+    request: NewAccountsRequest,
+    bank: &Bank,
 ) -> Result<NewAccounts, OpError> {
-    Err(OpError::Internal("new_accounts is not built".into()))
+    owner_only(&caller)?;
+    let connection = request.connection;
+    let held = open_connection(database, connection).await?;
+    let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
+    let (accounts, _) = unheld(database, &client, connection, held, "new_accounts").await?;
+    Ok(NewAccounts {
+        connection,
+        accounts,
+    })
 }
 
-/// Adds the accounts the owner names to `connection` (ADR-0013 decision 14). Not built yet.
+/// Adds the accounts the owner names to `connection`, each new or reopening one of its closed matches, in one owner batch that cannot be undone, and empties the connection's bookmark so the next sync reads the whole history again (ADR-0013 decision 14). An account the connection already holds, named as it is held, is skipped, so a repeat adds nothing and saves nothing. An account the bank does not report, an account named twice, a closed account that is not one of its matches, or a closed account named twice is refused, and nothing is saved.
 pub(crate) async fn add_accounts(
-    _database: &Database,
-    _caller: Caller,
-    _request: AddAccountsRequest,
-    _bank: &Bank,
-    _now: Timestamp,
+    database: &Database,
+    caller: Caller,
+    request: AddAccountsRequest,
+    bank: &Bank,
+    now: Timestamp,
 ) -> Result<AddedAccounts, OpError> {
-    Err(OpError::Internal("add_accounts is not built".into()))
+    owner_only(&caller)?;
+    let connection = request.connection;
+    let held = open_connection(database, connection).await?;
+    if request.add.is_empty() {
+        return Ok(AddedAccounts {
+            accounts: Vec::new(),
+        });
+    }
+    let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
+    let (asked, owned) = unheld(database, &client, connection, held, "add_accounts").await?;
+    let adding = fit_new(asked, &owned, request.add)?;
+    if adding.is_empty() {
+        return Ok(AddedAccounts {
+            accounts: Vec::new(),
+        });
+    }
+    let accounts = match database
+        .add_accounts(connection, adding, now)
+        .await
+        .map_err(gone)?
+    {
+        Err(StorageError::SignInAnswersInvalid) => return Err(OpError::NewAccountsInvalid),
+        added => added?,
+    };
+    Ok(AddedAccounts { accounts })
+}
+
+/// The stored connection `connection` with its access token, refused when no connection has this identifier or when it was removed.
+async fn open_connection(
+    database: &Database,
+    connection: ConnectionId,
+) -> Result<ConnectionToken, OpError> {
+    let held = token(database, connection).await?;
+    if held.removed {
+        return Err(OpError::ConnectionRemoved);
+    }
+    Ok(held)
+}
+
+/// The accounts Plaid reports for `connection` that it does not hold, each with its closed matches, and the accounts it holds, by Plaid's identifier. Plaid no longer knowing the connection is refused as a removed connection.
+async fn unheld(
+    database: &Database,
+    client: &PlaidClient,
+    connection: ConnectionId,
+    held: ConnectionToken,
+    op: &'static str,
+) -> Result<(Vec<Question>, BTreeMap<String, AccountId>), OpError> {
+    let reported = match client.accounts(&held.access_token).await {
+        Ok(reported) => reported,
+        Err(PlaidError::ConnectionGone) => return Err(OpError::ConnectionRemoved),
+        Err(error) => return Err(plaid_failure(error, op)),
+    };
+    if reported.item_id != held.provider_item {
+        return Err(OpError::Internal(
+            "Plaid reported the accounts of another connection".into(),
+        ));
+    }
+    let owned: BTreeMap<String, AccountId> = database
+        .read(move |reader| reader.connection_accounts(connection))
+        .await
+        .map_err(gone)??
+        .into_iter()
+        .collect();
+    let institution = reported.institution_name;
+    let asked = reported
+        .accounts
+        .into_iter()
+        .filter(|account| !owned.contains_key(&account.account_id))
+        .map(|account| Question {
+            name: account_name(&account.name),
+            provider_account: account.account_id,
+            institution: institution.clone(),
+            last_four: account.mask,
+            matches: Vec::new(),
+        })
+        .collect();
+    Ok((with_matches(database, asked).await?, owned))
+}
+
+/// The accounts an add stores, from the accounts the connection does not hold, `asked`, the accounts it holds, `owned`, and the owner's list, `add`. An account named as it is held is skipped; see [`add_accounts`] for what is refused.
+fn fit_new(
+    asked: Vec<Question>,
+    owned: &BTreeMap<String, AccountId>,
+    add: Vec<SignInAnswer>,
+) -> Result<Vec<NewAccount>, OpError> {
+    let mut asked: BTreeMap<String, Question> = asked
+        .into_iter()
+        .map(|question| (question.provider_account.clone(), question))
+        .collect();
+    let mut named = BTreeSet::new();
+    let mut reopened = BTreeSet::new();
+    let mut accounts = Vec::with_capacity(add.len());
+    for answer in add {
+        if !named.insert(answer.provider_account.clone()) {
+            return Err(OpError::NewAccountsInvalid);
+        }
+        if let Some(account) = owned.get(&answer.provider_account) {
+            if answer.same_as.is_some_and(|same| same != *account) {
+                return Err(OpError::NewAccountsInvalid);
+            }
+            continue;
+        }
+        let question = asked
+            .remove(&answer.provider_account)
+            .ok_or(OpError::NewAccountsInvalid)?;
+        if let Some(same) = answer.same_as {
+            let fits = question.matches.iter().any(|closed| closed.id == same);
+            if !fits || !reopened.insert(same) {
+                return Err(OpError::NewAccountsInvalid);
+            }
+        }
+        accounts.push(NewAccount {
+            provider_account: question.provider_account,
+            name: question.name,
+            institution: question.institution,
+            last_four: question.last_four,
+            reopen: answer.same_as,
+        });
+    }
+    Ok(accounts)
 }
 
 /// The stored access token of `connection`, and whether it was removed.
@@ -481,7 +607,12 @@ async fn questions(
             matches: Vec::new(),
         })
         .collect();
-    let asked = database
+    Ok(Some(with_matches(database, asked).await?))
+}
+
+/// Each of `asked` with its closed matches: the closed accounts of its institution and last four digits.
+async fn with_matches(database: &Database, asked: Vec<Question>) -> Result<Vec<Question>, OpError> {
+    Ok(database
         .read(move |reader| {
             asked
                 .into_iter()
@@ -495,8 +626,7 @@ async fn questions(
                 .collect::<Result<Vec<_>, StorageError>>()
         })
         .await
-        .map_err(gone)??;
-    Ok(Some(asked))
+        .map_err(gone)??)
 }
 
 /// The accounts a connect stores, from its questions and the owner's answers. An answer that names no question, a question answered twice, a question with matches left unanswered, a closed account that is not one of the question's matches, or one named twice, is refused.

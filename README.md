@@ -140,6 +140,7 @@ The data folder is `~/Library/Application Support/bagang` on macOS and `~/.local
 ### 8. Repair or remove a connection
 
 - When the bank asks you to sign in again, `bagang sync-status` shows `needs_repair`. Run `bagang bank repair <connection>` with the connection's identifier from `bagang sync-status`. It prints an address to open in a browser. The stored connection is kept and no new one is used.
+- When you open a new account at a connected bank, or share one more account during a repair, `bagang sync-status` counts its transactions as refused with `unknown_account`. Run `bagang bank add-accounts <connection>`. It lists each account the bank reports that the connection does not hold and asks whether to add it. The next sync reads the connection's whole history again, so each of its transactions is counted once. An add cannot be undone.
 - To stop a connection, run `bagang bank remove <connection>`. Polling stops and its accounts close, and their transactions stay counted. A removal cannot be undone, and a real connection's Trial slot is not given back.
 
 ### Sleep, restart and logs

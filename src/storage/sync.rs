@@ -75,10 +75,11 @@ pub(crate) struct PolledConnection {
     pub(crate) cursor: String,
 }
 
-/// A connection's access token, read for an owner command, and whether the connection was removed. Its `Debug` prints the token as `[redacted]`.
+/// A connection's access token, read for an owner command, Plaid's identifier for it, and whether the connection was removed. Its `Debug` prints the token as `[redacted]`.
 #[derive(Debug)]
 pub(crate) struct ConnectionToken {
     pub(crate) access_token: Secret,
+    pub(crate) provider_item: String,
     pub(crate) removed: bool,
 }
 
@@ -120,7 +121,7 @@ impl Reader<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The access token of connection `id`, and whether it was removed, or `None` when no connection has this identifier.
+    /// The access token of connection `id`, its Plaid identifier, and whether it was removed, or `None` when no connection has this identifier.
     pub(crate) fn connection_token(
         &self,
         id: ConnectionId,
@@ -128,12 +129,13 @@ impl Reader<'_> {
         Ok(self
             .conn
             .query_row(
-                "SELECT access_token, removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
+                "SELECT access_token, provider_item, removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
                 [id.0],
                 |row| {
                     Ok(ConnectionToken {
                         access_token: Secret::new(row.get(0)?),
-                        removed: row.get(1)?,
+                        provider_item: row.get(1)?,
+                        removed: row.get(2)?,
                     })
                 },
             )

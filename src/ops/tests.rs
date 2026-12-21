@@ -1427,7 +1427,6 @@ async fn run(
                     caller,
                     super::NewAccountsRequest { connection },
                     &bank,
-                    now,
                 )
                 .await
                 .map(drop)

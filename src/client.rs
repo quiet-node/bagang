@@ -7,12 +7,13 @@ use crate::app::{
 use crate::import::csv::{AmountColumns, DateFormat, Layout, SignRule};
 use crate::money::Cents;
 use crate::ops::{
-    AnswerSignInRequest, BackupRequest, CategoriesRequest, Change, CloseAccountRequest,
-    ConnectBankRequest, CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest,
-    ExcludeImportRequest, FindRequest, HistoryRequest, ImportCsvRequest, ImportOfxRequest,
-    ListAccountsRequest, ListKeysRequest, OpError, OverviewRequest, RemoveConnectionRequest,
-    RemoveKeyRequest, RepairConnectionRequest, RestoreRequest, SetPlaidKeysRequest, SignInAnswer,
-    SignInRequest, StatusRequest, SyncStatusRequest, VERSION, WorkQueueRequest,
+    AddAccountsRequest, AnswerSignInRequest, BackupRequest, CategoriesRequest, Change,
+    CloseAccountRequest, ConnectBankRequest, CreateAccountRequest, CreateKeyRequest,
+    EditCategoriesRequest, ExcludeImportRequest, FindRequest, HistoryRequest, ImportCsvRequest,
+    ImportOfxRequest, ListAccountsRequest, ListKeysRequest, NewAccountsRequest, OpError,
+    OverviewRequest, RemoveConnectionRequest, RemoveKeyRequest, RepairConnectionRequest,
+    RestoreRequest, SetPlaidKeysRequest, SignInAnswer, SignInRequest, StatusRequest,
+    SyncStatusRequest, VERSION, WorkQueueRequest,
 };
 use crate::plaid::Environment;
 use crate::secret::Secret;
@@ -291,7 +292,31 @@ pub(crate) async fn bank(settings: &Settings, command: BankCommand) -> anyhow::R
             };
             owner_command(settings, "remove_connection", &request).await
         }
+        BankCommand::AddAccounts { connection } => add_accounts(settings, connection).await,
     }
+}
+
+/// Runs `bagang bank add-accounts` (ADR-0013 decision 14). It asks the server for the accounts the connection's bank reports that the connection does not hold, asks on the terminal whether to add each and whether it is one of its closed matches, and sends the answers. The final answer is printed on standard output.
+async fn add_accounts(settings: &Settings, connection: i64) -> anyhow::Result<ExitCode> {
+    let connection = ConnectionId(connection);
+    let request = NewAccountsRequest { connection };
+    let Some(listed) = ask_owner(settings, "new_accounts", &request).await? else {
+        return Ok(ExitCode::from(UNREACHABLE));
+    };
+    if !listed.ok {
+        return Ok(listed.print());
+    }
+    let questions: Vec<AskedAccount> =
+        serde_json::from_value(listed.body["data"]["accounts"].clone())?;
+    if questions.is_empty() {
+        eprintln!("The bank reports no account that this connection does not hold.");
+    }
+    let add = {
+        let stdin = std::io::stdin();
+        ask_additions(&questions, &mut stdin.lock(), &mut std::io::stderr())?
+    };
+    let request = AddAccountsRequest { connection, add };
+    owner_command(settings, "add_accounts", &request).await
 }
 
 /// Reads the Plaid keys through the guided prompt on the terminal.
@@ -496,63 +521,107 @@ fn ask_answers(
         .iter()
         .filter(|question| !question.matches.is_empty())
     {
-        writeln!(
-            prompts,
-            "Plaid reports the account {} ending in {} at {}.",
-            shown(&question.name),
-            shown(question.last_four.as_deref().unwrap_or("")),
-            shown(question.institution.as_deref().unwrap_or("")),
-        )?;
-        let same_as = if let [only] = question.matches.as_slice() {
-            loop {
-                write!(
-                    prompts,
-                    "Is it the closed account {} ({})? Answer y or n: ",
-                    shown(&only.name),
-                    only.id.0
-                )?;
-                prompts.flush()?;
-                match read_line(input)?.trim().to_lowercase().as_str() {
-                    "y" | "yes" => break Some(only.id),
-                    "n" | "no" => break None,
-                    _ => writeln!(prompts, "Answer y or n.")?,
-                }
-            }
-        } else {
-            writeln!(prompts, "It may be one of these closed accounts:")?;
-            for (number, closed) in question.matches.iter().enumerate() {
-                writeln!(
-                    prompts,
-                    "{}. {} ({})",
-                    number + 1,
-                    shown(&closed.name),
-                    closed.id.0
-                )?;
-            }
-            loop {
-                write!(prompts, "Answer its number, or n if it is a new account: ")?;
-                prompts.flush()?;
-                let answer = read_line(input)?.trim().to_lowercase();
-                if answer == "n" || answer == "no" {
-                    break None;
-                }
-                let chosen = answer
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|number| number.checked_sub(1))
-                    .and_then(|index| question.matches.get(index));
-                match chosen {
-                    Some(closed) => break Some(closed.id),
-                    None => writeln!(prompts, "Answer one of the numbers, or n.")?,
-                }
-            }
-        };
+        describe(question, prompts)?;
         answers.push(SignInAnswer {
             provider_account: question.provider_account.clone(),
-            same_as,
+            same_as: ask_same_as(question, input, prompts)?,
         });
     }
     Ok(answers)
+}
+
+/// Asks on `prompts`, for each account a connection's bank reports that the connection does not hold, whether to add it, and, when it has closed matches, whether it is one of them, as [`ask_answers`] does. Each answer is read from `input`, a line each. An account the owner does not add is left out.
+fn ask_additions(
+    questions: &[AskedAccount],
+    input: &mut impl BufRead,
+    prompts: &mut impl Write,
+) -> anyhow::Result<Vec<SignInAnswer>> {
+    let mut answers = Vec::new();
+    for question in questions {
+        describe(question, prompts)?;
+        let add = loop {
+            write!(prompts, "Add it? Answer y or n: ")?;
+            prompts.flush()?;
+            match read_line(input)?.trim().to_lowercase().as_str() {
+                "y" | "yes" => break true,
+                "n" | "no" => break false,
+                _ => writeln!(prompts, "Answer y or n.")?,
+            }
+        };
+        if add {
+            answers.push(SignInAnswer {
+                provider_account: question.provider_account.clone(),
+                same_as: ask_same_as(question, input, prompts)?,
+            });
+        }
+    }
+    Ok(answers)
+}
+
+/// Says on `prompts` which account Plaid reports: its name, last four digits, and institution.
+fn describe(question: &AskedAccount, prompts: &mut impl Write) -> anyhow::Result<()> {
+    writeln!(
+        prompts,
+        "Plaid reports the account {} ending in {} at {}.",
+        shown(&question.name),
+        shown(question.last_four.as_deref().unwrap_or("")),
+        shown(question.institution.as_deref().unwrap_or("")),
+    )?;
+    Ok(())
+}
+
+/// Asks on `prompts` whether the account is one of its closed matches, and reads the answer from `input`: none when it has no match. One match is answered y or n; several are answered by number, or n for a new account. The question is asked again until its answer is one of those.
+fn ask_same_as(
+    question: &AskedAccount,
+    input: &mut impl BufRead,
+    prompts: &mut impl Write,
+) -> anyhow::Result<Option<AccountId>> {
+    Ok(if question.matches.is_empty() {
+        None
+    } else if let [only] = question.matches.as_slice() {
+        loop {
+            write!(
+                prompts,
+                "Is it the closed account {} ({})? Answer y or n: ",
+                shown(&only.name),
+                only.id.0
+            )?;
+            prompts.flush()?;
+            match read_line(input)?.trim().to_lowercase().as_str() {
+                "y" | "yes" => break Some(only.id),
+                "n" | "no" => break None,
+                _ => writeln!(prompts, "Answer y or n.")?,
+            }
+        }
+    } else {
+        writeln!(prompts, "It may be one of these closed accounts:")?;
+        for (number, closed) in question.matches.iter().enumerate() {
+            writeln!(
+                prompts,
+                "{}. {} ({})",
+                number + 1,
+                shown(&closed.name),
+                closed.id.0
+            )?;
+        }
+        loop {
+            write!(prompts, "Answer its number, or n if it is a new account: ")?;
+            prompts.flush()?;
+            let answer = read_line(input)?.trim().to_lowercase();
+            if answer == "n" || answer == "no" {
+                break None;
+            }
+            let chosen = answer
+                .parse::<usize>()
+                .ok()
+                .and_then(|number| number.checked_sub(1))
+                .and_then(|index| question.matches.get(index));
+            match chosen {
+                Some(closed) => break Some(closed.id),
+                None => writeln!(prompts, "Answer one of the numbers, or n.")?,
+            }
+        }
+    })
 }
 
 /// Runs `bagang import ofx`, `csv`, or `exclude`, owner commands, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.

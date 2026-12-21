@@ -753,7 +753,7 @@ impl OpError {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
             }
             Self::NewAccountsInvalid => {
-                "name each account bagang bank new-accounts lists once, with one of the closed accounts it lists or none, and name each closed account once"
+                "name each account bagang bank add-accounts lists once, with one of the closed accounts it lists or none, and name each closed account once"
             }
             Self::ConnectionNotFound => {
                 "name a bank connection by the identifier bagang sync-status shows for it"

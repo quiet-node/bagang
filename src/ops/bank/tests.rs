@@ -1268,7 +1268,6 @@ impl Setup {
             Caller::Owner,
             NewAccountsRequest { connection },
             bank,
-            now(),
         )
         .await
     }
@@ -1433,21 +1432,25 @@ async fn adding_an_account_counts_each_of_its_refused_transactions_once_and_each
     let (_, count, total) = setup.counted().await;
     assert_eq!((count, total), (2, 450 + 3025), "each counted once");
     assert_eq!(transactions(&setup.path).len(), 2);
+    let refusals = setup.refusals();
+    let open: Vec<_> = refusals
+        .iter()
+        .filter(|refusal| refusal.2.is_none())
+        .collect();
     assert_eq!(
-        setup.refusals(),
-        [
-            (
-                Some("card-1".to_owned()),
-                "unknown_account".to_owned(),
-                Some("readable".to_owned())
-            ),
-            (
-                Some("savings-1".to_owned()),
-                "unknown_account".to_owned(),
-                None
-            ),
-        ]
+        open,
+        [&(
+            Some("savings-1".to_owned()),
+            "unknown_account".to_owned(),
+            None
+        )],
+        "only the savings account, not added, stays refused, once"
     );
+    assert!(refusals.contains(&(
+        Some("card-1".to_owned()),
+        "unknown_account".to_owned(),
+        Some("readable".to_owned())
+    )));
     assert_eq!(
         stored_connection(&setup.path, connection).cursor,
         "cursor-2"
@@ -1637,7 +1640,6 @@ async fn agents_may_not_list_or_add_new_accounts() {
         agent(),
         NewAccountsRequest { connection },
         &bank,
-        now(),
     )
     .await
     .map(drop);

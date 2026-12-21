@@ -42,6 +42,8 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/cancel_sign_in", post(cancel_sign_in))
         .route("/owner/repair_connection", post(repair_connection))
         .route("/owner/remove_connection", post(remove_connection))
+        .route("/owner/new_accounts", post(new_accounts))
+        .route("/owner/add_accounts", post(add_accounts))
         .route("/owner/import_csv", post(import_csv))
         .route("/owner/exclude_import", post(exclude_import))
         .route("/owner/mark_duplicate", post(mark_duplicate))
@@ -382,6 +384,39 @@ async fn remove_connection(
     let result = match request(&body) {
         Ok(request) => {
             ops::remove_connection(
+                &database,
+                Caller::Owner,
+                request,
+                &facts.bank,
+                jiff::Timestamp::now(),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn new_accounts(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => ops::new_accounts(&database, Caller::Owner, request, &facts.bank).await,
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn add_accounts(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::add_accounts(
                 &database,
                 Caller::Owner,
                 request,

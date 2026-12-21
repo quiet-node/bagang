@@ -581,3 +581,43 @@ async fn a_restore_whose_only_lost_connection_was_already_removed_asks_nothing_w
         served.stop().await;
     }
 }
+
+#[test]
+fn each_new_account_is_asked_about_and_only_the_ones_added_are_sent() {
+    let questions = asked(QUESTIONS);
+    let mut prompts = Vec::new();
+    let answers = super::ask_additions(
+        &questions,
+        &mut "y\nn\nmaybe\nn\ny\n2\n".as_bytes(),
+        &mut prompts,
+    )
+    .unwrap();
+    let prompts = String::from_utf8(prompts).unwrap();
+    let given: Vec<(&str, Option<i64>)> = answers
+        .iter()
+        .map(|answer| {
+            (
+                answer.provider_account.as_str(),
+                answer.same_as.map(|id| id.0),
+            )
+        })
+        .collect();
+    assert_eq!(
+        given,
+        [("account-checking-1", None), ("account-savings-1", Some(6))]
+    );
+    assert!(prompts.contains("Credit Card"), "{prompts}");
+    assert!(prompts.contains("Add it? Answer y or n: "), "{prompts}");
+    assert!(prompts.contains("Answer y or n."), "{prompts}");
+    assert!(!prompts.contains('\u{1b}'), "{prompts}");
+}
+
+#[test]
+fn additions_that_end_early_send_nothing() {
+    let questions = asked(QUESTIONS);
+    let mut prompts = Vec::new();
+    let error = super::ask_additions(&questions, &mut "y\n".as_bytes(), &mut prompts)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nothing was stored"), "{error}");
+}

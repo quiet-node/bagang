@@ -337,6 +337,11 @@ pub enum BankCommand {
         /// The connection's identifier, as sync-status shows it.
         connection: i64,
     },
+    /// Add the accounts a connected bank reports that the connection does not hold, such as an account opened after connect: lists each, asks whether to add it and whether it is a closed one, then adds the accounts named. The next sync reads the connection's whole history again, so each transaction refused for an added account is counted once. An add cannot be undone.
+    AddAccounts {
+        /// The connection's identifier, as sync-status shows it.
+        connection: i64,
+    },
     /// Remove a bank connection: Plaid stops serving it and polling stops. The connection is kept, marked removed, and its accounts are closed; their transactions stay counted. A removal cannot be undone.
     Remove {
         /// The connection's identifier, as sync-status shows it.
