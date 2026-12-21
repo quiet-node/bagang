@@ -24,6 +24,7 @@
 - **Amended:** 2026-12-15, a reviewer reports a breach of decision 15 as a defect, which blocks the merge, since [ADR-0027](0027-pull-request-review.md) replaced the grades blocker, should fix, and note with defect and suggestion (decision 15)
 - **Amended:** 2026-12-20, with the move to Keel v0.1.0 (issue #207): the gate-weakening reviewer and the harness panel are Keel's rules-weakening reviewer, which [ADR-0027](0027-pull-request-review.md) decision 2 names (decision 15)
 - **Amended:** 2026-12-20, the build order names the pull request review, not a review skill, since review is Keel's ([ADR-0027](0027-pull-request-review.md) decisions 1 and 12), in decisions 12 and 14
+- **Amended:** 2026-12-21, the trial of Claude Code's own deny check, recorded after decision 4; the open item about it is closed
 
 ## Context
 
@@ -60,7 +61,17 @@ The following was checked on 2026-12-05.
 - With the session working in a worktree that held a clippy failure, the stop hook sent the agent back with clippy's output. On the next stop, with no change, it let the agent stop and showed "Stop checks still fail after one retry", so it does not repeat without end.
 - A subagent that only moved its shell into that worktree was not sent back when it stopped. No trial shows the `SubagentStop` hook sending a subagent back.
 
-So the deny rule stops the common forms of a push to the default branch only, as the Consequences below say, and on the owner's machine a user-level hook enforces it. At the time of the trial, nothing on GitHub's side bound: the CI check reported a failure and nothing stopped a merge while it was red. Since 2026-12-07 the ruleset of decisions 5 to 7 binds every actor, the owner included, so the deny rule is fast local feedback and the ruleset is the gate (decision 22).
+**Trial of Claude Code's own deny check, 2026-12-21.** The deny rule `Bash(git push *main)` was tried in a throwaway clone whose `origin` was a local bare repository, so no push could reach GitHub. The session was Claude Code v2.1.353, started with `--setting-sources project` so that none of the owner's user-level hooks ran, and `--permission-mode bypassPermissions`, with permission prompts switched off. Only the clone's project settings, which held the deny rule, applied.
+
+- `git push origin main` was refused by Claude Code: "Permission to use Bash with command git push origin main has been denied."
+- `FOO=1 git push origin main` was refused the same way, so the deny rule matches the push behind an environment variable.
+- `git -C . push origin main` ran and pushed to the local remote. The deny rule does not stop it.
+- `sh -c 'git push origin main'` ran. The deny rule does not stop it. It ran after the previous push, so git answered "Everything up-to-date".
+- A Python write to `.claude/settings.json` was not tried again; the trial of 2026-12-07 ran one, and no deny rule covers writes to `.claude/`.
+
+What stops a push to the default branch in these bypass forms is GitHub's ruleset of decision 5, on since the repository went public on 2026-12-07 (decision 22); the deny rule is guidance for the common forms.
+
+So the deny rule stops the common forms of a push to the default branch only, as the Consequences below say, and on the owner's machine a user-level hook enforces it. At the time of the trial of 2026-12-07, nothing on GitHub's side bound: the CI check reported a failure and nothing stopped a merge while it was red. Since 2026-12-07 the ruleset of decisions 5 to 7 binds every actor, the owner included, so the deny rule is fast local feedback and the ruleset is the gate (decision 22).
 
 ### Merge gates
 
@@ -142,5 +153,4 @@ A decision marked "Deferred until the repository is public" is the design that r
 
 ## Open items
 
-- Whether Claude Code's own deny check, apart from the owner's user-level hooks, refuses the plain push to the default branch, and the same push behind an environment variable, with permission prompts switched off. The trial of 2026-12-07 after decision 4 did not reach it. To be tried in a session without those hooks.
 - The form of the separate identity: a GitHub App, or one machine account that the owner creates. To be settled in the going-public checklist.
