@@ -142,6 +142,12 @@ The data folder is `~/Library/Application Support/bagang` on macOS and `~/.local
 - When the bank asks you to sign in again, `bagang sync-status` shows `needs_repair`. Run `bagang bank repair <connection>` with the connection's identifier from `bagang sync-status`. It prints an address to open in a browser. The stored connection is kept and no new one is used.
 - To stop a connection, run `bagang bank remove <connection>`. Polling stops and its accounts close, and their transactions stay counted. A removal cannot be undone, and a real connection's Trial slot is not given back.
 
+### Sleep, restart and logs
+
+- The server starts when you log in. On Linux it stops at your last logout unless lingering is on (see [Install](#install)).
+- The engine never keeps the machine awake and never wakes it. About once a minute it checks the clock, so a bank poll or a backup that fell due while the machine slept runs once after it wakes. A job that fails is tried again after 15 minutes.
+- The log files are in the `logs` folder inside the data folder, one file a day, the last 14 kept. The service's own output also goes to `~/Library/Logs/bagang.log` on macOS and to `journalctl --user -u bagang.service` on Linux.
+
 ## Production: your first real bank
 
 Do this only after the Sandbox steps above work for you, and only once the warning in [Status](#status) is lifted. It is lifted when the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)) have passed the owner's trial against a real bank. These steps were checked on 2026-12-21 against [Plaid's Quickstart](https://plaid.com/docs/quickstart/), [billing page](https://plaid.com/docs/account/billing/) and [OAuth page](https://plaid.com/docs/link/oauth/); Plaid changes its pages, so read them again if a step does not match what you see.
@@ -197,12 +203,6 @@ bagang bank connect
 Open the address it prints in a browser, sign in to the bank, and answer the question about each new account, as in step 5. Then check the result with `bagang account list`. Step 6 shows the sync state, and steps 7 and 8 cover backups and repair.
 
 If a bank refuses or fails, do not run `bagang bank connect` again at once, because a connection that finished uses a slot. Run `bagang bank cancel <id>` for a waiting sign-in, and read the log (see [Sleep, restart and logs](#sleep-restart-and-logs)) before you try again.
-
-### Sleep, restart and logs
-
-- The server starts when you log in. On Linux it stops at your last logout unless lingering is on (see [Install](#install)).
-- The engine never keeps the machine awake and never wakes it. About once a minute it checks the clock, so a bank poll or a backup that fell due while the machine slept runs once after it wakes. A job that fails is tried again after 15 minutes.
-- The log files are in the `logs` folder inside the data folder, one file a day, the last 14 kept. The service's own output also goes to `~/Library/Logs/bagang.log` on macOS and to `journalctl --user -u bagang.service` on Linux.
 
 ## For agents
 
