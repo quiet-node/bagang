@@ -15,7 +15,8 @@ not open with the label `money-loss`, when it does not exist, is a pull request,
 call has no integer literal as its first argument. A call may wrap onto the next line, or name
 its path (`testing::exempt_until_fixed(`). Comments (line, and block comments that nest) are
 not code; a small scanner tells them from string, raw string and character literals. The name
-may appear without a call only in a statement that starts with `use`, and in the helper's
+may appear without a call only in a statement that starts with `use` and sits inside no macro
+call and no macro definition, and in the helper's
 definition in `src/testing.rs`; never inside a literal, where generated code would carry it, and
 never renamed with `as`, so the helper cannot be called under another name. The helper's own
 tests in `src/testing/tests.rs` cite numbers that name no ticket, so that file is left out only
@@ -27,9 +28,14 @@ a file of any name, and a pull request that changes a harness file changes nothi
 that is not UTF-8, a file that cannot be read, or a git failure stops it. A symbolic link is not
 followed: a link to a file of the repository reaches a file that is read on its own, and a link
 out of the repository reaches nothing the pull request holds. An identifier pasted together at
-build time is out of reach of a read-only scan, so a build script (`build.rs`, or one a manifest
-names) or a proc macro crate anywhere in the repository fails the check until it is revisited;
-review covers a test that is removed outright.
+build time is out of reach of a read-only scan, so a build script (`build.rs` in any letter case,
+or one a `[package]` or `[project]` table names), a proc macro crate, or a dependency on a crate
+in `PASTING_CRATES` anywhere in the repository fails the check until it is revisited.
+
+The check catches a skip made by mistake. It does not stop a skip hidden on purpose: a macro
+that builds the call, a proc macro of a dependency, or a build script declared in a way the
+check does not know. Review covers those, and a test that is removed outright; cargo-deny
+keeps every dependency to crates.io, with a known license and no open advisory.
 
 `open` fails while any issue is open with the label `money-loss`, and names each one.
 The release workflow runs it before anything is built (ADR-0026 decision 29).
@@ -65,7 +71,11 @@ NAME_BYTES = b"exempt_until_fixed"
 NAME = re.compile(r"\bexempt_until_fixed\b")
 CALL = re.compile(r"\bexempt_until_fixed\s*\(\s*([0-9]+)?(\s*,)?")
 RENAME = re.compile(r"\bexempt_until_fixed\s+as\b")
-USE_STATEMENT = re.compile(r"\s*(?:#!?\s*\[[^\[\]]*\]\s*)*(?:pub(?:\s*\([^()]*\))?\s+)?use\s[\w\s:{},]*")
+USE_STATEMENT = re.compile(r"\s*(?:#!?\s*\[[^\[\]]*\]\s*)*(?:pub(?:\s*\([^()]*\))?\s+)?use(?!\w)[\w\s:{},]*")
+USE_TREE_BRACE = re.compile(r"(?:::|(?<![\w#])use)\s*$")
+MACRO_BODY = re.compile(r"(?:!|\bmacro_rules\s*!\s*(?:r#)?\w+)\s*$")
+DEPENDENCY_TABLES = frozenset({"dependencies", "dev-dependencies", "dev_dependencies", "build-dependencies", "build_dependencies"})
+PASTING_CRATES = frozenset({"paste", "pastey", "concat-idents"})
 DEFINITION = re.compile(r"(?:^|[^A-Za-z0-9_])fn\s+$")
 IDENT = re.compile(r"[A-Za-z0-9_]")
 MISSING = "Could not resolve to an issue"
@@ -150,20 +160,20 @@ def code_only(text, literals=False):
     return "".join(out)
 
 
-def after_double_colon(text, end):
-    """Whether the code before `end`, spaces aside, ends with `::`."""
-    return text[:end].rstrip().endswith("::")
+def opens_use_tree(text, brace):
+    """Whether the brace at `brace` opens a use tree: it follows `::` or the keyword `use`."""
+    return bool(USE_TREE_BRACE.search(text, 0, brace))
 
 
 def statement_before(text, end):
     """Return the statement that runs up to `end`: from the `;` or block brace before it.
 
-    A brace group that follows `::` belongs to a use tree and does not end the statement.
+    A brace group that opens a use tree does not end the statement.
     """
     i = end
     while i > 0:
         c = text[i - 1]
-        if c == ";" or (c == "{" and not after_double_colon(text, i - 1)):
+        if c == ";" or (c == "{" and not opens_use_tree(text, i - 1)):
             break
         if c == "}":
             depth = 0
@@ -173,7 +183,7 @@ def statement_before(text, end):
                 if depth == 0:
                     break
                 j -= 1
-            if j < 0 or not after_double_colon(text, j):
+            if j < 0 or not opens_use_tree(text, j):
                 break
             i = j
             continue
@@ -181,10 +191,64 @@ def statement_before(text, end):
     return text[i:end]
 
 
+def enclosing_bracket(text, end):
+    """Return the index of the innermost bracket left open before `end`, or -1 at the top level."""
+    depth = 0
+    for i in range(end - 1, -1, -1):
+        if text[i] in ")]}":
+            depth += 1
+        elif text[i] in "([{":
+            if depth == 0:
+                return i
+            depth -= 1
+    return -1
+
+
+def outside_macros(text, end):
+    """Whether every bracket around `end` is a brace that opens no macro call and no macro definition."""
+    bracket = enclosing_bracket(text, end)
+    while bracket >= 0:
+        if text[bracket] != "{" or MACRO_BODY.search(text, 0, bracket):
+            return False
+        bracket = enclosing_bracket(text, bracket)
+    return True
+
+
+def is_use_item(text, end):
+    """Whether the name that starts at `end` sits in a `use` item outside every macro."""
+    statement = statement_before(text, end)
+    return bool(USE_STATEMENT.fullmatch(statement)) and outside_macros(text, end - len(statement))
+
+
+def manifest_problem(value):
+    """Return why a manifest value, at any depth, makes a proc macro crate or depends on a crate that pastes identifiers."""
+    if isinstance(value, list):
+        return next((problem for problem in map(manifest_problem, value) if problem), None)
+    if not isinstance(value, dict):
+        return None
+    for key, item in value.items():
+        kinds = item if isinstance(item, list) else [item]
+        if (key in ("proc-macro", "proc_macro") and item is not False) or (key in ("crate-type", "crate_type") and "proc-macro" in kinds):
+            return "is a proc macro crate, which can generate code that this scan cannot read; revisit the money-loss check before adding one"
+        if key in DEPENDENCY_TABLES and isinstance(item, dict):
+            for name, spec in item.items():
+                crate = spec.get("package", name) if isinstance(spec, dict) else name
+                crate = crate.lower().replace("_", "-") if isinstance(crate, str) else None
+                if crate in PASTING_CRATES:
+                    return f"depends on {crate}, which pastes identifiers together where this scan cannot read them; revisit the money-loss check before adding it"
+        problem = manifest_problem(item)
+        if problem:
+            return problem
+    return None
+
+
 def generator_problem(path, data):
-    """Return why a file adds code generated at build time, or None. A manifest that cannot be read stops the check."""
-    name = path.rsplit("/", 1)[-1]
-    if name not in ("build.rs", "Cargo.toml"):
+    """Return why a file adds code generated at build time, or None. A manifest that cannot be read stops the check.
+
+    Names are compared in any letter case: a file system that ignores case finds `Build.rs` as the build script.
+    """
+    name = path.rsplit("/", 1)[-1].lower()
+    if name not in ("build.rs", "cargo.toml"):
         return None
     if os.path.islink(path):
         return "is a symbolic link, so the check cannot tell whether it adds a build script or a proc macro crate"
@@ -194,15 +258,13 @@ def generator_problem(path, data):
         manifest = tomllib.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise CannotRun(f"cannot read {path}: {error}")
-    package = manifest.get("package", {})
-    library = manifest.get("lib", {})
-    if not isinstance(package, dict) or not isinstance(library, dict):
-        raise CannotRun(f"cannot read {path}: [package] or [lib] is not a table")
-    if package.get("build", False) is not False:
-        return "names a build script, which can generate code that this scan cannot read; revisit the money-loss check before adding one"
-    if library.get("proc-macro") or library.get("proc_macro"):
-        return "is a proc macro crate, which can generate code that this scan cannot read; revisit the money-loss check before adding one"
-    return None
+    for table in ("package", "project"):
+        package = manifest.get(table, {})
+        if not isinstance(package, dict):
+            raise CannotRun(f"cannot read {path}: [{table}] is not a table")
+        if package.get("build", False) is not False:
+            return "names a build script, which can generate code that this scan cannot read; revisit the money-loss check before adding one"
+    return manifest_problem(manifest)
 
 
 def listed_files():
@@ -279,7 +341,7 @@ def find_calls():
                     cited.append((int(call.group(1)), path, line))
                 else:
                     failures.append(f"{where}: exempt_until_fixed has no integer literal as its first argument.")
-            elif not USE_STATEMENT.fullmatch(statement_before(text, name.start())):
+            elif not is_use_item(text, name.start()):
                 failures.append(f"{where}: exempt_until_fixed is named but not called, so its calls would not be checked.")
     return cited, failures, calls
 
