@@ -496,3 +496,43 @@ async fn a_connection_that_needs_repair_is_shown_in_accounts_and_sync_status_unt
     setup.sync(vec![page("first_loading.json")], 2).await;
     assert_eq!(needs_repair().await, false);
 }
+
+#[tokio::test]
+async fn the_owner_reads_each_connection_s_last_sync_and_the_reason_of_a_failure_with_no_token() {
+    let setup = setup();
+    let connection = async || {
+        let status = accounts_and_sync_status(
+            &setup.database,
+            Caller::Owner,
+            SyncStatusRequest::default(),
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
+        let answer = serde_json::to_value(&status).unwrap();
+        assert!(!answer.to_string().contains(TOKEN), "{answer}");
+        assert_eq!(answer["accounts"][0]["id"], setup.account.0);
+        answer["accounts"][0]["connection"].clone()
+    };
+    let before = connection().await;
+    assert_eq!(before["id"], setup.connection.0);
+    assert_eq!(before["last_ok_at"], serde_json::Value::Null);
+    assert_eq!(before["error"], serde_json::Value::Null);
+    setup.sync(vec![page("first_loading.json")], 1).await;
+    let synced = connection().await;
+    assert_eq!(synced["last_ok_at"], serde_json::json!(at(1)));
+    assert_eq!(synced["error"], serde_json::Value::Null);
+    let login_required = Reply::status(400, fixture("error_item_login_required.json"));
+    setup.sync(vec![login_required], 2).await;
+    let failed = connection().await;
+    assert_eq!(
+        failed["last_ok_at"],
+        serde_json::json!(at(1)),
+        "the last successful sync is kept"
+    );
+    assert_eq!(
+        failed["error"],
+        "the bank connection needs the owner to sign in again"
+    );
+    assert_eq!(failed["needs_repair"], true);
+}
