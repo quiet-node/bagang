@@ -8165,9 +8165,15 @@ fn every_second_file_order() -> Vec<Vec<TwoRowsStep>> {
 }
 
 #[test]
-#[ignore = "counts past a live source after an exclusion: #272"]
 fn a_file_s_two_purchases_a_second_file_s_copy_of_one_a_mark_and_a_provider_step_count_each_purchase_once_in_every_order()
  {
+    if crate::testing::exempt_until_fixed(
+        272,
+        "an exclusion leaves a purchase counted more often than a live source reports it",
+        true,
+    ) {
+        return;
+    }
     let orders = every_second_file_order();
     assert_eq!(orders.len(), 12);
     let mut wrong = Vec::new();
