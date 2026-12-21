@@ -405,6 +405,26 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
           exit 0
 
+  # A test that skips a money check cites an open ticket with the label `money-loss` (ADR-0026 decision 29). The job tests the check with a stub `gh`, then reads every file git lists, whatever its kind, folder or `cfg`, so a file that `mod`, `#[path]` or `include!` reaches is read however it is reached. It runs no cargo, no build script and no proc macro; the check script itself comes from the pull request and runs with a token that can only read the repository and its issues. It reads every `exempt_until_fixed` call in the Rust files, fails on the name in any other file except the harness files that describe the check, fails when a build script, a proc macro crate or a dependency on a crate that pastes identifiers appears, fails when the helper's own tests change, fails when a Rust file is not UTF-8 or a file cannot be read, and asks GitHub whether the ticket each call cites is open and carries the label. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped.
+  money-loss-exemptions:
+    name: money-loss exemptions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the money-loss check
+        run: python3 .github/scripts/test_money_loss.py
+      - name: Check that every exemption cites an open money-loss ticket
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 .github/scripts/money_loss.py exemptions
+
   # Advisory: scaling tests run each busy storage operation at N and at 10N on real SQLite and count SQLite virtual machine steps, never time, so the ratio is the same on every run and machine (ADR-0026 decision 30). The tests are ignored in the normal run, so this job runs them with `--ignored`. The job never fails the pull request and is not in the `required` job's needs. It becomes a gate by a later harness pull request, after the ratios stay identical across runs for 3 days and one runner image update. A run started by hand repeats the tests 20 times and fails when a printed step count differs between runs.
   scaling:
     name: scaling tests (advisory, ${{ matrix.os }})
@@ -450,7 +470,7 @@ jobs:
   required:
     name: required
     if: always()
-    needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns, fail-before-pass]
+    needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns, fail-before-pass, money-loss-exemptions]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

@@ -316,6 +316,14 @@ async fn each_code_has_its_status() {
             },
             StatusCode::CONFLICT,
         ),
+        (
+            OpError::ExclusionLeavesUncounted {
+                import: crate::storage::ImportId(2),
+                transaction: TransactionId(5),
+                of: TransactionId(4),
+            },
+            StatusCode::CONFLICT,
+        ),
     ];
     for (error, expected) in cases {
         let code = error.code();
