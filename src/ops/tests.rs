@@ -922,7 +922,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("categories_and_rules:requests", [true, false, true, false]),
     ("find_transactions", [true, false, true, false]),
     ("overview", [true, false, true, false]),
-    ("accounts_and_sync_status", [true, false, true, false]),
+    ("accounts_and_sync_status", [true, false, true, true]),
     ("set_plaid_keys", [false, false, false, true]),
     ("import_ofx", [false, false, false, true]),
     ("connect_bank", [false, false, false, true]),

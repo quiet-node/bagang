@@ -847,6 +847,43 @@ fn a_read_only_or_full_key_finds_transactions_and_reads_accounts_and_sync_status
 }
 
 #[test]
+fn the_owner_reads_accounts_and_sync_status_with_no_key_and_without_owner_a_key_is_needed() {
+    let e = engine();
+    let created = e
+        .folders
+        .run(&["account", "create", "Credit union checking"]);
+    assert!(created.status.success(), "{created:?}");
+    refused(&e.folders.run(&["sync-status"]), "key_missing");
+    let owner = e.folders.run(&["sync-status", "--owner"]);
+    assert!(owner.status.success(), "{owner:?}");
+    let owner = printed(&owner);
+    assert_eq!(owner["data"]["total"], 1);
+    assert_eq!(
+        owner["data"]["accounts"][0]["name"],
+        "Credit union checking"
+    );
+    assert_eq!(owner["data"]["accounts"][0]["connection"], Value::Null);
+    let agent = printed(&agent(&e.folders, &e.read_only, &["sync-status"]));
+    // The backups may change between the two reads, as the daily backup runs at startup.
+    for field in ["accounts", "cursor", "total"] {
+        assert_eq!(
+            owner["data"][field], agent["data"][field],
+            "the owner reads what a read-only key reads"
+        );
+    }
+    let with_key = e
+        .folders
+        .command(&["sync-status", "--owner"])
+        .env("BAGANG_API_KEY", &e.sorter)
+        .output()
+        .unwrap();
+    assert!(
+        with_key.status.success(),
+        "the owner command ignores an agent key: {with_key:?}"
+    );
+}
+
+#[test]
 fn a_find_with_a_date_that_is_not_a_date_is_a_usage_error() {
     let folders = Folders::new();
     for date in ["2026-13-01", "20261201", "2026-12-01T10:00:00"] {

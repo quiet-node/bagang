@@ -167,11 +167,14 @@ pub enum Command {
         #[arg(long)]
         cursor: Option<i64>,
     },
-    /// List each account with the state of its bank connection, 50 at a time, and the last backup and backup failure. Needs a read-only or full key in BAGANG_API_KEY.
+    /// List each account with the state of its bank connection, 50 at a time, and the last backup and backup failure. Needs a read-only or full key in BAGANG_API_KEY, except with --owner.
     SyncStatus {
         /// Start at this account identifier, the cursor the previous page gave.
         #[arg(long)]
         cursor: Option<i64>,
+        /// Read it as the owner instead, to check each bank sync. An owner command: it needs no key and runs over the owner socket.
+        #[arg(long)]
+        owner: bool,
     },
 }
 
@@ -579,10 +582,11 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
             to,
             cursor,
         )),
-        Command::SyncStatus { cursor } => client_runtime()?.block_on(client::sync_status(
+        Command::SyncStatus { cursor, owner } => client_runtime()?.block_on(client::sync_status(
             &settings,
             startup.api_key.as_ref(),
             cursor,
+            owner,
         )),
     }
 }
