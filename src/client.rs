@@ -491,13 +491,18 @@ fn address_notice(started: &Started, resume: &str) -> String {
     )
 }
 
-/// What the command says when the sign-in it follows expired: it ended with no connection, and running `resume` again starts a new one. A connect adds that the engine cannot remove a connection Plaid may have made, as it never received its access token.
+/// What the command says when the sign-in it follows expired: it ended with no connection, for one of the causes its kind can have, and running `resume` again starts a new one. A connect ends so when its address expires, when Plaid refuses its result, or when Plaid no longer knows the connection it made, and adds that the engine cannot remove a connection Plaid may have made. A repair ends so when its address expires, or when its connection was removed meanwhile.
 fn expired_notice(resume: &str, connects: bool) -> String {
+    let causes = if connects {
+        "its address expired, Plaid refused its result, or Plaid no longer knows the connection it made"
+    } else {
+        "its address expired, or the connection was removed while it was repaired"
+    };
     let mut notice = format!(
-        "The sign-in ended with no connection: its address expired, or Plaid refused its result because it came too late. To try again, run {resume} again."
+        "The sign-in ended with no connection: {causes}. To try again, run {resume} again."
     );
     if connects {
-        notice.push_str(" If you finished signing in to your bank, Plaid may have made a connection that the engine never received, so the engine cannot remove it, and Plaid may still count it as one of your connections.");
+        notice.push_str(" If you finished signing in to your bank, Plaid may have made a connection that the engine does not hold, so the engine cannot remove it, and Plaid may still count it as one of your connections.");
     }
     notice
 }

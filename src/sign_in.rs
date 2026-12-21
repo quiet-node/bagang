@@ -132,7 +132,7 @@ async fn step(
     }
 }
 
-/// Plaid's error code for a public token it cannot exchange: one that expired, after 30 minutes, or one of another environment.
+/// Plaid's error code for a public token it cannot exchange: one that expired after 30 minutes, one that is not valid, or one of another environment.
 const INVALID_PUBLIC_TOKEN: &str = "INVALID_PUBLIC_TOKEN";
 
 /// Asks Plaid for the result of a waiting sign-in, ends it once its address expired, and exchanges a finished connect's public token. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed.
@@ -192,14 +192,14 @@ async fn waiting(
     }
 }
 
-/// Ends a connect whose public token Plaid refused as expired. The engine never received the connection's access token, so it cannot remove a connection Plaid may have made.
+/// Ends a connect whose public token Plaid refused: no later exchange of it can succeed. The engine never received the connection's access token, so it cannot remove a connection Plaid may have made.
 async fn refused(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
     match database.end_sign_in(session.id, Ending::Expired, now).await {
         Ok(Ok(_)) => {
             tracing::warn!(
                 op = "connect_bank",
                 reason = INVALID_PUBLIC_TOKEN,
-                "Plaid refused the result of a finished bank sign-in, as it came after the 30 minutes Plaid keeps it; the sign-in ended with no connection. Run bagang bank connect to try again. The engine never received an access token, so it cannot remove a connection Plaid may have made"
+                "Plaid refused the public token of a finished bank sign-in: it expired after the 30 minutes Plaid keeps it, it is not valid, or it belongs to another Plaid environment than the stored keys. The sign-in ended with no connection. Run bagang bank connect to try again. The engine never received an access token, so it cannot remove a connection Plaid may have made"
             );
             Watch::Done
         }
