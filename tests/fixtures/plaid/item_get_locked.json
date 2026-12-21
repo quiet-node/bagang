@@ -14,9 +14,9 @@
       "error_type": "ITEM_ERROR",
       "error_code": "ITEM_LOCKED",
       "error_code_reason": null,
-      "error_message": "the user did not grant access to this account",
+      "error_message": "the account is locked at the institution",
       "display_message": null,
-      "request_id": "request-placeholder-43",
+      "request_id": "request-placeholder-61",
       "causes": [],
       "status": 400,
       "documentation_url": "",
@@ -40,5 +40,5 @@
     },
     "last_webhook": null
   },
-  "request_id": "request-placeholder-44"
+  "request_id": "request-placeholder-61"
 }
