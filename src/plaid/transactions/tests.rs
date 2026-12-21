@@ -1,4 +1,4 @@
-use super::{History, Skipped, read_page};
+use super::{History, List, Refusal, Refused, Skipped, read_page};
 use crate::money::Cents;
 use crate::plaid::PlaidError;
 use crate::plaid::tests::{
@@ -183,6 +183,129 @@ fn a_transaction_missing_a_field_the_engine_uses_is_skipped_and_counted() {
             unreadable: 4
         }
     );
+    let kept: Vec<(Option<&str>, Option<jiff::civil::Date>, List, usize)> = page
+        .refused
+        .iter()
+        .map(|refusal| {
+            (
+                refusal.transaction_id.as_deref(),
+                refusal.date,
+                refusal.list,
+                refusal.place,
+            )
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (None, Some(date(2026, 11, 30)), List::Added, 0),
+            (Some("transaction-2"), None, List::Added, 0),
+            (
+                Some("transaction-3"),
+                Some(date(2026, 12, 2)),
+                List::Added,
+                0
+            ),
+            (
+                Some("transaction-4"),
+                Some(date(2026, 11, 28)),
+                List::Modified,
+                0
+            ),
+        ]
+    );
+    assert!(
+        page.refused
+            .iter()
+            .all(|refusal| refusal.reason == Refused::Unreadable)
+    );
+}
+
+/// A refused transaction keeps what could be read of it, so it is never lost past the bookmark: its identifier, its account, its amount exactly as the bank wrote the number, its date, and why it was refused (ADR-0023 decision 36). It keeps no description.
+#[test]
+fn a_refused_transaction_keeps_what_could_be_read_of_it() {
+    let read = |amount: &str| -> Refusal {
+        let page = read_page(page_with(amount, r#""USD""#).as_bytes()).unwrap();
+        assert!(page.added.is_empty(), "{amount}");
+        match <[Refusal; 1]>::try_from(page.refused) {
+            Ok([refusal]) => refusal,
+            Err(more) => panic!("{amount}: {more:?}"),
+        }
+    };
+    assert_eq!(
+        read("12.345"),
+        Refusal {
+            transaction_id: Some("transaction-9".to_owned()),
+            account_id: Some("account-checking-1".to_owned()),
+            amount_text: Some("12.345".to_owned()),
+            date: Some(date(2026, 12, 1)),
+            reason: Refused::MoreThanTwoDecimals,
+            list: List::Added,
+            place: 0,
+        }
+    );
+    for (amount, text, reason) in [
+        ("-0.001", Some("-0.001"), Refused::MoreThanTwoDecimals),
+        ("1e3", Some("1e3"), Refused::Unreadable),
+        ("1.5E2", Some("1.5E2"), Refused::Unreadable),
+        (
+            "92233720368547758.08",
+            Some("92233720368547758.08"),
+            Refused::Unreadable,
+        ),
+        (r#""12.00""#, None, Refused::Unreadable),
+        ("null", None, Refused::Unreadable),
+        ("true", None, Refused::Unreadable),
+        ("[1]", None, Refused::Unreadable),
+        (
+            "1234567890123456789012345678901234567890.5",
+            None,
+            Refused::Unreadable,
+        ),
+    ] {
+        let refusal = read(amount);
+        assert_eq!(
+            (refusal.amount_text.as_deref(), refusal.reason),
+            (text, reason),
+            "{amount}"
+        );
+    }
+    let printed = format!("{:?}", read("12.345"));
+    assert!(!printed.contains("SHOP"), "{printed}");
+}
+
+/// A transaction whose currency cannot be read is refused, while one plainly in another currency stays skipped and is not kept (ADR-0023 decision 25).
+#[test]
+fn a_currency_that_cannot_be_read_is_refused_and_another_currency_is_skipped() {
+    let page = read_page(page_with("12.34", "7").as_bytes()).unwrap();
+    assert_eq!(page.refused.len(), 1);
+    assert_eq!(page.refused[0].reason, Refused::Unreadable);
+    let unreadable_euros = page_with("12.34", r#""EUR""#).replace("2026-12-01", "01/12/2026");
+    let page = read_page(unreadable_euros.as_bytes()).unwrap();
+    assert!(page.refused.is_empty());
+    assert_eq!(page.skipped.not_usd, 1);
+}
+
+/// A transaction that is not a JSON object is refused with nothing read of it.
+#[test]
+fn a_transaction_that_is_not_an_object_is_refused_with_nothing_read() {
+    let body = r#"{"added": [7, "x"], "modified": [], "removed": [], "next_cursor": "c", "has_more": false, "transactions_update_status": null}"#;
+    let page = read_page(body.as_bytes()).unwrap();
+    assert_eq!(page.refused.len(), 2);
+    for (place, refusal) in page.refused.iter().enumerate() {
+        assert_eq!(
+            (
+                &refusal.transaction_id,
+                &refusal.account_id,
+                &refusal.amount_text,
+                &refusal.date,
+                refusal.list,
+                refusal.place
+            ),
+            (&None, &None, &None, &None, List::Added, 0),
+            "{place}"
+        );
+    }
 }
 
 #[test]
@@ -256,6 +379,7 @@ async fn every_page_of_an_update_is_fetched_and_held_together() {
     assert_eq!(changes.cursor, "cursor-placeholder-3");
     assert_eq!(changes.history, History::Complete);
     assert_eq!(changes.skipped, Skipped::default());
+    assert!(changes.refused.is_empty());
 
     let requests = fake.requests();
     let sent: Vec<(&str, &serde_json::Value, &serde_json::Value)> = requests
@@ -282,6 +406,68 @@ async fn every_page_of_an_update_is_fetched_and_held_together() {
             .iter()
             .all(|r| r.body["access_token"] == ACCESS_TOKEN)
     );
+}
+
+/// A page of an update whose added and modified lists hold the given transactions, each written as `(identifier, amount)`.
+fn page_of(added: &[(&str, &str)], modified: &[(&str, &str)], next: &str, more: bool) -> String {
+    let list = |items: &[(&str, &str)]| {
+        items
+            .iter()
+            .map(|(id, amount)| format!(r#"{{"transaction_id": "{id}", "account_id": "account-checking-1", "amount": {amount}, "iso_currency_code": "USD", "date": "2026-12-01", "authorized_date": null, "name": "SHOP", "pending": false, "pending_transaction_id": null}}"#))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        r#"{{"added": [{}], "modified": [{}], "removed": [], "next_cursor": "{next}", "has_more": {more}, "transactions_update_status": "HISTORICAL_UPDATE_COMPLETE"}}"#,
+        list(added),
+        list(modified)
+    )
+}
+
+/// Each refusal names its list and how many readable transactions of that list the whole update holds before it, across pages, so the sync can tell whether a readable copy of it comes later.
+#[tokio::test]
+async fn each_refusal_holds_its_place_in_the_whole_update() {
+    let fake = serve(vec![
+        Reply::ok(page_of(
+            &[("a-1", "1.00"), ("r-1", "1.001"), ("a-2", "2.00")],
+            &[("m-1", "3.00"), ("r-2", "3.001")],
+            "cursor-2",
+            true,
+        )),
+        Reply::ok(page_of(
+            &[("r-3", "4.001"), ("a-3", "4.00")],
+            &[("r-4", "5.001")],
+            "cursor-3",
+            false,
+        )),
+    ])
+    .await;
+    let changes = fake
+        .client()
+        .fetch_changes(&access_token(), "cursor-1")
+        .await
+        .unwrap();
+    let places: Vec<(Option<&str>, List, usize)> = changes
+        .refused
+        .iter()
+        .map(|refusal| {
+            (
+                refusal.transaction_id.as_deref(),
+                refusal.list,
+                refusal.place,
+            )
+        })
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (Some("r-1"), List::Added, 1),
+            (Some("r-2"), List::Modified, 1),
+            (Some("r-3"), List::Added, 2),
+            (Some("r-4"), List::Modified, 1),
+        ]
+    );
+    assert_eq!(changes.skipped.unreadable, 4);
 }
 
 #[tokio::test]
