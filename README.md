@@ -192,9 +192,9 @@ bagang bank keys
 
 Answer `production`, then type your Production `client_id` and `secret` from the Keys page, as in step 3. They are not shown as you type. Never paste them anywhere else.
 
-### P5. Connect a small bank that is not an OAuth bank first
+### P5. Connect your first bank
 
-An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid may require a registered HTTPS redirect address for it ([OAuth](https://plaid.com/docs/link/oauth/)). Whether the hosted page that `bagang bank connect` uses needs one is not confirmed. **So try a small bank that does not use OAuth first.** Each try that connects uses one of your 10 slots.
+An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid states that these sign-ins "will function properly on web even if you don't set up a redirect URI" ([OAuth](https://plaid.com/docs/link/oauth/)), and the hosted page that `bagang bank connect` uses is a web sign-in ([ADR-0013](docs/decisions/0013-bank-client-and-connecting-a-bank.md)), so you do not register one. Bagang has not yet been tried against an OAuth bank, so that first sign-in is also the test.
 
 ```bash
 bagang bank connect
