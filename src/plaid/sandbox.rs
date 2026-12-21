@@ -870,7 +870,7 @@ pub(crate) fn count_code(count: usize) -> String {
 /// The shortest run of letters and digits that reads as one of Plaid's random identifiers when it mixes letters with digits, or capitals with small letters. Plaid's request identifiers are 15 characters long, and its other identifiers longer.
 const RANDOM_RUN: usize = 12;
 
-/// The one Plaid address a response may hold: its public documentation, which an error names. Every other `plaid.com` address, such as a hosted-link page on `secure.plaid.com`, can name a session.
+/// The one Plaid address a response may hold: its public documentation, which an error names. Every other `plaid.com` address, in any letter case, such as a hosted-link page on `secure.plaid.com`, can name a session.
 const DOCUMENTATION: &str = "plaid.com/docs/";
 
 /// Why `text` holds something shaped like a Plaid token or identifier, or `None`. A response file is committed only when this finds nothing in it, so a token, a Plaid address other than its documentation, a UUID, or a random identifier left by a recording never reaches the repository.
@@ -878,9 +878,10 @@ pub(crate) fn token_shaped(text: &str) -> Option<&'static str> {
     if TOKEN_SHAPES.iter().any(|shape| text.contains(shape)) {
         return Some("token prefix");
     }
+    let lower = text.to_ascii_lowercase();
     let documentation =
-        |at: usize| text[..at].ends_with("://") && text[at..].starts_with(DOCUMENTATION);
-    if text
+        |at: usize| lower[..at].ends_with("://") && lower[at..].starts_with(DOCUMENTATION);
+    if lower
         .match_indices("plaid.com")
         .any(|(at, _)| !documentation(at))
     {
@@ -902,7 +903,7 @@ pub(crate) fn token_shaped(text: &str) -> Option<&'static str> {
     None
 }
 
-/// Whether `run` ends in a UUID: five groups of hexadecimal digits, 8, 4, 4, 4, and 12 long.
+/// Whether `run` holds a UUID anywhere: five groups of hexadecimal digits in a row, 8, 4, 4, 4, and 12 long, joined by hyphens.
 fn uuid_shaped(run: &str) -> bool {
     let groups: Vec<&str> = run.split('-').collect();
     groups.windows(5).any(|five| {
