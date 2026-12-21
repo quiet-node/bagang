@@ -337,12 +337,12 @@ pub enum BankCommand {
     Cancel { id: i64 },
     /// Repair a bank connection whose bank asks the owner to sign in again, in Plaid's update mode: prints the address to open in a browser, on any device, then waits for the sign-in. The stored connection is kept and no new one is made. Running the command again resumes it. A repair cannot be undone.
     Repair {
-        /// The connection's identifier, as sync-status shows it.
+        /// The connection's identifier, as sync-status --owner shows it.
         connection: i64,
     },
     /// Remove a bank connection: Plaid stops serving it and polling stops. The connection is kept, marked removed, and its accounts are closed; their transactions stay counted. A removal cannot be undone.
     Remove {
-        /// The connection's identifier, as sync-status shows it.
+        /// The connection's identifier, as sync-status --owner shows it.
         connection: i64,
     },
 }
