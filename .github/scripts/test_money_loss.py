@@ -31,11 +31,12 @@ if args[:2] == ["issue", "view"]:
         print("GraphQL: Could not resolve to an issue or pull request with the number of "
               + args[2] + ". (repository.issue)", file=sys.stderr)
         sys.exit(1)
-    print(data.get("view_output") or json.dumps({"state": issue["state"], "labels": [{"name": n} for n in issue["labels"]]}))
+    print(data.get("view_output") or json.dumps({"state": issue["state"], "labels": [{"name": n} for n in issue["labels"]],
+                                                                  "url": "https://github.com/o/r/" + ("pull/" if issue.get("pull") else "issues/") + args[2]}))
 elif args[:2] == ["issue", "list"]:
     assert args[2:5] == ["--label", "money-loss", "--state"] and args[5] == "open", args
     print(data.get("list_output") or json.dumps(
-        [{"number": int(n)} for n, i in data["issues"].items() if i["state"] == "OPEN" and "money-loss" in i["labels"]]))
+        [{"number": int(n)} for n, i in data["issues"].items() if i["state"] == "OPEN" and "money-loss" in i["labels"] and not i.get("pull")]))
 else:
     sys.exit("unexpected gh arguments: " + repr(args))
 """
@@ -46,7 +47,7 @@ ISSUES = {
     "11": {"state": "OPEN", "labels": ["money-loss"]},
     "20": {"state": "CLOSED", "labels": ["money-loss"]},
     "30": {"state": "OPEN", "labels": ["bug"]},
-    "40": {"state": "MERGED", "labels": []},
+    "40": {"state": "OPEN", "labels": ["money-loss"], "pull": True},
 }
 CALL = 'exempt_until_fixed({}, "a known money bug", true)'
 
@@ -57,7 +58,7 @@ EXEMPTION_CASES = [
     ("closed issue", {"src/a.rs": CALL.format(20)}, ISSUES, 1, ["src/a.rs:1", "#20", "is not open (state CLOSED)"]),
     ("missing issue", {"src/a.rs": CALL.format(99)}, ISSUES, 1, ["#99", "does not exist"]),
     ("open issue without the label", {"src/a.rs": CALL.format(30)}, ISSUES, 1, ["#30", "does not carry the label money-loss"]),
-    ("a pull request number", {"src/a.rs": CALL.format(40)}, ISSUES, 1, ["#40", "is not open (state MERGED)"]),
+    ("a pull request number", {"src/a.rs": CALL.format(40)}, ISSUES, 1, ["#40", "is a pull request, not an issue"]),
     ("no literal: a variable", {"src/a.rs": "exempt_until_fixed(issue, \"r\", true)"}, ISSUES, 1, ["no integer literal"]),
     ("no literal: a negative number", {"src/a.rs": "exempt_until_fixed(-1, \"r\", true)"}, ISSUES, 1, ["no integer literal"]),
     ("no literal: a suffixed number", {"src/a.rs": "exempt_until_fixed(10_u32, \"r\", true)"}, ISSUES, 1, ["no integer literal"]),
@@ -77,6 +78,22 @@ EXEMPTION_CASES = [
      ["#20", "#30", "no integer literal"]),
     ("one issue cited twice is reported twice", {"src/a.rs": CALL.format(20), "src/b.rs": CALL.format(20)}, ISSUES, 1,
      ["src/a.rs:1", "src/b.rs:1"]),
+    ("a string with // before the call", {"src/a.rs": 'let u = "http://x"; ' + CALL.format(20)}, ISSUES, 1, ["#20"]),
+    ("a call after a raw string with //", {"src/a.rs": 'let u = r#"a // "b" "#; ' + CALL.format(20)}, ISSUES, 1, ["#20"]),
+    ("a call after a char quote", {"src/a.rs": "let q = '\"'; let u = \"//\"; " + CALL.format(20)}, ISSUES, 1, ["#20"]),
+    ("a lifetime is not a char", {"src/a.rs": "fn a<'x>(v: &'x str) { // c\n" + CALL.format(20) + "}"}, ISSUES, 1, ["#20"]),
+    ("a call in a string is not a call", {"src/a.rs": 'let s = "exempt_until_fixed(20, 1)";'}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("a call in a block comment is not a call", {"src/a.rs": "/* exempt_until_fixed(x) */ fn a() {}"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("a nested block comment", {"src/a.rs": "/* a /* b */ exempt_until_fixed(x) */ fn a() {}"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("code after a block comment", {"src/a.rs": "/* a */ " + CALL.format(20)}, ISSUES, 1, ["#20"]),
+    ("a block comment keeps line numbers", {"src/a.rs": "/* a\nb */\n" + CALL.format(20)}, ISSUES, 1, ["src/a.rs:3"]),
+    ("a rename with as", {"src/a.rs": "use crate::testing::exempt_until_fixed as skip;\nskip(20, 1, true);"}, ISSUES, 1, ["renamed with `as`"]),
+    ("a rename inside braces", {"src/a.rs": "use crate::testing::{exempt_until_fixed as skip};"}, ISSUES, 1, ["renamed with `as`"]),
+    ("a path call", {"src/a.rs": "crate::testing::exempt_until_fixed(20, \"r\", true);"}, ISSUES, 1, ["#20"]),
+    ("a use line in braces is not a rename", {"src/a.rs": "use crate::testing::{exempt_until_fixed, other};"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("a use line after other code", {"src/a.rs": "fn a() { b(); }\nuse super::exempt_until_fixed;"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("the name held as a value", {"src/a.rs": "let skip = exempt_until_fixed;"}, ISSUES, 1, ["not called"]),
+    ("the name passed as a value", {"src/a.rs": "run(exempt_until_fixed);"}, ISSUES, 1, ["not called"]),
     ("gh fails for another reason", {"src/a.rs": CALL.format(10)}, {"broken": True}, 2, ["could not run", "502"]),
     ("gh answers with something else", {"src/a.rs": CALL.format(10)}, {"issues": ISSUES, "view_output": "[]"}, 2, ["could not run"]),
 ]
