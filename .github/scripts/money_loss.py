@@ -7,25 +7,29 @@ Usage:
 
 `exemptions` reads every file of the repository that git lists (tracked, or new and not ignored),
 whatever its kind, its folder or the `cfg` it sits behind, so a file that `mod`, `#[path]` or
-`include!` reaches is read however it is reached. It runs nothing from the repository: no cargo,
-no build script, no proc macro, so the code under check cannot change what the check sees. In a
+`include!` reaches is read however it is reached. It runs no cargo, no build script and no proc
+macro, so the code under check cannot change what the check sees; the check script itself comes
+from the pull request and runs with a token that can only read the repository and its issues. In a
 `.rs` file it finds each call of `exempt_until_fixed(<issue>, ...)` and fails when the issue is
 not open with the label `money-loss`, when it does not exist, is a pull request, or when the
 call has no integer literal as its first argument. A call may wrap onto the next line, or name
 its path (`testing::exempt_until_fixed(`). Comments (line, and block comments that nest) are
 not code; a small scanner tells them from string, raw string and character literals. The name
-may appear without a call only in a `use` line, never inside a literal, where generated code
-would carry it, and never renamed with `as`, so the helper cannot be called under another name.
-The helper's file `src/testing.rs` and its own tests in `src/testing/tests.rs` are left out:
-those tests cite numbers that name no ticket. Any other file that names the helper fails,
+may appear without a call only in a statement that starts with `use`, and in the helper's
+definition in `src/testing.rs`; never inside a literal, where generated code would carry it, and
+never renamed with `as`, so the helper cannot be called under another name. The helper's own
+tests in `src/testing/tests.rs` cite numbers that name no ticket, so that file is left out only
+while its bytes match `HELPER_TESTS_SHA256`: a change to it fails until the check is revisited,
+and the file, reached by any route, holds only those tests. Any other file that names the helper fails,
 unless it is one of the harness files in `PROSE`, which describe the check: `include!` accepts
 a file of any name, and a pull request that changes a harness file changes nothing else
 (ADR-0021 decision 15). The check fails closed: a `.rs` file
 that is not UTF-8, a file that cannot be read, or a git failure stops it. A symbolic link is not
 followed: a link to a file of the repository reaches a file that is read on its own, and a link
 out of the repository reaches nothing the pull request holds. An identifier pasted together at
-build time, by a proc macro or by build script output, is out of reach of a read-only scan;
-review covers it, as it covers a test that is removed outright.
+build time is out of reach of a read-only scan, so a build script (`build.rs`, or one a manifest
+names) or a proc macro crate anywhere in the repository fails the check until it is revisited;
+review covers a test that is removed outright.
 
 `open` fails while any issue is open with the label `money-loss`, and names each one.
 The release workflow runs it before anything is built (ADR-0026 decision 29).
@@ -39,15 +43,18 @@ check could not run: bad arguments, a git failure, an unreadable file, or an ans
 that is not an issue or a missing issue.
 """
 
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
-from pathlib import Path
+import tomllib
 
 LABEL = "money-loss"
-LEFT_OUT = frozenset({"src/testing.rs", "src/testing/tests.rs"})
+HELPER = "src/testing.rs"
+HELPER_TESTS = "src/testing/tests.rs"
+HELPER_TESTS_SHA256 = "234f4d77f5557455a42711dcdc652dfd0d481e7e9da687c7b76741ebfac447d2"
 PROSE = frozenset({
     ".github/scripts/money_loss.py",
     ".github/scripts/test_money_loss.py",
@@ -58,7 +65,8 @@ NAME_BYTES = b"exempt_until_fixed"
 NAME = re.compile(r"\bexempt_until_fixed\b")
 CALL = re.compile(r"\bexempt_until_fixed\s*\(\s*([0-9]+)?(\s*,)?")
 RENAME = re.compile(r"\bexempt_until_fixed\s+as\b")
-USE_LINE = re.compile(r"(?:^|[^A-Za-z0-9_])use\s[^;]*$")
+USE_STATEMENT = re.compile(r"\s*(?:#!?\s*\[[^\[\]]*\]\s*)*(?:pub(?:\s*\([^()]*\))?\s+)?use\s[\w\s:{},]*")
+DEFINITION = re.compile(r"(?:^|[^A-Za-z0-9_])fn\s+$")
 IDENT = re.compile(r"[A-Za-z0-9_]")
 MISSING = "Could not resolve to an issue"
 
@@ -142,6 +150,61 @@ def code_only(text, literals=False):
     return "".join(out)
 
 
+def after_double_colon(text, end):
+    """Whether the code before `end`, spaces aside, ends with `::`."""
+    return text[:end].rstrip().endswith("::")
+
+
+def statement_before(text, end):
+    """Return the statement that runs up to `end`: from the `;` or block brace before it.
+
+    A brace group that follows `::` belongs to a use tree and does not end the statement.
+    """
+    i = end
+    while i > 0:
+        c = text[i - 1]
+        if c == ";" or (c == "{" and not after_double_colon(text, i - 1)):
+            break
+        if c == "}":
+            depth = 0
+            j = i - 1
+            while j >= 0:
+                depth += {"}": 1, "{": -1}.get(text[j], 0)
+                if depth == 0:
+                    break
+                j -= 1
+            if j < 0 or not after_double_colon(text, j):
+                break
+            i = j
+            continue
+        i -= 1
+    return text[i:end]
+
+
+def generator_problem(path, data):
+    """Return why a file adds code generated at build time, or None. A manifest that cannot be read stops the check."""
+    name = path.rsplit("/", 1)[-1]
+    if name not in ("build.rs", "Cargo.toml"):
+        return None
+    if os.path.islink(path):
+        return "is a symbolic link, so the check cannot tell whether it adds a build script or a proc macro crate"
+    if name == "build.rs":
+        return "is a build script, which can generate code that this scan cannot read; revisit the money-loss check before adding one"
+    try:
+        manifest = tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise CannotRun(f"cannot read {path}: {error}")
+    package = manifest.get("package", {})
+    library = manifest.get("lib", {})
+    if not isinstance(package, dict) or not isinstance(library, dict):
+        raise CannotRun(f"cannot read {path}: [package] or [lib] is not a table")
+    if package.get("build", False) is not False:
+        return "names a build script, which can generate code that this scan cannot read; revisit the money-loss check before adding one"
+    if library.get("proc-macro") or library.get("proc_macro"):
+        return "is a proc macro crate, which can generate code that this scan cannot read; revisit the money-loss check before adding one"
+    return None
+
+
 def listed_files():
     """Return the paths git lists for the repository: tracked files, and new files that are not ignored.
 
@@ -177,7 +240,14 @@ def find_calls():
     calls = 0
     for path in listed_files():
         data = read_bytes(path)
-        if data is None or path in LEFT_OUT:
+        problem = generator_problem(path, data)
+        if problem:
+            failures.append(f"{path}: {problem}.")
+        if data is None:
+            continue
+        if path == HELPER_TESTS:
+            if hashlib.sha256(data).hexdigest() != HELPER_TESTS_SHA256:
+                failures.append(f"{path}: differs from the helper's own tests that the check leaves out; revisit the money-loss check to change them.")
             continue
         if not path.endswith(".rs"):
             if NAME_BYTES in data and path not in PROSE:
@@ -198,7 +268,10 @@ def find_calls():
             line = text.count("\n", 0, name.start()) + 1
             where = f"{path}:{line}"
             call = CALL.match(text, name.start())
-            if RENAME.match(text, name.start()):
+            if DEFINITION.search(text, max(0, name.start() - 64), name.start()):
+                if path != HELPER:
+                    failures.append(f"{where}: exempt_until_fixed is defined outside {HELPER}.")
+            elif RENAME.match(text, name.start()):
                 failures.append(f"{where}: exempt_until_fixed is renamed with `as`, so its calls would not be checked.")
             elif call:
                 calls += 1
@@ -206,7 +279,7 @@ def find_calls():
                     cited.append((int(call.group(1)), path, line))
                 else:
                     failures.append(f"{where}: exempt_until_fixed has no integer literal as its first argument.")
-            elif not USE_LINE.search(text[text.rfind(";", 0, name.start()) + 1 : name.start()]):
+            elif not USE_STATEMENT.fullmatch(statement_before(text, name.start())):
                 failures.append(f"{where}: exempt_until_fixed is named but not called, so its calls would not be checked.")
     return cited, failures, calls
 
