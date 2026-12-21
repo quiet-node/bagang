@@ -18,6 +18,9 @@ import tempfile
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().with_name("money_loss.py")
+ROOT = CHECK.parents[2]
+HELPER = (ROOT / "src/testing.rs").read_bytes()
+HELPER_TESTS = (ROOT / "src/testing/tests.rs").read_bytes()
 
 STUB = """#!/usr/bin/env python3
 import json, sys
@@ -70,8 +73,19 @@ EXEMPTION_CASES = [
     ("a comment is not a call", {"src/a.rs": "// exempt_until_fixed(20, ...)\n/// exempt_until_fixed(x)\n"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
     ("a use line is not a call", {"src/a.rs": "use super::exempt_until_fixed;\n"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
     ("another name is not a call", {"src/a.rs": "not_exempt_until_fixed(20, 1)"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
-    ("the helper file is left out", {"src/testing.rs": CALL.format(99), "src/a.rs": "fn a() {}"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
-    ("the helper's own test file is left out", {"src/testing/tests.rs": CALL.format(99)}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("the helper's definition is not a call", {"src/testing.rs": HELPER}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("a call in the helper file is checked", {"src/testing.rs": HELPER + b"\n" + CALL.format(99).encode()}, ISSUES, 1, ["src/testing.rs:", "#99", "does not exist"]),
+    ("a definition in another file fails", {"src/a.rs": "fn exempt_until_fixed(i: u32) -> bool { i > 0 }"}, ISSUES, 1, ["src/a.rs:1", "defined outside"]),
+    ("the helper's own tests as they are are left out", {"src/testing/tests.rs": HELPER_TESTS}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("a changed helper test file fails", {"src/testing/tests.rs": HELPER_TESTS + ("#[test]\nfn t() { if " + CALL.format(99) + " { return; } }\n").encode()},
+     ISSUES, 1, ["src/testing/tests.rs", "revisit"]),
+    ("a binding named r#use is not a use line", {"src/a.rs": "let r#use = exempt_until_fixed;\nr#use(99, \"r\", true);"}, ISSUES, 1, ["src/a.rs:1", "not called"]),
+    ("use inside a macro call is not a use line", {"src/a.rs": "m!(use exempt_until_fixed);"}, ISSUES, 1, ["not called"]),
+    ("a value after a use in the same block", {"src/a.rs": "let f = { use a::b; exempt_until_fixed };"}, ISSUES, 1, ["not called"]),
+    ("a use line inside a block", {"src/a.rs": "fn f() {\n    use crate::testing::exempt_until_fixed;\n}"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("a pub use line with an attribute", {"src/a.rs": "#[cfg(test)]\npub(crate) use crate::testing::exempt_until_fixed;"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("a use line with nested braces", {"src/a.rs": "use crate::{a::{b}, testing::{\n    exempt_until_fixed,\n}};"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("a use line after an inner attribute", {"src/lib.rs": "#![allow(dead_code)]\nuse crate::testing::exempt_until_fixed;"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
     ("another file in src/testing is searched", {"src/testing/skip.rs": "super::exempt_until_fixed(20, r, a)"}, ISSUES, 1, ["src/testing/skip.rs:1", "#20"]),
     ("a wrapper in src/testing with a fake ticket", {"src/testing/skip.rs": "super::exempt_until_fixed(1, r, a)"}, {"issues": {}}, 1, ["#1", "does not exist"]),
     ("a use of the helper in a new src/testing file", {"src/testing/skip.rs": "use super::exempt_until_fixed as skip;"}, ISSUES, 1, ["renamed with `as`"]),
@@ -124,14 +138,23 @@ REPO_CASES = [
     ("a call in a hidden folder", {".hidden/a.rs": HIDDEN}, 1, [".hidden/a.rs:1"] + NOT_FOUND),
     ("the name in a document that is not on the list", {"docs/notes.md": "Use `exempt_until_fixed(issue, reason, applies)`.\n"}, 1, ["docs/notes.md", "not Rust"]),
     ("the name in a document on the list", {ALLOWED_DOC: "Use `exempt_until_fixed(issue, reason, applies)`.\n"}, 0, ["Checked 0 exemption(s)."]),
-    ("a build script and a manifest run nothing",
-     {"Cargo.toml": '[package]\nname = "d"\n', "build.rs": "fn main() { std::process::exit(7); }\n", "src/main.rs": "fn main() {}\n"}, 0, ["Checked 0 exemption(s)."]),
+    ("a build script fails, and nothing runs",
+     {"Cargo.toml": '[package]\nname = "d"\n', "build.rs": "fn main() { std::process::exit(7); }\n", "src/main.rs": "fn main() {}\n"}, 1, ["build.rs", "build script"]),
+    ("a build script in a deeper crate fails", {"crates/x/build.rs": "fn main() {}\n"}, 1, ["crates/x/build.rs", "build script"]),
+    ("a build script named in the manifest fails",
+     {"Cargo.toml": '[package]\nname = "d"\nbuild = "gen/make.rs"\n', "gen/make.rs": "fn main() {}\n"}, 1, ["Cargo.toml", "build script"]),
+    ("a manifest that turns the build script off passes", {"Cargo.toml": '[package]\nname = "d"\nbuild = false\n'}, 0, ["Checked 0 exemption(s)."]),
+    ("a proc macro crate fails", {"macros/Cargo.toml": '[package]\nname = "m"\n\n[lib]\nproc-macro = true\n'}, 1, ["macros/Cargo.toml", "proc macro"]),
+    ("a proc macro crate spelled with an underscore fails", {"Cargo.toml": "[lib]\nproc_macro = true\n"}, 1, ["Cargo.toml", "proc macro"]),
+    ("a manifest that is not TOML cannot be read", {"Cargo.toml": "[package\n"}, 2, ["could not run", "Cargo.toml"]),
+    ("a link named build.rs fails", {"build.rs": Link("src/a.rs"), "src/a.rs": "fn a() {}\n"}, 1, ["build.rs", "symbolic link"]),
+    ("the repository's own manifest passes", {"Cargo.toml": (ROOT / "Cargo.toml").read_bytes()}, 0, ["Checked 0 exemption(s)."]),
     ("a file that is not UTF-8 in src cannot be read", {"src/a.rs": b"fn a() {} \xff\xfe\n"}, 2, ["could not run", "src/a.rs"]),
     ("a file that is not UTF-8 outside the default folders cannot be read", {"extra/x.rs": b"\xff\xfe"}, 2, ["could not run", "extra/x.rs"]),
     ("a binary file that does not name the helper is fine", {"assets/data.bin": b"\xff\xfe\x00\x01"}, 0, ["Checked 0 exemption(s)."]),
     ("a binary file that names the helper fails", {"assets/data.bin": b"\xff\xfe exempt_until_fixed(1, \"r\", true)"}, 1, ["assets/data.bin", "not Rust"]),
     ("a call written inside a string literal",
-     {"build.rs": 'fn main() { let s = "pub fn h() { exempt_until_fixed(1, 1, true); }"; }\n'}, 1, ["build.rs:1", "string"]),
+     {"src/gen.rs": 'fn main() { let s = "pub fn h() { exempt_until_fixed(1, 1, true); }"; }\n'}, 1, ["src/gen.rs:1", "string"]),
     ("a call in a comment is not a call", {"src/a.rs": "// exempt_until_fixed(1, 1, true)\nfn a() {}\n"}, 0, ["Checked 0 exemption(s)."]),
     ("a raw-identifier call is read", {"src/a.rs": 'r#exempt_until_fixed(1, "r", true);'}, 1, ["src/a.rs:1"] + NOT_FOUND),
     ("the name in a raw string is refused", {"src/a.rs": 'const S: &str = r#"exempt_until_fixed"#;'}, 1, ["src/a.rs:1", "literal"]),
