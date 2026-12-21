@@ -504,6 +504,55 @@ async fn the_backup_is_checked_with_its_schema_untrusted() {
     assert_eq!(trusted, 0);
 }
 
+#[tokio::test]
+async fn a_backup_swapped_while_the_restore_waits_for_queued_jobs_is_never_put_in_place() {
+    let setup = Setup::new().await;
+    let swapped = tampered(
+        &setup,
+        "swapped.db",
+        "CREATE TRIGGER planted AFTER INSERT ON keys BEGIN SELECT 1; END;",
+    );
+    // A read job that holds its reader thread until released, so the restore waits for it after its check.
+    let (started, running) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let held = setup.database.read(move |_| {
+        started.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    running.recv().unwrap();
+    let restoring = tokio::spawn({
+        let database = Arc::clone(&setup.database);
+        let (backup, backups) = (setup.backup.clone(), setup.backups());
+        async move { database.restore(&backup, &backups, None, &[], at(60)).await }
+    });
+    // Once the restore has checked the backup and begun to stop the readers, a new read waits in the queue.
+    while !restoring.is_finished() {
+        let probe = setup.database.read(|_| ());
+        if tokio::time::timeout(std::time::Duration::from_millis(250), probe)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    fs::rename(&swapped, &setup.backup).unwrap();
+    release.send(()).unwrap();
+    held.await.unwrap();
+    let outcome = restoring.await.unwrap();
+    let planted: Vec<String> = Connection::open(setup.file())
+        .unwrap()
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name = 'planted'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        planted.is_empty(),
+        "the restore put in place a file it never checked: {outcome:?}"
+    );
+}
+
 /// Copies the stored database of the release `release` from `tests/upgrades` into `folder`, and returns the copy.
 fn stored_database(release: &str, folder: &Path) -> PathBuf {
     let stored = folder.join(format!("{release}.sqlite3"));
