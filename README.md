@@ -10,7 +10,7 @@ The name comes from the three-span bag in the Vietnamese folk tale of the starfr
 
 Bagang is in early development. The engine is partly built: it installs and runs, bank sync is being tested against Plaid's Sandbox, and it is not ready for a real bank yet. Early releases, below 1.0.0, are published as pre-releases to test installing and upgrading ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
 
-**Connect only Plaid's Sandbox for now.** Bank sync is built and tested against recorded answers, its test against Plaid's live Sandbox is not finished, and it has not yet passed the owner's trial against a real bank. A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet.
+**Connect only Plaid's Sandbox for now.** Bank sync is built and tested against recorded answers, its test against Plaid's live Sandbox is not finished, and it has not yet passed the owner's trial against a real bank. A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet. What must happen first: the owner's trial of the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)), then the steps in [Production](#production-your-first-real-bank).
 
 The design is in the documents below, and progress is tracked in the repository's issues.
 
@@ -147,6 +147,62 @@ The data folder is `~/Library/Application Support/bagang` on macOS and `~/.local
 - The server starts when you log in. On Linux it stops at your last logout unless lingering is on (see [Install](#install)).
 - The engine never keeps the machine awake and never wakes it. About once a minute it checks the clock, so a bank poll or a backup that fell due while the machine slept runs once after it wakes. A job that fails is tried again after 15 minutes.
 - The log files are in the `logs` folder inside the data folder, one file a day, the last 14 kept. The service's own output also goes to `~/Library/Logs/bagang.log` on macOS and to `journalctl --user -u bagang.service` on Linux.
+
+## Production: your first real bank
+
+Do this only after the Sandbox steps above work for you, and only once the warning in [Status](#status) is lifted. It is lifted when the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)) have passed the owner's trial against a real bank. These steps were checked on 2026-12-21 against [Plaid's Quickstart](https://plaid.com/docs/quickstart/), [billing page](https://plaid.com/docs/account/billing/) and [OAuth page](https://plaid.com/docs/link/oauth/); Plaid changes its pages, so read them again if a step does not match what you see.
+
+**Know this first:**
+
+- The Trial plan gives **10 Production connections** (Plaid calls each one an "Item": one sign-in to one bank). **Removing a connection does not give the slot back.** Connect each bank once, and repair a connection instead of connecting again.
+- Real data runs only on the **installed release program** from [Install](#install), in its own default data folder. A development build refuses that folder, so real data never meets unfinished code ([ADR-0017](docs/decisions/0017-data-folder-backups-and-upgrades.md) decision 17).
+- Your real keys and your Sandbox keys never share a folder. The installed server uses the default folder, on port 12507. The Sandbox server of step 2 uses `~/bagang-sandbox`.
+
+### P1. Start the Plaid Trial
+
+Plaid has a command-line tool for this ([Quickstart](https://plaid.com/docs/quickstart/)). Install it by the instructions on that page, then run:
+
+```bash
+plaid login
+plaid trial
+```
+
+`plaid login` signs you in to your Plaid account in a browser. `plaid trial` asks Plaid to start the Trial. Approval takes about 1 minute. The Trial gives 10 Production connections ([billing](https://plaid.com/docs/account/billing/)). Your Trial keys then appear on the Keys page of the Plaid dashboard.
+
+### P2. Fill in the application profile
+
+In the Plaid dashboard, fill in your application profile with a real description of what you use Plaid for, for example "a personal budgeting tool that I run on my own computer to read my own bank transactions". **Do not leave it empty: some banks refuse an empty profile.**
+
+### P3. Point your terminal at the real server
+
+In a new terminal window, make sure `BAGANG_DATA_DIR` is not set, so the commands talk to the installed server:
+
+```bash
+unset BAGANG_DATA_DIR
+bagang status
+```
+
+You should see the server's version. If it says it cannot reach the engine, start it as in [Install](#install).
+
+### P4. Store the Production keys
+
+```bash
+bagang bank keys
+```
+
+Answer `production`, then type your Production `client_id` and `secret` from the Keys page, as in step 3. They are not shown as you type. Never paste them anywhere else.
+
+### P5. Connect your first bank
+
+An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid states that these sign-ins "will function properly on web even if you don't set up a redirect URI" ([OAuth](https://plaid.com/docs/link/oauth/)), and the hosted page that `bagang bank connect` uses is a web sign-in ([ADR-0013](docs/decisions/0013-bank-client-and-connecting-a-bank.md)), so you do not register one. Bagang has not yet been tried against an OAuth bank, so that first sign-in is also the test.
+
+```bash
+bagang bank connect
+```
+
+Open the address it prints in a browser, sign in to the bank, and answer the question about each new account, as in step 5. Then check the result with `bagang account list`. Step 6 shows the sync state, and steps 7 and 8 cover backups and repair.
+
+If a bank refuses or fails, do not run `bagang bank connect` again at once, because a connection that finished uses a slot. Run `bagang bank cancel <id>` for a waiting sign-in, and read the log (see [Sleep, restart and logs](#sleep-restart-and-logs)) before you try again.
 
 ## For agents
 
