@@ -7911,7 +7911,7 @@ fn every_second_file_order() -> Vec<Vec<TwoRowsStep>> {
 }
 
 #[test]
-#[ignore = "an accepted exclusion of the first file, after the provider corrects the copy its row is marked onto, counts the provider's copy and the second file's copy at 4.50 against the one copy each live source reports (#212)"]
+#[ignore = "counts past a live source after an exclusion: #272"]
 fn a_file_s_two_purchases_a_second_file_s_copy_of_one_a_mark_and_a_provider_step_count_each_purchase_once_in_every_order()
  {
     let orders = every_second_file_order();
