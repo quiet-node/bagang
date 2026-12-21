@@ -918,7 +918,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Ends this connection's link to the transaction it removed (ADR-0006 decision 11). When another live source still reports that transaction, and the connection reports another copy of the same purchase that fewer other live sources report, under an identifier not in `shared`, the connection's link to that copy moves to the transaction it removed, so the copies each source reports stay nested and the purchase is counted once, and the move is added to `moved` as (copy, transaction kept) for its category to carry. Returns whether a live link ended.
+    /// Ends this connection's link to the transaction it removed or corrected (ADR-0006 decisions 11 and 14), and every live link to that transaction from a removed connection (ADR-0013 decision 13). When another live source still reports that transaction, and the connection reports another copy of the same purchase that fewer other live sources report, under an identifier not in `shared`, the connection's link to that copy moves to the transaction it removed, so the copies each source reports stay nested and the purchase is counted once, and the move is added to `moved` as (copy, transaction kept) for its category to carry. Returns whether a live link ended.
     fn end_link(
         &mut self,
         connection: ConnectionId,
@@ -939,12 +939,35 @@ impl Journal<'_> {
             return Ok(false);
         };
         self.end(link)?;
+        self.end_removed_connections_links(removed)?;
         if let Some(copy) = self.fewer_reported_copy(connection, removed, shared)? {
             self.end(copy.link)?;
             self.link(connection, removed, &copy.identifier)?;
             moved.push((copy.transaction, removed));
         }
         Ok(true)
+    }
+
+    /// Ends every live link to `transaction` from a removed connection, each with its journal entry: the live connection alone decides whether a purchase it reported still exists (ADR-0013 decision 13).
+    fn end_removed_connections_links(
+        &mut self,
+        transaction: TransactionId,
+    ) -> Result<(), StorageError> {
+        let links = {
+            let mut statement = self.tx.prepare(
+                "SELECT transaction_links.id FROM transaction_links
+                 JOIN provider_connections ON provider_connections.id = transaction_links.provider_connection_id
+                 WHERE transaction_links.transaction_id = ?1 AND transaction_links.removed_at IS NULL
+                     AND provider_connections.removed_at IS NOT NULL
+                 ORDER BY transaction_links.id",
+            )?;
+            let rows = statement.query_map(params![transaction.0], |row| row.get(0).map(LinkId))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for link in links {
+            self.end(link)?;
+        }
+        Ok(())
     }
 
     /// Nests again the copies of each purchase that `import` reports, once the owner's undo of the exclusion `exclusion` made it live again (ADR-0006 decision 13). For each transaction the import links that a provider connection no longer links live, the connection's link to a copy of the same purchase that fewer other live sources report moves to it, as a removal moves it (decision 11), and the copy's category carries. A purchase the import reports that is still counted more often than the live source that reports the most of its copies, as [`Journal::counted_beyond_reported`] counts them, refuses the undo with [`StorageError::UndoWouldCountTwice`], naming its counted copies, and the caller's error rolls the whole batch back.

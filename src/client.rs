@@ -1062,15 +1062,19 @@ pub(crate) async fn overview(
     agent_operation(settings, key, "overview", &request).await
 }
 
-/// Runs `bagang sync-status`, the agent operation `accounts_and_sync_status`, as [`agent_operation`] does.
+/// Runs `bagang sync-status`, the agent operation `accounts_and_sync_status`, as [`agent_operation`] does. With `owner`, it runs the same read as an owner command, as [`status`] does, and sends no key.
 pub(crate) async fn sync_status(
     settings: &Settings,
     key: Option<&Secret>,
     cursor: Option<i64>,
+    owner: bool,
 ) -> anyhow::Result<ExitCode> {
     let request = SyncStatusRequest {
         cursor: cursor.map(AccountId),
     };
+    if owner {
+        return owner_command(settings, "accounts_and_sync_status", &request).await;
+    }
     agent_operation(settings, key, "accounts_and_sync_status", &request).await
 }
 

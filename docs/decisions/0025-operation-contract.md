@@ -15,6 +15,7 @@
 - **Amended:** 2026-12-15, the owner command that separates two purchases a duplicate mark joined, and the owner's undo of it ([ADR-0006](0006-duplicate-removal.md) decision 9, [#184](https://github.com/quiet-node/bagang/issues/184))
 - **Amended:** 2026-12-20, the owner's undo of a separation refused with `undo_kept_not_counted` while the transaction its restored mark keeps is not counted, and the separation refused with `separation_would_count_twice` while it would count a purchase more often than a source reports it ([ADR-0006](0006-duplicate-removal.md) decision 9, [#184](https://github.com/quiet-node/bagang/issues/184))
 - **Amended:** 2026-12-21, accounts and sync status lists the refused Plaid transactions still open, per connection and reason, with a warning (decision 27, [ADR-0023](0023-data-model-and-money-rules.md) decision 36, [#257](https://github.com/quiet-node/bagang/issues/257))
+- **Amended:** 2026-12-21, the owner reads accounts and sync status on the owner socket with no key ([#191](https://github.com/quiet-node/bagang/issues/191))
 
 ## Context
 
@@ -44,7 +45,7 @@ This record lists every operation once and sets the rules that hold for all of t
    | Undo | Reverses one batch made by an agent change operation. | No | No | Yes |
 
 2. **No key of any kind approves a category request.** An approval reaches the engine in two ways only: the client's own dialog, where the client supports MCP elicitation, or an owner command ([ADR-0009](0009-owner-approval-for-category-changes.md)).
-3. **Owner commands travel on the Unix socket only and need no key.** They are: status; create, list, and remove keys; connect a bank, repair a connection, and remove a connection; list, create, and close accounts; import a bank file; exclude an import; mark a duplicate; separate two purchases a duplicate mark joined ([ADR-0006](0006-duplicate-removal.md) decision 9); list, approve, and decline category requests; back up; restore; and undo of an owner batch where its record allows it. The HTTP listener does not offer them.
+3. **Owner commands travel on the Unix socket only and need no key.** They are: status; create, list, and remove keys; connect a bank, repair a connection, and remove a connection; list, create, and close accounts; read accounts and sync status, the same answer a read-only key reads, so the owner checks each bank sync with no key; import a bank file; exclude an import; mark a duplicate; separate two purchases a duplicate mark joined ([ADR-0006](0006-duplicate-removal.md) decision 9); list, approve, and decline category requests; back up; restore; and undo of an owner batch where its record allows it. The HTTP listener does not offer them.
 4. **Totals use the counted set.** Every total counts only transactions that are posted, are not marked as a duplicate, and have at least one live link to a source, as [ADR-0023](0023-data-model-and-money-rules.md) decision 5 defines a live link. The overview's pending line is the one exception: it totals and counts the pending transactions that are not marked as a duplicate and have at least one live link ([ADR-0023](0023-data-model-and-money-rules.md) decision 29). An amount is an `i64` count of cents, and positive means money left the account.
 
 ### One function per operation

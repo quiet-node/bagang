@@ -451,20 +451,28 @@ async fn status_carries_no_bank_text() {
 }
 
 #[tokio::test]
-async fn a_sorter_key_and_the_owner_are_refused() {
+async fn a_sorter_key_is_refused_and_a_read_only_key_a_full_key_and_the_owner_read_the_same_answer()
+{
     let s = setup();
-    for caller in [agent(KeyKind::Sorter), Caller::Owner] {
-        let refused =
-            accounts_and_sync_status(&s.database, caller, SyncStatusRequest::default()).await;
-        assert!(matches!(refused, Err(OpError::NotAllowed)), "{refused:?}");
-    }
-    let full = accounts_and_sync_status(
+    s.create("Credit union checking").await;
+    let refused = accounts_and_sync_status(
         &s.database,
-        agent(KeyKind::Full),
+        agent(KeyKind::Sorter),
         SyncStatusRequest::default(),
     )
     .await;
-    assert!(full.is_ok());
+    assert!(matches!(refused, Err(OpError::NotAllowed)), "{refused:?}");
+    let owner = accounts_and_sync_status(&s.database, Caller::Owner, SyncStatusRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(owner.total, 1);
+    for kind in [KeyKind::ReadOnly, KeyKind::Full] {
+        let answer =
+            accounts_and_sync_status(&s.database, agent(kind), SyncStatusRequest::default())
+                .await
+                .unwrap();
+        assert_eq!(answer, owner);
+    }
 }
 
 #[test]

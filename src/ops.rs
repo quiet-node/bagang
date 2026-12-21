@@ -66,9 +66,9 @@ pub(crate) use work_queue::{WorkQueueRequest, work_queue};
 use crate::import::csv::CsvError;
 use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
-    BackupError, BatchId, CategoryId, CategoryRequestId, ConnectionId, CountedTwice, Database, Job,
-    KeyId, KeyKind, NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup, SignInId,
-    SignInState, StorageError, TransactionId, named_connections,
+    BackupError, BatchId, CategoryId, CategoryRequestId, ConnectionId, CountedTwice, Database,
+    ImportId, Job, KeyId, KeyKind, NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup,
+    SignInId, SignInState, StorageError, TransactionId, named_connections,
 };
 use std::path::PathBuf;
 
@@ -477,6 +477,13 @@ pub(crate) enum OpError {
         transaction: TransactionId,
         of: TransactionId,
     },
+    /// The owner's exclusion of an import would leave a transaction a live source reports counted nowhere, since the transaction its duplicate mark leads to would no longer be counted (ADR-0006 decision 15).
+    #[error("excluding import {} would leave transaction {}, which a live source reports, counted nowhere: it is marked as a duplicate of transaction {}, whose purchase would no longer be counted", import.0, transaction.0, of.0)]
+    ExclusionLeavesUncounted {
+        import: ImportId,
+        transaction: TransactionId,
+        of: TransactionId,
+    },
     /// No rule in force has this identifier.
     #[error("no rule in force has the identifier {}", rule.0)]
     RuleNotFound { rule: RuleId },
@@ -613,6 +620,7 @@ impl OpError {
             Self::NotSeparable { .. } => "not_separable",
             Self::SeparationWouldCountTwice { .. } => "separation_would_count_twice",
             Self::UndoKeptNotCounted { .. } => "undo_kept_not_counted",
+            Self::ExclusionLeavesUncounted { .. } => "exclusion_leaves_uncounted",
             Self::RuleNotFound { .. } => "rule_not_found",
             Self::CategoryDiffers { .. } => "category_differs",
             Self::CategoryKindsDiffer { .. } => "category_kinds_differ",
@@ -756,7 +764,7 @@ impl OpError {
                 "name each account bagang bank add-accounts lists once, with one of the closed accounts it lists or none, and name each closed account once"
             }
             Self::ConnectionNotFound => {
-                "name a bank connection by the identifier bagang sync-status shows for it"
+                "name a bank connection by the identifier bagang sync-status --owner shows for it"
             }
             Self::ConnectionRemoved => {
                 "a removed connection is not repaired; run bagang bank connect to connect the bank again"
@@ -824,6 +832,9 @@ impl OpError {
             }
             Self::UndoKeptNotCounted { .. } => {
                 "nothing changed; undoing the separation would mark the first transaction named again as a duplicate of the second, which is not counted now, so the separation stays. While a later duplicate mark made the second transaction a duplicate, undo each later mark first with bagang undo <batch> --owner, newest first, then undo again; while its import is excluded, undo that exclusion first, then undo again. While bank link moves made after the mark took its link and no live source links it, the way back is a new mark: when the first transaction is one purchase with the transaction the separation named with --from, or with another counted transaction that holds that purchase now, mark it with bagang duplicate <first> --of <transaction>, which the owner can undo"
+            }
+            Self::ExclusionLeavesUncounted { .. } => {
+                "nothing changed, and the import stays live; undo the duplicate mark of the first transaction named with bagang undo <batch> --owner first, bagang history shows its batch, then exclude the import again"
             }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {
@@ -946,6 +957,15 @@ impl From<StorageError> for OpError {
                 of,
             } => Self::UndoKeptNotCounted {
                 batch,
+                transaction,
+                of,
+            },
+            StorageError::ExclusionLeavesUncounted {
+                import,
+                transaction,
+                of,
+            } => Self::ExclusionLeavesUncounted {
+                import,
                 transaction,
                 of,
             },

@@ -136,6 +136,20 @@ fn repairing_removing_or_adding_accounts_to_a_connection_that_does_not_exist_is_
         assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
         let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
         assert_eq!(answer["error"]["code"], "connection_not_found", "{command}");
+        let hint = answer["error"]["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("bagang sync-status --owner"),
+            "{command}: {hint}"
+        );
+        let help = folders
+            .command(&["bank", command, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success(), "{command}: {help:?}");
+        assert!(
+            stdout(&help).contains("sync-status --owner"),
+            "{command}: {help:?}"
+        );
     }
 }
 

@@ -207,6 +207,11 @@ fn every_error() -> Vec<OpError> {
             transaction: TransactionId(5),
             of: TransactionId(4),
         },
+        OpError::ExclusionLeavesUncounted {
+            import: crate::storage::ImportId(2),
+            transaction: TransactionId(5),
+            of: TransactionId(4),
+        },
         OpError::RuleNotFound { rule: RuleId(4) },
         OpError::CategoryDiffers {
             current: Some(CategoryId(2)),
@@ -302,7 +307,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::AlreadyMarked { .. }
             | OpError::NotSeparable { .. }
             | OpError::SeparationWouldCountTwice { .. }
-            | OpError::UndoKeptNotCounted { .. } => {}
+            | OpError::UndoKeptNotCounted { .. }
+            | OpError::ExclusionLeavesUncounted { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
             | OpError::CategoryKindUnchanged { .. }
@@ -370,6 +376,7 @@ fn codes_are_stable() {
             "currency_not_usd",
             "database_newer",
             "duplicate_of_itself",
+            "exclusion_leaves_uncounted",
             "file_refused",
             "file_unreadable",
             "host_refused",
@@ -516,6 +523,14 @@ fn a_storage_error_maps_to_its_code() {
             of: TransactionId(4),
         }),
         "undo_kept_not_counted"
+    );
+    assert_eq!(
+        code(StorageError::ExclusionLeavesUncounted {
+            import: crate::storage::ImportId(2),
+            transaction: TransactionId(5),
+            of: TransactionId(4),
+        }),
+        "exclusion_leaves_uncounted"
     );
     let separation = OpError::from(StorageError::SeparationWouldCountTwice {
         transaction: TransactionId(1),
@@ -925,7 +940,7 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("categories_and_rules:requests", [true, false, true, false]),
     ("find_transactions", [true, false, true, false]),
     ("overview", [true, false, true, false]),
-    ("accounts_and_sync_status", [true, false, true, false]),
+    ("accounts_and_sync_status", [true, false, true, true]),
     ("set_plaid_keys", [false, false, false, true]),
     ("import_ofx", [false, false, false, true]),
     ("connect_bank", [false, false, false, true]),
