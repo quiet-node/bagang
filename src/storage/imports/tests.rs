@@ -7711,11 +7711,13 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                                 lost
                             );
                         }
-                        Err(StorageError::ExclusionLeavesUncounted {
-                            import: named,
-                            transaction,
-                            of,
-                        }) => {
+                        Err(
+                            error @ StorageError::ExclusionLeavesUncounted {
+                                import: named,
+                                transaction,
+                                of,
+                            },
+                        ) => {
                             prop_assert_eq!(named, import.0);
                             prop_assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
                             prop_assert!(
@@ -7743,6 +7745,13 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                                 Some(transaction.0),
                                 "the refusal names the purchase the exclusion would leave counted nowhere"
                             );
+                            follow_hint(
+                                &setup.path,
+                                &model_before,
+                                OwnerStep::Exclude(named.0),
+                                &error,
+                                &format!("step {done}"),
+                            )?;
                         }
                         Err(other) => return Err(TestCaseError::fail(format!("{other:?}"))),
                     }
