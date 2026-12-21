@@ -246,6 +246,13 @@ pub(crate) enum StorageError {
         transaction: TransactionId,
         of: TransactionId,
     },
+    /// The owner's exclusion of `import` would leave `transaction`, which a live source reports, counted nowhere: it is marked as a duplicate of `of`, and the transaction its marks lead to would no longer be counted (ADR-0006 decision 15).
+    #[error("excluding the import would leave a purchase a live source reports counted nowhere")]
+    ExclusionLeavesUncounted {
+        import: ImportId,
+        transaction: TransactionId,
+        of: TransactionId,
+    },
     /// No rule in force has this identifier.
     #[error("no rule in force has this identifier")]
     RuleNotFound(RuleId),
