@@ -280,6 +280,10 @@ fn sync_page() -> crate::plaid::tests::Reply {
     crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture("sync/first_loading.json"))
 }
 
+fn complete_page() -> crate::plaid::tests::Reply {
+    crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture("sync/history_complete.json"))
+}
+
 #[tokio::test]
 async fn the_bank_poll_runs_every_4_hours_and_a_failed_poll_again_after_15_minutes() {
     use crate::plaid::tests::Reply;
@@ -301,8 +305,8 @@ async fn the_bank_poll_runs_every_4_hours_and_a_failed_poll_again_after_15_minut
         "not tried before 15 minutes"
     );
 
-    check_with_bank(&setup, vec![sync_page()], 15).await;
-    assert_eq!(testing::transactions(&path).len(), 1);
+    check_with_bank(&setup, vec![complete_page()], 15).await;
+    assert_eq!(testing::transactions(&path).len(), 2);
     let record = setup.job(Job::BankPoll).await.unwrap();
     assert!(record.last_ok);
     assert_eq!(record.next_try_at, at(15 + 4 * 60));
@@ -321,7 +325,7 @@ async fn the_bank_poll_runs_every_4_hours_and_a_failed_poll_again_after_15_minut
         setup.job(Job::BankPoll).await.unwrap().last_run_at,
         at(15 + 4 * 60)
     );
-    assert_eq!(testing::transactions(&path).len(), 3);
+    assert_eq!(testing::transactions(&path).len(), 2);
 }
 
 #[tokio::test]
@@ -339,8 +343,8 @@ async fn a_poll_made_due_by_a_connect_runs_at_the_next_check_not_4_hours_after_t
     check_with_bank(&setup, vec![sync_page()], 1).await;
     assert!(testing::transactions(&path).is_empty(), "not due yet");
     testing::make_poll_due(&path, at(2));
-    check_with_bank(&setup, vec![sync_page()], 2).await;
-    assert_eq!(testing::transactions(&path).len(), 1);
+    check_with_bank(&setup, vec![complete_page()], 2).await;
+    assert_eq!(testing::transactions(&path).len(), 2);
     assert_eq!(
         setup.job(Job::BankPoll).await.unwrap().next_try_at,
         at(2 + 4 * 60)

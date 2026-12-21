@@ -362,9 +362,9 @@ async fn a_retry_syncs_only_the_connection_that_failed() {
     let second = add_connection(setup.path(), "item-2", "sentinel-second-token");
     add_account(setup.path(), second, "account-checking-1");
     let fake = serve(vec![
-        page("first_loading.json"),
+        page("history_complete.json"),
         Reply::status(500, "{}"),
-        page("first_loading.json"),
+        page("history_complete.json"),
     ])
     .await;
     let client = fake.client();
@@ -522,8 +522,8 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
     .await;
     let client = fake.client();
     let mut outside = String::new();
-    // Each poll comes when the connection is due: 4 hours after a success, and at once after a failure.
-    for minute in [0, 4 * 60, 4 * 60 + 1] {
+    // Each poll comes when the connection is due: 2 minutes after a success while the history loads, and at once after a failure.
+    for minute in [0, 2, 3] {
         for report in poll(&setup.database, &client, at(minute)).await.unwrap() {
             outside.push_str(&format!("{report:?} {}\n", report.summary()));
         }
@@ -536,7 +536,7 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
         .unwrap()
         .unwrap()
         .remove(0);
-    let report = sync(&setup.database, &client, polled, at(4 * 60 + 2)).await;
+    let report = sync(&setup.database, &client, polled, at(4)).await;
     outside.push_str(&format!("{report:?} {}\n", report.summary()));
     outside.push_str(&format!(
         "{:?}\n",

@@ -1,7 +1,8 @@
 //! The scheduler (ADR-0015 decisions 6 to 8, ADR-0023 decision 12): about once a minute it compares each job's stored state with the real clock and runs the jobs that are due, one at a time.
 
 use crate::plaid::{Bank, PlaidClient};
-use crate::storage::{Database, JOBS, Job, JobRecord, RETRY, StorageError, due};
+use crate::storage::{Database, JOBS, Job, JobRecord, LOADING, RETRY, StorageError, due};
+use crate::sync::Report;
 use jiff::Timestamp;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -144,11 +145,15 @@ async fn optimize(database: &Database, now: Timestamp) -> bool {
     ok
 }
 
-/// Runs the bank poll, records it, and returns whether every connection synced.
+/// Runs the bank poll, records it, and returns whether every connection synced. A poll that finds a connection's history still loading is tried again after [`LOADING`] instead of a whole period.
 async fn bank_poll(database: &Database, client: &PlaidClient, now: Timestamp) -> bool {
+    let mut every = Job::BankPoll.every();
     let outcome = crate::sync::poll(database, client, now)
         .await
         .and_then(|reports| {
+            if reports.iter().any(Report::history_loading) {
+                every = LOADING;
+            }
             let failed = reports.iter().filter(|report| report.failed()).count();
             if failed == 0 {
                 Ok(())
@@ -160,7 +165,9 @@ async fn bank_poll(database: &Database, client: &PlaidClient, now: Timestamp) ->
             }
         });
     let ok = outcome.is_ok();
-    database.record_run(Job::BankPoll, now, outcome).await;
+    database
+        .record_run_every(Job::BankPoll, now, outcome, every)
+        .await;
     ok
 }
 

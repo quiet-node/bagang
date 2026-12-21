@@ -2,7 +2,9 @@
 
 use crate::plaid::{History, PlaidClient, PlaidError, Skipped};
 use crate::scheduler::sources;
-use crate::storage::{Applied, ConnectionId, Database, Job, PolledConnection, StorageError};
+use crate::storage::{
+    Applied, ConnectionId, Database, Job, LOADING, PolledConnection, StorageError,
+};
 use jiff::Timestamp;
 
 /// What one connection's sync did.
@@ -30,6 +32,17 @@ pub(crate) enum Outcome {
 }
 
 impl Report {
+    /// Whether this sync saved an update and the provider is still importing the history.
+    pub(crate) fn history_loading(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Synced {
+                history: History::Loading,
+                ..
+            }
+        )
+    }
+
     /// Whether this sync failed.
     pub(crate) fn failed(&self) -> bool {
         matches!(self.outcome, Outcome::Failed { .. })
@@ -145,7 +158,7 @@ async fn failed(database: &Database, connection: ConnectionId, reason: String) -
     Outcome::Failed { reason }
 }
 
-/// Whether `connection` is synced at `now` (ADR-0013 decision 8): never while it waits for the owner's repair, then when it never synced, when its last sync failed, when the owner repaired it after its last sync, or when its last success is as old as the poll's period, or lies in the future because the clock was set back.
+/// Whether `connection` is synced at `now` (ADR-0013 decision 8): never while it waits for the owner's repair, then when it never synced, when its last sync failed, when the owner repaired it after its last sync, or when its last success is as old as the poll's period, or as old as [`LOADING`] while its history is still loading, or lies in the future because the clock was set back.
 fn due(connection: &PolledConnection, now: Timestamp) -> bool {
     if connection.repair_needed {
         return false;
@@ -154,11 +167,16 @@ fn due(connection: &PolledConnection, now: Timestamp) -> bool {
     let Some(ok) = connection.last_ok_at else {
         return true;
     };
-    let period = Job::BankPoll.every().as_millis();
+    let wait = if connection.history_complete {
+        Job::BankPoll.every()
+    } else {
+        LOADING
+    }
+    .as_millis();
     connection.failing
         || connection.repaired_at.is_some_and(|repaired| repaired > ok)
         || ok > now
-        || i128::from(now) - i128::from(ok) >= period
+        || i128::from(now) - i128::from(ok) >= wait
 }
 
 /// Syncs every connection not removed that is due, one after another, and returns a report for each. One connection's failure never stops the others. Fails only when the connections cannot be read.

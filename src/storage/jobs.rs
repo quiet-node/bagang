@@ -23,6 +23,9 @@ pub(crate) const JOBS: [Job; 3] = [Job::Backup, Job::Optimize, Job::BankPoll];
 /// A job that failed is due again this long after it failed (ADR-0015 decision 8).
 pub(crate) const RETRY: SignedDuration = SignedDuration::from_mins(15);
 
+/// A bank connection whose history is still loading is read again this long after its last sync (ADR-0013 decision 8). Plaid imports the history in about a minute and says it may take 2 minutes or more.
+pub(crate) const LOADING: SignedDuration = SignedDuration::from_mins(2);
+
 impl Job {
     /// The name stored in the table. A released name is never changed.
     pub(crate) fn name(self) -> &'static str {
@@ -91,22 +94,45 @@ impl Reader<'_> {
 
 impl Database {
     /// Records a run of `job` at `at`: its result, and its next try, `every` later after a success and [`RETRY`] later after a failure. A failure keeps the time of the last success, and a success keeps the last failure.
+    #[cfg(test)]
     pub(crate) fn record_job(
         &self,
         job: Job,
         at: Timestamp,
         outcome: Result<(), String>,
     ) -> Reply<Result<(), StorageError>> {
+        self.record_job_every(job, at, outcome, job.every())
+    }
+
+    /// Records a run as [`Database::record_job_every`] does, but a success makes the next try `every` later.
+    fn record_job_every(
+        &self,
+        job: Job,
+        at: Timestamp,
+        outcome: Result<(), String>,
+        every: SignedDuration,
+    ) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
-            let _ = reply.send(record(conn, job, at, outcome));
+            let _ = reply.send(record(conn, job, at, outcome, every));
         }));
         receiver
     }
 
-    /// Records a run as [`Database::record_job`] does, and logs a failure to record it: the job itself has run either way.
+    /// Records a run as [`Database::record_job_every`] does, and logs a failure to record it: the job itself has run either way.
     pub(crate) async fn record_run(&self, job: Job, at: Timestamp, outcome: Result<(), String>) {
-        let reason = match self.record_job(job, at, outcome).await {
+        self.record_run_every(job, at, outcome, job.every()).await;
+    }
+
+    /// Records a run as [`Database::record_run`] does, but a success makes the next try `every` later.
+    pub(crate) async fn record_run_every(
+        &self,
+        job: Job,
+        at: Timestamp,
+        outcome: Result<(), String>,
+        every: SignedDuration,
+    ) {
+        let reason = match self.record_job_every(job, at, outcome, every).await {
             Ok(Ok(())) => return,
             Ok(Err(error)) => format!("{error:?}"),
             Err(error) => error.to_string(),
@@ -179,9 +205,10 @@ fn record(
     job: Job,
     at: Timestamp,
     outcome: Result<(), String>,
+    every: SignedDuration,
 ) -> Result<(), StorageError> {
     let (result, wait, failure) = match outcome {
-        Ok(()) => ("ok", job.every(), None),
+        Ok(()) => ("ok", every, None),
         Err(reason) => ("failed", RETRY, Some(reason)),
     };
     let next = at
