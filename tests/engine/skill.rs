@@ -16,16 +16,18 @@ fn bagang_commands() -> Vec<Vec<&'static str>> {
         .collect()
 }
 
-/// The words of a command, where a `<placeholder with spaces>` is one word.
+/// The words of a command, where a `<placeholder with spaces>` or a "quoted value" is one word.
 fn words(command: &str) -> Vec<&str> {
     let mut words = Vec::new();
     let mut start = None;
     let mut open = false;
+    let mut quoted = false;
     for (index, c) in command.char_indices() {
         match c {
             '<' => open = true,
             '>' => open = false,
-            c if c.is_whitespace() && !open => {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !open && !quoted => {
                 if let Some(from) = start.take() {
                     words.push(&command[from..index]);
                 }
