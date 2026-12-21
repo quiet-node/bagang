@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Every later job needs this one, so nothing is built or published for a refused tag.
+  # The build job needs this one, and the publish job needs the build job, so nothing is built or published for a refused tag.
   guard:
     name: tag on the default branch
     runs-on: ubuntu-latest
@@ -50,10 +50,31 @@ jobs:
             exit 1
           fi
 
+  # No release while a money-loss ticket is open (ADR-0026 decision 29). The build jobs need this one, so nothing is built or published until every such ticket is closed. The workflow runs from the tagged commit, so the script is the one the tag holds.
+  money-loss:
+    name: no open money-loss ticket
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test the money-loss check
+        run: python3 .github/scripts/test_money_loss.py
+      - name: Refuse a release while a money-loss ticket is open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 .github/scripts/money_loss.py open
+
   # Each target is built natively on its own runner, so no cross toolchain is needed for the built-in SQLite. The Linux programs are built on the oldest Ubuntu runner GitHub lists, so they link against an older C library (ADR-0022 decision 12). No cache is used: a release is built from a clean state.
   build:
     name: build (${{ matrix.target }})
-    needs: guard
+    needs: [guard, money-loss]
     strategy:
       matrix:
         include:

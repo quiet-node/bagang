@@ -1,4 +1,4 @@
-//! Accounts and sync status (ADR-0025 decision 1): each account with the state of its bank connection, and the state of the backups. It carries no bank text (ADR-0008 decision 4). Each read is a line in the log (ADR-0003 decision 7).
+//! Accounts and sync status (ADR-0025 decision 1): each account with the state of its bank connection, and the state of the backups. It carries no bank text (ADR-0008 decision 4). Each read is a line in the log (ADR-0003 decision 7); an agent's read names the agent, and the owner's read names none.
 
 use super::{BackupState, Caller, OpError, PAGE, backup_state, gone};
 use crate::storage::{AccountId, AccountStatus, Database, KeyKind, StorageError};
@@ -22,15 +22,18 @@ pub(crate) struct SyncStatus {
     pub(crate) backups: BackupState,
 }
 
-/// Lists each account, closed ones included, 50 at a time, with its connection's last successful update, error, need for repair, and initial import, and gives the last backup and the last backup failure. A read-only or full key may read it (ADR-0025 decision 1).
+/// Lists each account, closed ones included, 50 at a time, with its connection's last successful update, error, need for repair, and initial import, and gives the last backup and the last backup failure. A read-only or full key may read it (ADR-0025 decision 1), and so may the owner, on the owner socket (ADR-0025 decision 3).
 pub(crate) async fn accounts_and_sync_status(
     database: &Database,
     caller: Caller,
     request: SyncStatusRequest,
 ) -> Result<SyncStatus, OpError> {
     let agent = match caller {
-        Caller::Agent(agent) if matches!(agent.kind, KeyKind::ReadOnly | KeyKind::Full) => agent,
-        Caller::Agent(_) | Caller::Owner => return Err(OpError::NotAllowed),
+        Caller::Agent(agent) if matches!(agent.kind, KeyKind::ReadOnly | KeyKind::Full) => {
+            Some(agent)
+        }
+        Caller::Owner => None,
+        Caller::Agent(_) => return Err(OpError::NotAllowed),
     };
     let (mut accounts, total) = database
         .read(move |reader| {
@@ -46,7 +49,18 @@ pub(crate) async fn accounts_and_sync_status(
         None
     };
     let backups = backup_state(database).await?;
-    tracing::info!(agent = %agent.name, op = "accounts_and_sync_status", count = accounts.len(), "read");
+    match agent {
+        Some(agent) => {
+            tracing::info!(agent = %agent.name, op = "accounts_and_sync_status", count = accounts.len(), "read");
+        }
+        None => {
+            tracing::info!(
+                op = "accounts_and_sync_status",
+                count = accounts.len(),
+                "owner read"
+            );
+        }
+    }
     Ok(SyncStatus {
         accounts,
         cursor,
