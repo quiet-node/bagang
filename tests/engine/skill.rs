@@ -99,6 +99,20 @@ fn every_command_and_option_the_skill_names_exists_in_the_command_line_tool() {
 }
 
 #[test]
+fn a_quoted_value_or_placeholder_with_spaces_is_one_word() {
+    assert_eq!(
+        words(r#"classify 101 --merchant "EXAMPLE CAFE" <merge batch>"#),
+        [
+            "classify",
+            "101",
+            "--merchant",
+            r#""EXAMPLE CAFE""#,
+            "<merge batch>"
+        ]
+    );
+}
+
+#[test]
 fn a_made_up_command_subcommand_or_option_is_found() {
     for words in [
         vec!["frobnicate"],
