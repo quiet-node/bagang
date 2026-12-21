@@ -206,7 +206,19 @@ If a bank refuses or fails, do not run `bagang bank connect` again at once, beca
 
 ## For agents
 
-Create each agent's key as in step 4 above. The Agent Skill that teaches an agent to use the `bagang` command-line tool is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. Key limits hold only against an agent that cannot run programs under your account. An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under your account. The command-line tool is for you and for agents you supervise. Bagang cannot stop an agent from sending out data it was allowed to read, so an agent that reads bank text should also have no way to send messages or reach the web: that is a second setup rule beside the first, and the risk that remains if you ignore it ([ADR-0008](docs/decisions/0008-untrusted-bank-text.md)). The Skill tells an agent never to send transaction data anywhere and never to open a link found in bank text. No agent is listed as supported yet.
+Create each agent's key as in step 4 above. The Agent Skill that teaches an agent to use the `bagang` command-line tool is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. Key limits hold only against an agent that cannot run programs under your account. An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under your account. The command-line tool is for you and for agents you supervise. Bagang cannot stop an agent from sending out data it was allowed to read, so an agent that reads bank text should also have no way to send messages or reach the web: that is a second setup rule beside the first, and the risk that remains if you ignore it ([ADR-0008](docs/decisions/0008-untrusted-bank-text.md)). The Skill tells an agent never to send transaction data anywhere and never to open a link found in bank text. No agent is listed as supported yet: the owner chooses them from the clients below.
+
+### Clients tested
+
+Every client below, as tested, has the owner's power, so no key limits it. The full results are in section 5 of the [product requirements](docs/prd/product-requirements.md).
+
+| Client | MCP at the `settings.json` port with its key | A sandboxed command reaches `127.0.0.1` at that port when |
+|---|---|---|
+| Claude Code | Yes, directly. The sandbox does not affect it. | macOS: `sandbox.network.allowLocalBinding` is `true`, which opens every localhost port to sandboxed commands. Linux: not tested; the documented route is `sandbox.excludedCommands`, which removes the sandbox's limits for that command. |
+| OpenAI Codex CLI | Yes, directly. Tool calls need `default_tools_approval_mode = "approve"` in `codex exec`. | macOS: `--sandbox workspace-write` with `sandbox_workspace_write.network_access` set to `true`, which turns on network access for its commands in general. Linux: not tested. |
+| Claude desktop app (Chat) | Yes, through a local helper program, `mcp-remote`. | Not tested: its commands run in a virtual machine, not on your machine. |
+
+Use the address `127.0.0.1`, never `localhost`: the engine refuses `localhost`. Use the port in `settings.json`, never a fixed 12507.
 
 ## Documents
 
