@@ -273,6 +273,7 @@ fn read_list(
             Read::NotUsd => skipped.not_usd += 1,
             Read::Refused(reason) => {
                 skipped.unreadable += 1;
+                refused.push(refusal(raw, reason, list, kept.len()));
             }
         }
     }
