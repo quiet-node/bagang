@@ -763,7 +763,7 @@ impl OpError {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
             }
             Self::ConnectionNotFound => {
-                "name a bank connection by the identifier bagang sync-status shows for it"
+                "name a bank connection by the identifier bagang sync-status --owner shows for it"
             }
             Self::ConnectionRemoved => {
                 "a removed connection is not repaired; run bagang bank connect to connect the bank again"

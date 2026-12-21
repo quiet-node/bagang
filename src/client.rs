@@ -376,7 +376,7 @@ async fn connect(settings: &Settings) -> anyhow::Result<ExitCode> {
     if !started.ok {
         return Ok(started.print());
     }
-    follow(settings, &started, "bagang bank connect").await
+    follow(settings, &started, "bagang bank connect", true).await
 }
 
 /// Runs `bagang bank repair` (ADR-0013 decision 6). It asks the server to start a sign-in in Plaid's update mode for the connection, or to resume the open one, prints the address on standard error, and waits as [`connect`] does. The server holds the sign-in, so a command that is closed is resumed by running it again.
@@ -394,12 +394,18 @@ async fn repair(settings: &Settings, connection: i64) -> anyhow::Result<ExitCode
         settings,
         &started,
         &format!("bagang bank repair {connection}"),
+        false,
     )
     .await
 }
 
-/// Follows the sign-in a command started: prints its address, naming `resume` as the command that resumes it, then asks the server every 5 seconds where it stands, answering a connect's questions on the terminal. The final answer is printed on standard output.
-async fn follow(settings: &Settings, started: &Answered, resume: &str) -> anyhow::Result<ExitCode> {
+/// Follows the sign-in a command started: prints its address, naming `resume` as the command that resumes it, then asks the server every 5 seconds where it stands, answering a connect's questions on the terminal. The final answer is printed on standard output. `connects` is true for a connect, false for a repair.
+async fn follow(
+    settings: &Settings,
+    started: &Answered,
+    resume: &str,
+    connects: bool,
+) -> anyhow::Result<ExitCode> {
     let started: Started = serde_json::from_value(started.body["data"].clone())?;
     eprintln!("{}", address_notice(&started, resume));
     let request = SignInRequest { id: started.id };
@@ -432,7 +438,12 @@ async fn follow(settings: &Settings, started: &Answered, resume: &str) -> anyhow
                 return Ok(finished.print());
             }
             "finished" => return Ok(answered.print()),
-            // Cancelled or expired: the sign-in ended with no connection.
+            "expired" => {
+                eprintln!("{}", expired_notice(resume, connects));
+                println!("{}", answered.body);
+                return Ok(ExitCode::from(ENGINE_ERROR));
+            }
+            // Cancelled: the sign-in ended with no connection.
             _ => {
                 println!("{}", answered.body);
                 return Ok(ExitCode::from(ENGINE_ERROR));
@@ -478,6 +489,22 @@ fn address_notice(started: &Started, resume: &str) -> String {
         "Open this address in a browser, on any device, and sign in to your bank:\n{}\nIt is valid until {}. This command waits for the result. If it is closed, run {resume} again to resume; bagang bank cancel {} cancels the sign-in.",
         started.url, started.expires_at, started.id.0
     )
+}
+
+/// What the command says when the sign-in it follows expired: it ended with no connection, for one of the causes its kind can have, and running `resume` again starts a new one. A connect ends so when its address expires, when Plaid refuses its result, or when Plaid no longer knows the connection it made, and adds that the engine cannot remove a connection Plaid may have made. A repair ends so when its address expires, or when its connection was removed meanwhile.
+fn expired_notice(resume: &str, connects: bool) -> String {
+    let causes = if connects {
+        "its address expired, Plaid refused its result, or Plaid no longer knows the connection it made"
+    } else {
+        "its address expired, or the connection was removed while it was repaired"
+    };
+    let mut notice = format!(
+        "The sign-in ended with no connection: {causes}. To try again, run {resume} again."
+    );
+    if connects {
+        notice.push_str(" If you finished signing in to your bank, Plaid may have made a connection that the engine does not hold, so the engine cannot remove it, and Plaid may still count it as one of your connections.");
+    }
+    notice
 }
 
 /// Text from the engine shown on the terminal, with control characters removed, so a name cannot move the cursor or change the terminal.
@@ -993,15 +1020,19 @@ pub(crate) async fn overview(
     agent_operation(settings, key, "overview", &request).await
 }
 
-/// Runs `bagang sync-status`, the agent operation `accounts_and_sync_status`, as [`agent_operation`] does.
+/// Runs `bagang sync-status`, the agent operation `accounts_and_sync_status`, as [`agent_operation`] does. With `owner`, it runs the same read as an owner command, as [`status`] does, and sends no key.
 pub(crate) async fn sync_status(
     settings: &Settings,
     key: Option<&Secret>,
     cursor: Option<i64>,
+    owner: bool,
 ) -> anyhow::Result<ExitCode> {
     let request = SyncStatusRequest {
         cursor: cursor.map(AccountId),
     };
+    if owner {
+        return owner_command(settings, "accounts_and_sync_status", &request).await;
+    }
     agent_operation(settings, key, "accounts_and_sync_status", &request).await
 }
 

@@ -149,6 +149,52 @@ fn the_address_notice_names_the_address_and_how_to_resume_or_cancel() {
     );
 }
 
+#[test]
+fn the_expired_notice_says_the_sign_in_ended_and_what_to_run_again() {
+    let notice = super::expired_notice("bagang bank connect", true);
+    assert!(notice.contains("ended with no connection"), "{notice}");
+    assert!(notice.contains("run bagang bank connect again"), "{notice}");
+    let notice = super::expired_notice("bagang bank repair 3", false);
+    assert!(
+        notice.contains("run bagang bank repair 3 again"),
+        "{notice}"
+    );
+}
+
+#[test]
+fn a_connect_expired_notice_says_the_engine_cannot_remove_a_connection_plaid_may_have_made() {
+    // A connect may leave a connection at Plaid whose access token the engine never received.
+    let notice = super::expired_notice("bagang bank connect", true);
+    assert!(notice.contains("refused"), "{notice}");
+    assert!(notice.contains("cannot remove"), "{notice}");
+    assert!(notice.contains("may still count it"), "{notice}");
+    // A repair keeps its connection, so it has nothing to remove.
+    let notice = super::expired_notice("bagang bank repair 3", false);
+    assert!(!notice.contains("cannot remove"), "{notice}");
+}
+
+#[test]
+fn the_expired_notice_names_every_cause_of_its_kind_and_no_other() {
+    // A connect ends as expired when its address expires, when Plaid refuses its result, or when Plaid no longer knows the connection it made.
+    let notice = super::expired_notice("bagang bank connect", true);
+    assert!(notice.contains("its address expired"), "{notice}");
+    assert!(notice.contains("Plaid refused its result"), "{notice}");
+    assert!(
+        notice.contains("Plaid no longer knows the connection it made"),
+        "{notice}"
+    );
+    assert!(!notice.contains("too late"), "{notice}");
+    assert!(!notice.contains("never received"), "{notice}");
+    // A repair ends as expired when its address expires, or when its connection was removed meanwhile; it never exchanges a result.
+    let notice = super::expired_notice("bagang bank repair 3", false);
+    assert!(notice.contains("its address expired"), "{notice}");
+    assert!(
+        notice.contains("the connection was removed while it was repaired"),
+        "{notice}"
+    );
+    assert!(!notice.contains("refused"), "{notice}");
+}
+
 /// The notice of the `check_restore` answers below.
 const SENT_NOTICE: &str = "Each one is lost with its Plaid Trial slot.";
 
@@ -579,5 +625,96 @@ async fn a_restore_whose_only_lost_connection_was_already_removed_asks_nothing_w
         assert_eq!(code, std::process::ExitCode::SUCCESS, "{yes}: {prompts}");
         assert_eq!(prompts, "", "{yes}");
         served.stop().await;
+    }
+}
+
+/// Stores a sign-in of `kind` in the served database and ends it as expired; returns the answer of the command that started it.
+async fn expired(served: &Served, kind: crate::storage::SignInKind) -> super::Answered {
+    let crate::storage::Opened::Ready(database) = crate::storage::open(&served.database()).unwrap()
+    else {
+        panic!("the served database is never newer");
+    };
+    let new = crate::storage::NewSignIn {
+        kind,
+        link_token: crate::secret::Secret::new("sentinel-link-token".to_owned()),
+        url: crate::secret::Secret::new(
+            "https://hosted.plaid.example/link/placeholder-1".to_owned(),
+        ),
+        expires_at: "2099-01-01T00:00:00Z".parse().unwrap(),
+        now: jiff::Timestamp::now(),
+    };
+    let stored = database.start_sign_in(new).await.unwrap().unwrap().0;
+    database
+        .end_sign_in(
+            stored.id,
+            crate::storage::Ending::Expired,
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    super::Answered {
+        ok: true,
+        body: serde_json::json!({"data": {
+            "id": stored.id,
+            "url": "https://hosted.plaid.example/link/placeholder-1",
+            "expires_at": "2099-01-01T00:00:00Z",
+        }}),
+    }
+}
+
+#[tokio::test]
+async fn following_an_expired_connect_or_repair_ends_at_once_as_an_engine_error() {
+    let served = Served::start().await;
+    let connection =
+        crate::storage::testing::add_connection(&served.database(), "item-r", "sentinel-token-r");
+    for (kind, resume, connects) in [
+        (
+            crate::storage::SignInKind::Connect,
+            "bagang bank connect",
+            true,
+        ),
+        (
+            crate::storage::SignInKind::Repair(connection),
+            "bagang bank repair 1",
+            false,
+        ),
+    ] {
+        let started = expired(&served, kind).await;
+        // A sign-in still waiting would be asked about again after 5 seconds.
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            super::follow(&served.settings, &started, resume, connects),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            code,
+            std::process::ExitCode::from(super::ENGINE_ERROR),
+            "{resume}"
+        );
+    }
+    served.stop().await;
+}
+
+#[test]
+fn following_an_expired_connect_or_repair_prints_its_expired_notice() {
+    // The command writes the notice to its own standard error, so this runs the test above in a child process of this test binary and reads what it wrote.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "client::tests::following_an_expired_connect_or_repair_ends_at_once_as_an_engine_error",
+            "--exact",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stderr).unwrap();
+    for notice in [
+        super::expired_notice("bagang bank connect", true),
+        super::expired_notice("bagang bank repair 1", false),
+    ] {
+        assert_eq!(printed.matches(&notice).count(), 1, "{printed}");
     }
 }
