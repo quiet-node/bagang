@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Run money_loss.py against a table of cases, each with its own Rust files and a stub `gh`.
+"""Run money_loss.py against a table of cases, each with its own files and a stub `gh`.
 
 Usage: test_money_loss.py
 
-Each case writes Rust files into a temporary repository root, and a stub `gh` program
-that answers from a table of issues (number to state and labels). It runs the check from
-that root with the stub first on PATH, and expects its exit code (0 passes, 1 names each
-failure, 2 means the check could not run) and the text that the output must hold.
+Each case writes files into a fresh git repository, and a stub `gh` program that answers
+from a table of issues (number to state and labels). It runs the check from that root with
+the stub first on PATH, next to a stub `cargo` that fails, so a case also fails if the check
+starts cargo. It expects the exit code (0 passes, 1 names each failure, 2 means the check
+could not run) and the text that the output must hold.
 """
 
 import json
-import os
 import stat
 import subprocess
 import sys
@@ -77,7 +77,7 @@ EXEMPTION_CASES = [
     ("a use of the helper in a new src/testing file", {"src/testing/skip.rs": "use super::exempt_until_fixed as skip;"}, ISSUES, 1, ["renamed with `as`"]),
     ("a deeper testing folder is searched", {"src/storage/testing/x.rs": CALL.format(20)}, ISSUES, 1, ["#20"]),
     ("a file in tests is searched", {"tests/engine/main.rs": CALL.format(30)}, ISSUES, 1, ["tests/engine/main.rs:1", "#30"]),
-    ("a non-Rust file is left out", {"src/notes.txt": CALL.format(20)}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("a file that is not Rust is read too", {"src/notes.txt": CALL.format(20)}, ISSUES, 1, ["src/notes.txt", "not Rust"]),
     ("each cause is named", {"src/a.rs": CALL.format(20) + "\n" + CALL.format(30) + "\nexempt_until_fixed(x)"}, ISSUES, 1,
      ["#20", "#30", "no integer literal"]),
     ("one issue cited twice is reported twice", {"src/a.rs": CALL.format(20), "src/b.rs": CALL.format(20)}, ISSUES, 1,
@@ -86,7 +86,7 @@ EXEMPTION_CASES = [
     ("a call after a raw string with //", {"src/a.rs": 'let u = r#"a // "b" "#; ' + CALL.format(20)}, ISSUES, 1, ["#20"]),
     ("a call after a char quote", {"src/a.rs": "let q = '\"'; let u = \"//\"; " + CALL.format(20)}, ISSUES, 1, ["#20"]),
     ("a lifetime is not a char", {"src/a.rs": "fn a<'x>(v: &'x str) { // c\n" + CALL.format(20) + "}"}, ISSUES, 1, ["#20"]),
-    ("a call in a string is not a call", {"src/a.rs": 'let s = "exempt_until_fixed(20, 1)";'}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("the name in a string is refused", {"src/a.rs": 'let s = "exempt_until_fixed(20, 1)";'}, ISSUES, 1, ["src/a.rs:1", "literal"]),
     ("a call in a block comment is not a call", {"src/a.rs": "/* exempt_until_fixed(x) */ fn a() {}"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
     ("a nested block comment", {"src/a.rs": "/* a /* b */ exempt_until_fixed(x) */ fn a() {}"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
     ("code after a block comment", {"src/a.rs": "/* a */ " + CALL.format(20)}, ISSUES, 1, ["#20"]),
@@ -101,63 +101,50 @@ EXEMPTION_CASES = [
     ("gh fails for another reason", {"src/a.rs": CALL.format(10)}, {"broken": True}, 2, ["could not run", "502"]),
     ("gh answers with something else", {"src/a.rs": CALL.format(10)}, {"issues": ISSUES, "view_output": "[]"}, 2, ["could not run"]),
 ]
-# Each case is a small crate that the compiler builds. The check runs with no folder named, so it reads
-# every file the compiler read. The hidden file holds a call that cites issue 1, which does not exist.
-CRATE = {
-    "Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n',
-    "src/testing.rs": "pub fn exempt_until_fixed(_issue: u32, _why: &str, _applies: bool) -> bool { true }\n",
-}
+# Each case is a whole repository. The check reads every file git lists, whatever its kind or cfg, and runs
+# nothing from it. GIT_ADD names files to track with `git add -f`; NO_GIT leaves the root without git.
+GIT_ADD = "git add -f"
+NO_GIT = "no git"
+
+
+class Link(str):
+    """A symbolic link to the path it holds."""
+
+
 HIDDEN = 'pub fn hidden() -> bool { crate::testing::exempt_until_fixed(1, "why", true) }\n'
-
-
-def main_rs(body):
-    """Return a main.rs that declares the helper, then `body`, and calls more::hidden()."""
-    return "mod testing;\n" + body + "\nfn main() { let _ = more::hidden(); }\n"
-
-
-
 NOT_FOUND = ["#1", "does not exist"]
-COMPILER_CASES = [
-    ("include! of a file outside the scanned folders",
-     {"src/main.rs": main_rs('mod more { include!("../extra/more.in"); }'), "extra/more.in": HIDDEN}, 1, ["extra/more.in:1"] + NOT_FOUND),
-    ("a path attribute",
-     {"src/main.rs": main_rs('#[path = "../extra/more.rs"]\nmod more;'), "extra/more.rs": HIDDEN}, 1, ["extra/more.rs:1"] + NOT_FOUND),
-    ("a raw-identifier path attribute",
-     {"src/main.rs": main_rs('#[r#path = "../extra/more.rs"]\nmod more;'), "extra/more.rs": HIDDEN}, 1, ["extra/more.rs:1"] + NOT_FOUND),
-    ("a raw-identifier cfg_attr",
-     {"src/main.rs": main_rs('#[r#cfg_attr(all(), path = "../extra/more.rs")]\nmod more;'), "extra/more.rs": HIDDEN}, 1, ["extra/more.rs:1"] + NOT_FOUND),
-    ("a path attribute whose hash comes from a macro argument",
-     {"src/main.rs": main_rs('macro_rules! m { ($h:tt) => { $h [path = "../extra/more.rs"] mod more; } }\nm!(#);'), "extra/more.rs": HIDDEN}, 1,
-     ["extra/more.rs:1"] + NOT_FOUND),
-    ("an attribute built from a macro variable",
-     {"src/main.rs": main_rs('macro_rules! m { ($m:meta) => { #[$m] mod more; } }\nm!(path = "../extra/more.rs");'), "extra/more.rs": HIDDEN}, 1,
-     ["extra/more.rs:1"] + NOT_FOUND),
-    ("include passed to a macro as a name",
-     {"src/main.rs": main_rs('macro_rules! inc { ($n:ident) => { mod more { $n!("../extra/more.in"); } } }\ninc!(include);'), "extra/more.in": HIDDEN}, 1,
-     ["extra/more.in:1"] + NOT_FOUND),
-    ("a path dependency that re-exports include",
-     {"Cargo.toml": CRATE["Cargo.toml"] + '\n[dependencies]\ndep = { path = "dep" }\n',
-      "dep/Cargo.toml": '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2021"\n', "dep/src/lib.rs": "pub use core::include as inc;\n",
-      "src/main.rs": main_rs('mod more { dep::inc!("../calls.in"); }'), "calls.in": HIDDEN}, 1, ["calls.in:1"] + NOT_FOUND),
-    ("a file the build script writes and the crate includes",
-     {"build.rs": 'fn main() { let out = std::env::var("OUT_DIR").unwrap(); std::fs::write(out + "/gen.rs", "' + HIDDEN.replace('"', '\\"').strip() + '").unwrap(); }\n',
-      "src/main.rs": main_rs('mod more { include!(concat!(env!("OUT_DIR"), "/gen.rs")); }')}, 1, ["gen.rs:1"] + NOT_FOUND),
-    ("a module that is compiled out is still read",
-     {"src/main.rs": main_rs('mod more { pub fn hidden() -> bool { true } }\n#[cfg(any())]\nmod off;'), "src/off.rs": HIDDEN}, 1, ["src/off.rs:1"] + NOT_FOUND),
-    ("a hidden call that cites an open money-loss issue passes",
-     {"src/main.rs": main_rs('mod more { include!("../extra/more.in"); }'), "extra/more.in": HIDDEN.replace("(1,", "(10,")}, 0, ["Checked 1 exemption(s)."]),
-    ("a call in a test of the crate",
-     {"src/lib.rs": "pub mod testing;\n", "tests/t.rs": 'fn f() -> bool { demo::testing::exempt_until_fixed(20, "why", true) }\n'}, 1, ["tests/t.rs:1", "#20"]),
-    ("a call in an example",
-     {"src/lib.rs": "pub mod testing;\n", "examples/e.rs": 'fn main() { demo::testing::exempt_until_fixed(20, "why", true); }\n'}, 1, ["examples/e.rs:1", "#20"]),
-    ("a call in a bench",
-     {"src/lib.rs": "pub mod testing;\n", "benches/b.rs": '#[allow(dead_code)]\nfn f() { demo::testing::exempt_until_fixed(20, "why", true); }\n'}, 1, ["benches/b.rs:2", "#20"]),
-    ("a call in the build script",
-     {"src/lib.rs": "pub mod testing;\n", "build.rs": '#[path = "src/testing.rs"]\nmod testing;\nfn main() { testing::exempt_until_fixed(20, "why", true); }\n'}, 1,
-     ["build.rs:3", "#20"]),
-    ("a crate with no call is clean", {"src/main.rs": "fn main() {}\n"}, 0, ["Checked 0 exemption(s)."]),
-    ("a crate that does not compile cannot run", {"src/main.rs": "fn main( {\n"}, 2, ["could not run"]),
-    ("no Cargo.toml cannot run", {"src/main.rs": "fn main() {}\n", "Cargo.toml": None}, 2, ["could not run"]),
+ALLOWED_DOC = "docs/decisions/0026-test-strategy-and-engineering-standards.md"
+REPO_CASES = [
+    ("a path attribute behind an off cfg reaches a file outside the default folders",
+     {"src/main.rs": '#[cfg(any())]\n#[path = "../extra/more.rs"]\nmod more;\nfn main() {}\n', "extra/more.rs": HIDDEN}, 1, ["extra/more.rs:1"] + NOT_FOUND),
+    ("an include behind an off cfg reaches a file that is not Rust",
+     {"src/main.rs": '#[cfg(any())]\nmod m { include!("../extra/more.in"); }\nfn main() {}\n', "extra/more.in": HIDDEN}, 1, ["extra/more.in", "not Rust"]),
+    ("a call in a file nothing includes", {"extra/more.in": HIDDEN}, 1, ["extra/more.in", "not Rust"]),
+    ("a call in a Rust file nothing declares", {"extra/more.rs": HIDDEN}, 1, ["extra/more.rs:1"] + NOT_FOUND),
+    ("a call in a hidden folder", {".hidden/a.rs": HIDDEN}, 1, [".hidden/a.rs:1"] + NOT_FOUND),
+    ("the name in a document that is not on the list", {"docs/notes.md": "Use `exempt_until_fixed(issue, reason, applies)`.\n"}, 1, ["docs/notes.md", "not Rust"]),
+    ("the name in a document on the list", {ALLOWED_DOC: "Use `exempt_until_fixed(issue, reason, applies)`.\n"}, 0, ["Checked 0 exemption(s)."]),
+    ("a build script and a manifest run nothing",
+     {"Cargo.toml": '[package]\nname = "d"\n', "build.rs": "fn main() { std::process::exit(7); }\n", "src/main.rs": "fn main() {}\n"}, 0, ["Checked 0 exemption(s)."]),
+    ("a file that is not UTF-8 in src cannot be read", {"src/a.rs": b"fn a() {} \xff\xfe\n"}, 2, ["could not run", "src/a.rs"]),
+    ("a file that is not UTF-8 outside the default folders cannot be read", {"extra/x.rs": b"\xff\xfe"}, 2, ["could not run", "extra/x.rs"]),
+    ("a binary file that does not name the helper is fine", {"assets/data.bin": b"\xff\xfe\x00\x01"}, 0, ["Checked 0 exemption(s)."]),
+    ("a binary file that names the helper fails", {"assets/data.bin": b"\xff\xfe exempt_until_fixed(1, \"r\", true)"}, 1, ["assets/data.bin", "not Rust"]),
+    ("a call written inside a string literal",
+     {"build.rs": 'fn main() { let s = "pub fn h() { exempt_until_fixed(1, 1, true); }"; }\n'}, 1, ["build.rs:1", "string"]),
+    ("a call in a comment is not a call", {"src/a.rs": "// exempt_until_fixed(1, 1, true)\nfn a() {}\n"}, 0, ["Checked 0 exemption(s)."]),
+    ("a raw-identifier call is read", {"src/a.rs": 'r#exempt_until_fixed(1, "r", true);'}, 1, ["src/a.rs:1"] + NOT_FOUND),
+    ("the name in a raw string is refused", {"src/a.rs": 'const S: &str = r#"exempt_until_fixed"#;'}, 1, ["src/a.rs:1", "literal"]),
+    ("an ignored folder that git does not track is not read", {".gitignore": "/target\n", "target/debug/build/x.rs": HIDDEN}, 0, ["Checked 0 exemption(s)."]),
+    ("a tracked file in an ignored folder is read",
+     {".gitignore": "/target\n", "target/x.rs": HIDDEN, GIT_ADD: ["target/x.rs"]}, 1, ["target/x.rs:1"] + NOT_FOUND),
+    ("the .git folder is not read", {".git/info/x": "exempt_until_fixed(1, 1, true)"}, 0, ["Checked 0 exemption(s)."]),
+    ("a symbolic link is not followed", {"src/zero.rs": Link("/dev/zero"), "src/a.rs": "fn a() {}\n"}, 0, ["Checked 0 exemption(s)."]),
+    ("a tracked file that is gone cannot be read", {"src/a.rs": "fn a() {}\n", GIT_ADD: ["src/a.rs"], "src/a.rs ": None}, 2, ["could not run", "src/a.rs"]),
+    ("a root that is not a git repository cannot run", {"src/a.rs": "fn a() {}\n", NO_GIT: True}, 2, ["could not run", "git"]),
+    ("the allowed document name in another folder fails", {"other/" + ALLOWED_DOC: "`exempt_until_fixed(issue, r, a)`\n"}, 1, ["other/docs", "not Rust"]),
+    ("a call that cites an open money-loss issue anywhere passes", {"extra/more.rs": HIDDEN.replace("(1,", "(10,")}, 0, ["Checked 1 exemption(s)."]),
+    ("an empty repository is clean", {}, 0, ["Checked 0 exemption(s)."]),
 ]
 OPEN_CASES = [
     ("no money-loss issue is open", ISSUES | {"10": {"state": "CLOSED", "labels": ["money-loss"]},
@@ -170,32 +157,53 @@ OPEN_CASES = [
 
 
 def env(bin_dir):
-    """Return the environment of a run: the stub `gh` first on PATH, and the user's own Rust installation."""
-    keep = {name: os.environ[name] for name in ("HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN") if name in os.environ}
-    return {**keep, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"}
+    """Return the environment of a run: the stubs first on PATH, no git configuration of the user's own."""
+    return {"PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "HOME": str(bin_dir),
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+
+def git(root, *args):
+    """Run git in the case's root, with no user or system configuration."""
+    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env=env(root))
 
 
 def run_case(args, files, data):
-    """Run the check in a fresh root with the stub `gh` first on PATH; return (exit code, output)."""
-    with tempfile.TemporaryDirectory() as tmp:
+    """Run the check in a fresh git repository with the stubs first on PATH; return (exit code, output)."""
+    files = dict(files)
+    track = files.pop(GIT_ADD, [])
+    no_git = files.pop(NO_GIT, False)
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as tools:
         root = Path(tmp)
-        for folder in ("src", "tests"):
-            if args[-1:] != ["exemptions"]:
-                (root / folder).mkdir()
+        if not no_git:
+            git(root, "init", "-q")
         for name, text in files.items():
-            path = root / name
+            path = root / name.strip()
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-        bin_dir = root / "bin"
-        bin_dir.mkdir()
+            if text is None:
+                path.unlink()
+            elif isinstance(text, Link):
+                path.symlink_to(text)
+            elif isinstance(text, bytes):
+                path.write_bytes(text)
+            else:
+                path.write_text(text, encoding="utf-8")
+            if name.strip() in track and text is not None:
+                git(root, "add", "-f", name)
+        bin_dir = Path(tools)
         stub = bin_dir / "gh"
         stub.write_text(STUB)
         stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+        cargo = bin_dir / "cargo"
+        cargo.write_text("#!/bin/sh\necho 'cargo was started' >&2\nexit 99\n")
+        cargo.chmod(cargo.stat().st_mode | stat.S_IEXEC)
         Path(str(stub) + ".json").write_text(json.dumps(data if "broken" in data or "issues" in data else {"issues": data}))
-        result = subprocess.run(
-            [sys.executable, str(CHECK), *args], cwd=root, capture_output=True, text=True,
-            env=env(bin_dir),
-        )
+        try:
+            result = subprocess.run(
+                [sys.executable, str(CHECK), *args], cwd=root, capture_output=True, text=True,
+                env=env(bin_dir), timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            return None, "the check did not finish in 60 seconds"
         return result.returncode, result.stdout + result.stderr
 
 
@@ -213,16 +221,15 @@ def main():
             print(output)
 
     for name, files, data, expected, texts in EXEMPTION_CASES:
-        code, output = run_case(["exemptions", "src", "tests"], files, data)
+        code, output = run_case(["exemptions"], files, data)
         report(f"exemptions: {name}", expected, code, output, texts)
-    for name, files, expected, texts in COMPILER_CASES:
-        files = {**CRATE, **files}
-        code, output = run_case(["exemptions"], {n: t for n, t in files.items() if t is not None}, ISSUES)
-        report(f"compiler: {name}", expected, code, output, texts)
+    for name, files, expected, texts in REPO_CASES:
+        code, output = run_case(["exemptions"], files, ISSUES)
+        report(f"repository: {name}", expected, code, output, texts)
     for name, data, expected, texts in OPEN_CASES:
         code, output = run_case(["open"], {}, data)
         report(f"open: {name}", expected, code, output, texts)
-    for name, args in [("no arguments", []), ("unknown command", ["frobnicate"]), ("open with an extra argument", ["open", "src"]), ("a folder that is absent", ["exemptions", "nope"])]:
+    for name, args in [("no arguments", []), ("unknown command", ["frobnicate"]), ("open with an extra argument", ["open", "src"]), ("exemptions with a folder", ["exemptions", "src"])]:
         code, output = run_case(args, {}, {"issues": ISSUES})
         report(f"usage: {name}", 2, code, output, ["could not run"])
     print(f"{total - failures} of {total} cases passed.")
