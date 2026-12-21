@@ -684,6 +684,13 @@ async fn repair_opens_an_update_mode_sign_in_from_the_stored_token_and_makes_no_
     let started = setup.repair(&bank, connection).await.unwrap();
     assert_eq!(started.state, SignInState::Waiting);
     assert_eq!(started.url.expose(), URL);
+    // The address stops working 4 hours after creation, before the link token's expiration.
+    assert_eq!(
+        started.expires_at,
+        now()
+            .checked_add(jiff::SignedDuration::from_hours(4))
+            .unwrap()
+    );
     let shown = serde_json::to_value(&started).unwrap();
     assert!(!shown.to_string().contains("sentinel"), "{shown}");
     let again = setup.repair(&bank, connection).await.unwrap();
@@ -694,7 +701,10 @@ async fn repair_opens_an_update_mode_sign_in_from_the_stored_token_and_makes_no_
     assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
     assert!(requests[0].body.get("products").is_none());
     assert!(requests[0].body.get("transactions").is_none());
-    assert!(requests[0].body["hosted_link"].is_object());
+    assert_eq!(
+        requests[0].body["hosted_link"]["url_lifetime_seconds"],
+        4 * 60 * 60
+    );
     let session = setup
         .database
         .read(move |reader| reader.sign_in(started.id))
@@ -703,6 +713,7 @@ async fn repair_opens_an_update_mode_sign_in_from_the_stored_token_and_makes_no_
         .unwrap()
         .unwrap();
     assert_eq!(session.kind, SignInKind::Repair(connection));
+    assert_eq!(session.expires_at, started.expires_at);
     assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
     assert_eq!(
         batches(&setup.path).len(),
