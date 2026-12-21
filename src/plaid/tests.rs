@@ -433,3 +433,79 @@ fn a_code_is_kept_only_when_it_looks_like_a_plaid_code() {
         assert!(PlaidCode::parse(code).is_none(), "{code}");
     }
 }
+
+/// Every file under `tests/fixtures/plaid/`, found at any depth.
+fn fixture_files() -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![std::path::PathBuf::from(format!(
+        "{}/tests/fixtures/plaid",
+        env!("CARGO_MANIFEST_DIR")
+    ))];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn no_response_file_holds_anything_token_shaped() {
+    let files = fixture_files();
+    assert!(files.len() > 20, "found only {} files", files.len());
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            super::sandbox::token_shaped(&text),
+            None,
+            "{}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn a_token_a_hosted_link_address_or_a_random_identifier_is_token_shaped() {
+    for (text, why) in [
+        (
+            r#"{"access_token": "access-sandbox-de3ce8ef-33f8-452c-a685-8671031fc0f6"}"#,
+            "token prefix",
+        ),
+        ("public-production-0a1b", "token prefix"),
+        ("link-sandbox-0a1b", "token prefix"),
+        (
+            "https://hosted.plaid.com/link/lp0a1b2c",
+            "hosted-link address",
+        ),
+        ("de3ce8ef-33f8-452c-a685-8671031fc0f6", "uuid"),
+        (
+            r#"{"account_id": "BxBXxLj1m4HMXBm9WZZmCWVbPjX16EHwv99vp"}"#,
+            "random identifier",
+        ),
+        (r#"{"request_id": "m8MDnv9okwxFNBV"}"#, "random identifier"),
+    ] {
+        assert_eq!(super::sandbox::token_shaped(text), Some(why), "{text}");
+    }
+}
+
+#[test]
+fn a_placeholder_a_date_or_bank_words_are_not_token_shaped() {
+    for text in [
+        r#"{"account_id": "account-placeholder-3"}"#,
+        r#"{"link_token": "link-token-placeholder-12"}"#,
+        "https://hosted.plaid.example/link/placeholder-1",
+        "2026-12-08T10:30:00Z",
+        "Plaid Checking 0000",
+        "INTERNAL_SERVER_ERROR",
+        "McDonald's #4412",
+        "account-checking-1",
+        "https://plaid.com/docs/errors/",
+    ] {
+        assert_eq!(super::sandbox::token_shaped(text), None, "{text}");
+    }
+}

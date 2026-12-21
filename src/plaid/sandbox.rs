@@ -867,6 +867,43 @@ pub(crate) fn count_code(count: usize) -> String {
     format!("N_{}", count.min(9999))
 }
 
+/// The shortest run of letters and digits that reads as one of Plaid's random identifiers when it mixes capitals, small letters, and digits. Plaid's request identifiers are 15 characters long, and its other identifiers longer.
+const RANDOM_RUN: usize = 12;
+
+/// Why `text` holds something shaped like a Plaid token or identifier, or `None`. A response file is committed only when this finds nothing in it, so a token, a hosted-link address, a UUID, or a random identifier left by a recording never reaches the repository.
+pub(crate) fn token_shaped(text: &str) -> Option<&'static str> {
+    if TOKEN_SHAPES.iter().any(|shape| text.contains(shape)) {
+        return Some("token prefix");
+    }
+    if text.contains("hosted.plaid.com") {
+        return Some("hosted-link address");
+    }
+    let runs = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    if runs.clone().any(uuid_shaped) {
+        return Some("uuid");
+    }
+    let random = |run: &str| {
+        run.len() >= RANDOM_RUN
+            && run.bytes().any(|b| b.is_ascii_uppercase())
+            && run.bytes().any(|b| b.is_ascii_lowercase())
+            && run.bytes().any(|b| b.is_ascii_digit())
+    };
+    if runs.flat_map(|run| run.split('-')).any(random) {
+        return Some("random identifier");
+    }
+    None
+}
+
+/// Whether `run` ends in a UUID: five groups of hexadecimal digits, 8, 4, 4, 4, and 12 long.
+fn uuid_shaped(run: &str) -> bool {
+    let groups: Vec<&str> = run.split('-').collect();
+    groups.windows(5).any(|five| {
+        five.iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(group, len)| group.len() == len && group.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
 /// The line that shows the owner a hosted page's address: `OPEN <address>`. It is printed on the standard error only, as the connect and repair commands print an address, and the Sandbox workflow never prints it.
 pub(crate) fn open_line(url: &Secret) -> String {
     format!("OPEN {}", url.expose())
