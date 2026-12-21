@@ -13,7 +13,7 @@ use super::{
 use crate::plaid::Environment;
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -156,7 +156,7 @@ impl Database {
 
     /// Checks the backup at `backup` and, when Plaid keys of the environment `keys` are stored, refuses one holding a provider connection made in another environment. Returns a read-only connection to the backup.
     fn check(&self, backup: &Path, keys: Option<Environment>) -> Result<Connection, RestoreError> {
-        let checked = check_backup(backup, upgrade::newest(self.steps))?;
+        let checked = check_backup(backup, self.steps)?;
         if let Some(keys) = keys
             && let Some(&other) = environments(&checked)?.iter().find(|held| **held != keys)
         {
@@ -259,8 +259,8 @@ impl Database {
     }
 }
 
-/// Refuses a file that is not a backup this engine made: one named by a relative path, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than schema version `known`, and one that fails its check. Returns the read-only connection it checked the backup on.
-fn check_backup(file: &Path, known: u32) -> Result<Connection, RestoreError> {
+/// Refuses a file that is not a backup this engine made: one named by a relative path, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, and one that fails its check. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked the backup on.
+fn check_backup(file: &Path, steps: &[upgrade::Step]) -> Result<Connection, RestoreError> {
     let refuse = |reason| RestoreError::NotABackup {
         file: file.to_path_buf(),
         reason,
@@ -273,6 +273,8 @@ fn check_backup(file: &Path, known: u32) -> Result<Connection, RestoreError> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| refuse("it cannot be read"))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| refuse("it cannot be read"))?;
     let mode: String = conn
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .map_err(|_| refuse("it is not a database"))?;
@@ -283,13 +285,60 @@ fn check_backup(file: &Path, known: u32) -> Result<Connection, RestoreError> {
     if found == 0 {
         return Err(refuse("it holds no schema of this engine"));
     }
+    let known = upgrade::newest(steps);
     if found > known {
         return Err(RestoreError::Newer { found, known });
+    }
+    let held = schema(&conn).map_err(|_| refuse("it is not a database"))?;
+    let made = engine_schema(steps, found)?;
+    if !made.is_subset(&held) || !held.difference(&made).all(made_by_sqlite) {
+        return Err(refuse("its schema is not this engine's"));
     }
     if !passes_quick_check(&conn).map_err(|_| refuse("it failed its check"))? {
         return Err(refuse("it failed its check"));
     }
     Ok(conn)
+}
+
+/// One object of a schema as `sqlite_schema` records it: its type, name, table, and SQL text, which SQLite leaves empty for the index of a key or unique constraint.
+type SchemaObject = (String, String, String, Option<String>);
+
+/// The tables SQLite itself adds to a database when the engine runs `PRAGMA optimize`, with the SQL text SQLite gives them. A backup may hold them though a fresh database lacks them.
+const SQLITE_STATISTICS: [(&str, &str); 2] = [
+    ("sqlite_stat1", "CREATE TABLE sqlite_stat1(tbl,idx,stat)"),
+    (
+        "sqlite_stat4",
+        "CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)",
+    ),
+];
+
+/// Every object of the schema of the database on `conn`.
+fn schema(conn: &Connection) -> Result<BTreeSet<SchemaObject>, rusqlite::Error> {
+    let mut statement = conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")?;
+    statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect()
+}
+
+/// The schema of a fresh database that the upgrade steps `steps` bring to schema version `version`.
+fn engine_schema(
+    steps: &[upgrade::Step],
+    version: u32,
+) -> Result<BTreeSet<SchemaObject>, StorageError> {
+    let mut conn = Connection::open_in_memory()?;
+    let reached = steps.partition_point(|step| step.version <= version);
+    upgrade::run(&mut conn, &steps[..reached])?;
+    Ok(schema(&conn)?)
+}
+
+/// Whether `object` is one of the statistics tables SQLite adds, exactly as SQLite makes it.
+fn made_by_sqlite(object: &SchemaObject) -> bool {
+    let (kind, name, table, sql) = object;
+    SQLITE_STATISTICS.iter().any(|&(statistics, text)| {
+        kind == "table" && name == statistics && table == statistics && sql.as_deref() == Some(text)
+    })
 }
 
 /// The Plaid environment of each provider connection the database on `conn` holds, removed ones included, each named once. A database older than provider connections holds none.
