@@ -489,11 +489,13 @@ impl Setup {
         match step {
             Step::Exclude(index) => {
                 let import = imports[index];
-                self.write(Actor::Owner, Operation::ExcludeImport, move |journal| {
+                match self.write(Actor::Owner, Operation::ExcludeImport, move |journal| {
                     journal.exclude_import(import)
-                })
-                .unwrap()
-                .0
+                }) {
+                    Ok((batch, _)) => batch,
+                    Err(StorageError::ExclusionLeavesUncounted { .. }) => None,
+                    Err(error) => panic!("{error:?}"),
+                }
             }
             Step::Close(index) => {
                 let account = self.accounts[index];
@@ -652,9 +654,8 @@ fn the_undo_of_a_mark_whose_kept_transaction_was_marked_since_is_refused_naming_
 #[test]
 fn the_undo_of_a_mark_whose_kept_transaction_was_marked_of_one_no_longer_counted_is_refused_too() {
     let setup = setup(2);
-    setup.import_on(setup.accounts[0], 1234, "2026-12-01");
-    setup.import_on(setup.accounts[0], 1234, "2026-12-02");
-    let other = setup.import_on(setup.accounts[1], 1234, "2026-12-03");
+    // One file reports all three, so its exclusion leaves no purchase a live source reports counted nowhere (ADR-0006 decision 15).
+    let other = setup.import_rows(setup.accounts[1], &[1234, 1235, 1236], "2026-12-03");
     let held = transactions(&setup.path);
     let (a, b, c) = (held[0].id, held[1].id, held[2].id);
     let first = setup.mark(a, b).unwrap().unwrap();
@@ -662,7 +663,7 @@ fn the_undo_of_a_mark_whose_kept_transaction_was_marked_of_one_no_longer_counted
     let excluded = setup.exclude(other);
     let before = state(&setup.path, &setup.accounts);
 
-    // Allowed, the undo would count A once now, and A beside C once the owner undid the exclusion.
+    // The undo would count A beside C once the owner undid the exclusion.
     let error = setup.undo(first).unwrap_err();
 
     assert!(
@@ -1495,8 +1496,8 @@ fn a_separation_follows_only_the_link_moves_made_after_the_newest_mark_not_those
     let setup = setup(0);
     let (connection, account) = setup.bank();
     setup.provider_update(connection, vec![purchase("p-1", 400)], vec![], &[]);
-    let first = setup.import(account, 400);
-    setup.import(account, 450);
+    // One file reports both T1 and T2, so its exclusion leaves no purchase a live source reports counted nowhere (ADR-0006 decision 15).
+    let first = setup.import_rows(account, &[400, 450], "2026-12-01");
     setup.import(account, 500);
     assert_eq!(counted_ids(&setup), [1, 2, 3], "the file's 4.00 joins T1");
     let earlier = setup
@@ -1521,7 +1522,7 @@ fn a_separation_follows_only_the_link_moves_made_after_the_newest_mark_not_those
     // No link moved after the newest mark, so the mark leads to T1 itself, not to T3.
     assert_separated(&setup, TransactionId(2), TransactionId(1), TransactionId(1));
 
-    assert_eq!(counted_ids(&setup), [2, 3]);
+    assert_eq!(counted_ids(&setup), [3], "T2's only file is excluded");
 }
 
 #[test]

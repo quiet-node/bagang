@@ -2996,7 +2996,7 @@ fn interleavings(provider: &[Turn], owner: &[Turn]) -> Vec<Vec<Turn>> {
 /// A transaction as (identifier, amount, counted, category and what set it).
 type Ended = (i64, i64, bool, Held);
 
-/// Each transaction after `turns`, in the order stored, from one purchase at 400 that the provider reports as `p-1` and a CSV file also reports, given a category directly or, when `by_rule`, by a rule as it arrives. Returns that category and what set it, then the transactions, or `None` when the owner's step is refused in this order: a mark whose kept copy is not counted, or an undo of the exclusion that would count a purchase twice.
+/// Each transaction after `turns`, in the order stored, from one purchase at 400 that the provider reports as `p-1` and a CSV file also reports, given a category directly or, when `by_rule`, by a rule as it arrives. Returns that category and what set it, then the transactions, or `None` when the owner's step is refused in this order: a mark whose kept copy is not counted, an exclusion that would leave a purchase a live source reports counted nowhere, or an undo of the exclusion that would count a purchase twice.
 fn after_turns(by_rule: bool, turns: &[Turn]) -> Option<(Held, Vec<Ended>)> {
     let setup = setup();
     let bank = setup.bank();
@@ -3027,10 +3027,14 @@ fn after_turns(by_rule: bool, turns: &[Turn]) -> Option<(Held, Vec<Ended>)> {
                 setup.resend(&bank, provider("p-1", amount, "2026-12-01", "BUS", false));
                 false
             }
-            Turn::Exclude => {
-                exclusion = setup.exclude(import).unwrap().0;
-                false
-            }
+            Turn::Exclude => match setup.exclude(import) {
+                Ok((batch, _)) => {
+                    exclusion = batch;
+                    false
+                }
+                Err(StorageError::ExclusionLeavesUncounted { .. }) => true,
+                Err(error) => panic!("{error:?}"),
+            },
             Turn::Include => match setup.undo_exclusion(exclusion.unwrap()) {
                 Ok(_) => false,
                 Err(StorageError::UndoWouldCountTwice { .. }) => true,
@@ -3201,7 +3205,7 @@ fn every_order_of_the_owner_s_and_the_provider_s_steps_ends_a_corrected_shared_p
         }
     }
     assert_eq!(
-        compared, 98,
+        compared, 96,
         "orders compared with the first order of the same steps that no step refuses"
     );
 }
@@ -6094,18 +6098,163 @@ fn undoing_the_exclusion_of_a_file_whose_row_is_marked_as_a_duplicate_counts_the
     );
 }
 
+// The owner's exclusion of an import that would leave a purchase a live source reports counted nowhere through a duplicate mark (ADR-0006 decision 15, issue #250).
+
+impl Setup {
+    /// The owner's exclusion of `import`, which must be refused with `exclusion_leaves_uncounted` naming `transaction` and `of`, and must change nothing: no transaction, mark, link, journal entry, or batch, and the import stays live.
+    fn exclusion_refused(&self, import: ImportId, transaction: i64, of: i64) {
+        let before = self.snapshot();
+        let counted = self.counted();
+        let refused = self.exclude(import);
+        assert!(
+            matches!(
+                refused,
+                Err(StorageError::ExclusionLeavesUncounted { import: named, transaction: marked, of: kept })
+                    if named == import && marked == TransactionId(transaction) && kept == TransactionId(of)
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(self.snapshot(), before, "a refusal changes nothing");
+        assert_eq!(self.counted(), counted);
+        assert!(
+            file_imports(path(self))
+                .iter()
+                .any(|stored| stored.id == import && !stored.excluded),
+            "the import stays live"
+        );
+    }
+}
+
 #[test]
-fn undoing_the_exclusion_of_a_file_whose_row_a_mark_keeps_counts_the_purchase_once() {
+fn excluding_the_only_source_of_the_transaction_a_live_file_row_is_marked_onto_is_refused_and_changes_nothing()
+ {
+    let setup = setup();
+    let first = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "K")],
+        )
+        .unwrap();
+    setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-02", "A")],
+        )
+        .unwrap();
+    mark(&setup, 2, 1);
+    assert_eq!(setup.counted(), (1, 400));
+    setup.exclusion_refused(first.import, 2, 1);
+    assert_eq!(setup.counted(), (1, 400), "the purchase stays counted once");
+}
+
+#[test]
+fn excluding_a_file_whose_row_a_mark_of_the_provider_s_copy_keeps_is_refused_and_changes_nothing() {
     let setup = setup();
     let bank = setup.bank();
-    let exclusion = a_marked_pair_then_the_file_excluded(&setup, &bank, TransactionId(2));
-    assert_eq!(setup.counted(), (0, 0));
-    setup.undo_exclusion(exclusion).unwrap();
+    let imported = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-02", "BUS", false)],
+    );
+    mark(&setup, 2, 1);
+    assert_eq!(setup.counted(), (1, 400));
+    setup.exclusion_refused(imported.import, 2, 1);
+}
+
+#[test]
+fn excluding_the_source_a_chain_of_marks_ends_at_is_refused_while_any_row_of_the_chain_is_live() {
+    let setup = setup();
+    let imports: Vec<ImportId> = [400, 450, 500]
+        .into_iter()
+        .map(|amount| {
+            setup
+                .import(
+                    setup.account,
+                    Format::Csv,
+                    vec![row(None, amount, "2026-12-01", "SHOP")],
+                )
+                .unwrap()
+                .import
+        })
+        .collect();
+    mark(&setup, 3, 2);
+    mark(&setup, 2, 1);
+    assert_eq!(setup.counted(), (1, 400));
+    setup.exclusion_refused(imports[0], 2, 1);
+    let (Some(_), true) = setup.exclude(imports[1]).unwrap() else {
+        panic!("the import was not excluded");
+    };
     assert_eq!(
         setup.counted(),
         (1, 400),
-        "the kept row is counted again, and the marked copy stays out"
+        "T3 reaches T1 through T2, which stays a duplicate"
     );
+    setup.exclusion_refused(imports[0], 3, 2);
+    assert_eq!(setup.counted(), (1, 400));
+}
+
+#[test]
+fn excluding_a_file_that_holds_both_a_marked_row_and_the_row_it_keeps_is_accepted_and_its_undo_counts_the_purchase_once()
+ {
+    let setup = setup();
+    let imported = setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![
+                row(None, 400, "2026-12-01", "K"),
+                row(None, 450, "2026-12-02", "A"),
+            ],
+        )
+        .unwrap();
+    mark(&setup, 2, 1);
+    let (Some(exclusion), true) = setup.exclude(imported.import).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    assert_eq!(setup.counted(), (0, 0), "no live source reports either row");
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(setup.counted(), (1, 400), "the mark still holds");
+}
+
+#[test]
+fn excluding_one_of_two_sources_of_the_transaction_a_live_row_is_marked_onto_is_accepted_and_its_undo_counts_the_purchase_once()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let first = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 400, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup
+        .import(
+            setup.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-02", "A")],
+        )
+        .unwrap();
+    mark(&setup, 2, 1);
+    assert_eq!(setup.counted(), (1, 400));
+    let (Some(exclusion), true) = setup.exclude(first.import).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    assert_eq!(setup.counted(), (1, 400), "the provider still reports T1");
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(setup.counted(), (1, 400));
 }
 
 #[test]
@@ -6299,6 +6448,41 @@ fn counted_by_id(path: &Path) -> std::collections::BTreeMap<i64, ((i64, u8), boo
             (stored.id.0, ((stored.amount - 100, day), stored.counted))
         })
         .collect()
+}
+
+/// The smallest marked transaction with a live link whose `marks`, each mark's batch with the transaction it marked and the one it kept, lead to a transaction `counted_before` holds counted and the database on `conn` counts no longer: a purchase a live source reports that the count leaves out.
+fn counted_nowhere(
+    conn: &rusqlite::Connection,
+    marks: &[(crate::storage::BatchId, i64, i64)],
+    counted_before: &std::collections::BTreeMap<i64, ((i64, u8), bool)>,
+) -> Option<i64> {
+    let kept: std::collections::BTreeMap<i64, i64> = marks
+        .iter()
+        .map(|&(_, marked, kept)| (marked, kept))
+        .collect();
+    let counted = |transaction: i64| -> bool {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
+            [transaction],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let live = |transaction: i64| -> bool {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM live_transaction_links WHERE transaction_id = ?1)",
+            [transaction],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    kept.keys().copied().find(|&marked| {
+        let mut last = marked;
+        while let Some(&next) = kept.get(&last) {
+            last = next;
+        }
+        live(marked) && counted_before.get(&last).is_some_and(|before| before.1) && !counted(last)
+    })
 }
 
 /// The agent's undo of `target`, and the batch it wrote.
@@ -6999,10 +7183,57 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 if !imports.is_empty() {
                     let place = chosen % imports.len();
                     let import = &mut imports[place];
-                    if let (Some(batch), true) = setup.exclude(import.0).unwrap() {
-                        exclusions.push((batch, place));
+                    let before = setup.snapshot();
+                    match setup.exclude(import.0) {
+                        Ok(excluded) => {
+                            if let (Some(batch), true) = excluded {
+                                exclusions.push((batch, place));
+                            }
+                            import.2 = false;
+                            // An exclusion is never repaired by a later undo: it leaves no purchase a live source reports counted nowhere (ADR-0006 decision 15).
+                            let conn = rusqlite::Connection::open(&setup.path).unwrap();
+                            let lost = counted_nowhere(&conn, &marks, &counted_before);
+                            prop_assert!(
+                                lost.is_none(),
+                                "an exclusion left a purchase a live source reports counted nowhere: {:?}",
+                                lost
+                            );
+                        }
+                        Err(StorageError::ExclusionLeavesUncounted {
+                            import: named,
+                            transaction,
+                            of,
+                        }) => {
+                            prop_assert_eq!(named, import.0);
+                            prop_assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
+                            prop_assert!(
+                                marks
+                                    .iter()
+                                    .any(|&(_, marked, kept)| marked == transaction.0
+                                        && kept == of.0),
+                                "the refusal names a standing mark"
+                            );
+                            // The refusal is due: on a copy, the exclusion leaves the transaction named counted nowhere.
+                            let dir = tempfile::tempdir().unwrap();
+                            let copy = dir.path().join(DATABASE_FILE);
+                            rusqlite::Connection::open(&setup.path)
+                                .unwrap()
+                                .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+                                .unwrap();
+                            let conn = rusqlite::Connection::open(&copy).unwrap();
+                            conn.execute(
+                                "UPDATE file_imports SET excluded = 1 WHERE id = ?1",
+                                [named.0],
+                            )
+                            .unwrap();
+                            prop_assert_eq!(
+                                counted_nowhere(&conn, &marks, &counted_before),
+                                Some(transaction.0),
+                                "the refusal names the purchase the exclusion would leave counted nowhere"
+                            );
+                        }
+                        Err(other) => return Err(TestCaseError::fail(format!("{other:?}"))),
                     }
-                    import.2 = false;
                 }
             }
             Step::Include(chosen) => {
@@ -7494,6 +7725,20 @@ fn every_order_lets_the_owner_count_a_marked_row_again_after_a_correction_while_
         Step::Modify(0, (1, 1), None),
         Step::Include(0),
         Step::UndoMark(0),
+    ])
+    .unwrap();
+}
+
+/// A file's row marked as a duplicate of another file's row, then the exclusion of the file that reports the row kept. The marked row's file is live, so the exclusion would leave its purchase counted nowhere, and it is refused; no later undo is counted on to repair it (ADR-0006 decision 15).
+#[test]
+fn every_order_refuses_the_exclusion_of_the_file_a_live_marked_row_s_mark_ends_at() {
+    every_order(vec![
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 2)]),
+        Step::Mark(0, 0),
+        Step::Exclude(0),
+        Step::UndoMark(0),
+        Step::Exclude(0),
     ])
     .unwrap();
 }
