@@ -23,7 +23,7 @@ pub(crate) struct Account {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ConnectionState {
     Healthy,
-    /// The owner must sign in again: Plaid's `ITEM_LOGIN_REQUIRED` (ADR-0013 decision 6).
+    /// The owner must sign in again: Plaid's `ITEM_LOGIN_REQUIRED` or `ACCESS_NOT_GRANTED` (ADR-0013 decision 6).
     NeedsRepair,
     /// Another error. `code` is Plaid's error code, when it gave one.
     Failing {
@@ -94,7 +94,9 @@ impl PlaidClient {
         let response: ItemResponse = self.call("/item/get", &request).await?;
         Ok(match response.item.error.map(WireError::code) {
             None => ConnectionState::Healthy,
-            Some(Some(code)) if code.as_str() == "ITEM_LOGIN_REQUIRED" => {
+            Some(Some(code))
+                if matches!(code.as_str(), "ITEM_LOGIN_REQUIRED" | "ACCESS_NOT_GRANTED") =>
+            {
                 ConnectionState::NeedsRepair
             }
             Some(code) => ConnectionState::Failing { code },

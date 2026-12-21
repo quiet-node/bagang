@@ -129,7 +129,7 @@ pub(crate) enum RepairEnd {
 pub(crate) enum Ending {
     /// The owner cancelled a waiting session.
     Cancelled,
-    /// A waiting session's address expired, or the connection an answering one holds is gone at Plaid.
+    /// A waiting session's address expired, Plaid refused a waiting connect's public token, a waiting repair's connection was removed, or the connection an answering connect holds is gone at Plaid.
     Expired,
 }
 

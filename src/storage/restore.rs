@@ -1,6 +1,6 @@
 //! Restore (ADR-0017 decision 15, ADR-0007 decision 10): replace the database with a checked backup made by the engine, safely.
 //!
-//! The steps, in order: check the backup; stop every connection thread after the jobs already queued, so no change reported as saved is lost; copy the backup to a temporary file in the data folder, upgrade it, and carry forward what a restore must never undo (removed keys, used key names, batch identifiers); back up the current database; remove the old write-ahead files; rename the temporary file over the database and sync the folder; open the write connection before the readers. Jobs submitted meanwhile wait in the queues and run on the restored database.
+//! The steps, in order: copy the backup to a temporary file in the data folder and check the copy, so the file put in place is the file checked; stop every connection thread after the jobs already queued, so no change reported as saved is lost; upgrade the copy, and carry forward what a restore must never undo (removed keys, used key names, batch identifiers); back up the current database; remove the old write-ahead files; rename the temporary file over the database and sync the folder; open the write connection before the readers. Jobs submitted meanwhile wait in the queues and run on the restored database.
 
 use super::backup::{BackupError, Kind, Temporary, passes_quick_check, safety_backup, sync_folder};
 use super::connection::{self, Role};
@@ -13,7 +13,7 @@ use super::{
 use crate::plaid::Environment;
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -154,9 +154,19 @@ impl Database {
         .map_err(|error| StorageError::Internal(Box::new(error)))?
     }
 
-    /// Checks the backup at `backup` and, when Plaid keys of the environment `keys` are stored, refuses one holding a provider connection made in another environment. Returns a read-only connection to the backup.
+    /// Checks the backup at `backup` as `check_copy` does, reading the backup itself.
     fn check(&self, backup: &Path, keys: Option<Environment>) -> Result<Connection, RestoreError> {
-        let checked = check_backup(backup, upgrade::newest(self.steps))?;
+        self.check_copy(backup, backup, keys)
+    }
+
+    /// Checks the backup at `backup` by reading `read`, the backup itself or a copy of it, and, when Plaid keys of the environment `keys` are stored, refuses one holding a provider connection made in another environment. Returns a read-only connection to `read`.
+    fn check_copy(
+        &self,
+        backup: &Path,
+        read: &Path,
+        keys: Option<Environment>,
+    ) -> Result<Connection, RestoreError> {
+        let checked = check_backup(backup, read, self.steps)?;
         if let Some(keys) = keys
             && let Some(&other) = environments(&checked)?.iter().find(|held| **held != keys)
         {
@@ -177,15 +187,16 @@ impl Database {
         accepted: &[ConnectionId],
         now: Timestamp,
     ) -> Result<Restored, RestoreError> {
-        let checked = self.check(backup, keys)?;
+        let prepared = Temporary::create(&self.path).map_err(internal)?;
+        copy_backup(backup, &prepared.0)?;
+        let checked = self.check_copy(backup, &prepared.0, keys)?;
         let was_ready = self.newer().is_none();
         if was_ready {
             // The readers close first and the writer last: the last connection to close checkpoints the write-ahead file, which a read-only connection cannot do.
             self.readers.stop()?;
             self.writer.stop()?;
         }
-        let replaced = self.replace_with(backup, &checked, accepted, backups, now, was_ready);
-        drop(checked);
+        let replaced = self.replace_with(prepared, checked, accepted, backups, now, was_ready);
         if (replaced.is_ok() || was_ready)
             && let Err(error) = self.reopen()
         {
@@ -196,13 +207,13 @@ impl Database {
         replaced.map(|before_restore| Restored { before_restore })
     }
 
-    /// Prepares the restored file beside the database, backs up the current database, and puts the restored file in place. Until the rename, a failure leaves the current database as it was, and a failure before the backup removes no earlier backup.
+    /// Prepares the checked copy `prepared` of the backup, read on `checked`, backs up the current database, and puts the copy in place. Until the rename, a failure leaves the current database as it was, and a failure before the backup removes no earlier backup.
     ///
     /// A database that was serving, `was_ready`, is refused while a bank sign-in in it is open. A database newer than this engine runs no sign-in, so it has none to wait for. Then the restore is refused when it would lose a provider connection that the backup on `checked` lacks and `accepted` does not name; read here, with every connection stopped, no connection can be made after it.
     fn replace_with(
         &self,
-        backup: &Path,
-        checked: &Connection,
+        prepared: Temporary,
+        checked: Connection,
         accepted: &[ConnectionId],
         backups: &Path,
         now: Timestamp,
@@ -217,26 +228,18 @@ impl Database {
             return Err(RestoreError::SignInWaiting { id });
         }
         let current = connection::open(&self.path, Role::Reader)?;
-        let unaccepted: Vec<ConnectionId> = lost_connections(&current, checked)?
+        let unaccepted: Vec<ConnectionId> = lost_connections(&current, &checked)?
             .into_iter()
             .map(|lost| lost.id)
             .filter(|id| !accepted.contains(id))
             .collect();
         drop(current);
+        drop(checked);
         if !unaccepted.is_empty() {
             return Err(RestoreError::LosesConnections {
                 connections: unaccepted,
             });
         }
-        let prepared = Temporary::create(&self.path).map_err(internal)?;
-        let mut from = fs::File::open(backup).map_err(internal)?;
-        let mut into = fs::OpenOptions::new()
-            .write(true)
-            .open(&prepared.0)
-            .map_err(internal)?;
-        std::io::copy(&mut from, &mut into).map_err(internal)?;
-        into.sync_all().map_err(internal)?;
-        drop(into);
         prepare(&prepared.0, &carried, now, self.steps)?;
         fs::File::open(&prepared.0)
             .and_then(|file| file.sync_all())
@@ -259,8 +262,33 @@ impl Database {
     }
 }
 
-/// Refuses a file that is not a backup this engine made: one named by a relative path, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than schema version `known`, and one that fails its check. Returns the read-only connection it checked the backup on.
-fn check_backup(file: &Path, known: u32) -> Result<Connection, RestoreError> {
+/// Copies the backup at `file` into the empty file `into` and syncs the copy. A file named by a relative path, or one that cannot be opened as a file, is refused as `check_backup` refuses it.
+fn copy_backup(file: &Path, into: &Path) -> Result<(), RestoreError> {
+    let refuse = |reason| RestoreError::NotABackup {
+        file: file.to_path_buf(),
+        reason,
+    };
+    if !file.is_absolute() {
+        return Err(refuse("name it by its full path"));
+    }
+    let mut from = fs::File::open(file).map_err(|_| refuse("it cannot be read"))?;
+    if !from.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(refuse("it cannot be read"));
+    }
+    let mut copy = fs::OpenOptions::new()
+        .write(true)
+        .open(into)
+        .map_err(internal)?;
+    std::io::copy(&mut from, &mut copy).map_err(internal)?;
+    copy.sync_all().map_err(internal)
+}
+
+/// Refuses the file named `file`, read at `read`, which is `file` itself or a copy of it, when it is not a backup this engine made: one named by a relative path, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, and one that fails its check. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked `read` on.
+fn check_backup(
+    file: &Path,
+    read: &Path,
+    steps: &[upgrade::Step],
+) -> Result<Connection, RestoreError> {
     let refuse = |reason| RestoreError::NotABackup {
         file: file.to_path_buf(),
         reason,
@@ -269,10 +297,12 @@ fn check_backup(file: &Path, known: u32) -> Result<Connection, RestoreError> {
         return Err(refuse("name it by its full path"));
     }
     let conn = Connection::open_with_flags(
-        file,
+        read,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| refuse("it cannot be read"))?;
+    conn.pragma_update(None, "trusted_schema", false)
+        .map_err(|_| refuse("it cannot be read"))?;
     let mode: String = conn
         .pragma_query_value(None, "journal_mode", |row| row.get(0))
         .map_err(|_| refuse("it is not a database"))?;
@@ -283,13 +313,60 @@ fn check_backup(file: &Path, known: u32) -> Result<Connection, RestoreError> {
     if found == 0 {
         return Err(refuse("it holds no schema of this engine"));
     }
+    let known = upgrade::newest(steps);
     if found > known {
         return Err(RestoreError::Newer { found, known });
+    }
+    let held = schema(&conn).map_err(|_| refuse("it is not a database"))?;
+    let made = engine_schema(steps, found)?;
+    if !made.is_subset(&held) || !held.difference(&made).all(made_by_sqlite) {
+        return Err(refuse("its schema is not this engine's"));
     }
     if !passes_quick_check(&conn).map_err(|_| refuse("it failed its check"))? {
         return Err(refuse("it failed its check"));
     }
     Ok(conn)
+}
+
+/// One object of a schema as `sqlite_schema` records it: its type, name, table, and SQL text, which SQLite leaves empty for the index of a key or unique constraint.
+type SchemaObject = (String, String, String, Option<String>);
+
+/// The tables SQLite itself adds to a database when the engine runs `PRAGMA optimize`, with the SQL text SQLite gives them. A backup may hold them though a fresh database lacks them.
+const SQLITE_STATISTICS: [(&str, &str); 2] = [
+    ("sqlite_stat1", "CREATE TABLE sqlite_stat1(tbl,idx,stat)"),
+    (
+        "sqlite_stat4",
+        "CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)",
+    ),
+];
+
+/// Every object of the schema of the database on `conn`.
+fn schema(conn: &Connection) -> Result<BTreeSet<SchemaObject>, rusqlite::Error> {
+    let mut statement = conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")?;
+    statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect()
+}
+
+/// The schema of a fresh database that the upgrade steps `steps` bring to schema version `version`.
+fn engine_schema(
+    steps: &[upgrade::Step],
+    version: u32,
+) -> Result<BTreeSet<SchemaObject>, StorageError> {
+    let mut conn = Connection::open_in_memory()?;
+    let reached = steps.partition_point(|step| step.version <= version);
+    upgrade::run(&mut conn, &steps[..reached])?;
+    Ok(schema(&conn)?)
+}
+
+/// Whether `object` is one of the statistics tables SQLite adds, exactly as SQLite makes it.
+fn made_by_sqlite(object: &SchemaObject) -> bool {
+    let (kind, name, table, sql) = object;
+    SQLITE_STATISTICS.iter().any(|&(statistics, text)| {
+        kind == "table" && name == statistics && table == statistics && sql.as_deref() == Some(text)
+    })
 }
 
 /// The Plaid environment of each provider connection the database on `conn` holds, removed ones included, each named once. A database older than provider connections holds none.

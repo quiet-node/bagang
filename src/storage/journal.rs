@@ -234,6 +234,8 @@ pub(super) fn write_batch<T, E: From<StorageError>>(
         return Ok((None, value));
     }
     let id = journal.batch;
+    #[cfg(test)]
+    assert_counted_once(&tx)?;
     tx.commit().map_err(StorageError::from)?;
     Ok((Some(id), value))
 }
@@ -264,8 +266,38 @@ pub(super) fn write_batch_keeping<T, E: From<StorageError>>(
         Some(journal.batch)
     };
     keep(&tx)?;
+    #[cfg(test)]
+    assert_counted_once(&tx)?;
     tx.commit().map_err(StorageError::from)?;
     Ok((id, value))
+}
+
+/// In test builds, before a write commits, a debug assertion that no purchase is counted more often than the live source that reports the most of its copies reports it (ADR-0006 decisions 6 and 13), by [`super::owner_undo::COUNTED_BEYOND_REPORTED`] over every counted transaction. A schema of an older release, written by an upgrade test before the counted view exists, has nothing to check.
+#[cfg(test)]
+fn assert_counted_once(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    let current: bool = tx.query_row(
+        "SELECT count(*) = 2 FROM sqlite_schema
+         WHERE type = 'view' AND name IN ('counted_transactions', 'live_transaction_links')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !current {
+        return Ok(());
+    }
+    let counted: String = tx.query_row(
+        "SELECT json_group_array(id) FROM counted_transactions",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut statement = tx.prepare(super::owner_undo::COUNTED_BEYOND_REPORTED)?;
+    let beyond: Vec<i64> = statement
+        .query_map([counted], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    debug_assert!(
+        beyond.is_empty(),
+        "the write counts {beyond:?} more often than a live source reports them"
+    );
+    Ok(())
 }
 
 /// Writes the batch row in `tx` and returns the open batch.
