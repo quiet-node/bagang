@@ -405,11 +405,11 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
           exit 0
 
-  # A test that skips a money check cites an open ticket with the label `money-loss` (ADR-0026 decision 29). The job tests the check with a stub `gh`, then reads every `exempt_until_fixed` call in every Rust file the build can compile (`src`, `tests`, `benches`, `examples`, `build.rs`; a `Cargo.toml` that moves a target elsewhere fails) and asks GitHub whether the ticket it cites is open and carries the label. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped.
+  # A test that skips a money check cites an open ticket with the label `money-loss` (ADR-0026 decision 29). The job tests the check with a stub `gh`, then builds every target of the workspace with `cargo check`, reads every `exempt_until_fixed` call in every file the compiler read (the compiler's own list, so `mod`, `#[path]`, `include!`, macros, path dependencies and build script output are all covered) and in the Rust files of `src`, `tests`, `benches`, `examples` and `build.rs` (a module behind a `cfg` that is off here is not compiled), and asks GitHub whether the ticket it cites is open and carries the label. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped.
   money-loss-exemptions:
     name: money-loss exemptions
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: read
       issues: read
@@ -417,6 +417,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the pinned compiler
+        run: rustup toolchain install
       - name: Test the money-loss check
         run: python3 .github/scripts/test_money_loss.py
       - name: Check that every exemption cites an open money-loss ticket

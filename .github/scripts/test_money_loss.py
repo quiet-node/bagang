@@ -75,24 +75,6 @@ EXEMPTION_CASES = [
     ("another file in src/testing is searched", {"src/testing/skip.rs": "super::exempt_until_fixed(20, r, a)"}, ISSUES, 1, ["src/testing/skip.rs:1", "#20"]),
     ("a wrapper in src/testing with a fake ticket", {"src/testing/skip.rs": "super::exempt_until_fixed(1, r, a)"}, {"issues": {}}, 1, ["#1", "does not exist"]),
     ("a use of the helper in a new src/testing file", {"src/testing/skip.rs": "use super::exempt_until_fixed as skip;"}, ISSUES, 1, ["renamed with `as`"]),
-    ("include! is refused", {"src/lib.rs": 'include!("calls.in");'}, ISSUES, 1, ["src/lib.rs:1", "`include`"]),
-    ("include! in a macro path is refused", {"tests/t.rs": 'std::include ! ("x.in");'}, ISSUES, 1, ["`include`"]),
-    ("a path attribute is refused", {"src/lib.rs": '#[path = "../extra/more.rs"] mod more;'}, ISSUES, 1, ["#[path]"]),
-    ("a spaced path attribute is refused", {"src/lib.rs": '# [ path = "x.rs" ]\nmod more;'}, ISSUES, 1, ["#[path]"]),
-    ("the name include as a variable is refused", {"src/lib.rs": "fn f(include: bool, x: bool) -> bool { include != x }"}, ISSUES, 1, ["`include`"]),
-    ("include_str is not include", {"src/lib.rs": 'const A: &str = include_str!("a.txt"); const B: &[u8] = include_bytes!("b");'}, ISSUES, 0, ["Checked 0 exemption(s)."]),
-    ("a path attribute inside cfg_attr is refused", {"src/lib.rs": '#[cfg_attr(not(any()), path = "../extra/more.rs")]\nmod more;'}, ISSUES, 1, ["src/lib.rs:1", "#[path]"]),
-    ("a path attribute inside an inner cfg_attr is refused", {"src/lib.rs": '#![cfg_attr(all(), path = "x.rs")]'}, ISSUES, 1, ["#[path]"]),
-    ("include renamed with as is refused", {"src/lib.rs": 'use std::include as inc;\ninc!("../extra/more.in");'}, ISSUES, 1, ["`include`"]),
-    ("include passed to a macro as a name", {"src/lib.rs": 'macro_rules! inc { ($n:ident) => { $n!("../extra/more.in"); } }\ninc!(include);'}, ISSUES, 1, ["src/lib.rs", "`include`"]),
-    ("a raw identifier include", {"src/lib.rs": "let r#include = 1;"}, ISSUES, 1, ["`include`"]),
-    ("an attribute built by a macro variable", {"src/lib.rs": 'macro_rules! m { ($m:meta) => { #[$m] mod more; } }\nm!(path = "../extra/x.rs");'}, ISSUES, 1, ["src/lib.rs:1", "attribute"]),
-    ("a macro variable after the hash", {"src/lib.rs": "macro_rules! m { ($a:tt) => { # $a mod more; } }"}, ISSUES, 1, ["attribute"]),
-    ("a bracket before the path in cfg_attr", {"src/lib.rs": '#[cfg_attr(all(), rustfmt::skip[x], path = "../extra/x.rs")]\nmod more;'}, ISSUES, 1, ["#[path]"]),
-    ("an attribute that never closes cannot be read", {"src/lib.rs": "#[cfg_attr(all(), skip"}, ISSUES, 1, ["attribute"]),
-    ("an attribute with a path argument is not a path attribute", {"src/lib.rs": '#[serde(path = "p")]\nstruct S;\n#[tokio::main(path = 1)]\nfn main() {}'}, ISSUES, 0, ["Checked 0 exemption(s)."]),
-    ("ordinary attributes are fine", {"src/lib.rs": '#![allow(dead_code)]\n#[derive(Debug)]\n#[cfg(test)]\n#[cfg_attr(test, derive(Clone))]\nstruct S;'}, ISSUES, 0, ["Checked 0 exemption(s)."]),
-    ("include in a comment or string is fine", {"src/lib.rs": '// include!("x");\nlet s = "#[path]";'}, ISSUES, 0, ["Checked 0 exemption(s)."]),
     ("a deeper testing folder is searched", {"src/storage/testing/x.rs": CALL.format(20)}, ISSUES, 1, ["#20"]),
     ("a file in tests is searched", {"tests/engine/main.rs": CALL.format(30)}, ISSUES, 1, ["tests/engine/main.rs:1", "#30"]),
     ("a non-Rust file is left out", {"src/notes.txt": CALL.format(20)}, ISSUES, 0, ["Checked 0 exemption(s)."]),
@@ -118,27 +100,6 @@ EXEMPTION_CASES = [
     ("the name passed as a value", {"src/a.rs": "run(exempt_until_fixed);"}, ISSUES, 1, ["not called"]),
     ("gh fails for another reason", {"src/a.rs": CALL.format(10)}, {"broken": True}, 2, ["could not run", "502"]),
     ("gh answers with something else", {"src/a.rs": CALL.format(10)}, {"issues": ISSUES, "view_output": "[]"}, 2, ["could not run"]),
-]
-# Each case runs with no folder named, so the check reads the default targets that exist.
-DEFAULT_CASES = [
-    ("src and tests", {"src/a.rs": CALL.format(20), "tests/t.rs": CALL.format(30)}, ISSUES, 1, ["src/a.rs:1", "tests/t.rs:1"]),
-    ("benches", {"benches/b.rs": CALL.format(20), "src/lib.rs": ""}, ISSUES, 1, ["benches/b.rs:1", "#20"]),
-    ("examples", {"examples/e.rs": CALL.format(20), "src/lib.rs": ""}, ISSUES, 1, ["examples/e.rs:1", "#20"]),
-    ("build.rs", {"build.rs": CALL.format(20), "src/lib.rs": ""}, ISSUES, 1, ["build.rs:1", "#20"]),
-    ("a deeper file in benches", {"benches/x/y.rs": CALL.format(20), "src/lib.rs": ""}, ISSUES, 1, ["benches/x/y.rs:1"]),
-    ("every target is clean", {"src/a.rs": CALL.format(10), "benches/b.rs": CALL.format(11), "build.rs": "fn main() {}"}, ISSUES, 0,
-     ["Checked 2 exemption(s)."]),
-    ("absent benches, examples and build.rs are skipped", {"src/lib.rs": ""}, ISSUES, 0, ["Checked 0 exemption(s)."]),
-    ("no src folder cannot run", {}, ISSUES, 2, ["could not run", "src"]),
-    ("a test target with its own path is refused", {"src/lib.rs": "", "Cargo.toml": '[package]\nname = "d"\n\n[[test]]\nname = "x"\npath = "checks/x.rs"\n'}, ISSUES, 1, ["Cargo.toml", "path"]),
-    ("a lib with its own path is refused", {"src/lib.rs": "", "Cargo.toml": '[lib]\npath = "elsewhere/lib.rs"\n'}, ISSUES, 1, ["Cargo.toml", "path"]),
-    ("a build script setting is refused", {"src/lib.rs": "", "Cargo.toml": '[package]\nname = "d"\nbuild = "tools/build.rs"\n'}, ISSUES, 1, ["Cargo.toml", "build"]),
-    ("a workspace is refused", {"src/lib.rs": "", "Cargo.toml": '[workspace]\nmembers = ["other"]\n'}, ISSUES, 1, ["Cargo.toml", "workspace"]),
-    ("build = false is fine", {"src/lib.rs": "", "Cargo.toml": '[package]\nname = "d"\nbuild = false\n'}, ISSUES, 0, ["Checked 0 exemption(s)."]),
-    ("the default build script name is fine", {"src/lib.rs": "", "build.rs": "fn main() {}", "Cargo.toml": '[package]\nname = "d"\nbuild = "build.rs"\n'}, ISSUES, 0, ["Checked 0 exemption(s)."]),
-    ("the older project table is refused", {"src/lib.rs": "", "Cargo.toml": '[project]\nname = "d"\nbuild = "tools/b.rs"\n'}, ISSUES, 1, ["Cargo.toml", "project"]),
-    ("a manifest that cannot be read cannot run", {"src/lib.rs": "", "Cargo.toml": "[package\n"}, ISSUES, 2, ["could not run", "Cargo.toml"]),
-    ("a plain Cargo.toml is fine", {"src/lib.rs": "", "Cargo.toml": '[package]\nname = "d"\n\n[dependencies]\nx = { path = "../x" }\n'}, ISSUES, 0, ["Checked 0 exemption(s)."]),
 ]
 # Each case is a small crate that the compiler builds. The check runs with no folder named, so it reads
 # every file the compiler read. The hidden file holds a call that cites issue 1, which does not exist.
@@ -193,7 +154,7 @@ COMPILER_CASES = [
      {"src/lib.rs": "pub mod testing;\n", "benches/b.rs": '#[allow(dead_code)]\nfn f() { demo::testing::exempt_until_fixed(20, "why", true); }\n'}, 1, ["benches/b.rs:2", "#20"]),
     ("a call in the build script",
      {"src/lib.rs": "pub mod testing;\n", "build.rs": '#[path = "src/testing.rs"]\nmod testing;\nfn main() { testing::exempt_until_fixed(20, "why", true); }\n'}, 1,
-     ["build.rs:1", "#20"]),
+     ["build.rs:3", "#20"]),
     ("a crate with no call is clean", {"src/main.rs": "fn main() {}\n"}, 0, ["Checked 0 exemption(s)."]),
     ("a crate that does not compile cannot run", {"src/main.rs": "fn main( {\n"}, 2, ["could not run"]),
     ("no Cargo.toml cannot run", {"src/main.rs": "fn main() {}\n", "Cargo.toml": None}, 2, ["could not run"]),
@@ -254,9 +215,6 @@ def main():
     for name, files, data, expected, texts in EXEMPTION_CASES:
         code, output = run_case(["exemptions", "src", "tests"], files, data)
         report(f"exemptions: {name}", expected, code, output, texts)
-    for name, files, data, expected, texts in DEFAULT_CASES:
-        code, output = run_case(["exemptions"], files, data)
-        report(f"default targets: {name}", expected, code, output, texts)
     for name, files, expected, texts in COMPILER_CASES:
         files = {**CRATE, **files}
         code, output = run_case(["exemptions"], {n: t for n, t in files.items() if t is not None}, ISSUES)

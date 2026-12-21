@@ -5,48 +5,46 @@ Usage:
   money_loss.py exemptions [ROOT...]
   money_loss.py open
 
-`exemptions` with no ROOT reads every Rust file the build can compile: all of `src/`, `tests/`,
-`benches/` and `examples/` (the folders that exist) and `build.rs`. It finds every call of `exempt_until_fixed(<issue>, ...)` in the Rust files
-under each ROOT, and fails when the issue is not open with the label `money-loss`, when
-it does not exist, is a pull request, or when the call has no integer literal as its first
-argument. A call may wrap onto the next line, or name its path (`testing::exempt_until_fixed(`).
-Only the helper's definition file `src/testing.rs` and its own test file `src/testing/tests.rs`
-are left out: those tests cite numbers that name no ticket. Any other file, `src/testing/`
-included, is checked. The name `include`, a `path` attribute, also inside `cfg_attr`, and an attribute
-that starts with a macro variable or cannot be read fail, because they pull in a file the scan does not read by its name. With no ROOT,
-`Cargo.toml` fails when a target names its own `path`, when `package.build` names a script other than `build.rs`, when a `project` table exists, or when a
-workspace exists, and a missing `src` folder means the check cannot run. Comments (line, and block comments that nest) and the text
-of string, raw string and character literals are not code and are not searched; a small
-scanner blanks them. The name may appear without a call only in a `use` line, and never
-renamed with `as`, so the helper cannot be called under another name.
+`exemptions` with no ROOT runs `cargo check` on every target of the workspace and reads every
+file the compiler read, however it got there: `mod`, `#[path]`, `include!`, a macro, a path
+dependency, or build script output. The compiler's own dep-info lists those files, so no pattern
+has to guess at the routes. It also reads, as text, `build.rs` and every `.rs` file of `src/`,
+`tests/`, `benches/` and `examples/`, because the compiler skips a module behind a `cfg` that is
+off on this machine. With ROOT folders it reads only the `.rs` files under them as text, without
+compiling (the tests use this). In every file it finds each call of `exempt_until_fixed(<issue>, ...)`
+and fails when the issue is not open with the label `money-loss`, when it does not exist, is a pull
+request, or when the call has no integer literal as its first argument. A call may wrap onto the
+next line, or name its path (`testing::exempt_until_fixed(`). Only the helper's definition file
+`src/testing.rs` and its own test file `src/testing/tests.rs` are left out: those tests cite
+numbers that name no ticket. Comments (line, and block comments that nest) and the text of
+string, raw string and character literals are not code and are not searched; a small scanner
+blanks them. The name may appear without a call only in a `use` line, and never renamed with
+`as`, so the helper cannot be called under another name. A file that is not UTF-8 text is not
+code and is skipped.
 
 `open` fails while any issue is open with the label `money-loss`, and names each one.
 The release workflow runs it before anything is built (ADR-0026 decision 29).
 
-ROOT is a folder relative to the working directory, which is the repository root. Both ask GitHub through the `gh` program found on PATH, for the repository named by
+The working directory is the repository root. Both ask GitHub through the `gh` program found on PATH, for the repository named by
 `GH_REPO` and with the token in `GH_TOKEN`.
 
 Exit codes: 0 when the check passes, 1 when it fails (each cause is named), 2 when the
-check could not run: bad arguments, an unreadable file, or an answer from `gh` that is
-not an issue or a missing issue.
+check could not run: bad arguments, a `cargo check` that fails, an unreadable file, or an answer
+from `gh` that is not an issue or a missing issue.
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
-import tomllib
+import tempfile
 from pathlib import Path
 
 LABEL = "money-loss"
 LEFT_OUT = frozenset({Path("src/testing.rs"), Path("src/testing/tests.rs")})
 DEFAULT_FOLDERS = ("src", "tests", "benches", "examples")
 DEFAULT_FILES = ("build.rs",)
-INCLUDE = re.compile(r"\binclude\b")
-ATTRIBUTE_START = re.compile(r"#\s*!?\s*(\[|\$)")
-ATTRIBUTE_NAME = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)")
-PATH_WORD = re.compile(r"\bpath\b")
-TARGET_TABLES = ("lib", "bin", "test", "bench", "example")
 NAME = re.compile(r"\bexempt_until_fixed\b")
 CALL = re.compile(r"\bexempt_until_fixed\s*\(\s*([0-9]+)?(\s*,)?")
 RENAME = re.compile(r"\bexempt_until_fixed\s+as\b")
@@ -133,97 +131,103 @@ def code_only(text):
     return "".join(out)
 
 
-def attribute_failures(text):
-    """Return (offset, cause) for each attribute that may pull in a file the scan does not read.
+def dep_info_files(text):
+    """Return the files a dep-info (`.d`) file lists as read by the compiler.
 
-    An attribute is read by its brackets. It is allowed only when it starts with a plain name and
-    that name is not `path`; `cfg_attr` may not mention `path` at all. An attribute that starts
-    with a macro variable, or that never closes, cannot be read and is refused.
+    The file is a Makefile: each file the compiler read has its own empty rule `<file>:`, a space
+    inside a name is written `\\ `.
     """
-    found = []
-    for start in ATTRIBUTE_START.finditer(text):
-        if start.group(1) == "$":
-            found.append((start.start(), "an attribute built by a macro variable cannot be read"))
-            continue
-        depth = 1
-        end = start.end()
-        while end < len(text) and depth:
-            depth += {"[": 1, "]": -1}.get(text[end], 0)
-            end += 1
-        if depth:
-            found.append((start.start(), "an attribute that never closes cannot be read"))
-            continue
-        body = text[start.end() : end - 1]
-        name = ATTRIBUTE_NAME.match(body)
-        if not name:
-            found.append((start.start(), "an attribute that does not start with a name cannot be read"))
-        elif re.sub(r"\s", "", name.group(1)) == "path":
-            found.append((start.start(), "#[path] pulls in a file the scan does not read by its name"))
-        elif name.group(1) == "cfg_attr" and PATH_WORD.search(body):
-            found.append((start.start(), "#[path] inside cfg_attr pulls in a file the scan does not read by its name"))
-    return found
+    names = []
+    for line in text.splitlines():
+        if line.endswith(":") and not line.startswith("#"):
+            names.append(line[:-1].replace("\\ ", " "))
+    return names
 
 
-def cargo_failures():
-    """Return a failure line for each Cargo.toml setting that places code outside the default targets."""
-    manifest = Path("Cargo.toml")
-    if not manifest.is_file():
-        return []
+def compiled_files(root, target):
+    """Return the files the compiler read for every target of the workspace, with its path dependencies.
+
+    `cargo check` runs the build scripts and proc macros and writes a dep-info file per crate that
+    lists every source file the compiler opened, however it was reached: `mod`, `#[path]`,
+    `include!`, a macro, a path dependency, or build script output. Files outside the repository
+    (the registry, the toolchain) are left out; generated files under `target` are kept.
+    """
+    command = ["cargo", "check", "--workspace", "--all-targets", "--all-features", "--quiet", "--target-dir", str(target)]
+    if (root / "Cargo.lock").is_file():
+        command.append("--locked")
     try:
-        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
-        raise CannotRun(f"cannot read Cargo.toml: {error}")
-    failures = []
-    for table in TARGET_TABLES:
-        entries = data.get(table, [])
-        for entry in entries if isinstance(entries, list) else [entries]:
-            if isinstance(entry, dict) and "path" in entry:
-                failures.append(f"Cargo.toml: [{table}] names its own path, so the scan may not read that file.")
-    if "project" in data:
-        failures.append("Cargo.toml: the older project table is refused; use package.")
-    build = data.get("package", {}).get("build")
-    if isinstance(build, str) and build != "build.rs":
-        failures.append("Cargo.toml: package.build names a build script, so the scan may not read that file.")
-    if "workspace" in data:
-        failures.append("Cargo.toml: a workspace names more crates than the scan reads.")
-    return failures
-
-
-def rust_files(roots):
-    """Return the Rust files to read: the files under each root, or the default targets that exist."""
-    if not roots:
-        if not Path("src").is_dir():
-            raise CannotRun("src is not a folder, so there is no Rust code to check")
-        found = [Path(name) for name in DEFAULT_FILES if Path(name).is_file()]
-        for folder in DEFAULT_FOLDERS:
-            if Path(folder).is_dir():
-                found.extend(sorted(Path(folder).rglob("*.rs")))
-        return found
-    found = []
-    for root in roots:
-        if not Path(root).is_dir():
-            raise CannotRun(f"{root} is not a folder")
-        found.extend(sorted(Path(root).rglob("*.rs")))
+        done = subprocess.run(command, cwd=root, capture_output=True, text=True)
+    except OSError as error:
+        raise CannotRun(f"cannot run cargo: {error}")
+    if done.returncode != 0:
+        raise CannotRun(f"cargo check failed: {done.stderr.strip()[-600:]}")
+    found = set()
+    for info in sorted(Path(target).rglob("*.d")):
+        for name in dep_info_files(info.read_text(encoding="utf-8", errors="replace")):
+            path = Path(name) if Path(name).is_absolute() else root / name
+            path = Path(os.path.normpath(path))
+            if path.is_file() and (root in path.parents or Path(target) in path.parents):
+                found.add(path)
+    if not found:
+        raise CannotRun("cargo check listed no source file")
     return found
+
+
+def text_files(root):
+    """Return the Rust files of the default folders and `build.rs` that exist.
+
+    The compiler reads only the files that its configuration compiles, so a module behind a `cfg`
+    that is off here, such as `#[cfg(windows)]`, is invisible to dep-info. A text read of the
+    folders that hold the project's own code covers it.
+    """
+    found = {root / name for name in DEFAULT_FILES if (root / name).is_file()}
+    for folder in DEFAULT_FOLDERS:
+        found.update((root / folder).rglob("*.rs"))
+    return found
+
+
+def rust_files(roots, target):
+    """Return the files to read: the files under each root, or what the compiler read plus the default folders."""
+    if roots:
+        found = []
+        for name in roots:
+            if not Path(name).is_dir():
+                raise CannotRun(f"{name} is not a folder")
+            found.extend(sorted(Path(name).rglob("*.rs")))
+        return found
+    root = Path.cwd().resolve()
+    return sorted(compiled_files(root, target) | text_files(root))
+
+
+def shown(path):
+    """Return the path as the report names it: relative to the repository when it is inside."""
+    try:
+        return Path(os.path.relpath(path, Path.cwd().resolve())).as_posix()
+    except ValueError:
+        return str(path)
 
 
 def find_calls(roots):
-    """Return ([(issue, path, line)], [failure line], call count) for the Rust files to read."""
+    """Return ([(issue, path, line)], [failure line], call count) for the files to read."""
+    with tempfile.TemporaryDirectory() as target:
+        return read_calls(rust_files(roots, target))
+
+
+def read_calls(files):
+    """Return ([(issue, path, line)], [failure line], call count) for the given files."""
     cited = []
     failures = []
     calls = 0
-    if not roots:
-        failures.extend(cargo_failures())
-    for path in rust_files(roots):
-        if path in LEFT_OUT:
+    for path in files:
+        if Path(shown(path)) in LEFT_OUT:
             continue
         try:
             text = code_only(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError) as error:
+        except UnicodeDecodeError:
+            continue
+        except OSError as error:
             raise CannotRun(f"cannot read {path}: {error}")
-        problems = [(found.start(), "`include` pulls in a file the scan does not read by its name") for found in INCLUDE.finditer(text)]
-        for offset, cause in sorted(problems + attribute_failures(text)):
-            failures.append(f"{path}:{text.count(chr(10), 0, offset) + 1}: {cause}.")
+        path = shown(path)
         for name in NAME.finditer(text):
             line = text.count("\n", 0, name.start()) + 1
             where = f"{path}:{line}"
@@ -309,7 +313,7 @@ def main(argv):
         elif len(argv) == 2 and argv[1] == "open":
             failures = check_open()
         else:
-            raise CannotRun("usage: money_loss.py exemptions ROOT... | money_loss.py open")
+            raise CannotRun("usage: money_loss.py exemptions [ROOT...] | money_loss.py open")
     except CannotRun as error:
         print(f"::error::The money-loss check could not run: {error}")
         return 2
