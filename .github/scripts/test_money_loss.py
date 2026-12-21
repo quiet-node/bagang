@@ -8,13 +8,19 @@ from a table of issues (number to state and labels). It runs the check from that
 the stub first on PATH, next to a stub `cargo` that fails, so a case also fails if the check
 starts cargo. It expects the exit code (0 passes, 1 names each failure, 2 means the check
 could not run) and the text that the output must hold.
+
+The cases are independent, so they run in parallel. Each repository starts as a copy of one
+`git init` made once, so a case does not start git just to make an empty repository.
 """
 
 import json
+import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().with_name("money_loss.py")
@@ -218,7 +224,15 @@ def git(root, *args):
     subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env=env(root))
 
 
-def run_case(args, files, data):
+def make_template(parent):
+    """Run `git init` once in `parent`; return the path of the .git folder every case copies."""
+    root = Path(parent) / "template"
+    root.mkdir()
+    git(root, "init", "-q")
+    return root / ".git"
+
+
+def run_case(args, files, data, template):
     """Run the check in a fresh git repository with the stubs first on PATH; return (exit code, output)."""
     files = dict(files)
     track = files.pop(GIT_ADD, [])
@@ -226,7 +240,7 @@ def run_case(args, files, data):
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as tools:
         root = Path(tmp)
         if not no_git:
-            git(root, "init", "-q")
+            shutil.copytree(template, root / ".git", symlinks=True)
         for name, text in files.items():
             path = root / name.strip()
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -259,31 +273,28 @@ def run_case(args, files, data):
 
 
 def main():
-    failures = 0
-    total = 0
-
-    def report(name, expected, code, output, texts):
-        nonlocal failures, total
-        total += 1
-        ok = code == expected and all(text in output for text in texts)
-        print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
-        if not ok:
-            failures += 1
-            print(output)
-
+    cases = []
     for name, files, data, expected, texts in EXEMPTION_CASES:
-        code, output = run_case(["exemptions"], files, data)
-        report(f"exemptions: {name}", expected, code, output, texts)
+        cases.append((f"exemptions: {name}", ["exemptions"], files, data, expected, texts))
     for name, files, expected, texts in REPO_CASES:
-        code, output = run_case(["exemptions"], files, ISSUES)
-        report(f"repository: {name}", expected, code, output, texts)
+        cases.append((f"repository: {name}", ["exemptions"], files, ISSUES, expected, texts))
     for name, data, expected, texts in OPEN_CASES:
-        code, output = run_case(["open"], {}, data)
-        report(f"open: {name}", expected, code, output, texts)
+        cases.append((f"open: {name}", ["open"], {}, data, expected, texts))
     for name, args in [("no arguments", []), ("unknown command", ["frobnicate"]), ("open with an extra argument", ["open", "src"]), ("exemptions with a folder", ["exemptions", "src"])]:
-        code, output = run_case(args, {}, {"issues": ISSUES})
-        report(f"usage: {name}", 2, code, output, ["could not run"])
-    print(f"{total - failures} of {total} cases passed.")
+        cases.append((f"usage: {name}", args, {}, {"issues": ISSUES}, 2, ["could not run"]))
+
+    failures = 0
+    with tempfile.TemporaryDirectory() as parent:
+        template = make_template(parent)
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+            results = pool.map(lambda case: run_case(case[1], case[2], case[3], template), cases)
+            for (name, _args, _files, _data, expected, texts), (code, output) in zip(cases, results):
+                ok = code == expected and all(text in output for text in texts)
+                print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
+                if not ok:
+                    failures += 1
+                    print(output)
+    print(f"{len(cases) - failures} of {len(cases)} cases passed.")
     return 1 if failures else 0
 
 
