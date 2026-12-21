@@ -129,7 +129,7 @@ BASE = {
     "README.md": "# demo\n",
 }
 
-# Each case: name, commits on the branch (each {path: text}), environment, expected exit code, text the output must hold.
+# Each case: name, commits on the branch (each {path: text}), environment, expected exit code, pattern the output must match.
 E2E_CASES = [
     ("a fix whose new test fails on the old code",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add"}, 0, "| fail/fail | pass/pass |"),
@@ -181,7 +181,7 @@ COMMAND_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add"},
      [rf"head build: cd (\S+) && CARGO_TARGET_DIR=\1/target {BUILD}\n",
       rf"merge base build: cd (\S+)/old && CARGO_TARGET_DIR=\1/old-target {BUILD}\n",
-      rf"old side build, the head's test files on the merge base [0-9a-f]{{40}}: cd (\S+)/old && CARGO_TARGET_DIR=\1/old-target {BUILD}\n",
+      rf"old side build, the head's test files on the merge base \([0-9a-f]{{40}}\): cd (\S+)/old && CARGO_TARGET_DIR=\1/old-target {BUILD}\n",
       rf"head list: cd (\S+) && \1/target{BINARY} --list --format terse\n",
       rf"merge base list: cd (\S+)/old && \1/old-target{BINARY} --list --format terse\n",
       rf"old run: cd (\S+)/old && \1/old-target{BINARY} {RUN_ADDS}\n",
@@ -214,7 +214,36 @@ HANG_TEST = HANG_TESTS + "\n#[test]\nfn adds() {\n    assert_eq!(add(2, 3), 5);\
 HANG_BASE = {"Cargo.toml": CARGO_TOML, "Cargo.lock": CARGO_LOCK, "src/lib.rs": HANG_LIB, "src/tests.rs": HANG_TESTS}
 GUARD_SUBTRACTS = "Closes #1\n\nGuard tests:\n- tests::subtracts: it holds by design\n"
 
-# Each case: name, base files, commits on the branch, environment, expected exit code, text the output must hold.
+# A branch whose first commit adds a stub and a new test in a file of its own, and a change on
+# main, merged into the branch, that adds a function and a test of it in a test file main owns.
+MUL = "pub fn mul(a: i32, b: i32) -> i32 {\n    a * b\n}\n\n"
+SUB_TEST_FILE = "use demo::sub;\n\n#[test]\nfn subtracts() {\n    assert_eq!(sub(5, 3), 2);\n}\n"
+MAIN_MUL = {"src/lib.rs": MUL + LIB, "src/tests.rs": TESTS + "\n#[test]\nfn multiplies() {\n    assert_eq!(mul(2, 3), 6);\n}\n"}
+# A main change next to the line the stub commit changed: replaying that commit on main conflicts,
+# though the branch, which moved the stub before it merged main, merges main cleanly.
+STUB_TOP = "pub fn sub(_a: i32, _b: i32) -> i32 {\n    0\n}\n\n"
+MAIN_NEXT_TO_STUB = LIB.replace("}\n\n#[cfg(test)]", "}\n// add ends here\n#[cfg(test)]")
+SUB_RIGHT_LIB = LIB.replace("#[cfg(test)]", "pub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]")
+
+# Each case: name, commits on the branch before main moves, commits on main, commits on the branch
+# after it merges main, environment, expected exit code, pattern the output must match.
+MERGE_CASES = [
+    ("a stub commit first, then a merge of main that changed a test file",
+     [{"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
+     {"PR_BRANCH": "fix/1-sub"}, 0,
+     r"(?=[\s\S]*\| fail/fail \| pass/pass \|)[\s\S]*do not build on the merge base \(([0-9a-f]{40})\)[\s\S]*"
+     r"old side apply, the first commit's changes to other files on the merge base \1: cd \S+ && git diff --binary '([0-9a-f]{40})\^' \2 "
+     r"[^\n]*\| git apply --3way\n- old side build, the head's test files on the merge base \(\1\) with the first commit's changes \(\2\) applied: "),
+    ("a first commit whose new test already passes, then a merge of main that changed a test file",
+     [{"src/lib.rs": SUB_RIGHT_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
+     {"PR_BRANCH": "fix/1-sub"}, 1, re.escape("passes on the old code and is not listed under Guard tests:")),
+    ("a stub commit whose replay on the merge base conflicts falls back to the first commit itself",
+     [{"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}, {"src/lib.rs": STUB_TOP + LIB}], [{"src/lib.rs": MAIN_NEXT_TO_STUB}],
+     [{"src/lib.rs": STUB_TOP.replace("_a", "a").replace("_b", "b").replace("    0", "    a - b") + MAIN_NEXT_TO_STUB}],
+     {"PR_BRANCH": "fix/1-sub"}, 0, re.escape("| fail/fail | pass/pass |")),
+]
+
+# Each case: name, base files, commits on the branch, environment, expected exit code, pattern the output must match.
 BASE_CASES = [
     ("a CLI fix proved by an integration test that runs the binary",
      BIN_BASE, [{"src/main.rs": BIN_FIXED, "tests/cli.rs": BIN_PRINTS}], {"PR_BRANCH": "fix/1-cli"}, 0, "| fail/fail | pass/pass |"),
@@ -261,10 +290,20 @@ def write(repo, files):
         (repo / path).write_text(text)
 
 
-def run_case(commits, environment, args=(), base_files=None, timeout=900):
+def commit_all(repo, commits):
+    """Write and commit each set of files in turn."""
+    for files in commits:
+        write(repo, files)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "change")
+
+
+def run_case(commits, environment, args=(), base_files=None, timeout=900, main_commits=(), after_merge=()):
     """Build the case in a fresh repository, run the check, and return its exit code and output.
 
-    base_files replaces BASE as the base commit. A run that exceeds timeout seconds returns the code "timeout".
+    base_files replaces BASE as the base commit. main_commits land on main after the branch's
+    commits; the branch then merges main and adds after_merge, and the base is main's tip. A run
+    that exceeds timeout seconds returns the code "timeout".
     """
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
@@ -275,10 +314,14 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900):
         git(repo, "commit", "-q", "-m", "base")
         base = git(repo, "rev-parse", "HEAD").strip()
         git(repo, "checkout", "-q", "-b", "change")
-        for files in commits:
-            write(repo, files)
-            git(repo, "add", "-A")
-            git(repo, "commit", "-q", "-m", "change")
+        commit_all(repo, commits)
+        if main_commits:
+            git(repo, "checkout", "-q", "main")
+            commit_all(repo, main_commits)
+            base = git(repo, "rev-parse", "HEAD").strip()
+            git(repo, "checkout", "-q", "change")
+            git(repo, "merge", "-q", "--no-edit", "main")
+            commit_all(repo, after_merge)
         head = git(repo, "rev-parse", "HEAD").strip()
         if environment.get("CARGO") == "BAD_CARGO":
             # A cargo that succeeds and prints a line that is not JSON.
@@ -359,6 +402,14 @@ def main():
         total += 1
         code, output = run_case(commits, environment, base_files=base_files, timeout=300)
         ok = code == expected and text in output
+        print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
+        if not ok:
+            failures += 1
+            print(output)
+    for name, commits, main_commits, after_merge, environment, expected, pattern in MERGE_CASES:
+        total += 1
+        code, output = run_case(commits, environment, timeout=300, main_commits=main_commits, after_merge=after_merge)
+        ok = code == expected and re.search(pattern, output) is not None
         print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
         if not ok:
             failures += 1
