@@ -12,9 +12,9 @@ it does not exist, is a pull request, or when the call has no integer literal as
 argument. A call may wrap onto the next line, or name its path (`testing::exempt_until_fixed(`).
 Only the helper's definition file `src/testing.rs` and its own test file `src/testing/tests.rs`
 are left out: those tests cite numbers that name no ticket. Any other file, `src/testing/`
-included, is checked. `include!` (also renamed with `as`) and a `path` attribute, also inside
-`cfg_attr`, fail, because they pull in a file the scan does not read by its name. With no ROOT,
-`Cargo.toml` fails when a target names its own `path`, when `package.build` is set, or when a
+included, is checked. The name `include`, a `path` attribute, also inside `cfg_attr`, and an attribute
+that starts with a macro variable or cannot be read fail, because they pull in a file the scan does not read by its name. With no ROOT,
+`Cargo.toml` fails when a target names its own `path`, when `package.build` names a script other than `build.rs`, when a `project` table exists, or when a
 workspace exists, and a missing `src` folder means the check cannot run. Comments (line, and block comments that nest) and the text
 of string, raw string and character literals are not code and are not searched; a small
 scanner blanks them. The name may appear without a call only in a `use` line, and never
@@ -42,9 +42,10 @@ LABEL = "money-loss"
 LEFT_OUT = frozenset({Path("src/testing.rs"), Path("src/testing/tests.rs")})
 DEFAULT_FOLDERS = ("src", "tests", "benches", "examples")
 DEFAULT_FILES = ("build.rs",)
-INCLUDE = re.compile(r"\binclude\s*!(?!=)")
-INCLUDE_RENAME = re.compile(r"\binclude\s+as\b")
-PATH_ATTRIBUTE = re.compile(r"#\s*!?\s*\[[^\]]*\bpath\s*=")
+INCLUDE = re.compile(r"\binclude\b")
+ATTRIBUTE_START = re.compile(r"#\s*!?\s*(\[|\$)")
+ATTRIBUTE_NAME = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)")
+PATH_WORD = re.compile(r"\bpath\b")
 TARGET_TABLES = ("lib", "bin", "test", "bench", "example")
 NAME = re.compile(r"\bexempt_until_fixed\b")
 CALL = re.compile(r"\bexempt_until_fixed\s*\(\s*([0-9]+)?(\s*,)?")
@@ -132,6 +133,37 @@ def code_only(text):
     return "".join(out)
 
 
+def attribute_failures(text):
+    """Return (offset, cause) for each attribute that may pull in a file the scan does not read.
+
+    An attribute is read by its brackets. It is allowed only when it starts with a plain name and
+    that name is not `path`; `cfg_attr` may not mention `path` at all. An attribute that starts
+    with a macro variable, or that never closes, cannot be read and is refused.
+    """
+    found = []
+    for start in ATTRIBUTE_START.finditer(text):
+        if start.group(1) == "$":
+            found.append((start.start(), "an attribute built by a macro variable cannot be read"))
+            continue
+        depth = 1
+        end = start.end()
+        while end < len(text) and depth:
+            depth += {"[": 1, "]": -1}.get(text[end], 0)
+            end += 1
+        if depth:
+            found.append((start.start(), "an attribute that never closes cannot be read"))
+            continue
+        body = text[start.end() : end - 1]
+        name = ATTRIBUTE_NAME.match(body)
+        if not name:
+            found.append((start.start(), "an attribute that does not start with a name cannot be read"))
+        elif re.sub(r"\s", "", name.group(1)) == "path":
+            found.append((start.start(), "#[path] pulls in a file the scan does not read by its name"))
+        elif name.group(1) == "cfg_attr" and PATH_WORD.search(body):
+            found.append((start.start(), "#[path] inside cfg_attr pulls in a file the scan does not read by its name"))
+    return found
+
+
 def cargo_failures():
     """Return a failure line for each Cargo.toml setting that places code outside the default targets."""
     manifest = Path("Cargo.toml")
@@ -147,7 +179,10 @@ def cargo_failures():
         for entry in entries if isinstance(entries, list) else [entries]:
             if isinstance(entry, dict) and "path" in entry:
                 failures.append(f"Cargo.toml: [{table}] names its own path, so the scan may not read that file.")
-    if "build" in data.get("package", {}):
+    if "project" in data:
+        failures.append("Cargo.toml: the older project table is refused; use package.")
+    build = data.get("package", {}).get("build")
+    if isinstance(build, str) and build != "build.rs":
         failures.append("Cargo.toml: package.build names a build script, so the scan may not read that file.")
     if "workspace" in data:
         failures.append("Cargo.toml: a workspace names more crates than the scan reads.")
@@ -186,10 +221,9 @@ def find_calls(roots):
             text = code_only(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError) as error:
             raise CannotRun(f"cannot read {path}: {error}")
-        for pattern, what in ((INCLUDE, "include!"), (INCLUDE_RENAME, "include renamed with `as`"), (PATH_ATTRIBUTE, "#[path]")):
-            for found in pattern.finditer(text):
-                line = text.count("\n", 0, found.start()) + 1
-                failures.append(f"{path}:{line}: {what} pulls in a file the scan does not read by its name.")
+        problems = [(found.start(), "`include` pulls in a file the scan does not read by its name") for found in INCLUDE.finditer(text)]
+        for offset, cause in sorted(problems + attribute_failures(text)):
+            failures.append(f"{path}:{text.count(chr(10), 0, offset) + 1}: {cause}.")
         for name in NAME.finditer(text):
             line = text.count("\n", 0, name.start()) + 1
             where = f"{path}:{line}"
