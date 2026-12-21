@@ -191,6 +191,25 @@ async fn connect_asks_plaid_for_730_days_of_history_on_its_hosted_page() {
 }
 
 #[tokio::test]
+async fn the_status_of_a_waiting_sign_in_shows_when_its_address_stops_working() {
+    let setup = setup();
+    let fake = serve(vec![created()]).await;
+    let bank = bank_of(&fake);
+    let started = setup.connect(&bank).await.unwrap();
+    let view = setup.view(&bank, started.id).await.unwrap();
+    assert_eq!(view.state, SignInState::Waiting);
+    assert_eq!(
+        view.expires_at,
+        now()
+            .checked_add(jiff::SignedDuration::from_hours(4))
+            .unwrap()
+    );
+    assert_eq!(view.expires_at, started.expires_at);
+    assert_eq!(fake.requests().len(), 1, "the status asks Plaid nothing");
+    setup.sign_ins.stop().await;
+}
+
+#[tokio::test]
 async fn connect_run_again_resumes_the_open_sign_in_with_no_call_to_plaid() {
     let setup = setup();
     let fake = serve(vec![created()]).await;
