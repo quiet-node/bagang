@@ -2358,7 +2358,7 @@ fn an_ofx_file_imported_again_after_a_provider_correction_links_to_the_file_s_co
 }
 
 #[test]
-fn a_correction_by_a_new_connection_of_a_purchase_the_removed_connection_still_reports_leaves_its_copy_and_adds_the_corrected_purchase()
+fn a_correction_by_a_new_connection_of_a_purchase_the_removed_connection_still_reports_counts_only_the_corrected_purchase_and_journals_each_ended_link()
  {
     let setup = setup();
     let bank = setup.bank();
@@ -2369,22 +2369,27 @@ fn a_correction_by_a_new_connection_of_a_purchase_the_removed_connection_still_r
     let new = setup.reconnect(&bank, "item-2");
     let applied = setup.sync(&new, vec![provider("q-1", 400, "2026-12-01", "BUS", false)]);
     assert_eq!((applied.added, applied.linked), (0, 1));
-    setup.provider_changes(
+    let correction = setup.provider_changes(
         &new,
         vec![],
         vec![provider("q-1", 450, "2026-12-01", "BUS", false)],
         &[],
     );
-    assert_eq!(amounts(&setup), [(400, true), (450, true)]);
-    assert_eq!(setup.counted(), (2, 850));
+    assert_eq!(amounts(&setup), [(400, false), (450, true)]);
+    assert_eq!(setup.counted(), (1, 450));
     assert_eq!(
         provider_links(path(&setup)),
         [
-            (1, "p-1".to_owned(), true),
+            (1, "p-1".to_owned(), false),
             (1, "q-1".to_owned(), false),
             (2, "q-1".to_owned(), true)
         ],
-        "the removed connection's link stays live on the copy it reports"
+        "the live connection's correction ends the removed connection's link to the purchase it corrected"
+    );
+    assert_eq!(
+        ended_links(&setup, correction.batch.unwrap()),
+        [2, 1],
+        "each ended link is journaled in the correction's batch"
     );
 }
 
@@ -2980,8 +2985,8 @@ fn mark_the_copy_not_reported_under(setup: &Setup, identifier: &str) {
     mark(setup, other.id.0, reported);
 }
 
-/// A purchase at 400 that a connection reports before the owner removes it and a new connection reports again, beside a purchase at 450 the new connection and a file report, then the new connection's correction of the first to 450 and its removal of the second, in one update when `together`, or else in two. Returns the transactions, then the transactions after the owner's mark.
-fn a_correction_then_a_removal_beside_a_removed_connection(together: bool) -> (Rows, Rows) {
+/// A purchase at 400 that a connection reports before the owner removes it and a new connection reports again, beside a purchase at 450 the new connection and a file report, then the new connection's correction of the first to 450 and its removal of the second, in one update when `together`, or else in two. Returns the transactions.
+fn a_correction_then_a_removal_beside_a_removed_connection(together: bool) -> Rows {
     let setup = setup();
     let bank = setup.bank();
     setup.sync(
@@ -3010,9 +3015,7 @@ fn a_correction_then_a_removal_beside_a_removed_connection(together: bool) -> (R
         setup.provider_changes(&new, vec![], vec![corrected], &[]);
         setup.provider_update(&new, vec![], &["q-2"]);
     }
-    let before = rows(&setup);
-    mark_the_copy_not_reported_under(&setup, "q-1");
-    (before, rows(&setup))
+    rows(&setup)
 }
 
 /// Asserts that the two orders of one correction and one removal count the same transactions, before the owner's mark and after it.
@@ -3050,9 +3053,23 @@ fn assert_both_orders_count_the_same(
 #[test]
 fn a_correction_and_a_removal_beside_a_removed_connection_s_copy_count_the_same_in_one_update_or_two()
  {
-    assert_both_orders_count_the_same(
-        a_correction_then_a_removal_beside_a_removed_connection(true),
-        a_correction_then_a_removal_beside_a_removed_connection(false),
+    let together = a_correction_then_a_removal_beside_a_removed_connection(true);
+    let apart = a_correction_then_a_removal_beside_a_removed_connection(false);
+    assert_eq!(
+        together,
+        [(1, 400, false), (2, 450, true)],
+        "the correction ends the removed connection's link to 400, and the corrected purchase joins the copy at 450"
+    );
+    assert_eq!(
+        apart,
+        [(1, 400, false), (2, 450, true), (3, 450, false)],
+        "in two updates the corrected purchase first stands alone, and the removal moves its link to the copy at 450"
+    );
+    assert_eq!(counted_rows(&together), [(2, 450)]);
+    assert_eq!(
+        counted_rows(&apart),
+        counted_rows(&together),
+        "both orders count the same transactions"
     );
 }
 
@@ -7260,7 +7277,7 @@ fn sent_by(provided: &[Provided], connection: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, with the owner's marks applied as [`expected_counts`] says, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 9, 11 and 13); fewer are counted only while the owner's undo of marks, or the owner's separation of two purchases that a refused undo names, counts the purchase left out, as [`owner_repairs`] checks; and an undo the engine refuses changes nothing (ADR-0006 decisions 9 and 13); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
+/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, with the owner's marks applied as [`expected_counts`] says, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 9, 11 and 13); fewer are counted only while the owner's undo of marks, or the owner's separation of two purchases that a refused undo names, counts the purchase left out, as [`owner_repairs`] checks; and an undo the engine refuses changes nothing (ADR-0006 decisions 9 and 13); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, except a removed connection's, which the correction ends, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
 fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     let setup = setup();
     let mut bank = setup.bank();
@@ -7485,15 +7502,19 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                         .map(|removed| provided[*removed].0.clone())
                         .collect();
                     let removed_refs: Vec<&str> = removed_ids.iter().map(String::as_str).collect();
-                    let ended =
-                        removed_connections_reports(&setup.path, bank.connection, &removed_refs);
+                    // A removal, and a correction of the amount or posted date, each end the removed connections' links to the transaction (ADR-0013 decision 13, ADR-0006 decision 14).
+                    let mut ending = removed_refs.clone();
+                    if provided[place].1 != key {
+                        ending.push(provided[place].0.as_str());
+                    }
+                    let ended = removed_connections_reports(&setup.path, bank.connection, &ending);
                     setup.provider_changes(&bank, vec![], vec![sent], &removed_refs);
                     no_longer_reported(&mut provided, &ended);
                     corrected = Some(provided[place].0.clone());
                     if let Some(removed) = removed {
                         provided[removed].3 = false;
                     }
-                    // The connection now reports the purchase at the corrected facts, and every other source's report stays as it was: a correction of a transaction another source links is the connection's removal of it and its new report of the corrected purchase (ADR-0006 decision 14).
+                    // The connection now reports the purchase at the corrected facts, and every other source's report stays as it was, except a removed connection's, which the correction ends: a correction of a transaction another source links is the connection's removal of it and its new report of the corrected purchase (ADR-0006 decision 14).
                     provided[place].1 = key;
                 }
             }
