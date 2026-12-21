@@ -4,8 +4,8 @@
 CREATE TABLE refused_transactions (
     id INTEGER PRIMARY KEY,
     provider_connection_id INTEGER NOT NULL REFERENCES provider_connections (id),
-    source_identifier TEXT CHECK (length(source_identifier) >= 1),
-    provider_account TEXT CHECK (length(provider_account) >= 1),
+    source_identifier TEXT CHECK (source_identifier <> ''),
+    provider_account TEXT CHECK (provider_account <> ''),
     amount_text TEXT CHECK (length(amount_text) BETWEEN 1 AND 40 AND amount_text NOT GLOB '*[^0-9.eE+-]*'),
     posted_date TEXT CHECK (posted_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
     reason TEXT NOT NULL CHECK (reason IN ('more_than_two_decimals', 'unreadable', 'unknown_account')),

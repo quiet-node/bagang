@@ -445,7 +445,6 @@ fn state(name: &str) -> rusqlite::Result<&'static str> {
     }
 }
 
-/// A journal value for an absent value: `None` when JSON null.
 /// A refusal keeps no empty text: an empty identifier or account is no identifier or account.
 fn stored_text(text: Option<&str>) -> Option<&str> {
     text.filter(|text| !text.is_empty())
@@ -456,6 +455,7 @@ fn stored_date(date: jiff::civil::Date) -> Option<String> {
     (0..=9999).contains(&date.year()).then(|| date.to_string())
 }
 
+/// A journal value for an absent value: `None` when JSON null.
 fn value(value: serde_json::Value) -> Option<serde_json::Value> {
     (!value.is_null()).then_some(value)
 }
