@@ -422,6 +422,7 @@ fn polled() -> PolledConnection {
         failing: false,
         repair_needed: false,
         repaired_at: None,
+        history_complete: true,
     }
 }
 

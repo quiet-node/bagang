@@ -75,6 +75,8 @@ pub(crate) struct PolledConnection {
     pub(crate) repair_needed: bool,
     /// When the owner last repaired the connection, in milliseconds.
     pub(crate) repaired_at: Option<i64>,
+    /// Whether the provider reported the connection's whole history imported.
+    pub(crate) history_complete: bool,
 }
 
 /// A connection's access token, read for an owner command, and whether the connection was removed. Its `Debug` prints the token as `[redacted]`.
@@ -107,7 +109,7 @@ impl Reader<'_> {
     /// Every connection that is not removed, oldest first, with the state that tells whether its sync is due.
     pub(crate) fn connections_to_poll(&self) -> Result<Vec<PolledConnection>, StorageError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, provider_item, access_token, cursor, last_ok_at, last_error IS NOT NULL, repair_needed_at IS NOT NULL, repaired_at
+            "SELECT id, provider_item, access_token, cursor, last_ok_at, last_error IS NOT NULL, repair_needed_at IS NOT NULL, repaired_at, history_complete
              FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -120,6 +122,7 @@ impl Reader<'_> {
                 failing: row.get(5)?,
                 repair_needed: row.get(6)?,
                 repaired_at: row.get(7)?,
+                history_complete: row.get(8)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
