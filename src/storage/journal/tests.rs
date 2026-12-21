@@ -314,6 +314,7 @@ fn operation_names_are_stable() {
         | Operation::ExcludeImport
         | Operation::RepairConnection
         | Operation::RemoveConnection
+        | Operation::AddAccounts
         | Operation::Undo
         | Operation::ApproveCategoryRequest
         | Operation::DeclineCategoryRequest
@@ -335,6 +336,7 @@ fn operation_names_are_stable() {
         names(Operation::ExcludeImport),
         names(Operation::RepairConnection),
         names(Operation::RemoveConnection),
+        names(Operation::AddAccounts),
         names(Operation::Undo),
         names(Operation::ApproveCategoryRequest),
         names(Operation::DeclineCategoryRequest),
@@ -346,6 +348,7 @@ fn operation_names_are_stable() {
     assert_eq!(
         listed,
         [
+            "add_accounts",
             "approve_category_request",
             "classify",
             "close_account",

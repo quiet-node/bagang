@@ -136,6 +136,7 @@ fn every_error() -> Vec<OpError> {
             state: SignInState::Expired,
         },
         OpError::SignInAnswersInvalid,
+        OpError::NewAccountsInvalid,
         OpError::ConnectionNotFound,
         OpError::ConnectionRemoved,
         OpError::BatchNotFound { batch: BatchId(9) },
@@ -288,7 +289,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::SignInWaiting { .. }
             | OpError::SignInNotFound
             | OpError::SignInNotWaiting { .. }
-            | OpError::SignInAnswersInvalid => {}
+            | OpError::SignInAnswersInvalid
+            | OpError::NewAccountsInvalid => {}
             OpError::ConnectionNotFound | OpError::ConnectionRemoved => {}
             OpError::BatchNotFound { .. }
             | OpError::BatchNotUndoable { .. }
@@ -382,6 +384,7 @@ fn codes_are_stable() {
             "key_removed",
             "key_unknown",
             "merchant_category_conflict",
+            "new_accounts_invalid",
             "not_allowed",
             "not_separable",
             "old_name_taken",
@@ -933,6 +936,8 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("exclude_import", [false, false, false, true]),
     ("repair_connection", [false, false, false, true]),
     ("remove_connection", [false, false, false, true]),
+    ("new_accounts", [false, false, false, true]),
+    ("add_accounts", [false, false, false, true]),
     ("undo", [false, false, true, false]),
     ("list_category_requests", [false, false, false, true]),
     ("approve_category_request", [false, false, false, true]),
@@ -1405,6 +1410,41 @@ async fn run(
             )
             .await
             .map(drop)
+        }
+        "new_accounts" | "add_accounts" => {
+            let path = database.path().to_path_buf();
+            let item = format!("item-{name}-{}", caller_name(&caller));
+            let connection = storage::testing::add_connection(&path, &item, "token");
+            let fake = crate::plaid::tests::serve(vec![crate::plaid::tests::Reply::ok(
+                crate::plaid::tests::fixture("accounts_get.json")
+                    .replace("item-placeholder-1", &item),
+            )])
+            .await;
+            let bank = crate::plaid::Bank::new(Some(fake.client()));
+            if name == "new_accounts" {
+                super::new_accounts(
+                    database,
+                    caller,
+                    super::NewAccountsRequest { connection },
+                    &bank,
+                    now,
+                )
+                .await
+                .map(drop)
+            } else {
+                super::add_accounts(
+                    database,
+                    caller,
+                    super::AddAccountsRequest {
+                        connection,
+                        add: Vec::new(),
+                    },
+                    &bank,
+                    now,
+                )
+                .await
+                .map(drop)
+            }
         }
         "undo" => {
             // Key 1, a full key, classifies; the caller undoes that batch.

@@ -45,6 +45,34 @@ pub(crate) struct RemovedConnection {
     pub(crate) removed: bool,
 }
 
+/// The request of `new_accounts`: the connection whose new accounts are listed, by its identifier.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewAccountsRequest {
+    pub(crate) connection: ConnectionId,
+}
+
+/// The answer of `new_accounts`: each account Plaid reports for the connection that the connection does not hold, with its closed matches.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct NewAccounts {
+    pub(crate) connection: ConnectionId,
+    pub(crate) accounts: Vec<Question>,
+}
+
+/// The request of `add_accounts`: the connection, and each account to add, by Plaid's identifier, with the closed account it is, or none when it is a new account.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AddAccountsRequest {
+    pub(crate) connection: ConnectionId,
+    pub(crate) add: Vec<SignInAnswer>,
+}
+
+/// The answer of `add_accounts`: each account created or reopened, in the order named. Empty when every account named is already held.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct AddedAccounts {
+    pub(crate) accounts: Vec<AccountId>,
+}
+
 /// The request of `sign_in` and `cancel_sign_in`: the sign-in, by its identifier.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -248,6 +276,28 @@ pub(crate) async fn remove_connection(
         .await
         .map_err(gone)??;
     Ok(RemovedConnection { removed })
+}
+
+/// Lists the accounts Plaid reports for `connection` that it does not hold (ADR-0013 decision 14). Not built yet.
+pub(crate) async fn new_accounts(
+    _database: &Database,
+    _caller: Caller,
+    _request: NewAccountsRequest,
+    _bank: &Bank,
+    _now: Timestamp,
+) -> Result<NewAccounts, OpError> {
+    Err(OpError::Internal("new_accounts is not built".into()))
+}
+
+/// Adds the accounts the owner names to `connection` (ADR-0013 decision 14). Not built yet.
+pub(crate) async fn add_accounts(
+    _database: &Database,
+    _caller: Caller,
+    _request: AddAccountsRequest,
+    _bank: &Bank,
+    _now: Timestamp,
+) -> Result<AddedAccounts, OpError> {
+    Err(OpError::Internal("add_accounts is not built".into()))
 }
 
 /// The stored access token of `connection`, and whether it was removed.

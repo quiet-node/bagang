@@ -55,6 +55,8 @@ pub(crate) enum Operation {
     RepairConnection,
     /// The owner's batch that marks a connection removed and closes its accounts (ADR-0013 decision 13). It is never undone.
     RemoveConnection,
+    /// The owner's batch that adds accounts a connection's bank reports after connect (ADR-0013 decision 14). It is never undone.
+    AddAccounts,
     /// An agent's undo of one named batch (ADR-0003 decisions 5 and 8).
     Undo,
     /// The owner's batch that applies an approved category request (ADR-0009 decision 5). Only an owner command undoes it.
@@ -86,6 +88,7 @@ impl Operation {
             Self::ExcludeImport => "exclude_import",
             Self::RepairConnection => "repair_connection",
             Self::RemoveConnection => "remove_connection",
+            Self::AddAccounts => "add_accounts",
             Self::Undo => "undo",
             Self::ApproveCategoryRequest => "approve_category_request",
             Self::DeclineCategoryRequest => "decline_category_request",

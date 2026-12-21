@@ -27,9 +27,10 @@ pub(crate) use accounts::{
 };
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use bank::{
-    AnswerSignInRequest, ConnectBankRequest, RemoveConnectionRequest, RepairConnectionRequest,
-    Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in, connect_bank,
-    remove_connection, repair_connection, settle, sign_in,
+    AddAccountsRequest, AnswerSignInRequest, ConnectBankRequest, NewAccountsRequest,
+    RemoveConnectionRequest, RepairConnectionRequest, Settled, SignInAnswer, SignInRequest,
+    add_accounts, answer_sign_in, cancel_sign_in, connect_bank, new_accounts, remove_connection,
+    repair_connection, settle, sign_in,
 };
 pub(crate) use categories::{Change, EditCategoriesRequest, HeldRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
@@ -412,6 +413,9 @@ pub(crate) enum OpError {
     /// The answers do not name, for each new account with a closed match, one of its matches or none, each closed account once.
     #[error("the answers do not fit the sign-in's questions")]
     SignInAnswersInvalid,
+    /// The accounts named to add do not each name, once, an account the connection's bank reports that the connection does not hold, with one of its closed matches or none, each closed account once (ADR-0013 decision 14).
+    #[error("the accounts named do not fit the connection's new accounts")]
+    NewAccountsInvalid,
     /// No bank connection has this identifier.
     #[error("no bank connection has this identifier")]
     ConnectionNotFound,
@@ -595,6 +599,7 @@ impl OpError {
             Self::SignInNotFound => "sign_in_not_found",
             Self::SignInNotWaiting { .. } => "sign_in_not_waiting",
             Self::SignInAnswersInvalid => "sign_in_answers_invalid",
+            Self::NewAccountsInvalid => "new_accounts_invalid",
             Self::ConnectionNotFound => "connection_not_found",
             Self::ConnectionRemoved => "connection_removed",
             Self::BatchNotFound { .. } => "batch_not_found",
@@ -746,6 +751,9 @@ impl OpError {
             }
             Self::SignInAnswersInvalid => {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
+            }
+            Self::NewAccountsInvalid => {
+                "name each account bagang bank new-accounts lists once, with one of the closed accounts it lists or none, and name each closed account once"
             }
             Self::ConnectionNotFound => {
                 "name a bank connection by the identifier bagang sync-status shows for it"

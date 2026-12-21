@@ -1,7 +1,8 @@
 use super::{
-    AnswerSignInRequest, ConnectBankRequest, RemoveConnectionRequest, RepairConnectionRequest,
-    SignInAnswer, SignInRequest, account_name, answer_sign_in, cancel_sign_in, connect_bank,
-    remove_connection, repair_connection, sign_in,
+    AddAccountsRequest, AnswerSignInRequest, ConnectBankRequest, NewAccountsRequest,
+    RemoveConnectionRequest, RepairConnectionRequest, SignInAnswer, SignInRequest, account_name,
+    add_accounts, answer_sign_in, cancel_sign_in, connect_bank, new_accounts, remove_connection,
+    repair_connection, sign_in,
 };
 use crate::ops::{Caller, OpError};
 use crate::plaid::Bank;
@@ -1218,4 +1219,466 @@ async fn a_removed_connection_s_pending_purchase_leaves_the_pending_line_and_a_r
         (posted.category, posted.category_set_by, posted.counted),
         (Some(food), Some(carried), true)
     );
+}
+
+/// The accounts of `accounts_get.json` with a savings account added, all three with last four digits: the card and the savings account end in 1111.
+fn three_accounts() -> Reply {
+    let mut reported: serde_json::Value =
+        serde_json::from_str(&fixture("accounts_get.json")).unwrap();
+    let accounts = reported["accounts"].as_array_mut().unwrap();
+    accounts[1]["mask"] = serde_json::json!("1111");
+    let mut savings = accounts[0].clone();
+    savings["account_id"] = serde_json::json!("account-savings-1");
+    savings["name"] = serde_json::json!("Savings");
+    savings["mask"] = serde_json::json!("1111");
+    accounts.push(savings);
+    Reply::ok(reported.to_string())
+}
+
+/// A connection Plaid names `item-placeholder-1` that holds only the checking account, as connect left it before the bank reported the card and the savings account.
+fn checking_only(path: &std::path::Path) -> ConnectionId {
+    let connection = add_connection(path, "item-placeholder-1", ACCESS_TOKEN);
+    add_account(path, connection, "account-checking-1");
+    connection
+}
+
+/// A coffee on the checking account, a purchase on the card, and a deposit to the savings account, all posted.
+fn three_purchases() -> Vec<serde_json::Value> {
+    vec![
+        plaid_transaction(
+            "checking-1",
+            "account-checking-1",
+            "4.50",
+            "2026-12-01",
+            false,
+        ),
+        plaid_transaction("card-1", "account-card-1", "30.25", "2026-12-02", false),
+        plaid_transaction("savings-1", "account-savings-1", "-9", "2026-12-03", false),
+    ]
+}
+
+impl Setup {
+    async fn new_accounts(
+        &self,
+        bank: &Bank,
+        connection: ConnectionId,
+    ) -> Result<super::NewAccounts, OpError> {
+        new_accounts(
+            &self.database,
+            Caller::Owner,
+            NewAccountsRequest { connection },
+            bank,
+            now(),
+        )
+        .await
+    }
+
+    async fn add(
+        &self,
+        bank: &Bank,
+        connection: ConnectionId,
+        add: Vec<SignInAnswer>,
+    ) -> Result<super::AddedAccounts, OpError> {
+        add_accounts(
+            &self.database,
+            Caller::Owner,
+            AddAccountsRequest { connection, add },
+            bank,
+            now(),
+        )
+        .await
+    }
+
+    /// Each refusal's identifier and resolution, in the order stored.
+    fn refusals(&self) -> Vec<(Option<String>, String, Option<String>)> {
+        crate::storage::testing::refusals(&self.path)
+            .into_iter()
+            .map(|refusal| (refusal.identifier, refusal.reason, refusal.resolution))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn new_accounts_lists_each_account_plaid_reports_that_the_connection_does_not_hold() {
+    let setup = setup();
+    let connection = checking_only(&setup.path);
+    let closed = add_closed_account(&setup.path, "Old Card", "Placeholder Bank", "1111");
+    let before = batches(&setup.path);
+    let fake = serve(vec![three_accounts()]).await;
+    let listed = setup
+        .new_accounts(&bank_of(&fake), connection)
+        .await
+        .unwrap();
+    assert_eq!(listed.connection, connection);
+    type Shown<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Vec<AccountId>,
+    );
+    let shown: Vec<Shown<'_>> = listed
+        .accounts
+        .iter()
+        .map(|question| {
+            (
+                question.provider_account.as_str(),
+                question.name.as_str(),
+                question.institution.as_deref(),
+                question.last_four.as_deref(),
+                question.matches.iter().map(|account| account.id).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "account-card-1",
+                "Credit Card",
+                Some("Placeholder Bank"),
+                Some("1111"),
+                vec![closed]
+            ),
+            (
+                "account-savings-1",
+                "Savings",
+                Some("Placeholder Bank"),
+                Some("1111"),
+                vec![closed]
+            ),
+        ]
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/accounts/get");
+    assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
+    assert_eq!(batches(&setup.path), before, "listing changes nothing");
+    let printed = serde_json::to_string(&listed).unwrap();
+    assert!(!printed.contains("sentinel"), "{printed}");
+}
+
+#[tokio::test]
+async fn adding_an_account_counts_each_of_its_refused_transactions_once_and_each_held_one_once() {
+    let setup = setup();
+    let connection = checking_only(&setup.path);
+    setup.sync(page("cursor-1", three_purchases())).await;
+    assert_eq!(
+        setup.counted().await.1,
+        1,
+        "only the checking coffee counts"
+    );
+    assert_eq!(
+        stored_connection(&setup.path, connection).cursor,
+        "cursor-1"
+    );
+    let before = batches(&setup.path).len();
+
+    let fake = serve(vec![three_accounts()]).await;
+    let added = setup
+        .add(
+            &bank_of(&fake),
+            connection,
+            vec![answer("account-card-1", None)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.accounts.len(), 1);
+    let stored = batches(&setup.path);
+    assert_eq!(stored.len(), before + 1, "one batch");
+    assert_eq!(
+        stored[before],
+        StoredBatch {
+            actor: "owner".to_owned(),
+            operation: "add_accounts".to_owned(),
+        }
+    );
+    let rows = account_rows(&setup.path);
+    assert_eq!(
+        rows.last().unwrap(),
+        &(
+            "Credit Card".to_owned(),
+            Some("Placeholder Bank".to_owned()),
+            Some("1111".to_owned()),
+            false,
+            Some(connection.0),
+            Some("account-card-1".to_owned()),
+        )
+    );
+    assert_eq!(
+        rows.len(),
+        2,
+        "the savings account the owner did not name is not added"
+    );
+    assert_eq!(
+        stored_connection(&setup.path, connection).cursor,
+        "",
+        "the add empties the bookmark, so the next sync reads the whole history"
+    );
+    assert!(setup.journal_text().contains("account-card-1"));
+    assert!(!setup.journal_text().contains("sentinel"));
+
+    // The whole history again, as Plaid sends it for a fetch with no bookmark.
+    let fake = serve(vec![page("cursor-2", three_purchases())]).await;
+    let mut polled = setup
+        .database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap();
+    let report = crate::sync::sync(&setup.database, &fake.client(), polled.remove(0), now()).await;
+    assert!(!report.failed(), "{}", report.summary());
+    assert!(fake.requests()[0].body.get("cursor").is_none());
+
+    let (_, count, total) = setup.counted().await;
+    assert_eq!((count, total), (2, 450 + 3025), "each counted once");
+    assert_eq!(transactions(&setup.path).len(), 2);
+    assert_eq!(
+        setup.refusals(),
+        [
+            (
+                Some("card-1".to_owned()),
+                "unknown_account".to_owned(),
+                Some("readable".to_owned())
+            ),
+            (
+                Some("savings-1".to_owned()),
+                "unknown_account".to_owned(),
+                None
+            ),
+        ]
+    );
+    assert_eq!(
+        stored_connection(&setup.path, connection).cursor,
+        "cursor-2"
+    );
+
+    // The same page once more changes no count.
+    setup.sync(page("cursor-3", three_purchases())).await;
+    let (_, count, total) = setup.counted().await;
+    assert_eq!((count, total), (2, 3475));
+}
+
+#[tokio::test]
+async fn adding_an_account_can_reopen_one_of_its_closed_matches() {
+    let setup = setup();
+    let connection = checking_only(&setup.path);
+    let closed = add_closed_account(&setup.path, "Old Card", "Placeholder Bank", "1111");
+    let fake = serve(vec![three_accounts(), three_accounts()]).await;
+    let added = setup
+        .add(
+            &bank_of(&fake),
+            connection,
+            vec![answer("account-card-1", Some(closed))],
+        )
+        .await
+        .unwrap();
+    assert_eq!(added.accounts, [closed]);
+    let rows = account_rows(&setup.path);
+    assert_eq!(rows.len(), 2);
+    let reopened = &rows[1];
+    assert!(!reopened.3, "reopened");
+    assert_eq!(reopened.4, Some(connection.0));
+    assert_eq!(reopened.5.as_deref(), Some("account-card-1"));
+    let before = batches(&setup.path).len();
+    let again = setup
+        .add(
+            &bank_of(&fake),
+            connection,
+            vec![answer("account-card-1", Some(closed))],
+        )
+        .await
+        .unwrap();
+    assert!(
+        again.accounts.is_empty(),
+        "the same answer again adds nothing"
+    );
+    assert_eq!(batches(&setup.path).len(), before);
+}
+
+#[tokio::test]
+async fn adding_the_same_accounts_again_writes_no_batch() {
+    let setup = setup();
+    let connection = checking_only(&setup.path);
+    let fake = serve(vec![three_accounts(), three_accounts(), three_accounts()]).await;
+    let bank = bank_of(&fake);
+    setup
+        .add(&bank, connection, vec![answer("account-card-1", None)])
+        .await
+        .unwrap();
+    setup.sync(page("cursor-1", three_purchases())).await;
+    let before = (batches(&setup.path).len(), account_rows(&setup.path));
+    for add in [
+        vec![answer("account-card-1", None)],
+        vec![answer("account-checking-1", None)],
+        vec![],
+    ] {
+        let again = setup.add(&bank, connection, add).await.unwrap();
+        assert!(again.accounts.is_empty());
+    }
+    assert_eq!(
+        (batches(&setup.path).len(), account_rows(&setup.path)),
+        before
+    );
+    assert_eq!(
+        stored_connection(&setup.path, connection).cursor,
+        "cursor-1",
+        "an add that adds nothing keeps the bookmark"
+    );
+}
+
+#[tokio::test]
+async fn a_sync_fetched_from_the_old_bookmark_while_an_account_was_added_saves_nothing() {
+    let setup = setup();
+    let connection = checking_only(&setup.path);
+    setup.sync(page("cursor-1", three_purchases())).await;
+    let mut polled = setup
+        .database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap();
+    let fake = serve(vec![three_accounts()]).await;
+    setup
+        .add(
+            &bank_of(&fake),
+            connection,
+            vec![answer("account-card-1", None)],
+        )
+        .await
+        .unwrap();
+    let held = (transactions(&setup.path).len(), setup.refusals());
+    let stale = serve(vec![page(
+        "cursor-stale",
+        vec![plaid_transaction(
+            "card-2",
+            "account-card-1",
+            "12",
+            "2026-12-04",
+            false,
+        )],
+    )])
+    .await;
+    crate::sync::sync(&setup.database, &stale.client(), polled.remove(0), now()).await;
+    assert_eq!(stale.requests()[0].body["cursor"], "cursor-1");
+    assert_eq!(stored_connection(&setup.path, connection).cursor, "");
+    assert_eq!((transactions(&setup.path).len(), setup.refusals()), held);
+}
+
+#[tokio::test]
+async fn adding_accounts_refuses_answers_that_do_not_fit_and_saves_nothing() {
+    let setup = setup();
+    let connection = checking_only(&setup.path);
+    let closed = add_closed_account(&setup.path, "Old Card", "Placeholder Bank", "1111");
+    let other = add_closed_account(&setup.path, "Other Card", "Placeholder Bank", "2222");
+    let fake = serve((0..5).map(|_| three_accounts()).collect()).await;
+    let bank = bank_of(&fake);
+    let before = (batches(&setup.path).len(), account_rows(&setup.path));
+    for add in [
+        vec![answer("account-unknown-1", None)],
+        vec![
+            answer("account-card-1", None),
+            answer("account-card-1", None),
+        ],
+        vec![answer("account-card-1", Some(other))],
+        vec![
+            answer("account-card-1", Some(closed)),
+            answer("account-savings-1", Some(closed)),
+        ],
+        vec![answer("account-checking-1", Some(closed))],
+    ] {
+        let error = setup.add(&bank, connection, add.clone()).await.unwrap_err();
+        assert!(
+            matches!(error, OpError::NewAccountsInvalid),
+            "{add:?}: {error}"
+        );
+        assert_eq!(error.code(), "new_accounts_invalid");
+    }
+    assert_eq!(
+        (batches(&setup.path).len(), account_rows(&setup.path)),
+        before
+    );
+}
+
+#[tokio::test]
+async fn new_accounts_and_adding_them_refuse_a_removed_or_unknown_connection_with_no_call_to_plaid()
+{
+    let setup = setup();
+    checking_only(&setup.path);
+    let removed = ConnectionId(1);
+    crate::storage::testing::remove_connection(&setup.path, "item-placeholder-1");
+    let fake = serve(vec![]).await;
+    let bank = bank_of(&fake);
+    let before = batches(&setup.path).len();
+    for (connection, code) in [
+        (removed, "connection_removed"),
+        (ConnectionId(99), "connection_not_found"),
+    ] {
+        let error = setup.new_accounts(&bank, connection).await.unwrap_err();
+        assert_eq!(error.code(), code);
+        let error = setup
+            .add(&bank, connection, vec![answer("account-card-1", None)])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code);
+    }
+    assert!(fake.requests().is_empty());
+    assert_eq!(batches(&setup.path).len(), before);
+}
+
+#[tokio::test]
+async fn agents_may_not_list_or_add_new_accounts() {
+    let setup = setup();
+    let connection = checking_only(&setup.path);
+    let fake = serve(vec![]).await;
+    let bank = bank_of(&fake);
+    let listed = new_accounts(
+        &setup.database,
+        agent(),
+        NewAccountsRequest { connection },
+        &bank,
+        now(),
+    )
+    .await
+    .map(drop);
+    let added = add_accounts(
+        &setup.database,
+        agent(),
+        AddAccountsRequest {
+            connection,
+            add: vec![answer("account-card-1", None)],
+        },
+        &bank,
+        now(),
+    )
+    .await
+    .map(drop);
+    for error in [listed, added] {
+        assert!(matches!(error, Err(OpError::NotAllowed)), "{error:?}");
+    }
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn the_new_accounts_requests_refuse_unknown_fields() {
+    assert!(serde_json::from_str::<NewAccountsRequest>(r#"{"connection": 1}"#).is_ok());
+    assert!(serde_json::from_str::<NewAccountsRequest>(r#"{"connection": 1, "x": 1}"#).is_err());
+    let request: AddAccountsRequest = serde_json::from_str(
+        r#"{"connection": 1, "add": [{"provider_account": "a"}, {"provider_account": "b", "same_as": 3}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        request.add,
+        [answer("a", None), answer("b", Some(AccountId(3)))]
+    );
+    for body in [
+        r#"{"connection": 1}"#,
+        r#"{"connection": 1, "add": [], "x": 1}"#,
+        r#"{"connection": 1, "add": [{"provider_account": "a", "x": 1}]}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<AddAccountsRequest>(body).is_err(),
+            "{body}"
+        );
+    }
 }

@@ -361,7 +361,7 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::ConnectionNotFound
         | OpError::CategoryRequestNotFound { .. } => StatusCode::NOT_FOUND,
         OpError::ConnectionRemoved => StatusCode::CONFLICT,
-        OpError::SignInAnswersInvalid => StatusCode::BAD_REQUEST,
+        OpError::SignInAnswersInvalid | OpError::NewAccountsInvalid => StatusCode::BAD_REQUEST,
         OpError::BatchNotFound { .. } => StatusCode::NOT_FOUND,
         OpError::BatchNotUndoable { .. } => StatusCode::FORBIDDEN,
         OpError::AlreadyUndone { .. } => StatusCode::CONFLICT,

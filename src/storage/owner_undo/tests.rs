@@ -369,6 +369,7 @@ fn every_batch_but_an_owner_s_exclusion_or_close_is_refused_and_nothing_is_writt
         "connect_bank",
         "repair_connection",
         "remove_connection",
+        "add_accounts",
         "undo",
     ] {
         refused.push(setup.seed("owner", None, operation));
