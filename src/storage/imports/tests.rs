@@ -6254,6 +6254,120 @@ fn excluding_one_of_two_sources_of_the_transaction_a_live_row_is_marked_onto_is_
     assert_eq!(setup.counted(), (1, 400));
 }
 
+// The owner's exclusion of an import that would leave a purchase counted more often than a live source reports it (ADR-0006 decision 17, issue #272).
+
+impl Setup {
+    /// The provider's `p-1` at 400 (T1), the first file's two purchases at 450 (T2 and T3), the owner's mark of T2 as a duplicate of T1, then a second file's copy at 450, which joins T3. Returns the first file.
+    fn two_files_and_a_mark(&self, bank: &Bank) -> ImportId {
+        let (first, _) = a_file_s_row_marked_onto_the_provider_s_copy(self, bank);
+        let second = self
+            .import(
+                bank.account,
+                Format::Csv,
+                vec![row(None, 450, "2026-12-01", "BUS")],
+            )
+            .unwrap();
+        assert_eq!((second.added, second.linked), (0, 1));
+        assert_eq!(
+            count(
+                &self.path,
+                "SELECT transaction_id FROM transaction_links WHERE file_import_id = 2"
+            ),
+            3,
+            "the second file's copy joins T3"
+        );
+        first
+    }
+
+    /// [`Setup::two_files_and_a_mark`], then the provider's correction of `p-1` to 450, whose link stays on T1 (decision 6). Returns the first file.
+    fn two_files_a_mark_and_a_correction(&self, bank: &Bank) -> ImportId {
+        let first = self.two_files_and_a_mark(bank);
+        correct_p1(self, bank, &[]);
+        assert_eq!(
+            self.counted(),
+            (2, 900),
+            "the first file reports two purchases"
+        );
+        first
+    }
+
+    /// The owner's exclusion of `import`, which must be refused with `exclusion_would_count_twice` naming `transactions`, and must change nothing: no transaction, mark, link, journal entry, or batch, and the import stays live.
+    fn exclusion_refused_as_counting_twice(&self, import: ImportId, transactions: &[i64]) {
+        let before = self.snapshot();
+        let counted = self.counted();
+        let refused = self.exclude(import);
+        let named: Vec<TransactionId> = transactions.iter().copied().map(TransactionId).collect();
+        assert!(
+            matches!(
+                &refused,
+                Err(StorageError::ExclusionWouldCountTwice { import: excluded, transactions })
+                    if *excluded == import && *transactions == named
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(self.snapshot(), before, "a refusal changes nothing");
+        assert_eq!(self.counted(), counted);
+        assert!(
+            file_imports(path(self))
+                .iter()
+                .any(|stored| stored.id == import && !stored.excluded),
+            "the import stays live"
+        );
+    }
+}
+
+#[test]
+fn excluding_a_file_whose_marked_row_held_a_second_copy_of_the_provider_s_corrected_purchase_is_refused_and_changes_nothing()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let first = setup.two_files_a_mark_and_a_correction(&bank);
+    setup.exclusion_refused_as_counting_twice(first, &[1, 3]);
+    assert_eq!(setup.counted(), (2, 900));
+}
+
+#[test]
+fn excluding_the_file_once_the_owner_marks_the_second_file_s_copy_as_a_duplicate_of_the_provider_s_is_accepted_and_undone()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let first = setup.two_files_a_mark_and_a_correction(&bank);
+    mark(&setup, 3, 1);
+    let (Some(exclusion), true) = setup.exclude(first).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    assert_eq!(
+        setup.counted(),
+        (1, 450),
+        "the provider and the second file each report one copy"
+    );
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(
+        setup.counted(),
+        (1, 450),
+        "the marks still hold, so the file's copies count through T1"
+    );
+}
+
+#[test]
+fn excluding_a_file_that_counts_no_purchase_past_a_live_source_is_accepted_and_its_undo_restores_the_count()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let first = setup.two_files_and_a_mark(&bank);
+    assert_eq!(setup.counted(), (2, 850));
+    let (Some(exclusion), true) = setup.exclude(first).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    assert_eq!(
+        setup.counted(),
+        (2, 850),
+        "the provider reports T1 and the second file T3"
+    );
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(setup.counted(), (2, 850));
+}
+
 #[test]
 fn undoing_an_exclusion_whose_row_the_owner_marked_as_a_duplicate_of_the_provider_s_copy_moves_no_link()
  {
@@ -7229,6 +7343,48 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                                 "the refusal names the purchase the exclusion would leave counted nowhere"
                             );
                         }
+                        Err(StorageError::ExclusionWouldCountTwice {
+                            import: named,
+                            transactions,
+                        }) => {
+                            prop_assert_eq!(named, import.0);
+                            prop_assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
+                            // The refusal is due: on a copy, the exclusion counts the copies named more often than a live source reports them (ADR-0006 decision 17).
+                            let dir = tempfile::tempdir().unwrap();
+                            let copy = dir.path().join(DATABASE_FILE);
+                            rusqlite::Connection::open(&setup.path)
+                                .unwrap()
+                                .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+                                .unwrap();
+                            let conn = rusqlite::Connection::open(&copy).unwrap();
+                            conn.execute(
+                                "UPDATE file_imports SET excluded = 1 WHERE id = ?1",
+                                [named.0],
+                            )
+                            .unwrap();
+                            let ids = serde_json::json!(
+                                transactions
+                                    .iter()
+                                    .map(|transaction| transaction.0)
+                                    .collect::<Vec<_>>()
+                            )
+                            .to_string();
+                            let beyond: Vec<i64> = conn
+                                .prepare(crate::storage::owner_undo::COUNTED_BEYOND_REPORTED)
+                                .unwrap()
+                                .query_map([ids], |row| row.get(0))
+                                .unwrap()
+                                .collect::<Result<_, _>>()
+                                .unwrap();
+                            prop_assert_eq!(
+                                beyond,
+                                transactions
+                                    .iter()
+                                    .map(|transaction| transaction.0)
+                                    .collect::<Vec<_>>(),
+                                "the refusal names the copies the exclusion would count past a live source"
+                            );
+                        }
                         Err(other) => return Err(TestCaseError::fail(format!("{other:?}"))),
                     }
                 }
@@ -7641,10 +7797,9 @@ fn a_file_s_two_purchases_a_second_file_s_copy_of_one_a_mark_and_a_provider_step
                 let steps = (provider_step, &order[..=done]);
                 let before = setup.snapshot();
                 let answer = match step {
-                    TwoRowsStep::Exclude => {
-                        exclusion = setup.exclude(file).unwrap().0;
-                        Ok(())
-                    }
+                    TwoRowsStep::Exclude => setup.exclude(file).map(|(batch, _)| {
+                        exclusion = batch;
+                    }),
                     TwoRowsStep::Provider => {
                         if provider_step == ProviderStep::Corrects {
                             correct_p1(&setup, &bank, &[]);
@@ -7657,15 +7812,20 @@ fn a_file_s_two_purchases_a_second_file_s_copy_of_one_a_mark_and_a_provider_step
                         }
                         Ok(())
                     }
-                    TwoRowsStep::UndoExclusion => {
-                        setup.undo_exclusion(exclusion.unwrap()).map(|_| ())
-                    }
+                    // The exclusion was refused, so there is none to undo.
+                    TwoRowsStep::UndoExclusion => match exclusion {
+                        Some(exclusion) => setup.undo_exclusion(exclusion).map(|_| ()),
+                        None => Ok(()),
+                    },
                     TwoRowsStep::UndoMark => setup.undo_mark(mark).map(|_| ()),
                     TwoRowsStep::Mark => unreachable!("the mark is made before every order"),
                 };
                 match answer {
                     Ok(()) => {}
-                    Err(StorageError::UndoWouldCountTwice { .. }) => {
+                    Err(
+                        StorageError::UndoWouldCountTwice { .. }
+                        | StorageError::ExclusionWouldCountTwice { .. },
+                    ) => {
                         if setup.snapshot() != before {
                             wrong.push(format!("{steps:?}: a refusal changed the data"));
                         }
