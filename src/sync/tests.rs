@@ -608,6 +608,58 @@ async fn a_login_the_bank_requires_again_marks_the_connection_for_repair_until_a
 }
 
 #[tokio::test]
+async fn a_refused_grant_of_access_marks_the_connection_for_repair() {
+    let setup = setup();
+    let (report, _) = setup
+        .sync(
+            vec![Reply::status(400, fixture("error_access_not_granted.json"))],
+            1,
+        )
+        .await;
+    assert!(report.failed(), "{report:?}");
+    assert_eq!(
+        repair_times(setup.path(), setup.connection),
+        (Some(at(1).as_millisecond()), None)
+    );
+}
+
+#[tokio::test]
+async fn a_locked_or_unfinished_login_tells_the_owner_what_to_do_and_asks_for_no_repair() {
+    for (file, words) in [
+        ("error_item_locked.json", "unlock"),
+        (
+            "error_insufficient_credentials.json",
+            "connect the bank again",
+        ),
+    ] {
+        let setup = setup();
+        let (report, _) = setup.sync(vec![Reply::status(400, fixture(file))], 1).await;
+        let Outcome::Failed { reason } = &report.outcome else {
+            panic!("{report:?}");
+        };
+        assert!(reason.contains(words), "{file}: {reason}");
+        assert!(!reason.contains("Plaid"), "{file}: {reason}");
+        if file == "error_item_locked.json" {
+            assert!(
+                !reason.contains("connect the bank"),
+                "unlocking is the only step: {reason}"
+            );
+        }
+        assert_eq!(
+            connection(setup.path(), setup.connection)
+                .last_error
+                .as_deref(),
+            Some(reason.as_str())
+        );
+        assert_eq!(
+            repair_times(setup.path(), setup.connection),
+            (None, None),
+            "{file}: update mode does not fix it"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_connection_that_needs_repair_is_shown_in_accounts_and_sync_status_until_an_update_succeeds()
  {
     let setup = setup();
