@@ -7595,6 +7595,20 @@ proptest! {
 }
 
 #[test]
+fn every_order_refuses_an_exclusion_that_counts_the_provider_s_corrected_purchase_twice_and_its_hint_lets_it_through()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 1), (1, 1)]),
+        Step::Mark(0, 0),
+        Step::Import(vec![(1, 1)]),
+        Step::Modify(0, (1, 1), None),
+        Step::Exclude(0),
+    ])
+    .unwrap();
+}
+
+#[test]
 fn every_order_carries_no_category_from_a_copy_another_live_source_keeps_counted() {
     every_order(vec![
         Step::Sync(vec![(0, 1, false), (0, 1, false)]),
@@ -8154,6 +8168,16 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                                     .collect::<Vec<_>>(),
                                 "the refusal names the copies the exclusion would count past a live source"
                             );
+                            follow_hint(
+                                &setup.path,
+                                &model_before,
+                                OwnerStep::Exclude(named.0),
+                                &StorageError::ExclusionWouldCountTwice {
+                                    import: named,
+                                    transactions,
+                                },
+                                &format!("step {done}"),
+                            )?;
                         }
                         Err(other) => return Err(TestCaseError::fail(format!("{other:?}"))),
                     }
