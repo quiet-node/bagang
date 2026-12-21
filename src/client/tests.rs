@@ -697,3 +697,24 @@ async fn following_an_expired_connect_or_repair_ends_at_once_as_an_engine_error(
     }
     served.stop().await;
 }
+
+#[test]
+fn following_an_expired_connect_or_repair_prints_its_expired_notice() {
+    // The command writes the notice to its own standard error, so this runs the test above in a child process of this test binary and reads what it wrote.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "client::tests::following_an_expired_connect_or_repair_ends_at_once_as_an_engine_error",
+            "--exact",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stderr).unwrap();
+    for notice in [
+        super::expired_notice("bagang bank connect", true),
+        super::expired_notice("bagang bank repair 1", false),
+    ] {
+        assert_eq!(printed.matches(&notice).count(), 1, "{printed}");
+    }
+}
