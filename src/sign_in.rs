@@ -3,7 +3,7 @@
 //! A finished connect's public token is exchanged once, and the connection it gives is held in the sign-in until the owner's answers finish it, or at once when no new account matches a closed one. A finished repair is recorded in one owner batch, with no exchange, and its connection keeps its stored token. The server resumes the open sign-in at its start, and waits for each task to end its step at a stop.
 
 use crate::ops::{Settled, settle};
-use crate::plaid::{Bank, PlaidClient, SessionResult};
+use crate::plaid::{Bank, PlaidClient, PlaidError, SessionResult};
 use crate::scheduler::sources;
 use crate::storage::{
     Database, Ending, HeldConnection, RepairEnd, SignIn, SignInKind, SignInState,
@@ -132,7 +132,10 @@ async fn step(
     }
 }
 
-/// Asks Plaid for the result of a waiting sign-in, ends it once its address expired, and exchanges a finished connect's public token.
+/// Plaid's error code for a public token it cannot exchange: one that expired after 30 minutes, one that is not valid, or one of another environment.
+const INVALID_PUBLIC_TOKEN: &str = "INVALID_PUBLIC_TOKEN";
+
+/// Asks Plaid for the result of a waiting sign-in, ends it once its address expired, and exchanges a finished connect's public token. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed.
 async fn waiting(
     database: &Database,
     client: &PlaidClient,
@@ -182,6 +185,25 @@ async fn waiting(
             };
             store(database, client, session, held, now).await
         }
+        Err(PlaidError::Refused {
+            code: Some(code), ..
+        }) if code.as_str() == INVALID_PUBLIC_TOKEN => refused(database, session, now).await,
+        Err(error) => failed(&error, Watch::Waiting),
+    }
+}
+
+/// Ends a connect whose public token Plaid refused: no later exchange of it can succeed. The engine never received the connection's access token, so it cannot remove a connection Plaid may have made.
+async fn refused(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
+    match database.end_sign_in(session.id, Ending::Expired, now).await {
+        Ok(Ok(_)) => {
+            tracing::warn!(
+                op = "connect_bank",
+                reason = INVALID_PUBLIC_TOKEN,
+                "Plaid refused the public token of a finished bank sign-in: it expired after the 30 minutes Plaid keeps it, it is not valid, or it belongs to another Plaid environment than the stored keys. The sign-in ended with no connection. Run bagang bank connect to try again. The engine never received an access token, so it cannot remove a connection Plaid may have made"
+            );
+            Watch::Done
+        }
+        Ok(Err(error)) => failed(&error, Watch::Waiting),
         Err(error) => failed(&error, Watch::Waiting),
     }
 }
