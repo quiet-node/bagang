@@ -309,6 +309,17 @@ async fn a_login_error_asks_for_a_repair() {
 }
 
 #[tokio::test]
+async fn a_refused_grant_of_access_asks_for_a_repair() {
+    let fake = serve(vec![Reply::status(
+        400,
+        fixture("error_access_not_granted.json"),
+    )])
+    .await;
+    let error = fake.client().remove(&access_token()).await.unwrap_err();
+    assert!(matches!(error, PlaidError::LoginRequired), "{error:?}");
+}
+
+#[tokio::test]
 async fn an_unknown_connection_is_reported_as_gone() {
     let fake = serve(vec![Reply::status(
         400,
