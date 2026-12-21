@@ -129,7 +129,7 @@ BASE = {
     "README.md": "# demo\n",
 }
 
-# Each case: name, commits on the branch (each {path: text}), environment, expected exit code, text the output must hold.
+# Each case: name, commits on the branch (each {path: text}), environment, expected exit code, pattern the output must match.
 E2E_CASES = [
     ("a fix whose new test fails on the old code",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add"}, 0, "| fail/fail | pass/pass |"),
@@ -181,7 +181,7 @@ COMMAND_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add"},
      [rf"head build: cd (\S+) && CARGO_TARGET_DIR=\1/target {BUILD}\n",
       rf"merge base build: cd (\S+)/old && CARGO_TARGET_DIR=\1/old-target {BUILD}\n",
-      rf"old side build, the head's test files on the merge base [0-9a-f]{{40}}: cd (\S+)/old && CARGO_TARGET_DIR=\1/old-target {BUILD}\n",
+      rf"old side build, the head's test files on the merge base \([0-9a-f]{{40}}\): cd (\S+)/old && CARGO_TARGET_DIR=\1/old-target {BUILD}\n",
       rf"head list: cd (\S+) && \1/target{BINARY} --list --format terse\n",
       rf"merge base list: cd (\S+)/old && \1/old-target{BINARY} --list --format terse\n",
       rf"old run: cd (\S+)/old && \1/old-target{BINARY} {RUN_ADDS}\n",
@@ -226,21 +226,24 @@ MAIN_NEXT_TO_STUB = LIB.replace("}\n\n#[cfg(test)]", "}\n// add ends here\n#[cfg
 SUB_RIGHT_LIB = LIB.replace("#[cfg(test)]", "pub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]")
 
 # Each case: name, commits on the branch before main moves, commits on main, commits on the branch
-# after it merges main, environment, expected exit code, text the output must hold.
+# after it merges main, environment, expected exit code, pattern the output must match.
 MERGE_CASES = [
     ("a stub commit first, then a merge of main that changed a test file",
      [{"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
-     {"PR_BRANCH": "fix/1-sub"}, 0, "| fail/fail | pass/pass |"),
+     {"PR_BRANCH": "fix/1-sub"}, 0,
+     r"(?=[\s\S]*\| fail/fail \| pass/pass \|)[\s\S]*do not build on the merge base \(([0-9a-f]{40})\)[\s\S]*"
+     r"old side apply, the first commit's changes to other files on the merge base \1: cd \S+ && git diff --binary '([0-9a-f]{40})\^' \2 "
+     r"[^\n]*\| git apply --3way\n- old side build, the head's test files on the merge base \(\1\) with the first commit's changes \(\2\) applied: "),
     ("a first commit whose new test already passes, then a merge of main that changed a test file",
      [{"src/lib.rs": SUB_RIGHT_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
-     {"PR_BRANCH": "fix/1-sub"}, 1, "passes on the old code and is not listed under Guard tests:"),
+     {"PR_BRANCH": "fix/1-sub"}, 1, re.escape("passes on the old code and is not listed under Guard tests:")),
     ("a stub commit whose replay on the merge base conflicts falls back to the first commit itself",
      [{"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}, {"src/lib.rs": STUB_TOP + LIB}], [{"src/lib.rs": MAIN_NEXT_TO_STUB}],
      [{"src/lib.rs": STUB_TOP.replace("_a", "a").replace("_b", "b").replace("    0", "    a - b") + MAIN_NEXT_TO_STUB}],
-     {"PR_BRANCH": "fix/1-sub"}, 0, "| fail/fail | pass/pass |"),
+     {"PR_BRANCH": "fix/1-sub"}, 0, re.escape("| fail/fail | pass/pass |")),
 ]
 
-# Each case: name, base files, commits on the branch, environment, expected exit code, text the output must hold.
+# Each case: name, base files, commits on the branch, environment, expected exit code, pattern the output must match.
 BASE_CASES = [
     ("a CLI fix proved by an integration test that runs the binary",
      BIN_BASE, [{"src/main.rs": BIN_FIXED, "tests/cli.rs": BIN_PRINTS}], {"PR_BRANCH": "fix/1-cli"}, 0, "| fail/fail | pass/pass |"),
@@ -403,10 +406,10 @@ def main():
         if not ok:
             failures += 1
             print(output)
-    for name, commits, main_commits, after_merge, environment, expected, text in MERGE_CASES:
+    for name, commits, main_commits, after_merge, environment, expected, pattern in MERGE_CASES:
         total += 1
         code, output = run_case(commits, environment, timeout=300, main_commits=main_commits, after_merge=after_merge)
-        ok = code == expected and text in output
+        ok = code == expected and re.search(pattern, output) is not None
         print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
         if not ok:
             failures += 1
