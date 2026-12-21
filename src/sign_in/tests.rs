@@ -354,6 +354,11 @@ async fn a_finished_connect_whose_public_token_plaid_refuses_ends_after_one_exch
     assert!(!logged.contains("sentinel"), "{logged}");
     assert!(!logged.contains("hosted.plaid.example"), "{logged}");
     assert!(logged.contains("bagang bank connect"), "{logged}");
+    // Plaid refuses a public token that expired, that is not valid, or that belongs to another environment than the keys.
+    assert!(logged.contains("expired after the 30 minutes"), "{logged}");
+    assert!(logged.contains("is not valid"), "{logged}");
+    assert!(logged.contains("another Plaid environment"), "{logged}");
+    assert!(!logged.contains("as it came after"), "{logged}");
 }
 
 #[tokio::test]

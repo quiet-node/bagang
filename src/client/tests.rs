@@ -173,6 +173,28 @@ fn a_connect_expired_notice_says_the_engine_cannot_remove_a_connection_plaid_may
     assert!(!notice.contains("cannot remove"), "{notice}");
 }
 
+#[test]
+fn the_expired_notice_names_every_cause_of_its_kind_and_no_other() {
+    // A connect ends as expired when its address expires, when Plaid refuses its result, or when Plaid no longer knows the connection it made.
+    let notice = super::expired_notice("bagang bank connect", true);
+    assert!(notice.contains("its address expired"), "{notice}");
+    assert!(notice.contains("Plaid refused its result"), "{notice}");
+    assert!(
+        notice.contains("Plaid no longer knows the connection it made"),
+        "{notice}"
+    );
+    assert!(!notice.contains("too late"), "{notice}");
+    assert!(!notice.contains("never received"), "{notice}");
+    // A repair ends as expired when its address expires, or when its connection was removed meanwhile; it never exchanges a result.
+    let notice = super::expired_notice("bagang bank repair 3", false);
+    assert!(notice.contains("its address expired"), "{notice}");
+    assert!(
+        notice.contains("the connection was removed while it was repaired"),
+        "{notice}"
+    );
+    assert!(!notice.contains("refused"), "{notice}");
+}
+
 /// The notice of the `check_restore` answers below.
 const SENT_NOTICE: &str = "Each one is lost with its Plaid Trial slot.";
 
