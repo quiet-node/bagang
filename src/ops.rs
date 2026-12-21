@@ -480,7 +480,7 @@ pub(crate) enum OpError {
         transaction: TransactionId,
         of: TransactionId,
     },
-    /// The owner's exclusion of an import would count a purchase more often than the live source that reports the most of its copies, on the transactions named (ADR-0006 decision 16).
+    /// The owner's exclusion of an import would count a purchase more often than the live source that reports the most of its copies, on the transactions named (ADR-0006 decision 17).
     #[error("excluding import {} would count one purchase more often than a live source reports it, on transactions {}", import.0, transactions.iter().map(|transaction| transaction.0.to_string()).collect::<Vec<_>>().join(", "))]
     ExclusionWouldCountTwice {
         import: ImportId,

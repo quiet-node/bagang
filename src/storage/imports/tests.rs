@@ -6254,7 +6254,7 @@ fn excluding_one_of_two_sources_of_the_transaction_a_live_row_is_marked_onto_is_
     assert_eq!(setup.counted(), (1, 400));
 }
 
-// The owner's exclusion of an import that would leave a purchase counted more often than a live source reports it (ADR-0006 decision 16, issue #272).
+// The owner's exclusion of an import that would leave a purchase counted more often than a live source reports it (ADR-0006 decision 17, issue #272).
 
 impl Setup {
     /// The provider's `p-1` at 400 (T1), the first file's two purchases at 450 (T2 and T3), the owner's mark of T2 as a duplicate of T1, then a second file's copy at 450, which joins T3. Returns the first file.
@@ -7349,7 +7349,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                         }) => {
                             prop_assert_eq!(named, import.0);
                             prop_assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
-                            // The refusal is due: on a copy, the exclusion counts the copies named more often than a live source reports them (ADR-0006 decision 16).
+                            // The refusal is due: on a copy, the exclusion counts the copies named more often than a live source reports them (ADR-0006 decision 17).
                             let dir = tempfile::tempdir().unwrap();
                             let copy = dir.path().join(DATABASE_FILE);
                             rusqlite::Connection::open(&setup.path)

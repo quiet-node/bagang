@@ -139,7 +139,7 @@ impl Journal<'_> {
         })
     }
 
-    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false. The exclusion is refused, and nothing changes, when it would leave a purchase a live source reports counted nowhere: a marked transaction with a live link from another source whose marks lead to a transaction only this import keeps counted (ADR-0006 decision 15). It is refused too, with [`StorageError::ExclusionWouldCountTwice`], when it would leave a purchase of a transaction the import links, or of one its marks lead to, counted more often than the live source that reports the most of its copies (ADR-0006 decision 16).
+    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false. The exclusion is refused, and nothing changes, when it would leave a purchase a live source reports counted nowhere: a marked transaction with a live link from another source whose marks lead to a transaction only this import keeps counted (ADR-0006 decision 15). It is refused too, with [`StorageError::ExclusionWouldCountTwice`], when it would leave a purchase of a transaction the import links, or of one its marks lead to, counted more often than the live source that reports the most of its copies (ADR-0006 decision 17).
     pub(crate) fn exclude_import(&mut self, import: ImportId) -> Result<bool, StorageError> {
         let excluded: bool = self
             .tx
@@ -209,7 +209,7 @@ impl Journal<'_> {
         Ok(true)
     }
 
-    /// The transactions `import` links, live or not, and each transaction their marks lead to: those whose purchases its exclusion can leave counted past a live source (ADR-0006 decision 16).
+    /// The transactions `import` links, live or not, and each transaction their marks lead to: those whose purchases its exclusion can leave counted past a live source (ADR-0006 decision 17).
     fn reached_by(&self, import: ImportId) -> Result<Vec<TransactionId>, StorageError> {
         let mut statement = self.tx.prepare(
             "WITH RECURSIVE reached(id) AS (
