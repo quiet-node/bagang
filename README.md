@@ -70,7 +70,7 @@ Run every command below in a terminal, under your own account. Each step has one
 
 ### 2. Try a bank in Plaid's Sandbox first
 
-The Sandbox is Plaid's practice bank, with made-up accounts. It uses none of your ten real connections, and one data folder holds one Plaid environment, so the Sandbox gets a folder and a server of its own beside the real one. Do these two steps first, then steps 3 to 8 below in the same terminal talk to the Sandbox server.
+Plaid has two environments. **Sandbox** is Plaid's practice bank: made-up accounts, free, and no real bank is reached. **Production** reaches your real bank. On Plaid's Trial plan, Production allows 10 connections in total, and a connection is never given back, even when you remove it ([ADR-0013](docs/decisions/0013-bank-client-and-connecting-a-bank.md)). The Sandbox uses none of the ten. One data folder holds one environment, chosen when you store the keys in step 3, so the Sandbox gets a folder and a server of its own beside the real one. Do these two steps first, then steps 3 to 8 below in the same terminal talk to the Sandbox server.
 
 1. Make the folder and name a port other than 12507, which the installed server uses:
 
