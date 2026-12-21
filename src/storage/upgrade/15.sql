@@ -6,7 +6,7 @@ CREATE TABLE refused_transactions (
     provider_connection_id INTEGER NOT NULL REFERENCES provider_connections (id),
     source_identifier TEXT CHECK (source_identifier <> ''),
     provider_account TEXT CHECK (provider_account <> ''),
-    amount_text TEXT CHECK (length(amount_text) BETWEEN 1 AND 40 AND json_valid(amount_text) AND json_type(amount_text) IN ('integer', 'real')),
+    amount_text TEXT CHECK (length(amount_text) BETWEEN 1 AND 40 AND amount_text NOT GLOB '*[^0-9.eE+-]*' AND json_valid(amount_text) AND json_type(amount_text) IN ('integer', 'real')),
     posted_date TEXT CHECK (posted_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
     reason TEXT NOT NULL CHECK (reason IN ('more_than_two_decimals', 'unreadable', 'unknown_account')),
     refused_batch_id INTEGER NOT NULL REFERENCES batches (id),
