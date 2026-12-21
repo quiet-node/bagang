@@ -32,6 +32,10 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/remove_key", post(remove_key))
         .route("/owner/backup", post(backup))
         .route("/owner/list_accounts", post(list_accounts))
+        .route(
+            "/owner/accounts_and_sync_status",
+            post(accounts_and_sync_status),
+        )
         .route("/owner/create_account", post(create_account))
         .route("/owner/close_account", post(close_account))
         .route("/owner/set_plaid_keys", post(set_plaid_keys))
@@ -101,6 +105,14 @@ async fn backup(
             )
             .await
         }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn accounts_and_sync_status(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => ops::accounts_and_sync_status(&database, Caller::Owner, request).await,
         Err(error) => Err(error),
     };
     answer(result)

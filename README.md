@@ -119,7 +119,7 @@ It prints an address on Plaid's hosted page. Open it in a browser, on any device
 bagang account list
 ```
 
-This lists your accounts, closed ones included. It needs no key. The engine then polls the bank about every 4 hours while it runs. To see each account's connection state and the last backup, run `bagang sync-status`. That command needs a key: for a one-off check, set `BAGANG_API_KEY` to a `read-only` key in that terminal window only. An account marked `needs_repair` needs step 8.
+This lists your accounts, closed ones included. It needs no key. The engine then polls the bank about every 4 hours while it runs. To see each account's connection state and the last backup, run `bagang sync-status --owner`. It needs no key. Each connection shows its last successful sync in `last_ok_at` and, while a sync is failing, the reason in `error`. An account marked `needs_repair` needs step 8. An agent reads the same with `bagang sync-status` and a `read-only` or `full` key.
 
 ### 7. Backups
 
@@ -135,11 +135,11 @@ Backups go in a `backups` folder inside the data folder. A backup holds your ful
 {"backups_folder": "/Volumes/Backup/bagang"}
 ```
 
-The data folder is `~/Library/Application Support/bagang` on macOS and `~/.local/share/bagang` on Linux. If the other disk is not connected, the daily backup fails, and `bagang sync-status` shows the failure. Keep the `port` line in the file if you set one. To restart the installed server, run `launchctl kickstart -k gui/$(id -u)/com.github.quiet-node.bagang` on macOS or `systemctl --user restart bagang.service` on Linux. Restore a backup with `bagang restore <file>`: it backs up the current database first and asks before it loses a bank connection made after the backup.
+The data folder is `~/Library/Application Support/bagang` on macOS and `~/.local/share/bagang` on Linux. If the other disk is not connected, the daily backup fails, and `bagang sync-status --owner` shows the failure. Keep the `port` line in the file if you set one. To restart the installed server, run `launchctl kickstart -k gui/$(id -u)/com.github.quiet-node.bagang` on macOS or `systemctl --user restart bagang.service` on Linux. Restore a backup with `bagang restore <file>`: it backs up the current database first and asks before it loses a bank connection made after the backup.
 
 ### 8. Repair or remove a connection
 
-- When the bank asks you to sign in again, `bagang sync-status` shows `needs_repair`. Run `bagang bank repair <connection>` with the connection's identifier from `bagang sync-status`. It prints an address to open in a browser. The stored connection is kept and no new one is used.
+- When the bank asks you to sign in again, `bagang sync-status --owner` shows `needs_repair`. Run `bagang bank repair <connection>` with the connection's identifier from `bagang sync-status --owner`. It prints an address to open in a browser. The stored connection is kept and no new one is used.
 - To stop a connection, run `bagang bank remove <connection>`. Polling stops and its accounts close, and their transactions stay counted. A removal cannot be undone, and a real connection's Trial slot is not given back.
 
 ### Sleep, restart and logs
