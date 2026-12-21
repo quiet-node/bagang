@@ -3,7 +3,7 @@
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
 use super::rules::Setter;
 use super::undo::Category;
-use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageError};
+use super::{AccountId, BatchId, CategoryId, Database, Job, Reader, Reply, StorageError};
 use crate::plaid::{Changes, Environment, History};
 use crate::secret::Secret;
 use jiff::Timestamp;
@@ -67,6 +67,16 @@ pub(crate) struct PolledConnection {
     pub(crate) access_token: Secret,
     /// The stored bookmark, empty before the first fetch.
     pub(crate) cursor: String,
+    /// When a sync last succeeded, in milliseconds, or `None` before the first.
+    pub(crate) last_ok_at: Option<i64>,
+    /// Whether the last sync failed.
+    pub(crate) failing: bool,
+    /// Whether Plaid asked for a repair that the owner has not made.
+    pub(crate) repair_needed: bool,
+    /// When the owner last repaired the connection, in milliseconds.
+    pub(crate) repaired_at: Option<i64>,
+    /// When the bank poll last failed, in milliseconds, or `None` when it never failed.
+    pub(crate) poll_failed_at: Option<i64>,
 }
 
 /// A connection's access token, read for an owner command, and whether the connection was removed. Its `Debug` prints the token as `[redacted]`.
@@ -96,17 +106,24 @@ pub(crate) struct Applied {
 }
 
 impl Reader<'_> {
-    /// Every connection that is not removed, oldest first.
+    /// Every connection that is not removed, oldest first, with the state that tells whether its sync is due.
     pub(crate) fn connections_to_poll(&self) -> Result<Vec<PolledConnection>, StorageError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, provider_item, access_token, cursor FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
+            "SELECT id, provider_item, access_token, cursor, last_ok_at, last_error IS NOT NULL, repair_needed_at IS NOT NULL, repaired_at,
+                    (SELECT last_failure_at FROM scheduled_jobs WHERE name = ?1)
+             FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
         )?;
-        let rows = statement.query_map([], |row| {
+        let rows = statement.query_map([Job::BankPoll.name()], |row| {
             Ok(PolledConnection {
                 id: ConnectionId(row.get(0)?),
                 provider_item: row.get(1)?,
                 access_token: Secret::new(row.get(2)?),
                 cursor: row.get(3)?,
+                last_ok_at: row.get(4)?,
+                failing: row.get(5)?,
+                repair_needed: row.get(6)?,
+                repaired_at: row.get(7)?,
+                poll_failed_at: row.get(8)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
