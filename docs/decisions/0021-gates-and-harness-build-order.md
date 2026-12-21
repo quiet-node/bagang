@@ -71,7 +71,7 @@ The following was checked on 2026-12-05.
 
 What stops a push to the default branch in these bypass forms is GitHub's ruleset of decision 5, on since the repository went public on 2026-12-07 (decision 22); the deny rule is guidance for the common forms.
 
-So the deny rule stops the common forms of a push to the default branch only, as the Consequences below say, and on the owner's machine a user-level hook enforces it. At the time of the trial, nothing on GitHub's side bound: the CI check reported a failure and nothing stopped a merge while it was red. Since 2026-12-07 the ruleset of decisions 5 to 7 binds every actor, the owner included, so the deny rule is fast local feedback and the ruleset is the gate (decision 22).
+So the deny rule stops the common forms of a push to the default branch only, as the Consequences below say, and on the owner's machine a user-level hook enforces it. At the time of the trial of 2026-12-07, nothing on GitHub's side bound: the CI check reported a failure and nothing stopped a merge while it was red. Since 2026-12-07 the ruleset of decisions 5 to 7 binds every actor, the owner included, so the deny rule is fast local feedback and the ruleset is the gate (decision 22).
 
 ### Merge gates
 
