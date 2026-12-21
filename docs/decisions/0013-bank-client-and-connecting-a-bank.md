@@ -30,7 +30,7 @@ The following was checked on 2026-12-06.
 - **History depth is set once.** A sign-in session asks for a number of days of transaction history. The default is 90 days, and it cannot be changed after the connection is made. Some banks return less than was asked for.
 - **The first fetch can be empty.** Right after a connection is made, a fetch of transaction changes can return nothing while Plaid is still loading the history. Each response carries an update status, `transactions_update_status`, which reads `HISTORICAL_UPDATE_COMPLETE` once the whole history is loaded.
 - **A posted transaction names the pending one it replaces.** Plaid gives it the field `pending_transaction_id`. The field can be empty.
-- **Repair has its own mode.** Plaid's update mode opens a sign-in session for a connection that already exists, so the owner signs in again without a new connection being made. Plaid reports a connection that needs it with the error `ITEM_LOGIN_REQUIRED`.
+- **Repair has its own mode.** Plaid's update mode opens a sign-in session for a connection that already exists, so the owner signs in again without a new connection being made. Plaid reports a connection that needs it with the error `ITEM_LOGIN_REQUIRED` or `ACCESS_NOT_GRANTED`. Two other errors need a step at the bank that update mode does not do: `ITEM_LOCKED` (unlock the account at the bank) and `INSUFFICIENT_CREDENTIALS` (connect the bank again). They set no repair; the connection's error tells the owner what to do.
 - **An account's identifier can change.** Plaid may give an account a new `account_id` when it cannot match the account to the one it knew.
 
 ## Decision

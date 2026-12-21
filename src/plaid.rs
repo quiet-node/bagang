@@ -79,7 +79,7 @@ pub(crate) enum PlaidError {
     /// Plaid answered with success, but not with the fields the engine needs.
     #[error("Plaid sent a response the engine could not read")]
     Unreadable,
-    /// The connection needs the owner to sign in again: Plaid's `ITEM_LOGIN_REQUIRED` (ADR-0013 decision 6).
+    /// The connection needs the owner to sign in again: Plaid's `ITEM_LOGIN_REQUIRED`, or `ACCESS_NOT_GRANTED`. Plaid documents both as fixed by update mode (ADR-0013 decision 6).
     #[error("the bank connection needs the owner to sign in again")]
     LoginRequired,
     /// Plaid no longer knows the connection: Plaid's `ITEM_NOT_FOUND` (ADR-0013 decision 13).
@@ -142,7 +142,7 @@ impl PlaidError {
             .ok()
             .and_then(WireError::code);
         match code.as_ref().map(PlaidCode::as_str) {
-            Some("ITEM_LOGIN_REQUIRED") => Self::LoginRequired,
+            Some("ITEM_LOGIN_REQUIRED" | "ACCESS_NOT_GRANTED") => Self::LoginRequired,
             Some("ITEM_NOT_FOUND") => Self::ConnectionGone,
             _ => Self::Refused {
                 status: status.as_u16(),
