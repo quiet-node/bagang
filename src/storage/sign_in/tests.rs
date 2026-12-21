@@ -779,3 +779,380 @@ fn only_a_waiting_repair_finishes_as_a_repair() {
     assert_eq!(setup.finish_repair(SignInId(99)), RepairEnd::NotWaiting);
     assert_eq!(batches(&setup.path).len(), 1);
 }
+
+impl Setup {
+    fn add(
+        &self,
+        connection: ConnectionId,
+        accounts: Vec<NewAccount>,
+    ) -> Result<Vec<AccountId>, StorageError> {
+        self.database
+            .add_accounts(connection, accounts, at(8))
+            .blocking_recv()
+            .unwrap()
+    }
+
+    fn connection_accounts(&self, connection: ConnectionId) -> Vec<(String, AccountId)> {
+        self.database
+            .read(move |reader| reader.connection_accounts(connection))
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+    }
+
+    fn set_cursor(&self, connection: ConnectionId, cursor: &str) {
+        self.raw()
+            .execute(
+                "UPDATE provider_connections SET cursor = ?1 WHERE id = ?2",
+                rusqlite::params![cursor, connection.0],
+            )
+            .unwrap();
+    }
+
+    fn cursor(&self, connection: ConnectionId) -> String {
+        crate::storage::testing::connection(&self.path, connection).cursor
+    }
+
+    /// Adds a closed account with no connection, whose institution and last four digits may be missing.
+    fn closed_account_missing(
+        &self,
+        institution: Option<&str>,
+        last_four: Option<&str>,
+    ) -> AccountId {
+        let conn = self.raw();
+        conn.execute(
+            "INSERT INTO accounts (name, institution, last_four, closed) VALUES ('Old checking', ?1, ?2, 1)",
+            rusqlite::params![institution, last_four],
+        )
+        .unwrap();
+        AccountId(conn.last_insert_rowid())
+    }
+
+    fn account_count(&self) -> i64 {
+        self.raw()
+            .query_row("SELECT count(*) FROM accounts", [], |row| row.get(0))
+            .unwrap()
+    }
+}
+
+#[test]
+fn adding_accounts_to_an_unknown_or_removed_connection_is_refused_and_writes_no_batch() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    setup
+        .database
+        .remove_gone_connection(connection, at(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let before = (
+        batches(&setup.path),
+        entries(&setup.path),
+        setup.account_count(),
+    );
+    let accounts = || vec![plaid_account("account-checking-1", Some("0000"), None)];
+    assert!(matches!(
+        setup.add(ConnectionId(99), accounts()),
+        Err(StorageError::ConnectionNotFound)
+    ));
+    assert!(matches!(
+        setup.add(connection, accounts()),
+        Err(StorageError::ConnectionRemoved)
+    ));
+    assert_eq!(
+        (
+            batches(&setup.path),
+            entries(&setup.path),
+            setup.account_count()
+        ),
+        before
+    );
+}
+
+#[test]
+fn an_added_reopen_that_does_not_fit_is_refused_and_nothing_is_saved() {
+    let setup = setup();
+    let live = add_connection(&setup.path, "item-live", ACCESS_TOKEN);
+    let other = add_connection(&setup.path, "item-other", "sentinel-other-token");
+    setup.set_cursor(live, "bookmark-1");
+    let joined_live =
+        setup.closed_account("Placeholder Bank", "0000", Some((other, "other-account")));
+    let no_institution = setup.closed_account_missing(None, Some("0000"));
+    let no_last_four = setup.closed_account_missing(Some("Placeholder Bank"), None);
+    let before = (
+        batches(&setup.path),
+        entries(&setup.path),
+        setup.account_count(),
+    );
+    let refused = [
+        vec![plaid_account("a", Some("0000"), Some(joined_live))],
+        vec![plaid_account("a", Some("0000"), Some(no_institution))],
+        vec![NewAccount {
+            institution: None,
+            ..plaid_account("a", Some("0000"), Some(no_institution))
+        }],
+        vec![plaid_account("a", Some("0000"), Some(no_last_four))],
+        vec![plaid_account("a", None, Some(no_last_four))],
+        vec![
+            plaid_account("new-account", Some("2222"), None),
+            plaid_account("a", Some("0000"), Some(joined_live)),
+        ],
+    ];
+    for accounts in refused {
+        let label = format!("{accounts:?}");
+        assert!(
+            matches!(
+                setup.add(live, accounts),
+                Err(StorageError::SignInAnswersInvalid)
+            ),
+            "{label}"
+        );
+        assert_eq!(
+            (
+                batches(&setup.path),
+                entries(&setup.path),
+                setup.account_count()
+            ),
+            before,
+            "{label}"
+        );
+        assert_eq!(setup.cursor(live), "bookmark-1", "{label}");
+    }
+    assert_eq!(
+        setup.account_row(joined_live),
+        (
+            "Old checking".to_owned(),
+            true,
+            Some(other.0),
+            Some("other-account".to_owned())
+        )
+    );
+}
+
+#[test]
+fn an_added_account_reopens_a_closed_one_of_a_removed_connection_onto_the_live_one() {
+    let setup = setup();
+    let gone = add_connection(&setup.path, "item-old", "sentinel-old-token");
+    setup
+        .raw()
+        .execute(
+            "UPDATE provider_connections SET removed_at = 1 WHERE id = ?1",
+            [gone.0],
+        )
+        .unwrap();
+    let from_removed =
+        setup.closed_account("Placeholder Bank", "0000", Some((gone, "old-account")));
+    let live = add_connection(&setup.path, "item-live", ACCESS_TOKEN);
+    let before = entries(&setup.path).len();
+    let added = setup
+        .add(
+            live,
+            vec![plaid_account(
+                "account-checking-2",
+                Some("0000"),
+                Some(from_removed),
+            )],
+        )
+        .unwrap();
+    assert_eq!(added, [from_removed]);
+    assert_eq!(
+        setup.account_row(from_removed),
+        (
+            "Old checking".to_owned(),
+            false,
+            Some(live.0),
+            Some("account-checking-2".to_owned())
+        )
+    );
+    let changes: Vec<FieldChange> = entries(&setup.path)[before..]
+        .iter()
+        .map(|entry| {
+            (
+                entry.record.1,
+                entry.field.clone(),
+                entry.old.clone(),
+                entry.new.clone(),
+            )
+        })
+        .collect();
+    let s = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        changes,
+        [
+            (from_removed.0, s("closed"), s("true"), s("false")),
+            (
+                from_removed.0,
+                s("provider_connection"),
+                Some(gone.0.to_string()),
+                Some(live.0.to_string())
+            ),
+            (
+                from_removed.0,
+                s("provider_account"),
+                s("\"old-account\""),
+                s("\"account-checking-2\"")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_add_is_one_owner_batch_that_journals_each_new_and_reopened_account_and_empties_the_bookmark()
+{
+    let setup = setup();
+    let live = add_connection(&setup.path, "item-live", ACCESS_TOKEN);
+    let held = crate::storage::testing::add_account(&setup.path, live, "account-checking-1");
+    let unjoined = setup.closed_account("Placeholder Bank", "1111", None);
+    setup.set_cursor(live, "bookmark-1");
+    let before = (batches(&setup.path).len(), entries(&setup.path).len());
+    let added = setup
+        .add(
+            live,
+            vec![
+                plaid_account("account-checking-1", Some("0000"), None),
+                plaid_account("account-card-1", Some("2222"), None),
+                plaid_account("account-savings-1", Some("1111"), Some(unjoined)),
+            ],
+        )
+        .unwrap();
+    assert_eq!(added.len(), 2, "the held account is skipped");
+    let card = added[0];
+    assert_ne!(card, held);
+    assert_eq!(added[1], unjoined);
+    let stored = batches(&setup.path);
+    assert_eq!(stored.len(), before.0 + 1);
+    assert_eq!(
+        stored[before.0],
+        StoredBatch {
+            actor: "owner".to_owned(),
+            operation: "add_accounts".to_owned()
+        }
+    );
+    let batch = crate::storage::testing::batch_ids(&setup.path)[before.0];
+    let journal = entries(&setup.path);
+    let rows: Vec<_> = journal[before.1..]
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry.batch, batch);
+            (
+                entry.record,
+                entry.field.clone(),
+                entry.old.clone(),
+                entry
+                    .new
+                    .as_deref()
+                    .map(|new| serde_json::from_str::<serde_json::Value>(new).unwrap()),
+            )
+        })
+        .collect();
+    use serde_json::json;
+    assert_eq!(
+        rows,
+        [
+            (
+                ("account_id", card.0),
+                None,
+                None,
+                Some(
+                    json!({"name": "Checking", "institution": "Placeholder Bank", "last_four": "2222", "closed": false, "provider_connection": live.0, "provider_account": "account-card-1"})
+                )
+            ),
+            (
+                ("account_id", unjoined.0),
+                Some("closed".to_owned()),
+                Some("true".to_owned()),
+                Some(json!(false))
+            ),
+            (
+                ("account_id", unjoined.0),
+                Some("provider_connection".to_owned()),
+                Some("null".to_owned()),
+                Some(json!(live.0))
+            ),
+            (
+                ("account_id", unjoined.0),
+                Some("provider_account".to_owned()),
+                Some("null".to_owned()),
+                Some(json!("account-savings-1"))
+            ),
+        ]
+    );
+    assert_eq!(
+        setup.account_row(card),
+        (
+            "Checking".to_owned(),
+            false,
+            Some(live.0),
+            Some("account-card-1".to_owned())
+        )
+    );
+    assert_eq!(
+        setup.cursor(live),
+        "",
+        "the bookmark is emptied so the next sync reads the whole history"
+    );
+    for entry in journal {
+        let text = format!("{:?} {:?} {:?}", entry.field, entry.old, entry.new);
+        assert!(!text.contains("sentinel"), "{text}");
+        assert!(!text.contains("bookmark"), "{text}");
+    }
+}
+
+#[test]
+fn connection_accounts_are_the_connection_s_accounts_closed_included_by_plaid_identifier() {
+    let setup = setup();
+    let live = add_connection(&setup.path, "item-live", ACCESS_TOKEN);
+    let other = add_connection(&setup.path, "item-other", "sentinel-other-token");
+    let open_account = crate::storage::testing::add_account(&setup.path, live, "account-1");
+    crate::storage::testing::add_account(&setup.path, other, "account-other");
+    let closed = setup.closed_account("Placeholder Bank", "0000", Some((live, "account-2")));
+    setup.closed_account("Placeholder Bank", "0000", None);
+    assert!(
+        setup
+            .raw()
+            .execute(
+                "INSERT INTO accounts (name, provider_connection_id) VALUES ('Joined', ?1)",
+                [live.0],
+            )
+            .is_err(),
+        "the schema holds no joined account without Plaid's identifier"
+    );
+    assert_eq!(
+        setup.connection_accounts(live),
+        [
+            ("account-1".to_owned(), open_account),
+            ("account-2".to_owned(), closed)
+        ]
+    );
+    assert_eq!(setup.connection_accounts(ConnectionId(99)), []);
+}
+
+#[test]
+fn a_repeated_add_of_accounts_already_held_writes_no_batch_and_keeps_the_bookmark() {
+    let setup = setup();
+    let live = add_connection(&setup.path, "item-live", ACCESS_TOKEN);
+    let unjoined = setup.closed_account("Placeholder Bank", "1111", None);
+    let accounts = || {
+        vec![
+            plaid_account("account-card-1", Some("2222"), None),
+            plaid_account("account-savings-1", Some("1111"), Some(unjoined)),
+        ]
+    };
+    assert_eq!(setup.add(live, accounts()).unwrap().len(), 2);
+    setup.set_cursor(live, "bookmark-2");
+    let before = (
+        batches(&setup.path),
+        entries(&setup.path),
+        setup.account_count(),
+    );
+    assert_eq!(setup.add(live, accounts()).unwrap(), []);
+    assert_eq!(
+        (
+            batches(&setup.path),
+            entries(&setup.path),
+            setup.account_count()
+        ),
+        before
+    );
+    assert_eq!(setup.cursor(live), "bookmark-2");
+}

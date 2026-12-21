@@ -1684,3 +1684,105 @@ fn the_new_accounts_requests_refuse_unknown_fields() {
         );
     }
 }
+
+#[tokio::test]
+async fn new_accounts_and_adding_them_need_the_plaid_keys_and_save_nothing() {
+    let setup = setup();
+    let connection = checking_only(&setup.path);
+    let before = batches(&setup.path);
+    let bank = Bank::default();
+    let error = setup.new_accounts(&bank, connection).await.unwrap_err();
+    assert_eq!(error.code(), "plaid_keys_missing");
+    let error = setup
+        .add(&bank, connection, vec![answer("account-card-1", None)])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "plaid_keys_missing");
+    assert_eq!(batches(&setup.path), before);
+}
+
+#[tokio::test]
+async fn new_accounts_and_adding_them_refuse_what_plaid_answers_wrongly_and_save_nothing() {
+    let mut other: serde_json::Value = serde_json::from_str(&fixture("accounts_get.json")).unwrap();
+    other["item"]["item_id"] = "item-other".into();
+    let cases = [
+        (
+            400,
+            fixture("error_item_not_found.json"),
+            "connection_removed",
+        ),
+        (200, other.to_string(), "internal"),
+        (503, fixture("error_rate_limit.json"), "plaid_unreachable"),
+    ];
+    for (status, body, code) in cases {
+        let setup = setup();
+        let connection = checking_only(&setup.path);
+        let before = (batches(&setup.path), account_rows(&setup.path));
+        let fake = serve(vec![
+            Reply::status(status, body.clone()),
+            Reply::status(status, body),
+        ])
+        .await;
+        let bank = bank_of(&fake);
+        let error = setup.new_accounts(&bank, connection).await.unwrap_err();
+        assert_eq!(error.code(), code);
+        let error = setup
+            .add(&bank, connection, vec![answer("account-card-1", None)])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code);
+        let paths: Vec<_> = fake.requests().into_iter().map(|r| r.path).collect();
+        assert_eq!(paths, ["/accounts/get", "/accounts/get"], "{code}");
+        assert_eq!(
+            (batches(&setup.path), account_rows(&setup.path)),
+            before,
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn adding_a_held_account_named_as_the_same_held_account_adds_nothing() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-placeholder-1", ACCESS_TOKEN);
+    let checking = add_account(&setup.path, connection, "account-checking-1");
+    let before = (batches(&setup.path), account_rows(&setup.path));
+    let fake = serve(vec![three_accounts()]).await;
+    let added = setup
+        .add(
+            &bank_of(&fake),
+            connection,
+            vec![answer("account-checking-1", Some(checking))],
+        )
+        .await
+        .unwrap();
+    assert!(added.accounts.is_empty());
+    assert_eq!((batches(&setup.path), account_rows(&setup.path)), before);
+}
+
+#[tokio::test]
+async fn an_empty_add_calls_no_plaid_and_a_repeat_calls_only_accounts_get() {
+    let setup = setup();
+    let connection = checking_only(&setup.path);
+    let before = batches(&setup.path);
+    let fake = serve(vec![]).await;
+    let added = setup
+        .add(&bank_of(&fake), connection, vec![])
+        .await
+        .unwrap();
+    assert!(added.accounts.is_empty());
+    assert!(fake.requests().is_empty());
+    let fake = serve(vec![three_accounts()]).await;
+    let added = setup
+        .add(
+            &bank_of(&fake),
+            connection,
+            vec![answer("account-checking-1", None)],
+        )
+        .await
+        .unwrap();
+    assert!(added.accounts.is_empty());
+    let paths: Vec<_> = fake.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, ["/accounts/get"]);
+    assert_eq!(batches(&setup.path), before);
+}
