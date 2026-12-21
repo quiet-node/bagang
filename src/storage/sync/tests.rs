@@ -491,6 +491,162 @@ fn each_refused_transaction_is_kept_journaled_and_the_bookmark_still_moves() {
     assert!(!printed.contains("SHOP"), "{printed}");
 }
 
+/// The update applies, the bookmark moves to `cursor`, and the one refusal kept is `expected`.
+fn assert_kept(setup: &Setup, changes: Changes, cursor: &str, expected: StoredRefusal) {
+    let applied = setup.try_apply(changes, 0).unwrap();
+    assert_eq!(applied.refused, 1);
+    assert!(applied.batch.is_some());
+    assert_eq!(connection(path(setup), setup.connection).cursor, cursor);
+    assert_eq!(refusals(path(setup)), [expected]);
+}
+
+/// A date its column cannot hold, such as one before year 0, is kept as no date, so the refusal is still kept and the bookmark still moves.
+#[test]
+fn a_refusal_dated_before_year_zero_is_kept_with_no_date() {
+    let setup = setup();
+    let mut changes = update(vec![], vec![], &[], "c1");
+    changes.refused = vec![Refusal {
+        date: Some(day("-000001-01-01")),
+        ..refusal(Some("t-1"), Refused::MoreThanTwoDecimals, List::Added, 0)
+    }];
+    assert_kept(
+        &setup,
+        changes,
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: Some("t-1".to_owned()),
+            account: Some("account-checking-1".to_owned()),
+            amount_text: Some("12.345".to_owned()),
+            posted_date: None,
+            reason: "more_than_two_decimals".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+#[test]
+fn a_transaction_for_an_unknown_account_dated_before_year_zero_is_kept_with_no_date() {
+    let setup = setup();
+    let mut unknown = posted("t-1", 100, "2026-12-01", "A");
+    unknown.account_id = "account-new-7".to_owned();
+    unknown.date = day("-009999-01-01");
+    assert_kept(
+        &setup,
+        update(vec![unknown], vec![], &[], "c1"),
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: Some("t-1".to_owned()),
+            account: Some("account-new-7".to_owned()),
+            amount_text: Some("1.00".to_owned()),
+            posted_date: None,
+            reason: "unknown_account".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+/// The last day the date type holds still fits its column.
+#[test]
+fn a_refusal_dated_on_the_last_day_of_year_9999_keeps_its_date() {
+    let setup = setup();
+    assert!(Date::new(10_000, 1, 1).is_err(), "no later date is read");
+    let mut changes = update(vec![], vec![], &[], "c1");
+    changes.refused = vec![Refusal {
+        date: Some(day("9999-12-31")),
+        ..refusal(Some("t-1"), Refused::MoreThanTwoDecimals, List::Added, 0)
+    }];
+    assert_kept(
+        &setup,
+        changes,
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: Some("t-1".to_owned()),
+            account: Some("account-checking-1".to_owned()),
+            amount_text: Some("12.345".to_owned()),
+            posted_date: Some("9999-12-31".to_owned()),
+            reason: "more_than_two_decimals".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+/// An empty account identifier is no account: the transaction is kept as a refusal with no account.
+#[test]
+fn a_transaction_with_an_empty_account_identifier_is_kept_with_no_account() {
+    let setup = setup();
+    let mut unknown = posted("t-1", 100, "2026-12-01", "A");
+    unknown.account_id = String::new();
+    assert_kept(
+        &setup,
+        update(vec![unknown], vec![], &[], "c1"),
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: Some("t-1".to_owned()),
+            account: None,
+            amount_text: Some("1.00".to_owned()),
+            posted_date: Some("2026-12-01".to_owned()),
+            reason: "unknown_account".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+/// An empty transaction identifier is no identifier: the refusal is kept with none, and so cannot be resolved later.
+#[test]
+fn a_transaction_for_an_unknown_account_with_an_empty_identifier_is_kept_with_no_identifier() {
+    let setup = setup();
+    let mut unknown = posted("", 100, "2026-12-01", "A");
+    unknown.account_id = "account-new-7".to_owned();
+    assert_kept(
+        &setup,
+        update(vec![unknown], vec![], &[], "c1"),
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: None,
+            account: Some("account-new-7".to_owned()),
+            amount_text: Some("1.00".to_owned()),
+            posted_date: Some("2026-12-01".to_owned()),
+            reason: "unknown_account".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+#[test]
+fn a_refusal_with_an_empty_identifier_and_account_is_kept_with_neither() {
+    let setup = setup();
+    let mut changes = update(vec![], vec![], &[], "c1");
+    changes.refused = vec![Refusal {
+        account_id: Some(String::new()),
+        ..refusal(Some(""), Refused::Unreadable, List::Added, 0)
+    }];
+    assert_kept(
+        &setup,
+        changes,
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: None,
+            account: None,
+            amount_text: Some("12.345".to_owned()),
+            posted_date: Some("2026-12-01".to_owned()),
+            reason: "unreadable".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
 /// The bank's latest word on a refused identifier resolves it: a readable copy is taken in and resolves it as readable, a removal resolves it as removed, and a new refusal resolves it as refused again and is kept open. Each resolution is journaled in the update's batch.
 #[test]
 fn a_later_update_resolves_a_refusal_by_the_bank_s_latest_word() {
