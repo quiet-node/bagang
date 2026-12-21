@@ -163,9 +163,12 @@ async fn connect_asks_plaid_for_730_days_of_history_on_its_hosted_page() {
     let started = setup.connect(&bank).await.unwrap();
     assert_eq!(started.state, SignInState::Waiting);
     assert_eq!(started.url.expose(), URL);
+    // The address stops working 4 hours after creation, before the link token's expiration.
     assert_eq!(
         started.expires_at,
-        "2026-12-08T10:30:00Z".parse::<jiff::Timestamp>().unwrap()
+        now()
+            .checked_add(jiff::SignedDuration::from_hours(4))
+            .unwrap()
     );
     let shown = serde_json::to_value(&started).unwrap();
     assert_eq!(shown["url"], URL, "the owner is shown the address");
@@ -178,9 +181,31 @@ async fn connect_asks_plaid_for_730_days_of_history_on_its_hosted_page() {
         requests[0].body["products"],
         serde_json::json!(["transactions"])
     );
-    assert!(requests[0].body["hosted_link"].is_object());
+    assert_eq!(
+        requests[0].body["hosted_link"]["url_lifetime_seconds"],
+        4 * 60 * 60
+    );
     assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
     assert!(batches(&setup.path).is_empty(), "a sign-in writes no batch");
+    setup.sign_ins.stop().await;
+}
+
+#[tokio::test]
+async fn the_status_of_a_waiting_sign_in_shows_when_its_address_stops_working() {
+    let setup = setup();
+    let fake = serve(vec![created()]).await;
+    let bank = bank_of(&fake);
+    let started = setup.connect(&bank).await.unwrap();
+    let view = setup.view(&bank, started.id).await.unwrap();
+    assert_eq!(view.state, SignInState::Waiting);
+    assert_eq!(
+        view.expires_at,
+        now()
+            .checked_add(jiff::SignedDuration::from_hours(4))
+            .unwrap()
+    );
+    assert_eq!(view.expires_at, started.expires_at);
+    assert_eq!(fake.requests().len(), 1, "the status asks Plaid nothing");
     setup.sign_ins.stop().await;
 }
 
@@ -678,6 +703,13 @@ async fn repair_opens_an_update_mode_sign_in_from_the_stored_token_and_makes_no_
     let started = setup.repair(&bank, connection).await.unwrap();
     assert_eq!(started.state, SignInState::Waiting);
     assert_eq!(started.url.expose(), URL);
+    // The address stops working 4 hours after creation, before the link token's expiration.
+    assert_eq!(
+        started.expires_at,
+        now()
+            .checked_add(jiff::SignedDuration::from_hours(4))
+            .unwrap()
+    );
     let shown = serde_json::to_value(&started).unwrap();
     assert!(!shown.to_string().contains("sentinel"), "{shown}");
     let again = setup.repair(&bank, connection).await.unwrap();
@@ -688,7 +720,10 @@ async fn repair_opens_an_update_mode_sign_in_from_the_stored_token_and_makes_no_
     assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
     assert!(requests[0].body.get("products").is_none());
     assert!(requests[0].body.get("transactions").is_none());
-    assert!(requests[0].body["hosted_link"].is_object());
+    assert_eq!(
+        requests[0].body["hosted_link"]["url_lifetime_seconds"],
+        4 * 60 * 60
+    );
     let session = setup
         .database
         .read(move |reader| reader.sign_in(started.id))
@@ -697,6 +732,7 @@ async fn repair_opens_an_update_mode_sign_in_from_the_stored_token_and_makes_no_
         .unwrap()
         .unwrap();
     assert_eq!(session.kind, SignInKind::Repair(connection));
+    assert_eq!(session.expires_at, started.expires_at);
     assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
     assert_eq!(
         batches(&setup.path).len(),
