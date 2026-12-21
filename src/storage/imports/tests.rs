@@ -7493,6 +7493,23 @@ fn hinted(
         (OwnerStep::Exclude(_), StorageError::ExclusionLeavesUncounted { transaction, .. }) => {
             Ok((vec![OwnerStep::Undo(kept_by(transaction.0)?.0)], true))
         }
+        // Mark one copy named, never a transaction a mark keeps, as a duplicate of another copy named of the same amount and posted date, then exclude the import again.
+        (OwnerStep::Exclude(_), StorageError::ExclusionWouldCountTwice { transactions, .. }) => {
+            let named: Vec<i64> = transactions
+                .iter()
+                .map(|transaction| transaction.0)
+                .collect();
+            named
+                .iter()
+                .filter(|copy| !model.marks.iter().any(|mark| mark.2 == **copy))
+                .find_map(|&copy| {
+                    named
+                        .iter()
+                        .find(|other| **other != copy && facts(**other) == facts(copy))
+                        .map(|&other| (vec![OwnerStep::Mark(copy, other)], true))
+                })
+                .ok_or_else(none)
+        }
         _ => Err(none()),
     }
 }
@@ -8555,13 +8572,6 @@ fn every_second_file_order() -> Vec<Vec<TwoRowsStep>> {
 #[test]
 fn a_file_s_two_purchases_a_second_file_s_copy_of_one_a_mark_and_a_provider_step_count_each_purchase_once_in_every_order()
  {
-    if crate::testing::exempt_until_fixed(
-        272,
-        "an exclusion leaves a purchase counted more often than a live source reports it",
-        true,
-    ) {
-        return;
-    }
     let orders = every_second_file_order();
     assert_eq!(orders.len(), 12);
     let mut wrong = Vec::new();
