@@ -1,11 +1,11 @@
 use super::{Applied, ConnectionId, TransactionId};
 use crate::bank_text::BankText;
 use crate::money::Cents;
-use crate::plaid::{Changes, History, Removed, Skipped, Transaction};
+use crate::plaid::{Changes, History, List, Refusal, Refused, Removed, Skipped, Transaction};
 use crate::storage::testing::{
-    StoredLink, account_closed, add_account, add_connection, add_rule, add_spending_category,
-    batches, classify, connection, entries, fail_links_to, links, repair_times, stop_failing_links,
-    transactions, undo_rule,
+    StoredLink, StoredRefusal, account_closed, add_account, add_connection, add_rule,
+    add_spending_category, batches, classify, connection, entries, fail_links_to, links, refusals,
+    repair_times, stop_failing_links, transactions, undo_rule,
 };
 use crate::storage::{AccountId, BatchId, DATABASE_FILE, Database, Opened, open};
 use jiff::Timestamp;
@@ -87,6 +87,7 @@ fn update(
             })
             .collect(),
         skipped: Skipped::default(),
+        refused: Vec::new(),
         cursor: cursor.to_owned(),
         history: History::Complete,
     }
@@ -292,7 +293,7 @@ fn applying_the_same_update_twice_changes_nothing_more() {
 }
 
 #[test]
-fn a_transaction_for_an_account_this_connection_does_not_hold_is_skipped_and_counted() {
+fn a_transaction_for_an_account_this_connection_does_not_hold_is_kept_as_a_refusal_not_stored() {
     let setup = setup();
     let other = add_connection(path(&setup), "item-2", "sentinel-other-token");
     add_account(path(&setup), other, "account-savings-9");
@@ -307,9 +308,515 @@ fn a_transaction_for_an_account_this_connection_does_not_hold_is_skipped_and_cou
         0,
     );
     assert_eq!(applied.unknown_account, 3);
-    assert_eq!(applied.added, 0);
-    assert_eq!(applied.batch, None);
+    assert_eq!((applied.added, applied.refused), (0, 3));
+    assert!(applied.batch.is_some());
     assert!(transactions(path(&setup)).is_empty());
+    assert_eq!(
+        refusal_states(&setup),
+        [
+            state_of(Some("t-1"), "unknown_account", None),
+            state_of(Some("t-2"), "unknown_account", None),
+            state_of(Some("t-3"), "unknown_account", None),
+        ]
+    );
+}
+
+/// A journal entry of a refusal: its identifier, field, old value and new value.
+type Entry = (i64, Option<String>, Option<String>, Option<String>);
+
+/// A refusal the client read from `list` of the update, with `place` readable transactions of that list before it.
+fn refusal(id: Option<&str>, reason: Refused, list: List, place: usize) -> Refusal {
+    Refusal {
+        transaction_id: id.map(str::to_owned),
+        account_id: Some("account-checking-1".to_owned()),
+        amount_text: Some("12.345".to_owned()),
+        date: Some(day("2026-12-01")),
+        reason,
+        list,
+        place,
+    }
+}
+
+/// The identifier, reason and resolution of each stored refusal, in the order stored.
+fn refusal_states(setup: &Setup) -> Vec<(Option<String>, String, Option<String>)> {
+    refusals(path(setup))
+        .into_iter()
+        .map(|refusal| (refusal.identifier, refusal.reason, refusal.resolution))
+        .collect()
+}
+
+fn state_of(
+    id: Option<&str>,
+    reason: &str,
+    resolution: Option<&str>,
+) -> (Option<String>, String, Option<String>) {
+    (
+        id.map(str::to_owned),
+        reason.to_owned(),
+        resolution.map(str::to_owned),
+    )
+}
+
+/// A transaction the engine refuses is kept as a refusal, journaled in the update's batch, never counted, and the bookmark still moves past it, so one bad transaction never stalls the sync (ADR-0023 decision 36).
+#[test]
+fn each_refused_transaction_is_kept_journaled_and_the_bookmark_still_moves() {
+    let setup = setup();
+    let mut unknown = posted("t-unknown", -1250, "2026-12-02", "SHOP");
+    unknown.account_id = "account-new-7".to_owned();
+    let mut changes = update(vec![unknown], vec![], &[], "c1");
+    changes.refused = vec![
+        refusal(
+            Some("t-cents"),
+            Refused::MoreThanTwoDecimals,
+            List::Added,
+            0,
+        ),
+        Refusal {
+            transaction_id: None,
+            account_id: None,
+            amount_text: None,
+            date: None,
+            ..refusal(None, Refused::Unreadable, List::Modified, 0)
+        },
+    ];
+    let applied = setup.apply(changes, 0);
+    assert_eq!(
+        (applied.refused, applied.unknown_account, applied.added),
+        (3, 1, 0)
+    );
+    assert!(applied.batch.is_some());
+    assert!(transactions(path(&setup)).is_empty());
+    assert_eq!(connection(path(&setup), setup.connection).cursor, "c1");
+    let connection_id = setup.connection.0;
+    assert_eq!(
+        refusals(path(&setup)),
+        [
+            StoredRefusal {
+                id: 1,
+                connection: connection_id,
+                identifier: Some("t-cents".to_owned()),
+                account: Some("account-checking-1".to_owned()),
+                amount_text: Some("12.345".to_owned()),
+                posted_date: Some("2026-12-01".to_owned()),
+                reason: "more_than_two_decimals".to_owned(),
+                resolution: None,
+            },
+            StoredRefusal {
+                id: 2,
+                connection: connection_id,
+                identifier: None,
+                account: None,
+                amount_text: None,
+                posted_date: None,
+                reason: "unreadable".to_owned(),
+                resolution: None,
+            },
+            StoredRefusal {
+                id: 3,
+                connection: connection_id,
+                identifier: Some("t-unknown".to_owned()),
+                account: Some("account-new-7".to_owned()),
+                amount_text: Some("-12.50".to_owned()),
+                posted_date: Some("2026-12-02".to_owned()),
+                reason: "unknown_account".to_owned(),
+                resolution: None,
+            },
+        ]
+    );
+    let journaled: Vec<(i64, Option<String>, Option<serde_json::Value>)> = entries(path(&setup))
+        .into_iter()
+        .map(|entry| {
+            assert_eq!(entry.record.0, "refused_transaction_id");
+            assert_eq!(entry.old, None);
+            (
+                entry.record.1,
+                entry.field,
+                entry.new.map(|new| serde_json::from_str(&new).unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        journaled,
+        [
+            (
+                1,
+                None,
+                Some(serde_json::json!({
+                    "connection": connection_id,
+                    "source_identifier": "t-cents",
+                    "provider_account": "account-checking-1",
+                    "amount_text": "12.345",
+                    "posted_date": "2026-12-01",
+                    "reason": "more_than_two_decimals",
+                }))
+            ),
+            (
+                2,
+                None,
+                Some(serde_json::json!({
+                    "connection": connection_id,
+                    "source_identifier": null,
+                    "provider_account": null,
+                    "amount_text": null,
+                    "posted_date": null,
+                    "reason": "unreadable",
+                }))
+            ),
+            (
+                3,
+                None,
+                Some(serde_json::json!({
+                    "connection": connection_id,
+                    "source_identifier": "t-unknown",
+                    "provider_account": "account-new-7",
+                    "amount_text": "-12.50",
+                    "posted_date": "2026-12-02",
+                    "reason": "unknown_account",
+                }))
+            ),
+        ]
+    );
+    let stored = batches(path(&setup));
+    assert_eq!(
+        (
+            stored.last().unwrap().actor.as_str(),
+            stored.last().unwrap().operation.as_str()
+        ),
+        ("engine", "provider_sync")
+    );
+    let printed: String = entries(path(&setup))
+        .into_iter()
+        .filter_map(|entry| entry.new)
+        .collect();
+    assert!(!printed.contains("SHOP"), "{printed}");
+}
+
+/// The update applies, the bookmark moves to `cursor`, and the one refusal kept is `expected`.
+fn assert_kept(setup: &Setup, changes: Changes, cursor: &str, expected: StoredRefusal) {
+    let applied = setup.try_apply(changes, 0).unwrap();
+    assert_eq!(applied.refused, 1);
+    assert!(applied.batch.is_some());
+    assert_eq!(connection(path(setup), setup.connection).cursor, cursor);
+    assert_eq!(refusals(path(setup)), [expected]);
+}
+
+/// A date its column cannot hold, such as one before year 0, is kept as no date, so the refusal is still kept and the bookmark still moves.
+#[test]
+fn a_refusal_dated_before_year_zero_is_kept_with_no_date() {
+    let setup = setup();
+    let mut changes = update(vec![], vec![], &[], "c1");
+    changes.refused = vec![Refusal {
+        date: Some(day("-000001-01-01")),
+        ..refusal(Some("t-1"), Refused::MoreThanTwoDecimals, List::Added, 0)
+    }];
+    assert_kept(
+        &setup,
+        changes,
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: Some("t-1".to_owned()),
+            account: Some("account-checking-1".to_owned()),
+            amount_text: Some("12.345".to_owned()),
+            posted_date: None,
+            reason: "more_than_two_decimals".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+#[test]
+fn a_transaction_for_an_unknown_account_dated_before_year_zero_is_kept_with_no_date() {
+    let setup = setup();
+    let mut unknown = posted("t-1", 100, "2026-12-01", "A");
+    unknown.account_id = "account-new-7".to_owned();
+    unknown.date = day("-009999-01-01");
+    assert_kept(
+        &setup,
+        update(vec![unknown], vec![], &[], "c1"),
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: Some("t-1".to_owned()),
+            account: Some("account-new-7".to_owned()),
+            amount_text: Some("1.00".to_owned()),
+            posted_date: None,
+            reason: "unknown_account".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+/// The last day the date type holds still fits its column.
+#[test]
+fn a_refusal_dated_on_the_last_day_of_year_9999_keeps_its_date() {
+    let setup = setup();
+    assert!(Date::new(10_000, 1, 1).is_err(), "no later date is read");
+    let mut changes = update(vec![], vec![], &[], "c1");
+    changes.refused = vec![Refusal {
+        date: Some(day("9999-12-31")),
+        ..refusal(Some("t-1"), Refused::MoreThanTwoDecimals, List::Added, 0)
+    }];
+    assert_kept(
+        &setup,
+        changes,
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: Some("t-1".to_owned()),
+            account: Some("account-checking-1".to_owned()),
+            amount_text: Some("12.345".to_owned()),
+            posted_date: Some("9999-12-31".to_owned()),
+            reason: "more_than_two_decimals".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+/// An empty account identifier is no account: the transaction is kept as a refusal with no account.
+#[test]
+fn a_transaction_with_an_empty_account_identifier_is_kept_with_no_account() {
+    let setup = setup();
+    let mut unknown = posted("t-1", 100, "2026-12-01", "A");
+    unknown.account_id = String::new();
+    assert_kept(
+        &setup,
+        update(vec![unknown], vec![], &[], "c1"),
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: Some("t-1".to_owned()),
+            account: None,
+            amount_text: Some("1.00".to_owned()),
+            posted_date: Some("2026-12-01".to_owned()),
+            reason: "unknown_account".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+/// An empty transaction identifier is no identifier: the refusal is kept with none, and so cannot be resolved later.
+#[test]
+fn a_transaction_for_an_unknown_account_with_an_empty_identifier_is_kept_with_no_identifier() {
+    let setup = setup();
+    let mut unknown = posted("", 100, "2026-12-01", "A");
+    unknown.account_id = "account-new-7".to_owned();
+    assert_kept(
+        &setup,
+        update(vec![unknown], vec![], &[], "c1"),
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: None,
+            account: Some("account-new-7".to_owned()),
+            amount_text: Some("1.00".to_owned()),
+            posted_date: Some("2026-12-01".to_owned()),
+            reason: "unknown_account".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+#[test]
+fn a_refusal_with_an_empty_identifier_and_account_is_kept_with_neither() {
+    let setup = setup();
+    let mut changes = update(vec![], vec![], &[], "c1");
+    changes.refused = vec![Refusal {
+        account_id: Some(String::new()),
+        ..refusal(Some(""), Refused::Unreadable, List::Added, 0)
+    }];
+    assert_kept(
+        &setup,
+        changes,
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: None,
+            account: None,
+            amount_text: Some("12.345".to_owned()),
+            posted_date: Some("2026-12-01".to_owned()),
+            reason: "unreadable".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+/// The bank's latest word on a refused identifier resolves it: a readable copy is taken in and resolves it as readable, a removal resolves it as removed, and a new refusal resolves it as refused again and is kept open. Each resolution is journaled in the update's batch.
+#[test]
+fn a_later_update_resolves_a_refusal_by_the_bank_s_latest_word() {
+    let setup = setup();
+    let mut first = update(vec![], vec![], &[], "c1");
+    first.refused = vec![
+        refusal(Some("t-1"), Refused::MoreThanTwoDecimals, List::Added, 0),
+        refusal(Some("t-2"), Refused::MoreThanTwoDecimals, List::Added, 0),
+        refusal(Some("t-3"), Refused::Unreadable, List::Added, 0),
+    ];
+    setup.apply(first, 0);
+    let entries_before = entries(path(&setup)).len();
+
+    let mut second = update(
+        vec![],
+        vec![posted("t-1", 1234, "2026-12-01", "SHOP")],
+        &["t-2"],
+        "c2",
+    );
+    second.refused = vec![refusal(
+        Some("t-3"),
+        Refused::MoreThanTwoDecimals,
+        List::Modified,
+        1,
+    )];
+    let applied = setup.apply(second, 1);
+    assert_eq!((applied.added, applied.refused), (1, 1));
+    assert_eq!(
+        refusal_states(&setup),
+        [
+            state_of(Some("t-1"), "more_than_two_decimals", Some("readable")),
+            state_of(Some("t-2"), "more_than_two_decimals", Some("removed")),
+            state_of(Some("t-3"), "unreadable", Some("refused_again")),
+            state_of(Some("t-3"), "more_than_two_decimals", None),
+        ]
+    );
+    assert_eq!(transactions(path(&setup)).len(), 1);
+    assert_eq!(connection(path(&setup), setup.connection).cursor, "c2");
+    let resolutions: Vec<Entry> = entries(path(&setup))
+        .into_iter()
+        .skip(entries_before)
+        .filter(|entry| entry.record.0 == "refused_transaction_id")
+        .map(|entry| (entry.record.1, entry.field, entry.old, entry.new))
+        .collect();
+    let resolved = |id: i64, how: &str| {
+        (
+            id,
+            Some("resolution".to_owned()),
+            None,
+            Some(format!("\"{how}\"")),
+        )
+    };
+    assert_eq!(resolutions.len(), 4, "{resolutions:?}");
+    for expected in [
+        resolved(1, "readable"),
+        resolved(2, "removed"),
+        resolved(3, "refused_again"),
+    ] {
+        assert!(
+            resolutions.contains(&expected),
+            "{expected:?} in {resolutions:?}"
+        );
+    }
+    assert!(
+        resolutions
+            .iter()
+            .any(|(id, field, _, _)| *id == 4 && field.is_none())
+    );
+
+    // A readable copy for an account the connection does not hold is refused again, not taken in.
+    let mut moved = posted("t-3", 500, "2026-12-01", "SHOP");
+    moved.account_id = "account-new-7".to_owned();
+    setup.apply(update(vec![], vec![moved], &[], "c3"), 2);
+    assert_eq!(
+        refusal_states(&setup)[3..],
+        [
+            state_of(Some("t-3"), "more_than_two_decimals", Some("refused_again")),
+            state_of(Some("t-3"), "unknown_account", None),
+        ]
+    );
+}
+
+/// Inside one update the bank's latest word decides, as two separate updates would end: a removal of an identifier wins over its refusal, a readable copy sent after a refusal of the same identifier wins over it, and a refusal sent after a readable copy is kept open beside the transaction taken in.
+#[test]
+fn inside_one_update_the_bank_s_latest_word_on_a_refused_identifier_decides() {
+    let setup = setup();
+    let mut changes = update(
+        vec![
+            posted("t-later", 100, "2026-12-01", "A"),
+            posted("t-earlier", 200, "2026-12-01", "B"),
+        ],
+        vec![posted("t-modified", 300, "2026-12-01", "C")],
+        &["t-removed"],
+        "c1",
+    );
+    changes.refused = vec![
+        refusal(
+            Some("t-removed"),
+            Refused::MoreThanTwoDecimals,
+            List::Added,
+            0,
+        ),
+        // Before `t-later`, the first readable added transaction.
+        refusal(
+            Some("t-later"),
+            Refused::MoreThanTwoDecimals,
+            List::Added,
+            0,
+        ),
+        // After every added transaction, before the modified one of the same identifier.
+        refusal(
+            Some("t-modified"),
+            Refused::MoreThanTwoDecimals,
+            List::Added,
+            2,
+        ),
+        // After `t-earlier`, in the modified list.
+        refusal(
+            Some("t-earlier"),
+            Refused::MoreThanTwoDecimals,
+            List::Modified,
+            1,
+        ),
+    ];
+    let applied = setup.apply(changes, 0);
+    assert_eq!((applied.added, applied.refused), (3, 1));
+    assert_eq!(
+        refusal_states(&setup),
+        [state_of(Some("t-earlier"), "more_than_two_decimals", None)]
+    );
+}
+
+/// A copy for an unknown account and a refused copy of one identifier: whichever the bank sent last is the one refusal kept.
+#[test]
+fn the_last_of_an_unknown_account_copy_and_a_refused_copy_is_the_one_kept() {
+    for (place, reason) in [(1, "more_than_two_decimals"), (0, "unknown_account")] {
+        let setup = setup();
+        let mut unknown = posted("t-x", 100, "2026-12-01", "A");
+        unknown.account_id = "account-new-7".to_owned();
+        let mut changes = update(vec![unknown], vec![], &[], "c1");
+        changes.refused = vec![refusal(
+            Some("t-x"),
+            Refused::MoreThanTwoDecimals,
+            List::Added,
+            place,
+        )];
+        let applied = setup.apply(changes, 0);
+        assert_eq!(applied.refused, 1, "{reason}");
+        assert_eq!(
+            refusal_states(&setup),
+            [state_of(Some("t-x"), reason, None)]
+        );
+    }
+}
+
+/// An update that only refuses writes a batch for its refusals; an update that resolves nothing and refuses nothing writes none.
+#[test]
+fn an_update_that_only_refuses_still_writes_its_batch() {
+    let setup = setup();
+    let mut changes = update(vec![], vec![], &[], "c1");
+    changes.refused = vec![refusal(Some("t-1"), Refused::Unreadable, List::Added, 0)];
+    assert!(setup.apply(changes, 0).batch.is_some());
+    assert_eq!(
+        setup.apply(update(vec![], vec![], &["t-9"], "c2"), 1).batch,
+        None
+    );
+    assert_eq!(
+        refusal_states(&setup),
+        [state_of(Some("t-1"), "unreadable", None)]
+    );
 }
 
 #[test]

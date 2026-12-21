@@ -915,3 +915,89 @@ fn step_14_holds_rename_merge_and_change_of_kind_requests_and_keeps_every_reques
     )
     .unwrap();
 }
+
+/// Step 15 keeps each Plaid transaction the engine refuses as a refusal that is never deleted, whose received fields are frozen, and whose resolution is set once (ADR-0023 decision 36). It holds no description, and the schema refuses an amount that is not written as a number and a date that is not YYYY-MM-DD.
+#[test]
+fn step_15_keeps_refused_provider_transactions_frozen_and_journaled() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(15)).unwrap();
+    let prior = user_version(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1);
+         INSERT INTO batches (id, created_at, actor, operation) VALUES (2, 2, 'engine', 'provider_sync');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: prior,
+            to: SCHEMA_VERSION
+        }
+    );
+    conn.execute_batch(
+        "INSERT INTO refused_transactions (id, provider_connection_id, source_identifier, provider_account, amount_text, posted_date, reason, refused_batch_id)
+             VALUES (1, 1, 'transaction-1', 'account-1', '12.345', '2026-12-01', 'more_than_two_decimals', 2);
+         INSERT INTO refused_transactions (id, provider_connection_id, reason, refused_batch_id) VALUES (2, 1, 'unreadable', 2);
+         INSERT INTO refused_transactions (id, provider_connection_id, source_identifier, amount_text, reason, refused_batch_id)
+             VALUES (3, 1, 'transaction-3', '-1.5E2', 'unknown_account', 2);
+         INSERT INTO journal_entries (batch_id, refused_transaction_id, new_value) VALUES (2, 1, '{}');
+         INSERT INTO batches (id, created_at, actor, operation) VALUES (3, 3, 'engine', 'provider_sync');
+         UPDATE refused_transactions SET resolution = 'readable', resolved_batch_id = 3 WHERE id = 1;
+         INSERT INTO journal_entries (batch_id, refused_transaction_id, field, new_value) VALUES (3, 1, 'resolution', '\"readable\"');
+         INSERT INTO refused_transactions (provider_connection_id, source_identifier, reason, refused_batch_id) VALUES (1, 'transaction-1', 'unreadable', 3);
+         INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id) VALUES (1, 'unreadable', 3);",
+    )
+    .unwrap();
+    for refused in [
+        "INSERT INTO refused_transactions (provider_connection_id, source_identifier, reason, refused_batch_id) VALUES (1, 'transaction-3', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id) VALUES (1, 'not_usd', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, 'SHOP 12', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, '', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, '1234567890123456789012345678901234567890.5', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, posted_date, reason, refused_batch_id) VALUES (1, '01/12/2026', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, source_identifier, reason, refused_batch_id) VALUES (1, '', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id) VALUES (9, 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id, resolution) VALUES (1, 'unreadable', 3, 'readable')",
+        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id, resolution, resolved_batch_id) VALUES (1, 'unreadable', 3, 'readable', 3)",
+        "UPDATE refused_transactions SET resolution = 'removed', resolved_batch_id = 3 WHERE id = 1",
+        "UPDATE refused_transactions SET amount_text = '12.34' WHERE id = 3",
+        "UPDATE refused_transactions SET source_identifier = 'transaction-9' WHERE id = 3",
+        "UPDATE refused_transactions SET reason = 'unreadable' WHERE id = 3",
+        "UPDATE refused_transactions SET refused_batch_id = 3 WHERE id = 3",
+        "UPDATE refused_transactions SET resolution = 'gone', resolved_batch_id = 3 WHERE id = 3",
+        "UPDATE refused_transactions SET resolution = 'removed' WHERE id = 3",
+        "DELETE FROM refused_transactions WHERE id = 2",
+        "INSERT INTO journal_entries (batch_id, refused_transaction_id, transaction_id, new_value) VALUES (3, 3, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, refused_transaction_id, new_value) VALUES (3, 99, '{}')",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
+    }
+    conn.execute_batch(
+        "UPDATE refused_transactions SET resolution = 'refused_again', resolved_batch_id = 3 WHERE id = 3",
+    )
+    .unwrap();
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('refused_transactions') ORDER BY cid")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        columns,
+        [
+            "id",
+            "provider_connection_id",
+            "source_identifier",
+            "provider_account",
+            "amount_text",
+            "posted_date",
+            "reason",
+            "refused_batch_id",
+            "resolution",
+            "resolved_batch_id"
+        ]
+    );
+}
