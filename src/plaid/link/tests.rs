@@ -1,4 +1,4 @@
-use super::{SessionKind, SessionResult};
+use super::{ADDRESS_LIFETIME_SECONDS, SessionKind, SessionResult};
 use crate::plaid::tests::{
     ACCESS_TOKEN, Reply, access_token, assert_no_secret, everything_printed, fixture, serve,
 };
@@ -9,7 +9,7 @@ async fn a_connect_session_is_hosted_and_asks_for_730_days_of_transactions() {
     let fake = serve(vec![Reply::ok(fixture("link_token_create.json"))]).await;
     let session = fake
         .client()
-        .create_session(SessionKind::Connect)
+        .create_session(SessionKind::Connect, at("2026-12-08T10:00:00Z"))
         .await
         .unwrap();
     assert_eq!(session.link_token.expose(), "link-token-placeholder-1");
@@ -30,7 +30,10 @@ async fn a_connect_session_is_hosted_and_asks_for_730_days_of_transactions() {
     let body = &request.body;
     assert_eq!(body["products"], serde_json::json!(["transactions"]));
     assert_eq!(body["transactions"]["days_requested"], 730);
-    assert_eq!(body["hosted_link"], serde_json::json!({}));
+    assert_eq!(
+        body["hosted_link"],
+        serde_json::json!({"url_lifetime_seconds": ADDRESS_LIFETIME_SECONDS})
+    );
     assert_eq!(body["country_codes"], serde_json::json!(["US"]));
     assert_eq!(body["language"], "en");
     assert_eq!(body["client_name"], "Bagang");
@@ -43,15 +46,21 @@ async fn a_repair_session_opens_the_existing_connection_in_update_mode() {
     let fake = serve(vec![Reply::ok(fixture("link_token_create.json"))]).await;
     let token = access_token();
     fake.client()
-        .create_session(SessionKind::Repair {
-            access_token: &token,
-        })
+        .create_session(
+            SessionKind::Repair {
+                access_token: &token,
+            },
+            at("2026-12-08T10:00:00Z"),
+        )
         .await
         .unwrap();
     let requests = fake.requests();
     let body = &requests[0].body;
     assert_eq!(body["access_token"], ACCESS_TOKEN);
-    assert_eq!(body["hosted_link"], serde_json::json!({}));
+    assert_eq!(
+        body["hosted_link"],
+        serde_json::json!({"url_lifetime_seconds": ADDRESS_LIFETIME_SECONDS})
+    );
     assert!(body.get("products").is_none());
     assert!(body.get("transactions").is_none());
 }
@@ -64,7 +73,7 @@ async fn a_session_with_no_hosted_address_cannot_be_read() {
     .await;
     let error = fake
         .client()
-        .create_session(SessionKind::Connect)
+        .create_session(SessionKind::Connect, at("2026-12-08T10:00:00Z"))
         .await
         .unwrap_err();
     assert!(
@@ -72,6 +81,49 @@ async fn a_session_with_no_hosted_address_cannot_be_read() {
         "{error:?}"
     );
     assert_no_secret(&everything_printed(&error));
+}
+
+fn at(time: &str) -> jiff::Timestamp {
+    time.parse().unwrap()
+}
+
+/// The `expires_at` of a session Plaid creates with link token expiration `expiration`, created at `now`.
+async fn expiry_of(expiration: &str, now: &str) -> jiff::Timestamp {
+    let fake = serve(vec![Reply::ok(
+        fixture("link_token_create.json").replace("2026-12-08T10:30:00Z", expiration),
+    )])
+    .await;
+    fake.client()
+        .create_session(SessionKind::Connect, at(now))
+        .await
+        .unwrap()
+        .expires_at
+}
+
+#[tokio::test]
+async fn a_session_expires_when_its_hosted_address_stops_working_if_that_is_before_the_link_token()
+{
+    let now = "2026-12-08T10:00:00Z";
+    let address_ends = at(now)
+        .checked_add(jiff::SignedDuration::from_secs(i64::from(
+            ADDRESS_LIFETIME_SECONDS,
+        )))
+        .unwrap();
+    // Plaid reports a link token that outlives the address: the address's end is kept.
+    let later = address_ends
+        .checked_add(jiff::SignedDuration::from_hours(1))
+        .unwrap();
+    assert_eq!(expiry_of(&later.to_string(), now).await, address_ends);
+}
+
+#[tokio::test]
+async fn a_session_expires_with_its_link_token_if_that_is_before_the_hosted_address() {
+    let now = "2026-12-08T10:00:00Z";
+    // Plaid reports a link token that ends one minute after creation: its expiration is kept.
+    assert_eq!(
+        expiry_of("2026-12-08T10:01:00Z", now).await,
+        at("2026-12-08T10:01:00Z")
+    );
 }
 
 async fn result_of(name: &str) -> SessionResult {

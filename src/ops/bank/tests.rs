@@ -163,9 +163,12 @@ async fn connect_asks_plaid_for_730_days_of_history_on_its_hosted_page() {
     let started = setup.connect(&bank).await.unwrap();
     assert_eq!(started.state, SignInState::Waiting);
     assert_eq!(started.url.expose(), URL);
+    // The address stops working 4 hours after creation, before the link token's expiration.
     assert_eq!(
         started.expires_at,
-        "2026-12-08T10:30:00Z".parse::<jiff::Timestamp>().unwrap()
+        now()
+            .checked_add(jiff::SignedDuration::from_hours(4))
+            .unwrap()
     );
     let shown = serde_json::to_value(&started).unwrap();
     assert_eq!(shown["url"], URL, "the owner is shown the address");
@@ -178,7 +181,10 @@ async fn connect_asks_plaid_for_730_days_of_history_on_its_hosted_page() {
         requests[0].body["products"],
         serde_json::json!(["transactions"])
     );
-    assert!(requests[0].body["hosted_link"].is_object());
+    assert_eq!(
+        requests[0].body["hosted_link"]["url_lifetime_seconds"],
+        4 * 60 * 60
+    );
     assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
     assert!(batches(&setup.path).is_empty(), "a sign-in writes no batch");
     setup.sign_ins.stop().await;

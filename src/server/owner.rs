@@ -220,6 +220,7 @@ async fn set_plaid_keys(
                         keys.secret.clone(),
                     )
                 },
+                jiff::Timestamp::now(),
             )
             .await
         }

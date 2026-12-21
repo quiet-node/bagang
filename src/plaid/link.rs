@@ -8,6 +8,13 @@ use serde::de::IgnoredAny;
 /// The days of transaction history every connect session asks for (ADR-0013 decision 5).
 pub(super) const HISTORY_DAYS: u32 = 730;
 
+/// How long Plaid's hosted address of a session works, in seconds: 4 hours, the lifetime of a connect's link token. Plaid's default for an address it does not deliver is 30 minutes; its limit is 21 days.
+pub(super) const ADDRESS_LIFETIME_SECONDS: u32 = 4 * 60 * 60;
+
+// Plaid refuses a lifetime that is not positive or is longer than 21 days.
+const _: () =
+    assert!(ADDRESS_LIFETIME_SECONDS > 0 && ADDRESS_LIFETIME_SECONDS <= 21 * 24 * 60 * 60);
+
 /// The name Plaid's page shows the owner.
 const CLIENT_NAME: &str = "Bagang";
 
@@ -144,6 +151,7 @@ impl PlaidClient {
     pub(crate) async fn create_session(
         &self,
         kind: SessionKind<'_>,
+        _now: jiff::Timestamp,
     ) -> Result<Session, PlaidError> {
         let (products, transactions, access_token) = match kind {
             SessionKind::Connect => (
