@@ -65,6 +65,8 @@ fn a_made_up_command_subcommand_or_option_is_found() {
         vec!["category", "frobnicate", "<category>"],
         vec!["category", "rename", "<category>", "--frobnicate"],
         vec!["classify", "101", "--categry", "7"],
+        vec!["category", "list", "frobnicate"],
+        vec!["overview", "frobnicate"],
     ] {
         assert!(problem(&words).is_some(), "{words:?}");
     }
