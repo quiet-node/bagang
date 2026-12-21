@@ -115,6 +115,71 @@ fn the_oldest_of_14_daily_backups_is_removed_after_a_new_one_passes_its_check() 
 }
 
 #[test]
+fn a_daily_backup_made_with_the_clock_behind_every_kept_backup_is_kept_and_the_oldest_other_removed()
+ {
+    let setup = Setup::new();
+    for millis in 1000..1014 {
+        back_up(&setup.file(), &setup.backups(), Kind::Daily, at(millis)).unwrap();
+    }
+    let oldest = names(&setup.backups())[0].clone();
+    let newest = back_up(&setup.file(), &setup.backups(), Kind::Daily, at(0)).unwrap();
+    let kept = names(&setup.backups());
+    assert!(newest.exists(), "{kept:?}");
+    assert_eq!(kept.len(), 14);
+    assert!(!kept.contains(&oldest), "{kept:?}");
+}
+
+#[test]
+fn a_backup_made_before_a_restore_with_the_clock_behind_every_kept_one_is_kept_and_the_oldest_other_removed()
+ {
+    let setup = Setup::new();
+    for millis in 1000..1003 {
+        back_up(
+            &setup.file(),
+            &setup.backups(),
+            Kind::BeforeRestore,
+            at(millis),
+        )
+        .unwrap();
+    }
+    let oldest = names(&setup.backups())[0].clone();
+    let newest = back_up(&setup.file(), &setup.backups(), Kind::BeforeRestore, at(0)).unwrap();
+    let kept = names(&setup.backups());
+    assert!(newest.exists(), "{kept:?}");
+    assert_eq!(kept.len(), 3);
+    assert!(!kept.contains(&oldest), "{kept:?}");
+}
+
+#[test]
+fn a_backup_made_before_an_upgrade_with_the_clock_behind_every_kept_one_is_kept_and_the_oldest_other_removed()
+ {
+    let setup = Setup::new();
+    for millis in 1000..1003 {
+        before_upgrade(
+            &setup.file(),
+            &setup.backups(),
+            setup.dir.path(),
+            (1, 2),
+            at(millis),
+        )
+        .unwrap();
+    }
+    let oldest = names(&setup.backups())[0].clone();
+    let newest = before_upgrade(
+        &setup.file(),
+        &setup.backups(),
+        setup.dir.path(),
+        (1, 2),
+        at(0),
+    )
+    .unwrap();
+    let kept = names(&setup.backups());
+    assert!(newest.file.exists(), "{kept:?}");
+    assert_eq!(kept.len(), 3);
+    assert!(!kept.contains(&oldest), "{kept:?}");
+}
+
+#[test]
 fn a_backup_that_fails_removes_no_earlier_backup_and_leaves_no_temporary_file() {
     let setup = Setup::new();
     for millis in 0..14 {
