@@ -23,10 +23,11 @@ old side is the merge base with the head's test files (`src/**/tests.rs`, `tests
 copied onto it, or, when that does not build, the merge base with the changes that the pull
 request's first commit made to other files applied, and the same copy. The fallback replays the
 first commit on the merge base, not the commit itself, so a change of the default branch that the
-pull request merged stays on the old side with the head's test files that hold its tests. A pull
-request of one commit has no such fallback, and merge commits are never its first commit. A copied
-`src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its parent module when the
-old code does not declare it. The head and the old side build in separate target
+pull request merged stays on the old side with the head's test files that hold its tests. When
+that does not build, or the changes do not apply, the last attempt is the first commit itself with
+the same copy. A pull request of one commit has no such fallback, and merge commits are never its
+first commit. A copied `src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its
+parent module when the old code does not declare it. The head and the old side build in separate target
 directories, so a test that runs the crate's own binary runs that side's binary. Each
 new test runs alone (`--exact`), twice on each side, and a run that lasts longer than
 `TEST_TIMEOUT` seconds (120 by default) counts as a failure. It must fail both times on
@@ -373,17 +374,21 @@ def main():
         print(f"New tests: {len(new_tests)}")
         old_binaries = None
         first = git(repo, "rev-list", "--reverse", "--no-merges", f"{merge_base}..{head}").split("\n")[0]
-        attempts = [("the merge base", merge_base)]
+        # Each attempt: its name, the commit it names, the commit checked out, and whether the
+        # first commit's own changes are applied on it.
+        attempts = [("the merge base", merge_base, merge_base, False)]
         if first and first != head:
-            attempts.append(("the first commit replayed on the merge base", first))
-        for attempt, onto in attempts:
+            attempts.append(("the first commit replayed on the merge base", first, merge_base, True))
+            attempts.append(("the first commit", first, first, False))
+        for attempt, onto, checkout, replay in attempts:
             if old_binaries:
                 break
             try:
-                if onto != merge_base:
+                if attempt != "the merge base":
                     shutil.rmtree(old_dir, ignore_errors=True)
                     git(repo, "worktree", "prune")
-                    worktree(repo, old_dir, merge_base)
+                    worktree(repo, old_dir, checkout)
+                if replay:
                     apply_first_commit(repo, onto, old_dir)
                 copy_head_tests(repo, head, old_dir)
                 old_binaries = build(old_dir, old_env)

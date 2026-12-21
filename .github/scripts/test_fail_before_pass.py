@@ -219,6 +219,10 @@ GUARD_SUBTRACTS = "Closes #1\n\nGuard tests:\n- tests::subtracts: it holds by de
 MUL = "pub fn mul(a: i32, b: i32) -> i32 {\n    a * b\n}\n\n"
 SUB_TEST_FILE = "use demo::sub;\n\n#[test]\nfn subtracts() {\n    assert_eq!(sub(5, 3), 2);\n}\n"
 MAIN_MUL = {"src/lib.rs": MUL + LIB, "src/tests.rs": TESTS + "\n#[test]\nfn multiplies() {\n    assert_eq!(mul(2, 3), 6);\n}\n"}
+# A main change next to the line the stub commit changed: replaying that commit on main conflicts,
+# though the branch, which moved the stub before it merged main, merges main cleanly.
+STUB_TOP = "pub fn sub(_a: i32, _b: i32) -> i32 {\n    0\n}\n\n"
+MAIN_NEXT_TO_STUB = LIB.replace("}\n\n#[cfg(test)]", "}\n// add ends here\n#[cfg(test)]")
 SUB_RIGHT_LIB = LIB.replace("#[cfg(test)]", "pub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]")
 
 # Each case: name, commits on the branch before main moves, commits on main, commits on the branch
@@ -230,6 +234,10 @@ MERGE_CASES = [
     ("a first commit whose new test already passes, then a merge of main that changed a test file",
      [{"src/lib.rs": SUB_RIGHT_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
      {"PR_BRANCH": "fix/1-sub"}, 1, "passes on the old code and is not listed under Guard tests:"),
+    ("a stub commit whose replay on the merge base conflicts falls back to the first commit itself",
+     [{"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}, {"src/lib.rs": STUB_TOP + LIB}], [{"src/lib.rs": MAIN_NEXT_TO_STUB}],
+     [{"src/lib.rs": STUB_TOP.replace("_a", "a").replace("_b", "b").replace("    0", "    a - b") + MAIN_NEXT_TO_STUB}],
+     {"PR_BRANCH": "fix/1-sub"}, 0, "| fail/fail | pass/pass |"),
 ]
 
 # Each case: name, base files, commits on the branch, environment, expected exit code, text the output must hold.
