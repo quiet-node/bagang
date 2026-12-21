@@ -427,6 +427,23 @@ fn polled() -> PolledConnection {
 }
 
 #[test]
+fn a_connection_whose_history_is_loading_is_due_2_minutes_after_its_last_success() {
+    let loading = PolledConnection {
+        history_complete: false,
+        ..polled()
+    };
+    assert!(!due(&loading, at(1)));
+    assert!(due(&loading, at(2)), "2 minutes after its last success");
+    let complete = polled();
+    assert!(!due(&complete, at(2)), "a complete history waits 4 hours");
+    let waiting = PolledConnection {
+        repair_needed: true,
+        ..loading
+    };
+    assert!(!due(&waiting, at(60)), "it waits for the owner's repair");
+}
+
+#[test]
 fn a_connection_is_due_by_its_own_state() {
     let period = 4 * 60;
     let fresh = polled();

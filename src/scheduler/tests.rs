@@ -348,6 +348,45 @@ async fn a_poll_made_due_by_a_connect_runs_at_the_next_check_not_4_hours_after_t
 }
 
 #[tokio::test]
+async fn a_poll_that_finds_history_loading_is_repeated_2_minutes_later_until_it_is_complete() {
+    use crate::plaid::tests::Reply;
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
+    testing::add_account(&path, connection, "account-checking-1");
+
+    check_with_bank(&setup, vec![sync_page()], 0).await;
+    assert_eq!(testing::transactions(&path).len(), 1);
+    assert_eq!(
+        setup.job(Job::BankPoll).await.unwrap().next_try_at,
+        at(2),
+        "history still loading"
+    );
+
+    check_with_bank(&setup, vec![], 1).await;
+    assert_eq!(setup.job(Job::BankPoll).await.unwrap().last_run_at, at(0));
+
+    check_with_bank(&setup, vec![sync_page()], 2).await;
+    assert_eq!(setup.job(Job::BankPoll).await.unwrap().next_try_at, at(4));
+
+    check_with_bank(
+        &setup,
+        vec![Reply::ok(crate::plaid::tests::fixture(
+            "sync/history_complete.json",
+        ))],
+        4,
+    )
+    .await;
+    assert_eq!(testing::transactions(&path).len(), 3);
+    assert_eq!(
+        setup.job(Job::BankPoll).await.unwrap().next_try_at,
+        at(4 + 4 * 60),
+        "history complete"
+    );
+}
+
+#[tokio::test]
 async fn without_a_plaid_client_the_bank_poll_never_runs() {
     let setup = Setup::new();
     check(&setup, &setup.backups(), 0).await;
