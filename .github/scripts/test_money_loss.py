@@ -10,6 +10,7 @@ failure, 2 means the check could not run) and the text that the output must hold
 """
 
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -139,6 +140,64 @@ DEFAULT_CASES = [
     ("a manifest that cannot be read cannot run", {"src/lib.rs": "", "Cargo.toml": "[package\n"}, ISSUES, 2, ["could not run", "Cargo.toml"]),
     ("a plain Cargo.toml is fine", {"src/lib.rs": "", "Cargo.toml": '[package]\nname = "d"\n\n[dependencies]\nx = { path = "../x" }\n'}, ISSUES, 0, ["Checked 0 exemption(s)."]),
 ]
+# Each case is a small crate that the compiler builds. The check runs with no folder named, so it reads
+# every file the compiler read. The hidden file holds a call that cites issue 1, which does not exist.
+CRATE = {
+    "Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/testing.rs": "pub fn exempt_until_fixed(_issue: u32, _why: &str, _applies: bool) -> bool { true }\n",
+}
+HIDDEN = 'pub fn hidden() -> bool { crate::testing::exempt_until_fixed(1, "why", true) }\n'
+
+
+def main_rs(body):
+    """Return a main.rs that declares the helper, then `body`, and calls more::hidden()."""
+    return "mod testing;\n" + body + "\nfn main() { let _ = more::hidden(); }\n"
+
+
+
+NOT_FOUND = ["#1", "does not exist"]
+COMPILER_CASES = [
+    ("include! of a file outside the scanned folders",
+     {"src/main.rs": main_rs('mod more { include!("../extra/more.in"); }'), "extra/more.in": HIDDEN}, 1, ["extra/more.in:1"] + NOT_FOUND),
+    ("a path attribute",
+     {"src/main.rs": main_rs('#[path = "../extra/more.rs"]\nmod more;'), "extra/more.rs": HIDDEN}, 1, ["extra/more.rs:1"] + NOT_FOUND),
+    ("a raw-identifier path attribute",
+     {"src/main.rs": main_rs('#[r#path = "../extra/more.rs"]\nmod more;'), "extra/more.rs": HIDDEN}, 1, ["extra/more.rs:1"] + NOT_FOUND),
+    ("a raw-identifier cfg_attr",
+     {"src/main.rs": main_rs('#[r#cfg_attr(all(), path = "../extra/more.rs")]\nmod more;'), "extra/more.rs": HIDDEN}, 1, ["extra/more.rs:1"] + NOT_FOUND),
+    ("a path attribute whose hash comes from a macro argument",
+     {"src/main.rs": main_rs('macro_rules! m { ($h:tt) => { $h [path = "../extra/more.rs"] mod more; } }\nm!(#);'), "extra/more.rs": HIDDEN}, 1,
+     ["extra/more.rs:1"] + NOT_FOUND),
+    ("an attribute built from a macro variable",
+     {"src/main.rs": main_rs('macro_rules! m { ($m:meta) => { #[$m] mod more; } }\nm!(path = "../extra/more.rs");'), "extra/more.rs": HIDDEN}, 1,
+     ["extra/more.rs:1"] + NOT_FOUND),
+    ("include passed to a macro as a name",
+     {"src/main.rs": main_rs('macro_rules! inc { ($n:ident) => { mod more { $n!("../extra/more.in"); } } }\ninc!(include);'), "extra/more.in": HIDDEN}, 1,
+     ["extra/more.in:1"] + NOT_FOUND),
+    ("a path dependency that re-exports include",
+     {"Cargo.toml": CRATE["Cargo.toml"] + '\n[dependencies]\ndep = { path = "dep" }\n',
+      "dep/Cargo.toml": '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2021"\n', "dep/src/lib.rs": "pub use core::include as inc;\n",
+      "src/main.rs": main_rs('mod more { dep::inc!("../calls.in"); }'), "calls.in": HIDDEN}, 1, ["calls.in:1"] + NOT_FOUND),
+    ("a file the build script writes and the crate includes",
+     {"build.rs": 'fn main() { let out = std::env::var("OUT_DIR").unwrap(); std::fs::write(out + "/gen.rs", "' + HIDDEN.replace('"', '\\"').strip() + '").unwrap(); }\n',
+      "src/main.rs": main_rs('mod more { include!(concat!(env!("OUT_DIR"), "/gen.rs")); }')}, 1, ["gen.rs:1"] + NOT_FOUND),
+    ("a module that is compiled out is still read",
+     {"src/main.rs": main_rs('mod more { pub fn hidden() -> bool { true } }\n#[cfg(any())]\nmod off;'), "src/off.rs": HIDDEN}, 1, ["src/off.rs:1"] + NOT_FOUND),
+    ("a hidden call that cites an open money-loss issue passes",
+     {"src/main.rs": main_rs('mod more { include!("../extra/more.in"); }'), "extra/more.in": HIDDEN.replace("(1,", "(10,")}, 0, ["Checked 1 exemption(s)."]),
+    ("a call in a test of the crate",
+     {"src/lib.rs": "pub mod testing;\n", "tests/t.rs": 'fn f() -> bool { demo::testing::exempt_until_fixed(20, "why", true) }\n'}, 1, ["tests/t.rs:1", "#20"]),
+    ("a call in an example",
+     {"src/lib.rs": "pub mod testing;\n", "examples/e.rs": 'fn main() { demo::testing::exempt_until_fixed(20, "why", true); }\n'}, 1, ["examples/e.rs:1", "#20"]),
+    ("a call in a bench",
+     {"src/lib.rs": "pub mod testing;\n", "benches/b.rs": '#[allow(dead_code)]\nfn f() { demo::testing::exempt_until_fixed(20, "why", true); }\n'}, 1, ["benches/b.rs:2", "#20"]),
+    ("a call in the build script",
+     {"src/lib.rs": "pub mod testing;\n", "build.rs": '#[path = "src/testing.rs"]\nmod testing;\nfn main() { testing::exempt_until_fixed(20, "why", true); }\n'}, 1,
+     ["build.rs:1", "#20"]),
+    ("a crate with no call is clean", {"src/main.rs": "fn main() {}\n"}, 0, ["Checked 0 exemption(s)."]),
+    ("a crate that does not compile cannot run", {"src/main.rs": "fn main( {\n"}, 2, ["could not run"]),
+    ("no Cargo.toml cannot run", {"src/main.rs": "fn main() {}\n", "Cargo.toml": None}, 2, ["could not run"]),
+]
 OPEN_CASES = [
     ("no money-loss issue is open", ISSUES | {"10": {"state": "CLOSED", "labels": ["money-loss"]},
                                                "11": {"state": "OPEN", "labels": ["bug"]}}, 0,
@@ -147,6 +206,12 @@ OPEN_CASES = [
     ("gh fails", {"broken": True}, 2, ["could not run", "502"]),
     ("gh answers with something else", {"issues": {}, "list_output": "[1]"}, 2, ["could not run"]),
 ]
+
+
+def env(bin_dir):
+    """Return the environment of a run: the stub `gh` first on PATH, and the user's own Rust installation."""
+    keep = {name: os.environ[name] for name in ("HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN") if name in os.environ}
+    return {**keep, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"}
 
 
 def run_case(args, files, data):
@@ -168,7 +233,7 @@ def run_case(args, files, data):
         Path(str(stub) + ".json").write_text(json.dumps(data if "broken" in data or "issues" in data else {"issues": data}))
         result = subprocess.run(
             [sys.executable, str(CHECK), *args], cwd=root, capture_output=True, text=True,
-            env={"PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"},
+            env=env(bin_dir),
         )
         return result.returncode, result.stdout + result.stderr
 
@@ -192,6 +257,10 @@ def main():
     for name, files, data, expected, texts in DEFAULT_CASES:
         code, output = run_case(["exemptions"], files, data)
         report(f"default targets: {name}", expected, code, output, texts)
+    for name, files, expected, texts in COMPILER_CASES:
+        files = {**CRATE, **files}
+        code, output = run_case(["exemptions"], {n: t for n, t in files.items() if t is not None}, ISSUES)
+        report(f"compiler: {name}", expected, code, output, texts)
     for name, data, expected, texts in OPEN_CASES:
         code, output = run_case(["open"], {}, data)
         report(f"open: {name}", expected, code, output, texts)
