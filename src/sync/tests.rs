@@ -492,6 +492,12 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
         .with_writer(move || writer.clone())
         .with_max_level(tracing::Level::TRACE)
         .finish();
+    // With one live dispatcher, tracing decides a new call site's interest from the registering thread's own default alone, so a call site first reached by another test thread is cached as never wanted. A second live dispatcher makes it ask every dispatcher.
+    let _second = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish(),
+    );
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let setup = setup();
@@ -505,8 +511,8 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
     .await;
     let client = fake.client();
     let mut outside = String::new();
-    // Each poll comes when the connection is due: 4 hours after a success, and at once after a failure.
-    for minute in [0, 4 * 60, 4 * 60 + 1] {
+    // Each poll comes when the connection is due: 4 hours after a success and 15 minutes after a failure.
+    for minute in [0, 4 * 60, 4 * 60 + 15] {
         for report in poll(&setup.database, &client, at(minute)).await.unwrap() {
             outside.push_str(&format!("{report:?} {}\n", report.summary()));
         }
@@ -519,7 +525,7 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
         .unwrap()
         .unwrap()
         .remove(0);
-    let report = sync(&setup.database, &client, polled, at(4 * 60 + 2)).await;
+    let report = sync(&setup.database, &client, polled, at(4 * 60 + 16)).await;
     outside.push_str(&format!("{report:?} {}\n", report.summary()));
     outside.push_str(&format!(
         "{:?}\n",

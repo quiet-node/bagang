@@ -62,6 +62,8 @@ impl Runs {
     /// Remembers a run of `job` at `at`, next tried `every` later after a success and [`RETRY`] later after a failure.
     fn remember(&mut self, job: Job, at: Timestamp, ok: bool) {
         let wait = if ok { job.every() } else { RETRY };
+        // The stored run time keeps whole milliseconds, so the memory keeps the same: a finer time would always look newer than the stored one.
+        let at = Timestamp::from_millisecond(at.as_millisecond()).unwrap_or(at);
         self.0[index(job)] = Some(Ran {
             at,
             next_try: at.checked_add(wait).unwrap_or(Timestamp::MAX),
