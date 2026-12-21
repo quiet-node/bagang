@@ -167,11 +167,14 @@ pub enum Command {
         #[arg(long)]
         cursor: Option<i64>,
     },
-    /// List each account with the state of its bank connection, 50 at a time, and the last backup and backup failure. Needs a read-only or full key in BAGANG_API_KEY.
+    /// List each account with the state of its bank connection, 50 at a time, and the last backup and backup failure. Needs a read-only or full key in BAGANG_API_KEY, except with --owner.
     SyncStatus {
         /// Start at this account identifier, the cursor the previous page gave.
         #[arg(long)]
         cursor: Option<i64>,
+        /// Read it as the owner instead, to check each bank sync. An owner command: it needs no key and runs over the owner socket.
+        #[arg(long)]
+        owner: bool,
     },
 }
 
@@ -334,12 +337,12 @@ pub enum BankCommand {
     Cancel { id: i64 },
     /// Repair a bank connection whose bank asks the owner to sign in again, in Plaid's update mode: prints the address to open in a browser, on any device, then waits for the sign-in. The stored connection is kept and no new one is made. Running the command again resumes it. A repair cannot be undone.
     Repair {
-        /// The connection's identifier, as sync-status shows it.
+        /// The connection's identifier, as sync-status --owner shows it.
         connection: i64,
     },
     /// Remove a bank connection: Plaid stops serving it and polling stops. The connection is kept, marked removed, and its accounts are closed; their transactions stay counted. A removal cannot be undone.
     Remove {
-        /// The connection's identifier, as sync-status shows it.
+        /// The connection's identifier, as sync-status --owner shows it.
         connection: i64,
     },
 }
@@ -579,10 +582,11 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
             to,
             cursor,
         )),
-        Command::SyncStatus { cursor } => client_runtime()?.block_on(client::sync_status(
+        Command::SyncStatus { cursor, owner } => client_runtime()?.block_on(client::sync_status(
             &settings,
             startup.api_key.as_ref(),
             cursor,
+            owner,
         )),
     }
 }
