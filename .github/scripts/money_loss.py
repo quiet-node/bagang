@@ -12,8 +12,10 @@ it does not exist, is a pull request, or when the call has no integer literal as
 argument. A call may wrap onto the next line, or name its path (`testing::exempt_until_fixed(`).
 Only the helper's definition file `src/testing.rs` and its own test file `src/testing/tests.rs`
 are left out: those tests cite numbers that name no ticket. Any other file, `src/testing/`
-included, is checked. `include!` and `#[path]` fail, because they pull in a file the scan
-does not read by its name. Comments (line, and block comments that nest) and the text
+included, is checked. `include!` (also renamed with `as`) and a `path` attribute, also inside
+`cfg_attr`, fail, because they pull in a file the scan does not read by its name. With no ROOT,
+`Cargo.toml` fails when a target names its own `path`, when `package.build` is set, or when a
+workspace exists, and a missing `src` folder means the check cannot run. Comments (line, and block comments that nest) and the text
 of string, raw string and character literals are not code and are not searched; a small
 scanner blanks them. The name may appear without a call only in a `use` line, and never
 renamed with `as`, so the helper cannot be called under another name.
@@ -33,14 +35,17 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 LABEL = "money-loss"
 LEFT_OUT = frozenset({Path("src/testing.rs"), Path("src/testing/tests.rs")})
 DEFAULT_FOLDERS = ("src", "tests", "benches", "examples")
 DEFAULT_FILES = ("build.rs",)
-INCLUDE = re.compile(r"\binclude\s*!")
-PATH_ATTRIBUTE = re.compile(r"#\s*!?\s*\[\s*path\b")
+INCLUDE = re.compile(r"\binclude\s*!(?!=)")
+INCLUDE_RENAME = re.compile(r"\binclude\s+as\b")
+PATH_ATTRIBUTE = re.compile(r"#\s*!?\s*\[[^\]]*\bpath\s*=")
+TARGET_TABLES = ("lib", "bin", "test", "bench", "example")
 NAME = re.compile(r"\bexempt_until_fixed\b")
 CALL = re.compile(r"\bexempt_until_fixed\s*\(\s*([0-9]+)?(\s*,)?")
 RENAME = re.compile(r"\bexempt_until_fixed\s+as\b")
@@ -127,9 +132,33 @@ def code_only(text):
     return "".join(out)
 
 
+def cargo_failures():
+    """Return a failure line for each Cargo.toml setting that places code outside the default targets."""
+    manifest = Path("Cargo.toml")
+    if not manifest.is_file():
+        return []
+    try:
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise CannotRun(f"cannot read Cargo.toml: {error}")
+    failures = []
+    for table in TARGET_TABLES:
+        entries = data.get(table, [])
+        for entry in entries if isinstance(entries, list) else [entries]:
+            if isinstance(entry, dict) and "path" in entry:
+                failures.append(f"Cargo.toml: [{table}] names its own path, so the scan may not read that file.")
+    if "build" in data.get("package", {}):
+        failures.append("Cargo.toml: package.build names a build script, so the scan may not read that file.")
+    if "workspace" in data:
+        failures.append("Cargo.toml: a workspace names more crates than the scan reads.")
+    return failures
+
+
 def rust_files(roots):
     """Return the Rust files to read: the files under each root, or the default targets that exist."""
     if not roots:
+        if not Path("src").is_dir():
+            raise CannotRun("src is not a folder, so there is no Rust code to check")
         found = [Path(name) for name in DEFAULT_FILES if Path(name).is_file()]
         for folder in DEFAULT_FOLDERS:
             if Path(folder).is_dir():
@@ -148,6 +177,8 @@ def find_calls(roots):
     cited = []
     failures = []
     calls = 0
+    if not roots:
+        failures.extend(cargo_failures())
     for path in rust_files(roots):
         if path in LEFT_OUT:
             continue
@@ -155,7 +186,7 @@ def find_calls(roots):
             text = code_only(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError) as error:
             raise CannotRun(f"cannot read {path}: {error}")
-        for pattern, what in ((INCLUDE, "include!"), (PATH_ATTRIBUTE, "#[path]")):
+        for pattern, what in ((INCLUDE, "include!"), (INCLUDE_RENAME, "include renamed with `as`"), (PATH_ATTRIBUTE, "#[path]")):
             for found in pattern.finditer(text):
                 line = text.count("\n", 0, found.start()) + 1
                 failures.append(f"{path}:{line}: {what} pulls in a file the scan does not read by its name.")
