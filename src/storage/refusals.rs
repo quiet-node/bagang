@@ -170,7 +170,6 @@ impl Journal<'_> {
 impl Reader<'_> {
     /// The refused transactions still open, counted per connection and reason, removed connections included.
     pub(crate) fn refused_counts(&self) -> Result<Vec<RefusedCount>, StorageError> {
-        return Ok(Vec::new());
         let mut statement = self.conn.prepare(
             "SELECT provider_connection_id, reason, count(*) FROM refused_transactions
              WHERE resolution IS NULL
