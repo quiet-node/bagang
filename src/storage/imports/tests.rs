@@ -2388,6 +2388,172 @@ fn a_correction_by_a_new_connection_of_a_purchase_the_removed_connection_still_r
     );
 }
 
+// The live connection decides whether a purchase it reported still exists (ADR-0013 decision 13): its removal of a transaction ends a removed connection's link to it too.
+
+/// Each journal entry of `batch` that ends a link, as the link's identifier.
+fn ended_links(setup: &Setup, batch: crate::storage::BatchId) -> Vec<i64> {
+    entries(path(setup))
+        .into_iter()
+        .filter(|entry| {
+            entry.batch == batch.0
+                && entry.record.0 == "transaction_link_id"
+                && entry.field.as_deref() == Some("removed_at")
+        })
+        .map(|entry| entry.record.1)
+        .collect()
+}
+
+#[test]
+fn a_purchase_the_bank_deletes_after_a_reconnect_stops_being_counted_and_each_ended_link_is_journaled_in_the_update_s_batch()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let new = setup.reconnect(&bank, "item-2");
+    let applied = setup.sync(&new, vec![provider("q-1", 400, "2026-12-01", "BUS", false)]);
+    assert_eq!((applied.added, applied.linked), (0, 1));
+    assert_eq!(setup.counted(), (1, 400));
+
+    let removal = setup.provider_update(&new, vec![], &["q-1"]);
+    assert_eq!(removal.removed, 1);
+    assert_eq!(amounts(&setup), [(400, false)], "the row is kept");
+    assert_eq!(setup.counted(), (0, 0), "the bank deleted the purchase");
+    assert_eq!(
+        provider_links(path(&setup)),
+        [(1, "p-1".to_owned(), false), (1, "q-1".to_owned(), false)],
+        "both links are kept, and both end"
+    );
+    assert_eq!(
+        ended_links(&setup, removal.batch.unwrap()),
+        [2, 1],
+        "the live connection's link ends, then the removed connection's, each journaled in the update's batch"
+    );
+
+    let again = setup.provider_update(&new, vec![], &["q-1"]);
+    assert_eq!(
+        (again.batch, again.removed),
+        (None, 0),
+        "a second removal changes nothing"
+    );
+}
+
+#[test]
+fn a_purchase_the_removed_connection_reported_and_the_live_connection_never_sent_again_stays_counted_as_history()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 700, "2026-11-02", "RENT", false),
+        ],
+    );
+    let new = setup.reconnect(&bank, "item-2");
+    setup.sync(&new, vec![provider("q-1", 400, "2026-12-01", "BUS", false)]);
+    setup.provider_update(&new, vec![], &["q-1"]);
+    assert_eq!(amounts(&setup), [(400, false), (700, true)]);
+    assert_eq!(setup.counted(), (1, 700));
+    assert_eq!(
+        provider_links(path(&setup))[1],
+        (2, "p-2".to_owned(), true),
+        "the history the live connection never sent again keeps its link"
+    );
+}
+
+#[test]
+fn a_purchase_a_file_also_reports_stays_counted_once_the_live_connection_removes_it_after_a_reconnect()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    a_purchase_the_provider_and_a_file_report(&setup, &bank, Format::Csv);
+    let new = setup.reconnect(&bank, "item-2");
+    setup.sync(&new, vec![provider("q-1", 400, "2026-12-01", "BUS", false)]);
+    setup.provider_update(&new, vec![], &["q-1"]);
+    assert_eq!(
+        provider_links(path(&setup)),
+        [(1, "p-1".to_owned(), false), (1, "q-1".to_owned(), false)]
+    );
+    assert_eq!(setup.counted(), (1, 400), "the file's link is live");
+}
+
+#[test]
+fn a_second_purchase_of_the_same_amount_and_day_keeps_its_own_link_when_the_live_connection_removes_the_first_after_a_reconnect()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let new = setup.reconnect(&bank, "item-2");
+    let applied = setup.sync(
+        &new,
+        vec![
+            provider("q-1", 400, "2026-12-01", "BUS", false),
+            provider("q-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    assert_eq!((applied.added, applied.linked), (1, 1));
+    assert_eq!(setup.counted(), (2, 800));
+
+    setup.provider_update(&new, vec![], &["q-1"]);
+    assert_eq!(
+        amounts(&setup),
+        [(400, false), (400, true)],
+        "no live source reports the first purchase, so the second keeps its own transaction"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [
+            (1, "p-1".to_owned(), false),
+            (1, "q-1".to_owned(), false),
+            (2, "q-2".to_owned(), true)
+        ]
+    );
+    assert_eq!(setup.counted(), (1, 400));
+}
+
+#[test]
+fn two_purchases_of_the_same_amount_and_day_both_reconnected_count_once_after_the_live_connection_removes_one()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    let new = setup.reconnect(&bank, "item-2");
+    let applied = setup.sync(
+        &new,
+        vec![
+            provider("q-1", 400, "2026-12-01", "BUS", false),
+            provider("q-2", 400, "2026-12-01", "BUS", false),
+        ],
+    );
+    assert_eq!((applied.added, applied.linked), (0, 2));
+    let removed = provider_links(path(&setup))
+        .into_iter()
+        .find(|link| link.1 == "q-1")
+        .unwrap()
+        .0;
+    setup.provider_update(&new, vec![], &["q-1"]);
+    assert_eq!(setup.counted(), (1, 400), "the bank reports one purchase");
+    assert!(
+        provider_links(path(&setup))
+            .iter()
+            .filter(|link| link.0 == removed)
+            .all(|link| !link.2),
+        "every link to the deleted purchase ends"
+    );
+}
+
 #[test]
 fn a_provider_update_that_corrects_a_transaction_a_file_also_reports_is_never_undone() {
     let setup = setup();
@@ -7050,6 +7216,43 @@ fn every_order_carries_the_category_to_the_corrected_purchase_when_the_copy_it_l
 /// One provider transaction of the property test: its identifier, its (amount, day), whether it is posted, whether the provider still reports it, and the number of the connection that sent it, counted from 0.
 type Provided = (String, (i64, u8), bool, bool, usize);
 
+/// The identifiers of the live links from removed connections to the transactions `connection` links live under `identifiers`: a removal by `connection` ends them too (ADR-0013 decision 13).
+fn removed_connections_reports(
+    path: &Path,
+    connection: crate::storage::ConnectionId,
+    identifiers: &[&str],
+) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT old.source_identifier FROM transaction_links AS own
+             JOIN transaction_links AS old ON old.transaction_id = own.transaction_id
+             JOIN provider_connections ON provider_connections.id = old.provider_connection_id
+             WHERE own.provider_connection_id = ?1 AND own.source_identifier = ?2 AND own.removed_at IS NULL
+                 AND old.removed_at IS NULL AND provider_connections.removed_at IS NOT NULL",
+        )
+        .unwrap();
+    let mut ended = Vec::new();
+    for identifier in identifiers {
+        let rows = statement
+            .query_map(rusqlite::params![connection.0, identifier], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        ended.extend(rows.map(Result::unwrap));
+    }
+    ended
+}
+
+/// Marks each transaction of `provided` sent under one of `ended` no longer reported.
+fn no_longer_reported(provided: &mut [Provided], ended: &[String]) {
+    for transaction in provided {
+        if ended.contains(&transaction.0) {
+            transaction.3 = false;
+        }
+    }
+}
+
 /// The places in `provided` of the transactions the connection numbered `connection` sent.
 fn sent_by(provided: &[Provided], connection: usize) -> Vec<usize> {
     (0..provided.len())
@@ -7119,9 +7322,12 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 let sent = sent_by(&provided, current);
                 if !sent.is_empty() {
                     let place = sent[chosen % sent.len()];
-                    let transaction = &mut provided[place];
-                    setup.provider_update(&bank, vec![], &[transaction.0.as_str()]);
-                    transaction.3 = false;
+                    let removed = provided[place].0.clone();
+                    let ended =
+                        removed_connections_reports(&setup.path, bank.connection, &[&removed]);
+                    setup.provider_update(&bank, vec![], &[removed.as_str()]);
+                    provided[place].3 = false;
+                    no_longer_reported(&mut provided, &ended);
                 }
             }
             Step::Resend(chosen) => {
@@ -7163,7 +7369,9 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     let mut sent =
                         provider(&id, 100 + amount, &format!("2026-12-0{day}"), "SHOP", false);
                     sent.pending_transaction_id = pending_id;
+                    let ended = removed_connections_reports(&setup.path, bank.connection, &[&old]);
                     setup.provider_update(&bank, vec![sent], &[old.as_str()]);
+                    no_longer_reported(&mut provided, &ended);
                 }
             }
             Step::Import(rows) => {
@@ -7277,7 +7485,10 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                         .map(|removed| provided[*removed].0.clone())
                         .collect();
                     let removed_refs: Vec<&str> = removed_ids.iter().map(String::as_str).collect();
+                    let ended =
+                        removed_connections_reports(&setup.path, bank.connection, &removed_refs);
                     setup.provider_changes(&bank, vec![], vec![sent], &removed_refs);
+                    no_longer_reported(&mut provided, &ended);
                     corrected = Some(provided[place].0.clone());
                     if let Some(removed) = removed {
                         provided[removed].3 = false;
