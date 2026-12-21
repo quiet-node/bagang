@@ -325,6 +325,29 @@ async fn the_bank_poll_runs_every_4_hours_and_a_failed_poll_again_after_15_minut
 }
 
 #[tokio::test]
+async fn a_poll_made_due_by_a_connect_runs_at_the_next_check_not_4_hours_after_the_empty_poll() {
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    check_with_bank(&setup, vec![], 0).await;
+    assert_eq!(
+        setup.job(Job::BankPoll).await.unwrap().next_try_at,
+        at(4 * 60)
+    );
+    let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
+    testing::add_account(&path, connection, "account-checking-1");
+    check_with_bank(&setup, vec![sync_page()], 1).await;
+    assert!(testing::transactions(&path).is_empty(), "not due yet");
+    testing::make_poll_due(&path, at(2));
+    check_with_bank(&setup, vec![sync_page()], 2).await;
+    assert_eq!(testing::transactions(&path).len(), 1);
+    assert_eq!(
+        setup.job(Job::BankPoll).await.unwrap().next_try_at,
+        at(2 + 4 * 60)
+    );
+}
+
+#[tokio::test]
 async fn without_a_plaid_client_the_bank_poll_never_runs() {
     let setup = Setup::new();
     check(&setup, &setup.backups(), 0).await;
@@ -370,4 +393,90 @@ async fn keys_stored_while_the_scheduler_runs_turn_the_bank_poll_on() {
     assert!(setup.job(Job::BankPoll).await.unwrap().last_ok);
     stop.send(()).unwrap();
     task.await.unwrap();
+}
+
+/// Checks once at `minute` as [`check_with_bank`] does, and returns the access token of each request the bank received.
+async fn check_with_bank_tokens(
+    setup: &Setup,
+    replies: Vec<crate::plaid::tests::Reply>,
+    minute: i64,
+) -> Vec<String> {
+    let fake = crate::plaid::tests::serve(replies).await;
+    let client = fake.client();
+    let mut runs = setup.runs.lock().await;
+    run_due(
+        &setup.database,
+        &setup.backups(),
+        Some(&client),
+        &mut runs,
+        at(minute),
+    )
+    .await;
+    drop(runs);
+    fake.requests()
+        .into_iter()
+        .map(|request| request.body["access_token"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_failed_connection_is_not_tried_again_by_a_poll_made_due_less_than_15_minutes_later() {
+    use crate::plaid::tests::Reply;
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    let first = testing::add_connection(&path, "item-1", "sentinel-first-token");
+    testing::add_account(&path, first, "account-checking-1");
+    check_with_bank(&setup, vec![Reply::status(500, "{}")], 0).await;
+    let second = testing::add_connection(&path, "item-2", "sentinel-second-token");
+    testing::add_account(&path, second, "account-checking-1");
+    testing::make_poll_due(&path, at(1));
+    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
+    assert_eq!(tokens, ["sentinel-second-token"]);
+}
+
+#[tokio::test]
+async fn a_healthy_connection_is_synced_4_hours_after_its_sync_though_a_poll_ran_early() {
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    let first = testing::add_connection(&path, "item-1", "sentinel-first-token");
+    testing::add_account(&path, first, "account-checking-1");
+    check_with_bank(&setup, vec![sync_page()], 0).await;
+    let second = testing::add_connection(&path, "item-2", "sentinel-second-token");
+    testing::add_account(&path, second, "account-checking-1");
+    testing::make_poll_due(&path, at(100));
+    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 101).await;
+    assert_eq!(tokens, ["sentinel-second-token"]);
+    assert_eq!(
+        setup.job(Job::BankPoll).await.unwrap().next_try_at,
+        at(4 * 60),
+        "the next poll is when the first connection is due"
+    );
+    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 4 * 60).await;
+    assert_eq!(tokens, ["sentinel-first-token"]);
+}
+
+#[tokio::test]
+async fn a_failed_connection_is_tried_again_15_minutes_after_its_own_failure_though_another_failed_later()
+ {
+    use crate::plaid::tests::Reply;
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    let first = testing::add_connection(&path, "item-1", "sentinel-first-token");
+    testing::add_account(&path, first, "account-checking-1");
+    check_with_bank(&setup, vec![Reply::status(500, "{}")], 0).await;
+    let second = testing::add_connection(&path, "item-2", "sentinel-second-token");
+    testing::add_account(&path, second, "account-checking-1");
+    testing::make_poll_due(&path, at(5));
+    let tokens = check_with_bank_tokens(&setup, vec![Reply::status(500, "{}")], 5).await;
+    assert_eq!(tokens, ["sentinel-second-token"]);
+    assert_eq!(
+        setup.job(Job::BankPoll).await.unwrap().next_try_at,
+        at(15),
+        "the next poll is when the first connection is due"
+    );
+    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 15).await;
+    assert_eq!(tokens, ["sentinel-first-token"]);
 }
