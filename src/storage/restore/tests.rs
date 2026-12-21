@@ -378,6 +378,173 @@ async fn a_file_that_is_not_a_backup_made_by_the_engine_is_refused() {
     assert_eq!(keys(&setup.database).await.len(), 1);
 }
 
+/// Every object of the schema of the database on `conn`, as `sqlite_schema` records it: type, name, table, and SQL text.
+fn schema_rows(conn: &Connection) -> Vec<(String, String, String, Option<String>)> {
+    conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A copy of the setup's backup, named `name`, whose schema `sql` changed, as anyone holding the file could change it with `sqlite3`.
+fn tampered(setup: &Setup, name: &str, sql: &str) -> PathBuf {
+    let file = setup.dir.path().join(name);
+    fs::copy(&setup.backup, &file).unwrap();
+    let conn = Connection::open(&file).unwrap();
+    let before = schema_rows(&conn);
+    conn.execute_batch(sql).unwrap();
+    drop(conn);
+    assert_ne!(
+        schema_rows(&Connection::open(&file).unwrap()),
+        before,
+        "{sql} changed no schema"
+    );
+    file
+}
+
+/// Asserts that the restore of `file`, and its check, are refused because the file's schema is not the engine's, and that the database holds the keys `first` and `second` as it did and made no backup.
+async fn assert_refused_as_not_the_engines_schema(setup: &Setup, file: &Path) {
+    let refused = |error: &RestoreError| matches!(error, RestoreError::NotABackup { file: named, reason } if named == file && *reason == "its schema is not this engine's");
+    let error = setup.restore(file).await.unwrap_err();
+    assert!(refused(&error), "{file:?}: {error}");
+    let error = setup.lost_connections(file, None).await.unwrap_err();
+    assert!(refused(&error), "{file:?}: {error}");
+    let names: Vec<String> = keys(&setup.database)
+        .await
+        .into_iter()
+        .map(|key| key.name)
+        .collect();
+    assert_eq!(names, ["first", "second"], "{file:?}");
+    assert!(
+        !setup.backups().exists(),
+        "no backup is made before a refusal"
+    );
+}
+
+#[tokio::test]
+async fn a_backup_with_a_planted_trigger_is_refused_and_nothing_changes() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    let planted = [
+        "CREATE TRIGGER planted AFTER INSERT ON keys BEGIN SELECT 1; END;",
+        // Named as a table SQLite itself makes, and written straight into the schema table, since SQLite refuses that name otherwise.
+        "PRAGMA writable_schema = ON;
+         INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql) VALUES ('trigger', 'sqlite_stat1', 'keys', 0,
+             'CREATE TRIGGER sqlite_stat1 AFTER INSERT ON keys BEGIN SELECT 1; END');",
+    ];
+    for (n, sql) in planted.into_iter().enumerate() {
+        let file = tampered(&setup, &format!("trigger-{n}.db"), sql);
+        assert_refused_as_not_the_engines_schema(&setup, &file).await;
+    }
+    create_key(&setup.database, "after-refusal", 3)
+        .await
+        .unwrap();
+    assert_eq!(keys(&setup.database).await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_backup_with_a_planted_index_view_or_table_is_refused_and_nothing_changes() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    for (what, sql) in [
+        ("index", "CREATE INDEX planted ON keys (removed_at);"),
+        ("view", "CREATE VIEW planted AS SELECT id, name FROM keys;"),
+        ("table", "CREATE TABLE planted (x INTEGER);"),
+    ] {
+        let file = tampered(&setup, &format!("{what}.db"), sql);
+        assert_refused_as_not_the_engines_schema(&setup, &file).await;
+    }
+    create_key(&setup.database, "after-refusal", 3)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_backup_with_a_changed_or_missing_object_of_the_engine_is_refused_and_nothing_changes() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    for (what, sql) in [
+        ("added-column", "ALTER TABLE keys ADD COLUMN planted TEXT;"),
+        (
+            "dropped-check",
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = replace(sql, ' CHECK (length(hash) = 32)', '') WHERE name = 'keys';",
+        ),
+        (
+            "disarmed-trigger",
+            "DROP TRIGGER journal_entries_are_never_updated;
+             CREATE TRIGGER journal_entries_are_never_updated BEFORE UPDATE ON journal_entries WHEN 0
+             BEGIN SELECT RAISE(ABORT, 'journal entries are never updated'); END;",
+        ),
+        (
+            "missing-trigger",
+            "DROP TRIGGER journal_entries_are_never_deleted;",
+        ),
+        ("missing-index", "DROP INDEX journal_entries_by_batch;"),
+    ] {
+        let file = tampered(&setup, &format!("{what}.db"), sql);
+        assert_refused_as_not_the_engines_schema(&setup, &file).await;
+    }
+    create_key(&setup.database, "after-refusal", 3)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_backup_is_checked_with_its_schema_untrusted() {
+    let setup = Setup::new().await;
+    let checked = setup.database.check(&setup.backup, None).unwrap();
+    let trusted: i64 = checked
+        .pragma_query_value(None, "trusted_schema", |row| row.get(0))
+        .unwrap();
+    assert_eq!(trusted, 0);
+}
+
+/// Copies the stored database of the release `release` from `tests/upgrades` into `folder`, and returns the copy.
+fn stored_database(release: &str, folder: &Path) -> PathBuf {
+    let stored = folder.join(format!("{release}.sqlite3"));
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/upgrades/{release}.sqlite3")),
+        &stored,
+    )
+    .unwrap();
+    stored
+}
+
+#[tokio::test]
+async fn a_backup_of_every_schema_version_the_engine_knows_restores() {
+    let setup = Setup::new().await;
+    for release in ["v0.0.1", "v0.0.2"] {
+        let stored = stored_database(release, setup.dir.path());
+        let backup = back_up(&stored, &setup.dir.path().join(release), Kind::Daily, at(1)).unwrap();
+        setup.restore(&backup).await.unwrap();
+    }
+    // The stored database of the first release, upgraded one step at a time as each release would, and opened so SQLite's statistics tables are made.
+    let upgraded = stored_database("v0.0.1", setup.dir.path());
+    for reached in 1..=upgrade::STEPS.len() {
+        let steps = &upgrade::STEPS[..reached];
+        let Opened::Ready(database) = open_with(&upgraded, steps).unwrap() else {
+            panic!("the engine knows the stored database");
+        };
+        drop(database);
+        let version = upgrade::newest(steps);
+        let backup = back_up(
+            &upgraded,
+            &setup.dir.path().join(format!("version-{version}")),
+            Kind::Daily,
+            at(2),
+        )
+        .unwrap();
+        assert_eq!(testing::user_version(&backup), version);
+        setup.restore(&backup).await.unwrap();
+        assert_eq!(testing::user_version(&setup.file()), SCHEMA_VERSION);
+    }
+}
+
 #[tokio::test]
 async fn a_database_newer_than_the_engine_waits_for_a_restore_and_is_backed_up_first() {
     let setup = Setup::new().await;
@@ -419,14 +586,15 @@ async fn a_database_newer_than_the_engine_waits_for_a_restore_and_is_backed_up_f
 async fn a_restore_that_fails_after_the_connections_closed_leaves_the_database_serving_as_it_was() {
     let setup = Setup::new().await;
     create_key(&setup.database, "second", 2).await.unwrap();
-    // A file that passes the backup check but holds none of the engine's tables.
-    let odd = setup.dir.path().join("odd.db");
-    let conn = Connection::open(&odd).unwrap();
-    conn.execute_batch("CREATE TABLE t (x INTEGER); PRAGMA user_version = 1;")
-        .unwrap();
-    drop(conn);
-    let error = setup.restore(&odd).await.unwrap_err();
-    assert!(matches!(error, RestoreError::Storage(_)), "{error}");
+    let broken = backup_whose_upgrade_fails(&setup);
+    let error = setup.restore(&broken).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RestoreError::Storage(StorageError::UpgradeViolation { .. })
+        ),
+        "{error}"
+    );
     let names: Vec<String> = keys(&setup.database)
         .await
         .into_iter()
@@ -440,6 +608,26 @@ async fn a_restore_that_fails_after_the_connections_closed_leaves_the_database_s
             .all(|name| !name.contains(".tmp-")),
         "the temporary copy is removed"
     );
+}
+
+/// A backup of the stored database of `v0.0.1` that passes the backup check and holds a key naming a batch it lacks, so the upgrade of its copy fails its foreign key check after the connections closed.
+fn backup_whose_upgrade_fails(setup: &Setup) -> PathBuf {
+    let stored = stored_database("v0.0.1", setup.dir.path());
+    let backup = back_up(
+        &stored,
+        &setup.dir.path().join("broken"),
+        Kind::Daily,
+        at(1),
+    )
+    .unwrap();
+    Connection::open(&backup)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO keys (name, kind, hash, created_batch_id) VALUES ('orphan', 'full', zeroblob(32), 999);",
+        )
+        .unwrap();
+    backup
 }
 
 fn names_in(folder: &Path) -> Vec<String> {
@@ -501,12 +689,9 @@ async fn a_restore_that_fails_removes_no_backup_made_before_an_earlier_restore()
             .unwrap();
     }
     let before = names(&setup.backups());
-    let odd = setup.dir.path().join("odd.db");
-    let conn = Connection::open(&odd).unwrap();
-    conn.execute_batch("CREATE TABLE t (x INTEGER); PRAGMA user_version = 1;")
-        .unwrap();
-    drop(conn);
-    setup.restore(&odd).await.unwrap_err();
+    let broken = backup_whose_upgrade_fails(&setup);
+    let error = setup.restore(&broken).await.unwrap_err();
+    assert!(matches!(error, RestoreError::Storage(_)), "{error}");
     assert_eq!(names(&setup.backups()), before);
 }
 
