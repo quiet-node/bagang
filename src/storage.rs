@@ -255,6 +255,12 @@ pub(crate) enum StorageError {
         transaction: TransactionId,
         of: TransactionId,
     },
+    /// The owner's exclusion of `import` would leave a purchase counted, on `transactions`, more often than the live source that reports the most of its copies (ADR-0006 decision 17).
+    #[error("excluding the import would count a purchase more often than a live source reports it")]
+    ExclusionWouldCountTwice {
+        import: ImportId,
+        transactions: Vec<TransactionId>,
+    },
     /// No rule in force has this identifier.
     #[error("no rule in force has this identifier")]
     RuleNotFound(RuleId),
