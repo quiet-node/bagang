@@ -469,8 +469,13 @@ impl Live {
             name: "sandbox".to_owned(),
             kind: KeyKind::ReadOnly,
         });
-        let status =
-            accounts_and_sync_status(&self.database, reader, SyncStatusRequest::default()).await?;
+        let status = accounts_and_sync_status(
+            &self.database,
+            reader,
+            SyncStatusRequest::default(),
+            jiff::Timestamp::now(),
+        )
+        .await?;
         let needs: Vec<bool> = status
             .accounts
             .iter()

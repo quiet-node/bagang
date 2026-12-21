@@ -51,7 +51,7 @@ fn setup() -> Setup {
 
 impl Setup {
     async fn status(&self, request: SyncStatusRequest) -> SyncStatus {
-        accounts_and_sync_status(&self.database, agent(KeyKind::ReadOnly), request)
+        accounts_and_sync_status(&self.database, agent(KeyKind::ReadOnly), request, now())
             .await
             .unwrap()
     }
@@ -179,6 +179,8 @@ async fn a_connected_account_shows_its_last_update_and_whether_its_initial_impor
             "error": null,
             "initial_import_running": true,
             "needs_repair": false,
+            "consent_expires_at": null,
+            "consent_warning": null,
             "removed_at": null,
         })
     );
@@ -385,13 +387,15 @@ async fn a_sorter_key_and_the_owner_are_refused() {
     let s = setup();
     for caller in [agent(KeyKind::Sorter), Caller::Owner] {
         let refused =
-            accounts_and_sync_status(&s.database, caller, SyncStatusRequest::default()).await;
+            accounts_and_sync_status(&s.database, caller, SyncStatusRequest::default(), now())
+                .await;
         assert!(matches!(refused, Err(OpError::NotAllowed)), "{refused:?}");
     }
     let full = accounts_and_sync_status(
         &s.database,
         agent(KeyKind::Full),
         SyncStatusRequest::default(),
+        now(),
     )
     .await;
     assert!(full.is_ok());
@@ -403,4 +407,66 @@ fn the_request_takes_only_a_cursor() {
     assert_eq!(request.cursor, Some(AccountId(4)));
     assert!(serde_json::from_str::<SyncStatusRequest>("{}").is_ok());
     assert!(serde_json::from_str::<SyncStatusRequest>(r#"{"extra": 1}"#).is_err());
+}
+
+#[tokio::test]
+async fn a_consent_ending_within_14_days_warns_and_a_later_or_missing_one_does_not() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let account = add_account(&s.path, link, "checking");
+    let unset = s.account(account).await;
+    assert_eq!(
+        unset["connection"]["consent_expires_at"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        unset["connection"]["consent_warning"],
+        serde_json::Value::Null
+    );
+    for (hours, warns) in [(24 * 15, false), (24 * 14, true), (1, true), (-1, true)] {
+        s.database
+            .record_consent_expiry(link, Some(later(hours)))
+            .await
+            .unwrap()
+            .unwrap();
+        let connection = s.account(account).await["connection"].clone();
+        assert!(connection["consent_expires_at"].is_string(), "{hours}");
+        assert_eq!(connection["consent_warning"].is_string(), warns, "{hours}");
+    }
+    s.database
+        .record_consent_expiry(link, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let cleared = s.account(account).await;
+    assert_eq!(
+        cleared["connection"]["consent_expires_at"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        cleared["connection"]["consent_warning"],
+        serde_json::Value::Null
+    );
+}
+
+#[tokio::test]
+async fn a_removed_connection_gives_no_consent_warning() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let account = add_account(&s.path, link, "checking");
+    s.database
+        .record_consent_expiry(link, Some(later(1)))
+        .await
+        .unwrap()
+        .unwrap();
+    s.database
+        .remove_gone_connection(link, later(2))
+        .await
+        .unwrap()
+        .unwrap();
+    let removed = s.account(account).await;
+    assert_eq!(
+        removed["connection"]["consent_warning"],
+        serde_json::Value::Null
+    );
 }

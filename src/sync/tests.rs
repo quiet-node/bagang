@@ -477,10 +477,14 @@ async fn a_connection_that_needs_repair_is_shown_in_accounts_and_sync_status_unt
             name: "agent".to_owned(),
             kind: KeyKind::ReadOnly,
         });
-        let status =
-            accounts_and_sync_status(&setup.database, caller, SyncStatusRequest::default())
-                .await
-                .unwrap();
+        let status = accounts_and_sync_status(
+            &setup.database,
+            caller,
+            SyncStatusRequest::default(),
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
         let answer = serde_json::to_value(&status).unwrap();
         assert_eq!(answer["accounts"][0]["id"], setup.account.0);
         answer["accounts"][0]["connection"]["needs_repair"].clone()
