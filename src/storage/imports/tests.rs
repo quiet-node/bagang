@@ -6206,28 +6206,38 @@ enum Step {
     Separate(usize),
 }
 
-/// Every journal operation, listed by hand, as [`steps_of`] maps each one.
-const OPERATIONS: [Operation; 19] = [
-    Operation::CreateKey,
-    Operation::RemoveKey,
-    Operation::EditCategories,
-    Operation::Restore,
-    Operation::CreateAccount,
-    Operation::CloseAccount,
-    Operation::ProviderSync,
-    Operation::Classify,
-    Operation::ImportFile,
-    Operation::ConnectBank,
-    Operation::ExcludeImport,
-    Operation::RepairConnection,
-    Operation::RemoveConnection,
-    Operation::Undo,
-    Operation::ApproveCategoryRequest,
-    Operation::DeclineCategoryRequest,
-    Operation::Correct,
-    Operation::MarkDuplicate,
-    Operation::SeparatePurchases,
-];
+/// Writes [`OPERATIONS`] from one list of journal operations, with a match over the same list that has no wildcard arm: an operation the list leaves out does not compile, and one it names twice is an unreachable pattern, which the lints refuse (#212).
+macro_rules! every_operation {
+    ($($variant:ident),+ $(,)?) => {
+        /// Every journal operation, once each, as [`steps_of`] maps each one.
+        const OPERATIONS: [Operation; [$(Operation::$variant),+].len()] = [$(Operation::$variant),+];
+        const _: fn(Operation) = |operation| match operation {
+            $(Operation::$variant => {})+
+        };
+    };
+}
+
+every_operation!(
+    CreateKey,
+    RemoveKey,
+    EditCategories,
+    Restore,
+    CreateAccount,
+    CloseAccount,
+    ProviderSync,
+    Classify,
+    ImportFile,
+    ConnectBank,
+    ExcludeImport,
+    RepairConnection,
+    RemoveConnection,
+    Undo,
+    ApproveCategoryRequest,
+    DeclineCategoryRequest,
+    Correct,
+    MarkDuplicate,
+    SeparatePurchases,
+);
 
 /// The steps that stand for the batches of `operation`, each with its weight. The match has no wildcard arm, so a new operation with no steps here does not compile (#212). Syncs, imports, removals and classifications weigh more, so that runs often reach a link that moves from a copy with a category to one without.
 fn steps_of(operation: Operation) -> Vec<(u32, BoxedStrategy<Step>)> {
