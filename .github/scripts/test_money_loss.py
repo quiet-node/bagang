@@ -143,6 +143,8 @@ REPO_CASES = [
     ("a tracked file that is gone cannot be read", {"src/a.rs": "fn a() {}\n", GIT_ADD: ["src/a.rs"], "src/a.rs ": None}, 2, ["could not run", "src/a.rs"]),
     ("a root that is not a git repository cannot run", {"src/a.rs": "fn a() {}\n", NO_GIT: True}, 2, ["could not run", "git"]),
     ("the allowed document name in another folder fails", {"other/" + ALLOWED_DOC: "`exempt_until_fixed(issue, r, a)`\n"}, 1, ["other/docs", "not Rust"]),
+    ("a fifth harness file that names the helper fails", {".github/workflows/release.yml": "# exempt_until_fixed(1, r, a)\n"}, 1, [".github/workflows/release.yml", "not Rust"]),
+    ("a harness script that is not on the list fails", {".github/scripts/money_loss_extra.py": "exempt_until_fixed(1, r, a)\n"}, 1, [".github/scripts/money_loss_extra.py", "not Rust"]),
     ("a call that cites an open money-loss issue anywhere passes", {"extra/more.rs": HIDDEN.replace("(1,", "(10,")}, 0, ["Checked 1 exemption(s)."]),
     ("an empty repository is clean", {}, 0, ["Checked 0 exemption(s)."]),
 ]
