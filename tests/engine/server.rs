@@ -127,6 +127,14 @@ fn the_http_port_offers_no_owner_command() {
             assert!(!response.body.contains(VERSION), "{response:?}");
         }
     }
+    // accounts_and_sync_status is also an agent operation, so only its owner path is refused here.
+    let path = "/owner/accounts_and_sync_status";
+    let response = http(&server.address, &post(path, &headers));
+    assert_eq!(response.status, 404, "{path} {response:?}");
+    assert!(
+        response.body.contains(r#""code":"unknown_operation""#),
+        "{response:?}"
+    );
     let over_socket = owner(
         &folders.socket(),
         &post("/owner/status", &format!("Bagang-Version: {VERSION}\r\n")),
