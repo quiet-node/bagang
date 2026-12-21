@@ -115,11 +115,25 @@ pub(crate) async fn sync(
                 Err(reason) => failed(database, id, reason).await,
             }
         }
-        Err(error) => failed(database, id, error.to_string()).await,
+        Err(error) => failed(database, id, owner_reason(&error)).await,
     };
     Report {
         connection: id,
         outcome,
+    }
+}
+
+/// The words the owner reads as a connection's error. Two Plaid codes name a step at the bank that update mode does not do, so they get an instruction and set no repair. Any other failure keeps its own text, which names no bank text.
+fn owner_reason(error: &PlaidError) -> String {
+    match error {
+        PlaidError::Refused {
+            code: Some(code), ..
+        } => match code.as_str() {
+            "ITEM_LOCKED" => "the bank locked the connection: unlock it at your bank, then connect the bank again".to_owned(),
+            "INSUFFICIENT_CREDENTIALS" => "the bank asks for more sign-in details: connect the bank again".to_owned(),
+            _ => error.to_string(),
+        },
+        _ => error.to_string(),
     }
 }
 

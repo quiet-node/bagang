@@ -79,6 +79,14 @@ async fn the_state_of_a_connection_is_read() {
 }
 
 #[tokio::test]
+async fn a_refused_grant_of_access_is_a_state_that_needs_repair() {
+    assert_eq!(
+        state_of("item_get_access_not_granted.json").await,
+        ConnectionState::NeedsRepair
+    );
+}
+
+#[tokio::test]
 async fn removing_a_connection_sends_its_token() {
     let fake = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
     fake.client().remove(&access_token()).await.unwrap();
