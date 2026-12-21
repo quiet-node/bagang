@@ -734,3 +734,31 @@ async fn no_state_is_read_for_a_connection_the_provider_no_longer_knows() {
     assert_eq!(report.outcome, Outcome::Removed);
     assert_eq!(fake.requests().len(), 1, "only the failed fetch was sent");
 }
+
+#[tokio::test]
+async fn no_state_is_read_for_a_connection_the_owner_removed_while_its_update_was_fetched() {
+    let setup = setup();
+    let fake = serve(vec![
+        page("first_loading.json"),
+        item_get_with_consent(None),
+    ])
+    .await;
+    let polled = setup
+        .database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap()
+        .remove(0);
+    assert!(
+        setup
+            .database
+            .remove_connection(setup.connection, at(0))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let report = sync_and_note_consent(&setup.database, &fake.client(), polled, at(1)).await;
+    assert_eq!(report.outcome, Outcome::RemovedMeanwhile);
+    assert_eq!(fake.requests().len(), 1, "only the fetch was sent");
+}
