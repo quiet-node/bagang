@@ -7192,6 +7192,10 @@ fn hinted(
                 .ok_or_else(none)?;
             Ok((vec![OwnerStep::Mark(copy, other)], true))
         }
+        // Undo the duplicate mark of the transaction named first, then exclude the import again.
+        (OwnerStep::Exclude(_), StorageError::ExclusionLeavesUncounted { transaction, .. }) => {
+            Ok((vec![OwnerStep::Undo(kept_by(transaction.0)?.0)], true))
+        }
         _ => Err(none()),
     }
 }
