@@ -105,7 +105,7 @@ impl Setup {
 
     async fn fail(&self, connection_id: ConnectionId, reason: String) {
         self.database
-            .record_sync_error(connection_id, reason)
+            .record_sync_error(connection_id, reason, now())
             .await
             .unwrap()
             .unwrap();

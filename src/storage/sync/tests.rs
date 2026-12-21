@@ -957,6 +957,7 @@ fn a_sync_error_is_kept_until_the_next_success() {
         .record_sync_error(
             setup.connection,
             "the bank connection needs the owner to sign in again".to_owned(),
+            now(0),
         )
         .blocking_recv()
         .unwrap()

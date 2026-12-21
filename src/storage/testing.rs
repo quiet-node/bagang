@@ -77,6 +77,16 @@ pub(crate) fn forget_jobs(path: &Path) {
     conn.execute("DELETE FROM scheduled_jobs", []).unwrap();
 }
 
+/// Makes the stored bank poll due at `at`, as the finish of a connect or a repair does.
+pub(crate) fn make_poll_due(path: &Path, at: jiff::Timestamp) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "UPDATE scheduled_jobs SET next_try_at = ?1 WHERE name = 'bank_poll'",
+        [at.as_millisecond()],
+    )
+    .unwrap();
+}
+
 /// How many scheduled jobs have a stored run.
 pub(crate) fn jobs_run(path: &Path) -> i64 {
     let conn = Connection::open(path).unwrap();
