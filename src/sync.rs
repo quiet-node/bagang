@@ -145,9 +145,20 @@ async fn failed(database: &Database, connection: ConnectionId, reason: String) -
     Outcome::Failed { reason }
 }
 
-/// Whether `connection` is synced at `now`.
-fn due(_connection: &PolledConnection, _now: Timestamp) -> bool {
-    true
+/// Whether `connection` is synced at `now` (ADR-0013 decision 8): never while it waits for the owner's repair, then when it never synced, when its last sync failed, when the owner repaired it after its last sync, or when its last success is as old as the poll's period, or lies in the future because the clock was set back.
+fn due(connection: &PolledConnection, now: Timestamp) -> bool {
+    if connection.repair_needed {
+        return false;
+    }
+    let now = now.as_millisecond();
+    let Some(ok) = connection.last_ok_at else {
+        return true;
+    };
+    let period = Job::BankPoll.every().as_millis();
+    connection.failing
+        || connection.repaired_at.is_some_and(|repaired| repaired > ok)
+        || ok > now
+        || i128::from(now) - i128::from(ok) >= period
 }
 
 /// Syncs every connection not removed that is due, one after another, and returns a report for each. One connection's failure never stops the others. Fails only when the connections cannot be read.

@@ -160,6 +160,19 @@ fn time(millis: i64) -> Result<Timestamp, StorageError> {
     Timestamp::from_millisecond(millis).map_err(|error| StorageError::Internal(Box::new(error)))
 }
 
+/// Makes `job` due at `now`, in milliseconds, inside the open transaction `tx`, unless it is already due: a job that never ran is due already. A bank poll that began before a connect or repair finished then keeps this time when its own run is recorded, instead of waiting a whole period.
+pub(super) fn make_due(
+    tx: &rusqlite::Transaction<'_>,
+    job: Job,
+    now: i64,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE scheduled_jobs SET next_try_at = ?1 WHERE name = ?2 AND next_try_at > ?1",
+        params![now, job.name()],
+    )?;
+    Ok(())
+}
+
 /// Writes a run of `job` in one immediate transaction on the write connection.
 fn record(
     conn: &mut Connection,
@@ -188,7 +201,12 @@ fn record(
              last_ok_at = coalesce(excluded.last_ok_at, last_ok_at),
              last_failure_at = coalesce(excluded.last_failure_at, last_failure_at),
              last_failure = coalesce(excluded.last_failure, last_failure),
-             next_try_at = excluded.next_try_at",
+             next_try_at = CASE
+                 WHEN scheduled_jobs.last_run_at <= excluded.last_run_at AND scheduled_jobs.next_try_at > excluded.last_run_at
+                     AND scheduled_jobs.next_try_at < excluded.next_try_at
+                 THEN scheduled_jobs.next_try_at
+                 ELSE excluded.next_try_at
+             END",
         params![
             job.name(),
             run,

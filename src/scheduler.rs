@@ -1,7 +1,7 @@
 //! The scheduler (ADR-0015 decisions 6 to 8, ADR-0023 decision 12): about once a minute it compares each job's stored state with the real clock and runs the jobs that are due, one at a time.
 
 use crate::plaid::{Bank, PlaidClient};
-use crate::storage::{Database, JOBS, Job, RETRY, StorageError, due};
+use crate::storage::{Database, JOBS, Job, JobRecord, RETRY, StorageError, due};
 use jiff::Timestamp;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,9 +50,13 @@ struct Ran {
 }
 
 impl Runs {
-    /// Whether this memory lets `job` run at `now`: it never ran since the start, its next try has come, or its last run lies in the future.
-    fn allow(&self, job: Job, now: Timestamp) -> bool {
-        self.0[index(job)].is_none_or(|ran| ran.at > now || now >= ran.next_try)
+    /// Whether this memory lets `job` run at `now`: it never ran since the start, its next try has come, or its last run lies in the future. A stored run as recent as the remembered one wins over the memory, so a job made due after that run, such as the bank poll after a connect, runs at the next check.
+    fn allow(&self, job: Job, record: Option<&JobRecord>, now: Timestamp) -> bool {
+        self.0[index(job)].is_none_or(|ran| {
+            record.is_some_and(|record| record.last_run_at >= ran.at)
+                || ran.at > now
+                || now >= ran.next_try
+        })
     }
 
     /// Remembers a run of `job` at `at`, next tried `every` later after a success and [`RETRY`] later after a failure.
@@ -98,7 +102,7 @@ pub(crate) async fn run_due(
                 continue;
             }
         };
-        if !due(record.as_ref(), now) || !runs.allow(job, now) {
+        if !due(record.as_ref(), now) || !runs.allow(job, record.as_ref(), now) {
             continue;
         }
         let ok = match job {

@@ -779,3 +779,48 @@ fn only_a_waiting_repair_finishes_as_a_repair() {
     assert_eq!(setup.finish_repair(SignInId(99)), RepairEnd::NotWaiting);
     assert_eq!(batches(&setup.path).len(), 1);
 }
+
+fn poll_next_try(setup: &Setup) -> Timestamp {
+    setup
+        .database
+        .read(|reader| reader.job(crate::storage::Job::BankPoll))
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .next_try_at
+}
+
+fn poll_ran_at(setup: &Setup, minute: i64) {
+    setup
+        .database
+        .record_job(crate::storage::Job::BankPoll, at(minute), Ok(()))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn finishing_a_connect_makes_the_bank_poll_due_at_once() {
+    let setup = setup();
+    poll_ran_at(&setup, 0);
+    assert_eq!(poll_next_try(&setup), at(4 * 60));
+    let id = setup.answering();
+    setup
+        .finish(
+            id,
+            vec![plaid_account("account-checking-1", Some("0000"), None)],
+        )
+        .unwrap();
+    assert_eq!(poll_next_try(&setup), at(6));
+}
+
+#[test]
+fn finishing_a_repair_makes_the_bank_poll_due_at_once() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    poll_ran_at(&setup, 0);
+    let id = setup.repairing(connection);
+    assert_eq!(setup.finish_repair(id), RepairEnd::Finished);
+    assert_eq!(poll_next_try(&setup), at(7));
+}
