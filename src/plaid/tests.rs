@@ -496,6 +496,9 @@ fn a_token_a_plaid_address_or_a_random_identifier_is_token_shaped() {
             "Plaid address",
         ),
         ("https://cdn.plaid.com/link", "Plaid address"),
+        ("https://hosted.Plaid.com/link/lp0a1b2c", "Plaid address"),
+        ("https://secure.PLAID.COM/hl/abc", "Plaid address"),
+        ("x-de3ce8ef-33f8-452c-a685-8671031fc0f6-y", "uuid"),
     ] {
         assert_eq!(super::sandbox::token_shaped(text), Some(why), "{text}");
     }
