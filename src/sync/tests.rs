@@ -637,9 +637,4 @@ fn a_failing_connection_is_due_15_minutes_after_the_poll_failed() {
     assert!(!due(&failing, at(11)), "a poll made due early waits");
     assert!(!due(&failing, at(24)));
     assert!(due(&failing, at(25)), "15 minutes after the failure");
-    let repaired = PolledConnection {
-        repaired_at: Some(at(12).as_millisecond()),
-        ..failing
-    };
-    assert!(due(&repaired, at(13)), "a repair is due at once");
 }

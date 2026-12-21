@@ -90,23 +90,46 @@ impl Reader<'_> {
 }
 
 impl Database {
-    /// Records a run of `job` at `at`: its result, and its next try, `every` later after a success and [`RETRY`] later after a failure. A failure keeps the time of the last success, and a success keeps the last failure.
+    /// Records a run of `job` at `at`: its result, and its next try, the job's period later after a success and [`RETRY`] later after a failure. A failure keeps the time of the last success, and a success keeps the last failure.
+    #[cfg(test)]
     pub(crate) fn record_job(
         &self,
         job: Job,
         at: Timestamp,
         outcome: Result<(), String>,
     ) -> Reply<Result<(), StorageError>> {
+        self.record_job_every(job, at, outcome, job.every())
+    }
+
+    /// Records a run as [`Database::record_job`] does, with the next try `every` later after a success, or [`RETRY`] later after a failure when that is sooner.
+    fn record_job_every(
+        &self,
+        job: Job,
+        at: Timestamp,
+        outcome: Result<(), String>,
+        every: SignedDuration,
+    ) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
-            let _ = reply.send(record(conn, job, at, outcome));
+            let _ = reply.send(record(conn, job, at, outcome, every));
         }));
         receiver
     }
 
     /// Records a run as [`Database::record_job`] does, and logs a failure to record it: the job itself has run either way.
     pub(crate) async fn record_run(&self, job: Job, at: Timestamp, outcome: Result<(), String>) {
-        let reason = match self.record_job(job, at, outcome).await {
+        self.record_run_every(job, at, outcome, job.every()).await;
+    }
+
+    /// Records a run as [`Database::record_run`] does, with the next try as [`Database::record_job_every`] sets it.
+    pub(crate) async fn record_run_every(
+        &self,
+        job: Job,
+        at: Timestamp,
+        outcome: Result<(), String>,
+        every: SignedDuration,
+    ) {
+        let reason = match self.record_job_every(job, at, outcome, every).await {
             Ok(Ok(())) => return,
             Ok(Err(error)) => format!("{error:?}"),
             Err(error) => error.to_string(),
@@ -160,14 +183,14 @@ fn time(millis: i64) -> Result<Timestamp, StorageError> {
     Timestamp::from_millisecond(millis).map_err(|error| StorageError::Internal(Box::new(error)))
 }
 
-/// Makes `job` due at `now`, in milliseconds, inside the open transaction `tx`, unless it is already due: a job that never ran is due already. A bank poll that began before a connect or repair finished then keeps this time when its own run is recorded, instead of waiting a whole period.
+/// Makes `job` due at `now`, in milliseconds, inside the open transaction `tx`: a job that never ran is due already. A bank poll that began before a connect or repair finished then keeps this time when its own run is recorded, instead of waiting a whole period.
 pub(super) fn make_due(
     tx: &rusqlite::Transaction<'_>,
     job: Job,
     now: i64,
 ) -> Result<(), StorageError> {
     tx.execute(
-        "UPDATE scheduled_jobs SET next_try_at = ?1 WHERE name = ?2 AND next_try_at > ?1",
+        "UPDATE scheduled_jobs SET next_try_at = ?1 WHERE name = ?2",
         params![now, job.name()],
     )?;
     Ok(())
@@ -179,10 +202,11 @@ fn record(
     job: Job,
     at: Timestamp,
     outcome: Result<(), String>,
+    every: SignedDuration,
 ) -> Result<(), StorageError> {
     let (result, wait, failure) = match outcome {
-        Ok(()) => ("ok", job.every(), None),
-        Err(reason) => ("failed", RETRY, Some(reason)),
+        Ok(()) => ("ok", every, None),
+        Err(reason) => ("failed", RETRY.min(every), Some(reason)),
     };
     let next = at
         .checked_add(wait)
