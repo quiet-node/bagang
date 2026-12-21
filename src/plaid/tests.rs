@@ -470,7 +470,7 @@ fn no_response_file_holds_anything_token_shaped() {
 }
 
 #[test]
-fn a_token_a_hosted_link_address_or_a_random_identifier_is_token_shaped() {
+fn a_token_a_plaid_address_or_a_random_identifier_is_token_shaped() {
     for (text, why) in [
         (
             r#"{"access_token": "access-sandbox-de3ce8ef-33f8-452c-a685-8671031fc0f6"}"#,
@@ -478,16 +478,24 @@ fn a_token_a_hosted_link_address_or_a_random_identifier_is_token_shaped() {
         ),
         ("public-production-0a1b", "token prefix"),
         ("link-sandbox-0a1b", "token prefix"),
-        (
-            "https://hosted.plaid.com/link/lp0a1b2c",
-            "hosted-link address",
-        ),
+        ("https://hosted.plaid.com/link/lp0a1b2c", "Plaid address"),
         ("de3ce8ef-33f8-452c-a685-8671031fc0f6", "uuid"),
         (
             r#"{"account_id": "BxBXxLj1m4HMXBm9WZZmCWVbPjX16EHwv99vp"}"#,
             "random identifier",
         ),
         (r#"{"request_id": "m8MDnv9okwxFNBV"}"#, "random identifier"),
+        (r#"{"request_id": "mAbCdEfGhIjKlMn"}"#, "random identifier"),
+        (r#"{"request_id": "mMDnvokwxFNBVqz"}"#, "random identifier"),
+        (
+            r#"{"secret": "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c"}"#,
+            "random identifier",
+        ),
+        (
+            r#"{"hosted_link_url": "https://secure.plaid.com/hl/lp9o97618r1r6p93oon62nr025950ro4s3"}"#,
+            "Plaid address",
+        ),
+        ("https://cdn.plaid.com/link", "Plaid address"),
     ] {
         assert_eq!(super::sandbox::token_shaped(text), Some(why), "{text}");
     }
@@ -505,6 +513,8 @@ fn a_placeholder_a_date_or_bank_words_are_not_token_shaped() {
         "McDonald's #4412",
         "account-checking-1",
         "https://plaid.com/docs/errors/",
+        "TRANSACTIONS_SYNC_LIMIT",
+        "documentation",
     ] {
         assert_eq!(super::sandbox::token_shaped(text), None, "{text}");
     }
