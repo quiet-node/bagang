@@ -118,7 +118,7 @@ impl Database {
         let database = Arc::clone(self);
         let backup = backup.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let checked = database.check(&backup, &backup, keys)?;
+            let checked = database.check(&backup, keys)?;
             if database.newer().is_none()
                 && let Some(id) = carried(&database.path)?.open_sign_in
             {
@@ -154,8 +154,13 @@ impl Database {
         .map_err(|error| StorageError::Internal(Box::new(error)))?
     }
 
+    /// Checks the backup at `backup` as `check_copy` does, reading the backup itself.
+    fn check(&self, backup: &Path, keys: Option<Environment>) -> Result<Connection, RestoreError> {
+        self.check_copy(backup, backup, keys)
+    }
+
     /// Checks the backup at `backup` by reading `read`, the backup itself or a copy of it, and, when Plaid keys of the environment `keys` are stored, refuses one holding a provider connection made in another environment. Returns a read-only connection to `read`.
-    fn check(
+    fn check_copy(
         &self,
         backup: &Path,
         read: &Path,
@@ -184,7 +189,7 @@ impl Database {
     ) -> Result<Restored, RestoreError> {
         let prepared = Temporary::create(&self.path).map_err(internal)?;
         copy_backup(backup, &prepared.0)?;
-        let checked = self.check(backup, &prepared.0, keys)?;
+        let checked = self.check_copy(backup, &prepared.0, keys)?;
         let was_ready = self.newer().is_none();
         if was_ready {
             // The readers close first and the writer last: the last connection to close checkpoints the write-ahead file, which a read-only connection cannot do.

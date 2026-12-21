@@ -497,10 +497,7 @@ async fn a_backup_with_a_changed_or_missing_object_of_the_engine_is_refused_and_
 #[tokio::test]
 async fn the_backup_is_checked_with_its_schema_untrusted() {
     let setup = Setup::new().await;
-    let checked = setup
-        .database
-        .check(&setup.backup, &setup.backup, None)
-        .unwrap();
+    let checked = setup.database.check(&setup.backup, None).unwrap();
     let trusted: i64 = checked
         .pragma_query_value(None, "trusted_schema", |row| row.get(0))
         .unwrap();
