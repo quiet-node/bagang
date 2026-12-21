@@ -139,7 +139,7 @@ impl Journal<'_> {
         })
     }
 
-    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false. The exclusion is refused, and nothing changes, when it would leave a purchase a live source reports counted nowhere: a marked transaction with a live link from another source whose marks lead to a transaction only this import keeps counted (ADR-0006 decision 15).
+    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false. The exclusion is refused, and nothing changes, when it would leave a purchase a live source reports counted nowhere: a marked transaction with a live link from another source whose marks lead to a transaction only this import keeps counted (ADR-0006 decision 15). It is refused too, with [`StorageError::ExclusionWouldCountTwice`], when it would leave a purchase of a transaction the import links, or of one its marks lead to, counted more often than the live source that reports the most of its copies (ADR-0006 decision 16).
     pub(crate) fn exclude_import(&mut self, import: ImportId) -> Result<bool, StorageError> {
         let excluded: bool = self
             .tx
@@ -188,10 +188,18 @@ impl Journal<'_> {
                 of: TransactionId(of),
             });
         }
+        let reached = self.reached_by(import)?;
         self.tx.execute(
             "UPDATE file_imports SET excluded = 1 WHERE id = ?1",
             params![import.0],
         )?;
+        let transactions = self.counted_beyond_reported(&reached)?;
+        if !transactions.is_empty() {
+            return Err(StorageError::ExclusionWouldCountTwice {
+                import,
+                transactions,
+            });
+        }
         self.record(
             Record::FileImport(import),
             Some("excluded"),
@@ -199,6 +207,22 @@ impl Journal<'_> {
             Some(&json!(true)),
         )?;
         Ok(true)
+    }
+
+    /// The transactions `import` links, live or not, and each transaction their marks lead to: those whose purchases its exclusion can leave counted past a live source (ADR-0006 decision 16).
+    fn reached_by(&self, import: ImportId) -> Result<Vec<TransactionId>, StorageError> {
+        let mut statement = self.tx.prepare(
+            "WITH RECURSIVE reached(id) AS (
+                 SELECT transaction_id FROM transaction_links WHERE file_import_id = ?1
+                 UNION
+                 SELECT transactions.duplicate_of_id
+                 FROM reached JOIN transactions ON transactions.id = reached.id
+                 WHERE transactions.duplicate_of_id IS NOT NULL
+             )
+             SELECT id FROM reached",
+        )?;
+        let rows = statement.query_map(params![import.0], |row| row.get(0).map(TransactionId))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Stores one posted transaction with its journal entry, and returns it. The entry holds the same row as one a provider supplied.
