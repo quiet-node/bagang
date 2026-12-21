@@ -149,6 +149,30 @@ fn the_address_notice_names_the_address_and_how_to_resume_or_cancel() {
     );
 }
 
+#[test]
+fn the_expired_notice_says_the_sign_in_ended_and_what_to_run_again() {
+    let notice = super::expired_notice("bagang bank connect", true);
+    assert!(notice.contains("ended with no connection"), "{notice}");
+    assert!(notice.contains("run bagang bank connect again"), "{notice}");
+    let notice = super::expired_notice("bagang bank repair 3", false);
+    assert!(
+        notice.contains("run bagang bank repair 3 again"),
+        "{notice}"
+    );
+}
+
+#[test]
+fn a_connect_expired_notice_says_the_engine_cannot_remove_a_connection_plaid_may_have_made() {
+    // A connect may leave a connection at Plaid whose access token the engine never received.
+    let notice = super::expired_notice("bagang bank connect", true);
+    assert!(notice.contains("refused"), "{notice}");
+    assert!(notice.contains("cannot remove"), "{notice}");
+    assert!(notice.contains("may still count it"), "{notice}");
+    // A repair keeps its connection, so it has nothing to remove.
+    let notice = super::expired_notice("bagang bank repair 3", false);
+    assert!(!notice.contains("cannot remove"), "{notice}");
+}
+
 /// The notice of the `check_restore` answers below.
 const SENT_NOTICE: &str = "Each one is lost with its Plaid Trial slot.";
 
