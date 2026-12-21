@@ -320,6 +320,76 @@ async fn a_sign_in_the_owner_left_or_that_plaid_cannot_answer_keeps_waiting() {
 }
 
 #[tokio::test]
+async fn a_finished_connect_whose_public_token_plaid_refuses_ends_after_one_exchange() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let setup = setup();
+    let fake = serve(vec![
+        connected(),
+        Reply::status(400, fixture("error_invalid_public_token.json")),
+        // Served only if the refused exchange were tried again.
+        connected(),
+        exchanged(),
+        accounts(),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(LATER).await;
+    watcher.resume().await;
+    setup.until(&[("expired", false)]).await;
+    // A few more steps would run here if the sign-in were still watched.
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    assert_eq!(
+        paths(fake),
+        ["/link/token/get", "/item/public_token/exchange"]
+    );
+    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert!(!logged.contains("sentinel"), "{logged}");
+    assert!(!logged.contains("hosted.plaid.example"), "{logged}");
+    assert!(logged.contains("bagang bank connect"), "{logged}");
+    // Plaid refuses a public token that expired, that is not valid, or that belongs to another environment than the keys.
+    assert!(logged.contains("expired after the 30 minutes"), "{logged}");
+    assert!(logged.contains("is not valid"), "{logged}");
+    assert!(logged.contains("another Plaid environment"), "{logged}");
+    assert!(!logged.contains("as it came after"), "{logged}");
+}
+
+#[tokio::test]
+async fn a_finished_connect_whose_exchange_plaid_refuses_with_another_code_is_exchanged_again() {
+    let setup = setup();
+    let fake = serve(vec![
+        connected(),
+        Reply::status(400, fixture("error_invalid_api_keys.json")),
+        connected(),
+        exchanged(),
+        accounts(),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(LATER).await;
+    watcher.resume().await;
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    assert_eq!(
+        paths(fake),
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/accounts/get"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_cancelled_sign_in_is_no_longer_watched() {
     let setup = setup();
     let fake = serve(vec![waiting()]).await;

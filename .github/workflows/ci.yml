@@ -425,6 +425,47 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: python3 .github/scripts/money_loss.py exemptions
 
+  # Advisory: scaling tests run each busy storage operation at N and at 10N on real SQLite and count SQLite virtual machine steps, never time, so the ratio is the same on every run and machine (ADR-0026 decision 30). The tests are ignored in the normal run, so this job runs them with `--ignored`. The job never fails the pull request and is not in the `required` job's needs. It becomes a gate by a later harness pull request, after the ratios stay identical across runs for 3 days and one runner image update. A run started by hand repeats the tests 20 times and fails when a printed step count differs between runs.
+  scaling:
+    name: scaling tests (advisory, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned compiler
+        run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Run the scaling tests
+        if: github.event_name != 'workflow_dispatch'
+        run: cargo test --locked --lib scaling_tests -- --ignored --nocapture --test-threads 1
+      - name: Run the scaling tests 20 times and compare the step counts
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          cargo test --locked --lib scaling_tests --no-run
+          for i in $(seq 1 20); do
+            cargo test --locked --lib scaling_tests -- --ignored --nocapture --test-threads 1 | grep -E 'steps, growth|test result' | sed -E 's/finished in [0-9.]+s//' > "$RUNNER_TEMP/run-$i.txt"
+          done
+          cat "$RUNNER_TEMP/run-1.txt"
+          for i in $(seq 2 20); do
+            diff "$RUNNER_TEMP/run-1.txt" "$RUNNER_TEMP/run-$i.txt"
+          done
+          grep -c 'test result: ok' "$RUNNER_TEMP/run-1.txt"
+
   # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
   required:
     name: required
