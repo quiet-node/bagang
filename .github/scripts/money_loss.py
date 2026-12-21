@@ -2,35 +2,41 @@
 """Keep a skipped money check tied to an open money-loss ticket (ADR-0026 decision 29).
 
 Usage:
-  money_loss.py exemptions [ROOT...]
+  money_loss.py exemptions
   money_loss.py open
 
-`exemptions` with no ROOT runs `cargo check` on every target of the workspace and reads every
-file the compiler read, however it got there: `mod`, `#[path]`, `include!`, a macro, a path
-dependency, or build script output. The compiler's own dep-info lists those files, so no pattern
-has to guess at the routes. It also reads, as text, `build.rs` and every `.rs` file of `src/`,
-`tests/`, `benches/` and `examples/`, because the compiler skips a module behind a `cfg` that is
-off on this machine. With ROOT folders it reads only the `.rs` files under them as text, without
-compiling (the tests use this). In every file it finds each call of `exempt_until_fixed(<issue>, ...)`
-and fails when the issue is not open with the label `money-loss`, when it does not exist, is a pull
-request, or when the call has no integer literal as its first argument. A call may wrap onto the
-next line, or name its path (`testing::exempt_until_fixed(`). Only the helper's definition file
-`src/testing.rs` and its own test file `src/testing/tests.rs` are left out: those tests cite
-numbers that name no ticket. Comments (line, and block comments that nest) and the text of
-string, raw string and character literals are not code and are not searched; a small scanner
-blanks them. The name may appear without a call only in a `use` line, and never renamed with
-`as`, so the helper cannot be called under another name. A file that is not UTF-8 text is not
-code and is skipped.
+`exemptions` reads every file of the repository that git lists (tracked, or new and not ignored),
+whatever its kind, its folder or the `cfg` it sits behind, so a file that `mod`, `#[path]` or
+`include!` reaches is read however it is reached. It runs nothing from the repository: no cargo,
+no build script, no proc macro, so the code under check cannot change what the check sees. In a
+`.rs` file it finds each call of `exempt_until_fixed(<issue>, ...)` and fails when the issue is
+not open with the label `money-loss`, when it does not exist, is a pull request, or when the
+call has no integer literal as its first argument. A call may wrap onto the next line, or name
+its path (`testing::exempt_until_fixed(`). Comments (line, and block comments that nest) are
+not code; a small scanner tells them from string, raw string and character literals. The name
+may appear without a call only in a `use` line, never inside a literal, where generated code
+would carry it, and never renamed with `as`, so the helper cannot be called under another name.
+The helper's file `src/testing.rs` and its own tests in `src/testing/tests.rs` are left out:
+those tests cite numbers that name no ticket. Any other file that names the helper fails,
+unless it is one of the harness files in `PROSE`, which describe the check: `include!` accepts
+a file of any name, and a pull request that changes a harness file changes nothing else
+(ADR-0021 decision 15). The check fails closed: a `.rs` file
+that is not UTF-8, a file that cannot be read, or a git failure stops it. A symbolic link is not
+followed: a link to a file of the repository reaches a file that is read on its own, and a link
+out of the repository reaches nothing the pull request holds. An identifier pasted together at
+build time, by a proc macro or by build script output, is out of reach of a read-only scan;
+review covers it, as it covers a test that is removed outright.
 
 `open` fails while any issue is open with the label `money-loss`, and names each one.
 The release workflow runs it before anything is built (ADR-0026 decision 29).
 
-The working directory is the repository root. Both ask GitHub through the `gh` program found on PATH, for the repository named by
-`GH_REPO` and with the token in `GH_TOKEN`.
+The working directory is the repository root. Both ask GitHub through the `gh` program found
+on PATH, for the repository named by `GH_REPO` and with the token in `GH_TOKEN`; `exemptions`
+lists the files with the `git` found on PATH, run without the GitHub variables.
 
 Exit codes: 0 when the check passes, 1 when it fails (each cause is named), 2 when the
-check could not run: bad arguments, a `cargo check` that fails, an unreadable file, or an answer
-from `gh` that is not an issue or a missing issue.
+check could not run: bad arguments, a git failure, an unreadable file, or an answer from `gh`
+that is not an issue or a missing issue.
 """
 
 import json
@@ -38,13 +44,17 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 LABEL = "money-loss"
-LEFT_OUT = frozenset({Path("src/testing.rs"), Path("src/testing/tests.rs")})
-DEFAULT_FOLDERS = ("src", "tests", "benches", "examples")
-DEFAULT_FILES = ("build.rs",)
+LEFT_OUT = frozenset({"src/testing.rs", "src/testing/tests.rs"})
+PROSE = frozenset({
+    ".github/scripts/money_loss.py",
+    ".github/scripts/test_money_loss.py",
+    ".github/workflows/ci.yml",
+    "docs/decisions/0026-test-strategy-and-engineering-standards.md",
+})
+NAME_BYTES = b"exempt_until_fixed"
 NAME = re.compile(r"\bexempt_until_fixed\b")
 CALL = re.compile(r"\bexempt_until_fixed\s*\(\s*([0-9]+)?(\s*,)?")
 RENAME = re.compile(r"\bexempt_until_fixed\s+as\b")
@@ -62,12 +72,13 @@ def blank(text, start, end):
     return re.sub(r"[^\n]", " ", text[start:end])
 
 
-def code_only(text):
+def code_only(text, literals=False):
     """Return the text with comments and the insides of literals blanked, same length and line breaks.
 
     Knows `//` comments, nested `/* */` comments, strings with escapes, raw strings
     (`r"..."`, `r#"..."#`, also with a `b` or `c` prefix), and character literals, which it
-    tells from lifetimes.
+    tells from lifetimes. With `literals`, the insides of literals are kept and only comments
+    are blanked.
     """
     out = []
     i = 0
@@ -103,7 +114,7 @@ def code_only(text):
                 closing = '"' + "#" * (j - i - 1)
                 end = text.find(closing, j + 1)
                 end = n if end < 0 else end + len(closing)
-                out.append(text[i] + blank(text, i + 1, end))
+                out.append(text[i:end] if literals else text[i] + blank(text, i + 1, end))
                 i = end
             else:
                 out.append(c)
@@ -113,7 +124,7 @@ def code_only(text):
             while j < n and text[j] != '"':
                 j += 2 if text[j] == "\\" else 1
             end = min(j + 1, n)
-            out.append('"' + blank(text, i + 1, end))
+            out.append(text[i:end] if literals else '"' + blank(text, i + 1, end))
             i = end
         elif c == "'":
             if text.startswith("\\", i + 1):
@@ -123,7 +134,7 @@ def code_only(text):
                 end = i + 3
             else:
                 end = i + 1
-            out.append("'" + blank(text, i + 1, end) if end > i + 1 else c)
+            out.append(text[i:end] if literals or end == i + 1 else "'" + blank(text, i + 1, end))
             i = end
         else:
             out.append(c)
@@ -131,103 +142,58 @@ def code_only(text):
     return "".join(out)
 
 
-def dep_info_files(text):
-    """Return the files a dep-info (`.d`) file lists as read by the compiler.
+def listed_files():
+    """Return the paths git lists for the repository: tracked files, and new files that are not ignored.
 
-    The file is a Makefile: each file the compiler read has its own empty rule `<file>:`, a space
-    inside a name is written `\\ `.
+    A tracked file inside an ignored folder is listed too. git runs without the GitHub variables
+    and without a file system monitor, so nothing it starts sees the token.
     """
-    names = []
-    for line in text.splitlines():
-        if line.endswith(":") and not line.startswith("#"):
-            names.append(line[:-1].replace("\\ ", " "))
-    return names
-
-
-def compiled_files(root, target):
-    """Return the files the compiler read for every target of the workspace, with its path dependencies.
-
-    `cargo check` runs the build scripts and proc macros and writes a dep-info file per crate that
-    lists every source file the compiler opened, however it was reached: `mod`, `#[path]`,
-    `include!`, a macro, a path dependency, or build script output. Files outside the repository
-    (the registry, the toolchain) are left out; generated files under `target` are kept.
-    """
-    command = ["cargo", "check", "--workspace", "--all-targets", "--all-features", "--quiet", "--target-dir", str(target)]
-    if (root / "Cargo.lock").is_file():
-        command.append("--locked")
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GH_")}
+    command = ["git", "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"]
     try:
-        done = subprocess.run(command, cwd=root, capture_output=True, text=True)
+        done = subprocess.run(command, capture_output=True, env=env)
     except OSError as error:
-        raise CannotRun(f"cannot run cargo: {error}")
+        raise CannotRun(f"cannot run git: {error}")
     if done.returncode != 0:
-        raise CannotRun(f"cargo check failed: {done.stderr.strip()[-600:]}")
-    found = set()
-    for info in sorted(Path(target).rglob("*.d")):
-        for name in dep_info_files(info.read_text(encoding="utf-8", errors="replace")):
-            path = Path(name) if Path(name).is_absolute() else root / name
-            path = Path(os.path.normpath(path))
-            if path.is_file() and (root in path.parents or Path(target) in path.parents):
-                found.add(path)
-    if not found:
-        raise CannotRun("cargo check listed no source file")
-    return found
+        raise CannotRun(f"git ls-files failed: {done.stderr.decode(errors='replace').strip()}")
+    return sorted(name.decode("utf-8", errors="surrogateescape") for name in done.stdout.split(b"\0") if name)
 
 
-def text_files(root):
-    """Return the Rust files of the default folders and `build.rs` that exist.
-
-    The compiler reads only the files that its configuration compiles, so a module behind a `cfg`
-    that is off here, such as `#[cfg(windows)]`, is invisible to dep-info. A text read of the
-    folders that hold the project's own code covers it.
-    """
-    found = {root / name for name in DEFAULT_FILES if (root / name).is_file()}
-    for folder in DEFAULT_FOLDERS:
-        found.update((root / folder).rglob("*.rs"))
-    return found
-
-
-def rust_files(roots, target):
-    """Return the files to read: the files under each root, or what the compiler read plus the default folders."""
-    if roots:
-        found = []
-        for name in roots:
-            if not Path(name).is_dir():
-                raise CannotRun(f"{name} is not a folder")
-            found.extend(sorted(Path(name).rglob("*.rs")))
-        return found
-    root = Path.cwd().resolve()
-    return sorted(compiled_files(root, target) | text_files(root))
-
-
-def shown(path):
-    """Return the path as the report names it: relative to the repository when it is inside."""
+def read_bytes(path):
+    """Return the bytes of a listed file, or None for a symbolic link, which is not followed."""
+    if os.path.islink(path):
+        return None
     try:
-        return Path(os.path.relpath(path, Path.cwd().resolve())).as_posix()
-    except ValueError:
-        return str(path)
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as error:
+        raise CannotRun(f"cannot read {path}: {error}")
 
 
-def find_calls(roots):
-    """Return ([(issue, path, line)], [failure line], call count) for the files to read."""
-    with tempfile.TemporaryDirectory() as target:
-        return read_calls(rust_files(roots, target))
-
-
-def read_calls(files):
-    """Return ([(issue, path, line)], [failure line], call count) for the given files."""
+def find_calls():
+    """Return ([(issue, path, line)], [failure line], call count) for every file git lists."""
     cited = []
     failures = []
     calls = 0
-    for path in files:
-        if Path(shown(path)) in LEFT_OUT:
+    for path in listed_files():
+        data = read_bytes(path)
+        if data is None or path in LEFT_OUT:
+            continue
+        if not path.endswith(".rs"):
+            if NAME_BYTES in data and path not in PROSE:
+                failures.append(f"{path}: names exempt_until_fixed but is not Rust, so a call in it would not be checked.")
             continue
         try:
-            text = code_only(path.read_text(encoding="utf-8"))
-        except UnicodeDecodeError:
+            source = data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise CannotRun(f"cannot read {path}: it is not UTF-8 text ({error})")
+        if "exempt_until_fixed" not in source:
             continue
-        except OSError as error:
-            raise CannotRun(f"cannot read {path}: {error}")
-        path = shown(path)
+        text = code_only(source)
+        for name in NAME.finditer(code_only(source, literals=True)):
+            if text[name.start() : name.end()] != name.group():
+                line = text.count("\n", 0, name.start()) + 1
+                failures.append(f"{path}:{line}: exempt_until_fixed is named inside a string or character literal, so a call built from it would not be checked.")
         for name in NAME.finditer(text):
             line = text.count("\n", 0, name.start()) + 1
             where = f"{path}:{line}"
@@ -277,9 +243,9 @@ def issue_problem(number):
     return None
 
 
-def check_exemptions(roots):
+def check_exemptions():
     """Return the failure lines for every exemption that does not cite an open money-loss ticket."""
-    cited, failures, calls = find_calls(roots)
+    cited, failures, calls = find_calls()
     problems = {}
     for number, path, line in cited:
         if number not in problems:
@@ -308,12 +274,12 @@ def check_open():
 
 def main(argv):
     try:
-        if len(argv) >= 2 and argv[1] == "exemptions":
-            failures = check_exemptions(argv[2:])
+        if len(argv) == 2 and argv[1] == "exemptions":
+            failures = check_exemptions()
         elif len(argv) == 2 and argv[1] == "open":
             failures = check_open()
         else:
-            raise CannotRun("usage: money_loss.py exemptions [ROOT...] | money_loss.py open")
+            raise CannotRun("usage: money_loss.py exemptions | money_loss.py open")
     except CannotRun as error:
         print(f"::error::The money-loss check could not run: {error}")
         return 2
