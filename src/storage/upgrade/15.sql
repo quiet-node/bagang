@@ -1,6 +1,6 @@
 -- Step 15: a Plaid transaction the engine refuses is kept as a refusal until the bank's latest word resolves it, so the bookmark never moves past a lost transaction (ADR-0023 decision 36).
 
--- A refusal holds only what the bank sent that could be read: the identifier, the account, the amount as written when it is shaped as a number, and the date. It holds no description. Its received fields are frozen; only the provider sync stores and resolves one, and each resolution is set once.
+-- A refusal holds only what the bank sent that could be read: the identifier, the account, the amount as written when it is shaped as a number (for a transaction for an unknown account, the amount the engine read, with two decimal places), and the date. It holds no description. Its received fields are frozen; only the provider sync stores and resolves one, and each resolution is set once.
 CREATE TABLE refused_transactions (
     id INTEGER PRIMARY KEY,
     provider_connection_id INTEGER NOT NULL REFERENCES provider_connections (id),
