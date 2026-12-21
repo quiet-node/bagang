@@ -3,7 +3,7 @@
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
 use super::rules::Setter;
 use super::undo::Category;
-use super::{AccountId, BatchId, CategoryId, Database, Job, Reader, Reply, StorageError};
+use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageError};
 use crate::plaid::{Changes, Environment, History};
 use crate::secret::Secret;
 use jiff::Timestamp;
@@ -75,7 +75,7 @@ pub(crate) struct PolledConnection {
     pub(crate) repair_needed: bool,
     /// When the owner last repaired the connection, in milliseconds.
     pub(crate) repaired_at: Option<i64>,
-    /// When the bank poll last failed, in milliseconds, or `None` when it never failed.
+    /// When the connection's last sync failed, in milliseconds, or `None` when it is not failing or failed before this time was kept.
     pub(crate) poll_failed_at: Option<i64>,
 }
 
@@ -109,11 +109,10 @@ impl Reader<'_> {
     /// Every connection that is not removed, oldest first, with the state that tells whether its sync is due.
     pub(crate) fn connections_to_poll(&self) -> Result<Vec<PolledConnection>, StorageError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, provider_item, access_token, cursor, last_ok_at, last_error IS NOT NULL, repair_needed_at IS NOT NULL, repaired_at,
-                    (SELECT last_failure_at FROM scheduled_jobs WHERE name = ?1)
+            "SELECT id, provider_item, access_token, cursor, last_ok_at, last_error IS NOT NULL, repair_needed_at IS NOT NULL, repaired_at, last_failed_at
              FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
         )?;
-        let rows = statement.query_map([Job::BankPoll.name()], |row| {
+        let rows = statement.query_map([], |row| {
             Ok(PolledConnection {
                 id: ConnectionId(row.get(0)?),
                 provider_item: row.get(1)?,
@@ -195,20 +194,20 @@ impl Database {
         receiver
     }
 
-    /// Records `reason` as the connection's current error. It is the engine's own bookkeeping and writes no batch.
+    /// Records `reason` as the connection's current error, and `now` as when its sync last failed. It is the engine's own bookkeeping and writes no batch.
     pub(crate) fn record_sync_error(
         &self,
         connection: ConnectionId,
         reason: String,
-        _now: Timestamp,
+        now: Timestamp,
     ) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
             let recorded = (|| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let changed = tx.execute(
-                    "UPDATE provider_connections SET last_error = ?1 WHERE id = ?2",
-                    params![reason, connection.0],
+                    "UPDATE provider_connections SET last_error = ?1, last_failed_at = ?2 WHERE id = ?3",
+                    params![reason, now.as_millisecond(), connection.0],
                 )?;
                 one_row(changed)?;
                 tx.commit()?;
@@ -219,7 +218,7 @@ impl Database {
         receiver
     }
 
-    /// Records `reason` as the connection's current error, and that it needs the owner to sign in again (ADR-0013 decision 6). The time it was first learned, `now`, is kept until a finished repair or a successful update clears it. It is the engine's own bookkeeping and writes no batch.
+    /// Records `reason` as the connection's current error, and that it needs the owner to sign in again (ADR-0013 decision 6). The time it was first learned is kept until a finished repair or a successful update clears it, and `now` is kept as when its sync last failed. It is the engine's own bookkeeping and writes no batch.
     pub(crate) fn record_repair_needed(
         &self,
         connection: ConnectionId,
@@ -231,7 +230,7 @@ impl Database {
             let recorded = (|| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let changed = tx.execute(
-                    "UPDATE provider_connections SET last_error = ?1, repair_needed_at = coalesce(repair_needed_at, ?2) WHERE id = ?3",
+                    "UPDATE provider_connections SET last_error = ?1, last_failed_at = ?2, repair_needed_at = coalesce(repair_needed_at, ?2) WHERE id = ?3",
                     params![reason, now.as_millisecond(), connection.0],
                 )?;
                 one_row(changed)?;
@@ -308,7 +307,7 @@ fn keep(
 ) -> Result<(), StorageError> {
     let changed = tx.execute(
         "UPDATE provider_connections
-         SET cursor = ?1, history_complete = max(history_complete, ?2), last_ok_at = ?3, last_error = NULL, repair_needed_at = NULL
+         SET cursor = ?1, history_complete = max(history_complete, ?2), last_ok_at = ?3, last_error = NULL, last_failed_at = NULL, repair_needed_at = NULL
          WHERE id = ?4 AND provider_item = ?5 AND cursor = ?6 AND removed_at IS NULL",
         params![
             changes.cursor,
