@@ -626,3 +626,20 @@ async fn a_connection_that_needs_repair_is_shown_in_accounts_and_sync_status_unt
     setup.sync(vec![page("first_loading.json")], 2).await;
     assert_eq!(needs_repair().await, false);
 }
+
+#[test]
+fn a_failing_connection_is_due_15_minutes_after_the_poll_failed() {
+    let failing = PolledConnection {
+        failing: true,
+        poll_failed_at: Some(at(10).as_millisecond()),
+        ..polled()
+    };
+    assert!(!due(&failing, at(11)), "a poll made due early waits");
+    assert!(!due(&failing, at(24)));
+    assert!(due(&failing, at(25)), "15 minutes after the failure");
+    let repaired = PolledConnection {
+        repaired_at: Some(at(12).as_millisecond()),
+        ..failing
+    };
+    assert!(due(&repaired, at(13)), "a repair is due at once");
+}

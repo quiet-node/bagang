@@ -824,3 +824,21 @@ fn finishing_a_repair_makes_the_bank_poll_due_at_once() {
     assert_eq!(setup.finish_repair(id), RepairEnd::Finished);
     assert_eq!(poll_next_try(&setup), at(7));
 }
+
+#[test]
+fn a_connect_that_finishes_while_the_bank_poll_runs_is_not_pushed_back_4_hours() {
+    let setup = setup();
+    poll_ran_at(&setup, -4 * 60);
+    let id = setup.answering();
+    setup
+        .finish(
+            id,
+            vec![plaid_account("account-checking-1", Some("0000"), None)],
+        )
+        .unwrap();
+    poll_ran_at(&setup, 0);
+    assert!(
+        poll_next_try(&setup) <= at(6),
+        "the poll that began at minute 0 records its run after the connect"
+    );
+}
