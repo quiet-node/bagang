@@ -16,33 +16,64 @@ fn bagang_commands() -> Vec<Vec<&'static str>> {
         .collect()
 }
 
+/// Why the words after `bagang` are not a real command of the tool, or `None` when they are.
+fn problem(words: &[&str]) -> Option<String> {
+    let mut command = Cli::command();
+    let mut at_subcommands = true;
+    for word in words {
+        if let Some(flag) = word.strip_prefix("--") {
+            at_subcommands = false;
+            if !command.get_arguments().any(|a| a.get_long() == Some(flag)) {
+                return Some(format!(
+                    "--{flag}, which `{}` does not have",
+                    command.get_name()
+                ));
+            }
+        } else if at_subcommands && command.has_subcommands() {
+            match command.find_subcommand(word).cloned() {
+                Some(next) => command = next,
+                None => {
+                    return Some(format!(
+                        "{word}, which is not a subcommand of `{}`",
+                        command.get_name()
+                    ));
+                }
+            }
+        } else {
+            at_subcommands = false;
+        }
+    }
+    None
+}
+
 #[test]
 fn every_command_and_option_the_skill_names_exists_in_the_command_line_tool() {
     let commands = bagang_commands();
     assert!(commands.len() > 20, "the Skill names few commands");
     for words in commands {
-        let mut command = Cli::command();
-        let mut at_subcommands = true;
-        for word in &words {
-            if at_subcommands && let Some(next) = command.find_subcommand(word).cloned() {
-                command = next;
-            } else if let Some(flag) = word.strip_prefix("--") {
-                at_subcommands = false;
-                assert!(
-                    command.get_arguments().any(|a| a.get_long() == Some(flag)),
-                    "`bagang {}`: the Skill names --{flag}, which `{}` does not have",
-                    words.join(" "),
-                    command.get_name()
-                );
-            } else {
-                at_subcommands = false;
-            }
+        if let Some(problem) = problem(&words) {
+            panic!("`bagang {}`: the Skill names {problem}", words.join(" "));
         }
-        assert!(
-            Cli::command().find_subcommand(words[0]).is_some(),
-            "the Skill names `bagang {}`, which is not a command",
-            words[0]
-        );
+    }
+}
+
+#[test]
+fn a_made_up_command_subcommand_or_option_is_found() {
+    for words in [
+        vec!["frobnicate"],
+        vec!["request", "frobnicate", "<id>"],
+        vec!["category", "frobnicate", "<category>"],
+        vec!["category", "rename", "<category>", "--frobnicate"],
+        vec!["classify", "101", "--categry", "7"],
+    ] {
+        assert!(problem(&words).is_some(), "{words:?}");
+    }
+    for words in [
+        vec!["request", "approve", "<id>"],
+        vec!["category", "rename", "<category>", "<name>", "--preview"],
+        vec!["classify", "101", "--category", "7", "--only-this"],
+    ] {
+        assert!(problem(&words).is_none(), "{words:?}");
     }
 }
 
