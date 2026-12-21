@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Every later job needs this one, so nothing is built or published for a refused tag.
+  # The build job needs this one, and the publish job needs the build job, so nothing is built or published for a refused tag.
   guard:
     name: tag on the default branch
     runs-on: ubuntu-latest
