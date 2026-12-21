@@ -226,7 +226,6 @@ impl Database {
     }
 
     /// Stores when the consent of a connection ends, as Plaid reports it, or clears it when Plaid reports none (ADR-0013 decision 6). It is the engine's own bookkeeping and writes no batch. A connection removed meanwhile keeps what it held.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #271"))]
     pub(crate) fn record_consent_expiry(
         &self,
         connection: ConnectionId,

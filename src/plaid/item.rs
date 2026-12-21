@@ -2,6 +2,7 @@
 
 use super::{ForConnection, PlaidClient, PlaidCode, PlaidError, WireError};
 use crate::secret::Secret;
+use jiff::Timestamp;
 
 /// The accounts of one connection, with its institution as Plaid reports it (ADR-0023 decision 1).
 #[derive(Debug)]
@@ -17,6 +18,13 @@ pub(crate) struct Account {
     pub(crate) account_id: String,
     pub(crate) name: String,
     pub(crate) mask: Option<String>,
+}
+
+/// What `/item/get` reports for a connection: its state, and when its consent ends for a bank whose consent expires.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ItemState {
+    pub(crate) state: ConnectionState,
+    pub(crate) consent_expires_at: Option<Timestamp>,
 }
 
 /// The state Plaid reports for a connection.
@@ -58,6 +66,7 @@ struct ItemResponse {
 #[derive(serde::Deserialize)]
 struct WireItemState {
     error: Option<WireError>,
+    consent_expiration_time: Option<String>,
 }
 
 impl PlaidClient {
@@ -82,17 +91,20 @@ impl PlaidClient {
         })
     }
 
-    /// Reads the state of a connection.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
+    /// Reads the state of a connection and when its consent ends. A time that cannot be read counts as none, because a field the client does not understand never causes a failure (ADR-0013 decision 2).
     pub(crate) async fn connection_state(
         &self,
         access_token: &Secret,
-    ) -> Result<ConnectionState, PlaidError> {
+    ) -> Result<ItemState, PlaidError> {
         let request = ForConnection {
             access_token: access_token.expose(),
         };
         let response: ItemResponse = self.call("/item/get", &request).await?;
-        Ok(match response.item.error.map(WireError::code) {
+        let consent_expires_at = response
+            .item
+            .consent_expiration_time
+            .and_then(|time| time.parse().ok());
+        let state = match response.item.error.map(WireError::code) {
             None => ConnectionState::Healthy,
             Some(Some(code))
                 if matches!(code.as_str(), "ITEM_LOGIN_REQUIRED" | "ACCESS_NOT_GRANTED") =>
@@ -100,6 +112,10 @@ impl PlaidClient {
                 ConnectionState::NeedsRepair
             }
             Some(code) => ConnectionState::Failing { code },
+        };
+        Ok(ItemState {
+            state,
+            consent_expires_at,
         })
     }
 

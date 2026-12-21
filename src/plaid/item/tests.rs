@@ -53,7 +53,8 @@ async fn state_of(name: &str) -> ConnectionState {
         .client()
         .connection_state(&access_token())
         .await
-        .unwrap();
+        .unwrap()
+        .state;
     let requests = fake.requests();
     assert_eq!(requests[0].path, "/item/get");
     assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
@@ -112,4 +113,30 @@ async fn removing_a_connection_sends_its_token() {
     let requests = fake.requests();
     assert_eq!(requests[0].path, "/item/remove");
     assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
+}
+
+#[tokio::test]
+async fn the_time_consent_ends_is_read_and_a_missing_or_unreadable_time_is_none() {
+    for (time, expected) in [
+        (serde_json::Value::Null, None),
+        ("2026-12-30T00:00:00Z".into(), Some("2026-12-30T00:00:00Z")),
+        ("not a time".into(), None),
+    ] {
+        let mut body: serde_json::Value =
+            serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
+        body["item"]["consent_expiration_time"] = time;
+        let fake = serve(vec![Reply::ok(body.to_string())]).await;
+        let item = fake
+            .client()
+            .connection_state(&access_token())
+            .await
+            .unwrap();
+        assert_eq!(item.state, ConnectionState::Healthy);
+        assert_eq!(
+            item.consent_expires_at
+                .map(|time| time.to_string())
+                .as_deref(),
+            expected
+        );
+    }
 }

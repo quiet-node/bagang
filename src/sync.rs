@@ -2,6 +2,7 @@
 
 use crate::plaid::{History, PlaidClient, PlaidError, Skipped};
 use crate::scheduler::sources;
+use crate::secret::Secret;
 use crate::storage::{Applied, ConnectionId, Database, PolledConnection, StorageError};
 use jiff::Timestamp;
 
@@ -123,6 +124,28 @@ pub(crate) async fn sync(
     }
 }
 
+/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). The poll makes this one call per connection, after its sync; a sync run on its own reads nothing. A failed read or write is logged and changes nothing else: the sync's own result stands.
+async fn note_consent(
+    database: &Database,
+    client: &PlaidClient,
+    connection: ConnectionId,
+    access_token: &Secret,
+) {
+    match client.connection_state(access_token).await {
+        Ok(item) => {
+            let reply = database
+                .record_consent_expiry(connection, item.consent_expires_at)
+                .await;
+            if let Err(reason) = stored(reply) {
+                tracing::warn!(op = "bank_sync", reason = %reason, "a consent time could not be recorded");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(op = "bank_sync", reason = %error, "a connection's state could not be read");
+        }
+    }
+}
+
 /// The words the owner reads as a connection's error. Two Plaid codes name a step at the bank that update mode does not do, so they get an instruction and set no repair. Any other failure keeps its own text, which names no bank text.
 fn owner_reason(error: &PlaidError) -> String {
     match error {
@@ -169,7 +192,11 @@ pub(crate) async fn poll(
     let connections = stored(database.read(|reader| reader.connections_to_poll()).await)?;
     let mut reports = Vec::with_capacity(connections.len());
     for connection in connections {
+        let (id, access_token) = (connection.id, connection.access_token.clone());
         let report = sync(database, client, connection, now).await;
+        if !matches!(report.outcome, Outcome::Removed | Outcome::RemovedMeanwhile) {
+            note_consent(database, client, id, &access_token).await;
+        }
         match &report.outcome {
             Outcome::Synced { applied, .. } => {
                 let count = applied.added + applied.linked + applied.updated + applied.removed;

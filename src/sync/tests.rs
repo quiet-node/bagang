@@ -70,6 +70,16 @@ impl Setup {
         let report = sync(&self.database, &fake.client(), connection, at(minute)).await;
         (report, fake)
     }
+
+    /// Polls once against a stand-in that answers with `replies`, and returns the connection's report and the stand-in.
+    async fn poll_once(&self, replies: Vec<Reply>, minute: i64) -> (super::Report, Fake) {
+        let fake = serve(replies).await;
+        let mut reports = poll(&self.database, &fake.client(), at(minute))
+            .await
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        (reports.remove(0), fake)
+    }
 }
 
 /// The cursor each request to the stand-in sent, none for a first fetch.
@@ -322,7 +332,9 @@ async fn a_poll_syncs_every_connection_and_one_failure_never_stops_the_others() 
     add_account(setup.path(), second, "account-checking-1");
     let fake = serve(vec![
         Reply::status(400, fixture("error_item_login_required.json")),
+        item_get_with_consent(None),
         page("first_loading.json"),
+        item_get_with_consent(None),
     ])
     .await;
     let reports = poll(&setup.database, &fake.client(), at(0)).await.unwrap();
@@ -343,7 +355,16 @@ async fn a_poll_syncs_every_connection_and_one_failure_never_stops_the_others() 
         .into_iter()
         .map(|request| request.body["access_token"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(tokens, [TOKEN, "sentinel-second-token"]);
+    assert_eq!(
+        tokens,
+        [
+            TOKEN,
+            TOKEN,
+            "sentinel-second-token",
+            "sentinel-second-token"
+        ],
+        "each connection's sync is followed by its state read"
+    );
 }
 
 /// A log writer that keeps every line in memory.
@@ -374,9 +395,12 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
     let setup = setup();
     let fake = serve(vec![
         page("first_loading.json"),
+        item_get_with_consent(None),
         page("two_pages_1.json"),
         Reply::status(500, "{}"),
+        item_get_with_consent(None),
         Reply::status(400, fixture("error_item_login_required.json")),
+        item_get_with_consent(None),
         Reply::status(400, fixture("error_item_not_found.json")),
     ])
     .await;
@@ -587,4 +611,121 @@ async fn the_owner_reads_each_connection_s_last_sync_and_the_reason_of_a_failure
         "the bank connection needs the owner to sign in again"
     );
     assert_eq!(failed["needs_repair"], true);
+}
+
+/// The `/item/get` answer of the healthy fixture, with `consent_expiration_time` set to `time`.
+fn item_get_with_consent(time: Option<&str>) -> Reply {
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
+    body["item"]["consent_expiration_time"] = time.map_or(serde_json::Value::Null, Into::into);
+    Reply::ok(body.to_string())
+}
+
+/// The consent time and warning the status shows for the setup's account, read at `at(minute)`.
+async fn consent_in_status(setup: &Setup, minute: i64) -> (serde_json::Value, serde_json::Value) {
+    let caller = Caller::Agent(Agent {
+        id: KeyId(1),
+        name: "reader".to_owned(),
+        kind: KeyKind::ReadOnly,
+    });
+    let status = accounts_and_sync_status(
+        &setup.database,
+        caller,
+        SyncStatusRequest::default(),
+        at(minute),
+    )
+    .await
+    .unwrap();
+    let answer = serde_json::to_value(&status).unwrap();
+    let connection = &answer["accounts"][0]["connection"];
+    (
+        connection["consent_expires_at"].clone(),
+        connection["consent_warning"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn a_sync_stores_when_the_consent_ends_and_the_next_one_clears_it_when_plaid_reports_none() {
+    let setup = setup();
+    let (report, fake) = setup
+        .poll_once(
+            vec![
+                page("first_loading.json"),
+                item_get_with_consent(Some("2025-12-15T00:00:00Z")),
+            ],
+            0,
+        )
+        .await;
+    assert!(!report.failed());
+    let paths: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(
+        paths,
+        ["/transactions/sync", "/item/get"],
+        "one state read per sync"
+    );
+    let (ends, warning) = consent_in_status(&setup, 0).await;
+    assert_eq!(ends, "2025-12-15T00:00:00Z");
+    assert!(warning.is_string(), "{warning}");
+    setup
+        .poll_once(
+            vec![page("history_complete.json"), item_get_with_consent(None)],
+            1,
+        )
+        .await;
+    let (ends, warning) = consent_in_status(&setup, 1).await;
+    assert_eq!(
+        (ends, warning),
+        (serde_json::Value::Null, serde_json::Value::Null)
+    );
+}
+
+#[tokio::test]
+async fn a_state_read_that_fails_leaves_the_sync_result_and_the_stored_time_alone() {
+    let setup = setup();
+    setup
+        .poll_once(
+            vec![
+                page("first_loading.json"),
+                item_get_with_consent(Some("2025-12-15T00:00:00Z")),
+            ],
+            0,
+        )
+        .await;
+    let (report, _) = setup
+        .poll_once(
+            vec![
+                page("history_complete.json"),
+                Reply::status(500, "{\"error_code\":\"INTERNAL_SERVER_ERROR\"}"),
+            ],
+            1,
+        )
+        .await;
+    assert!(!report.failed(), "{}", report.summary());
+    assert_eq!(consent_in_status(&setup, 1).await.0, "2025-12-15T00:00:00Z");
+}
+
+#[tokio::test]
+async fn no_state_is_read_for_a_connection_the_provider_no_longer_knows() {
+    let setup = setup();
+    setup
+        .poll_once(
+            vec![page("first_loading.json"), item_get_with_consent(None)],
+            0,
+        )
+        .await;
+    let (report, fake) = setup
+        .poll_once(
+            vec![
+                Reply::status(400, fixture("error_item_not_found.json")),
+                item_get_with_consent(None),
+            ],
+            1,
+        )
+        .await;
+    assert_eq!(report.outcome, Outcome::Removed);
+    assert_eq!(fake.requests().len(), 1, "only the failed fetch was sent");
 }
