@@ -11,8 +11,8 @@
 - **Amended:** 2026-12-06, CI refuses a documentation test that rustdoc reports as ignored (decision 20, ticket #8)
 - **Amended:** 2026-12-07, decision 28 measured again after the tests of the local hooks joined the tests job: 1 or 2 macOS minutes a run, budgeted at 2, about 72 runs a month
 - **Amended:** 2026-12-08, decisions 27 and 28: the repository is public since 2026-12-07, standard GitHub-hosted runners are free in a public repository, and the ruleset requires the green check, so the allowance and the local record apply only if the repository is private again (ticket #5)
-- **Amended:** 2026-12-21, decision 30: a new storage operation that reads or writes a variable number of rows gets a scaling test (ticket #219)
 - **Amended:** 2026-12-08, by the owner's decision in chat, "yes, switch to milestone trials": only the pull request that closes a milestone ticket waits for the owner's trial ([ADR-0021](0021-gates-and-harness-build-order.md) decision 12), in the Context, decision 25 items 2, 5, and 6, decision 26, and the Consequences
+- **Amended:** 2026-12-21, decision 30: a new storage operation that reads or writes a variable number of rows gets a scaling test (ticket #219)
 
 ## Context
 
