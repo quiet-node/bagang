@@ -129,8 +129,10 @@ fn owner_reason(error: &PlaidError) -> String {
         PlaidError::Refused {
             code: Some(code), ..
         } => match code.as_str() {
-            "ITEM_LOCKED" => "the bank locked the connection: unlock it at your bank, then connect the bank again".to_owned(),
-            "INSUFFICIENT_CREDENTIALS" => "the bank asks for more sign-in details: connect the bank again".to_owned(),
+            "ITEM_LOCKED" => "the bank locked the connection: unlock it at your bank".to_owned(),
+            "INSUFFICIENT_CREDENTIALS" => {
+                "the bank asks for more sign-in details: connect the bank again".to_owned()
+            }
             _ => error.to_string(),
         },
         _ => error.to_string(),

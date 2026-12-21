@@ -501,7 +501,7 @@ async fn a_locked_or_unfinished_login_tells_the_owner_what_to_do_and_asks_for_no
         assert!(!reason.contains("Plaid"), "{file}: {reason}");
         if file == "error_item_locked.json" {
             assert!(
-                !reason.contains("connect"),
+                !reason.contains("connect the bank"),
                 "unlocking is the only step: {reason}"
             );
         }
