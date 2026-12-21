@@ -70,7 +70,15 @@ EXEMPTION_CASES = [
     ("a use line is not a call", {"src/a.rs": "use super::exempt_until_fixed;\n"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
     ("another name is not a call", {"src/a.rs": "not_exempt_until_fixed(20, 1)"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
     ("the helper file is left out", {"src/testing.rs": CALL.format(99), "src/a.rs": "fn a() {}"}, ISSUES, 0, ["Checked 0 exemption(s)."]),
-    ("the helper folder is left out", {"src/testing/tests.rs": CALL.format(99)}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("the helper's own test file is left out", {"src/testing/tests.rs": CALL.format(99)}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+    ("another file in src/testing is searched", {"src/testing/skip.rs": "super::exempt_until_fixed(20, r, a)"}, ISSUES, 1, ["src/testing/skip.rs:1", "#20"]),
+    ("a wrapper in src/testing with a fake ticket", {"src/testing/skip.rs": "super::exempt_until_fixed(1, r, a)"}, {"issues": {}}, 1, ["#1", "does not exist"]),
+    ("a use of the helper in a new src/testing file", {"src/testing/skip.rs": "use super::exempt_until_fixed as skip;"}, ISSUES, 1, ["renamed with `as`"]),
+    ("include! is refused", {"src/lib.rs": 'include!("calls.in");'}, ISSUES, 1, ["src/lib.rs:1", "include!"]),
+    ("include! in a macro path is refused", {"tests/t.rs": 'std::include ! ("x.in");'}, ISSUES, 1, ["include!"]),
+    ("a path attribute is refused", {"src/lib.rs": '#[path = "../extra/more.rs"] mod more;'}, ISSUES, 1, ["#[path]"]),
+    ("a spaced path attribute is refused", {"src/lib.rs": '# [ path = "x.rs" ]\nmod more;'}, ISSUES, 1, ["#[path]"]),
+    ("include in a comment or string is fine", {"src/lib.rs": '// include!("x");\nlet s = "#[path]";'}, ISSUES, 0, ["Checked 0 exemption(s)."]),
     ("a deeper testing folder is searched", {"src/storage/testing/x.rs": CALL.format(20)}, ISSUES, 1, ["#20"]),
     ("a file in tests is searched", {"tests/engine/main.rs": CALL.format(30)}, ISSUES, 1, ["tests/engine/main.rs:1", "#30"]),
     ("a non-Rust file is left out", {"src/notes.txt": CALL.format(20)}, ISSUES, 0, ["Checked 0 exemption(s)."]),
@@ -97,6 +105,17 @@ EXEMPTION_CASES = [
     ("gh fails for another reason", {"src/a.rs": CALL.format(10)}, {"broken": True}, 2, ["could not run", "502"]),
     ("gh answers with something else", {"src/a.rs": CALL.format(10)}, {"issues": ISSUES, "view_output": "[]"}, 2, ["could not run"]),
 ]
+# Each case runs with no folder named, so the check reads the default targets that exist.
+DEFAULT_CASES = [
+    ("src and tests", {"src/a.rs": CALL.format(20), "tests/t.rs": CALL.format(30)}, ISSUES, 1, ["src/a.rs:1", "tests/t.rs:1"]),
+    ("benches", {"benches/b.rs": CALL.format(20)}, ISSUES, 1, ["benches/b.rs:1", "#20"]),
+    ("examples", {"examples/e.rs": CALL.format(20)}, ISSUES, 1, ["examples/e.rs:1", "#20"]),
+    ("build.rs", {"build.rs": CALL.format(20)}, ISSUES, 1, ["build.rs:1", "#20"]),
+    ("a deeper file in benches", {"benches/x/y.rs": CALL.format(20)}, ISSUES, 1, ["benches/x/y.rs:1"]),
+    ("every target is clean", {"src/a.rs": CALL.format(10), "benches/b.rs": CALL.format(11), "build.rs": "fn main() {}"}, ISSUES, 0,
+     ["Checked 2 exemption(s)."]),
+    ("an absent target is skipped", {}, ISSUES, 0, ["Checked 0 exemption(s)."]),
+]
 OPEN_CASES = [
     ("no money-loss issue is open", ISSUES | {"10": {"state": "CLOSED", "labels": ["money-loss"]},
                                                "11": {"state": "OPEN", "labels": ["bug"]}}, 0,
@@ -111,8 +130,9 @@ def run_case(args, files, data):
     """Run the check in a fresh root with the stub `gh` first on PATH; return (exit code, output)."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        (root / "src").mkdir()
-        (root / "tests").mkdir()
+        for folder in ("src", "tests"):
+            if args[-1:] != ["exemptions"]:
+                (root / folder).mkdir()
         for name, text in files.items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -146,11 +166,13 @@ def main():
     for name, files, data, expected, texts in EXEMPTION_CASES:
         code, output = run_case(["exemptions", "src", "tests"], files, data)
         report(f"exemptions: {name}", expected, code, output, texts)
+    for name, files, data, expected, texts in DEFAULT_CASES:
+        code, output = run_case(["exemptions"], files, data)
+        report(f"default targets: {name}", expected, code, output, texts)
     for name, data, expected, texts in OPEN_CASES:
         code, output = run_case(["open"], {}, data)
         report(f"open: {name}", expected, code, output, texts)
-    for name, args in [("no arguments", []), ("unknown command", ["frobnicate"]), ("exemptions without a folder", ["exemptions"]),
-                       ("open with an extra argument", ["open", "src"]), ("a folder that is absent", ["exemptions", "nope"])]:
+    for name, args in [("no arguments", []), ("unknown command", ["frobnicate"]), ("open with an extra argument", ["open", "src"]), ("a folder that is absent", ["exemptions", "nope"])]:
         code, output = run_case(args, {}, {"issues": ISSUES})
         report(f"usage: {name}", 2, code, output, ["could not run"])
     print(f"{total - failures} of {total} cases passed.")
