@@ -1,4 +1,4 @@
-//! Accounts and sync status (ADR-0025 decision 1): each account with the state of its bank connection, and the state of the backups. It carries no bank text (ADR-0008 decision 4). Each read is a line in the log (ADR-0003 decision 7).
+//! Accounts and sync status (ADR-0025 decision 1): each account with the state of its bank connection, and the state of the backups. It carries no bank text (ADR-0008 decision 4). Each read is a line in the log (ADR-0003 decision 7); an agent's read names the agent, and the owner's read names none.
 
 use super::{BackupState, Caller, OpError, PAGE, backup_state, gone};
 use crate::storage::{AccountId, AccountStatus, Database, KeyKind, StorageError};
@@ -49,8 +49,17 @@ pub(crate) async fn accounts_and_sync_status(
         None
     };
     let backups = backup_state(database).await?;
-    if let Some(agent) = agent {
-        tracing::info!(agent = %agent.name, op = "accounts_and_sync_status", count = accounts.len(), "read");
+    match agent {
+        Some(agent) => {
+            tracing::info!(agent = %agent.name, op = "accounts_and_sync_status", count = accounts.len(), "read");
+        }
+        None => {
+            tracing::info!(
+                op = "accounts_and_sync_status",
+                count = accounts.len(),
+                "owner read"
+            );
+        }
     }
     Ok(SyncStatus {
         accounts,
