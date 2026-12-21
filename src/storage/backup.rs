@@ -83,7 +83,7 @@ pub(crate) struct SafetyBackup {
 
 /// Backs up the database at `database` into `folder` as a backup of `kind` made at `now`, and returns its path.
 ///
-/// The folder is created, for the owner's account only, when its parent exists; a folder whose parent is missing, such as one on a disk that is not attached, cannot be reached. The copy goes to a temporary name unique to this backup, created readable and writable by the owner only, and is checked, synced, and renamed. Only then are backups of the same kind beyond the number kept removed, oldest first.
+/// The folder is created, for the owner's account only, when its parent exists; a folder whose parent is missing, such as one on a disk that is not attached, cannot be reached. The copy goes to a temporary name unique to this backup, created readable and writable by the owner only, and is checked, synced, and renamed. Only then are backups of the same kind beyond the number kept removed, oldest first, and never the new one.
 pub(crate) fn back_up(
     database: &Path,
     folder: &Path,
@@ -99,7 +99,8 @@ pub(crate) fn back_up(
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(unreachable(error)),
     }
-    let file = folder.join(kind.file_name(now));
+    let name = kind.file_name(now);
+    let file = folder.join(&name);
     let temporary = Temporary::create(&file).map_err(unreachable)?;
     copy(database, &temporary.0)?;
     check(&temporary.0)?;
@@ -108,7 +109,7 @@ pub(crate) fn back_up(
         .map_err(internal)?;
     fs::rename(&temporary.0, &file).map_err(internal)?;
     sync_folder(folder)?;
-    prune(folder, kind);
+    prune(folder, kind, &name);
     Ok(file)
 }
 
@@ -249,8 +250,8 @@ pub(super) fn sync_folder(folder: &Path) -> Result<(), BackupError> {
         .map_err(internal)
 }
 
-/// Removes the oldest backups of `kind` in `folder` beyond the number kept. A failure is logged: the new backup is made either way.
-fn prune(folder: &Path, kind: Kind) {
+/// Removes the oldest backups of `kind` in `folder` beyond the number kept, never the backup just made, named `made`, even when a clock set back gives it the oldest name. A failure is logged: the new backup is made either way.
+fn prune(folder: &Path, kind: Kind, made: &str) {
     let names = fs::read_dir(folder).and_then(|entries| {
         entries
             .map(|entry| entry.map(|entry| entry.file_name()))
@@ -269,7 +270,7 @@ fn prune(folder: &Path, kind: Kind) {
     };
     names.sort_unstable();
     let extra = names.len().saturating_sub(kind.kept());
-    for name in &names[..extra] {
+    for name in names.iter().filter(|name| *name != made).take(extra) {
         if let Err(error) = fs::remove_file(folder.join(name)) {
             tracing::warn!(reason = %error, "an old backup could not be removed");
         }
