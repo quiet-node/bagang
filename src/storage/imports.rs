@@ -139,7 +139,7 @@ impl Journal<'_> {
         })
     }
 
-    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false.
+    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false. The exclusion is refused, and nothing changes, when it would leave a purchase a live source reports counted nowhere: a marked transaction with a live link from another source whose marks lead to a transaction only this import keeps counted (ADR-0006 decision 15).
     pub(crate) fn exclude_import(&mut self, import: ImportId) -> Result<bool, StorageError> {
         let excluded: bool = self
             .tx
@@ -152,6 +152,41 @@ impl Journal<'_> {
             .ok_or(StorageError::ImportNotFound)?;
         if excluded {
             return Ok(false);
+        }
+        let uncounted: Option<(i64, i64)> = self
+            .tx
+            .query_row(
+                "WITH RECURSIVE chain(marked, at) AS (
+                     SELECT id, duplicate_of_id FROM transactions
+                     WHERE duplicate_of_id IS NOT NULL
+                     UNION
+                     SELECT chain.marked, transactions.duplicate_of_id
+                     FROM chain JOIN transactions ON transactions.id = chain.at
+                     WHERE transactions.duplicate_of_id IS NOT NULL
+                 )
+                 SELECT chain.marked, marked.duplicate_of_id
+                 FROM chain JOIN transactions AS marked ON marked.id = chain.marked
+                 WHERE chain.at IN (SELECT id FROM counted_transactions)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM live_transaction_links
+                         WHERE transaction_id = chain.at AND file_import_id IS NOT ?1
+                     )
+                     AND EXISTS (
+                         SELECT 1 FROM live_transaction_links
+                         WHERE transaction_id = chain.marked AND file_import_id IS NOT ?1
+                     )
+                 ORDER BY chain.marked
+                 LIMIT 1",
+                params![import.0],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((transaction, of)) = uncounted {
+            return Err(StorageError::ExclusionLeavesUncounted {
+                import,
+                transaction: TransactionId(transaction),
+                of: TransactionId(of),
+            });
         }
         self.tx.execute(
             "UPDATE file_imports SET excluded = 1 WHERE id = ?1",
