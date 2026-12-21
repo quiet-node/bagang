@@ -347,6 +347,30 @@ async fn a_poll_made_due_by_a_connect_runs_at_the_next_check_not_4_hours_after_t
     );
 }
 
+/// The scheduler's clock has sub-millisecond parts, and the stored run time keeps only milliseconds.
+#[tokio::test]
+async fn a_poll_made_due_by_a_connect_runs_at_the_next_check_after_a_run_at_a_time_with_microseconds()
+ {
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    let fake = crate::plaid::tests::serve(vec![]).await;
+    let client = fake.client();
+    run_due(
+        &setup.database,
+        &setup.backups(),
+        Some(&client),
+        &mut *setup.runs.lock().await,
+        at(0) + SignedDuration::from_micros(500),
+    )
+    .await;
+    let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
+    testing::add_account(&path, connection, "account-checking-1");
+    testing::make_poll_due(&path, at(1));
+    check_with_bank(&setup, vec![sync_page()], 2).await;
+    assert_eq!(testing::transactions(&path).len(), 1);
+}
+
 #[tokio::test]
 async fn without_a_plaid_client_the_bank_poll_never_runs() {
     let setup = Setup::new();
