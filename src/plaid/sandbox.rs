@@ -867,26 +867,34 @@ pub(crate) fn count_code(count: usize) -> String {
     format!("N_{}", count.min(9999))
 }
 
-/// The shortest run of letters and digits that reads as one of Plaid's random identifiers when it mixes capitals, small letters, and digits. Plaid's request identifiers are 15 characters long, and its other identifiers longer.
+/// The shortest run of letters and digits that reads as one of Plaid's random identifiers when it mixes letters with digits, or capitals with small letters. Plaid's request identifiers are 15 characters long, and its other identifiers longer.
 const RANDOM_RUN: usize = 12;
 
-/// Why `text` holds something shaped like a Plaid token or identifier, or `None`. A response file is committed only when this finds nothing in it, so a token, a hosted-link address, a UUID, or a random identifier left by a recording never reaches the repository.
+/// The one Plaid address a response may hold: its public documentation, which an error names. Every other `plaid.com` address, such as a hosted-link page on `secure.plaid.com`, can name a session.
+const DOCUMENTATION: &str = "plaid.com/docs/";
+
+/// Why `text` holds something shaped like a Plaid token or identifier, or `None`. A response file is committed only when this finds nothing in it, so a token, a Plaid address other than its documentation, a UUID, or a random identifier left by a recording never reaches the repository.
 pub(crate) fn token_shaped(text: &str) -> Option<&'static str> {
     if TOKEN_SHAPES.iter().any(|shape| text.contains(shape)) {
         return Some("token prefix");
     }
-    if text.contains("hosted.plaid.com") {
-        return Some("hosted-link address");
+    let documentation =
+        |at: usize| text[..at].ends_with("://") && text[at..].starts_with(DOCUMENTATION);
+    if text
+        .match_indices("plaid.com")
+        .any(|(at, _)| !documentation(at))
+    {
+        return Some("Plaid address");
     }
     let runs = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
     if runs.clone().any(uuid_shaped) {
         return Some("uuid");
     }
     let random = |run: &str| {
+        let has = |class: fn(&u8) -> bool| run.bytes().any(|b| class(&b));
         run.len() >= RANDOM_RUN
-            && run.bytes().any(|b| b.is_ascii_uppercase())
-            && run.bytes().any(|b| b.is_ascii_lowercase())
-            && run.bytes().any(|b| b.is_ascii_digit())
+            && ((has(u8::is_ascii_alphabetic) && has(u8::is_ascii_digit))
+                || (has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase)))
     };
     if runs.flat_map(|run| run.split('-')).any(random) {
         return Some("random identifier");
