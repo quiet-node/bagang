@@ -138,7 +138,7 @@ pub(crate) async fn connect_bank(
         return resumed(open);
     }
     let session = client
-        .create_session(SessionKind::Connect)
+        .create_session(SessionKind::Connect, now)
         .await
         .map_err(|error| plaid_failure(error, "connect_bank"))?;
     let new = NewSignIn {
@@ -189,9 +189,12 @@ pub(crate) async fn repair_connection(
         return repair_resumed(open, connection);
     }
     let session = match client
-        .create_session(SessionKind::Repair {
-            access_token: &held.access_token,
-        })
+        .create_session(
+            SessionKind::Repair {
+                access_token: &held.access_token,
+            },
+            now,
+        )
         .await
     {
         Ok(session) => session,

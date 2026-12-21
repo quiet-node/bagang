@@ -8,6 +8,13 @@ use serde::de::IgnoredAny;
 /// The days of transaction history every connect session asks for (ADR-0013 decision 5).
 pub(super) const HISTORY_DAYS: u32 = 730;
 
+/// How long Plaid's hosted address of a session works, in seconds: 4 hours, the lifetime of a connect's link token. Plaid's default for an address it does not deliver is 30 minutes; its limit is 21 days.
+pub(super) const ADDRESS_LIFETIME_SECONDS: u32 = 4 * 60 * 60;
+
+// Plaid refuses a lifetime that is not positive or is longer than 21 days.
+const _: () =
+    assert!(ADDRESS_LIFETIME_SECONDS > 0 && ADDRESS_LIFETIME_SECONDS <= 21 * 24 * 60 * 60);
+
 /// The name Plaid's page shows the owner.
 const CLIENT_NAME: &str = "Bagang";
 
@@ -69,9 +76,11 @@ struct User {
     client_user_id: &'static str,
 }
 
-/// Asks for Plaid's hosted page with its default settings.
+/// Asks for Plaid's hosted page, with an address that works for [`ADDRESS_LIFETIME_SECONDS`].
 #[derive(Serialize)]
-struct HostedLink {}
+struct HostedLink {
+    url_lifetime_seconds: u32,
+}
 
 #[derive(Serialize)]
 struct TransactionsOptions {
@@ -140,10 +149,11 @@ struct ExchangeResponse {
 }
 
 impl PlaidClient {
-    /// Creates a sign-in session on Plaid's hosted page.
+    /// Creates a sign-in session on Plaid's hosted page at `now`. It expires when its address or its link token stops working, whichever is first.
     pub(crate) async fn create_session(
         &self,
         kind: SessionKind<'_>,
+        now: jiff::Timestamp,
     ) -> Result<Session, PlaidError> {
         let (products, transactions, access_token) = match kind {
             SessionKind::Connect => (
@@ -162,19 +172,27 @@ impl PlaidClient {
             user: User {
                 client_user_id: CLIENT_USER_ID,
             },
-            hosted_link: HostedLink {},
+            hosted_link: HostedLink {
+                url_lifetime_seconds: ADDRESS_LIFETIME_SECONDS,
+            },
             products,
             transactions,
             access_token,
         };
         let response: CreateResponse = self.call("/link/token/create", &request).await?;
+        let token_ends: jiff::Timestamp = response
+            .expiration
+            .parse()
+            .map_err(|_| PlaidError::Unreadable)?;
+        let address_ends = now
+            .checked_add(jiff::SignedDuration::from_secs(i64::from(
+                ADDRESS_LIFETIME_SECONDS,
+            )))
+            .map_err(|_| PlaidError::Unreadable)?;
         Ok(Session {
             link_token: response.link_token,
             url: response.hosted_link_url.ok_or(PlaidError::Unreadable)?,
-            expires_at: response
-                .expiration
-                .parse()
-                .map_err(|_| PlaidError::Unreadable)?,
+            expires_at: token_ends.min(address_ends),
         })
     }
 
