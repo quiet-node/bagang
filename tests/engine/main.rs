@@ -8,6 +8,7 @@ mod imports;
 mod keys;
 mod mcp;
 mod operations;
+mod plaid_only;
 mod restore;
 mod server;
 mod skill;
