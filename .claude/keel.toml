@@ -1,4 +1,4 @@
-# Bagang's values for Keel v0.1.0 (Keel README "Settings"; schema: shared/keel.schema.json at the Keel commit
+# Bagang's values for Keel (Keel README "Settings"; schema: shared/keel.schema.json at the Keel commit
 # .claude/settings.json pins). Every value comes from a Bagang record, named beside it. The record wins over this file.
 # Keys left out are off on purpose: no record sets commit scopes, a pull request size limit, or a slice-plan label.
 version = 1
