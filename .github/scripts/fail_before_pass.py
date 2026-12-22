@@ -24,14 +24,16 @@ copied onto it, or, when that does not build, the merge base with the changes th
 request's first commit made to other files applied, and the same copy. The fallback replays the
 first commit on the merge base, not the commit itself, so a change of the default branch that the
 pull request merged stays on the old side with the head's test files that hold its tests. When the
-changes conflict only in documents (`.md` files outside `src/` and `tests/`), the old side keeps the
-lines of both versions of each conflicting part, so a test that reads a document finds the text of
-either version; a conflict in any other file stops the replay. When that does not build, or the
-changes do not apply, the last attempt is the first commit itself with the same copy. A pull request
-of one commit has no such fallback, and merge commits are never its first commit. A copied
-`src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its parent module when the old code
-does not declare it. The head and the old side build in separate target directories, so a test that
-runs the crate's own binary runs that side's binary. Each
+changes conflict only in documents (`.md` files outside `src/`), the old side keeps the lines of
+both versions of each conflicting part. No commit holds that text, so a new test that fails there
+also runs with those documents as the first commit has them, and as the merge base has them, and a
+pass on either counts as a pass on the old side. A conflict in any other file stops the replay, and
+so does a document that git cannot merge as text, such as one that a side deleted. When that does
+not build, or the changes do not apply, the last attempt is the first commit itself with the same
+copy. A pull request of one commit has no such fallback, and merge commits are never its first
+commit. A copied `src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its parent module when
+the old code does not declare it. The head and the old side build in separate target directories, so
+a test that runs the crate's own binary runs that side's binary. Each
 new test runs alone (`--exact`), twice on each side, and a run that lasts longer than
 `TEST_TIMEOUT` seconds (120 by default) counts as a failure. It must fail both times on
 the old side and pass both times at the head. A test listed under
@@ -58,7 +60,7 @@ TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
 TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)$")
 CODE_FILES = re.compile(r"^(?:src|tests)/")
 # Git attributes that merge a conflicting document by keeping the lines of both versions.
-DOCUMENT_ATTRIBUTES = "*.md merge=union\n/src/** !merge\n/tests/** !merge\n"
+DOCUMENT_ATTRIBUTES = "*.md merge=union\n/src/** !merge\n"
 RESULT = re.compile(
     r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; \d+ filtered out"
 )
@@ -258,6 +260,11 @@ def run_test(executable, name, cwd):
     return classify(result.returncode, result.stdout + result.stderr)
 
 
+def run_twice(binaries, label, name, cwd):
+    """Run one test RUNS times and return a (verdict, panic message) for each run."""
+    return [run_test(binaries[label], name, cwd) if label in binaries else ("absent", "") for _ in range(RUNS)]
+
+
 def worktree(repo, directory, commit):
     """Check out commit in a detached worktree at directory."""
     git(repo, "worktree", "add", "--detach", "--force", str(directory), commit)
@@ -300,19 +307,21 @@ def first_commit_diff(commit):
 def apply_first_commit(repo, commit, directory):
     """Apply the changes commit made to files other than test files onto the worktree at directory.
 
-    When they conflict, they are applied again with DOCUMENT_ATTRIBUTES, which leaves only a
-    conflict outside the documents. Returns the git command that applied them. Raises
-    BuildError when they do not apply.
+    When they conflict, they are applied again with DOCUMENT_ATTRIBUTES, which leaves a conflict
+    only outside the documents, or in a document that git cannot merge as text, such as one that a
+    side deleted. Returns the git command that applied them and the documents that hold the lines of
+    both versions. Raises BuildError when they do not apply.
     """
     apply = ["git", "apply", "--3way"]
     patch = subprocess.run(first_commit_diff(commit), cwd=repo, capture_output=True, check=True).stdout
+    documents = []
     if not patch:
-        return apply
+        return apply, documents
     patch_file = Path(directory).parent / "first-commit.patch"
     patch_file.write_bytes(patch)
     result = run([*apply, str(patch_file)], directory)
     if result.returncode != 0:
-        conflicts = git(directory, "diff", "--name-only", "--diff-filter=U").split("\n")
+        documents = git(directory, "diff", "--name-only", "--diff-filter=U").splitlines()
         git(directory, "reset", "-q", "--hard")
         attributes = Path(directory).parent / "document-attributes"
         attributes.write_text(DOCUMENT_ATTRIBUTES, encoding="utf-8")
@@ -322,9 +331,9 @@ def apply_first_commit(repo, commit, directory):
             raise BuildError(f"its changes do not apply on the merge base: {result.stdout}{result.stderr}")
         print(
             "The first commit's changes conflict only in documents, so the old side keeps the lines of both versions: "
-            + ", ".join(path for path in conflicts if path)
+            + ", ".join(documents)
         )
-    return apply
+    return apply, documents
 
 
 def ticket_labels(body):
@@ -405,13 +414,14 @@ def main():
         for n, (attempt, checkout, replay) in enumerate(attempts):
             if old_binaries:
                 break
+            documents = []
             try:
                 if n:
                     shutil.rmtree(old_dir, ignore_errors=True)
                     git(repo, "worktree", "prune")
                     worktree(repo, old_dir, checkout)
                 if replay:
-                    apply = apply_first_commit(repo, first, old_dir)
+                    apply, documents = apply_first_commit(repo, first, old_dir)
                 copy_head_tests(repo, head, old_dir)
                 old_binaries = build(old_dir, old_env)
                 if replay:
@@ -425,11 +435,27 @@ def main():
         if not old_binaries:
             print("::error::head tests do not compile on old code or stub commit")
             return 1
+        old_runs = {(label, name): run_twice(old_binaries, label, name, old_dir) for label, name in new_tests}
+        # A failure on merged documents can come from their text alone, which no commit holds.
+        for commit in (first, merge_base) if documents else ():
+            restore = ["git", "checkout", "-q", commit, "--", *documents]
+            run(restore, old_dir, check=True)
+            binaries = build(old_dir, old_env)
+            commands.append(
+                f"old side build, the documents as {commit} has them: "
+                f"{shown(old_dir, restore)} && {shown(old_dir, BUILD, old_env['CARGO_TARGET_DIR'])}"
+            )
+            for (label, name), old in old_runs.items():
+                if {verdict for verdict, _ in old} == {"fail"}:
+                    again = run_twice(binaries, label, name, old_dir)
+                    if {verdict for verdict, _ in again} != {"fail"}:
+                        print(f"{label} {name} does not fail with the documents as {commit} has them.")
+                        old_runs[label, name] = again
         guards = guard_tests(body)
         rows, failed = [], False
         for label, name in new_tests:
-            old = [run_test(old_binaries[label], name, old_dir) if label in old_binaries else ("absent", "") for _ in range(RUNS)]
-            new = [run_test(head_binaries[label], name, repo) for _ in range(RUNS)]
+            old = old_runs[label, name]
+            new = run_twice(head_binaries, label, name, repo)
             problem = judge([v for v, _ in old], [v for v, _ in new], name in guards)
             failed = failed or bool(problem)
             rows.append((f"{label} {name}", [v for v, _ in old], [v for v, _ in new], old[0][1], problem))
