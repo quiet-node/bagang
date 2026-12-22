@@ -659,8 +659,26 @@ fn a_finished_repair_is_one_owner_batch_that_journals_it_and_keeps_the_token() {
         .blocking_recv()
         .unwrap()
         .unwrap();
+    let failed_at = || {
+        setup
+            .database
+            .read(|reader| reader.connections_to_poll())
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|polled| polled.id == connection)
+            .unwrap()
+            .poll_failed_at
+    };
+    assert_eq!(failed_at(), Some(at(1).as_millisecond()));
     let id = setup.repairing(connection);
     assert_eq!(setup.finish_repair(id), RepairEnd::Finished);
+    assert_eq!(
+        failed_at(),
+        None,
+        "a finished repair clears when the sync failed"
+    );
     assert_eq!(
         crate::storage::testing::connection(&setup.path, connection).last_error,
         None,
@@ -778,4 +796,49 @@ fn only_a_waiting_repair_finishes_as_a_repair() {
     assert_eq!(setup.finish_repair(id), RepairEnd::NotWaiting);
     assert_eq!(setup.finish_repair(SignInId(99)), RepairEnd::NotWaiting);
     assert_eq!(batches(&setup.path).len(), 1);
+}
+
+fn poll_next_try(setup: &Setup) -> Timestamp {
+    setup
+        .database
+        .read(|reader| reader.job(crate::storage::Job::BankPoll))
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .next_try_at
+}
+
+fn poll_ran_at(setup: &Setup, minute: i64) {
+    setup
+        .database
+        .record_job(crate::storage::Job::BankPoll, at(minute), Ok(()))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn finishing_a_connect_makes_the_bank_poll_due_whatever_the_clock_says() {
+    let setup = setup();
+    poll_ran_at(&setup, 0);
+    assert_eq!(poll_next_try(&setup), at(4 * 60));
+    let id = setup.answering();
+    setup
+        .finish(
+            id,
+            vec![plaid_account("account-checking-1", Some("0000"), None)],
+        )
+        .unwrap();
+    assert_eq!(poll_next_try(&setup), at(0), "no later than its last run");
+}
+
+#[test]
+fn finishing_a_repair_makes_the_bank_poll_due_whatever_the_clock_says() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    poll_ran_at(&setup, 0);
+    let id = setup.repairing(connection);
+    assert_eq!(setup.finish_repair(id), RepairEnd::Finished);
+    assert_eq!(poll_next_try(&setup), at(0), "no later than its last run");
 }

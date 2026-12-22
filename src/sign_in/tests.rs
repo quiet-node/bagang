@@ -496,6 +496,21 @@ async fn a_repair_finishes_on_the_server_with_no_exchange_and_keeps_the_token() 
 }
 
 #[tokio::test]
+async fn a_repair_is_stored_with_the_time_plaid_answered_not_the_time_it_was_asked() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let fake = serve(vec![connected().after(Duration::from_millis(500))]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.repairing(connection, LATER).await;
+    let asked = jiff::Timestamp::now().as_millisecond();
+    watcher.watch(session);
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    let (_, repaired) = repair_times(&setup.path, connection);
+    assert!(repaired.unwrap() >= asked + 500);
+}
+
+#[tokio::test]
 async fn a_repair_of_a_connection_removed_meanwhile_ends_with_no_batch() {
     let setup = setup();
     let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
