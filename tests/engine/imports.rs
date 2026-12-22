@@ -22,11 +22,27 @@ fn the_owner_excludes_an_import_the_folder_already_held_once_and_an_unknown_impo
     let account = seed::account(&folders, "Checking");
     let import = seed::import(&folders, &account, &TWO_ROWS, &[]);
     assert_eq!(server.stop().code(), Some(0));
-    let _server = Server::start(&folders);
+    let server = Server::start(&folders);
+    point_at(&folders, &server);
+    let key = create_key(&folders, "reader", "read-only");
+    let uncategorized = || {
+        let output = folders
+            .command(&["overview", "--from", "2026-12-01", "--to", "2026-12-31"])
+            .env("BAGANG_API_KEY", &key)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        printed(&output)["data"]["uncategorized"].clone()
+    };
+    assert_eq!(
+        uncategorized(),
+        serde_json::json!({"total": -248_766, "count": 2})
+    );
 
     let excluded = folders.run(&["import", "exclude", &import]);
     assert!(excluded.status.success(), "{excluded:?}");
     assert_eq!(printed(&excluded)["data"]["excluded"], true);
+    assert_eq!(uncategorized(), serde_json::json!({"total": 0, "count": 0}));
     let again = folders.run(&["import", "exclude", &import]);
     assert_eq!(printed(&again)["data"]["excluded"], false);
     let unknown = folders.run(&["import", "exclude", "99"]);
