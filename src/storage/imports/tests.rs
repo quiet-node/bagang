@@ -6997,14 +6997,6 @@ fn counted_nowhere(
         .iter()
         .map(|&(_, marked, kept)| (marked, kept))
         .collect();
-    let counted = |transaction: i64| -> bool {
-        conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
-            [transaction],
-            |row| row.get(0),
-        )
-        .unwrap()
-    };
     let live = |transaction: i64| -> bool {
         conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM live_transaction_links WHERE transaction_id = ?1)",
@@ -7018,7 +7010,9 @@ fn counted_nowhere(
         while let Some(&next) = kept.get(&last) {
             last = next;
         }
-        live(marked) && counted_before.get(&last).is_some_and(|before| before.1) && !counted(last)
+        live(marked)
+            && counted_before.get(&last).is_some_and(|before| before.1)
+            && !is_counted(conn, last)
     })
 }
 
@@ -7704,7 +7698,7 @@ fn follow(
     Ok(())
 }
 
-/// Follows the hint of the refusal to exclude `import` because it would leave the row of `marked` counted nowhere: undo the mark, then exclude again. While the undo is refused because other transactions already count that row, mark one it names that no source of the marked transaction reports as a duplicate of the last kept transaction, then undo again; once that lets the undo through, mark the last kept transaction as a duplicate of the marked one, then exclude again (ADR-0006 decision 15).
+/// Follows the hint of the refusal to exclude `import` because it would leave the row of `marked` counted nowhere: undo the mark, then exclude again. While the undo is refused because later marks hold the purchase, undo them, then undo again. While it is refused because other transactions already count that row, mark one it names that no source of the marked transaction reports as a duplicate of the last kept transaction, then undo again; once that lets the undo through, mark the last kept transaction as a duplicate of the marked one, then exclude again. When the last kept transaction is not counted because its own import is excluded, undo that exclusion instead, exclude `import`, then exclude that other import again (ADR-0006 decision 15).
 fn follow_uncounted(
     database: &Database,
     copy: &Path,
@@ -7713,55 +7707,101 @@ fn follow_uncounted(
     marked: i64,
     depth: usize,
 ) -> Result<(), TestCaseError> {
-    let kept = last_kept(&model.standing(), marked);
+    use crate::storage::CountedTwice;
+    prop_assert!(
+        depth < 8,
+        "the hints of the refused exclusion of {} go past 8 steps",
+        import
+    );
     let mark = model.marks.iter().find(|mark| mark.1 == marked);
     let undo = OwnerStep::Undo(mark.expect("the refusal names a standing mark").0);
-    let mut joined = false;
+    let mut joined = None;
     loop {
-        match apply(database, model, undo) {
+        let error = match apply(database, model, undo) {
             Ok(()) => break,
-            Err(StorageError::UndoWouldCountTwice {
-                transactions,
-                cause: crate::storage::CountedTwice::Reported,
-                ..
-            }) => {
-                let conn = rusqlite::Connection::open(copy).unwrap();
-                let standing = model.standing();
-                let own = facts_and_live_sources(&conn, marked).1;
-                let reported_by_own = |named: i64| {
-                    standing
-                        .keys()
-                        .copied()
-                        .filter(|&row| row != marked && last_kept(&standing, row) == named)
-                        .chain([named])
-                        .any(|row| !facts_and_live_sources(&conn, row).1.is_disjoint(&own))
-                };
-                let other = transactions
-                    .iter()
-                    .map(|transaction| transaction.0)
-                    .find(|&named| named != marked && named != kept && !reported_by_own(named))
-                    .ok_or_else(|| {
-                        TestCaseError::fail(format!(
-                            "the refused undo of the mark of {marked} names no copy only another source reports: {transactions:?}"
-                        ))
-                    })?;
-                drop(conn);
-                apply_hinted(
-                    database,
-                    copy,
-                    model,
-                    OwnerStep::Mark(other, kept),
-                    depth + 1,
-                )?;
-                joined = true;
+            Err(error) => error,
+        };
+        let StorageError::UndoWouldCountTwice {
+            transactions,
+            cause: cause @ (CountedTwice::Kept | CountedTwice::Reported),
+            ..
+        } = &error
+        else {
+            follow(database, copy, model, undo, &error, depth + 1)?;
+            break;
+        };
+        let conn = rusqlite::Connection::open(copy).unwrap();
+        if *cause == CountedTwice::Kept {
+            let (later, _) = hinted(&conn, model, undo, &error).map_err(TestCaseError::fail)?;
+            drop(conn);
+            for step in later {
+                apply_hinted(database, copy, model, step, depth + 1)?;
             }
-            Err(error) => {
-                follow(database, copy, model, undo, &error, depth + 1)?;
-                break;
-            }
+            return follow_uncounted(database, copy, model, import, marked, depth + 1);
         }
+        let standing = model.standing();
+        let kept = last_kept(&standing, marked);
+        if !is_counted(&conn, kept) {
+            let excluded = model.exclusions.iter().copied().find(|&(_, other)| {
+                conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM transaction_links
+                         WHERE transaction_id = ?1 AND file_import_id = ?2 AND removed_at IS NULL)",
+                    [kept, other],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            });
+            drop(conn);
+            // Only a provider's removal leaves the kept transaction uncounted with no exclusion to undo, and no refusal's hint covers it.
+            let Some((exclusion, other)) = excluded else {
+                break;
+            };
+            for step in [
+                OwnerStep::Undo(exclusion),
+                OwnerStep::Exclude(import),
+                OwnerStep::Exclude(other),
+            ] {
+                apply_hinted(database, copy, model, step, depth + 1)?;
+                let conn = rusqlite::Connection::open(copy).unwrap();
+                prop_assert!(
+                    facts_and_live_sources(&conn, marked).1.is_empty()
+                        || is_counted(&conn, last_kept(&model.standing(), marked)),
+                    "{:?} left the row of {} counted nowhere",
+                    step,
+                    marked
+                );
+            }
+            return Ok(());
+        }
+        let own = facts_and_live_sources(&conn, marked).1;
+        let reported_by_own = |named: i64| {
+            standing
+                .keys()
+                .copied()
+                .filter(|&row| row != marked && last_kept(&standing, row) == named)
+                .chain([named])
+                .any(|row| !facts_and_live_sources(&conn, row).1.is_disjoint(&own))
+        };
+        let other = transactions
+            .iter()
+            .map(|transaction| transaction.0)
+            .find(|&named| named != marked && named != kept && !reported_by_own(named))
+            .ok_or_else(|| {
+                TestCaseError::fail(format!(
+                    "the refused undo of the mark of {marked} names no copy only another source reports: {transactions:?}"
+                ))
+            })?;
+        drop(conn);
+        apply_hinted(
+            database,
+            copy,
+            model,
+            OwnerStep::Mark(other, kept),
+            depth + 1,
+        )?;
+        joined = Some(kept);
     }
-    if joined {
+    if let Some(kept) = joined {
         apply_hinted(
             database,
             copy,
@@ -7771,6 +7811,16 @@ fn follow_uncounted(
         )?;
     }
     apply_hinted(database, copy, model, OwnerStep::Exclude(import), depth + 1)
+}
+
+/// Whether the database on `conn` counts `transaction`.
+fn is_counted(conn: &rusqlite::Connection, transaction: i64) -> bool {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
+        [transaction],
+        |row| row.get(0),
+    )
+    .unwrap()
 }
 
 /// The transaction the marks in `standing` lead to from `transaction`, the last of the chain.
