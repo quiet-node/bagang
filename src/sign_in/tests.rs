@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const LINK_TOKEN: &str = "sentinel-link-token";
+/// A link token of the Sandbox, as its prefix says.
+const LINK_TOKEN: &str = "link-sandbox-sentinel";
 const PUBLIC_TOKEN: &str = "sentinel-public-token";
 const ACCESS_TOKEN: &str = "sentinel-access-token";
 
@@ -1237,6 +1238,45 @@ fn invalid_access_token() -> Reply {
 }
 
 impl Setup {
+    /// Stores `production_keys`, which Plaid accepts if it is asked, and returns the answer and how many requests Plaid received.
+    async fn store_production_keys(&self) -> (Result<Environment, crate::ops::OpError>, usize) {
+        let fake = serve(vec![created()]).await;
+        let keys = production_keys();
+        let answer = crate::ops::set_plaid_keys(
+            &self.database,
+            Caller::Owner,
+            crate::ops::SetPlaidKeysRequest {
+                environment: keys.environment,
+                client_id: keys.client_id,
+                secret: keys.secret,
+            },
+            &Bank::default(),
+            self.path.parent().unwrap(),
+            |keys| Ok(fake.client_for(keys)),
+            jiff::Timestamp::now(),
+        )
+        .await
+        .map(|stored| stored.environment);
+        (answer, fake.requests().len())
+    }
+
+    /// Checks that keys of Plaid's Production environment are refused before Plaid is asked, as the data folder holds something of the Sandbox.
+    async fn refuses_production_keys(&self) {
+        let (answer, asked) = self.store_production_keys().await;
+        let refused = answer.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                crate::ops::OpError::PlaidEnvironmentMismatch {
+                    held: Environment::Sandbox
+                }
+            ),
+            "{refused}"
+        );
+        assert!(!refused.to_string().contains("sentinel"), "{refused}");
+        assert_eq!(asked, 0);
+    }
+
     /// Leaves a connection of the Sandbox to remove at Plaid, whose removal failed before the server stopped.
     async fn with_a_connection_to_remove(&self) {
         let fake = serve(vec![connected(), exchanged(), Reply::status(500, "{}")]).await;
@@ -1254,33 +1294,7 @@ impl Setup {
 async fn keys_of_another_environment_are_refused_while_a_connection_is_still_to_be_removed() {
     let setup = setup();
     setup.with_a_connection_to_remove().await;
-    let fake = serve(vec![created()]).await;
-    let keys = production_keys();
-    let refused = crate::ops::set_plaid_keys(
-        &setup.database,
-        Caller::Owner,
-        crate::ops::SetPlaidKeysRequest {
-            environment: keys.environment,
-            client_id: keys.client_id,
-            secret: keys.secret,
-        },
-        &Bank::default(),
-        setup.path.parent().unwrap(),
-        |keys| Ok(fake.client_for(keys)),
-        jiff::Timestamp::now(),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(
-            refused,
-            crate::ops::OpError::PlaidEnvironmentMismatch {
-                held: Environment::Sandbox
-            }
-        ),
-        "{refused}"
-    );
-    assert!(fake.requests().is_empty());
+    setup.refuses_production_keys().await;
     assert_eq!(to_remove(&setup.path), [ACCESS_TOKEN]);
 }
 
@@ -1416,4 +1430,89 @@ async fn a_connection_whose_token_cannot_be_stored_is_still_removed_at_plaid() {
     let logged = captured.text();
     assert!(logged.contains("could not be stored"), "{logged}");
     assert!(!logged.contains("sentinel"), "{logged}");
+}
+
+#[tokio::test]
+async fn keys_of_another_environment_are_refused_while_a_connect_may_still_make_a_connection() {
+    for cancelled in [false, true] {
+        let setup = setup();
+        let session = setup.stored(LATER).await;
+        if cancelled {
+            setup.cancel(&session).await;
+        }
+        setup.refuses_production_keys().await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_connect_whose_result_plaid_no_longer_keeps_does_not_hold_back_other_keys() {
+    let setup = setup();
+    let session = setup.stored(EXPIRED).await;
+    setup.cancel(&session).await;
+    let (answer, asked) = setup.store_production_keys().await;
+    assert_eq!(answer.unwrap(), Environment::Production);
+    assert_eq!(asked, 1);
+}
+
+#[tokio::test]
+async fn a_connect_is_asked_about_only_with_keys_of_the_environment_it_was_started_in() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    let session = setup.stored(LATER).await;
+    setup.cancel(&session).await;
+    // Plaid refuses a link token of another environment as it refuses an expired one.
+    let other = serve(vec![Reply::status(
+        400,
+        fixture("error_invalid_link_token.json"),
+    )])
+    .await;
+    let bank = Arc::new(Bank::new(Some(other.client_for(&production_keys()))));
+    let watcher = SignIns::new(Arc::clone(&setup.database), Arc::clone(&bank), EVERY);
+    watcher.resume().await;
+    tokio::time::sleep(EVERY * 10).await;
+    assert!(other.requests().is_empty());
+
+    let fake = serve(vec![connected(), exchanged(), removed()]).await;
+    bank.replace(fake.client());
+    calls(&fake, 3).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake)[2], "/item/remove");
+    let logged = captured.text();
+    assert!(logged.contains("another Plaid environment"), "{logged}");
+    assert!(!logged.contains("sentinel"), "{logged}");
+}
+
+#[tokio::test]
+async fn a_restore_does_not_ask_again_about_a_cancelled_connect_that_was_settled() {
+    // The backup is made before the sign-in, or while its cancelled connect was not settled yet.
+    for cancelled_in_the_backup in [false, true] {
+        let setup = setup();
+        let mut saved = setup.saved().await;
+        let session = setup.stored(LATER).await;
+        setup.cancel(&session).await;
+        if cancelled_in_the_backup {
+            saved = setup.saved().await;
+        }
+        let fake = serve(vec![connected(), exchanged(), removed()]).await;
+        let watcher = setup.watcher(&fake);
+        watcher.watch(session);
+        calls(&fake, 3).await;
+        watcher.stop().await;
+        assert!(to_remove(&setup.path).is_empty());
+        setup.restored(&saved).await;
+        setup.asks_nothing_after_a_start().await;
+    }
+}
+
+#[tokio::test]
+async fn a_start_settles_a_cancelled_connect_whose_result_plaid_no_longer_keeps() {
+    let setup = setup();
+    let session = setup.stored(EXPIRED).await;
+    setup.cancel(&session).await;
+    setup.asks_nothing_after_a_start().await;
+    let settled: i64 = rusqlite::Connection::open(&setup.path)
+        .unwrap()
+        .query_row("SELECT settled FROM sign_in_sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(settled, 1);
 }

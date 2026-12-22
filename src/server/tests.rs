@@ -608,3 +608,127 @@ async fn a_restore_on_a_running_server_removes_the_connections_it_brings_in_with
     assert_eq!(requests[0].path, "/item/remove");
     assert_eq!(requests[0].body["access_token"], "sentinel-token");
 }
+
+/// Restores, on a running server, a backup that holds one connection to remove. The client leaves while the restore runs when `disconnect`, and the data folder cannot be synced after the rename when `sync_fails`. Returns the status when the client waited, the connections to remove the database then holds, and how many removals Plaid was asked for.
+async fn restored_on_a_running_server(
+    disconnect: bool,
+    sync_fails: bool,
+) -> (Option<StatusCode>, i64, usize) {
+    use crate::plaid::Bank;
+    use crate::plaid::tests::{Reply, fixture, serve};
+    use crate::sign_in::SignIns;
+    use crate::storage::{self, Opened};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = data.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let database = Arc::new(database);
+    let sql = |text: &str| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(text)
+            .unwrap();
+    };
+    sql(
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('sentinel-token', 'sandbox')",
+    );
+    let saved = database
+        .backup(&elsewhere.path().join("saved"), jiff::Timestamp::now())
+        .await
+        .unwrap();
+    sql("DELETE FROM connections_to_remove");
+    let fake = serve(vec![
+        Reply::status(500, "{}"),
+        Reply::ok(fixture("item_remove.json")),
+    ])
+    .await;
+    let bank = Arc::new(Bank::new(Some(fake.client())));
+    let sign_ins = Arc::new(SignIns::new(
+        Arc::clone(&database),
+        Arc::clone(&bank),
+        Duration::from_secs(60),
+    ));
+    let facts = super::owner::Facts {
+        data_dir: data.path().to_path_buf(),
+        backups: elsewhere.path().join("backups"),
+        upgrade: None,
+        bank,
+        sign_ins: Arc::clone(&sign_ins),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::owner::router(Arc::clone(&database), facts);
+    let serving = tokio::spawn(async move { axum::serve(listener, router).await });
+    let mode = |mode| {
+        std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    if sync_fails {
+        // The folder can be entered and written, and not opened, so only its sync fails.
+        mode(0o300);
+    }
+    let body = serde_json::json!({ "file": saved }).to_string();
+    let status = if disconnect {
+        // A read still running keeps the restore from closing the readers, so the client leaves while it runs.
+        let slow = database.read(|_| std::thread::sleep(Duration::from_millis(1500)));
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let head = format!(
+            "POST /owner/restore HTTP/1.1\r\nhost: {address}\r\n{}: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            super::VERSION_HEADER,
+            crate::ops::VERSION,
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        drop(stream);
+        slow.await.unwrap();
+        None
+    } else {
+        let answered = reqwest::Client::new()
+            .post(format!("http://{address}/owner/restore"))
+            .header(super::VERSION_HEADER, crate::ops::VERSION)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        Some(answered.status())
+    };
+    for _ in 0..1000 {
+        if fake.received() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    mode(0o700);
+    let kept = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM connections_to_remove", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let received = fake.received();
+    sign_ins.stop().await;
+    serving.abort();
+    (status, kept, received)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_whose_client_left_still_removes_the_connections_it_brings_in() {
+    assert_eq!(
+        restored_on_a_running_server(true, false).await,
+        (None, 1, 1)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_fails_after_the_rename_still_removes_the_connections_it_brings_in() {
+    let (status, kept, asked) = restored_on_a_running_server(false, true).await;
+    assert_eq!(status, Some(StatusCode::INTERNAL_SERVER_ERROR));
+    assert_eq!((kept, asked), (1, 1));
+}

@@ -1383,3 +1383,99 @@ async fn only_a_connection_not_removed_is_lost_and_must_be_accepted() {
     );
     setup.restore_accepting(&setup.backup, &[b]).await.unwrap();
 }
+
+/// Stores a cancelled connect that is not settled, whose link token is of `environment`.
+fn cancelled_connect(setup: &Setup, environment: Environment) {
+    Connection::open(setup.file())
+        .unwrap()
+        .execute(
+            "INSERT INTO sign_in_sessions (kind, link_token, url, created_at, expires_at, state, ended_at)
+             VALUES ('connect', ?1, 'https://hosted.plaid.example/link/sentinel', ?2, ?3, 'cancelled', ?2)",
+            rusqlite::params![
+                format!("link-{}-sentinel", environment.as_str()),
+                at(1).as_millisecond(),
+                at(30).as_millisecond()
+            ],
+        )
+        .unwrap();
+}
+
+/// Stores a connection of the Sandbox still to be removed at Plaid.
+fn connection_to_remove(setup: &Setup) {
+    Connection::open(setup.file())
+        .unwrap()
+        .execute_batch("INSERT INTO connections_to_remove (access_token, environment) VALUES ('sentinel-token', 'sandbox')")
+        .unwrap();
+}
+
+/// Checks that `error` refuses a backup of `backup` where `other` belongs, and names no secret.
+fn assert_environments(error: &RestoreError, backup: Environment, other: Environment) {
+    assert!(
+        matches!(error, RestoreError::EnvironmentMismatch { backup: found, keys } if *found == backup && *keys == other),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("sentinel"), "{error}");
+}
+
+#[tokio::test]
+async fn with_no_keys_stored_a_backup_of_another_environment_than_what_the_restore_carries_is_refused()
+ {
+    let source = Setup::new().await;
+    connect(
+        &source.database,
+        "item-a",
+        Environment::Production,
+        "Checking",
+    )
+    .await;
+    let backup = source.back_up_now("production", 3);
+    for carries in [connection_to_remove as fn(&Setup), |setup: &Setup| {
+        cancelled_connect(setup, Environment::Sandbox);
+    }] {
+        let setup = Setup::new().await;
+        carries(&setup);
+        let checked = setup.lost_connections(&backup, None).await.unwrap_err();
+        assert_environments(&checked, Environment::Production, Environment::Sandbox);
+        let refused = setup.restore(&backup).await.unwrap_err();
+        assert_environments(&refused, Environment::Production, Environment::Sandbox);
+        assert_eq!(names(&setup.backups()), Vec::<String>::new());
+        assert_eq!(keys(&setup.database).await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_backup_with_a_cancelled_connect_of_another_environment_is_refused_while_keys_are_stored()
+{
+    let source = Setup::new().await;
+    cancelled_connect(&source, Environment::Production);
+    let backup = source.back_up_now("cancelled", 3);
+    let setup = Setup::new().await;
+    let error = setup
+        .lost_connections(&backup, Some(Environment::Sandbox))
+        .await
+        .unwrap_err();
+    assert_environments(&error, Environment::Production, Environment::Sandbox);
+    setup
+        .lost_connections(&backup, Some(Environment::Production))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_backup_made_before_the_connections_to_remove_is_refused_under_keys_of_another_environment()
+ {
+    let setup = Setup::new().await;
+    let older = setup.dir.path().join("older.sqlite3");
+    let before = upgrade::STEPS.partition_point(|step| step.version < 16);
+    let Opened::Ready(database) = open_with(&older, &upgrade::STEPS[..before]).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    drop(database);
+    testing::add_connection(&older, "item-a", "sentinel-access-token");
+    let backup = back_up(&older, &setup.dir.path().join("older"), Kind::Daily, at(3)).unwrap();
+    let error = setup
+        .lost_connections(&backup, Some(Environment::Production))
+        .await
+        .unwrap_err();
+    assert_environments(&error, Environment::Sandbox, Environment::Production);
+}
