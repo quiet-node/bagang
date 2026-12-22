@@ -1491,6 +1491,7 @@ fn a_sync_error_is_kept_until_the_next_success() {
         .record_sync_error(
             setup.connection,
             "the bank connection needs the owner to sign in again".to_owned(),
+            now(0),
         )
         .blocking_recv()
         .unwrap()
@@ -2163,6 +2164,52 @@ fn a_connection_that_needs_repair_keeps_when_that_was_first_learned_until_an_upd
     assert_eq!(connection(path(&setup), setup.connection).last_error, None);
 }
 
+/// When the connection's own sync last failed, as the poll reads it.
+fn failed_at(setup: &Setup) -> Option<i64> {
+    setup
+        .database
+        .read(|reader| reader.connections_to_poll())
+        .blocking_recv()
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .find(|polled| polled.id == setup.connection)
+        .unwrap()
+        .poll_failed_at
+}
+
+#[test]
+fn a_failed_sync_keeps_when_the_connection_last_failed_until_an_update_succeeds() {
+    let setup = setup();
+    for minute in [2, 4] {
+        setup
+            .database
+            .record_sync_error(setup.connection, "the bank failed".to_owned(), now(minute))
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed_at(&setup), Some(now(minute).as_millisecond()));
+    }
+    setup.apply(update(vec![], vec![], &[], "c1"), 5);
+    assert_eq!(failed_at(&setup), None);
+}
+
+#[test]
+fn a_connection_that_needs_repair_keeps_when_its_sync_last_failed_until_an_update_succeeds() {
+    let setup = setup();
+    for minute in [1, 2] {
+        setup
+            .database
+            .record_repair_needed(setup.connection, LOGIN_REQUIRED.to_owned(), now(minute))
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed_at(&setup), Some(now(minute).as_millisecond()));
+    }
+    setup.apply(update(vec![], vec![], &[], "c1"), 3);
+    assert_eq!(failed_at(&setup), None);
+}
+
 #[test]
 fn the_owner_removes_a_connection_in_one_owner_batch_that_closes_its_accounts_and_keeps_its_links_live()
  {
@@ -2301,7 +2348,7 @@ fn recording_an_error_or_a_repair_of_a_connection_that_does_not_exist_is_refused
     let missing = ConnectionId(99);
     let error = setup
         .database
-        .record_sync_error(missing, "item_error".to_owned());
+        .record_sync_error(missing, "item_error".to_owned(), now(1));
     let repair =
         setup
             .database

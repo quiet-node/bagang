@@ -121,7 +121,7 @@ bagang bank connect
 
 It prints an address on Plaid's hosted page. Open it in a browser, on any device, and sign in to the bank. In the Sandbox, Plaid shows test bank logins. The address works until the time the command prints. The command waits for the result. It asks a question only when a new account may be one you closed before.
 
-If you close the terminal, run `bagang account list` first, because the server can finish the sign-in without it. If the bank's accounts are listed with `"closed": false`, the bank is connected: do not connect it again. An account with `"closed": true` does not count. If none is open, run `bagang bank connect` again: while the sign-in is open, it shows the same address. `bagang bank cancel <id>`, with the identifier the command printed, cancels a waiting sign-in. A connection cannot be undone.
+If you close the terminal, run `bagang account list` first, because the server can finish the sign-in without it. If the bank's accounts are listed with `"closed": false`, the bank is connected: do not connect it again. An account with `"closed": true` does not count. If none is open, run `bagang bank connect` again: it shows the same address until that expires, and a sign-in that only waits for your answers is shown again after that too. One that still waits for Plaid's result after its address expired is refused until the server has ended it, which takes up to six hours while Plaid cannot be reached. `bagang bank cancel <id>`, with the identifier the command printed, cancels a waiting sign-in at once. A connection cannot be undone.
 
 **A real bank on the Trial plan uses one of ten connections that are never given back, even if you remove it. Repair a connection instead of connecting again.** Until the warning in [Status](#status) is lifted, connect only the Sandbox.
 
@@ -131,7 +131,7 @@ If you close the terminal, run `bagang account list` first, because the server c
 bagang account list
 ```
 
-This lists your accounts, closed ones included. It needs no key. The engine polls the bank about every 4 hours while it runs, so the first transactions can take up to about 4 hours to appear. To see each account's connection state and the last backup, run:
+This lists your accounts, closed ones included. It needs no key. While the engine runs, it reads a newly connected bank at its next check, within about a minute, and then about every 4 hours. The bank may still be preparing your history at the first read, and transactions it adds later appear at a later one. To see each account's connection state and the last backup, run:
 
 ```bash
 bagang sync-status --owner
@@ -171,7 +171,7 @@ Write the full path of the backup, without `~`, and keep the quotes: the data fo
 ### Sleep, restart and logs
 
 - The server starts when you log in. On Linux it stops at your last logout unless lingering is on (see [Install](#install)).
-- The engine never keeps the machine awake and never wakes it. About once a minute it checks the clock, so a bank poll or a backup that fell due while the machine slept runs once after it wakes. A job that fails is tried again after 15 minutes.
+- The engine never keeps the machine awake and never wakes it. About once a minute it checks the clock, so a bank poll or a backup that fell due while the machine slept runs once after it wakes. A daily backup that fails is tried again after 15 minutes. After a bank fails to sync, only that bank is tried again after 15 minutes, unless it waits for you to repair it.
 - The log files are in the `logs` folder inside the data folder, one file a day, the last 14 kept. If the installed server does not start, read `~/Library/Logs/bagang.log` on macOS or run `journalctl --user -u bagang.service` on Linux. A failure before the log opens, such as a mistake in `settings.json` or a data folder that another account can open, is not in the `logs` folder. A later one, such as a port already in use, is in both.
 
 ## Production: your first real bank

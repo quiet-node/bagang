@@ -923,6 +923,75 @@ async fn a_sign_in_open_in_the_backup_is_cancelled_in_the_restored_database() {
     }
 }
 
+#[tokio::test]
+async fn a_connection_still_to_be_removed_at_plaid_is_carried_into_the_restored_database() {
+    let setup = Setup::new().await;
+    let keep = |token: &str| {
+        Connection::open(setup.file())
+            .unwrap()
+            .execute(
+                "INSERT INTO connections_to_remove (access_token, environment) VALUES (?1, 'production')",
+                [token],
+            )
+            .unwrap();
+    };
+    keep("sentinel-in-both");
+    let backup = back_up(
+        &setup.file(),
+        &setup.dir.path().join("with-removal"),
+        Kind::Daily,
+        at(3),
+    )
+    .unwrap();
+    keep("sentinel-after-the-backup");
+    setup.restore(&backup).await.unwrap();
+    let kept: Vec<String> = Connection::open(setup.file())
+        .unwrap()
+        .prepare("SELECT access_token || ' ' || environment FROM connections_to_remove ORDER BY access_token")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        kept,
+        [
+            "sentinel-after-the-backup production",
+            "sentinel-in-both production"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_backup_with_a_connection_to_remove_in_another_environment_is_refused_while_keys_are_stored()
+ {
+    let setup = Setup::new().await;
+    Connection::open(setup.file())
+        .unwrap()
+        .execute_batch("INSERT INTO connections_to_remove (access_token, environment) VALUES ('sentinel-token', 'sandbox')")
+        .unwrap();
+    let backup = setup.back_up_now("to-remove", 3);
+    let backups = setup.backups();
+    let restore = |keys| {
+        setup
+            .database
+            .restore(&backup, &backups, Some(keys), &[], at(60))
+    };
+    let error = restore(Environment::Production).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RestoreError::EnvironmentMismatch {
+                backup: Environment::Sandbox,
+                keys: Environment::Production
+            }
+        ),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("sentinel"), "{error}");
+    restore(Environment::Sandbox).await.unwrap();
+}
+
 /// Connects the provider item `item`, made in `environment`, with one account named `name`, as a finished connect sign-in stores it, and returns the connection and its account.
 async fn connect(
     database: &Database,
@@ -1313,4 +1382,195 @@ async fn only_a_connection_not_removed_is_lost_and_must_be_accepted() {
         "{error}"
     );
     setup.restore_accepting(&setup.backup, &[b]).await.unwrap();
+}
+
+/// Stores a cancelled connect that is not settled, whose link token is of `environment`.
+fn cancelled_connect(setup: &Setup, environment: Environment) {
+    Connection::open(setup.file())
+        .unwrap()
+        .execute(
+            "INSERT INTO sign_in_sessions (kind, link_token, url, created_at, expires_at, state, ended_at)
+             VALUES ('connect', ?1, 'https://hosted.plaid.example/link/sentinel', ?2, ?3, 'cancelled', ?2)",
+            rusqlite::params![
+                format!("link-{}-sentinel", environment.as_str()),
+                at(1).as_millisecond(),
+                at(30).as_millisecond()
+            ],
+        )
+        .unwrap();
+}
+
+/// Stores a connection of the Sandbox still to be removed at Plaid.
+fn connection_to_remove(setup: &Setup) {
+    Connection::open(setup.file())
+        .unwrap()
+        .execute_batch("INSERT INTO connections_to_remove (access_token, environment) VALUES ('sentinel-token', 'sandbox')")
+        .unwrap();
+}
+
+/// Checks that `error` refuses a backup of `backup` where `other` belongs, and names no secret.
+fn assert_environments(error: &RestoreError, backup: Environment, other: Environment) {
+    assert!(
+        matches!(error, RestoreError::EnvironmentMismatch { backup: found, keys } if *found == backup && *keys == other),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("sentinel"), "{error}");
+    // The message names every cause, as a cancelled sign-in alone can refuse a backup.
+    assert!(
+        error.to_string().contains("cancelled bank sign-in"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn with_no_keys_stored_a_backup_of_another_environment_than_what_the_restore_carries_is_refused()
+ {
+    let source = Setup::new().await;
+    connect(
+        &source.database,
+        "item-a",
+        Environment::Production,
+        "Checking",
+    )
+    .await;
+    let backup = source.back_up_now("production", 3);
+    for carries in [connection_to_remove as fn(&Setup), |setup: &Setup| {
+        cancelled_connect(setup, Environment::Sandbox);
+    }] {
+        let setup = Setup::new().await;
+        carries(&setup);
+        let refused = setup.restore(&backup).await.unwrap_err();
+        assert_environments(&refused, Environment::Production, Environment::Sandbox);
+        assert!(!setup.backups().exists());
+        assert_eq!(keys(&setup.database).await.len(), 1);
+    }
+    let setup = Setup::new().await;
+    connection_to_remove(&setup);
+    let checked = setup.lost_connections(&backup, None).await.unwrap_err();
+    assert_environments(&checked, Environment::Production, Environment::Sandbox);
+}
+
+#[tokio::test]
+async fn a_backup_with_a_cancelled_connect_of_another_environment_is_refused_while_keys_are_stored()
+{
+    let source = Setup::new().await;
+    cancelled_connect(&source, Environment::Production);
+    let backup = source.back_up_now("cancelled", 3);
+    let setup = Setup::new().await;
+    let error = setup
+        .restore_with(&backup, Environment::Sandbox, at(60))
+        .await
+        .unwrap_err();
+    assert_environments(&error, Environment::Production, Environment::Sandbox);
+    setup
+        .restore_with(&backup, Environment::Production, at(60))
+        .await
+        .unwrap();
+}
+
+/// The minute at which Plaid no longer keeps the result of `cancelled_connect`: its address expires at minute 30, and the result is kept for six hours after that.
+const KEPT: i64 = 30 + 6 * 60;
+
+#[tokio::test]
+async fn a_cancelled_connect_whose_result_plaid_no_longer_keeps_holds_back_no_backup() {
+    let source = Setup::new().await;
+    cancelled_connect(&source, Environment::Production);
+    let backup = source.back_up_now("cancelled", 3);
+    let setup = Setup::new().await;
+    let error = setup
+        .restore_with(&backup, Environment::Sandbox, at(KEPT - 1))
+        .await
+        .unwrap_err();
+    assert_environments(&error, Environment::Production, Environment::Sandbox);
+    // The check knows no time, so it leaves the cancelled connect to the restore.
+    setup
+        .lost_connections(&backup, Some(Environment::Sandbox))
+        .await
+        .unwrap();
+    setup
+        .restore_with(&backup, Environment::Sandbox, at(KEPT))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_connect_the_replaced_database_settled_holds_back_no_backup() {
+    let source = Setup::new().await;
+    cancelled_connect(&source, Environment::Production);
+    let backup = source.back_up_now("cancelled", 3);
+    let setup = Setup::new().await;
+    cancelled_connect(&setup, Environment::Production);
+    settle(&setup);
+    setup
+        .restore_with(&backup, Environment::Sandbox, at(60))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn with_no_keys_stored_a_cancelled_connect_that_can_make_no_connection_holds_back_no_backup()
+{
+    let source = Setup::new().await;
+    connect(
+        &source.database,
+        "item-a",
+        Environment::Production,
+        "Checking",
+    )
+    .await;
+    let backup = source.back_up_now("production", 3);
+    for (settled, minute) in [(true, 60), (false, KEPT)] {
+        let setup = Setup::new().await;
+        cancelled_connect(&setup, Environment::Sandbox);
+        if settled {
+            settle(&setup);
+        }
+        setup.lost_connections(&backup, None).await.unwrap();
+        setup
+            .database
+            .restore(&backup, &setup.backups(), None, &[], at(minute))
+            .await
+            .unwrap();
+    }
+}
+
+/// Settles the cancelled connects of `setup`, as the engine does once it knows what became of them.
+fn settle(setup: &Setup) {
+    Connection::open(setup.file())
+        .unwrap()
+        .execute("UPDATE sign_in_sessions SET settled = 1", [])
+        .unwrap();
+}
+
+impl Setup {
+    /// Restores `backup` at `now`, with keys of `environment` stored.
+    async fn restore_with(
+        &self,
+        backup: &Path,
+        environment: Environment,
+        now: Timestamp,
+    ) -> Result<super::Restored, RestoreError> {
+        self.database
+            .restore(backup, &self.backups(), Some(environment), &[], now)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_backup_made_before_the_connections_to_remove_is_refused_under_keys_of_another_environment()
+ {
+    let setup = Setup::new().await;
+    let older = setup.dir.path().join("older.sqlite3");
+    let before = upgrade::STEPS.partition_point(|step| step.version < 17);
+    let Opened::Ready(database) = open_with(&older, &upgrade::STEPS[..before]).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    drop(database);
+    testing::add_connection(&older, "item-a", "sentinel-access-token");
+    let backup = back_up(&older, &setup.dir.path().join("older"), Kind::Daily, at(3)).unwrap();
+    let error = setup
+        .lost_connections(&backup, Some(Environment::Production))
+        .await
+        .unwrap_err();
+    assert_environments(&error, Environment::Sandbox, Environment::Production);
 }

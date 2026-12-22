@@ -291,9 +291,9 @@ pub(crate) enum OpError {
         "the backup is at schema version {found}, newer than version {known}, the newest this engine knows"
     )]
     BackupNewer { found: u32, known: u32 },
-    /// Plaid keys are stored, and the backup named for a restore holds bank connections made in another Plaid environment (ADR-0017 decision 15).
+    /// The backup named for a restore holds bank connections, or a cancelled bank sign-in that may still make one, of another Plaid environment than this data folder (ADR-0017 decision 15).
     #[error(
-        "the backup holds bank connections made in Plaid's {} environment, and the stored Plaid keys belong to the {} environment",
+        "the backup holds bank connections, or a cancelled bank sign-in that may still make one, of Plaid's {} environment, and this data folder belongs to the {} environment",
         backup.as_str(),
         keys.as_str()
     )]
@@ -405,9 +405,9 @@ pub(crate) enum OpError {
     /// Plaid could not be reached, or sent an answer the engine could not read.
     #[error("Plaid could not be reached; nothing was changed")]
     PlaidUnreachable,
-    /// The keys belong to another Plaid environment than the bank connections this data folder holds (ADR-0013 decision 12).
+    /// The keys belong to another Plaid environment than the bank connections this data folder holds, or than a bank sign-in that may still make one (ADR-0013 decision 12).
     #[error(
-        "this data folder holds bank connections made in Plaid's {} environment, and one data folder holds one environment",
+        "this data folder holds bank connections, or a bank sign-in that may still make one, of Plaid's {} environment, and one data folder holds one environment",
         held.as_str()
     )]
     PlaidEnvironmentMismatch { held: Environment },
@@ -849,7 +849,7 @@ impl OpError {
                 "nothing changed; undoing the separation would mark the first transaction named again as a duplicate of the second, which is not counted now, so the separation stays. While a later duplicate mark made the second transaction a duplicate, undo each later mark first with bagang undo <batch> --owner, newest first, then undo again; while its import is excluded, undo that exclusion first, then undo again. While bank link moves made after the mark took its link and no live source links it, the way back is a new mark: when the first transaction is one purchase with the transaction the separation named with --from, or with another counted transaction that holds that purchase now, mark it with bagang duplicate <first> --of <transaction>, which the owner can undo"
             }
             Self::ExclusionLeavesUncounted { .. } => {
-                "nothing changed, and the import stays live; undo the duplicate mark of the first transaction named with bagang undo <batch> --owner first, bagang history shows its batch, then exclude the import again"
+                "nothing changed, and the import stays live; undo the duplicate mark of the first transaction named with bagang undo <batch> --owner first, bagang history shows its batch, then exclude the import again. When that undo is refused, follow its hint, but mark nothing more when it says that the transactions named already count the marked transaction's row. When the mark stays and the exclusion is refused again for the same transaction, stop: these steps do not exclude the import, it stays live, and no purchase is lost. A mark undone on the way can be made again only while the transaction it was a duplicate of is counted; when it is not, mark the transaction as a duplicate of the counted copy of its purchase instead"
             }
             Self::ExclusionWouldCountTwice { .. } => {
                 "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: mark one copy named as a duplicate of another copy named, with bagang duplicate <copy> --of <other>, which the owner can undo, then exclude the import again"

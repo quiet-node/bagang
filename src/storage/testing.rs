@@ -94,6 +94,19 @@ pub(crate) fn remove_connection(path: &Path, provider_item: &str) {
     .unwrap();
 }
 
+impl super::Database {
+    /// Finishes the repair stored as sign-in `id`, as the watcher that read it does.
+    pub(crate) fn finish_repair(
+        &self,
+        id: super::SignInId,
+        now: jiff::Timestamp,
+    ) -> super::Reply<Result<super::RepairEnd, super::StorageError>> {
+        let conn = Connection::open(self.path()).unwrap();
+        let session = super::Reader { conn: &conn }.sign_in(id).unwrap().unwrap();
+        self.finish_repair_of(&session, now)
+    }
+}
+
 /// Every category request's identifier and state, in the order made.
 pub(crate) fn category_requests(path: &Path) -> Vec<(i64, String)> {
     let conn = Connection::open(path).unwrap();
