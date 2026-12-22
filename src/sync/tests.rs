@@ -1,15 +1,17 @@
 //! Syncs on the hand-written responses in `tests/fixtures/plaid/sync/`, through a local stand-in for Plaid: a first sync, a pending transaction that posts, a correction, a removal, a failure partway, and a connection the provider no longer knows (#32).
 
-use super::{Outcome, poll, sync};
+use super::{Outcome, due, poll, sync};
 use crate::ops::{Agent, Caller, SyncStatusRequest, accounts_and_sync_status};
 use crate::plaid::tests::{Fake, Reply, fixture, serve};
 use crate::plaid::{History, Skipped};
+use crate::secret::Secret;
 use crate::storage::testing::{
     account_closed, add_account, add_connection, add_spending_category, batches, classify,
     connection, entries, links, repair_times, transactions,
 };
 use crate::storage::{
-    AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, Opened, open,
+    AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, Opened, PolledConnection,
+    open,
 };
 use jiff::Timestamp;
 use std::io::Write;
@@ -346,6 +348,127 @@ async fn a_poll_syncs_every_connection_and_one_failure_never_stops_the_others() 
     assert_eq!(tokens, [TOKEN, "sentinel-second-token"]);
 }
 
+/// The requests the stand-in received, as the access token each one carried.
+fn tokens(fake: Fake) -> Vec<String> {
+    fake.requests()
+        .into_iter()
+        .map(|request| request.body["access_token"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_retry_syncs_only_the_connection_that_failed() {
+    let setup = setup();
+    let second = add_connection(setup.path(), "item-2", "sentinel-second-token");
+    add_account(setup.path(), second, "account-checking-1");
+    let fake = serve(vec![
+        page("first_loading.json"),
+        Reply::status(500, "{}"),
+        page("first_loading.json"),
+    ])
+    .await;
+    let client = fake.client();
+    let reports = poll(&setup.database, &client, at(0)).await.unwrap();
+    let failed: Vec<_> = reports.iter().map(|report| report.failed()).collect();
+    assert_eq!(failed, [false, true]);
+    let reports = poll(&setup.database, &client, at(15)).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].connection, second);
+    assert!(!reports[0].failed());
+    assert!(
+        poll(&setup.database, &client, at(30))
+            .await
+            .unwrap()
+            .is_empty(),
+        "both synced, so neither is due 15 minutes later"
+    );
+    assert_eq!(
+        tokens(fake),
+        [TOKEN, "sentinel-second-token", "sentinel-second-token"]
+    );
+}
+
+#[tokio::test]
+async fn a_connection_waiting_for_a_repair_is_not_synced_again() {
+    let setup = setup();
+    let fake = serve(vec![Reply::status(
+        400,
+        fixture("error_item_login_required.json"),
+    )])
+    .await;
+    let client = fake.client();
+    assert_eq!(
+        poll(&setup.database, &client, at(0)).await.unwrap().len(),
+        1
+    );
+    for minute in [15, 4 * 60, 24 * 60] {
+        assert!(
+            poll(&setup.database, &client, at(minute))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(fake.requests().len(), 1);
+}
+
+fn polled() -> PolledConnection {
+    PolledConnection {
+        id: ConnectionId(1),
+        provider_item: "item-1".to_owned(),
+        access_token: Secret::new(TOKEN.to_owned()),
+        cursor: String::new(),
+        last_ok_at: Some(at(0).as_millisecond()),
+        failing: false,
+        repair_needed: false,
+        repaired_at: None,
+        poll_failed_at: None,
+    }
+}
+
+#[test]
+fn a_connection_is_due_by_its_own_state() {
+    let period = 4 * 60;
+    let fresh = polled();
+    assert!(!due(&fresh, at(1)));
+    assert!(!due(&fresh, at(period - 1)));
+    assert!(due(&fresh, at(period)), "4 hours after its last success");
+    let never = PolledConnection {
+        last_ok_at: None,
+        ..polled()
+    };
+    assert!(due(&never, at(0)), "a connection that never synced");
+    let failing = PolledConnection {
+        failing: true,
+        ..polled()
+    };
+    assert!(due(&failing, at(1)), "a connection whose last sync failed");
+    let repaired = PolledConnection {
+        repaired_at: Some(at(5).as_millisecond()),
+        ..polled()
+    };
+    assert!(due(&repaired, at(6)), "a repair after the last success");
+    let synced_after_repair = PolledConnection {
+        last_ok_at: Some(at(10).as_millisecond()),
+        repaired_at: Some(at(5).as_millisecond()),
+        ..polled()
+    };
+    assert!(!due(&synced_after_repair, at(11)));
+    assert!(
+        due(&fresh, at(-1)),
+        "a last success in the future, the clock having been set back"
+    );
+    let waiting = PolledConnection {
+        repair_needed: true,
+        failing: true,
+        ..polled()
+    };
+    assert!(
+        !due(&waiting, at(period * 10)),
+        "it waits for the owner's repair"
+    );
+}
+
 /// A log writer that keeps every line in memory.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -369,6 +492,12 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
         .with_writer(move || writer.clone())
         .with_max_level(tracing::Level::TRACE)
         .finish();
+    // With one live dispatcher, tracing decides a new call site's interest from the registering thread's own default alone, so a call site first reached by another test thread is cached as never wanted. A second live dispatcher makes it ask every dispatcher.
+    let _second = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish(),
+    );
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let setup = setup();
@@ -382,11 +511,22 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
     .await;
     let client = fake.client();
     let mut outside = String::new();
-    for minute in 0..4 {
+    // Each poll comes when the connection is due: 4 hours after a success and 15 minutes after a failure.
+    for minute in [0, 4 * 60, 4 * 60 + 15] {
         for report in poll(&setup.database, &client, at(minute)).await.unwrap() {
             outside.push_str(&format!("{report:?} {}\n", report.summary()));
         }
     }
+    // The connection waits for a repair now, so the provider's answer that it is gone is read through a direct sync.
+    let polled = setup
+        .database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap()
+        .remove(0);
+    let report = sync(&setup.database, &client, polled, at(4 * 60 + 16)).await;
+    outside.push_str(&format!("{report:?} {}\n", report.summary()));
     outside.push_str(&format!(
         "{:?}\n",
         connection(setup.path(), setup.connection)
@@ -543,6 +683,28 @@ async fn a_connection_that_needs_repair_is_shown_in_accounts_and_sync_status_unt
     assert_eq!(needs_repair().await, true);
     setup.sync(vec![page("first_loading.json")], 2).await;
     assert_eq!(needs_repair().await, false);
+}
+
+#[test]
+fn a_failing_connection_is_due_15_minutes_after_the_poll_failed() {
+    let failing = PolledConnection {
+        failing: true,
+        poll_failed_at: Some(at(10).as_millisecond()),
+        ..polled()
+    };
+    assert!(!due(&failing, at(11)), "a poll made due early waits");
+    assert!(!due(&failing, at(24)));
+    assert!(due(&failing, at(25)), "15 minutes after the failure");
+}
+
+#[test]
+fn a_failing_connection_whose_poll_failure_lies_in_the_future_is_due_at_once() {
+    let failing = PolledConnection {
+        failing: true,
+        poll_failed_at: Some(at(10_000).as_millisecond()),
+        ..polled()
+    };
+    assert!(due(&failing, at(100)), "the clock was set back");
 }
 
 #[tokio::test]

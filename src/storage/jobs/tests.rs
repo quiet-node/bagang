@@ -142,3 +142,35 @@ fn optimize_runs_on_the_write_connection() {
     let database = ready(&dir);
     database.optimize().blocking_recv().unwrap().unwrap();
 }
+
+#[test]
+fn a_run_that_began_before_the_job_was_made_due_keeps_that_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = ready(&dir);
+    let record = |minute: i64, outcome: Result<(), String>| {
+        database
+            .record_job(Job::BankPoll, at(minute), outcome)
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+    };
+    record(0, Ok(()));
+    crate::storage::testing::make_poll_due(&dir.path().join(DATABASE_FILE), at(6));
+    record(5, Ok(()));
+    assert_eq!(
+        stored(&database, Job::BankPoll).unwrap().next_try_at,
+        at(6),
+        "a run at minute 5 does not push back the time set at minute 6"
+    );
+    record(6, Ok(()));
+    assert_eq!(
+        stored(&database, Job::BankPoll).unwrap().next_try_at,
+        at(6 + 4 * 60),
+        "a run at the time it was made due is a normal run"
+    );
+    record(7, Err("failed".to_owned()));
+    assert_eq!(
+        stored(&database, Job::BankPoll).unwrap().next_try_at,
+        at(7 + 15)
+    );
+}
