@@ -2,6 +2,7 @@
 
 use super::{BackupState, Caller, OpError, PAGE, backup_state, gone};
 use crate::storage::{AccountId, AccountStatus, Database, KeyKind, RefusedCount, StorageError};
+use jiff::Timestamp;
 
 /// The request of `accounts_and_sync_status`. Without a cursor the list starts at the first account.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -23,11 +24,12 @@ pub(crate) struct SyncStatus {
     pub(crate) backups: BackupState,
 }
 
-/// Lists each account, closed ones included, 50 at a time, with its connection's last successful update, error, need for repair, and initial import, counts the refused bank transactions still open, and gives the last backup and the last backup failure. A read-only or full key may read it (ADR-0025 decision 1), and so may the owner, on the owner socket (ADR-0025 decision 3).
+/// Lists each account, closed ones included, 50 at a time, with its connection's last successful update, error, need for repair, and initial import, counts the refused bank transactions still open, and gives the last backup and the last backup failure. A read-only or full key may read it (ADR-0025 decision 1), and so may the owner, on the owner socket (ADR-0025 decision 3). It warns when a connection's consent ends within 14 days, judged at `now`.
 pub(crate) async fn accounts_and_sync_status(
     database: &Database,
     caller: Caller,
     request: SyncStatusRequest,
+    now: Timestamp,
 ) -> Result<SyncStatus, OpError> {
     let agent = match caller {
         Caller::Agent(agent) if matches!(agent.kind, KeyKind::ReadOnly | KeyKind::Full) => {
@@ -39,7 +41,7 @@ pub(crate) async fn accounts_and_sync_status(
     let (mut accounts, total, refused) = database
         .read(move |reader| {
             // One more than a page tells whether a next page exists.
-            let accounts = reader.account_statuses(request.cursor, PAGE + 1)?;
+            let accounts = reader.account_statuses(request.cursor, PAGE + 1, now)?;
             Ok::<_, StorageError>((accounts, reader.accounts_total()?, reader.refused_counts()?))
         })
         .await

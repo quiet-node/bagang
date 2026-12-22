@@ -113,7 +113,10 @@ async fn backup(
 
 async fn accounts_and_sync_status(State(database): State<Arc<Database>>, body: Bytes) -> Response {
     let result = match request(&body) {
-        Ok(request) => ops::accounts_and_sync_status(&database, Caller::Owner, request).await,
+        Ok(request) => {
+            ops::accounts_and_sync_status(&database, Caller::Owner, request, jiff::Timestamp::now())
+                .await
+        }
         Err(error) => Err(error),
     };
     answer(result)

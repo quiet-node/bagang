@@ -279,6 +279,29 @@ impl Database {
         receiver
     }
 
+    /// Stores when the consent of a connection ends, as Plaid reports it, or clears it when Plaid reports none (ADR-0013 decision 6). It is the engine's own bookkeeping and writes no batch. A connection removed meanwhile keeps what it held, and so does one that a restore put under the same identifier, which `provider_item` tells apart.
+    pub(crate) fn record_consent_expiry(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        ends: Option<Timestamp>,
+    ) -> Reply<Result<(), StorageError>> {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let recorded = (|| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "UPDATE provider_connections SET consent_expires_at = ?1 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
+                    params![ends.map(Timestamp::as_millisecond), connection.0, provider_item],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })();
+            let _ = reply.send(recorded);
+        }));
+        receiver
+    }
+
     /// Removes a connection at the owner's command, in one owner batch that cannot be undone: marks it removed at `now`, so polling it stops, ends its links to pending transactions, which it can never post, and closes its accounts. Its links to posted transactions stay live, so its transactions stay counted (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. Returns false, and writes no batch, when it was already removed.
     pub(crate) fn remove_connection(
         &self,
