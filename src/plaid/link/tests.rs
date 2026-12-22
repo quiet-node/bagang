@@ -83,6 +83,41 @@ async fn a_session_with_no_hosted_address_cannot_be_read() {
     assert_no_secret(&everything_printed(&error));
 }
 
+#[tokio::test]
+async fn a_hosted_address_that_is_not_a_plain_https_address_cannot_be_read() {
+    for address in [
+        "https://sentinel.example/\\u001b[2J",
+        "https://sentinel.example/\\u0007",
+        "https://sentinel.example/\\r\\nnext line",
+        "https://sentinel.example/\\u007f",
+        "https://sentinel.example/\\u009b2J",
+        "https://sentinel.example/\\u202e",
+        "https://sentinel.example/a b",
+        "http://sentinel.example/link",
+        "HTTPS://sentinel.example/link",
+        "javascript:sentinel",
+        "sentinel",
+        "https://",
+        "",
+    ] {
+        let fake = serve(vec![Reply::ok(
+            fixture("link_token_create.json")
+                .replace("https://hosted.plaid.example/link/placeholder-1", address),
+        )])
+        .await;
+        let error = fake
+            .client()
+            .create_session(SessionKind::Connect, at("2026-12-08T10:00:00Z"))
+            .await
+            .expect_err(address);
+        assert!(
+            matches!(error, crate::plaid::PlaidError::Unreadable),
+            "{address}: {error:?}"
+        );
+        assert_no_secret(&everything_printed(&error));
+    }
+}
+
 fn at(time: &str) -> jiff::Timestamp {
     time.parse().unwrap()
 }

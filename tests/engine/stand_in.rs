@@ -199,15 +199,17 @@ fn a_bank_connects_through_the_stand_in_alone_and_its_accounts_are_listed() {
     assert!(proxied.is_empty(), "{proxied:?}");
 
     // A server started again calls the stand-in with the stored keys.
-    drop(server);
+    let first_run = server.stop_and_read();
     let before = stand_in.received().len();
     let server = serve_behind(&folders, &proxy);
     let again = folders.run(&["bank", "connect"]);
     assert!(stand_in.received().len() > before, "{again:?}");
     let proxied = proxy.received();
     assert!(proxied.is_empty(), "{proxied:?}");
-    drop(server);
+    let second_run = server.stop_and_read();
     assert_no_secret(&[
+        first_run,
+        second_run,
         stdout(&keys),
         stderr(&keys),
         stdout(&connected),
@@ -240,8 +242,8 @@ fn a_redirect_from_the_stand_in_is_not_followed() {
     let followed = elsewhere.received();
     assert!(followed.is_empty(), "{followed:?}");
     assert!(!folders.data.join("plaid-keys.json").exists());
-    drop(server);
-    assert_no_secret(&[stdout(&keys), stderr(&keys), logs(&folders)]);
+    let served = server.stop_and_read();
+    assert_no_secret(&[served, stdout(&keys), stderr(&keys), logs(&folders)]);
 }
 
 #[test]

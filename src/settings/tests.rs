@@ -220,6 +220,11 @@ fn a_development_build_reads_the_local_stand_in_for_plaid() {
     }
 }
 
+/// Arrays nested deeper than the limit of the JSON reader.
+fn nested() -> String {
+    format!("{}{}", "[".repeat(1000), "]".repeat(1000))
+}
+
 #[test]
 fn a_stand_in_that_is_not_a_loopback_address_with_a_port_is_refused_and_never_printed() {
     let data = folder();
@@ -229,6 +234,7 @@ fn a_stand_in_that_is_not_a_loopback_address_with_a_port_is_refused_and_never_pr
         r#""192.168.1.10:9000""#,
         r#""0.0.0.0:9000""#,
         r#""127.0.0.1""#,
+        r#""127.0.0.1:12507""#,
         r#""http://127.0.0.1:9000""#,
         r#""sentinel-client-id:sentinel-plaid-secret@127.0.0.1:9000""#,
         r#""""#,
@@ -237,6 +243,9 @@ fn a_stand_in_that_is_not_a_loopback_address_with_a_port_is_refused_and_never_pr
         "true",
         r#"["sentinel-plaid-secret"]"#,
         r#"{"sentinel-plaid-secret": 1}"#,
+        "1e999",
+        r#""\ud800""#,
+        &nested(),
     ] {
         let path = write_settings(
             data.path(),
@@ -267,6 +276,9 @@ fn a_release_build_refuses_the_stand_in_whatever_its_value() {
         r#""""#,
         "null",
         "9000",
+        "1e999",
+        r#""\ud800""#,
+        &nested(),
     ] {
         let path = write_settings(data.path(), &format!(r#"{{"plaid_stand_in": {value}}}"#));
         let error = load(Some(data.path()), None, RELEASE).unwrap_err();

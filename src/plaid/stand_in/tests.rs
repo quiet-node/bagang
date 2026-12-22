@@ -43,6 +43,10 @@ fn every_other_address_is_refused() {
         "::1",
         "[::1]",
         "[::1]:0",
+        // The port of a release build, which may be running on this computer.
+        "127.0.0.1:12507",
+        "127.0.0.2:12507",
+        "[::1]:12507",
         // More than an address and a port.
         "http://127.0.0.1:9000",
         "https://127.0.0.1:9000",
