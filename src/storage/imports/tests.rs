@@ -7430,6 +7430,14 @@ fn hinted(
         )
         .unwrap()
     };
+    let counted = |transaction: i64| -> bool {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
+            [transaction],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
     let none = || format!("the hint of {error:?}, the refusal of {refused:?}, names no step");
     let kept_by = |transaction: i64| {
         model
@@ -7506,13 +7514,16 @@ fn hinted(
                 .ok_or_else(|| format!("{batch:?} is no exclusion or mark the model holds"))?;
             match cause {
                 CountedTwice::Copies => Err(none()),
-                // The mark stays; a transaction named that is also a copy of the purchase the mark kept is marked as a duplicate of the kept transaction too.
+                // The mark stays; a transaction named that is also a copy of the purchase the mark kept, by its facts or, while the kept transaction is counted and so can keep a mark, as a new report of the marked row, is marked as a duplicate of the kept transaction too.
                 CountedTwice::Reported => Ok((
                     named
                         .iter()
                         .copied()
                         .find(|copy| {
-                            *copy != marked && *copy != kept && facts(*copy) == facts(kept)
+                            *copy != marked
+                                && *copy != kept
+                                && (facts(*copy) == facts(kept)
+                                    || counted(kept) && facts(*copy) == facts(marked))
                         })
                         .map(|copy| OwnerStep::Mark(copy, kept))
                         .into_iter()
@@ -7616,44 +7627,90 @@ fn apply_hinted(
     copy: &Path,
     model: &mut Model,
     step: OwnerStep,
+    excluding: bool,
     depth: usize,
 ) -> Result<(), TestCaseError> {
     match apply(database, model, step) {
         Ok(()) => Ok(()),
-        Err(error) => follow(database, copy, model, step, &error, depth),
+        Err(error) => follow(database, copy, model, step, &error, excluding, depth),
     }
 }
 
-/// Checks that the refusal of the exclusion of `import`, which names `transaction`, is due in the state at `path`.
+/// Checks that the refusal of the exclusion of `import`, which names `transaction`, is due in the state at `path`: `transaction` keeps a live link once the import is excluded, and the transaction its marks lead to is counted before and not after. The exclusion is rolled back, so nothing changes.
 fn refusal_is_due(
-    _path: &Path,
-    _import: ImportId,
-    _transaction: TransactionId,
+    path: &Path,
+    import: ImportId,
+    transaction: TransactionId,
 ) -> Result<(), TestCaseError> {
+    let mut conn = rusqlite::Connection::open(path).unwrap();
+    let trial = conn.transaction().unwrap();
+    let read = |sql: &str| -> bool {
+        trial
+            .query_row(sql, [transaction.0], |row| row.get(0))
+            .unwrap()
+    };
+    let counted = "WITH RECURSIVE chain (id) AS (
+                       SELECT duplicate_of_id FROM transactions WHERE id = ?1
+                       UNION
+                       SELECT duplicate_of_id FROM transactions JOIN chain USING (id)
+                   )
+                   SELECT EXISTS (
+                       SELECT 1 FROM counted_transactions
+                       WHERE id IN (SELECT id FROM chain WHERE id IS NOT NULL)
+                   )";
+    let before = read(counted);
+    trial
+        .execute(
+            "UPDATE file_imports SET excluded = 1 WHERE id = ?1",
+            [import.0],
+        )
+        .unwrap();
+    let live =
+        read("SELECT EXISTS (SELECT 1 FROM live_transaction_links WHERE transaction_id = ?1)");
+    prop_assert!(
+        before && live && !read(counted),
+        "the exclusion of {:?} is refused, and would not leave {:?} counted nowhere",
+        import,
+        transaction
+    );
     Ok(())
 }
 
-/// Follows the hint of `error`, the refusal of `refused`, as [`hinted`] reads it at `copy`: each step it names, each of their refusals followed in turn, then the refused step again when the hint says so. An exclusion refused with `ExclusionLeavesUncounted` again once those steps changed no mark and no exclusion stands, as its hint says: the import stays live (ADR-0006 decision 15). Fails past 8 steps deep, a hint that never ends.
+/// Follows the hint of `error`, the refusal of `refused`, as [`hinted`] reads it at `copy`: each step it names, each of their refusals followed in turn, then the refused step again when the hint says so. On the way to an exclusion, `excluding`, an undo refused because the transactions named already count the marked row marks nothing more, and an exclusion refused again for the same transaction while its mark stays stands when [`refusal_is_due`], as the hint of the exclusion says: the import stays live (ADR-0006 decision 15). Fails past 8 steps deep, a hint that never ends.
 fn follow(
     database: &Database,
     copy: &Path,
     model: &mut Model,
     refused: OwnerStep,
     error: &StorageError,
+    excluding: bool,
     depth: usize,
 ) -> Result<(), TestCaseError> {
+    use crate::storage::CountedTwice;
     prop_assert!(
         depth < 8,
         "the hints go past 8 steps: {:?} refused with {:?}",
         refused,
         error
     );
+    let excluding = excluding || matches!(refused, OwnerStep::Exclude(_));
+    if excluding
+        && matches!(
+            error,
+            StorageError::UndoWouldCountTwice {
+                cause: CountedTwice::Reported,
+                ..
+            }
+        )
+    {
+        return Ok(());
+    }
     let conn = rusqlite::Connection::open(copy).unwrap();
     let (steps, again) = hinted(&conn, model, refused, error).map_err(TestCaseError::fail)?;
     drop(conn);
-    let before = (model.marks.clone(), model.exclusions.clone());
+    let before = model.marks.clone();
     for step in steps {
-        apply_hinted(database, copy, model, step, depth + 1)?;
+        apply_hinted(database, copy, model, step, excluding, depth + 1)?;
     }
     if !again {
         return Ok(());
@@ -7664,10 +7721,15 @@ fn follow(
             import,
             transaction,
             ..
-        }) if (&model.marks, &model.exclusions) == (&before.0, &before.1) => {
+        }) if matches!(error, StorageError::ExclusionLeavesUncounted { transaction: first, .. } if *first == transaction)
+            && model
+                .marks
+                .iter()
+                .any(|mark| mark.1 == transaction.0 && before.contains(mark)) =>
+        {
             refusal_is_due(copy, import, transaction)
         }
-        Err(error) => follow(database, copy, model, refused, &error, depth + 1),
+        Err(error) => follow(database, copy, model, refused, &error, excluding, depth + 1),
     }
 }
 
@@ -7689,7 +7751,7 @@ fn follow_hint(
         panic!("a copy is never newer");
     };
     let mut model = model.clone();
-    follow(&database, &copy, &mut model, refused, error, 0)?;
+    follow(&database, &copy, &mut model, refused, error, false, 0)?;
     drop(database);
     check_counts(
         &copy,
@@ -9010,6 +9072,19 @@ fn every_order_leaves_a_file_live_while_its_marked_row_was_reported_again_by_ano
 }
 
 /// #316, ADR-0006 decision 15: a third file reports both the kept row and the marked row again and is then the only live source of the kept one. Excluding it stays refused.
+#[test]
+fn every_order_leaves_a_file_live_while_both_reports_of_a_row_are_marked_onto_its_row() {
+    every_order(vec![
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Mark(1, 0),
+        Step::Reimport(1),
+        Step::Mark(0, 0),
+        Step::Exclude(0),
+    ])
+    .unwrap();
+}
+
 #[test]
 fn every_order_leaves_the_file_live_that_alone_reported_a_marked_row_and_its_kept_row_again() {
     every_order(vec![
