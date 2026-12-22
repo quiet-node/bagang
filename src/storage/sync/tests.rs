@@ -779,6 +779,30 @@ fn inside_one_update_the_bank_s_latest_word_on_a_refused_identifier_decides() {
     );
 }
 
+/// The modified list comes after the whole added list: a refusal before the first readable modified transaction is still later than a readable added copy of the same identifier, so it is kept.
+#[test]
+fn a_refusal_at_the_start_of_the_modified_list_is_later_than_an_added_copy() {
+    let setup = setup();
+    let mut changes = update(
+        vec![posted("t-1", 100, "2026-12-01", "A")],
+        vec![],
+        &[],
+        "c1",
+    );
+    changes.refused = vec![refusal(
+        Some("t-1"),
+        Refused::MoreThanTwoDecimals,
+        List::Modified,
+        0,
+    )];
+    let applied = setup.apply(changes, 0);
+    assert_eq!((applied.added, applied.refused), (1, 1));
+    assert_eq!(
+        refusal_states(&setup),
+        [state_of(Some("t-1"), "more_than_two_decimals", None)]
+    );
+}
+
 /// A copy for an unknown account and a refused copy of one identifier: whichever the bank sent last is the one refusal kept.
 #[test]
 fn the_last_of_an_unknown_account_copy_and_a_refused_copy_is_the_one_kept() {
