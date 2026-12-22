@@ -153,7 +153,11 @@ async fn a_by_hand_run_finishes_a_connect_and_a_repair_through_the_servers_watch
 async fn a_repair_that_never_finishes_still_ends_with_the_connection_removed() {
     let expired = (Timestamp::now() - jiff::SignedDuration::from_secs(1)).to_string();
     let mut replies = connected_and_forced();
-    replies.extend([created(&expired), Reply::ok(fixture("item_remove.json"))]);
+    replies.extend([
+        created(&expired),
+        Reply::ok(fixture("link_token_get_waiting.json")),
+        Reply::ok(fixture("item_remove.json")),
+    ]);
     let fake = serve(replies).await;
     let mut live = live(&fake);
     let connection = live.connect_by_hand().await.unwrap();
@@ -161,10 +165,12 @@ async fn a_repair_that_never_finishes_still_ends_with_the_connection_removed() {
     assert_eq!(fail.code(), "SESSION_EXPIRED");
     assert!(live.end(None, &keys()).await);
     let requests = fake.requests();
-    assert_eq!(requests.len(), 9);
-    assert_eq!(requests[8].path, "/item/remove");
+    // The watch reads Plaid's result once before it ends the expired repair.
+    assert_eq!(requests.len(), 10);
+    assert_eq!(requests[8].path, "/link/token/get");
+    assert_eq!(requests[9].path, "/item/remove");
     assert_eq!(
-        requests[8].body["access_token"],
+        requests[9].body["access_token"],
         "access-token-placeholder-1"
     );
 }
@@ -172,12 +178,17 @@ async fn a_repair_that_never_finishes_still_ends_with_the_connection_removed() {
 #[tokio::test]
 async fn waiting_on_a_sign_in_whose_address_expired_fails_and_removes_nothing() {
     let expired = (Timestamp::now() - jiff::SignedDuration::from_secs(1)).to_string();
-    let fake = serve(vec![created(&expired)]).await;
+    let fake = serve(vec![
+        created(&expired),
+        Reply::ok(fixture("link_token_get_waiting.json")),
+    ])
+    .await;
     let mut live = live(&fake);
     let fail = live.connect_by_hand().await.unwrap_err();
     assert_eq!(fail.code(), "SESSION_EXPIRED");
     assert!(live.end(None, &keys()).await);
-    assert_eq!(fake.requests().len(), 1);
+    // The session's creation, and the one read of Plaid's result before the watch ends it.
+    assert_eq!(fake.requests().len(), 2);
 }
 
 #[tokio::test]

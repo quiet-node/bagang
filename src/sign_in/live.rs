@@ -4,7 +4,7 @@
 //!
 //! Each run reads the keys only through the key file of the data folder that `BAGANG_DATA_DIR` names, and refuses keys of any environment but the Sandbox. Its database lives in a temporary folder, so it writes nothing to the data folder. It prints one line per leg, `LEG <name> ok` or `LEG <name> fail <CODE>`, and nothing else of meaning, so no line prints a token, a key, an identifier, an amount, or bank text. The engine refuses an amount with more than two decimal places (ADR-0023 decision 24), so a first sync that refuses only amounts with a digit other than `0` past their cents passes and also prints how many, as `LEG refused_sub_cent ok N_<count>`. One that skips a transaction for any other cause fails, and prints how many it skipped and each cause with its count, found again in Plaid's answers and named by fixed words only. Plaid's answers are kept in memory for that, and written, scrubbed, into the folder `BAGANG_SANDBOX_RECORD_DIR` names, which must hold nothing: by the round trip only when it names one, and by the by-hand run always, which refuses to start without one or away from a terminal. Whatever failed, the Sandbox connection a run made is removed at its end.
 
-use super::{SignIns, Watch, store};
+use super::{Claim, SignIns, Watch, store};
 use crate::key_file::PlaidKeys;
 use crate::ops::{
     Agent, Caller, ConnectBankRequest, RepairConnectionRequest, SyncStatusRequest,
@@ -258,9 +258,21 @@ impl Live {
             access_token: connection.access_token,
             provider_item: connection.item_id,
         };
-        let now = Timestamp::now();
+        // The server's own task holds the claim on this sign-in, so this step takes one of its own.
+        let mut claim = Claim::take(&std::sync::Arc::default(), session.link_token.clone())
+            .ok_or_else(|| Fail::new("NO_CLAIM"))?;
+        let (environment, now) = (self.client.environment(), Timestamp::now());
         if matches!(
-            store(&self.database, &self.client, &session, held, now).await,
+            store(
+                &self.database,
+                &self.client,
+                &session,
+                &mut claim,
+                held,
+                environment,
+                now
+            )
+            .await,
             Watch::Answering
         ) {
             // The server settles again at its next step; settling once more here names why it failed.

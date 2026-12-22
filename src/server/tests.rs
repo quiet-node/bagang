@@ -540,3 +540,380 @@ async fn a_key_file_that_cannot_be_read_stops_the_start_naming_the_file_and_none
     assert!(message.contains(crate::data_folder::KEY_FILE), "{message}");
     assert!(!message.contains("sentinel"), "{message}");
 }
+
+#[tokio::test]
+async fn a_restore_on_a_running_server_removes_the_connections_it_brings_in_without_a_restart() {
+    use crate::plaid::Bank;
+    use crate::plaid::tests::{Reply, fixture, serve};
+    use crate::sign_in::SignIns;
+    use crate::storage::{self, Opened};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let database = Arc::new(database);
+    let sql = |text: &str| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(text)
+            .unwrap();
+    };
+    sql(
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('sentinel-token', 'sandbox')",
+    );
+    let saved = database
+        .backup(&data.path().join("saved"), jiff::Timestamp::now())
+        .await
+        .unwrap();
+    sql("DELETE FROM connections_to_remove");
+    let fake = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
+    let bank = Arc::new(Bank::new(Some(fake.client())));
+    let sign_ins = Arc::new(SignIns::new(
+        Arc::clone(&database),
+        Arc::clone(&bank),
+        Duration::from_millis(10),
+    ));
+    sign_ins.resume().await;
+    let facts = super::owner::Facts {
+        data_dir: data.path().to_path_buf(),
+        backups: data.path().join("backups"),
+        upgrade: None,
+        bank,
+        plaid_stand_in: None,
+        sign_ins: Arc::clone(&sign_ins),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::owner::router(Arc::clone(&database), facts);
+    let serving = tokio::spawn(async move { axum::serve(listener, router).await });
+    let answered = reqwest::Client::new()
+        .post(format!("http://{address}/owner/restore"))
+        .header(super::VERSION_HEADER, crate::ops::VERSION)
+        .json(&serde_json::json!({ "file": saved }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    for _ in 0..1000 {
+        if fake.received() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sign_ins.stop().await;
+    serving.abort();
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/item/remove");
+    assert_eq!(requests[0].body["access_token"], "sentinel-token");
+}
+
+/// Sends `body` to `path` of the owner routes at `address`, and returns the open connection before any answer. Dropping it is a client that leaves.
+async fn sent(address: std::net::SocketAddr, path: &str, body: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nhost: {address}\r\n{}: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        super::VERSION_HEADER,
+        crate::ops::VERSION,
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+/// Serves the owner routes of `database`, whose data folder is `data`, and returns their address and the task that serves them.
+async fn owner_server(
+    database: &std::sync::Arc<crate::storage::Database>,
+    data: &std::path::Path,
+    bank: &std::sync::Arc<crate::plaid::Bank>,
+    sign_ins: &std::sync::Arc<crate::sign_in::SignIns>,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let facts = super::owner::Facts {
+        data_dir: data.to_path_buf(),
+        backups: data.join("backups"),
+        upgrade: None,
+        bank: std::sync::Arc::clone(bank),
+        plaid_stand_in: None,
+        sign_ins: std::sync::Arc::clone(sign_ins),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::owner::router(std::sync::Arc::clone(database), facts);
+    let serving = tokio::spawn(async move { axum::serve(listener, router).await });
+    (address, serving)
+}
+
+/// Restores, on a running server, a backup that holds one connection to remove. The client leaves while the restore runs when `disconnect`, and the data folder cannot be synced after the rename when `sync_fails`. Returns the status when the client waited, the connections to remove the database then holds, and how many removals Plaid was asked for.
+async fn restored_on_a_running_server(
+    disconnect: bool,
+    sync_fails: bool,
+) -> (Option<StatusCode>, i64, usize) {
+    use crate::plaid::Bank;
+    use crate::plaid::tests::{Reply, fixture, serve};
+    use crate::sign_in::SignIns;
+    use crate::storage::{self, Opened};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let data = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = data.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let database = Arc::new(database);
+    let sql = |text: &str| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(text)
+            .unwrap();
+    };
+    sql(
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('sentinel-token', 'sandbox')",
+    );
+    let saved = database
+        .backup(&elsewhere.path().join("saved"), jiff::Timestamp::now())
+        .await
+        .unwrap();
+    sql("DELETE FROM connections_to_remove");
+    let fake = serve(vec![
+        Reply::status(500, "{}"),
+        Reply::ok(fixture("item_remove.json")),
+    ])
+    .await;
+    let bank = Arc::new(Bank::new(Some(fake.client())));
+    let sign_ins = Arc::new(SignIns::new(
+        Arc::clone(&database),
+        Arc::clone(&bank),
+        Duration::from_secs(60),
+    ));
+    let facts = super::owner::Facts {
+        data_dir: data.path().to_path_buf(),
+        backups: elsewhere.path().join("backups"),
+        upgrade: None,
+        bank,
+        plaid_stand_in: None,
+        sign_ins: Arc::clone(&sign_ins),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::owner::router(Arc::clone(&database), facts);
+    let serving = tokio::spawn(async move { axum::serve(listener, router).await });
+    let mode = |mode| {
+        std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    if sync_fails {
+        // The folder can be entered and written, and not opened, so only its sync fails.
+        mode(0o300);
+    }
+    let body = serde_json::json!({ "file": saved }).to_string();
+    let status = if disconnect {
+        // A read still running keeps the restore from closing the readers, so the client leaves while it runs.
+        let slow = database.read(|_| std::thread::sleep(Duration::from_millis(1500)));
+        let stream = sent(address, "/owner/restore", &body).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        drop(stream);
+        slow.await.unwrap();
+        None
+    } else {
+        let answered = reqwest::Client::new()
+            .post(format!("http://{address}/owner/restore"))
+            .header(super::VERSION_HEADER, crate::ops::VERSION)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        Some(answered.status())
+    };
+    for _ in 0..1000 {
+        if fake.received() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    mode(0o700);
+    let kept = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM connections_to_remove", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let received = fake.received();
+    sign_ins.stop().await;
+    serving.abort();
+    (status, kept, received)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_whose_client_left_still_removes_the_connections_it_brings_in() {
+    assert_eq!(
+        restored_on_a_running_server(true, false).await,
+        (None, 1, 1)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_fails_after_the_rename_still_removes_the_connections_it_brings_in() {
+    let (status, kept, asked) = restored_on_a_running_server(false, true).await;
+    assert_eq!(status, Some(StatusCode::INTERNAL_SERVER_ERROR));
+    assert_eq!((kept, asked), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connect_whose_client_left_keeps_other_keys_out_until_its_sign_in_is_stored() {
+    use crate::ops::{Caller, OpError, SetPlaidKeysRequest, set_plaid_keys};
+    use crate::plaid::tests::{Reply, fixture, serve};
+    use crate::plaid::{Bank, Environment};
+    use crate::secret::Secret;
+    use crate::sign_in::SignIns;
+    use crate::storage::{self, Opened};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let database = Arc::new(database);
+    let created = |token: &str| {
+        Reply::ok(
+            fixture("link_token_create.json")
+                .replace("link-token-placeholder-1", token)
+                .replace("2026-12-08T10:30:00Z", "2099-01-01T00:00:00Z"),
+        )
+    };
+    let old = serve(vec![
+        created("link-sandbox-sentinel"),
+        Reply::ok(fixture("link_token_get_waiting.json")),
+    ])
+    .await;
+    let new = serve(vec![created("link-production-sentinel")]).await;
+    let bank = Arc::new(Bank::new(Some(old.client())));
+    let sign_ins = Arc::new(SignIns::new(
+        Arc::clone(&database),
+        Arc::clone(&bank),
+        Duration::from_secs(60),
+    ));
+    let (address, serving) = owner_server(&database, data.path(), &bank, &sign_ins).await;
+    // Another writer keeps the new sign-in waiting to be stored while the client leaves.
+    let busy = rusqlite::Connection::open(&path).unwrap();
+    busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let stream = sent(address, "/owner/connect_bank", "{}").await;
+    for _ in 0..1000 {
+        if old.received() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let storing = set_plaid_keys(
+        &database,
+        Caller::Owner,
+        SetPlaidKeysRequest {
+            environment: Environment::Production,
+            client_id: Secret::new("sentinel-client-id".to_owned()),
+            secret: Secret::new("sentinel-secret".to_owned()),
+        },
+        &bank,
+        data.path(),
+        |keys| Ok(new.client_for(keys)),
+        jiff::Timestamp::now(),
+    );
+    let freeing = async {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        busy.execute_batch("COMMIT").unwrap();
+    };
+    let (stored, ()) = tokio::join!(storing, freeing);
+    let refused = stored.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            OpError::PlaidEnvironmentMismatch {
+                held: Environment::Sandbox
+            }
+        ),
+        "{refused}"
+    );
+    // The stored sign-in is watched, although nobody waits for its address.
+    for _ in 0..1000 {
+        if old.received() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sign_ins.stop().await;
+    serving.abort();
+    assert_eq!(old.received(), 2);
+    assert_eq!(new.received(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_whose_client_left_is_watched() {
+    use crate::plaid::Bank;
+    use crate::plaid::tests::{Reply, fixture, serve};
+    use crate::sign_in::SignIns;
+    use crate::storage::{self, Opened, testing};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let database = Arc::new(database);
+    let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
+    let fake = serve(vec![
+        Reply::ok(
+            fixture("link_token_create.json")
+                .replace("link-token-placeholder-1", "link-sandbox-sentinel")
+                .replace("2026-12-08T10:30:00Z", "2099-01-01T00:00:00Z"),
+        ),
+        Reply::ok(fixture("link_token_get_repaired.json")),
+    ])
+    .await;
+    let bank = Arc::new(Bank::new(Some(fake.client())));
+    let sign_ins = Arc::new(SignIns::new(
+        Arc::clone(&database),
+        Arc::clone(&bank),
+        Duration::from_secs(60),
+    ));
+    let (address, serving) = owner_server(&database, data.path(), &bank, &sign_ins).await;
+    // Another writer keeps the new sign-in waiting to be stored while the client leaves.
+    let busy = rusqlite::Connection::open(&path).unwrap();
+    busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let body = serde_json::json!({ "connection": connection }).to_string();
+    let stream = sent(address, "/owner/repair_connection", &body).await;
+    for _ in 0..1000 {
+        if fake.received() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    busy.execute_batch("COMMIT").unwrap();
+    for _ in 0..1000 {
+        if testing::sign_ins(&path) == [("finished".to_owned(), false)] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sign_ins.stop().await;
+    serving.abort();
+    assert_eq!(testing::sign_ins(&path), [("finished".to_owned(), false)]);
+}
