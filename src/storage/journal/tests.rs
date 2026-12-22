@@ -432,3 +432,60 @@ proptest! {
         prop_assert_eq!(empty, 0);
     }
 }
+
+/// Adds, by direct inserts, one account of a connection with two posted transactions of one amount and posted date. With `same_source` the connection reports both, two purchases; otherwise a file reports the second, so each source reports one purchase and both copies are counted.
+fn two_counted_copies(path: &std::path::Path, same_source: bool) {
+    let connection = crate::storage::testing::add_connection(path, "item-1", "token");
+    let account = crate::storage::testing::add_account(path, connection, "account-1");
+    crate::storage::testing::add_transaction(path, account, "2026-12-01", "Coffee", "posted");
+    if same_source {
+        crate::storage::testing::add_transaction(path, account, "2026-12-01", "Coffee", "posted");
+        return;
+    }
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO file_imports (account_id, file_name, format, imported_at) VALUES (?1, 'a.csv', 'csv', 1)",
+        [account.0],
+    )
+    .unwrap();
+    let import = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO transactions (account_id, amount, posted_date, description, state)
+         VALUES (?1, 1234, '2026-12-01', 'Coffee', 'posted')",
+        [account.0],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO transaction_links (transaction_id, file_import_id) VALUES (last_insert_rowid(), ?1)",
+        [import],
+    )
+    .unwrap();
+}
+
+#[test]
+#[should_panic(expected = "more often than a live source reports them")]
+fn in_test_builds_a_write_that_leaves_a_purchase_counted_more_often_than_a_source_reports_it_panics()
+ {
+    let (dir, mut conn) = writer();
+    two_counted_copies(&dir.path().join("test.db"), false);
+    let _ = write_batch(
+        &mut conn,
+        &batch(Actor::Owner, Operation::CreateKey, NOW),
+        Mode::Save,
+        |journal| journal.create_key("agent", KeyKind::Sorter, &[0xab; 32]),
+    );
+}
+
+#[test]
+fn a_write_that_leaves_two_purchases_one_source_reports_counted_twice_commits() {
+    let (dir, mut conn) = writer();
+    two_counted_copies(&dir.path().join("test.db"), true);
+    let (batch_id, _) = write_batch(
+        &mut conn,
+        &batch(Actor::Owner, Operation::CreateKey, NOW),
+        Mode::Save,
+        |journal| journal.create_key("agent", KeyKind::Sorter, &[0xab; 32]),
+    )
+    .unwrap();
+    assert!(batch_id.is_some());
+}

@@ -6440,6 +6440,120 @@ fn excluding_one_of_two_sources_of_the_transaction_a_live_row_is_marked_onto_is_
     assert_eq!(setup.counted(), (1, 400));
 }
 
+// The owner's exclusion of an import that would leave a purchase counted more often than a live source reports it (ADR-0006 decision 17, issue #272).
+
+impl Setup {
+    /// The provider's `p-1` at 400 (T1), the first file's two purchases at 450 (T2 and T3), the owner's mark of T2 as a duplicate of T1, then a second file's copy at 450, which joins T3. Returns the first file.
+    fn two_files_and_a_mark(&self, bank: &Bank) -> ImportId {
+        let (first, _) = a_file_s_row_marked_onto_the_provider_s_copy(self, bank);
+        let second = self
+            .import(
+                bank.account,
+                Format::Csv,
+                vec![row(None, 450, "2026-12-01", "BUS")],
+            )
+            .unwrap();
+        assert_eq!((second.added, second.linked), (0, 1));
+        assert_eq!(
+            count(
+                &self.path,
+                "SELECT transaction_id FROM transaction_links WHERE file_import_id = 2"
+            ),
+            3,
+            "the second file's copy joins T3"
+        );
+        first
+    }
+
+    /// [`Setup::two_files_and_a_mark`], then the provider's correction of `p-1` to 450, whose link stays on T1 (decision 6). Returns the first file.
+    fn two_files_a_mark_and_a_correction(&self, bank: &Bank) -> ImportId {
+        let first = self.two_files_and_a_mark(bank);
+        correct_p1(self, bank, &[]);
+        assert_eq!(
+            self.counted(),
+            (2, 900),
+            "the first file reports two purchases"
+        );
+        first
+    }
+
+    /// The owner's exclusion of `import`, which must be refused with `exclusion_would_count_twice` naming `transactions`, and must change nothing: no transaction, mark, link, journal entry, or batch, and the import stays live.
+    fn exclusion_refused_as_counting_twice(&self, import: ImportId, transactions: &[i64]) {
+        let before = self.snapshot();
+        let counted = self.counted();
+        let refused = self.exclude(import);
+        let named: Vec<TransactionId> = transactions.iter().copied().map(TransactionId).collect();
+        assert!(
+            matches!(
+                &refused,
+                Err(StorageError::ExclusionWouldCountTwice { import: excluded, transactions })
+                    if *excluded == import && *transactions == named
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(self.snapshot(), before, "a refusal changes nothing");
+        assert_eq!(self.counted(), counted);
+        assert!(
+            file_imports(path(self))
+                .iter()
+                .any(|stored| stored.id == import && !stored.excluded),
+            "the import stays live"
+        );
+    }
+}
+
+#[test]
+fn excluding_a_file_whose_marked_row_held_a_second_copy_of_the_provider_s_corrected_purchase_is_refused_and_changes_nothing()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let first = setup.two_files_a_mark_and_a_correction(&bank);
+    setup.exclusion_refused_as_counting_twice(first, &[1, 3]);
+    assert_eq!(setup.counted(), (2, 900));
+}
+
+#[test]
+fn excluding_the_file_once_the_owner_marks_the_second_file_s_copy_as_a_duplicate_of_the_provider_s_is_accepted_and_undone()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let first = setup.two_files_a_mark_and_a_correction(&bank);
+    mark(&setup, 3, 1);
+    let (Some(exclusion), true) = setup.exclude(first).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    assert_eq!(
+        setup.counted(),
+        (1, 450),
+        "the provider and the second file each report one copy"
+    );
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(
+        setup.counted(),
+        (1, 450),
+        "the marks still hold, so the file's copies count through T1"
+    );
+}
+
+#[test]
+fn excluding_a_file_that_counts_no_purchase_past_a_live_source_is_accepted_and_its_undo_restores_the_count()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let first = setup.two_files_and_a_mark(&bank);
+    assert_eq!(setup.counted(), (2, 850));
+    let (Some(exclusion), true) = setup.exclude(first).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    assert_eq!(
+        setup.counted(),
+        (2, 850),
+        "the provider reports T1 and the second file T3"
+    );
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(setup.counted(), (2, 850));
+}
+
 #[test]
 fn undoing_an_exclusion_whose_row_the_owner_marked_as_a_duplicate_of_the_provider_s_copy_moves_no_link()
  {
@@ -6537,32 +6651,131 @@ enum Step {
     Mark(usize, usize),
     /// The owner's undo of one mark not undone yet.
     UndoMark(usize),
+    /// The owner's separation of the transaction one mark not undone yet marked from the transaction it kept.
+    Separate(usize),
 }
 
+/// Writes [`OPERATIONS`] from one list of journal operations, with a match over the same list that has no wildcard arm: an operation the list leaves out does not compile, and one it names twice is an unreachable pattern, which the lints refuse (#212).
+macro_rules! every_operation {
+    ($($variant:ident),+ $(,)?) => {
+        /// Every journal operation, once each, as [`steps_of`] maps each one.
+        const OPERATIONS: [Operation; [$(Operation::$variant),+].len()] = [$(Operation::$variant),+];
+        const _: fn(Operation) = |operation| match operation {
+            $(Operation::$variant => {})+
+        };
+    };
+}
+
+every_operation!(
+    CreateKey,
+    RemoveKey,
+    EditCategories,
+    Restore,
+    CreateAccount,
+    CloseAccount,
+    ProviderSync,
+    Classify,
+    ImportFile,
+    ConnectBank,
+    ExcludeImport,
+    RepairConnection,
+    RemoveConnection,
+    Undo,
+    ApproveCategoryRequest,
+    DeclineCategoryRequest,
+    Correct,
+    MarkDuplicate,
+    SeparatePurchases,
+    AddAccounts,
+);
+
+/// The steps that stand for the batches of `operation`, each with its weight. The match has no wildcard arm, so a new operation with no steps here does not compile (#212). Syncs, imports, removals and classifications weigh more, so that runs often reach a link that moves from a copy with a category to one without.
+fn steps_of(operation: Operation) -> Vec<(u32, BoxedStrategy<Step>)> {
+    match operation {
+        // The sub-cases of one provider update, the ProviderSync operation, listed by hand: new transactions, a removal, a transaction sent again, a replacement under a new identifier, and a correction.
+        Operation::ProviderSync => vec![
+            (
+                2,
+                prop::collection::vec((0_i64..2, 1_u8..3, any::<bool>()), 0..4)
+                    .prop_map(Step::Sync)
+                    .boxed(),
+            ),
+            (2, any::<usize>().prop_map(Step::Remove).boxed()),
+            (1, any::<usize>().prop_map(Step::Resend).boxed()),
+            (
+                2,
+                (any::<usize>(), any::<usize>())
+                    .prop_map(|(removed, pending)| Step::Replace(removed, pending))
+                    .boxed(),
+            ),
+            (
+                2,
+                (
+                    any::<usize>(),
+                    (0_i64..2, 1_u8..3),
+                    prop::option::of(any::<usize>()),
+                )
+                    .prop_map(|(modified, key, removed)| Step::Modify(modified, key, removed))
+                    .boxed(),
+            ),
+        ],
+        // The sub-cases of the ImportFile operation: a new file, and a file imported again.
+        Operation::ImportFile => vec![
+            (
+                2,
+                prop::collection::vec((0_i64..2, 1_u8..3), 0..4)
+                    .prop_map(Step::Import)
+                    .boxed(),
+            ),
+            (1, any::<usize>().prop_map(Step::Reimport).boxed()),
+        ],
+        Operation::ExcludeImport => vec![(2, any::<usize>().prop_map(Step::Exclude).boxed())],
+        // The sub-cases of the Classify operation: an agent's classify, and a rule.
+        Operation::Classify => vec![
+            (
+                2,
+                (any::<usize>(), any::<bool>())
+                    .prop_map(|(chosen, pending)| Step::Classify(chosen, pending))
+                    .boxed(),
+            ),
+            (1, Just(Step::Rule).boxed()),
+        ],
+        Operation::Correct => vec![(1, any::<usize>().prop_map(Step::Correct).boxed())],
+        // The sub-cases of the Undo operation: the agent's undo and its redo, and the owner's undo of an exclusion and of a mark.
+        Operation::Undo => vec![
+            (1, Just(Step::Undo).boxed()),
+            (1, Just(Step::Redo).boxed()),
+            (2, any::<usize>().prop_map(Step::Include).boxed()),
+            (2, any::<usize>().prop_map(Step::UndoMark).boxed()),
+        ],
+        Operation::MarkDuplicate => vec![(
+            2,
+            (any::<usize>(), any::<usize>())
+                .prop_map(|(marked, kept)| Step::Mark(marked, kept))
+                .boxed(),
+        )],
+        Operation::SeparatePurchases => vec![(1, any::<usize>().prop_map(Step::Separate).boxed())],
+        // The removal of the connection, then the new connection to the same bank that Reconnect makes, which stands for ConnectBank too.
+        Operation::RemoveConnection => vec![(1, Just(Step::Reconnect).boxed())],
+        // The first connection is made before the steps; a new one is Reconnect's, under RemoveConnection.
+        Operation::ConnectBank => vec![],
+        // These change no count: keys, categories and their requests, an account made or closed with its transactions still counted, a repaired connection, and an account added to a connection, whose transactions the next provider update takes in, as Sync and Resend do. A restore replaces the whole database, which the backup and restore tests cover.
+        Operation::CreateKey
+        | Operation::RemoveKey
+        | Operation::EditCategories
+        | Operation::Restore
+        | Operation::CreateAccount
+        | Operation::CloseAccount
+        | Operation::RepairConnection
+        | Operation::AddAccounts
+        | Operation::ApproveCategoryRequest
+        | Operation::DeclineCategoryRequest => vec![],
+    }
+}
+
+/// One step, chosen from the steps of every journal operation by their weights.
 fn step() -> impl Strategy<Value = Step> {
-    // Syncs, imports, removals and classifications weigh more, so that runs often reach a link that moves from a copy with a category to one without.
-    prop_oneof![
-        1 => any::<usize>().prop_map(Step::Correct),
-        2 => prop::collection::vec((0_i64..2, 1_u8..3, any::<bool>()), 0..4).prop_map(Step::Sync),
-        2 => any::<usize>().prop_map(Step::Remove),
-        1 => any::<usize>().prop_map(Step::Resend),
-        2 => (any::<usize>(), any::<usize>())
-            .prop_map(|(removed, pending)| Step::Replace(removed, pending)),
-        2 => prop::collection::vec((0_i64..2, 1_u8..3), 0..4).prop_map(Step::Import),
-        1 => any::<usize>().prop_map(Step::Reimport),
-        2 => any::<usize>().prop_map(Step::Exclude),
-        2 => (any::<usize>(), any::<bool>())
-            .prop_map(|(chosen, pending)| Step::Classify(chosen, pending)),
-        1 => Just(Step::Undo),
-        1 => Just(Step::Redo),
-        1 => Just(Step::Rule),
-        2 => any::<usize>().prop_map(Step::Include),
-        2 => (any::<usize>(), (0_i64..2, 1_u8..3), prop::option::of(any::<usize>()))
-            .prop_map(|(modified, key, removed)| Step::Modify(modified, key, removed)),
-        1 => Just(Step::Reconnect),
-        2 => (any::<usize>(), any::<usize>()).prop_map(|(marked, kept)| Step::Mark(marked, kept)),
-        2 => any::<usize>().prop_map(Step::UndoMark),
-    ]
+    proptest::strategy::Union::new_weighted(OPERATIONS.into_iter().flat_map(steps_of).collect())
 }
 
 /// An agent key made directly, for the agent's classify and undo.
@@ -6842,7 +7055,7 @@ fn expected_counts(
 
 /// Whether the owner's undos of any nonempty set of `marks`, each mark's batch with the transaction it marked and the one it kept, one after another, the newest first, are accepted and leave `key` counted exactly as often as the live source that reports the most of it, by [`expected_counts`] on `reports` with those marks gone. The owner undoes a later mark of a chain first (ADR-0006 decision 9). Where the undo of a mark is refused because bank link moves alone, made after the mark, lead from the transaction it kept to another counted transaction ([`crate::storage::CountedTwice::Moved`]), the owner's separation of the two purchases the refusal names ends that mark instead, as its hint says (ADR-0006 decision 9). ADR-0006 decision 9 sets no limit on how many marks that way back undoes, so every set is tried; the property test's 11 steps make at most 8 marks, since a step stores at most 3 transactions and a mark needs one transaction marked and another kept, so at most 255 sets. Each try runs on a copy of the database, so nothing changes. This is the owner's way back from a purchase a live source reports that the count leaves out (ADR-0006 decision 9).
 fn owner_repairs(
-    setup: &Setup,
+    path: &Path,
     marks: &[(crate::storage::BatchId, i64, i64)],
     reports: &std::collections::BTreeMap<Source, Counts>,
     key: (i64, u8),
@@ -6851,7 +7064,7 @@ fn owner_repairs(
         let picked = |place: usize| chosen & (1 << place) != 0;
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join(DATABASE_FILE);
-        rusqlite::Connection::open(&setup.path)
+        rusqlite::Connection::open(path)
             .unwrap()
             .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
             .unwrap();
@@ -6937,6 +7150,443 @@ fn owner_repairs(
     Ok(false)
 }
 
+/// What the reference model holds after a step: what each live source reports, by source; what each import reports, by its identifier, live or not; each exclusion not undone, its batch with its import; and each mark not undone, its batch with the transaction it marked and the one it kept.
+#[derive(Clone, Debug)]
+struct Model {
+    reports: std::collections::BTreeMap<Source, Counts>,
+    imports: std::collections::BTreeMap<i64, Counts>,
+    exclusions: Vec<(crate::storage::BatchId, i64)>,
+    marks: Vec<(crate::storage::BatchId, i64, i64)>,
+}
+
+impl Model {
+    /// The model of what `provided`, sent by `connections` by their number, and `imports` report, with the owner's `exclusions`, each with the place of its import, and `marks`.
+    fn of(
+        provided: &[Provided],
+        connections: &[crate::storage::ConnectionId],
+        imports: &[Import],
+        exclusions: &[(crate::storage::BatchId, usize)],
+        marks: &[(crate::storage::BatchId, i64, i64)],
+    ) -> Self {
+        let mut reports = std::collections::BTreeMap::new();
+        for (number, connection) in connections.iter().enumerate() {
+            let reported: Vec<(i64, u8)> = provided
+                .iter()
+                .filter(|transaction| transaction.2 && transaction.3 && transaction.4 == number)
+                .map(|transaction| transaction.1)
+                .collect();
+            reports.insert((Some(connection.0), None), tally(&reported));
+        }
+        for import in imports.iter().filter(|import| import.2) {
+            reports.insert((None, Some(import.0.0)), import.1.clone());
+        }
+        Self {
+            reports,
+            imports: imports
+                .iter()
+                .map(|import| (import.0.0, import.1.clone()))
+                .collect(),
+            exclusions: exclusions
+                .iter()
+                .map(|&(batch, place)| (batch, imports[place].0.0))
+                .collect(),
+            marks: marks.to_vec(),
+        }
+    }
+
+    /// Each marked transaction with the transaction its mark keeps.
+    fn standing(&self) -> std::collections::BTreeMap<i64, i64> {
+        self.marks
+            .iter()
+            .map(|&(_, marked, kept)| (marked, kept))
+            .collect()
+    }
+}
+
+/// Checks the count at `path` against `model` in both directions, for each amount and day (#212). No more transactions are counted than the live source that reports the most of them, by [`expected_counts`], so no purchase is counted more often than a live source reports it. No fewer are counted either, unless the owner's undo of marks, or the separation a refused undo names, counts the purchase left out, as [`owner_repairs`] checks. The marks in the database are the owner's marks not undone. `after` names the step, for a failure.
+fn check_counts(path: &Path, model: &Model, after: &str) -> Result<(), TestCaseError> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let standing = model.standing();
+    prop_assert_eq!(
+        marked_in(&conn),
+        standing.clone(),
+        "the marks are the owner's marks not undone, {}",
+        after
+    );
+    let expected =
+        expected_counts(&conn, model.reports.clone(), &standing).map_err(TestCaseError::fail)?;
+    let counted = counted_counts(&conn);
+    let keys: std::collections::BTreeSet<_> =
+        expected.keys().chain(counted.keys()).copied().collect();
+    for key in keys {
+        let most = expected.get(&key).copied().unwrap_or_default();
+        let held = counted.get(&key).copied().unwrap_or_default();
+        prop_assert!(
+            held <= most,
+            "{:?}: {} counted, more than the {} a live source reports, {}",
+            key,
+            held,
+            most,
+            after
+        );
+        // A purchase a live source reports and the count leaves out stands only while the owner's undo of a mark, or the separation its refusal names, is accepted and counts it (ADR-0006 decision 9): a refusal there leaves it with no step back.
+        prop_assert!(
+            held == most || owner_repairs(path, &model.marks, &model.reports, key)?,
+            "{:?}: {} counted, fewer than the {} a live source reports, {}",
+            key,
+            held,
+            most,
+            after
+        );
+    }
+    Ok(())
+}
+
+/// An owner's step that a refusal's hint names, or a refused step sent again.
+#[derive(Clone, Copy, Debug)]
+enum OwnerStep {
+    /// The exclusion of the import of this identifier.
+    Exclude(i64),
+    /// The owner's undo of this batch, an exclusion or a mark.
+    Undo(crate::storage::BatchId),
+    /// The mark of the first transaction as a duplicate of the second.
+    Mark(i64, i64),
+    /// The separation of the first transaction from the second.
+    Separate(i64, i64),
+}
+
+/// Applies `step` with `database` and, when it is accepted, brings `model` up to date. A refusal comes back as its error.
+fn apply(database: &Database, model: &mut Model, step: OwnerStep) -> Result<(), StorageError> {
+    match step {
+        OwnerStep::Exclude(import) => {
+            let (batch, changed) = database
+                .write(
+                    owner(Operation::ExcludeImport),
+                    Mode::Save,
+                    move |journal| journal.exclude_import(ImportId(import)),
+                )
+                .blocking_recv()
+                .unwrap()?;
+            if let (Some(batch), true) = (batch, changed) {
+                model.reports.remove(&(None, Some(import)));
+                model.exclusions.push((batch, import));
+            }
+        }
+        OwnerStep::Undo(target) => {
+            let (_, undone) = database
+                .write(owner(Operation::Undo), Mode::Save, move |journal| {
+                    journal.owner_undo(target)
+                })
+                .blocking_recv()
+                .unwrap()?;
+            assert!(undone.left.is_empty(), "{:?}", undone.left);
+            if let Some(place) = model
+                .exclusions
+                .iter()
+                .position(|exclusion| exclusion.0 == target)
+            {
+                let (_, import) = model.exclusions.remove(place);
+                let reported = model.imports[&import].clone();
+                model.reports.insert((None, Some(import)), reported);
+            }
+            model.marks.retain(|mark| mark.0 != target);
+        }
+        OwnerStep::Mark(transaction, of) => {
+            let (batch, _) = database
+                .write(
+                    owner(Operation::MarkDuplicate),
+                    Mode::Save,
+                    move |journal| {
+                        journal.mark_duplicate(TransactionId(transaction), TransactionId(of))
+                    },
+                )
+                .blocking_recv()
+                .unwrap()?;
+            model.marks.push((batch.unwrap(), transaction, of));
+        }
+        OwnerStep::Separate(transaction, from) => {
+            let (_, ended) = database
+                .write(
+                    owner(Operation::SeparatePurchases),
+                    Mode::Save,
+                    move |journal| {
+                        journal.separate_purchases(TransactionId(transaction), TransactionId(from))
+                    },
+                )
+                .blocking_recv()
+                .unwrap()?;
+            assert!(ended, "the mark a separation names stands");
+            model.marks.retain(|mark| mark.1 != transaction);
+        }
+    }
+    Ok(())
+}
+
+/// The owner's steps that the hint of `error`, the refusal of `refused`, names in the state `conn` reads (the hints in `crate::ops`, ADR-0006 decision 9), and whether the hint then sends the refused step again. No steps and no retry where ADR-0006 lets the refusal stand: the mark stays, and the count already holds what the sources report. Fails when the hint names a step the state does not offer, or the refusal is one no hint answers.
+fn hinted(
+    conn: &rusqlite::Connection,
+    model: &Model,
+    refused: OwnerStep,
+    error: &StorageError,
+) -> Result<(Vec<OwnerStep>, bool), String> {
+    use crate::storage::CountedTwice;
+    use rusqlite::OptionalExtension;
+    let facts = |transaction: i64| -> (i64, i64, String) {
+        conn.query_row(
+            "SELECT account_id, amount, posted_date FROM transactions WHERE id = ?1",
+            [transaction],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    };
+    let none = || format!("the hint of {error:?}, the refusal of {refused:?}, names no step");
+    let kept_by = |transaction: i64| {
+        model
+            .marks
+            .iter()
+            .find(|mark| mark.1 == transaction)
+            .copied()
+            .ok_or_else(|| format!("{transaction} is marked in no mark the model holds"))
+    };
+    match (refused, error) {
+        (
+            OwnerStep::Undo(batch),
+            StorageError::UndoWouldCountTwice {
+                transactions,
+                cause,
+                ..
+            },
+        ) => {
+            let named: Vec<i64> = transactions
+                .iter()
+                .map(|transaction| transaction.0)
+                .collect();
+            if let Some(&(_, import)) = model
+                .exclusions
+                .iter()
+                .find(|exclusion| exclusion.0 == batch)
+            {
+                if *cause != CountedTwice::Copies {
+                    return Err(none());
+                }
+                // Exclude the other import that reports one of them, then undo again.
+                let other: Option<i64> = conn
+                    .query_row(
+                        "SELECT file_import_id FROM live_transaction_links
+                         WHERE transaction_id IN (SELECT value FROM json_each(?1))
+                             AND file_import_id IS NOT NULL AND file_import_id <> ?2
+                         ORDER BY file_import_id LIMIT 1",
+                        rusqlite::params![serde_json::json!(named).to_string(), import],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .unwrap();
+                if let Some(other) = other {
+                    return Ok((vec![OwnerStep::Exclude(other)], true));
+                }
+                // Otherwise mark one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undo again.
+                let linked = |transaction: i64, by_import: bool| -> bool {
+                    conn.query_row(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM transaction_links
+                             WHERE transaction_id = ?1 AND removed_at IS NULL
+                                 AND (file_import_id IS ?2) = ?3
+                                 AND (?3 OR transaction_links.id IN (SELECT id FROM live_transaction_links))
+                         )",
+                        rusqlite::params![transaction, import, by_import],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+                };
+                for &copy in named.iter().filter(|copy| linked(**copy, true)) {
+                    if let Some(&other) = named.iter().find(|other| {
+                        **other != copy && facts(**other) == facts(copy) && linked(**other, false)
+                    }) {
+                        return Ok((vec![OwnerStep::Mark(copy, other)], true));
+                    }
+                }
+                return Err(none());
+            }
+            let (_, marked, kept) = model
+                .marks
+                .iter()
+                .find(|mark| mark.0 == batch)
+                .copied()
+                .ok_or_else(|| format!("{batch:?} is no exclusion or mark the model holds"))?;
+            match cause {
+                CountedTwice::Copies => Err(none()),
+                // The mark stays; a transaction named that is also a copy of the purchase the mark kept is marked as a duplicate of the kept transaction too.
+                CountedTwice::Reported => Ok((
+                    named
+                        .iter()
+                        .copied()
+                        .find(|copy| {
+                            *copy != marked && *copy != kept && facts(*copy) == facts(kept)
+                        })
+                        .map(|copy| OwnerStep::Mark(copy, kept))
+                        .into_iter()
+                        .collect(),
+                    false,
+                )),
+                // Mark one copy named, never the kept transaction, as a duplicate of the kept transaction, then undo again.
+                CountedTwice::KeptCopies => {
+                    let copy = named
+                        .iter()
+                        .copied()
+                        .find(|copy| *copy != kept && *copy != marked)
+                        .ok_or_else(none)?;
+                    Ok((vec![OwnerStep::Mark(copy, kept)], true))
+                }
+                // Undo each later mark, newest first, then undo again.
+                CountedTwice::Kept => {
+                    let mut later: Vec<crate::storage::BatchId> = model
+                        .marks
+                        .iter()
+                        .filter(|mark| mark.0 > batch)
+                        .map(|mark| mark.0)
+                        .collect();
+                    later.sort_unstable_by(|a, b| b.cmp(a));
+                    if later.is_empty() {
+                        return Err(none());
+                    }
+                    Ok((later.into_iter().map(OwnerStep::Undo).collect(), true))
+                }
+                // The mark stays unless the owner separates the two purchases named.
+                CountedTwice::Moved => match named[..] {
+                    [first, second] if first == marked => {
+                        Ok((vec![OwnerStep::Separate(first, second)], false))
+                    }
+                    _ => Err(none()),
+                },
+            }
+        }
+        // Name with --from the second transaction the undo of the mark names when it refuses it: the undo, followed as its own hint says.
+        (OwnerStep::Separate(transaction, _), StorageError::NotSeparable { .. }) => {
+            Ok((vec![OwnerStep::Undo(kept_by(transaction)?.0)], false))
+        }
+        (
+            OwnerStep::Separate(transaction, _),
+            StorageError::SeparationWouldCountTwice {
+                transactions,
+                cause,
+                ..
+            },
+        ) => {
+            if *cause != CountedTwice::KeptCopies {
+                // The mark stays: the transactions named already count the separated transaction's row as often as a live source reports it.
+                return Ok((vec![], false));
+            }
+            // Mark one copy named, never the transaction the mark kept, as a duplicate of another copy named, then separate again.
+            let kept = kept_by(transaction)?.2;
+            let named: Vec<i64> = transactions
+                .iter()
+                .map(|transaction| transaction.0)
+                .collect();
+            let copy = named
+                .iter()
+                .copied()
+                .find(|copy| *copy != kept)
+                .ok_or_else(none)?;
+            let other = named
+                .iter()
+                .copied()
+                .find(|other| *other != copy)
+                .ok_or_else(none)?;
+            Ok((vec![OwnerStep::Mark(copy, other)], true))
+        }
+        // Undo the duplicate mark of the transaction named first, then exclude the import again.
+        (OwnerStep::Exclude(_), StorageError::ExclusionLeavesUncounted { transaction, .. }) => {
+            Ok((vec![OwnerStep::Undo(kept_by(transaction.0)?.0)], true))
+        }
+        // Mark one copy named, never a transaction a mark keeps, as a duplicate of another copy named of the same amount and posted date, then exclude the import again.
+        (OwnerStep::Exclude(_), StorageError::ExclusionWouldCountTwice { transactions, .. }) => {
+            let named: Vec<i64> = transactions
+                .iter()
+                .map(|transaction| transaction.0)
+                .collect();
+            named
+                .iter()
+                .filter(|copy| !model.marks.iter().any(|mark| mark.2 == **copy))
+                .find_map(|&copy| {
+                    named
+                        .iter()
+                        .find(|other| **other != copy && facts(**other) == facts(copy))
+                        .map(|&other| (vec![OwnerStep::Mark(copy, other)], true))
+                })
+                .ok_or_else(none)
+        }
+        _ => Err(none()),
+    }
+}
+
+/// Applies `step` and, when it is refused, follows the refusal's hint with [`follow`].
+fn apply_hinted(
+    database: &Database,
+    copy: &Path,
+    model: &mut Model,
+    step: OwnerStep,
+    depth: usize,
+) -> Result<(), TestCaseError> {
+    match apply(database, model, step) {
+        Ok(()) => Ok(()),
+        Err(error) => follow(database, copy, model, step, &error, depth),
+    }
+}
+
+/// Follows the hint of `error`, the refusal of `refused`, as [`hinted`] reads it at `copy`: each step it names, each of their refusals followed in turn, then the refused step again when the hint says so. Fails past 8 steps deep, a hint that never ends.
+fn follow(
+    database: &Database,
+    copy: &Path,
+    model: &mut Model,
+    refused: OwnerStep,
+    error: &StorageError,
+    depth: usize,
+) -> Result<(), TestCaseError> {
+    prop_assert!(
+        depth < 8,
+        "the hints go past 8 steps: {:?} refused with {:?}",
+        refused,
+        error
+    );
+    let conn = rusqlite::Connection::open(copy).unwrap();
+    let (steps, again) = hinted(&conn, model, refused, error).map_err(TestCaseError::fail)?;
+    drop(conn);
+    for step in steps {
+        apply_hinted(database, copy, model, step, depth + 1)?;
+    }
+    if again {
+        apply_hinted(database, copy, model, refused, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// Follows the hint of `error`, the engine's refusal of `refused` in the state at `path` that `model` describes, on a copy of the database, so nothing changes, then checks the copy's count in both directions with [`check_counts`]. A refusal passes only when its hint names an owner's step that the journal holds and the owner can undo, or ADR-0006 lets it stand (#212, ADR-0006 decision 9).
+fn follow_hint(
+    path: &Path,
+    model: &Model,
+    refused: OwnerStep,
+    error: &StorageError,
+    after: &str,
+) -> Result<(), TestCaseError> {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join(DATABASE_FILE);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    let Opened::Ready(database) = open(&copy).unwrap() else {
+        panic!("a copy is never newer");
+    };
+    let mut model = model.clone();
+    follow(&database, &copy, &mut model, refused, error, 0)?;
+    drop(database);
+    check_counts(
+        &copy,
+        &model,
+        &format!("{after}, once the hint of its refusal is followed"),
+    )
+}
+
 proptest! {
     #![proptest_config(crate::proptest_cases::config(256))]
 
@@ -6947,6 +7597,20 @@ proptest! {
     ) {
         every_order(steps)?;
     }
+}
+
+#[test]
+fn every_order_refuses_an_exclusion_that_counts_the_provider_s_corrected_purchase_twice_and_its_hint_lets_it_through()
+ {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 1), (1, 1)]),
+        Step::Mark(0, 0),
+        Step::Import(vec![(1, 1)]),
+        Step::Modify(0, (1, 1), None),
+        Step::Exclude(0),
+    ])
+    .unwrap();
 }
 
 #[test]
@@ -7311,6 +7975,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
         let links_before = provider_links(&setup.path).len();
         let categories_before = categories(&setup.path);
         let counted_before = counted_by_id(&setup.path);
+        // What the sources report and the owner's steps stand for before this step, for the hint of a refusal.
+        let model_before = Model::of(&provided, &connections, &imports, &exclusions, &marks);
         // The identifier a provider update corrects in this step.
         let mut corrected: Option<String> = None;
         match step {
@@ -7424,11 +8090,13 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                                 lost
                             );
                         }
-                        Err(StorageError::ExclusionLeavesUncounted {
-                            import: named,
-                            transaction,
-                            of,
-                        }) => {
+                        Err(
+                            error @ StorageError::ExclusionLeavesUncounted {
+                                import: named,
+                                transaction,
+                                of,
+                            },
+                        ) => {
                             prop_assert_eq!(named, import.0);
                             prop_assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
                             prop_assert!(
@@ -7456,6 +8124,65 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                                 Some(transaction.0),
                                 "the refusal names the purchase the exclusion would leave counted nowhere"
                             );
+                            follow_hint(
+                                &setup.path,
+                                &model_before,
+                                OwnerStep::Exclude(named.0),
+                                &error,
+                                &format!("step {done}"),
+                            )?;
+                        }
+                        Err(StorageError::ExclusionWouldCountTwice {
+                            import: named,
+                            transactions,
+                        }) => {
+                            prop_assert_eq!(named, import.0);
+                            prop_assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
+                            // The refusal is due: on a copy, the exclusion counts the copies named more often than a live source reports them (ADR-0006 decision 17).
+                            let dir = tempfile::tempdir().unwrap();
+                            let copy = dir.path().join(DATABASE_FILE);
+                            rusqlite::Connection::open(&setup.path)
+                                .unwrap()
+                                .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+                                .unwrap();
+                            let conn = rusqlite::Connection::open(&copy).unwrap();
+                            conn.execute(
+                                "UPDATE file_imports SET excluded = 1 WHERE id = ?1",
+                                [named.0],
+                            )
+                            .unwrap();
+                            let ids = serde_json::json!(
+                                transactions
+                                    .iter()
+                                    .map(|transaction| transaction.0)
+                                    .collect::<Vec<_>>()
+                            )
+                            .to_string();
+                            let beyond: Vec<i64> = conn
+                                .prepare(crate::storage::owner_undo::COUNTED_BEYOND_REPORTED)
+                                .unwrap()
+                                .query_map([ids], |row| row.get(0))
+                                .unwrap()
+                                .collect::<Result<_, _>>()
+                                .unwrap();
+                            prop_assert_eq!(
+                                beyond,
+                                transactions
+                                    .iter()
+                                    .map(|transaction| transaction.0)
+                                    .collect::<Vec<_>>(),
+                                "the refusal names the copies the exclusion would count past a live source"
+                            );
+                            follow_hint(
+                                &setup.path,
+                                &model_before,
+                                OwnerStep::Exclude(named.0),
+                                &StorageError::ExclusionWouldCountTwice {
+                                    import: named,
+                                    transactions,
+                                },
+                                &format!("step {done}"),
+                            )?;
                         }
                         Err(other) => return Err(TestCaseError::fail(format!("{other:?}"))),
                     }
@@ -7470,9 +8197,16 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                             exclusions.retain(|exclusion| exclusion.0 != batch);
                             imports[place].2 = true;
                         }
-                        // Refused: the import stays excluded, nothing changes, and the undo can be sent again later.
-                        Err(StorageError::UndoWouldCountTwice { .. }) => {
+                        // Refused: the import stays excluded, nothing changes, and the undo can be sent again later, once the steps its hint names are taken.
+                        Err(error @ StorageError::UndoWouldCountTwice { .. }) => {
                             prop_assert!(setup.snapshot() == before, "a refusal changed the data");
+                            follow_hint(
+                                &setup.path,
+                                &model_before,
+                                OwnerStep::Undo(batch),
+                                &error,
+                                &format!("step {done}"),
+                            )?;
                         }
                         Err(error) => prop_assert!(false, "{error:?}"),
                     }
@@ -7640,9 +8374,56 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                         Ok(_) => {
                             marks.remove(place);
                         }
-                        // Refused: the mark stands, nothing changes, and the undo can be sent again later.
-                        Err(StorageError::UndoWouldCountTwice { .. }) => {
+                        // Refused: the mark stands, nothing changes, and the undo can be sent again later, once the steps its hint names are taken.
+                        Err(error @ StorageError::UndoWouldCountTwice { .. }) => {
                             prop_assert!(setup.snapshot() == before, "a refusal changed the data");
+                            follow_hint(
+                                &setup.path,
+                                &model_before,
+                                OwnerStep::Undo(marks[place].0),
+                                &error,
+                                &format!("step {done}"),
+                            )?;
+                        }
+                        Err(error) => prop_assert!(false, "{error:?}"),
+                    }
+                }
+            }
+            Step::Separate(chosen) => {
+                if !marks.is_empty() {
+                    let place = chosen % marks.len();
+                    let (_, marked, kept) = marks[place];
+                    let before = setup.snapshot();
+                    let answer = setup
+                        .database
+                        .write(
+                            owner(Operation::SeparatePurchases),
+                            Mode::Save,
+                            move |journal| {
+                                journal
+                                    .separate_purchases(TransactionId(marked), TransactionId(kept))
+                            },
+                        )
+                        .blocking_recv()
+                        .unwrap();
+                    match answer {
+                        Ok((_, ended)) => {
+                            prop_assert!(ended, "the mark separated stands");
+                            marks.remove(place);
+                        }
+                        // Refused: the mark stands, nothing changes, and the separation can be sent again later, once the steps its hint names are taken.
+                        Err(
+                            error @ (StorageError::NotSeparable { .. }
+                            | StorageError::SeparationWouldCountTwice { .. }),
+                        ) => {
+                            prop_assert!(setup.snapshot() == before, "a refusal changed the data");
+                            follow_hint(
+                                &setup.path,
+                                &model_before,
+                                OwnerStep::Separate(marked, kept),
+                                &error,
+                                &format!("step {done}"),
+                            )?;
                         }
                         Err(error) => prop_assert!(false, "{error:?}"),
                     }
@@ -7759,47 +8540,11 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 );
             }
         }
-        let mut reports = std::collections::BTreeMap::new();
-        for (number, connection) in connections.iter().enumerate() {
-            let reported: Vec<(i64, u8)> = provided
-                .iter()
-                .filter(|transaction| transaction.2 && transaction.3 && transaction.4 == number)
-                .map(|transaction| transaction.1)
-                .collect();
-            reports.insert((Some(connection.0), None), tally(&reported));
-        }
-        for import in imports.iter().filter(|import| import.2) {
-            reports.insert((None, Some(import.0.0)), import.1.clone());
-        }
-        let conn = rusqlite::Connection::open(&setup.path).unwrap();
-        let standing: std::collections::BTreeMap<i64, i64> = marks
-            .iter()
-            .map(|&(_, marked, kept)| (marked, kept))
-            .collect();
-        prop_assert_eq!(
-            marked_in(&conn),
-            standing.clone(),
-            "the marks are the owner's marks not undone"
-        );
-        let expected =
-            expected_counts(&conn, reports.clone(), &standing).map_err(TestCaseError::fail)?;
-        let counted = counted_counts(&conn);
-        let keys: std::collections::BTreeSet<_> =
-            expected.keys().chain(counted.keys()).copied().collect();
-        for key in keys {
-            let most = expected.get(&key).copied().unwrap_or_default();
-            let held = counted.get(&key).copied().unwrap_or_default();
-            // A purchase a live source reports and the count leaves out stands only while the owner's undo of a mark, or the separation its refusal names, is accepted and counts it (ADR-0006 decision 9): a refusal there leaves it with no step back.
-            let repaired = held < most && owner_repairs(&setup, &marks, &reports, key)?;
-            prop_assert!(
-                held == most || repaired,
-                "{:?}: {} counted, a live source reports {}, after step {}",
-                key,
-                held,
-                most,
-                done
-            );
-        }
+        check_counts(
+            &setup.path,
+            &Model::of(&provided, &connections, &imports, &exclusions, &marks),
+            &format!("after step {done}"),
+        )?;
     }
     prop_assert_eq!(
             count(
@@ -7876,10 +8621,9 @@ fn a_file_s_two_purchases_a_second_file_s_copy_of_one_a_mark_and_a_provider_step
                 let steps = (provider_step, &order[..=done]);
                 let before = setup.snapshot();
                 let answer = match step {
-                    TwoRowsStep::Exclude => {
-                        exclusion = setup.exclude(file).unwrap().0;
-                        Ok(())
-                    }
+                    TwoRowsStep::Exclude => setup.exclude(file).map(|(batch, _)| {
+                        exclusion = batch;
+                    }),
                     TwoRowsStep::Provider => {
                         if provider_step == ProviderStep::Corrects {
                             correct_p1(&setup, &bank, &[]);
@@ -7892,15 +8636,20 @@ fn a_file_s_two_purchases_a_second_file_s_copy_of_one_a_mark_and_a_provider_step
                         }
                         Ok(())
                     }
-                    TwoRowsStep::UndoExclusion => {
-                        setup.undo_exclusion(exclusion.unwrap()).map(|_| ())
-                    }
+                    // The exclusion was refused, so there is none to undo.
+                    TwoRowsStep::UndoExclusion => match exclusion {
+                        Some(exclusion) => setup.undo_exclusion(exclusion).map(|_| ()),
+                        None => Ok(()),
+                    },
                     TwoRowsStep::UndoMark => setup.undo_mark(mark).map(|_| ()),
                     TwoRowsStep::Mark => unreachable!("the mark is made before every order"),
                 };
                 match answer {
                     Ok(()) => {}
-                    Err(StorageError::UndoWouldCountTwice { .. }) => {
+                    Err(
+                        StorageError::UndoWouldCountTwice { .. }
+                        | StorageError::ExclusionWouldCountTwice { .. },
+                    ) => {
                         if setup.snapshot() != before {
                             wrong.push(format!("{steps:?}: a refusal changed the data"));
                         }
@@ -8056,6 +8805,82 @@ fn every_order_separates_a_file_row_marked_onto_a_provider_copy_whose_link_a_rem
         Step::Import(vec![(1, 1)]),
         Step::Mark(1, 1),
         Step::Remove(0),
+    ])
+    .unwrap();
+}
+
+/// #212, ADR-0006 decision 9: A is marked as a duplicate of B, then B of C. The owner's undo of the first mark is refused, and its hint, undo the later mark first, then undo again, counts each purchase once.
+#[test]
+fn every_order_follows_the_hint_to_undo_a_later_mark_on_the_path_first() {
+    every_order(vec![
+        Step::Import(vec![(0, 1), (0, 2), (1, 1)]),
+        Step::Mark(0, 1),
+        Step::Mark(0, 1),
+        Step::UndoMark(0),
+    ])
+    .unwrap();
+}
+
+/// #212, ADR-0006 decision 9: a file reports 101 as A and 100 as C, the owner marks A as a duplicate of the provider's B at 100 on another day, and the provider corrects B onto C's amount and day. The undo of the mark is refused, and its hint, mark C as a duplicate of B, then undo again, counts each purchase once.
+#[test]
+fn every_order_follows_the_hint_to_mark_a_copy_of_the_kept_purchase_then_undo_again() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 2), (0, 2)]),
+        Step::Mark(0, 0),
+        Step::Modify(0, (0, 2), None),
+        Step::UndoMark(0),
+    ])
+    .unwrap();
+}
+
+/// #212, ADR-0006 decision 9: a file reports 101 as A, which the owner marks as a duplicate of the provider's B at 100, a second file reports 100 on another day as X, and the provider corrects B onto X, so its link moves to X. The undo of the mark is refused, and its hint, separate A from X, counts both; the owner's separation of A from B is refused, and its hint leads there too.
+#[test]
+fn every_order_follows_the_hint_to_separate_a_marked_row_from_the_copy_a_link_moved_to() {
+    let steps = vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Mark(0, 0),
+        Step::Import(vec![(0, 2)]),
+        Step::Modify(0, (0, 2), None),
+    ];
+    every_order([steps.clone(), vec![Step::UndoMark(0)]].concat()).unwrap();
+    every_order([steps, vec![Step::Separate(0)]].concat()).unwrap();
+}
+
+/// #212, ADR-0006 decision 13: the provider corrects its copy onto the amount and day of a file's row while the file is excluded. The undo of the exclusion is refused, and its hint, mark the file's copy as a duplicate of the provider's, then undo again, counts the purchase once.
+#[test]
+fn every_order_follows_the_hint_to_mark_the_import_s_copy_then_include_it_again() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Exclude(0),
+        Step::Modify(0, (1, 1), None),
+        Step::Include(0),
+    ])
+    .unwrap();
+}
+
+/// #212: the owner separates a row from the transaction its mark kept while no link moved, which ends the mark, and the row counts again.
+#[test]
+fn every_order_separates_a_marked_row_from_the_transaction_its_mark_kept() {
+    every_order(vec![
+        Step::Import(vec![(0, 1), (1, 1)]),
+        Step::Mark(0, 1),
+        Step::Separate(0),
+    ])
+    .unwrap();
+}
+
+/// #212: a file reports 101 as A, which the owner marks as a duplicate of the provider's B, and the file is imported again, so its row is added again. Separating A from B is refused while it would count the file's purchase twice, and the mark stays.
+#[test]
+fn every_order_lets_a_separation_that_would_count_a_row_twice_stand() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Mark(0, 0),
+        Step::Reimport(0),
+        Step::Separate(0),
     ])
     .unwrap();
 }

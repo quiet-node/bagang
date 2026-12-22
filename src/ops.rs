@@ -484,6 +484,12 @@ pub(crate) enum OpError {
         transaction: TransactionId,
         of: TransactionId,
     },
+    /// The owner's exclusion of an import would count a purchase more often than the live source that reports the most of its copies, on the transactions named (ADR-0006 decision 17).
+    #[error("excluding import {} would count one purchase more often than a live source reports it, on transactions {}", import.0, transactions.iter().map(|transaction| transaction.0.to_string()).collect::<Vec<_>>().join(", "))]
+    ExclusionWouldCountTwice {
+        import: ImportId,
+        transactions: Vec<TransactionId>,
+    },
     /// No rule in force has this identifier.
     #[error("no rule in force has the identifier {}", rule.0)]
     RuleNotFound { rule: RuleId },
@@ -621,6 +627,7 @@ impl OpError {
             Self::SeparationWouldCountTwice { .. } => "separation_would_count_twice",
             Self::UndoKeptNotCounted { .. } => "undo_kept_not_counted",
             Self::ExclusionLeavesUncounted { .. } => "exclusion_leaves_uncounted",
+            Self::ExclusionWouldCountTwice { .. } => "exclusion_would_count_twice",
             Self::RuleNotFound { .. } => "rule_not_found",
             Self::CategoryDiffers { .. } => "category_differs",
             Self::CategoryKindsDiffer { .. } => "category_kinds_differ",
@@ -836,6 +843,9 @@ impl OpError {
             Self::ExclusionLeavesUncounted { .. } => {
                 "nothing changed, and the import stays live; undo the duplicate mark of the first transaction named with bagang undo <batch> --owner first, bagang history shows its batch, then exclude the import again"
             }
+            Self::ExclusionWouldCountTwice { .. } => {
+                "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: mark one copy named as a duplicate of another copy named, with bagang duplicate <copy> --of <other>, which the owner can undo, then exclude the import again"
+            }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {
                 "read the record's current category and send it as expected; a transaction with no category is classified, not corrected; a correction already made is not made twice"
@@ -968,6 +978,13 @@ impl From<StorageError> for OpError {
                 import,
                 transaction,
                 of,
+            },
+            StorageError::ExclusionWouldCountTwice {
+                import,
+                transactions,
+            } => Self::ExclusionWouldCountTwice {
+                import,
+                transactions,
             },
             StorageError::TransactionNotFound(transaction) => {
                 Self::TransactionNotFound { transaction }

@@ -70,6 +70,7 @@ async fn set(
         &held.bank,
         held.dir.path(),
         |keys| Ok(fake.client_for(keys)),
+        jiff::Timestamp::now(),
     )
     .await
 }
@@ -179,6 +180,7 @@ async fn keys_a_request_cannot_carry_are_refused_and_nothing_is_stored() {
                 keys.secret.clone(),
             )
         },
+        jiff::Timestamp::now(),
     )
     .await
     .unwrap_err();
@@ -264,6 +266,7 @@ async fn a_client_that_cannot_be_built_is_an_internal_error_and_nothing_is_store
         &held.bank,
         held.dir.path(),
         |_| Err(PlaidError::Unreadable),
+        jiff::Timestamp::now(),
     )
     .await
     .unwrap_err();
