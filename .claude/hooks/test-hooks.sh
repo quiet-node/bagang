@@ -593,6 +593,16 @@ if command -v flock >/dev/null 2>&1; then
   check "the lock's folder cannot be made: one line says the lock was not taken" 0 stderr "without the build lock"
   expect_runs "the lock's folder cannot be made: the checks run" test 6
 
+  # A named pipe at the lock path would block the open for good.
+  bump
+  mkfifo "$work/fifo.lock"
+  printf '%s' "$(stop false)" | env BAGANG_CARGO_LOCK="$work/fifo.lock" timeout 20 bash "$here/stop-checks.sh" >"$work/out" 2>"$work/err"
+  code=$?
+  out=$(cat "$work/out")
+  err=$(cat "$work/err")
+  check "the lock path is a named pipe: the stop does not hang and is allowed" 0 stdout ""
+  expect_runs "the lock path is a named pipe: the checks run" test 7
+
   # The same directories, with a copy of the one that holds flock that has no flock in it.
   nolock_path=
   IFS=: read -r -a path_dirs <<<"$PATH"

@@ -77,12 +77,12 @@ not_run() {
 
 # Without `flock` (macOS) the checks run as they always did. So they do when the lock file cannot be made or opened, or no home folder is known; one line says so. The cargo commands close the lock's file descriptor, so a process they leave behind never keeps the lock.
 if command -v flock >/dev/null 2>&1; then
-  if [ -n "$lock" ] && mkdir -p "${lock%/*}" 2>/dev/null && { exec 9>>"$lock"; } 2>/dev/null; then
+  if [ -n "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } && mkdir -p "${lock%/*}" 2>/dev/null && { exec 9>>"$lock"; } 2>/dev/null; then
     # Exit status 200 is the wait that ran out. Any other failure of `flock` leaves the checks to run as they always did.
     flock -w "$wait_seconds" -E 200 9
     [ "$?" -ne 200 ] || not_run
   else
-    echo "Stop checks run without the build lock: ${lock:-no lock file is known, HOME is not set} could not be made or opened." >&2
+    echo "Stop checks run without the build lock: ${lock:+$lock could not be made or opened as a plain file}${lock:-neither XDG_CACHE_HOME nor HOME is set}." >&2
   fi
 fi
 
