@@ -556,7 +556,7 @@ if command -v flock >/dev/null 2>&1; then
   wait "$holder"
   RELEASED=
 
-  # The lock file is in a folder only the user can write to: $XDG_CACHE_HOME/bagang/cargo.lock, or $HOME/.cache/bagang/cargo.lock. If it cannot be made or opened, or no home folder is known, the checks run without the lock and one line says so.
+  # The lock file is in a folder the hook makes private to the user: $XDG_CACHE_HOME/bagang/cargo.lock, or $HOME/.cache/bagang/cargo.lock. If it cannot be made or opened, or no home folder is known, the checks run without the lock and one line says so.
   echo "-- where the lock file is"
   # run_with <words for env, such as VARIABLE=value or -u VARIABLE>: the stop hook with that environment, and a toolchain found from the real home.
   toolchain="RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}"
@@ -609,6 +609,18 @@ if command -v flock >/dev/null 2>&1; then
   err="mode of the lock's folder is $(mode_of "$work/open/bagang")"
   check "a lock folder that is open to others is made private to the user" 0 stderr "mode"
   expect_runs "a lock folder that is open to others: the checks run" test $n
+  # A lock path named by the test knob is not the hook's to change: its folder keeps its mode.
+  mkdir -p "$work/knob"
+  chmod 755 "$work/knob"
+  bump
+  n=$((n + 1))
+  printf '%s' "$(stop false)" | env BAGANG_CARGO_LOCK="$work/knob/cargo.lock" bash "$here/stop-checks.sh" >"$work/out" 2>"$work/err"
+  code=$?
+  [ "$(mode_of "$work/knob")" = drwxr-xr-x ] && code=0 || code=1
+  out=
+  err="mode of the folder of the test knob is $(mode_of "$work/knob")"
+  check "a lock path named by the test knob: its folder keeps its mode" 0 stderr "mode"
+  expect_runs "a lock path named by the test knob: the checks run" test $n
   bump
   n=$((n + 1))
   run_with -u HOME -u XDG_CACHE_HOME

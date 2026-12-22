@@ -47,7 +47,7 @@ EOF
 [ "$rust" -eq 1 ] || exit 0
 [ "$full" -eq 0 ] || set --
 
-# The lock file lives in a folder only the user can write to, so no other account can hold it. BAGANG_CARGO_LOCK and BAGANG_CARGO_LOCK_WAIT exist for the hook tests, which must not take the builders' lock.
+# The lock file lives in the user's own cache folder. BAGANG_CARGO_LOCK and BAGANG_CARGO_LOCK_WAIT exist for the hook tests, which must not take the builders' lock.
 cache=${XDG_CACHE_HOME:-${HOME:+$HOME/.cache}}
 lock=${BAGANG_CARGO_LOCK:-${cache:+$cache/bagang/cargo.lock}}
 wait_seconds=${BAGANG_CARGO_LOCK_WAIT:-300}
@@ -81,7 +81,7 @@ if command -v flock >/dev/null 2>&1; then
   case $lock in
     '') problem="neither XDG_CACHE_HOME nor HOME is set" ;;
     /*)
-      # The folder of the lock is private to the user, so no other account can reach the lock file in it, also when an earlier `mkdir` made it open. The folder named by the test knob is not the hook's to change.
+      # The lock keeps the builds of one user from running together; it is not a security boundary. The folder of the lock is made private to the user, which keeps other accounts out from then on. A process that held the file open earlier, or a link put there while the folder was open to others, can still hold the lock: the stop then waits at most the bounded time and reports the checks as not run. The folder named by the test knob is not the hook's to change.
       dir=${lock%/*}
       if [ -e "$lock" ] && [ ! -f "$lock" ]; then
         problem="$lock is not a plain file"
