@@ -136,6 +136,7 @@ fn opening_a_new_file_creates_the_current_schema() {
             "journal_entries",
             "keys",
             "provider_connections",
+            "refused_transactions",
             "rules",
             "scheduled_jobs",
             "sign_in_sessions",
@@ -449,6 +450,10 @@ fn every_reference_is_a_foreign_key_and_none_cascades() {
         "file_imports.account_id -> accounts.id",
         "journal_entries.file_import_id -> file_imports.id",
         "transaction_links.file_import_id -> file_imports.id",
+        "refused_transactions.provider_connection_id -> provider_connections.id",
+        "refused_transactions.refused_batch_id -> batches.id",
+        "refused_transactions.resolved_batch_id -> batches.id",
+        "journal_entries.refused_transaction_id -> refused_transactions.id",
     ]
     .into_iter()
     .map(String::from)
