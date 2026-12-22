@@ -357,7 +357,8 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::PlaidEnvironmentMismatch { .. }
         | OpError::PlaidKeysMissing
         | OpError::SignInWaiting { .. }
-        | OpError::SignInNotWaiting { .. } => StatusCode::CONFLICT,
+        | OpError::SignInNotWaiting { .. }
+        | OpError::BankAlreadyConnected { .. } => StatusCode::CONFLICT,
         OpError::SignInNotFound
         | OpError::ConnectionNotFound
         | OpError::CategoryRequestNotFound { .. } => StatusCode::NOT_FOUND,

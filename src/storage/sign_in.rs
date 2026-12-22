@@ -74,6 +74,19 @@ pub(crate) struct SignIn {
     pub(crate) state: SignInState,
     /// The connection a finished connect made, or the connection a repair repairs.
     pub(crate) connection: Option<ConnectionId>,
+    /// The live connection at whose bank this connect finished, which is why it was refused. Its state is then expired.
+    pub(crate) refused_for: Option<ConnectionId>,
+}
+
+/// Whether a finished connect's public token is exchanged, as [`Database::admit_connect`] decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// No live connection is at the bank: the token is exchanged.
+    Exchange,
+    /// The bank already has this live connection: the token is never exchanged.
+    AlreadyConnected(ConnectionId),
+    /// The open sign-in finished at the same bank and is being exchanged. This one was cancelled, so its token is never exchanged.
+    OtherSignIn,
 }
 
 /// A sign-in session about to be stored, as Plaid created it.
@@ -137,18 +150,18 @@ pub(crate) enum RepairEnd {
 pub(crate) enum Ending {
     /// The owner cancelled a waiting session.
     Cancelled,
-    /// A waiting session's address expired, Plaid refused a waiting connect's public token, a waiting repair's connection was removed, or the connection an answering connect holds is gone at Plaid.
+    /// A waiting session's address expired, Plaid refused a waiting connect's public token, a waiting connect finished at a bank that is already connected, a waiting repair's connection was removed, or the connection an answering connect holds is gone at Plaid.
     Expired,
 }
 
 /// The session of one identifier, read by [`sign_in`].
-const BY_ID: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state FROM sign_in_sessions WHERE id = ?1";
+const BY_ID: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state, refused_for FROM sign_in_sessions WHERE id = ?1";
 
 /// The open session, read by [`sign_in`].
-const OPEN: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state FROM sign_in_sessions WHERE state IN ('waiting', 'answering')";
+const OPEN: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state, refused_for FROM sign_in_sessions WHERE state IN ('waiting', 'answering')";
 
 /// The cancelled connects that are not settled and whose address expires after ?1, oldest first, read by [`sign_in`].
-const CANCELLED_CONNECTS: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state FROM sign_in_sessions
+const CANCELLED_CONNECTS: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state, refused_for FROM sign_in_sessions
 WHERE kind = 'connect' AND state = 'cancelled' AND settled = 0 AND expires_at > ?1 ORDER BY id";
 
 /// Keeps a connection still to be removed at Plaid: its access token and its environment. Keeping it again changes nothing.
@@ -177,6 +190,7 @@ fn sign_in(row: &Row<'_>) -> rusqlite::Result<SignIn> {
         expires_at: timestamp(row.get(5)?)?,
         state: SignInState::parse(&row.get::<_, String>(6)?)?,
         connection,
+        refused_for: row.get::<_, Option<i64>>(7)?.map(ConnectionId),
     })
 }
 
@@ -373,6 +387,52 @@ impl Database {
             let id = SignInId(tx.last_insert_rowid());
             let stored = tx.query_row(BY_ID, [id.0], sign_in)?;
             Ok((stored, true))
+        })
+    }
+
+    /// Decides whether the public token of the connect `session`, which finished at `institution` of `environment`, is exchanged. The search for a live connection and the decision are one transaction. A waiting session is refused, ended at `now` with the connection it is refused for, or keeps the institution for the connection it makes; a cancelled one that is not exchanged is settled.
+    pub(crate) fn admit_connect(
+        &self,
+        session: &SignIn,
+        environment: Environment,
+        institution: String,
+        now: Timestamp,
+    ) -> Reply<Result<Admission, StorageError>> {
+        let (id, link_token) = (session.id, session.link_token.clone());
+        keep(self, move |tx| {
+            let live: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM provider_connections WHERE environment = ?1 AND institution_id = ?2 AND removed_at IS NULL",
+                    params![environment.as_str(), institution],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(connection) = live {
+                tx.execute(
+                    "UPDATE sign_in_sessions SET state = 'expired', ended_at = ?1, refused_for = ?2
+                     WHERE id = ?3 AND link_token = ?4 AND kind = 'connect' AND state = 'waiting'",
+                    params![now.as_millisecond(), connection, id.0, link_token.expose()],
+                )?;
+                mark_settled(tx, &link_token)?;
+                return Ok(Admission::AlreadyConnected(ConnectionId(connection)));
+            }
+            // One session is open at a time, so only a cancelled one can meet another here.
+            let other: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sign_in_sessions
+                 WHERE state IN ('waiting', 'answering') AND institution_id = ?1 AND link_token <> ?2)",
+                params![institution, link_token.expose()],
+                |row| row.get(0),
+            )?;
+            if other {
+                mark_settled(tx, &link_token)?;
+                return Ok(Admission::OtherSignIn);
+            }
+            tx.execute(
+                "UPDATE sign_in_sessions SET institution_id = ?1
+                 WHERE id = ?2 AND link_token = ?3 AND kind = 'connect' AND state = 'waiting'",
+                params![institution, id.0, link_token.expose()],
+            )?;
+            Ok(Admission::Exchange)
         })
     }
 
@@ -601,25 +661,36 @@ impl super::Journal<'_> {
         let held = self
             .tx
             .query_row(
-                "SELECT access_token, provider_item FROM sign_in_sessions WHERE id = ?1 AND state = 'answering'",
+                "SELECT access_token, provider_item, institution_id FROM sign_in_sessions WHERE id = ?1 AND state = 'answering'",
                 [id.0],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or(StorageError::SignInAnswersInvalid)?;
-        let (access_token, provider_item) = held;
+        let (access_token, provider_item, institution) = held;
         self.tx.execute(
-            "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, institution_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 environment.as_str(),
                 provider_item,
                 access_token,
-                self.batch().0
+                self.batch().0,
+                institution
             ],
         )?;
         let connection = ConnectionId(self.tx.last_insert_rowid());
-        let row = json!({"environment": environment.as_str(), "provider_item": provider_item});
+        let row = json!({
+            "environment": environment.as_str(),
+            "provider_item": provider_item,
+            "institution_id": institution,
+        });
         self.record(
             Record::ProviderConnection(connection),
             None,

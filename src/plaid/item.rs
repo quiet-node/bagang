@@ -83,7 +83,6 @@ impl PlaidClient {
     }
 
     /// Reads the state of a connection.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
     pub(crate) async fn connection_state(
         &self,
         access_token: &Secret,

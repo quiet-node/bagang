@@ -1,6 +1,6 @@
 //! The bank poll: fetches each connection's update from Plaid and applies it whole (ADR-0013 decisions 3, 8 to 11, and 13).
 
-use crate::plaid::{History, PlaidClient, PlaidError, Skipped};
+use crate::plaid::{ConnectionState, History, PlaidClient, PlaidError, Skipped};
 use crate::scheduler::sources;
 use crate::storage::{
     Applied, ConnectionId, Database, Job, PolledConnection, RETRY, StorageError, SyncFailure,
@@ -138,7 +138,53 @@ pub(crate) async fn sync(
     }
 }
 
-/// The words the owner reads as a connection's error. Two Plaid codes name a step at the bank that update mode does not do, so they get an instruction and set no repair. Any other failure keeps its own text, which names no bank text.
+/// Reads the state of `connection` at Plaid at `now`, as a second sign-in at its bank can have ended it, and records as [`sync`] does that it needs a repair or that Plaid no longer knows it. Any other answer changes nothing: the connection's next sync reads its state again.
+pub(crate) async fn check(
+    database: &Database,
+    client: &PlaidClient,
+    connection: ConnectionId,
+    now: Timestamp,
+) {
+    let read = database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|read| read.map_err(|error| sources(&error)));
+    let connections = match read {
+        Ok(connections) => connections,
+        Err(reason) => {
+            tracing::error!(%reason, op = "connect_bank", "the first connection of a bank could not be read");
+            return;
+        }
+    };
+    let Some(first) = connections.into_iter().find(|read| read.id == connection) else {
+        return;
+    };
+    let unread = match client.connection_state(&first.access_token).await {
+        Ok(ConnectionState::Healthy) => return,
+        Ok(ConnectionState::NeedsRepair) | Err(PlaidError::LoginRequired) => {
+            let failure = SyncFailure {
+                reason: PlaidError::LoginRequired.to_string(),
+                needs_repair: true,
+                now,
+            };
+            failed(database, connection, first.repaired_at, failure).await;
+            return;
+        }
+        Err(PlaidError::ConnectionGone) => {
+            // A failure is logged there, and the next sync finds the connection gone again.
+            let _ = stored(database.remove_gone_connection(connection, now).await);
+            return;
+        }
+        Ok(ConnectionState::Failing { code }) => {
+            code.map_or_else(|| "no code".to_owned(), |code| code.as_str().to_owned())
+        }
+        Err(error) => sources(&error),
+    };
+    tracing::warn!(reason = %unread, op = "connect_bank", "the first connection of a bank was not found healthy; its next sync reads its state again");
+}
+
+/// The words the owner reads as a connection's error. Two Plaid codes name a step at the bank that update mode is not documented to do, so they get an instruction and set no repair. Any other failure keeps its own text, which names no bank text.
 fn owner_reason(error: &PlaidError) -> String {
     match error {
         PlaidError::Refused {
@@ -146,7 +192,7 @@ fn owner_reason(error: &PlaidError) -> String {
         } => match code.as_str() {
             "ITEM_LOCKED" => "the bank locked the connection: unlock it at your bank".to_owned(),
             "INSUFFICIENT_CREDENTIALS" => {
-                "the bank asks for more sign-in details: connect the bank again".to_owned()
+                "the bank asks for more sign-in details: run bagang bank repair <connection>, and only if that does not help, run bagang bank remove <connection> and then bagang bank connect".to_owned()
             }
             _ => error.to_string(),
         },

@@ -220,7 +220,7 @@ Answer `production`, then type your Production `client_id` and `secret` from the
 
 ### P5. Connect your first bank
 
-An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid states that these sign-ins "will function properly on web even if you don't set up a redirect URI" ([OAuth](https://plaid.com/docs/link/oauth/)), and the hosted page that `bagang bank connect` uses is a web sign-in ([ADR-0013](docs/decisions/0013-bank-client-and-connecting-a-bank.md)), so you do not register one. Bagang has not yet been tried against an OAuth bank, so that first sign-in is also the test.
+An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid states that these sign-ins "will function properly on web even if you don't set up a redirect URI" ([OAuth](https://plaid.com/docs/link/oauth/)), and the hosted page that `bagang bank connect` uses is a web sign-in ([ADR-0013](docs/decisions/0013-bank-client-and-connecting-a-bank.md)), so you do not register one. Connect each bank once: a second sign-in at a connected bank is refused and can break the first connection, so to sign in again or to share one more account, run `bagang bank repair <connection>`. Bagang has not yet been tried against an OAuth bank, so that first sign-in is also the test.
 
 ```bash
 bagang bank connect

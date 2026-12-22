@@ -45,8 +45,13 @@ pub(crate) enum SessionResult {
     Waiting,
     /// A session finished with no success: the owner left it, or it failed. The address may still be open until it expires.
     Exited,
-    /// A session finished with success. A connect session gives a public token to exchange; a repair session gives none.
-    Finished { public_token: Option<Secret> },
+    /// A session finished with success.
+    Finished {
+        /// The token to exchange, which a connect session gives and a repair session does not.
+        public_token: Option<Secret>,
+        /// Plaid's identifier for the bank signed in to, when it names one.
+        institution_id: Option<String>,
+    },
 }
 
 /// A new connection: its access token and Plaid's identifier for it.
@@ -110,7 +115,7 @@ struct GetResponse {
 struct WireSession {
     finished_at: Option<String>,
     results: Option<WireResults>,
-    on_success: Option<WireSuccess>,
+    on_success: Option<WireOnSuccess>,
     exit: Option<IgnoredAny>,
 }
 
@@ -123,16 +128,46 @@ struct WireResults {
 struct WireSuccess {
     #[serde(deserialize_with = "read_secret")]
     public_token: Secret,
+    institution: Option<WireInstitution>,
+}
+
+/// The older shape of a success, which names the bank in its metadata.
+#[derive(serde::Deserialize)]
+struct WireOnSuccess {
+    #[serde(deserialize_with = "read_secret")]
+    public_token: Secret,
+    metadata: Option<WireMetadata>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireMetadata {
+    institution: Option<WireInstitution>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireInstitution {
+    institution_id: Option<String>,
 }
 
 impl WireSession {
-    /// The public token of the session's first added connection. `results` is read before the older `on_success`.
-    fn public_token(self) -> Option<Secret> {
-        self.results
+    /// The public token of the session's first added connection, and the bank it is at. `results` is read before the older `on_success`.
+    fn success(self) -> Option<(Secret, Option<String>)> {
+        let (public_token, institution) = match self
+            .results
             .and_then(|results| results.item_add_results)
             .and_then(|added| added.into_iter().next())
-            .or(self.on_success)
-            .map(|success| success.public_token)
+        {
+            Some(added) => (added.public_token, added.institution),
+            None => {
+                let success = self.on_success?;
+                let institution = success.metadata.and_then(|metadata| metadata.institution);
+                (success.public_token, institution)
+            }
+        };
+        let institution_id = institution
+            .and_then(|institution| institution.institution_id)
+            .filter(|id| !id.is_empty());
+        Some((public_token, institution_id))
     }
 }
 
@@ -216,13 +251,19 @@ impl PlaidClient {
                 }
                 continue;
             }
-            match session.public_token() {
-                Some(public_token) => {
+            match session.success() {
+                Some((public_token, institution_id)) => {
                     return Ok(SessionResult::Finished {
                         public_token: Some(public_token),
+                        institution_id,
                     });
                 }
-                None => result = SessionResult::Finished { public_token: None },
+                None => {
+                    result = SessionResult::Finished {
+                        public_token: None,
+                        institution_id: None,
+                    };
+                }
             }
         }
         Ok(result)

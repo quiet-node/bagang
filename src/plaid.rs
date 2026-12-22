@@ -8,7 +8,6 @@ mod link;
 pub(crate) mod sandbox;
 mod transactions;
 
-#[cfg(test)]
 pub(crate) use item::ConnectionState;
 pub(crate) use link::{SessionKind, SessionResult};
 pub(crate) use transactions::{Changes, History, List, Refused, Skipped, Transaction};
