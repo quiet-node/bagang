@@ -1,0 +1,65 @@
+name: Nightly macOS tests
+
+# The tests of ci.yml run on Linux only for a pull request. This run tests the default branch on macOS each night, and on demand. It blocks no pull request; a failed run shows as a red run of this workflow (ADR-0026 decision 22). A scheduled run always uses the default branch.
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time; a run is never cancelled for a newer one.
+concurrency:
+  group: nightly-macos
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tests:
+    name: tests (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned compiler
+        run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      # No lint asks for a reason on an ignored documentation test, so CI refuses any test that the run reports as ignored with no reason (ADR-0026 decision 20). A test ignored with a reason ends its line with `... ignored, <reason>`; a test ignored with none, such as a documentation test fenced `ignore`, ends it with `... ignored`. The step fails correctly with or without `set -e` and `pipefail`.
+      - name: Run the tests and refuse a test ignored with no reason
+        shell: bash
+        run: |
+          log="$(mktemp)"
+          rc=0
+          cargo test --locked -- --color never > "$log" 2>&1 || rc=$?
+          cat "$log"
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          found=0
+          grep -E '\.\.\. ignored$' "$log" || found=$?
+          if [ "$found" -eq 0 ]; then
+            echo "::error::The test run reports a test as ignored with no reason. Give an ignored test a reason, and fence a documentation test no_run or text instead of ignore (ADR-0026 decision 20)."
+            exit 1
+          elif [ "$found" -ne 1 ]; then
+            echo "::error::The test output could not be read."
+            exit 2
+          fi
+      # The hook tests build throwaway crates outside the repository, where rust-toolchain.toml does not apply, so the step points them at the pinned toolchain, which has clippy and rustfmt.
+      - name: Test the local hooks
+        shell: bash
+        run: |
+          RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d ' ' -f 1)"
+          export RUSTUP_TOOLCHAIN
+          bash .claude/hooks/test-hooks.sh
