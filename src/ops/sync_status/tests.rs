@@ -321,7 +321,7 @@ async fn a_finished_repair_clears_the_need_for_repair() {
     assert!(made);
     let ended = s
         .database
-        .finish_repair(session.id, later(2))
+        .finish_repair(&session, later(2))
         .await
         .unwrap()
         .unwrap();

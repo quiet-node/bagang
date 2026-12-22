@@ -172,7 +172,7 @@ fn resumed(open: SignIn, kind: SignInKind, now: Timestamp) -> Result<SignInStart
     }
 }
 
-/// Starts a sign-in on Plaid's hosted page that repairs `request.connection` in Plaid's update mode, from its stored access token, and has the server watch it (ADR-0013 decision 6). No exchange takes place, the stored token is kept, and no connection is made. An open repair of the same connection is returned as it is, so a command run again resumes it, unless its address expired; any other open sign-in is refused. A removed connection, or one Plaid no longer knows, is not repaired. An owner command.
+/// Starts a sign-in on Plaid's hosted page that repairs `request.connection` in Plaid's update mode, from its stored access token, and has the server watch it (ADR-0013 decision 6). No exchange takes place, the stored token is kept, and no connection is made. An open repair of the same connection is returned as it is, so a command run again resumes it, unless its address expired; any other open sign-in is refused. A removed connection, or one Plaid no longer knows, is not repaired. `now` is the time of the call; a wait for keys being checked or a restore is added to it. Dropping the future lets go of the turn before a sign-in being stored is stored, so the server runs it in a task of its own. An owner command.
 pub(crate) async fn repair_connection(
     database: &Database,
     caller: Caller,
@@ -182,6 +182,10 @@ pub(crate) async fn repair_connection(
     now: Timestamp,
 ) -> Result<SignInStarted, OpError> {
     owner_only(&caller)?;
+    let asked = std::time::Instant::now();
+    // Held until the sign-in is stored, so no restore puts another connection under the identifier meanwhile.
+    let _turn = database.environment_turn().await;
+    let now = now + asked.elapsed();
     let connection = request.connection;
     let held = token(database, connection).await?;
     if held.removed {

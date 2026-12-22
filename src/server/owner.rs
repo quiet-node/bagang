@@ -379,6 +379,7 @@ async fn separate_purchases(State(database): State<Arc<Database>>, body: Bytes) 
     answer(result)
 }
 
+/// Starts a repair in a task of its own, as a connect is started.
 async fn repair_connection(
     State(database): State<Arc<Database>>,
     Extension(facts): Extension<Arc<Facts>>,
@@ -386,15 +387,20 @@ async fn repair_connection(
 ) -> Response {
     let result = match request(&body) {
         Ok(request) => {
-            ops::repair_connection(
-                &database,
-                Caller::Owner,
-                request,
-                &facts.bank,
-                &facts.sign_ins,
-                jiff::Timestamp::now(),
-            )
-            .await
+            let repairing = tokio::spawn(async move {
+                ops::repair_connection(
+                    &database,
+                    Caller::Owner,
+                    request,
+                    &facts.bank,
+                    &facts.sign_ins,
+                    jiff::Timestamp::now(),
+                )
+                .await
+            });
+            repairing
+                .await
+                .unwrap_or_else(|error| Err(OpError::Internal(Box::new(error))))
         }
         Err(error) => Err(error),
     };

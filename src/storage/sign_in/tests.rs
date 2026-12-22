@@ -642,7 +642,7 @@ impl Setup {
 
     fn finish_repair(&self, id: SignInId) -> RepairEnd {
         self.database
-            .finish_repair(id, at(7))
+            .finish_repair(&self.read(id).unwrap(), at(7))
             .blocking_recv()
             .unwrap()
             .unwrap()
@@ -776,6 +776,5 @@ fn only_a_waiting_repair_finishes_as_a_repair() {
     let id = setup.repairing(connection);
     setup.end(id, Ending::Expired);
     assert_eq!(setup.finish_repair(id), RepairEnd::NotWaiting);
-    assert_eq!(setup.finish_repair(SignInId(99)), RepairEnd::NotWaiting);
     assert_eq!(batches(&setup.path).len(), 1);
 }

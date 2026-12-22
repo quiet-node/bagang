@@ -9,8 +9,8 @@ use crate::plaid::{Bank, Environment, PlaidClient, PlaidError, SessionResult};
 use crate::scheduler::sources;
 use crate::secret::Secret;
 use crate::storage::{
-    Database, DroppedConnection, Ending, HeldConnection, RepairEnd, SignIn, SignInKind,
-    SignInState, StorageError,
+    Database, DroppedConnection, HeldConnection, RepairEnd, SignIn, SignInKind, SignInState,
+    StorageError,
 };
 use jiff::{SignedDuration, Timestamp};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -428,8 +428,8 @@ fn refused_as(error: &PlaidError, refusal: &str) -> bool {
 
 /// Ends a waiting sign-in whose address expired, and that Plaid does not report finished.
 async fn expire(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
-    match database.end_sign_in(session.id, Ending::Expired, now).await {
-        Ok(Ok(_)) => {
+    match database.expire_sign_in(session, now).await {
+        Ok(Ok(())) => {
             tracing::info!(op = "sign_in", "a bank sign-in expired");
             Watch::Done
         }
@@ -440,8 +440,8 @@ async fn expire(database: &Database, session: &SignIn, now: Timestamp) -> Watch 
 
 /// Ends a connect whose public token Plaid refused: no later exchange of it can succeed. The engine never received the connection's access token, so it cannot remove a connection Plaid may have made.
 async fn refused(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
-    match database.end_sign_in(session.id, Ending::Expired, now).await {
-        Ok(Ok(_)) => {
+    match database.expire_sign_in(session, now).await {
+        Ok(Ok(())) => {
             tracing::warn!(
                 op = "connect_bank",
                 reason = INVALID_PUBLIC_TOKEN,
@@ -456,25 +456,23 @@ async fn refused(database: &Database, session: &SignIn, now: Timestamp) -> Watch
 
 /// Finishes a repair that Plaid reports finished: one owner batch, or, when its connection was removed meanwhile, the sign-in ends as expired with no batch.
 async fn repaired(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
-    match database.finish_repair(session.id, now).await {
+    match database.finish_repair(session, now).await {
         Ok(Ok(RepairEnd::Finished)) => {
             tracing::info!(op = "repair_connection", "a bank connection was repaired");
             Watch::Done
         }
         Ok(Ok(RepairEnd::NotWaiting)) => Watch::Done,
-        Ok(Ok(RepairEnd::ConnectionRemoved)) => {
-            match database.end_sign_in(session.id, Ending::Expired, now).await {
-                Ok(Ok(_)) => {
-                    tracing::warn!(
-                        op = "repair_connection",
-                        "a bank connection was removed while it was repaired; the repair ended"
-                    );
-                    Watch::Done
-                }
-                Ok(Err(error)) => failed(&error, Watch::Waiting),
-                Err(error) => failed(&error, Watch::Waiting),
+        Ok(Ok(RepairEnd::ConnectionRemoved)) => match database.expire_sign_in(session, now).await {
+            Ok(Ok(())) => {
+                tracing::warn!(
+                    op = "repair_connection",
+                    "a bank connection was removed while it was repaired; the repair ended"
+                );
+                Watch::Done
             }
-        }
+            Ok(Err(error)) => failed(&error, Watch::Waiting),
+            Err(error) => failed(&error, Watch::Waiting),
+        },
         Ok(Err(error)) => failed(&error, Watch::Waiting),
         Err(error) => failed(&error, Watch::Waiting),
     }

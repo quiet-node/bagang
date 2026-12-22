@@ -415,7 +415,7 @@ fn a_repair_or_a_removal_of_a_connection_is_never_undone() {
         .unwrap();
     setup
         .database
-        .finish_repair(session.id, at)
+        .finish_repair(&session, at)
         .blocking_recv()
         .unwrap()
         .unwrap();

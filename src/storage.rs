@@ -424,7 +424,7 @@ impl Database {
         receiver
     }
 
-    /// Waits until no keys are being replaced, no connect is being started, and no restore runs, and holds the turn until the guard is dropped. Each of them compares the Plaid environment of the stored keys with that of what the database holds, so two at once could leave keys of one environment beside a connection of the other.
+    /// Waits until no keys are being replaced, no connect or repair is being started, and no restore runs, and holds the turn until the guard is dropped. Each of them compares the Plaid environment of the stored keys with that of what the database holds, so two at once could leave keys of one environment beside a connection of the other.
     pub(crate) async fn environment_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.environment.lock().await
     }

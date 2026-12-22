@@ -447,6 +447,22 @@ impl Database {
         })
     }
 
+    /// Ends the waiting `session` as expired at `now`. Changes nothing when it is no longer waiting or a restore replaced it.
+    pub(crate) fn expire_sign_in(
+        &self,
+        session: &SignIn,
+        now: Timestamp,
+    ) -> Reply<Result<(), StorageError>> {
+        let (id, link_token) = (session.id, session.link_token.clone());
+        keep(self, move |tx| {
+            tx.execute(
+                "UPDATE sign_in_sessions SET state = 'expired', ended_at = ?1 WHERE id = ?2 AND link_token = ?3 AND state = 'waiting'",
+                params![now.as_millisecond(), id.0, link_token.expose()],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Ends session `id` as `ending` at `now`, and drops the connection it holds. A cancel ends only a waiting session; an expiry ends a waiting or an answering one. Returns the state the session was in, or `None` when no session has this identifier. A session in any other state is left as it was.
     pub(crate) fn end_sign_in(
         &self,
@@ -509,10 +525,10 @@ impl Database {
 }
 
 impl Database {
-    /// Finishes the waiting repair session `id`, which Plaid reports finished in update mode, in one owner batch that cannot be undone (ADR-0013 decisions 6 and 13): journals the time of the repair on its connection, clears the connection's need of repair and its error, and marks the session finished. The connection's access token is kept, and no connection is made.
+    /// Finishes the waiting repair `session`, which Plaid reports finished in update mode, in one owner batch that cannot be undone (ADR-0013 decisions 6 and 13): journals the time of the repair on its connection, clears the connection's need of repair and its error, and marks the session finished. The connection's access token is kept, and no connection is made. Nothing changes when the session is no longer waiting or a restore replaced it.
     pub(crate) fn finish_repair(
         &self,
-        id: SignInId,
+        session: &SignIn,
         now: Timestamp,
     ) -> Reply<Result<RepairEnd, StorageError>> {
         let batch = NewBatch {
@@ -520,10 +536,11 @@ impl Database {
             operation: Operation::RepairConnection,
             now,
         };
+        let (id, link_token) = (session.id, session.link_token.clone());
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
             let written = journal::write_batch(conn, &batch, Mode::Save, |journal| {
-                journal.finish_repair(id)
+                journal.finish_repair(id, &link_token)
             });
             let _ = reply.send(written.map(|(_, end)| end));
         }));
@@ -532,12 +549,16 @@ impl Database {
 }
 
 impl super::Journal<'_> {
-    fn finish_repair(&mut self, id: SignInId) -> Result<RepairEnd, StorageError> {
+    fn finish_repair(
+        &mut self,
+        id: SignInId,
+        link_token: &Secret,
+    ) -> Result<RepairEnd, StorageError> {
         let Some(connection) = self
             .tx
             .query_row(
-                "SELECT provider_connection_id FROM sign_in_sessions WHERE id = ?1 AND kind = 'repair' AND state = 'waiting'",
-                [id.0],
+                "SELECT provider_connection_id FROM sign_in_sessions WHERE id = ?1 AND link_token = ?2 AND kind = 'repair' AND state = 'waiting'",
+                params![id.0, link_token.expose()],
                 |row| row.get::<_, i64>(0),
             )
             .optional()?
