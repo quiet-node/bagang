@@ -2794,7 +2794,7 @@ fn a_purchase_the_new_feed_corrects_under_its_old_identifier_is_counted_once_and
         update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
         0,
     );
-    let category = add_spending_category(path(&setup), "Shopping");
+    let category = add_spending_category(path(&setup), "Test shopping");
     classify(path(&setup), TransactionId(1), category);
     setup.replace_feed();
     setup.apply(
@@ -2877,9 +2877,9 @@ fn an_old_identifier_the_new_feed_sends_beside_its_own_copy_is_a_second_purchase
         vec![from_first_feed("t-1", 500)],
         vec![from_new_feed("n-1", 500)],
     );
-    let owned = add_spending_category(path(&setup), "Gifts");
+    let owned = add_spending_category(path(&setup), "Test gifts");
     classify(path(&setup), TransactionId(1), owned);
-    let ruled = add_spending_category(path(&setup), "Shopping");
+    let ruled = add_spending_category(path(&setup), "Test shopping");
     add_rule(path(&setup), "shop", ruled);
     setup.apply(
         update(vec![], vec![from_new_feed("t-1", 500)], &[], "c3"),
