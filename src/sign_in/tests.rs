@@ -23,6 +23,9 @@ const EVERY: Duration = Duration::from_millis(10);
 /// A time far ahead, when no sign-in of these tests expires.
 const LATER: &str = "2099-01-01T00:00:00Z";
 
+/// A time already past, when the address of a sign-in of these tests has expired.
+const EXPIRED: &str = "2020-01-01T00:00:00Z";
+
 struct Setup {
     _dir: tempfile::TempDir,
     path: PathBuf,
@@ -122,6 +125,17 @@ impl Write for Captured {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Waits until the stand-in received `count` requests, for at most 10 seconds.
+async fn calls(fake: &Fake, count: usize) {
+    for _ in 0..1000 {
+        if fake.received() >= count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fake.received(), count);
 }
 
 /// The paths of the requests the stand-in received.
@@ -275,15 +289,167 @@ async fn a_stored_connection_is_never_exchanged_twice_when_storing_it_fails() {
 }
 
 #[tokio::test]
-async fn a_sign_in_whose_address_expired_ends_with_no_call_to_plaid() {
+async fn a_sign_in_past_its_expiry_that_plaid_does_not_report_finished_ends_as_expired() {
     let setup = setup();
-    let fake = serve(vec![]).await;
+    let fake = serve(vec![waiting()]).await;
     let watcher = setup.watcher(&fake);
-    setup.stored("2020-01-01T00:00:00Z").await;
+    setup.stored(EXPIRED).await;
     watcher.resume().await;
     setup.until(&[("expired", false)]).await;
     watcher.stop().await;
-    assert!(fake.requests().is_empty());
+    assert_eq!(paths(fake), ["/link/token/get"]);
+}
+
+#[tokio::test]
+async fn a_finished_connect_read_after_its_expiry_is_exchanged_and_stored() {
+    let setup = setup();
+    let fake = serve(vec![connected(), exchanged(), accounts()]).await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(EXPIRED).await;
+    watcher.resume().await;
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    assert_eq!(
+        paths(fake),
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/accounts/get"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_sign_in_past_its_expiry_that_plaid_cannot_answer_is_asked_again() {
+    let setup = setup();
+    let fake = serve(vec![
+        Reply::status(500, "{}"),
+        connected(),
+        exchanged(),
+        accounts(),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(EXPIRED).await;
+    watcher.resume().await;
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake).len(), 4);
+}
+
+#[tokio::test]
+async fn a_sign_in_past_its_expiry_whose_result_plaid_refuses_ends_as_expired() {
+    let setup = setup();
+    let fake = serve(vec![Reply::status(
+        400,
+        fixture("error_invalid_api_keys.json"),
+    )])
+    .await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(EXPIRED).await;
+    watcher.resume().await;
+    setup.until(&[("expired", false)]).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake), ["/link/token/get"]);
+}
+
+#[tokio::test]
+async fn a_cancel_of_a_connect_that_plaid_reports_finished_removes_its_connection_at_plaid() {
+    let setup = setup();
+    let fake = serve(vec![
+        connected(),
+        exchanged(),
+        Reply::ok(fixture("item_remove.json")),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(LATER).await;
+    crate::ops::cancel_sign_in(
+        &setup.database,
+        Caller::Owner,
+        crate::ops::SignInRequest { id: session.id },
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    // The server's watcher reads Plaid's result once more after the cancel.
+    watcher.watch(session);
+    calls(&fake, 3).await;
+    watcher.stop().await;
+    assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+    let requests = fake.requests();
+    let called: Vec<&str> = requests
+        .iter()
+        .map(|request| request.path.as_str())
+        .collect();
+    assert_eq!(
+        called,
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/item/remove"
+        ]
+    );
+    assert_eq!(requests[2].body["access_token"], ACCESS_TOKEN);
+}
+
+#[tokio::test]
+async fn a_connection_dropped_after_its_exchange_is_removed_at_plaid_and_a_failed_removal_is_tried_again()
+ {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let setup = setup();
+    fail_sign_in_answers(&setup.path);
+    let fake = serve(vec![
+        connected(),
+        exchanged(),
+        Reply::status(500, "{}"),
+        Reply::ok(fixture("item_remove.json")),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(LATER).await;
+    watcher.resume().await;
+    calls(&fake, 2).await;
+    // Let a few steps fail to store the exchanged connection, then end the sign-in before it is stored.
+    tokio::time::sleep(EVERY * 5).await;
+    setup
+        .database
+        .end_sign_in(
+            session.id,
+            storage::Ending::Cancelled,
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    stop_failing_sign_in_answers(&setup.path);
+    calls(&fake, 4).await;
+    watcher.stop().await;
+    assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+    let requests = fake.requests();
+    let called: Vec<&str> = requests
+        .iter()
+        .map(|request| request.path.as_str())
+        .collect();
+    assert_eq!(
+        called,
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/item/remove",
+            "/item/remove"
+        ]
+    );
+    assert_eq!(requests[3].body["access_token"], ACCESS_TOKEN);
+    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert!(!logged.contains("sentinel"), "{logged}");
 }
 
 #[tokio::test]
@@ -390,9 +556,10 @@ async fn a_finished_connect_whose_exchange_plaid_refuses_with_another_code_is_ex
 }
 
 #[tokio::test]
-async fn a_cancelled_sign_in_is_no_longer_watched() {
+async fn a_cancelled_sign_in_that_plaid_does_not_report_finished_is_no_longer_watched() {
     let setup = setup();
-    let fake = serve(vec![waiting()]).await;
+    // At most one read before the cancel, and one after it.
+    let fake = serve(vec![waiting(), waiting()]).await;
     let watcher = setup.watcher(&fake);
     let session = setup.stored(LATER).await;
     watcher.watch(session.clone());
@@ -411,7 +578,7 @@ async fn a_cancelled_sign_in_is_no_longer_watched() {
     tokio::time::timeout(Duration::from_secs(1), watcher.stop())
         .await
         .unwrap();
-    assert!(fake.requests().len() <= 1);
+    assert!(fake.requests().len() <= 2);
     assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
 }
 
@@ -423,7 +590,7 @@ async fn a_watched_sign_in_with_no_plaid_keys_waits_and_stops_with_the_server() 
         Arc::new(Bank::default()),
         EVERY,
     );
-    setup.stored("2020-01-01T00:00:00Z").await;
+    setup.stored(EXPIRED).await;
     watcher.resume().await;
     tokio::time::sleep(EVERY * 5).await;
     tokio::time::timeout(Duration::from_secs(1), watcher.stop())
@@ -493,6 +660,32 @@ async fn a_repair_finishes_on_the_server_with_no_exchange_and_keeps_the_token() 
         (ACCESS_TOKEN.to_owned(), "item-old".to_owned(), 1)
     );
     assert!(!format!("{:?}", entries(&setup.path)).contains("sentinel"));
+}
+
+#[tokio::test]
+async fn a_finished_repair_read_after_its_expiry_finishes_the_repair() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    setup
+        .database
+        .record_repair_needed(
+            connection,
+            "needs repair".to_owned(),
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let fake = serve(vec![Reply::ok(fixture("link_token_get_repaired.json"))]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.repairing(connection, EXPIRED).await;
+    watcher.watch(session);
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake), ["/link/token/get"]);
+    let (needed, repaired) = repair_times(&setup.path, connection);
+    assert_eq!(needed, None);
+    assert!(repaired.is_some());
 }
 
 #[tokio::test]

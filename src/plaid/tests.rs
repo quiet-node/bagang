@@ -185,6 +185,11 @@ impl Fake {
         }
     }
 
+    /// How many requests the stand-in received so far.
+    pub(crate) fn received(&self) -> usize {
+        self.received.lock().unwrap().len()
+    }
+
     /// The requests received so far. Every request a finished call made is here, because the stand-in records a request before it answers.
     pub(crate) fn requests(self) -> Vec<Request> {
         self.task.abort();
