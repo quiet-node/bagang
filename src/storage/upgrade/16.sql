@@ -11,24 +11,32 @@ SET provider_account = (
 WHERE provider_connection_id IS NOT NULL;
 
 -- A row reopened onto a later connection names that connection's feed. The journal entries of the reopening hold the feed it had before.
-UPDATE transaction_links
-SET provider_account = (
-    SELECT json_extract(feed.old_value, '$')
-    FROM transactions
-    JOIN journal_entries AS moved ON moved.account_id = transactions.account_id AND moved.field = 'provider_connection'
-        AND json_extract(moved.old_value, '$') = transaction_links.provider_connection_id
-    JOIN journal_entries AS feed ON feed.batch_id = moved.batch_id AND feed.account_id = moved.account_id
+WITH earlier AS MATERIALIZED (
+    SELECT moved.account_id, json_extract(moved.old_value, '$') AS provider_connection_id,
+        json_extract(feed.old_value, '$') AS provider_account, max(moved.id)
+    FROM journal_entries AS moved
+    CROSS JOIN journal_entries AS feed ON feed.batch_id = moved.batch_id AND feed.account_id = moved.account_id
         AND feed.field = 'provider_account'
-    WHERE transactions.id = transaction_links.transaction_id
-    ORDER BY moved.id DESC
-    LIMIT 1
+    WHERE moved.field = 'provider_connection'
+    GROUP BY 1, 2
 )
-WHERE provider_connection_id IS NOT NULL AND provider_account IS NULL;
+UPDATE transaction_links
+SET provider_account = earlier.provider_account
+FROM earlier JOIN transactions ON transactions.account_id = earlier.account_id
+WHERE transactions.id = transaction_links.transaction_id
+    AND earlier.provider_connection_id = transaction_links.provider_connection_id
+    AND transaction_links.provider_account IS NULL;
 
 -- One live link per feed on a transaction, so an ended feed of a connection and its live one can each link the same purchase.
 DROP INDEX transaction_links_one_live_per_provider;
 
 CREATE UNIQUE INDEX transaction_links_one_live_per_feed ON transaction_links (transaction_id, provider_connection_id, provider_account)
+WHERE provider_connection_id IS NOT NULL AND removed_at IS NULL;
+
+-- An identifier is unique among the live links of its feed: the provider can send one identifier for an ended feed and for the live one.
+DROP INDEX transaction_links_by_live_provider_identifier;
+
+CREATE UNIQUE INDEX transaction_links_by_live_feed_identifier ON transaction_links (provider_connection_id, provider_account, source_identifier)
 WHERE provider_connection_id IS NOT NULL AND removed_at IS NULL;
 
 DROP TRIGGER transaction_links_name_one_source;
@@ -49,12 +57,13 @@ BEGIN
     SELECT RAISE(ABORT, 'a link names exactly one source with its identifier, none for a CSV row, a provider link names its feed, and a file link joins a transaction of its account');
 END;
 
--- A provider link always names a feed. The feed changes only when the provider sends the same identifier for the account's new feed.
+-- A provider link always names a feed, and never another one.
 CREATE TRIGGER transaction_links_name_their_feed
 BEFORE UPDATE ON transaction_links
 WHEN (NEW.provider_connection_id IS NULL) IS NOT (NEW.provider_account IS NULL)
+    OR NEW.provider_account IS NOT OLD.provider_account
 BEGIN
-    SELECT RAISE(ABORT, 'a provider link names its feed, and a file link has none');
+    SELECT RAISE(ABORT, 'a provider link names its feed and keeps it, and a file link has none');
 END;
 
 -- Stops the upgrade when a stored provider link has no feed: this changes no value, and the trigger above refuses such a link.

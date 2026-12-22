@@ -330,7 +330,7 @@ impl Journal<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The transaction that holds the purchase `kept` held: the one it is marked as a duplicate of, or, when it is not counted, the one that holds the newest link of an identifier whose provider link to `kept` ended after `target`, as a link move leaves it (ADR-0006 decision 11), whether or not that newest link has ended since. A move made before `target`, the mark, is not followed: the mark was made with it in place. None when `kept` holds it still.
+    /// The transaction that holds the purchase `kept` held: the one it is marked as a duplicate of, or, when it is not counted, the one that holds the newest link of a feed's identifier whose link to `kept` ended after `target`, as a link move leaves it (ADR-0006 decision 11), whether or not that newest link has ended since. A move made before `target`, the mark, is not followed: the mark was made with it in place. None when `kept` holds it still.
     fn leads_to(
         &self,
         target: BatchId,
@@ -346,6 +346,7 @@ impl Journal<'_> {
                  FROM transaction_links AS ended
                  JOIN transaction_links AS newest
                      ON newest.provider_connection_id = ended.provider_connection_id
+                     AND newest.provider_account = ended.provider_account
                      AND newest.source_identifier = ended.source_identifier
                  WHERE ended.transaction_id = ?1 AND ended.provider_connection_id IS NOT NULL
                      AND ended.removed_at IS NOT NULL
@@ -358,6 +359,7 @@ impl Journal<'_> {
                      AND newest.id = (
                          SELECT max(later.id) FROM transaction_links AS later
                          WHERE later.provider_connection_id = ended.provider_connection_id
+                             AND later.provider_account = ended.provider_account
                              AND later.source_identifier = ended.source_identifier
                      )
                      AND NOT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)
