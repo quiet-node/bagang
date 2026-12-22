@@ -456,7 +456,7 @@ async fn refused(database: &Database, session: &SignIn, now: Timestamp) -> Watch
 
 /// Finishes a repair that Plaid reports finished: one owner batch, or, when its connection was removed meanwhile, the sign-in ends as expired with no batch.
 async fn repaired(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
-    match database.finish_repair(session, now).await {
+    match database.finish_repair_of(session, now).await {
         Ok(Ok(RepairEnd::Finished)) => {
             tracing::info!(op = "repair_connection", "a bank connection was repaired");
             Watch::Done

@@ -642,7 +642,7 @@ impl Setup {
 
     fn finish_repair(&self, id: SignInId) -> RepairEnd {
         self.database
-            .finish_repair(&self.read(id).unwrap(), at(7))
+            .finish_repair(id, at(7))
             .blocking_recv()
             .unwrap()
             .unwrap()

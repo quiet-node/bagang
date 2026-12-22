@@ -526,7 +526,7 @@ impl Database {
 
 impl Database {
     /// Finishes the waiting repair `session`, which Plaid reports finished in update mode, in one owner batch that cannot be undone (ADR-0013 decisions 6 and 13): journals the time of the repair on its connection, clears the connection's need of repair and its error, and marks the session finished. The connection's access token is kept, and no connection is made. Nothing changes when the session is no longer waiting or a restore replaced it.
-    pub(crate) fn finish_repair(
+    pub(crate) fn finish_repair_of(
         &self,
         session: &SignIn,
         now: Timestamp,
