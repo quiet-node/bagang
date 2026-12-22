@@ -12,9 +12,9 @@
 - **Amended:** 2026-12-07, decision 28 measured again after the tests of the local hooks joined the tests job: 1 or 2 macOS minutes a run, budgeted at 2, about 72 runs a month
 - **Amended:** 2026-12-08, decisions 27 and 28: the repository is public since 2026-12-07, standard GitHub-hosted runners are free in a public repository, and the ruleset requires the green check, so the allowance and the local record apply only if the repository is private again (ticket #5)
 - **Amended:** 2026-12-08, by the owner's decision in chat to switch to milestone trials: only the pull request that closes a milestone ticket waits for the owner's trial ([ADR-0021](0021-gates-and-harness-build-order.md) decision 12), in the Context, decision 25 items 2, 5, and 6, decision 26, and the Consequences
+- **Amended:** 2026-12-22, by the owner's decision in chat on that date, no macOS test runs on a pull request: the required check runs the tests on Linux only, the macOS tests run each night on the default branch and in the release workflow, and they return to the required check before work with a real bank starts (decisions 22 and 25, Consequences; decision 28 describes the runs before this date) (#346)
 - **Amended:** 2026-12-21, a skipped money check cites an open `money-loss` ticket, and no release while one is open (decision 29, ticket #214)
 - **Amended:** 2026-12-21, decision 30: a new storage operation that reads or writes a variable number of rows gets a scaling test (ticket #219)
-- **Amended:** 2026-12-22, by the owner's decision in chat on 2026-12-22 to shorten the wait for macOS runners: the required check runs on Linux only for a pull request that changes no product code, and the advisory scaling tests run on macOS on the default branch only (decisions 22, 25 item 4, and 30, and the Consequences)
 
 ## Context
 
@@ -60,7 +60,7 @@ The tests that these decisions require are listed in `.github/required-tests.txt
 
 ### CI machines
 
-22. **The required check runs on Linux and on macOS.** macOS runs the full-flush path that Linux does not have ([ADR-0011](0011-database-access.md)). A pull request that changes no product code runs it on Linux only; [ADR-0021](0021-gates-and-harness-build-order.md) decision 7 lists the paths that count as no product code. Every push to the default branch runs it on both.
+22. **The required check runs the tests on Linux. The macOS tests run each night and at a release.** macOS runs the full-flush path that Linux does not have ([ADR-0011](0011-database-access.md)). Since 2026-12-22, by the owner's decision in chat, no pull request runs a macOS job, because GitHub's macOS runners were often never assigned and the wait blocked every pull request. In its place, `nightly-macos.yml` runs the tests on the default branch each night and on demand, blocking no pull request, and the release workflow runs the tests on macOS at the tagged commit before it builds the macOS program, so no macOS program is released from a commit without a green macOS test run. The macOS tests return to the required check, on every pull request, before work with a real bank starts (ticket #351); a failure they show then is fixed at that point.
 23. **The Linux ARM build runs at release** ([ADR-0022](0022-release-pipeline.md)).
 
 ### Coverage
@@ -73,7 +73,7 @@ The tests that these decisions require are listed in `.github/required-tests.txt
     1. The implementation is complete, and the fast checks and the targeted tests for the new code pass.
     2. For a pull request that closes a milestone ticket ([ADR-0021](0021-gates-and-harness-build-order.md) decision 12), the owner has tried the change in a trial worktree at the head commit and confirmed that it works.
     3. The required tests for the areas it touches, and the coverage, are added to the same pull request.
-    4. The required check passes: on Linux and macOS for a pull request that changes product code, and on Linux for one that changes none (decision 22). For a pull request that changes no product code, the recorded stand-in of decision 27 also counts.
+    4. The required check passes (the tests run on Linux, decision 22), or, for a pull request that changes no product code, the recorded stand-in of decision 27 exists.
     5. The owner approves after the last push ([ADR-0021](0021-gates-and-harness-build-order.md), decisions 10 to 12). Deferred until the repository is public; until then, the merge rules of ADR-0021 decision 21 apply.
     6. A review round that ended clean is recorded on the pull request ([ADR-0027](0027-pull-request-review.md)). For product code the review runs after item 3, and also after item 2 for a pull request that closes a milestone ticket; for a pull request with no product code it runs once CI is green, or its recorded stand-in (decision 27) exists (ADR-0027 decision 13).
 26. **A test-first area is the exception.** Its tests are written before its code and are in the pull request before the review runs and, for a milestone ticket, when the owner tries the change.
@@ -91,7 +91,7 @@ The tests that these decisions require are listed in `.github/required-tests.txt
 
 ### Scaling tests
 
-30. **A new storage operation that reads or writes a variable number of rows gets a scaling test.** It runs the operation on real SQLite at N and at 10N rows, counts SQLite virtual machine steps with `Connection::progress_handler`, and asserts that the count at 10N is under 25 times the count at N (linear work grows 10 times, quadratic 100 times). It reads no clock, so it cannot flake on a shared runner. The scaling tests live in `src/storage/scaling_tests.rs`. They run in the advisory CI job `scaling` (the checks `scaling tests (advisory, ubuntu-latest)` and `scaling tests (advisory, macos-latest)`) (`cargo test -- --ignored`), outside the required check; the macOS one runs on the default branch only. They become part of the required check by a later harness pull request, after the step ratios stay identical across runs for 3 days and one runner image update, and a product pull request then removes their `#[ignore]`.
+30. **A new storage operation that reads or writes a variable number of rows gets a scaling test.** It runs the operation on real SQLite at N and at 10N rows, counts SQLite virtual machine steps with `Connection::progress_handler`, and asserts that the count at 10N is under 25 times the count at N (linear work grows 10 times, quadratic 100 times). It reads no clock, so it cannot flake on a shared runner. The scaling tests live in `src/storage/scaling_tests.rs`. They run in the advisory CI job `scaling` (the checks `scaling tests (advisory, ubuntu-latest)` and `scaling tests (advisory, macos-latest)`) (`cargo test -- --ignored`), outside the required check. They become part of the required check by a later harness pull request, after the step ratios stay identical across runs for 3 days and one runner image update, and a product pull request then removes their `#[ignore]`.
 
 ## Alternatives considered
 
@@ -107,8 +107,7 @@ The tests that these decisions require are listed in `.github/required-tests.txt
 - The upgrade test grows by one stored database with each release.
 - Recorded Plaid responses can fall behind Plaid's real answers. The Sandbox workflow is how the owner finds out.
 - A pull request can fail the required check on coverage until its tests are added. That is expected while the change is built with fast checks.
-- For a pull request that changes product code, the required check waits for both the Linux and the macOS machine.
-- A fault that only macOS shows in a change with no product code is found by the run on the default branch, after the merge.
+- The required check waits for the Linux machine only. A fault that only macOS shows is found by the nightly run or by the release, not by the pull request, until decision 22 switches the macOS tests back on.
 
 ## Open items
 

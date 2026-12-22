@@ -85,7 +85,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,6 +93,10 @@ jobs:
           persist-credentials: false
       - name: Install the pinned compiler
         run: rustup toolchain install
+      # The macOS pull request tests are off (ADR-0026 decision 22), so a release tests the tagged commit on macOS before it builds the program: no macOS program ships from a commit without a green macOS test run.
+      - name: Run the tests on macOS
+        if: runner.os == 'macOS'
+        run: cargo test --locked
       - name: Record the C library the program links against
         if: runner.os == 'Linux'
         run: ldd --version | head -n 1
