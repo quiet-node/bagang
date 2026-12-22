@@ -276,6 +276,18 @@ async fn a_run_after_the_clock_was_set_back_that_could_not_be_recorded_is_not_re
     assert_eq!(setup.backup_count(), 2);
 }
 
+#[tokio::test]
+async fn an_owners_backup_that_failed_after_the_daily_one_is_tried_again_15_minutes_later() {
+    let setup = Setup::new();
+    check(&setup, &setup.backups(), 0).await;
+    let failed = setup.database.backup(&setup.unreachable(), at(60)).await;
+    assert!(failed.is_err());
+    check(&setup, &setup.backups(), 74).await;
+    assert_eq!(setup.backup_count(), 1);
+    check(&setup, &setup.backups(), 75).await;
+    assert_eq!(setup.backup_count(), 2);
+}
+
 // The bank poll (ADR-0013 decision 8, ADR-0023 decision 12).
 
 /// Checks once at `minute` with a Plaid client pointed at a stand-in that answers with `replies`.
@@ -681,6 +693,88 @@ async fn a_bank_connected_after_a_restore_of_a_backup_with_no_poll_is_read_at_th
     testing::make_poll_due(&path, at(1));
     let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
+}
+
+#[tokio::test]
+async fn a_bank_connected_while_the_poll_waits_to_save_its_run_is_read_at_the_next_check() {
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    let first = testing::add_connection(&path, "item-1", "sentinel-first-token");
+    testing::add_account(&path, first, "account-checking-1");
+    check_with_bank_tokens(&setup, vec![sync_page()], 0).await;
+    testing::make_poll_due(&path, at(1));
+    // The connect holds the write lock while the poll, which has nothing to sync, ends and waits to save its run.
+    let connect = rusqlite::Connection::open(&path).unwrap();
+    connect
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id)
+             SELECT 'sandbox', 'item-2', 'sentinel-second-token', max(id) FROM batches;",
+        )
+        .unwrap();
+    let (tokens, ()) = tokio::join!(check_with_bank_tokens(&setup, vec![], 1), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        connect.execute_batch("COMMIT").unwrap();
+    });
+    assert!(tokens.is_empty());
+    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
+    assert_eq!(tokens, ["sentinel-second-token"]);
+}
+
+/// Makes every later write of the bank poll's run fail. A connect or a repair can still make the poll due.
+fn fail_to_record_the_poll(path: &Path) {
+    execute(
+        path,
+        "CREATE TRIGGER test_fail_first_record BEFORE INSERT ON scheduled_jobs WHEN NEW.name = 'bank_poll'
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;
+         CREATE TRIGGER test_fail_record BEFORE UPDATE OF last_run_at ON scheduled_jobs WHEN NEW.name = 'bank_poll'
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    );
+}
+
+#[tokio::test]
+async fn a_bank_connected_after_a_poll_that_could_not_be_recorded_is_read_at_the_next_check() {
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    check_with_bank(&setup, vec![], 0).await;
+    fail_to_record_the_poll(&path);
+    check_with_bank(&setup, vec![], 4 * 60).await;
+    assert_eq!(setup.job(Job::BankPoll).await.unwrap().last_run_at, at(0));
+    let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
+    testing::add_account(&path, connection, "account-checking-1");
+    testing::make_poll_due(&path, at(4 * 60 + 1));
+    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 4 * 60 + 1).await;
+    assert_eq!(tokens, ["sentinel-access-token"]);
+}
+
+#[tokio::test]
+async fn a_poll_that_could_save_nothing_is_not_repeated_before_15_minutes() {
+    use crate::plaid::tests::Reply;
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
+    testing::add_account(&path, connection, "account-checking-1");
+    fail_to_record_the_poll(&path);
+    execute(
+        &path,
+        "CREATE TRIGGER test_fail_sync_error BEFORE UPDATE OF last_error ON provider_connections
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    );
+    for (minute, tokens) in [
+        (0, vec!["sentinel-access-token"]),
+        (1, vec![]),
+        (14, vec![]),
+        (15, vec!["sentinel-access-token"]),
+    ] {
+        let failed = vec![Reply::status(500, "{}")];
+        let sent = check_with_bank_tokens(&setup, failed, minute).await;
+        assert_eq!(sent, tokens, "at minute {minute}");
+    }
+    assert_eq!(setup.job(Job::BankPoll).await, None);
+    assert_eq!(testing::connection(&path, connection).last_error, None);
 }
 
 #[tokio::test]
