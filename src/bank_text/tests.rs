@@ -17,6 +17,14 @@ fn keeps_the_text_exactly_as_received() {
     );
 }
 
+#[test]
+fn a_tool_s_input_schema_describes_it_as_a_string() {
+    let schema = <BankText as rmcp::schemars::JsonSchema>::json_schema(
+        &mut rmcp::schemars::SchemaGenerator::default(),
+    );
+    assert_eq!(schema, serde_json::json!({"type": "string"}));
+}
+
 fn served(text: &str) -> String {
     let value = serde_json::to_value(BankText::new(text.to_owned())).unwrap();
     value.as_str().unwrap().to_owned()
