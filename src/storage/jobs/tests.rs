@@ -142,3 +142,20 @@ fn optimize_runs_on_the_write_connection() {
     let database = ready(&dir);
     database.optimize().blocking_recv().unwrap().unwrap();
 }
+
+#[test]
+fn a_backup_made_before_the_daily_one_is_due_moves_the_next_one_a_day_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = ready(&dir);
+    for minute in [0, 60] {
+        database
+            .record_job(Job::Backup, at(minute), Ok(()))
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        stored(&database, Job::Backup).unwrap().next_try_at,
+        at(60 + 24 * 60)
+    );
+}
