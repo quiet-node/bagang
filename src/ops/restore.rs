@@ -44,7 +44,7 @@ pub(crate) struct RestoreDone {
     pub(crate) notice: &'static str,
 }
 
-/// Checks the backup as a restore of it would, refusing what the restore refuses, and names every provider connection made after the backup, which the restore would lose. It changes nothing. An owner command, which the restore command runs before the restore.
+/// Checks the backup as a restore of it would, except that a cancelled bank sign-in of another Plaid environment is left to the restore, which knows the time, and names every provider connection made after the backup, which the restore would lose. It changes nothing. An owner command, which the restore command runs before the restore.
 pub(crate) async fn check_restore(
     database: &Arc<Database>,
     caller: Caller,

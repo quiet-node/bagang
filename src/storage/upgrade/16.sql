@@ -6,6 +6,6 @@ CREATE TABLE connections_to_remove (
     environment TEXT NOT NULL CHECK (environment IN ('sandbox', 'production'))
 ) STRICT;
 
--- `settled` is 1 once Plaid needs to be asked nothing more about a cancelled connect: its connection was handed to `connections_to_remove`, its public token was refused, its time is past, or a restore cancelled it. A restore takes the value of a connect the replaced database held as cancelled from that database. One cancelled before this step is settled, as a restore may have cancelled it and its connection may then be one in use.
-ALTER TABLE sign_in_sessions ADD COLUMN settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1));
-UPDATE sign_in_sessions SET settled = 1 WHERE state = 'cancelled';
+-- `settled` is 0 while Plaid may still have to be asked about a cancelled connect. It is 1 once the engine knows what became of it: its connection was handed to `connections_to_remove`, its public token was refused, or its time is past. It is 2 when a restore cancelled it and set it aside: Plaid is not asked, as its connection may be one in use, and the engine does not know what became of it. A restore takes a 0 or a 1 of the replaced database over that of the backup, never a 2. One cancelled before this step is set aside, as a restore may have cancelled it.
+ALTER TABLE sign_in_sessions ADD COLUMN settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1, 2));
+UPDATE sign_in_sessions SET settled = 2 WHERE state = 'cancelled';

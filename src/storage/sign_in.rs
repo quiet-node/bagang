@@ -426,7 +426,7 @@ impl Database {
     pub(crate) fn settle_past(&self, since: Timestamp) -> Reply<Result<(), StorageError>> {
         keep(self, move |tx| {
             tx.execute(
-                "UPDATE sign_in_sessions SET settled = 1 WHERE state = 'cancelled' AND expires_at <= ?1",
+                "UPDATE sign_in_sessions SET settled = 1 WHERE kind = 'connect' AND state = 'cancelled' AND settled = 0 AND expires_at <= ?1",
                 [since.as_millisecond()],
             )?;
             Ok(())

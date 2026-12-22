@@ -129,6 +129,8 @@ pub(crate) async fn connect_bank(
     now: Timestamp,
 ) -> Result<SignInStarted, OpError> {
     owner_only(&caller)?;
+    // Held until the sign-in is stored, so keys of another environment are not stored meanwhile.
+    let _turn = bank.turn().await;
     let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
     let open = database
         .read(|reader| reader.open_sign_in())

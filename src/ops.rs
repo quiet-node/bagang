@@ -282,7 +282,7 @@ pub(crate) enum OpError {
     BackupNewer { found: u32, known: u32 },
     /// The backup named for a restore holds bank connections, or a cancelled bank sign-in that may still make one, of another Plaid environment than this data folder (ADR-0017 decision 15).
     #[error(
-        "the backup holds bank connections made in Plaid's {} environment, and this data folder belongs to the {} environment",
+        "the backup holds bank connections, or a cancelled bank sign-in that may still make one, of Plaid's {} environment, and this data folder belongs to the {} environment",
         backup.as_str(),
         keys.as_str()
     )]

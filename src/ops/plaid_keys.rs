@@ -46,6 +46,8 @@ pub(crate) async fn set_plaid_keys(
         client_id: request.client_id,
         secret: request.secret,
     };
+    // Held until the keys are stored, so no connect is started under the old keys meanwhile.
+    let _turn = bank.turn().await;
     let held = database
         .read(move |reader| {
             let mut held = reader.connection_environments()?;
@@ -63,7 +65,6 @@ pub(crate) async fn set_plaid_keys(
         .create_session(SessionKind::Connect, now)
         .await
         .map_err(refused)?;
-    let _turn = bank.turn().await;
     let replaced = key_file::read(data_dir)
         .map(|stored| stored.is_some())
         .unwrap_or(true);
