@@ -6381,6 +6381,74 @@ fn excluding_the_source_a_chain_of_marks_ends_at_is_refused_while_any_row_of_the
     assert_eq!(setup.counted(), (1, 400));
 }
 
+/// A file's two equal purchases, each marked as a duplicate of its own row of the first file, and one of them reported again by a third: the copy added holds one purchase, not both, so it does not let the first file be excluded. The hint leaves both purchases of the second file counted: mark the copy as a duplicate of the kept row, undo the mark, and mark the kept row as a duplicate of the row that counts again (ADR-0006 decision 15, issue #290).
+#[test]
+fn excluding_a_file_that_keeps_two_marked_purchases_is_refused_while_one_copy_reported_again_counts()
+ {
+    let setup = setup();
+    let import = |amounts: &[i64]| {
+        let rows = amounts
+            .iter()
+            .map(|amount| row(None, *amount, "2026-12-01", "COFFEE"))
+            .collect();
+        setup
+            .import(setup.account, Format::Csv, rows)
+            .unwrap()
+            .import
+    };
+    let first = import(&[400, 400]);
+    import(&[450, 450]);
+    let first_mark = setup.mark(TransactionId(3), TransactionId(1));
+    let second_mark = setup.mark(TransactionId(4), TransactionId(2));
+    import(&[450]);
+    assert_eq!(setup.counted(), (3, 1250));
+    setup.exclusion_refused(first, 3, 1);
+    mark(&setup, 5, 1);
+    setup.undo_mark(first_mark).unwrap();
+    mark(&setup, 1, 3);
+    assert_eq!(setup.counted(), (2, 850));
+    setup.exclusion_refused(first, 4, 2);
+    setup.undo_mark(second_mark).unwrap();
+    let (Some(_), true) = setup.exclude(first).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    assert_eq!(
+        setup.counted(),
+        (2, 900),
+        "the second file reports two purchases"
+    );
+}
+
+/// A file reports two equal purchases, the first marked as a duplicate of the first file's row, and a third file reports both again: the copy it adds is the one no source of the marked row reports, and joining that one, not the row both files report, leaves both purchases counted once the first file is excluded (ADR-0006 decision 15, issue #290).
+#[test]
+fn excluding_a_file_after_joining_the_copy_the_marked_row_s_file_does_not_report_counts_both_purchases()
+ {
+    let setup = setup();
+    let import = |amounts: &[i64]| {
+        let rows = amounts
+            .iter()
+            .map(|amount| row(None, *amount, "2026-12-01", "COFFEE"))
+            .collect();
+        setup
+            .import(setup.account, Format::Csv, rows)
+            .unwrap()
+            .import
+    };
+    let first = import(&[400]);
+    import(&[450, 450]);
+    let marked = setup.mark(TransactionId(2), TransactionId(1));
+    import(&[450, 450]);
+    assert_eq!(setup.counted(), (3, 1300));
+    setup.exclusion_refused(first, 2, 1);
+    mark(&setup, 4, 1);
+    setup.undo_mark(marked).unwrap();
+    mark(&setup, 1, 2);
+    let (Some(_), true) = setup.exclude(first).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    assert_eq!(setup.counted(), (2, 900));
+}
+
 #[test]
 fn excluding_a_file_that_holds_both_a_marked_row_and_the_row_it_keeps_is_accepted_and_its_undo_counts_the_purchase_once()
  {
@@ -8876,6 +8944,33 @@ fn every_order_lets_a_separation_that_would_count_a_row_twice_stand() {
         Step::Mark(0, 0),
         Step::Reimport(0),
         Step::Separate(0),
+    ])
+    .unwrap();
+}
+
+/// #290, ADR-0006 decision 15: file B reports 101, which the owner marks as a duplicate of file A's 100, and B is imported again while the mark stands, so its row is added again and counts. Excluding A is refused, and so is the undo of the mark. The hint, mark the added copy as a duplicate of A's row, undo the first mark, mark A's row as a duplicate of B's, then exclude again, keeps the purchase counted once.
+#[test]
+fn every_order_excludes_a_file_whose_marked_row_was_reported_again_by_another_file() {
+    every_order(vec![
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Mark(1, 0),
+        Step::Reimport(1),
+        Step::Exclude(0),
+    ])
+    .unwrap();
+}
+
+/// #290, ADR-0006 decision 15: a third file reports both the kept row and the marked row again, and is then the only live source of the kept one and of the copy it added. Excluding it is refused, and so is the undo of the mark. The hint, mark that copy as a duplicate of the kept row, undo the first mark, mark the kept row as a duplicate of the row that counts again, then exclude again, keeps the purchase counted once.
+#[test]
+fn every_order_excludes_the_file_that_alone_reported_a_marked_row_and_its_kept_row_again() {
+    every_order(vec![
+        Step::Import(vec![(1, 1)]),
+        Step::Import(vec![(0, 1)]),
+        Step::Mark(0, 1),
+        Step::Import(vec![(0, 1), (1, 1)]),
+        Step::Exclude(1),
+        Step::Exclude(2),
     ])
     .unwrap();
 }

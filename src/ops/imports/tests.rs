@@ -700,6 +700,12 @@ async fn excluding_the_only_source_of_the_transaction_a_live_row_is_marked_onto_
         "{refused:?}"
     );
     assert!(refused.hint().contains("bagang undo <batch> --owner"));
+    assert!(
+        refused
+            .hint()
+            .contains("bagang duplicate <copy> --of <other>"),
+        "the way on when the undo of the mark is refused"
+    );
     assert_eq!(
         batches(&fixture.path).len(),
         batches_before,
