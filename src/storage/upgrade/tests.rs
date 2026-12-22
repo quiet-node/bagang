@@ -1117,3 +1117,61 @@ fn the_feed_step_cancels_the_upgrade_when_it_cannot_fill_a_link() {
         .unwrap();
     assert_eq!(links, 4);
 }
+
+/// The database steps the feed step takes to fill `size` links of a reopened row, with as many unrelated journal entries after the reopening.
+fn feed_step_cost(size: i64) -> u64 {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let (_dir, mut conn) = before_feed_step();
+    reopen(&conn, 2, 2, "acc-2");
+    conn.execute(
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier, removed_at)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         SELECT 1, 1, 'old-' || i, 5 FROM n",
+        [size],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         SELECT 1, 1, 'category', NULL, '1' FROM n",
+        [size],
+    )
+    .unwrap();
+    let steps = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&steps);
+    conn.progress_handler(
+        1,
+        Some(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    run(&mut conn, &STEPS[..=feed_step()]).unwrap();
+    steps.load(Ordering::Relaxed)
+}
+
+/// Ten times the links and journal entries cost about ten times the work, not a hundred times.
+#[test]
+fn the_feed_step_s_cost_grows_with_the_size_of_the_database() {
+    let (small, large) = (feed_step_cost(100), feed_step_cost(1_000));
+    assert!(large < small * 20, "{small} steps, then {large}");
+}
+
+/// Two feeds of one connection can each hold an identifier live, and one feed holds it once.
+#[test]
+fn an_identifier_is_unique_among_the_live_links_of_its_feed() {
+    let (_dir, mut conn) = before_feed_step();
+    run(&mut conn, STEPS).unwrap();
+    let insert = |feed: &str| {
+        conn.execute(
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier)
+             VALUES (2, 1, ?1, 't-1')",
+            [feed],
+        )
+    };
+    insert("acc-1").unwrap_err();
+    insert("acc-2").unwrap();
+}
