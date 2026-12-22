@@ -1006,3 +1006,46 @@ fn step_15_keeps_refused_provider_transactions_frozen_and_journaled() {
         ]
     );
 }
+
+/// Step 16 gives each provider connection the time its own last sync failed (ADR-0013 decision 8). A connection stored before the step has none, and keeps every other value.
+#[test]
+fn step_16_adds_when_a_connection_s_sync_last_failed_and_keeps_every_connection() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(16)).unwrap();
+    let prior = user_version(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, cursor, last_ok_at, last_error, created_batch_id)
+             VALUES (1, 'sandbox', 'item-1', 'token', 'c1', 5, 'the bank failed', 1);",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: prior,
+            to: SCHEMA_VERSION
+        }
+    );
+    let row: (String, String, Option<i64>, Option<String>, Option<i64>) = conn
+        .query_row(
+            "SELECT provider_item, cursor, last_ok_at, last_error, last_failed_at FROM provider_connections WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        row,
+        (
+            "item-1".to_owned(),
+            "c1".to_owned(),
+            Some(5),
+            Some("the bank failed".to_owned()),
+            None
+        )
+    );
+    conn.execute(
+        "UPDATE provider_connections SET last_failed_at = 9 WHERE id = 1",
+        [],
+    )
+    .unwrap();
+}
