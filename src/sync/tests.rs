@@ -742,7 +742,7 @@ async fn a_locked_or_unfinished_login_tells_the_owner_what_to_do_and_asks_for_no
         ("error_item_locked.json", "unlock"),
         (
             "error_insufficient_credentials.json",
-            "connect the bank again",
+            "run bagang bank repair",
         ),
     ] {
         let setup = setup();
@@ -757,6 +757,12 @@ async fn a_locked_or_unfinished_login_tells_the_owner_what_to_do_and_asks_for_no
                 !reason.contains("connect the bank"),
                 "unlocking is the only step: {reason}"
             );
+        } else {
+            // A second sign-in at a connected bank is refused, so connecting comes only after a removal.
+            let repair = reason.find("bagang bank repair").unwrap();
+            let remove = reason.find("bagang bank remove").unwrap();
+            assert!(repair < remove, "{reason}");
+            assert!(!reason.contains("connect the bank again"), "{reason}");
         }
         assert_eq!(
             connection(setup.path(), setup.connection)
@@ -767,7 +773,7 @@ async fn a_locked_or_unfinished_login_tells_the_owner_what_to_do_and_asks_for_no
         assert_eq!(
             repair_times(setup.path(), setup.connection),
             (None, None),
-            "{file}: update mode does not fix it"
+            "{file}: Plaid does not say that update mode fixes it"
         );
     }
 }

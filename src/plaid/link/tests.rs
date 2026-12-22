@@ -185,7 +185,7 @@ async fn a_session_not_started_or_not_finished_is_waiting() {
 }
 
 #[tokio::test]
-async fn a_finished_connect_session_gives_its_public_token() {
+async fn a_finished_connect_session_gives_its_public_token_and_its_institution() {
     for (name, token) in [
         (
             "link_token_get_connected.json",
@@ -194,10 +194,13 @@ async fn a_finished_connect_session_gives_its_public_token() {
         ("link_token_get_legacy.json", "public-token-placeholder-2"),
     ] {
         let result = result_of(name).await;
-        assert!(!format!("{result:?}").contains("placeholder"), "{name}");
+        let printed = format!("{result:?}");
+        assert!(!printed.contains("public-token"), "{name}");
+        assert!(printed.contains("\"institution-placeholder-1\""), "{name}");
         match result {
             SessionResult::Finished {
                 public_token: Some(public_token),
+                ..
             } => assert_eq!(public_token.expose(), token, "{name}"),
             other => panic!("{name}: {other:?}"),
         }
@@ -208,7 +211,10 @@ async fn a_finished_connect_session_gives_its_public_token() {
 async fn a_finished_repair_session_has_no_public_token() {
     assert!(matches!(
         result_of("link_token_get_repaired.json").await,
-        SessionResult::Finished { public_token: None }
+        SessionResult::Finished {
+            public_token: None,
+            ..
+        }
     ));
 }
 
@@ -240,7 +246,8 @@ async fn a_success_in_any_session_wins_over_an_exit_in_another() {
         matches!(
             result,
             SessionResult::Finished {
-                public_token: Some(_)
+                public_token: Some(_),
+                ..
             }
         ),
         "{result:?}"

@@ -426,6 +426,10 @@ pub(crate) enum OpError {
     /// The answers do not name, for each new account with a closed match, one of its matches or none, each closed account once.
     #[error("the answers do not fit the sign-in's questions")]
     SignInAnswersInvalid,
+    /// The bank sign-in finished at a bank that already has a live connection, so it was refused and nothing of it was stored (ADR-0013 decision 5).
+    #[error("this bank is already connected as connection {}, so the second sign-in was refused and nothing was added", connection.0)]
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #326"))]
+    BankAlreadyConnected { connection: ConnectionId },
     /// No bank connection has this identifier.
     #[error("no bank connection has this identifier")]
     ConnectionNotFound,
@@ -623,6 +627,7 @@ impl OpError {
             Self::SignInNotFound => "sign_in_not_found",
             Self::SignInNotWaiting { .. } => "sign_in_not_waiting",
             Self::SignInAnswersInvalid => "sign_in_answers_invalid",
+            Self::BankAlreadyConnected { .. } => "bank_already_connected",
             Self::ConnectionNotFound => "connection_not_found",
             Self::ConnectionRemoved => "connection_removed",
             Self::BatchNotFound { .. } => "batch_not_found",
@@ -777,6 +782,9 @@ impl OpError {
             }
             Self::SignInAnswersInvalid => {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
+            }
+            Self::BankAlreadyConnected { .. } => {
+                "to sign in again or to share one more account, run bagang bank repair <connection>; if the repair fails, run bagang bank remove <connection> and then bagang bank connect"
             }
             Self::ConnectionNotFound => {
                 "name a bank connection by the identifier bagang sync-status --owner shows for it"
