@@ -8,7 +8,7 @@
 - **Amended:** 2026-12-08, a finished backup is kept where no agent's tools reach (decision 4; readiness audit, finding SEC-3)
 - **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository ([ADR-0022](0022-release-pipeline.md) decision 1, #11) (Alternatives, Consequences)
 - **Amended:** 2026-12-11, restore asks before it loses a provider connection made after the backup, refuses with no terminal unless given `--yes`, and the server refuses a restore whose request does not accept each connection it loses (decision 15; #151)
-- **Amended:** 2026-12-22, a key removed in the database a restore replaces stays removed, and works again only where that database holds no record of the removal, such as on a new machine (decision 15, Consequences; readiness audit, finding SEC-4; #314)
+- **Amended:** 2026-12-22, a key removed in the database a restore replaces stays removed; a key removed after the backup works again only where the replaced database holds no record of the removal, such as on a new machine (decision 15, Consequences; readiness audit, finding SEC-4; #314)
 
 ## Context
 
