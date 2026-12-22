@@ -23,12 +23,17 @@ old side is the merge base with the head's test files (`src/**/tests.rs`, `tests
 copied onto it, or, when that does not build, the merge base with the changes that the pull
 request's first commit made to other files applied, and the same copy. The fallback replays the
 first commit on the merge base, not the commit itself, so a change of the default branch that the
-pull request merged stays on the old side with the head's test files that hold its tests. When
-that does not build, or the changes do not apply, the last attempt is the first commit itself with
-the same copy. A pull request of one commit has no such fallback, and merge commits are never its
-first commit. A copied `src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its
-parent module when the old code does not declare it. The head and the old side build in separate target
-directories, so a test that runs the crate's own binary runs that side's binary. Each
+pull request merged stays on the old side with the head's test files that hold its tests. When the
+changes conflict only in documents (`.md` files outside `src/`), the old side keeps the lines of
+both versions of each conflicting part. No commit holds that text, so a new test that fails there
+also runs with those documents as the first commit has them, and as the merge base has them, and a
+pass on either counts as a pass on the old side. A conflict in any other file stops the replay, and
+so does a document that git cannot merge as text, such as one that a side deleted. When that does
+not build, or the changes do not apply, the last attempt is the first commit itself with the same
+copy. A pull request of one commit has no such fallback, and merge commits are never its first
+commit. A copied `src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its parent module when
+the old code does not declare it. The head and the old side build in separate target directories, so
+a test that runs the crate's own binary runs that side's binary. Each
 new test runs alone (`--exact`), twice on each side, and a run that lasts longer than
 `TEST_TIMEOUT` seconds (120 by default) counts as a failure. It must fail both times on
 the old side and pass both times at the head. A test listed under
@@ -54,6 +59,8 @@ RUNS = 2
 TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
 TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)$")
 CODE_FILES = re.compile(r"^(?:src|tests)/")
+# Git attributes that merge a conflicting document by keeping the lines of both versions.
+DOCUMENT_ATTRIBUTES = "*.md merge=union\n/src/** !merge\n"
 RESULT = re.compile(
     r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; \d+ filtered out"
 )
@@ -193,10 +200,32 @@ def run(command, cwd, env=None, check=False, timeout=None):
     return result
 
 
+def quoted(word):
+    """Return word quoted for a shell, on one line and with no text that GitHub reads as a command.
+
+    A word that holds a character that cannot be printed, or `##[`, which GitHub reads as a command
+    anywhere in a line, is written as bash's `$'...'` with those characters as bytes.
+    """
+    if word.isprintable() and "##[" not in word:
+        return shlex.quote(word)
+    return "$'" + "".join(
+        char if char.isprintable() and char not in "#'\\" else "".join(f"\\x{byte:02x}" for byte in os.fsencode(char))
+        for char in word
+    ) + "'"
+
+
+def inert(text):
+    """Return text so that no line after its first starts a command that GitHub would run.
+
+    What a tool prints can hold a file name of the pull request, and a line break in that name.
+    """
+    return "\n| ".join(text.splitlines()).replace("##[", "#\\#[")
+
+
 def shown(cwd, command, target_dir=None):
     """Return command as a shell line that runs it in cwd, with CARGO_TARGET_DIR when given."""
     target = f"CARGO_TARGET_DIR={shlex.quote(str(target_dir))} " if target_dir else ""
-    return f"cd {shlex.quote(str(cwd))} && {target}{shlex.join(command)}"
+    return f"cd {shlex.quote(str(cwd))} && {target}{' '.join(map(quoted, command))}"
 
 
 def list_command(executable):
@@ -212,6 +241,14 @@ def test_command(executable, name):
 def git(cwd, *args):
     """Run git in cwd and return its standard output, raising when git fails."""
     return run(["git", *args], cwd, check=True).stdout
+
+
+def git_fields(cwd, *args):
+    """Run git in cwd with its -z option among args and return the fields it prints, each file name exact."""
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    if result.returncode != 0:
+        raise CheckError(f"`{' '.join(['git', *args])}` failed: {result.stderr.decode('utf-8', 'replace')}")
+    return os.fsdecode(result.stdout).split("\0")[:-1]
 
 
 def build(cwd, env):
@@ -253,6 +290,11 @@ def run_test(executable, name, cwd):
     return classify(result.returncode, result.stdout + result.stderr)
 
 
+def run_twice(binaries, label, name, cwd):
+    """Run one test RUNS times and return a (verdict, panic message) for each run."""
+    return [run_test(binaries[label], name, cwd) if label in binaries else ("absent", "") for _ in range(RUNS)]
+
+
 def worktree(repo, directory, commit):
     """Check out commit in a detached worktree at directory."""
     git(repo, "worktree", "add", "--detach", "--force", str(directory), commit)
@@ -287,24 +329,46 @@ def copy_head_tests(repo, head, directory):
                 declare_tests_module(directory, path)
 
 
-def first_commit_diff(commit):
+def first_commit_diff(commit, *options):
     """Return the command that prints the changes commit made to files other than test files."""
-    return ["git", "diff", "--binary", f"{commit}^", commit, "--", ".", ":(exclude)tests", ":(exclude,glob)src/**/tests.rs"]
+    return ["git", "diff", *(options or ["--binary"]), f"{commit}^", commit, "--", ".", ":(exclude)tests", ":(exclude,glob)src/**/tests.rs"]
 
 
 def apply_first_commit(repo, commit, directory):
     """Apply the changes commit made to files other than test files onto the worktree at directory.
 
-    Raises BuildError when the changes do not apply.
+    When they conflict, they are applied again with DOCUMENT_ATTRIBUTES, which leaves a conflict
+    only outside the documents, or in a document that git cannot merge as text, such as one that a
+    side deleted. Returns the git command that applied them and, for each document that holds the
+    lines of both versions, its path and its path before commit, which differ when commit renamed
+    it. Raises BuildError when they do not apply.
     """
+    apply = ["git", "apply", "--3way"]
     patch = subprocess.run(first_commit_diff(commit), cwd=repo, capture_output=True, check=True).stdout
+    documents = {}
     if not patch:
-        return
+        return apply, documents
     patch_file = Path(directory).parent / "first-commit.patch"
     patch_file.write_bytes(patch)
-    result = run(["git", "apply", "--3way", str(patch_file)], directory)
+    result = run([*apply, str(patch_file)], directory)
     if result.returncode != 0:
-        raise BuildError(f"its changes do not apply on the merge base: {result.stdout}{result.stderr}")
+        conflicts = git_fields(directory, "diff", "-z", "--name-only", "--diff-filter=U")
+        # Each renamed file is three fields: the status, the old path, the new path.
+        renames = git_fields(repo, *first_commit_diff(commit, "-z", "--name-status", "--diff-filter=R")[1:])
+        old_paths = dict(zip(renames[2::3], renames[1::3]))
+        documents = {path: old_paths.get(path, path) for path in conflicts}
+        git(directory, "reset", "-q", "--hard")
+        attributes = Path(directory).parent / "document-attributes"
+        attributes.write_text(DOCUMENT_ATTRIBUTES, encoding="utf-8")
+        apply = ["git", "-c", f"core.attributesFile={attributes}", "apply", "--3way"]
+        result = run([*apply, str(patch_file)], directory)
+        if result.returncode != 0:
+            raise BuildError(f"its changes do not apply on the merge base: {result.stdout}{result.stderr}")
+        print(
+            "The first commit's changes conflict only in documents, so the old side keeps the lines of both versions: "
+            + ", ".join(map(quoted, documents))
+        )
+    return apply, documents
 
 
 def ticket_labels(body):
@@ -385,43 +449,78 @@ def main():
         for n, (attempt, checkout, replay) in enumerate(attempts):
             if old_binaries:
                 break
+            documents = {}
             try:
                 if n:
                     shutil.rmtree(old_dir, ignore_errors=True)
                     git(repo, "worktree", "prune")
                     worktree(repo, old_dir, checkout)
                 if replay:
-                    apply_first_commit(repo, first, old_dir)
+                    apply, documents = apply_first_commit(repo, first, old_dir)
                 copy_head_tests(repo, head, old_dir)
                 old_binaries = build(old_dir, old_env)
                 if replay:
                     commands.append(
                         f"old side apply, the first commit's changes to other files on the merge base {merge_base}: "
-                        f"{shown(old_dir, first_commit_diff(first))} | git apply --3way"
+                        f"{shown(old_dir, first_commit_diff(first))} | {shlex.join(apply)}"
                     )
                 commands.append(f"old side build, the head's test files on {attempt}: {shown(old_dir, BUILD, old_env['CARGO_TARGET_DIR'])}")
             except BuildError as error:
-                print(f"The head's tests do not build on {attempt}: {error}")
+                print(f"The head's tests do not build on {attempt}: {inert(str(error))}")
         if not old_binaries:
             print("::error::head tests do not compile on old code or stub commit")
             return 1
+        old_runs = {}
+        for label, name in new_tests:
+            old_runs[label, name] = run_twice(old_binaries, label, name, old_dir)
+            if label in old_binaries:
+                commands.append(f"old run: {shown(old_dir, test_command(old_binaries[label], name))}")
+        # A failure on merged documents can come from their text alone, which no commit holds. When
+        # the merge base has no file at a renamed document's new name, its text goes there too, so
+        # that what embeds the document builds. It cannot go there when a document of the merge
+        # base has the name of a folder on that path.
+        take = ["git", "--literal-pathspecs", "checkout", "-q"]
+        base_files = set(git_fields(repo, "ls-tree", "-r", "-z", "--name-only", merge_base))
+        base_documents = sorted({*documents, *documents.values()} & base_files)
+        copies = [
+            ["sh", "-c", f"{shlex.join(['git', 'show', f'{merge_base}:{old_path}'])} > {shlex.quote(path)}"]
+            for path, old_path in documents.items()
+            if path not in base_files and not any(str(folder) in base_documents for folder in Path(path).parents)
+        ]
+        restores = [
+            (first, [[*take, first, "--", *documents]]),
+            (merge_base, [[*take, merge_base, "--", *base_documents], *copies]),
+        ]
+        for commit, restore in restores if documents else ():
+            for command in restore:
+                run(command, old_dir, check=True)
+            binaries = build(old_dir, old_env)
+            commands.append(
+                f"old side build, the documents as {commit} has them: "
+                + " && ".join([*(shown(old_dir, command) for command in restore), shown(old_dir, BUILD, old_env["CARGO_TARGET_DIR"])])
+            )
+            for (label, name), old in old_runs.items():
+                if {verdict for verdict, _ in old} == {"fail"}:
+                    again = run_twice(binaries, label, name, old_dir)
+                    commands.append(f"old run: {shown(old_dir, test_command(binaries[label], name))}")
+                    if {verdict for verdict, _ in again} != {"fail"}:
+                        print(f"{label} {name} does not fail with the documents as {commit} has them.")
+                        old_runs[label, name] = again
         guards = guard_tests(body)
         rows, failed = [], False
         for label, name in new_tests:
-            old = [run_test(old_binaries[label], name, old_dir) if label in old_binaries else ("absent", "") for _ in range(RUNS)]
-            new = [run_test(head_binaries[label], name, repo) for _ in range(RUNS)]
+            old = old_runs[label, name]
+            new = run_twice(head_binaries, label, name, repo)
             problem = judge([v for v, _ in old], [v for v, _ in new], name in guards)
             failed = failed or bool(problem)
             rows.append((f"{label} {name}", [v for v, _ in old], [v for v, _ in new], old[0][1], problem))
     except (CheckError, BuildError, subprocess.CalledProcessError, OSError, ValueError, LookupError) as error:
-        print(f"::error::The fail-before-pass check could not run: {error}")
+        print(f"::error::The fail-before-pass check could not run: {inert(str(error))}")
         return 2
     print(render_table(rows))
     for label, name in new_tests:
-        if label in old_binaries:
-            commands.append(f"old run: {shown(old_dir, test_command(old_binaries[label], name))}")
         commands.append(f"head run: {shown(repo, test_command(head_binaries[label], name))}")
-    print(f"Commands (each run command runs {RUNS} times):\n" + "\n".join(f"- {command}" for command in commands))
+    print(f"Commands (each run command runs {RUNS} times, and an old run uses the old side build listed before it):\n" + "\n".join(f"- {command}" for command in commands))
     unused = sorted(set(guards) - {name for _, name in new_tests})
     if unused:
         print("::warning::Guard tests that are not new tests: " + ", ".join(unused))
