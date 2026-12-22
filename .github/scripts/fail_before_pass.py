@@ -200,10 +200,32 @@ def run(command, cwd, env=None, check=False, timeout=None):
     return result
 
 
+def quoted(word):
+    """Return word quoted for a shell, on one line and with no text that GitHub reads as a command.
+
+    A word that holds a character that cannot be printed, or `##[`, which GitHub reads as a command
+    anywhere in a line, is written as bash's `$'...'` with those characters as bytes.
+    """
+    if word.isprintable() and "##[" not in word:
+        return shlex.quote(word)
+    return "$'" + "".join(
+        char if char.isprintable() and char not in "#'\\" else "".join(f"\\x{byte:02x}" for byte in os.fsencode(char))
+        for char in word
+    ) + "'"
+
+
+def inert(text):
+    """Return text so that no line after its first starts a command that GitHub would run.
+
+    What a tool prints can hold a file name of the pull request, and a line break in that name.
+    """
+    return "\n| ".join(text.splitlines()).replace("##[", "#\\#[")
+
+
 def shown(cwd, command, target_dir=None):
     """Return command as a shell line that runs it in cwd, with CARGO_TARGET_DIR when given."""
     target = f"CARGO_TARGET_DIR={shlex.quote(str(target_dir))} " if target_dir else ""
-    return f"cd {shlex.quote(str(cwd))} && {target}{shlex.join(command)}"
+    return f"cd {shlex.quote(str(cwd))} && {target}{' '.join(map(quoted, command))}"
 
 
 def list_command(executable):
@@ -219,6 +241,12 @@ def test_command(executable, name):
 def git(cwd, *args):
     """Run git in cwd and return its standard output, raising when git fails."""
     return run(["git", *args], cwd, check=True).stdout
+
+
+def git_fields(cwd, *args):
+    """Run git in cwd with its -z option among args and return the fields it prints, each file name exact."""
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=True)
+    return os.fsdecode(result.stdout).split("\0")[:-1]
 
 
 def build(cwd, env):
@@ -322,16 +350,11 @@ def apply_first_commit(repo, commit, directory):
     patch_file.write_bytes(patch)
     result = run([*apply, str(patch_file)], directory)
     if result.returncode != 0:
-        conflicts = git(directory, "diff", "-z", "--name-only", "--diff-filter=U").split("\0")[:-1]
+        conflicts = git_fields(directory, "diff", "-z", "--name-only", "--diff-filter=U")
         # Each renamed file is three fields: the status, the old path, the new path.
-        renames = git(repo, *first_commit_diff(commit, "-z", "--name-status", "--diff-filter=R")[1:]).split("\0")
+        renames = git_fields(repo, *first_commit_diff(commit, "-z", "--name-status", "--diff-filter=R")[1:])
         old_paths = dict(zip(renames[2::3], renames[1::3]))
         documents = {path: old_paths.get(path, path) for path in conflicts}
-        # The log shows these names. A line break in one would start a line that the pull request
-        # wrote, which GitHub can read as a command. U+FFFD stands for a byte that is not UTF-8.
-        for name in [*documents, *documents.values()]:
-            if not name.isprintable() or "\ufffd" in name:
-                raise BuildError(f"its changes do not apply on the merge base: the name {ascii(name)} holds a character that cannot be printed")
         git(directory, "reset", "-q", "--hard")
         attributes = Path(directory).parent / "document-attributes"
         attributes.write_text(DOCUMENT_ATTRIBUTES, encoding="utf-8")
@@ -341,7 +364,7 @@ def apply_first_commit(repo, commit, directory):
             raise BuildError(f"its changes do not apply on the merge base: {result.stdout}{result.stderr}")
         print(
             "The first commit's changes conflict only in documents, so the old side keeps the lines of both versions: "
-            + ", ".join(documents)
+            + ", ".join(map(quoted, documents))
         )
     return apply, documents
 
@@ -441,7 +464,7 @@ def main():
                     )
                 commands.append(f"old side build, the head's test files on {attempt}: {shown(old_dir, BUILD, old_env['CARGO_TARGET_DIR'])}")
             except BuildError as error:
-                print(f"The head's tests do not build on {attempt}: {error}")
+                print(f"The head's tests do not build on {attempt}: {inert(str(error))}")
         if not old_binaries:
             print("::error::head tests do not compile on old code or stub commit")
             return 1
@@ -454,7 +477,7 @@ def main():
         # the merge base has no file at a renamed document's new name, its text goes there too, so
         # that what embeds the document builds.
         take = ["git", "--literal-pathspecs", "checkout", "-q"]
-        base_files = set(git(repo, "ls-tree", "-r", "-z", "--name-only", merge_base).split("\0"))
+        base_files = set(git_fields(repo, "ls-tree", "-r", "-z", "--name-only", merge_base))
         base_documents = sorted({*documents, *documents.values()} & base_files)
         copies = [
             ["sh", "-c", f"{shlex.join(['git', 'show', f'{merge_base}:{old_path}'])} > {shlex.quote(path)}"]

@@ -318,7 +318,7 @@ MERGE_CASES = [
      {"PR_BRANCH": "fix/1-sub"}, 1, NOTHING_FORGED + r"[\s\S]*" + NOT_BUILT),
     ("a conflicting document with a letter outside ASCII in its name",
      [{**SUB_STUB, "docs/r\u00e9sum\u00e9.md": DOC_STUB}, {"docs/r\u00e9sum\u00e9.md": None}], [{**MAIN_MUL, "docs/r\u00e9sum\u00e9.md": DOC_MAIN}], [SUB_FIX],
-     {"PR_BRANCH": "fix/1-sub"}, 0, r"both versions: docs/r\u00e9sum\u00e9\.md\n[\s\S]*\| fail/fail \| pass/pass \|"),
+     {"PR_BRANCH": "fix/1-sub"}, 0, r"both versions: 'docs/r\u00e9sum\u00e9\.md'\n[\s\S]*\| fail/fail \| pass/pass \|"),
     ("a conflict in code stops the replay, also when a document conflicts too",
      [{**SUB_STUB, "README.md": DOC_STUB}, {"src/lib.rs": STUB_TOP + LIB, "README.md": DOC}], [{**MAIN_MUL_NEXT_TO_STUB, "README.md": DOC_MAIN}],
      [{"src/lib.rs": STUB_TOP.replace("_a", "a").replace("_b", "b").replace("    0", "    a - b") + LIB_MUL_NEXT_TO_STUB}],
