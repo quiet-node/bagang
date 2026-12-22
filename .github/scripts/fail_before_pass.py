@@ -327,6 +327,11 @@ def apply_first_commit(repo, commit, directory):
         renames = git(repo, *first_commit_diff(commit, "-z", "--name-status", "--diff-filter=R")[1:]).split("\0")
         old_paths = dict(zip(renames[2::3], renames[1::3]))
         documents = {path: old_paths.get(path, path) for path in conflicts}
+        # The log shows these names. A line break in one would start a line that the pull request
+        # wrote, which GitHub can read as a command. U+FFFD stands for a byte that is not UTF-8.
+        for name in [*documents, *documents.values()]:
+            if not name.isprintable() or "\ufffd" in name:
+                raise BuildError(f"its changes do not apply on the merge base: the name {ascii(name)} holds a character that cannot be printed")
         git(directory, "reset", "-q", "--hard")
         attributes = Path(directory).parent / "document-attributes"
         attributes.write_text(DOCUMENT_ATTRIBUTES, encoding="utf-8")
@@ -445,13 +450,19 @@ def main():
             old_runs[label, name] = run_twice(old_binaries, label, name, old_dir)
             if label in old_binaries:
                 commands.append(f"old run: {shown(old_dir, test_command(old_binaries[label], name))}")
-        # A failure on merged documents can come from their text alone, which no commit holds. A
-        # renamed document takes the merge base's text under both names, so what embeds it builds.
+        # A failure on merged documents can come from their text alone, which no commit holds. When
+        # the merge base has no file at a renamed document's new name, its text goes there too, so
+        # that what embeds the document builds.
         take = ["git", "--literal-pathspecs", "checkout", "-q"]
-        copies = [["cp", "--", old_path, path] for path, old_path in documents.items() if old_path != path]
+        base_files = set(git(repo, "ls-tree", "-r", "-z", "--name-only", merge_base).split("\0"))
+        base_documents = sorted({*documents, *documents.values()} & base_files)
+        copies = [
+            ["sh", "-c", f"{shlex.join(['git', 'show', f'{merge_base}:{old_path}'])} > {shlex.quote(path)}"]
+            for path, old_path in documents.items() if path not in base_files
+        ]
         restores = [
             (first, [[*take, first, "--", *documents]]),
-            (merge_base, [[*take, merge_base, "--", *documents.values()], *copies]),
+            (merge_base, [[*take, merge_base, "--", *base_documents], *copies]),
         ]
         for commit, restore in restores if documents else ():
             for command in restore:
