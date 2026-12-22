@@ -4,6 +4,7 @@ use super::{Environment, PlaidClient, PlaidCode, PlaidError};
 use crate::secret::Secret;
 use std::error::Error as _;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -23,6 +24,7 @@ pub(crate) struct Reply {
     status: u16,
     body: String,
     location: Option<String>,
+    delay: Duration,
 }
 
 impl Reply {
@@ -35,6 +37,7 @@ impl Reply {
             status,
             body: body.into(),
             location: None,
+            delay: Duration::ZERO,
         }
     }
 
@@ -43,7 +46,13 @@ impl Reply {
             status: 302,
             body: String::new(),
             location: Some(location),
+            delay: Duration::ZERO,
         }
+    }
+
+    /// The same reply, sent `delay` after its request arrived.
+    pub(crate) fn after(self, delay: Duration) -> Self {
+        Self { delay, ..self }
     }
 }
 
@@ -83,6 +92,7 @@ pub(crate) async fn serve(replies: Vec<Reply>) -> Fake {
             let (mut stream, _) = listener.accept().await.unwrap();
             let request = read_request(&mut stream).await;
             log.lock().unwrap().push(request);
+            tokio::time::sleep(reply.delay).await;
             let mut head = format!(
                 "HTTP/1.1 {} Reply\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
                 reply.status,

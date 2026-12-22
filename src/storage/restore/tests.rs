@@ -1415,6 +1415,11 @@ fn assert_environments(error: &RestoreError, backup: Environment, other: Environ
         "{error}"
     );
     assert!(!error.to_string().contains("sentinel"), "{error}");
+    // The message names every cause, as a cancelled sign-in alone can refuse a backup.
+    assert!(
+        error.to_string().contains("cancelled bank sign-in"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -1434,13 +1439,15 @@ async fn with_no_keys_stored_a_backup_of_another_environment_than_what_the_resto
     }] {
         let setup = Setup::new().await;
         carries(&setup);
-        let checked = setup.lost_connections(&backup, None).await.unwrap_err();
-        assert_environments(&checked, Environment::Production, Environment::Sandbox);
         let refused = setup.restore(&backup).await.unwrap_err();
         assert_environments(&refused, Environment::Production, Environment::Sandbox);
         assert!(!setup.backups().exists());
         assert_eq!(keys(&setup.database).await.len(), 1);
     }
+    let setup = Setup::new().await;
+    connection_to_remove(&setup);
+    let checked = setup.lost_connections(&backup, None).await.unwrap_err();
+    assert_environments(&checked, Environment::Production, Environment::Sandbox);
 }
 
 #[tokio::test]
@@ -1451,14 +1458,96 @@ async fn a_backup_with_a_cancelled_connect_of_another_environment_is_refused_whi
     let backup = source.back_up_now("cancelled", 3);
     let setup = Setup::new().await;
     let error = setup
-        .lost_connections(&backup, Some(Environment::Sandbox))
+        .restore_with(&backup, Environment::Sandbox, at(60))
         .await
         .unwrap_err();
     assert_environments(&error, Environment::Production, Environment::Sandbox);
     setup
-        .lost_connections(&backup, Some(Environment::Production))
+        .restore_with(&backup, Environment::Production, at(60))
         .await
         .unwrap();
+}
+
+/// The minutes from the expiry of the address of `cancelled_connect` until Plaid no longer keeps its result.
+const KEPT: i64 = 30 + 6 * 60;
+
+#[tokio::test]
+async fn a_cancelled_connect_whose_result_plaid_no_longer_keeps_holds_back_no_backup() {
+    let source = Setup::new().await;
+    cancelled_connect(&source, Environment::Production);
+    let backup = source.back_up_now("cancelled", 3);
+    let setup = Setup::new().await;
+    let error = setup
+        .restore_with(&backup, Environment::Sandbox, at(KEPT - 1))
+        .await
+        .unwrap_err();
+    assert_environments(&error, Environment::Production, Environment::Sandbox);
+    setup
+        .restore_with(&backup, Environment::Sandbox, at(KEPT))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_connect_the_replaced_database_settled_holds_back_no_backup() {
+    let source = Setup::new().await;
+    cancelled_connect(&source, Environment::Production);
+    let backup = source.back_up_now("cancelled", 3);
+    let setup = Setup::new().await;
+    cancelled_connect(&setup, Environment::Production);
+    settle(&setup);
+    setup
+        .restore_with(&backup, Environment::Sandbox, at(60))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn with_no_keys_stored_a_cancelled_connect_that_can_make_no_connection_holds_back_no_backup()
+{
+    let source = Setup::new().await;
+    connect(
+        &source.database,
+        "item-a",
+        Environment::Production,
+        "Checking",
+    )
+    .await;
+    let backup = source.back_up_now("production", 3);
+    for (settled, minute) in [(true, 60), (false, KEPT)] {
+        let setup = Setup::new().await;
+        cancelled_connect(&setup, Environment::Sandbox);
+        if settled {
+            settle(&setup);
+        }
+        setup
+            .database
+            .restore(&backup, &setup.backups(), None, &[], at(minute))
+            .await
+            .unwrap();
+    }
+}
+
+/// Settles the cancelled connects of `setup`, as the engine does once it knows what became of them.
+fn settle(setup: &Setup) {
+    Connection::open(setup.file())
+        .unwrap()
+        .execute("UPDATE sign_in_sessions SET settled = 1", [])
+        .unwrap();
+}
+
+impl Setup {
+    /// Restores `backup` at `now`, with keys of `environment` stored.
+    async fn restore_with(
+        &self,
+        backup: &Path,
+        environment: Environment,
+        now: Timestamp,
+    ) -> Result<super::Restored, RestoreError> {
+        self.database
+            .restore(backup, &self.backups(), Some(environment), &[], now)
+            .await
+    }
 }
 
 #[tokio::test]

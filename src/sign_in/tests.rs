@@ -1241,8 +1241,18 @@ impl Setup {
     /// Stores `production_keys`, which Plaid accepts if it is asked, and returns the answer and how many requests Plaid received.
     async fn store_production_keys(&self) -> (Result<Environment, crate::ops::OpError>, usize) {
         let fake = serve(vec![created()]).await;
+        let answer = self.store_production_keys_in(&Bank::default(), &fake).await;
+        (answer, fake.requests().len())
+    }
+
+    /// Stores `production_keys` in `bank`, checked with `fake`, and returns the answer.
+    async fn store_production_keys_in(
+        &self,
+        bank: &Bank,
+        fake: &Fake,
+    ) -> Result<Environment, crate::ops::OpError> {
         let keys = production_keys();
-        let answer = crate::ops::set_plaid_keys(
+        crate::ops::set_plaid_keys(
             &self.database,
             Caller::Owner,
             crate::ops::SetPlaidKeysRequest {
@@ -1250,14 +1260,13 @@ impl Setup {
                 client_id: keys.client_id,
                 secret: keys.secret,
             },
-            &Bank::default(),
+            bank,
             self.path.parent().unwrap(),
             |keys| Ok(fake.client_for(keys)),
             jiff::Timestamp::now(),
         )
         .await
-        .map(|stored| stored.environment);
-        (answer, fake.requests().len())
+        .map(|stored| stored.environment)
     }
 
     /// Checks that keys of Plaid's Production environment are refused before Plaid is asked, as the data folder holds something of the Sandbox.
@@ -1434,9 +1443,11 @@ async fn a_connection_whose_token_cannot_be_stored_is_still_removed_at_plaid() {
 
 #[tokio::test]
 async fn keys_of_another_environment_are_refused_while_a_connect_may_still_make_a_connection() {
-    for cancelled in [false, true] {
+    // Plaid keeps the result of a sign-in for six hours after its address expired.
+    let expired = from_now(-1000);
+    for (expires_at, cancelled) in [(LATER, false), (LATER, true), (expired.as_str(), true)] {
         let setup = setup();
-        let session = setup.stored(LATER).await;
+        let session = setup.stored(expires_at).await;
         if cancelled {
             setup.cancel(&session).await;
         }
@@ -1510,9 +1521,151 @@ async fn a_start_settles_a_cancelled_connect_whose_result_plaid_no_longer_keeps(
     let session = setup.stored(EXPIRED).await;
     setup.cancel(&session).await;
     setup.asks_nothing_after_a_start().await;
-    let settled: i64 = rusqlite::Connection::open(&setup.path)
+    assert_eq!(settled(&setup.path), 1);
+}
+
+/// Whether the one sign-in stored is settled, as its row says it.
+fn settled(path: &std::path::Path) -> i64 {
+    rusqlite::Connection::open(path)
         .unwrap()
         .query_row("SELECT settled FROM sign_in_sessions", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(settled, 1);
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_start_settles_no_cancelled_repair() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-1", ACCESS_TOKEN);
+    let session = setup.repairing(connection, EXPIRED).await;
+    setup.cancel(&session).await;
+    setup.asks_nothing_after_a_start().await;
+    assert_eq!(settled(&setup.path), 0);
+}
+
+#[tokio::test]
+async fn a_second_restore_does_not_settle_a_cancelled_connect_that_nobody_asked_about() {
+    let source = setup();
+    let session = source.stored(LATER).await;
+    let waiting_in_it = source.saved().await;
+    source.cancel(&session).await;
+    let cancelled_in_it = source.saved().await;
+
+    let setup = setup();
+    setup.restored(&waiting_in_it).await;
+    setup.asks_nothing_after_a_start().await;
+    setup.restored(&cancelled_in_it).await;
+    let fake = serve(vec![connected(), exchanged(), removed()]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    calls(&fake, 3).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake)[2], "/item/remove");
+    assert_eq!(settled(&setup.path), 1);
+}
+
+#[tokio::test]
+async fn a_connect_started_while_other_keys_are_checked_waits_for_them() {
+    let setup = setup();
+    let old = serve(vec![created()]).await;
+    let production = created_in_production().after(Duration::from_millis(300));
+    let new = serve(vec![production, created_in_production()]).await;
+    let bank = Arc::new(Bank::new(Some(old.client())));
+    let sign_ins = SignIns::new(
+        Arc::clone(&setup.database),
+        Arc::clone(&bank),
+        Duration::from_secs(60),
+    );
+    let connecting = async {
+        calls(&new, 1).await;
+        connect_bank(
+            &setup.database,
+            Caller::Owner,
+            ConnectBankRequest {},
+            &bank,
+            &sign_ins,
+            jiff::Timestamp::now(),
+        )
+        .await
+    };
+    let (stored, started) = tokio::join!(setup.store_production_keys_in(&bank, &new), connecting);
+    assert_eq!(stored.unwrap(), Environment::Production);
+    started.unwrap();
+    sign_ins.stop().await;
+    assert!(old.requests().is_empty());
+    assert_eq!(new.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn keys_of_another_environment_are_refused_while_a_connect_is_being_started() {
+    let setup = setup();
+    let old = serve(vec![created().after(Duration::from_millis(300))]).await;
+    let new = serve(vec![created_in_production()]).await;
+    let bank = Arc::new(Bank::new(Some(old.client())));
+    let sign_ins = SignIns::new(
+        Arc::clone(&setup.database),
+        Arc::clone(&bank),
+        Duration::from_secs(60),
+    );
+    let connecting = connect_bank(
+        &setup.database,
+        Caller::Owner,
+        ConnectBankRequest {},
+        &bank,
+        &sign_ins,
+        jiff::Timestamp::now(),
+    );
+    let storing = async {
+        calls(&old, 1).await;
+        setup.store_production_keys_in(&bank, &new).await
+    };
+    let (started, stored) = tokio::join!(connecting, storing);
+    started.unwrap();
+    sign_ins.stop().await;
+    let refused = stored.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            crate::ops::OpError::PlaidEnvironmentMismatch {
+                held: Environment::Sandbox
+            }
+        ),
+        "{refused}"
+    );
+    assert!(new.requests().is_empty());
+}
+
+/// A new session on Plaid's hosted page, made with keys of Production.
+fn created_in_production() -> Reply {
+    Reply::ok(
+        fixture("link_token_create.json")
+            .replace("link-token-placeholder-1", "link-production-sentinel")
+            .replace("2026-12-08T10:30:00Z", LATER),
+    )
+}
+
+#[tokio::test]
+async fn a_sign_in_of_another_environment_ends_once_plaid_no_longer_keeps_its_result() {
+    for (cancelled, state) in [(false, "expired"), (true, "cancelled")] {
+        let setup = setup();
+        let session = setup.stored(EXPIRED).await;
+        if cancelled {
+            setup.cancel(&session).await;
+        }
+        let fake = serve(vec![waiting()]).await;
+        let bank = Arc::new(Bank::new(Some(fake.client_for(&production_keys()))));
+        let watcher = SignIns::new(Arc::clone(&setup.database), bank, EVERY);
+        watcher.watch(session);
+        for _ in 0..1000 {
+            if sign_ins(&setup.path) == [(state.to_owned(), false)]
+                && settled(&setup.path) == i64::from(cancelled)
+            {
+                break;
+            }
+            tokio::time::sleep(EVERY).await;
+        }
+        watcher.stop().await;
+        assert_eq!(sign_ins(&setup.path), [(state.to_owned(), false)]);
+        assert_eq!(settled(&setup.path), i64::from(cancelled));
+        assert!(fake.requests().is_empty());
+    }
 }
