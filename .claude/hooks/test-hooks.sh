@@ -566,6 +566,13 @@ if command -v flock >/dev/null 2>&1; then
     out=$(cat "$work/out")
     err=$(cat "$work/err")
   }
+  # expect_line <name> <line>: the hook printed exactly this one line on stderr.
+  expect_line() {
+    [ "$err" = "$2" ] && code=0 || code=1
+    out=
+    err="stderr was: $err"
+    check "$1" 0 stderr "stderr was"
+  }
   rm -rf "$work/home"
   mkdir -p "$work/home"
   bump
@@ -581,17 +588,38 @@ if command -v flock >/dev/null 2>&1; then
   out=
   err="no lock file at \$XDG_CACHE_HOME/bagang/cargo.lock"
   check "XDG_CACHE_HOME set: the lock is \$XDG_CACHE_HOME/bagang/cargo.lock" 0 stderr "lock file"
+  [ "$(stat -c %a "$work/xdg/bagang")" = 700 ] && code=0 || code=1
+  out=
+  err="mode of the lock's folder is $(stat -c %a "$work/xdg/bagang")"
+  check "a lock folder the hook makes is private to the user" 0 stderr "mode"
   bump
   run_with -u HOME -u XDG_CACHE_HOME
   check "no HOME: the stop is allowed" 0 stdout ""
-  check "no HOME: one line says the lock was not taken" 0 stderr "without the build lock"
+  expect_line "no HOME: one line says why the lock was not taken" "Stop checks run without the build lock: neither XDG_CACHE_HOME nor HOME is set."
   expect_runs "no HOME: the checks run" test 5
   : >"$work/not-a-folder"
   bump
   run_with BAGANG_CARGO_LOCK="$work/not-a-folder/bagang/cargo.lock"
   check "the lock's folder cannot be made: the stop is allowed" 0 stdout ""
-  check "the lock's folder cannot be made: one line says the lock was not taken" 0 stderr "without the build lock"
+  expect_line "the lock's folder cannot be made: one line says so" "Stop checks run without the build lock: $work/not-a-folder/bagang/cargo.lock could not be made or opened."
   expect_runs "the lock's folder cannot be made: the checks run" test 6
+  # Mode 000 stops every user but root, so this case needs a user that is not root.
+  : >"$work/closed.lock"
+  chmod 000 "$work/closed.lock"
+  bump
+  run_with BAGANG_CARGO_LOCK="$work/closed.lock"
+  check "a lock file that cannot be opened: the stop is allowed" 0 stdout ""
+  expect_line "a lock file that cannot be opened: one line says so" "Stop checks run without the build lock: $work/closed.lock could not be made or opened."
+  expect_runs "a lock file that cannot be opened: the checks run" test 7
+  bump
+  run_with XDG_CACHE_HOME=relative-cache
+  check "a relative XDG_CACHE_HOME: the stop is allowed" 0 stdout ""
+  expect_line "a relative XDG_CACHE_HOME: one line says the path is not absolute" "Stop checks run without the build lock: relative-cache/bagang/cargo.lock is not an absolute path."
+  [ ! -e relative-cache ] && [ ! -e "$(pwd)/../relative-cache" ] && code=0 || code=1
+  out=
+  err="a folder relative-cache was made"
+  check "a relative XDG_CACHE_HOME: no folder is made" 0 stderr "folder"
+  expect_runs "a relative XDG_CACHE_HOME: the checks run" test 8
 
   # A named pipe at the lock path would block the open for good.
   bump
@@ -601,7 +629,7 @@ if command -v flock >/dev/null 2>&1; then
   out=$(cat "$work/out")
   err=$(cat "$work/err")
   check "the lock path is a named pipe: the stop does not hang and is allowed" 0 stdout ""
-  expect_runs "the lock path is a named pipe: the checks run" test 7
+  expect_runs "the lock path is a named pipe: the checks run" test 9
 
   # The same directories, with a copy of the one that holds flock that has no flock in it.
   nolock_path=
