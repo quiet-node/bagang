@@ -44,6 +44,12 @@ UNIT_CASES = [
     ("an ignored test", fbp.classify(0, result(ignored=1)), ("ignored", "")),
     ("a test that was not found", fbp.classify(0, result()), ("absent", "")),
     ("a run with no result line", fbp.classify(-6, "memory allocation failed"), ("crashed", "")),
+    ("an ordinary file name is quoted for any shell", fbp.quoted("docs/r\u00e9sum\u00e9 2.md"), "'docs/r\u00e9sum\u00e9 2.md'"),
+    ("a file name with a character that cannot be printed, or a byte that is not UTF-8, is shown as its bytes",
+     fbp.quoted("a\u3000'\\\n\udce9.md"), r"$'a\xe3\x80\x80\x27\x5c\x0a\xe9.md'"),
+    ("bash reads a quoted file name back as it was",
+     subprocess.run(["bash", "-c", "printf %s " + fbp.quoted("##[error]'\\\r\n\udce9.md")], capture_output=True).stdout, b"##[error]'\\\r\n\xe9.md"),
+    ("a tool's output starts no command of its own", fbp.inert("error: a\r::error::b\n##[error]c"), "error: a\n| ::error::b\n| #\\#[error]c"),
     ("a ticket from Closes", fbp.ticket_numbers("Closes #12.\n"), [12]),
     ("a ticket from Part of", fbp.ticket_numbers("Part of #7"), [7]),
     ("a ticket named in a link is not a ticket", fbp.ticket_numbers("See #5 and issue 6"), []),
@@ -239,6 +245,9 @@ READS_BOTH_TEXTS = READS_DOC.replace("names_sub", "names_both").replace(");\n}",
 READS_DOC_LINE = "\n#[test]\nfn the_document_line_is_right() {\n    assert_eq!(include_str!(\"../README.md\").lines().%s, Some(\"%s\"));\n}\n"
 LIB_MUL_NEXT_TO_STUB = MAIN_NEXT_TO_STUB.replace("#[cfg(test)]", MUL.rstrip("\n") + "\n#[cfg(test)]")
 MAIN_MUL_NEXT_TO_STUB = {"src/lib.rs": LIB_MUL_NEXT_TO_STUB, "src/tests.rs": MAIN_MUL["src/tests.rs"]}
+# A file name that would write its own line into the log, and two forms of command that GitHub reads there.
+FORGING_NAME = "docs/##[error]x\r\n::error::forged\n.md"
+NOTHING_FORGED = r"\A(?![\s\S]*(?:\n::error::forged|##\[))"
 NOT_BUILT = r"its changes do not apply on the merge base[\s\S]*head tests do not compile on old code or stub commit"
 
 # Each case: name, commits on the branch before main moves, commits on main, commits on the branch
@@ -298,10 +307,15 @@ MERGE_CASES = [
      [{**SUB_STUB, "GUIDE.md": None, "guide.md": GUIDE + "sub subtracts\n"}, {"guide.md": None, "GUIDE.md": GUIDE}],
      [{**MAIN_MUL, "GUIDE.md": GUIDE + "mul multiplies\n"}], [SUB_FIX], {"PR_BRANCH": "fix/1-sub"}, 0,
      r"both versions: guide\.md\n[\s\S]*\| fail/fail \| pass/pass \|"),
-    ("a conflicting document whose name holds a line break stops the replay and prints no line of its own",
-     [{**SUB_STUB, "docs/x\n::error::forged\n.md": DOC_STUB}, {"docs/x\n::error::forged\n.md": None}],
-     [{**MAIN_MUL, "docs/x\n::error::forged\n.md": DOC_MAIN}], [SUB_FIX], {"PR_BRANCH": "fix/1-sub"}, 1,
-     r"\A(?![\s\S]*\n::error::forged)[\s\S]*" + NOT_BUILT),
+    ("a conflicting document renamed to a name that holds line breaks and a command for GitHub keeps both texts and writes no line of its own",
+     [{**SUB_STUB, "GUIDE.md": None, FORGING_NAME: GUIDE + "sub subtracts\n"}, {FORGING_NAME: None, "GUIDE.md": GUIDE}],
+     [{**MAIN_MUL, "GUIDE.md": GUIDE + "mul multiplies\n"}], [SUB_FIX], {"PR_BRANCH": "fix/1-sub"}, 0,
+     NOTHING_FORGED + r"[\s\S]*both versions: \$'docs/\\x23\\x23\[error\]x\\x0d\\x0a::error::forged\\x0a\.md'\n[\s\S]*\| fail/fail \| pass/pass \|"),
+    ("a conflict in code beside a document with such a name stops the replay and writes no line of the name's own",
+     [{**SUB_STUB, "GUIDE.md": None, FORGING_NAME: GUIDE + "sub subtracts\n"}, {"src/lib.rs": STUB_TOP + LIB, FORGING_NAME: None, "GUIDE.md": GUIDE}],
+     [{**MAIN_MUL_NEXT_TO_STUB, "GUIDE.md": "top\n" + GUIDE}],
+     [{"src/lib.rs": STUB_TOP.replace("_a", "a").replace("_b", "b").replace("    0", "    a - b") + LIB_MUL_NEXT_TO_STUB}],
+     {"PR_BRANCH": "fix/1-sub"}, 1, NOTHING_FORGED + r"[\s\S]*" + NOT_BUILT),
     ("a conflicting document with a letter outside ASCII in its name",
      [{**SUB_STUB, "docs/r\u00e9sum\u00e9.md": DOC_STUB}, {"docs/r\u00e9sum\u00e9.md": None}], [{**MAIN_MUL, "docs/r\u00e9sum\u00e9.md": DOC_MAIN}], [SUB_FIX],
      {"PR_BRANCH": "fix/1-sub"}, 0, r"both versions: docs/r\u00e9sum\u00e9\.md\n[\s\S]*\| fail/fail \| pass/pass \|"),
