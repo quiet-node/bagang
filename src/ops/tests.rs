@@ -211,6 +211,10 @@ fn every_error() -> Vec<OpError> {
             transaction: TransactionId(5),
             of: TransactionId(4),
         },
+        OpError::ExclusionWouldCountTwice {
+            import: crate::storage::ImportId(2),
+            transactions: vec![TransactionId(1), TransactionId(3)],
+        },
         OpError::RuleNotFound { rule: RuleId(4) },
         OpError::CategoryDiffers {
             current: Some(CategoryId(2)),
@@ -306,7 +310,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::NotSeparable { .. }
             | OpError::SeparationWouldCountTwice { .. }
             | OpError::UndoKeptNotCounted { .. }
-            | OpError::ExclusionLeavesUncounted { .. } => {}
+            | OpError::ExclusionLeavesUncounted { .. }
+            | OpError::ExclusionWouldCountTwice { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
             | OpError::CategoryKindUnchanged { .. }
@@ -375,6 +380,7 @@ fn codes_are_stable() {
             "database_newer",
             "duplicate_of_itself",
             "exclusion_leaves_uncounted",
+            "exclusion_would_count_twice",
             "file_refused",
             "file_unreadable",
             "host_refused",
@@ -528,6 +534,29 @@ fn a_storage_error_maps_to_its_code() {
             of: TransactionId(4),
         }),
         "exclusion_leaves_uncounted"
+    );
+    assert_eq!(
+        code(StorageError::ExclusionWouldCountTwice {
+            import: crate::storage::ImportId(2),
+            transactions: vec![TransactionId(1), TransactionId(3)],
+        }),
+        "exclusion_would_count_twice"
+    );
+    assert_eq!(
+        OpError::from(StorageError::ExclusionWouldCountTwice {
+            import: crate::storage::ImportId(2),
+            transactions: vec![TransactionId(1), TransactionId(3)],
+        })
+        .to_string(),
+        "excluding import 2 would count one purchase more often than a live source reports it, on transactions 1, 3"
+    );
+    assert!(
+        OpError::ExclusionWouldCountTwice {
+            import: crate::storage::ImportId(2),
+            transactions: vec![TransactionId(1), TransactionId(3)],
+        }
+        .hint()
+        .contains("bagang duplicate <copy> --of <other>, which the owner can undo, then exclude the import again")
     );
     let separation = OpError::from(StorageError::SeparationWouldCountTwice {
         transaction: TransactionId(1),
