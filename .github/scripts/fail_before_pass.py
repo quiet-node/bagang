@@ -28,9 +28,10 @@ changes conflict only in documents (`.md` files outside `src/` and `tests/`), th
 lines of both versions of each conflicting part, so a test that reads a document finds the text of
 either version; a conflict in any other file stops the replay. When that does not build, or the
 changes do not apply, the last attempt is the first commit itself with the same copy. A pull request
-of one commit has no such fallback, and merge commits are never its first commit. A copied `src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its
-parent module when the old code does not declare it. The head and the old side build in separate target
-directories, so a test that runs the crate's own binary runs that side's binary. Each
+of one commit has no such fallback, and merge commits are never its first commit. A copied
+`src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its parent module when the old code
+does not declare it. The head and the old side build in separate target directories, so a test that
+runs the crate's own binary runs that side's binary. Each
 new test runs alone (`--exact`), twice on each side, and a run that lasts longer than
 `TEST_TIMEOUT` seconds (120 by default) counts as a failure. It must fail both times on
 the old side and pass both times at the head. A test listed under
