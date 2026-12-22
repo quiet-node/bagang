@@ -58,6 +58,12 @@ impl Environment {
         }
     }
 
+    /// The environment a link token was made in, which its prefix names, such as `link-sandbox-`. `None` when the token has another shape.
+    pub(crate) fn of_link_token(link_token: &Secret) -> Option<Self> {
+        let (name, _) = link_token.expose().strip_prefix("link-")?.split_once('-')?;
+        Self::parse(name)
+    }
+
     /// The address of the environment's API.
     fn host(self) -> &'static str {
         match self {

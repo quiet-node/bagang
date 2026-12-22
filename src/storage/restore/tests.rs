@@ -1438,7 +1438,7 @@ async fn with_no_keys_stored_a_backup_of_another_environment_than_what_the_resto
         assert_environments(&checked, Environment::Production, Environment::Sandbox);
         let refused = setup.restore(&backup).await.unwrap_err();
         assert_environments(&refused, Environment::Production, Environment::Sandbox);
-        assert_eq!(names(&setup.backups()), Vec::<String>::new());
+        assert!(!setup.backups().exists());
         assert_eq!(keys(&setup.database).await.len(), 1);
     }
 }

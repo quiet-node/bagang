@@ -162,7 +162,7 @@ async fn check_restore(
     answer(result)
 }
 
-/// Restores a backup, then takes up the bank sign-ins and removals at Plaid the restored database holds, as the server does at its start.
+/// Restores a backup, then takes up the bank sign-ins and removals at Plaid the database holds, as the server does at its start. Both run in a task of their own, so a client that leaves does not end them, and they are taken up after a failure too, as a restore can fail after the backup is in place.
 async fn restore(
     State(database): State<Arc<Database>>,
     Extension(facts): Extension<Arc<Facts>>,
@@ -170,21 +170,25 @@ async fn restore(
 ) -> Response {
     let result = match request(&body) {
         Ok(request) => {
-            ops::restore(
-                &database,
-                Caller::Owner,
-                request,
-                &facts.data_dir,
-                &facts.backups,
-                jiff::Timestamp::now(),
-            )
-            .await
+            let restoring = tokio::spawn(async move {
+                let result = ops::restore(
+                    &database,
+                    Caller::Owner,
+                    request,
+                    &facts.data_dir,
+                    &facts.backups,
+                    jiff::Timestamp::now(),
+                )
+                .await;
+                facts.sign_ins.resume().await;
+                result
+            });
+            restoring
+                .await
+                .unwrap_or_else(|error| Err(OpError::Internal(Box::new(error))))
         }
         Err(error) => Err(error),
     };
-    if result.is_ok() {
-        facts.sign_ins.resume().await;
-    }
     answer(result)
 }
 

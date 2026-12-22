@@ -202,6 +202,22 @@ impl Reader<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The Plaid environment of each connect that may still make a connection: the open one, and each of [`Reader::cancelled_connects`]. A link token that names no environment is left out.
+    pub(crate) fn connect_environments(
+        &self,
+        since: Timestamp,
+    ) -> Result<Vec<Environment>, StorageError> {
+        let mut connects = self.cancelled_connects(since)?;
+        connects.extend(
+            self.open_sign_in()?
+                .filter(|open| open.kind == SignInKind::Connect),
+        );
+        Ok(connects
+            .iter()
+            .filter_map(|connect| Environment::of_link_token(&connect.link_token))
+            .collect())
+    }
+
     /// The connections still to be removed at Plaid.
     pub(crate) fn connections_to_remove(&self) -> Result<Vec<DroppedConnection>, StorageError> {
         let mut statement = self.conn.prepare(
@@ -404,6 +420,17 @@ impl Database {
     pub(crate) fn settle_cancelled(&self, session: &SignIn) -> Reply<Result<(), StorageError>> {
         let link_token = session.link_token.clone();
         keep(self, move |tx| mark_settled(tx, &link_token))
+    }
+
+    /// Settles each cancelled connect whose address expired at `since` or before: Plaid no longer keeps its result.
+    pub(crate) fn settle_past(&self, since: Timestamp) -> Reply<Result<(), StorageError>> {
+        keep(self, move |tx| {
+            tx.execute(
+                "UPDATE sign_in_sessions SET settled = 1 WHERE state = 'cancelled' AND expires_at <= ?1",
+                [since.as_millisecond()],
+            )?;
+            Ok(())
+        })
     }
 
     /// Forgets `access_token`, whose connection needs no removal at Plaid any more.

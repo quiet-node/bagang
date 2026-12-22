@@ -42,9 +42,9 @@ pub(crate) enum RestoreError {
     /// A bank sign-in is open, so its token could be written into a database about to be replaced (ADR-0017 decision 15).
     #[error("bank sign-in {} is open; finish or cancel it before a restore", id.0)]
     SignInWaiting { id: SignInId },
-    /// Plaid keys are stored, and the backup holds a provider connection, or one still to be removed at Plaid, made in another Plaid environment (ADR-0017 decision 15, ADR-0013 decision 12).
+    /// The backup holds a provider connection, one still to be removed at Plaid, or a cancelled bank sign-in that may still make one, of another Plaid environment than `keys`: that of the stored Plaid keys or, with none stored, that of what the restore carries over (ADR-0017 decision 15, ADR-0013 decision 12).
     #[error(
-        "the backup holds bank connections made in Plaid's {} environment, and the stored Plaid keys belong to the {} environment",
+        "the backup holds bank connections made in Plaid's {} environment, and this data folder belongs to the {} environment",
         backup.as_str(),
         keys.as_str()
     )]
@@ -162,7 +162,7 @@ impl Database {
         self.check_copy(backup, backup, keys)
     }
 
-    /// Checks the backup at `backup` by reading `read`, the backup itself or a copy of it, and, when Plaid keys of the environment `keys` are stored, refuses one holding a provider connection, or one still to be removed at Plaid, made in another environment. Returns a read-only connection to `read`.
+    /// Checks the backup at `backup` by reading `read`, the backup itself or a copy of it, and refuses one holding a provider connection, one still to be removed at Plaid, or a cancelled bank sign-in that may still make one, of another environment than `keys`, that of the stored Plaid keys. With no keys stored, it compares with what the restore carries over instead, so one database never holds both environments. Returns a read-only connection to `read`.
     fn check_copy(
         &self,
         backup: &Path,
@@ -170,6 +170,10 @@ impl Database {
         keys: Option<Environment>,
     ) -> Result<Connection, RestoreError> {
         let checked = check_backup(backup, read, self.steps)?;
+        let keys = match keys {
+            Some(keys) => Some(keys),
+            None => carried(&self.path)?.environment(),
+        };
         if let Some(keys) = keys
             && let Some(&other) = environments(&checked)?.iter().find(|held| **held != keys)
         {
@@ -372,10 +376,19 @@ fn made_by_sqlite(object: &SchemaObject) -> bool {
     })
 }
 
-/// The Plaid environment of each provider connection the database on `conn` holds, removed ones included, and of each one still to be removed at Plaid, each named once. A database of an older engine can lack either table.
+/// The Plaid environment of each provider connection the database on `conn` holds, removed ones included, of each one still to be removed at Plaid, and of each cancelled connect that is not settled. A database of an older engine can lack either table.
 fn environments(conn: &Connection) -> Result<Vec<Environment>, StorageError> {
     if holds_table(conn, "connections_to_remove")? {
-        return Reader { conn }.connection_environments();
+        let reader = Reader { conn };
+        let mut held = reader.connection_environments()?;
+        // Each one not settled counts, whatever its time: the check is given no clock. An open one does not, as a restore settles it.
+        let cancelled = reader.cancelled_connects(Timestamp::UNIX_EPOCH)?;
+        held.extend(
+            cancelled
+                .iter()
+                .filter_map(|connect| Environment::of_link_token(&connect.link_token)),
+        );
+        return Ok(held);
     }
     if !holds_table(conn, "provider_connections")? {
         return Ok(Vec::new());
@@ -446,17 +459,33 @@ struct Carried {
     open_sign_in: Option<SignInId>,
     /// The connections it still has to remove at Plaid.
     to_remove: Vec<DroppedConnection>,
-    /// Its cancelled connects that are not settled: the owner may still have finished them at Plaid.
+    /// Its cancelled connects. The owner may still have finished one that is not settled at Plaid.
     cancelled: Vec<CancelledConnect>,
 }
 
-/// A cancelled connect that is not settled, as its row holds it. The times are in milliseconds.
+impl Carried {
+    /// The Plaid environment of a connection still to be removed, or of a cancelled connect that is not settled, if there is one.
+    fn environment(&self) -> Option<Environment> {
+        self.to_remove
+            .first()
+            .map(|dropped| dropped.environment)
+            .or_else(|| {
+                self.cancelled
+                    .iter()
+                    .filter(|connect| !connect.settled)
+                    .find_map(|connect| Environment::of_link_token(&connect.link_token))
+            })
+    }
+}
+
+/// A cancelled connect, as its row holds it. The times are in milliseconds.
 struct CancelledConnect {
     link_token: Secret,
     url: Secret,
     created_at: i64,
     expires_at: i64,
     ended_at: i64,
+    settled: bool,
 }
 
 /// Whether the database on `conn` holds the table `name`, which a database of an older engine can lack.
@@ -468,7 +497,7 @@ fn holds_table(conn: &Connection, name: &str) -> Result<bool, StorageError> {
     )?)
 }
 
-/// Reads the keys, the highest batch identifier, the open bank sign-in, the connections still to be removed, and the cancelled connects not settled of the database at `path`, on a read-only connection.
+/// Reads the keys, the highest batch identifier, the open bank sign-in, the connections still to be removed, and the cancelled connects of the database at `path`, on a read-only connection.
 fn carried(path: &Path) -> Result<Carried, StorageError> {
     let conn = connection::open(path, Role::Reader)?;
     let mut statement =
@@ -505,8 +534,8 @@ fn carried(path: &Path) -> Result<Carried, StorageError> {
     let (to_remove, cancelled) = if holds_table(&conn, "connections_to_remove")? {
         let cancelled = conn
             .prepare(
-                "SELECT link_token, url, created_at, expires_at, ended_at FROM sign_in_sessions
-                 WHERE kind = 'connect' AND state = 'cancelled' AND settled = 0 ORDER BY id",
+                "SELECT link_token, url, created_at, expires_at, ended_at, settled FROM sign_in_sessions
+                 WHERE kind = 'connect' AND state = 'cancelled' ORDER BY id",
             )?
             .query_map([], |row| {
                 Ok(CancelledConnect {
@@ -515,6 +544,7 @@ fn carried(path: &Path) -> Result<Carried, StorageError> {
                     created_at: row.get(2)?,
                     expires_at: row.get(3)?,
                     ended_at: row.get(4)?,
+                    settled: row.get(5)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -531,7 +561,7 @@ fn carried(path: &Path) -> Result<Carried, StorageError> {
     })
 }
 
-/// Upgrades the restored copy at `file` with `steps` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it. A bank sign-in open in the backup is cancelled and its token dropped: its result belonged to the database the backup was made from. It is settled as well, so the engine never removes its connection at Plaid, which may be one the replaced database holds, unless the replaced database holds it as a cancelled connect that is not settled: no database holds that one's connection, so it is asked about again.
+/// Upgrades the restored copy at `file` with `steps` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it. A bank sign-in open in the backup is cancelled and its token dropped: its result belonged to the database the backup was made from. It is settled as well, so the engine never removes its connection at Plaid, which may be one the replaced database holds, unless the replaced database holds it as a cancelled connect: whether that one is settled is taken from the replaced database, which knows what became of it since the backup.
 fn prepare(
     file: &Path,
     carried: &Carried,
@@ -564,10 +594,10 @@ fn prepare(
     }
     for connect in &carried.cancelled {
         let held = tx.execute(
-            "UPDATE sign_in_sessions SET settled = 0 WHERE link_token = ?1 AND state = 'cancelled'",
-            [connect.link_token.expose()],
+            "UPDATE sign_in_sessions SET settled = ?2 WHERE link_token = ?1 AND state = 'cancelled'",
+            params![connect.link_token.expose(), connect.settled],
         )?;
-        if held == 0 {
+        if held == 0 && !connect.settled {
             tx.execute(
                 "INSERT INTO sign_in_sessions (kind, link_token, url, created_at, expires_at, state, ended_at)
                  VALUES ('connect', ?1, ?2, ?3, ?4, 'cancelled', ?5)",

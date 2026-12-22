@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 pub(crate) const EVERY: Duration = Duration::from_secs(5);
 
 /// How long past its expiry a sign-in's result is asked for while Plaid does not answer: Plaid keeps a session's result for six hours after the session ended (ADR-0013, Context and decision 5).
-const RESULT_KEPT: SignedDuration = SignedDuration::from_hours(6);
+pub(crate) const RESULT_KEPT: SignedDuration = SignedDuration::from_hours(6);
 
 /// The link tokens and access tokens the running tasks work on, so no two tasks watch one sign-in or remove one connection.
 #[derive(Default)]
@@ -124,6 +124,11 @@ impl SignIns {
             return;
         }
         let since = Timestamp::now() - RESULT_KEPT;
+        match self.database.settle_past(since).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => log_failed(&error),
+            Err(error) => log_failed(&error),
+        }
         let read = self.database.read(move |reader| {
             let mut sessions = reader.cancelled_connects(since)?;
             sessions.extend(reader.open_sign_in()?);
@@ -286,6 +291,11 @@ async fn waiting(
     if dropped && session.kind != SignInKind::Connect {
         return Watch::Done;
     }
+    if Environment::of_link_token(&session.link_token)
+        .is_some_and(|made_in| made_in != client.environment())
+    {
+        return of_another_environment(database, session, dropped, now).await;
+    }
     let public_token = match (
         client.session_result(&session.link_token).await,
         session.kind,
@@ -336,6 +346,32 @@ async fn waiting(
     }
 }
 
+/// Goes on waiting, without asking Plaid, for keys of the environment the sign-in was started in, until Plaid no longer keeps its result, then ends the sign-in. Plaid would refuse its link token under the stored keys as it refuses an expired one.
+async fn of_another_environment(
+    database: &Database,
+    session: &SignIn,
+    dropped: bool,
+    now: Timestamp,
+) -> Watch {
+    tracing::warn!(
+        op = "sign_in",
+        "a bank sign-in was started in another Plaid environment than that of the stored keys, so Plaid is not asked about it; a connection finished on its page stays at Plaid unless keys of its environment are stored while Plaid keeps the result"
+    );
+    if now < session.expires_at + RESULT_KEPT {
+        return Watch::Waiting;
+    }
+    end(database, session, dropped, now).await
+}
+
+/// Ends a sign-in whose time is past, or settles it when it was `dropped`.
+async fn end(database: &Database, session: &SignIn, dropped: bool, now: Timestamp) -> Watch {
+    if dropped {
+        settle_cancelled(database, session).await
+    } else {
+        expire(database, session, now).await
+    }
+}
+
 /// Goes on waiting after `result`, which gave nothing to store, until the sign-in's time is past, then ends the sign-in, or settles it when it was `dropped`.
 async fn unfinished(
     database: &Database,
@@ -358,11 +394,7 @@ async fn unfinished(
             Err(error) => failed(&error, Watch::Waiting),
         };
     }
-    let next = if dropped {
-        settle_cancelled(database, session).await
-    } else {
-        expire(database, session, now).await
-    };
+    let next = end(database, session, dropped, now).await;
     if matches!(next, Watch::Done) {
         if let Some(error) = unread {
             tracing::warn!(
