@@ -7,7 +7,10 @@ use crate::storage::testing::{
     add_spending_category, batches, classify, connection, entries, fail_links_to, links, refusals,
     repair_times, stop_failing_links, transactions, undo_rule,
 };
-use crate::storage::{AccountId, BatchId, DATABASE_FILE, Database, Opened, open};
+use crate::storage::{
+    AccountId, Actor, BatchId, DATABASE_FILE, Database, Journal, Mode, NewBatch, Opened, Operation,
+    StorageError, open,
+};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use proptest::prelude::*;
@@ -2437,4 +2440,426 @@ fn a_transaction_for_an_account_that_starts_with_a_nul_character_is_kept_with_it
             resolution: None,
         },
     );
+}
+
+// Links name their feed (issue #325): one connection and the provider's identifier for one account.
+
+const FIRST_FEED: &str = "account-checking-1";
+const NEW_FEED: &str = "account-checking-2";
+
+impl Setup {
+    /// Gives the account's row the provider's new identifier for it on the same connection: its first feed has ended, and `NEW_FEED` is the live one.
+    fn replace_feed(&self) {
+        self.raw()
+            .execute(
+                "UPDATE accounts SET provider_account = ?1 WHERE id = ?2",
+                rusqlite::params![NEW_FEED, self.account.0],
+            )
+            .unwrap();
+    }
+
+    /// Every provider link as its transaction, the provider's identifier for the account of its feed, its identifier, and whether it ended, in the order stored.
+    fn feed_links(&self) -> Vec<(i64, String, String, bool)> {
+        let conn = self.raw();
+        let mut statement = conn
+            .prepare(
+                "SELECT transaction_id, provider_account, source_identifier, removed_at IS NOT NULL
+                 FROM transaction_links WHERE provider_connection_id IS NOT NULL ORDER BY id",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The amounts of the counted transactions, in the order stored.
+    fn counted_amounts(&self) -> Vec<i64> {
+        transactions(&self.path)
+            .into_iter()
+            .filter(|transaction| transaction.counted)
+            .map(|transaction| transaction.amount)
+            .collect()
+    }
+
+    /// Runs one saved owner batch of `operation`.
+    fn owner<T: Send + 'static>(
+        &self,
+        operation: Operation,
+        work: impl FnOnce(&mut Journal<'_>) -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<(Option<BatchId>, T), StorageError> {
+        let batch = NewBatch {
+            actor: Actor::Owner,
+            operation,
+            now: now(50),
+        };
+        self.database
+            .write(batch, Mode::Save, work)
+            .blocking_recv()
+            .unwrap()
+    }
+}
+
+/// A posted purchase of `amount` on 2026-12-01 from the account's new feed.
+fn from_new_feed(id: &str, amount: i64) -> Transaction {
+    Transaction {
+        account_id: NEW_FEED.to_owned(),
+        ..posted(id, amount, "2026-12-01", "SHOP")
+    }
+}
+
+/// A posted purchase of `amount` on 2026-12-01 from the account's first feed.
+fn from_first_feed(id: &str, amount: i64) -> Transaction {
+    posted(id, amount, "2026-12-01", "SHOP")
+}
+
+/// A setup whose first feed sent `first`, and whose new feed then sent `second`.
+fn both_feeds_sent(first: Vec<Transaction>, second: Vec<Transaction>) -> Setup {
+    let setup = setup();
+    setup.apply(update(first, vec![], &[], "c1"), 0);
+    setup.replace_feed();
+    setup.apply(update(second, vec![], &[], "c2"), 1);
+    setup
+}
+
+fn feed_link(transaction: i64, feed: &str, id: &str, ended: bool) -> (i64, String, String, bool) {
+    (transaction, feed.to_owned(), id.to_owned(), ended)
+}
+
+#[test]
+fn a_purchase_sent_again_under_the_account_s_new_identifier_is_counted_once() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+    assert_eq!(transactions(path(&setup)).len(), 1);
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", false),
+            feed_link(1, NEW_FEED, "n-1", false)
+        ]
+    );
+}
+
+#[test]
+fn a_link_s_journal_entry_names_its_feed() {
+    let setup = setup();
+    setup.apply(
+        update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
+        0,
+    );
+    let entry = entries(path(&setup)).pop().unwrap();
+    assert_eq!(entry.record, ("transaction_link_id", 1));
+    let row: serde_json::Value = serde_json::from_str(&entry.new.unwrap()).unwrap();
+    assert_eq!(
+        row,
+        serde_json::json!({
+            "transaction": 1,
+            "provider_connection": setup.connection.0,
+            "provider_account": FIRST_FEED,
+            "source_identifier": "t-1",
+        })
+    );
+}
+
+#[test]
+fn two_equal_purchases_stay_two_within_one_feed_and_across_an_ended_and_a_live_feed() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+    setup.apply(
+        update(vec![from_new_feed("n-2", 500)], vec![], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+    setup.apply(
+        update(vec![from_new_feed("n-3", 500)], vec![], &[], "c4"),
+        3,
+    );
+    assert_eq!(
+        setup.counted_amounts(),
+        [500, 500, 500],
+        "the live feed reports three"
+    );
+}
+
+#[test]
+fn a_withdrawal_for_an_ended_feed_ends_only_that_feed_s_link() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    let applied = setup.apply(update(vec![], vec![], &["t-1"], "c3"), 2);
+    assert_eq!(applied.removed, 1);
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", true),
+            feed_link(1, NEW_FEED, "n-1", false)
+        ]
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+#[test]
+fn a_withdrawal_for_an_ended_feed_leaves_a_removed_connection_s_link() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    let earlier = add_connection(path(&setup), "item-0", "sentinel-earlier-token");
+    setup
+        .raw()
+        .execute_batch(&format!(
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier)
+                 VALUES (1, {0}, 'account-earlier', 'e-1');
+             UPDATE provider_connections SET removed_at = 1 WHERE id = {0};",
+            earlier.0
+        ))
+        .unwrap();
+    setup.apply(update(vec![], vec![], &["t-1"], "c3"), 2);
+    let ended: Vec<bool> = setup.feed_links().into_iter().map(|link| link.3).collect();
+    assert_eq!(ended, [true, false, false]);
+    setup.apply(update(vec![], vec![], &["n-1"], "c4"), 3);
+    let ended: Vec<bool> = setup.feed_links().into_iter().map(|link| link.3).collect();
+    assert_eq!(ended, [true, true, true]);
+}
+
+#[test]
+fn a_withdrawal_for_the_live_feed_ends_the_ended_feed_s_link_too() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    setup.apply(update(vec![], vec![], &["n-1"], "c3"), 2);
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", true),
+            feed_link(1, NEW_FEED, "n-1", true)
+        ]
+    );
+    assert_eq!(setup.counted_amounts(), Vec::<i64>::new());
+}
+
+#[test]
+fn a_correction_by_the_live_feed_leaves_the_ended_feed_s_copy_uncounted_and_as_it_was() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    setup.apply(
+        update(vec![], vec![from_new_feed("n-1", 600)], &[], "c3"),
+        2,
+    );
+    let amounts: Vec<(i64, bool)> = transactions(path(&setup))
+        .into_iter()
+        .map(|transaction| (transaction.amount, transaction.counted))
+        .collect();
+    assert_eq!(amounts, [(500, false), (600, true)]);
+}
+
+#[test]
+fn a_purchase_the_new_feed_sends_under_its_old_identifier_moves_its_link_to_that_feed() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("t-1", 500)],
+    );
+    assert_eq!(
+        setup.feed_links(),
+        [feed_link(1, NEW_FEED, "t-1", false)],
+        "one report keeps one link"
+    );
+    let entry = entries(path(&setup)).pop().unwrap();
+    assert_eq!(entry.record, ("transaction_link_id", 1));
+    assert_eq!(entry.field.as_deref(), Some("provider_account"));
+    assert_eq!(entry.old, Some(format!("\"{FIRST_FEED}\"")));
+    assert_eq!(entry.new, Some(format!("\"{NEW_FEED}\"")));
+    setup.apply(
+        update(vec![from_new_feed("n-2", 500)], vec![], &[], "c3"),
+        2,
+    );
+    assert_eq!(
+        setup.counted_amounts(),
+        [500, 500],
+        "a second purchase of the new feed is not matched to the first"
+    );
+}
+
+#[test]
+fn a_withdrawn_purchase_the_new_feed_sends_again_under_its_old_identifier_is_live_from_that_feed() {
+    let setup = setup();
+    setup.apply(
+        update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
+        0,
+    );
+    setup.apply(update(vec![], vec![], &["t-1"], "c2"), 1);
+    setup.replace_feed();
+    let mut sent = from_new_feed("t-1", 500);
+    sent.date = day("2026-12-02");
+    setup.apply(update(vec![sent], vec![], &[], "c3"), 2);
+    assert_eq!(setup.feed_links(), [feed_link(1, NEW_FEED, "t-1", false)]);
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+#[test]
+fn an_old_identifier_the_new_feed_sends_beside_its_own_copy_is_a_second_purchase() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    setup.apply(
+        update(vec![], vec![from_new_feed("t-1", 500)], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", true),
+            feed_link(1, NEW_FEED, "n-1", false),
+            feed_link(2, NEW_FEED, "t-1", false)
+        ]
+    );
+}
+
+#[test]
+fn the_undo_of_a_mark_across_an_ended_and_a_live_feed_is_refused_when_it_would_count_one_purchase_twice()
+ {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 600)],
+    );
+    let (batch, _) = setup
+        .owner(Operation::MarkDuplicate, |journal| {
+            journal.mark_duplicate(TransactionId(2), TransactionId(1))
+        })
+        .unwrap();
+    setup.apply(
+        update(vec![], vec![from_new_feed("n-1", 500)], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+    let mark = batch.unwrap();
+    let undone = setup.owner(Operation::Undo, move |journal| journal.owner_undo(mark));
+    assert!(
+        matches!(undone, Err(StorageError::UndoWouldCountTwice { .. })),
+        "each feed reports one purchase of 5.00"
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+#[test]
+fn the_database_refuses_a_provider_link_without_a_feed_and_a_second_live_link_of_one_feed() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    let conn = setup.raw();
+    let insert = |feed: Option<&str>, identifier: &str| {
+        conn.execute(
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier)
+             VALUES (1, 1, ?1, ?2)",
+            rusqlite::params![feed, identifier],
+        )
+    };
+    assert!(insert(None, "x-1").is_err());
+    assert!(insert(Some(FIRST_FEED), "x-2").is_err());
+    assert!(insert(Some(NEW_FEED), "x-3").is_err());
+    insert(Some("account-checking-3"), "x-4").unwrap();
+    refused(
+        &conn,
+        "UPDATE transaction_links SET provider_account = NULL WHERE id = 1",
+    );
+    conn.execute_batch(
+        "INSERT INTO file_imports (id, account_id, file_name, format, imported_at) VALUES (1, 1, 'a.ofx', 'ofx', 2)",
+    )
+    .unwrap();
+    refused(
+        &conn,
+        "INSERT INTO transaction_links (transaction_id, file_import_id, provider_account, source_identifier) VALUES (1, 1, 'account-checking-1', 'F-1')",
+    );
+    conn.execute_batch(
+        "INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (1, 1, 'F-1')",
+    )
+    .unwrap();
+    refused(
+        &conn,
+        "UPDATE transaction_links SET provider_account = 'account-checking-1' WHERE file_import_id = 1",
+    );
+}
+
+/// The row names its live feed, so it holds one at most: half a feed, and a feed another row holds, are refused.
+#[test]
+fn an_account_row_holds_one_live_feed_and_a_live_feed_belongs_to_one_row() {
+    let setup = setup();
+    let second = add_account(path(&setup), setup.connection, NEW_FEED);
+    let conn = setup.raw();
+    refused(
+        &conn,
+        "INSERT INTO accounts (name, provider_connection_id, provider_account) VALUES ('Copy', 1, 'account-checking-1')",
+    );
+    let take = |feed: Option<&str>| {
+        conn.execute(
+            "UPDATE accounts SET provider_account = ?1 WHERE id = ?2",
+            rusqlite::params![feed, second.0],
+        )
+    };
+    assert!(take(Some(FIRST_FEED)).is_err());
+    assert!(take(None).is_err());
+}
+
+/// One step of the feeds property: a report or a withdrawal of a purchase of 5.00.
+#[derive(Clone, Debug)]
+enum FeedStep {
+    Report(u8),
+    WithdrawFirst(u8),
+    WithdrawNew(u8),
+}
+
+fn feed_step() -> impl Strategy<Value = FeedStep> {
+    prop_oneof![
+        3 => (0_u8..4).prop_map(FeedStep::Report),
+        1 => (0_u8..4).prop_map(FeedStep::WithdrawFirst),
+        1 => (0_u8..4).prop_map(FeedStep::WithdrawNew),
+    ]
+}
+
+proptest! {
+    #![proptest_config(crate::proptest_cases::config(48))]
+
+    /// Equal purchases from an ended and a live feed of one row, reported and withdrawn in any order, are counted as often as the feed that still links the most of them, and never less often than the live feed reports.
+    #[test]
+    fn equal_purchases_of_an_ended_and_a_live_feed_are_counted_as_the_feed_that_reports_the_most(first in 0_u8..4, steps in prop::collection::vec(feed_step(), 1..10)) {
+        let setup = setup();
+        let sent = (0..first).map(|id| from_first_feed(&format!("t-{id}"), 500)).collect();
+        setup.apply(update(sent, vec![], &[], "c"), 0);
+        setup.replace_feed();
+        let mut reported = std::collections::BTreeSet::new();
+        for (minute, step) in (1_i64..).zip(steps) {
+            let cursor = format!("c{minute}");
+            let changes = match step {
+                FeedStep::Report(id) => {
+                    reported.insert(id);
+                    update(vec![from_new_feed(&format!("n-{id}"), 500)], vec![], &[], &cursor)
+                }
+                FeedStep::WithdrawFirst(id) => update(vec![], vec![], &[format!("t-{id}").as_str()], &cursor),
+                FeedStep::WithdrawNew(id) => {
+                    reported.remove(&id);
+                    update(vec![], vec![], &[format!("n-{id}").as_str()], &cursor)
+                }
+            };
+            setup.apply(changes, minute);
+            let live = |feed: &str| setup.feed_links().into_iter().filter(|link| link.1 == feed && !link.3).count();
+            prop_assert_eq!(live(NEW_FEED), reported.len());
+            prop_assert_eq!(setup.counted_amounts().len(), live(FIRST_FEED).max(live(NEW_FEED)));
+        }
+    }
 }
