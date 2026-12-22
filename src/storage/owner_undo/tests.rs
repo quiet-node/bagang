@@ -725,6 +725,7 @@ impl Setup {
                 })
                 .collect(),
             skipped: crate::plaid::Skipped::default(),
+            refused: Vec::new(),
             cursor: format!("{from}+"),
             history: crate::plaid::History::Complete,
         };
