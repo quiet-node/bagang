@@ -444,7 +444,7 @@ impl Live {
             return Err(Fail::new("TOKEN_CHANGED"));
         }
         self.sync_once(connection).await?;
-        if self.client.connection_state(&token).await? != ConnectionState::Healthy {
+        if self.client.connection_state(&token).await?.state != ConnectionState::Healthy {
             return Err(Fail::new("STATE_NOT_HEALTHY"));
         }
         if repair_times(&self.path, connection).1.is_none() {
@@ -465,7 +465,7 @@ impl Live {
         if repair_times(&self.path, connection).0.is_none() {
             return Err(Fail::new("REPAIR_NOT_RECORDED"));
         }
-        if self.client.connection_state(&token).await? != ConnectionState::NeedsRepair {
+        if self.client.connection_state(&token).await?.state != ConnectionState::NeedsRepair {
             return Err(Fail::new("STATE_NOT_NEEDS_REPAIR"));
         }
         if !self.status_needs_repair(connection).await? {
@@ -481,8 +481,13 @@ impl Live {
             name: "sandbox".to_owned(),
             kind: KeyKind::ReadOnly,
         });
-        let status =
-            accounts_and_sync_status(&self.database, reader, SyncStatusRequest::default()).await?;
+        let status = accounts_and_sync_status(
+            &self.database,
+            reader,
+            SyncStatusRequest::default(),
+            jiff::Timestamp::now(),
+        )
+        .await?;
         let needs: Vec<bool> = status
             .accounts
             .iter()

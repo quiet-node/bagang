@@ -1095,10 +1095,38 @@ fn step_17_keeps_connections_to_remove_and_settles_the_sign_ins_cancelled_before
     }
 }
 
+/// Step 18 adds the time a bank consent ends to each connection. A connection stored before it is kept and has no such time until the next sync reads one.
 #[test]
-fn step_18_stores_one_live_connection_per_institution_and_what_a_refused_sign_in_names() {
+fn step_18_adds_an_empty_consent_end_and_keeps_every_connection() {
     let (_dir, mut conn) = database();
     run(&mut conn, &before_step(18)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1);",
+    )
+    .unwrap();
+    run(&mut conn, STEPS).unwrap();
+    let (item, consent): (String, Option<i64>) = conn
+        .query_row(
+            "SELECT provider_item, consent_expires_at FROM provider_connections WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(item, "item-1");
+    assert_eq!(consent, None);
+    conn.execute(
+        "UPDATE provider_connections SET consent_expires_at = 7 WHERE id = 1",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn step_19_stores_one_live_connection_per_institution_and_what_a_refused_sign_in_names() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(19)).unwrap();
     let prior = user_version(&conn).unwrap();
     conn.execute_batch(
         "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');

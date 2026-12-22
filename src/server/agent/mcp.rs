@@ -417,7 +417,7 @@ impl Tools {
     #[tool(
         name = "accounts_and_sync_status",
         description = concat!(
-            "List each account, 50 a page with a cursor and a total, with whether it is closed and, for an account from a bank connection, its last successful update, any error, whether it needs the owner to sign in again (`needs_repair`), and whether its initial import is still running. Also counts the bank transactions refused and not counted, per connection and reason, each count with a warning that totals can be lower than the bank reports, and gives the time of the last backup and the last backup failure. Needs a read-only or full key. ",
+            "List each account, 50 a page with a cursor and a total, with whether it is closed and, for an account from a bank connection, its last successful update, any error, whether it needs the owner to sign in again (`needs_repair`), when its consent ends and a warning when that is within 14 days (`consent_expires_at`, `consent_warning`), and whether its initial import is still running. Also counts the bank transactions refused and not counted, per connection and reason, each count with a warning that totals can be lower than the bank reports, and gives the time of the last backup and the last backup failure. Needs a read-only or full key. ",
             account_text_statement!()
         )
     )]
@@ -428,7 +428,7 @@ impl Tools {
     ) -> Result<CallToolResult, ErrorData> {
         let database = Arc::clone(&self.database);
         self.run(&parts, async move |caller| {
-            ops::accounts_and_sync_status(&database, caller, request?).await
+            ops::accounts_and_sync_status(&database, caller, request?, jiff::Timestamp::now()).await
         })
         .await
     }
