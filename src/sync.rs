@@ -2,7 +2,7 @@
 
 use crate::plaid::{History, PlaidClient, PlaidError, Skipped};
 use crate::scheduler::sources;
-use crate::storage::{Applied, ConnectionId, Database, PolledConnection, StorageError};
+use crate::storage::{Applied, ConnectionId, Database, Job, PolledConnection, StorageError};
 use jiff::Timestamp;
 
 /// What one connection's sync did.
@@ -82,6 +82,7 @@ pub(crate) async fn sync(
         provider_item,
         access_token,
         cursor,
+        ..
     } = connection;
     let outcome = match client.fetch_changes(&access_token, &cursor).await {
         Ok(changes) => {
@@ -153,13 +154,22 @@ fn stored<T>(
 
 /// Records `reason` as the connection's error, and returns the failed outcome.
 async fn failed(database: &Database, connection: ConnectionId, reason: String) -> Outcome {
-    if let Err(error) = stored(database.record_sync_error(connection, reason.clone()).await) {
+    if let Err(error) = stored(
+        database
+            .record_sync_error(connection, reason.clone(), Timestamp::UNIX_EPOCH)
+            .await,
+    ) {
         tracing::error!(reason = %error, op = "bank_sync", "a sync error could not be recorded");
     }
     Outcome::Failed { reason }
 }
 
-/// Syncs every connection not removed, one after another, and returns a report for each. One connection's failure never stops the others. Fails only when the connections cannot be read.
+/// Whether `connection` is synced at `now`.
+fn due(_connection: &PolledConnection, _now: Timestamp) -> bool {
+    true
+}
+
+/// Syncs every connection not removed that is due, one after another, and returns a report for each. One connection's failure never stops the others. Fails only when the connections cannot be read.
 pub(crate) async fn poll(
     database: &Database,
     client: &PlaidClient,
@@ -167,7 +177,7 @@ pub(crate) async fn poll(
 ) -> Result<Vec<Report>, String> {
     let connections = stored(database.read(|reader| reader.connections_to_poll()).await)?;
     let mut reports = Vec::with_capacity(connections.len());
-    for connection in connections {
+    for connection in connections.into_iter().filter(|c| due(c, now)) {
         let report = sync(database, client, connection, now).await;
         match &report.outcome {
             Outcome::Synced { applied, .. } => {
