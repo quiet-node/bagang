@@ -2848,6 +2848,41 @@ fn a_purchase_marked_as_a_duplicate_stays_marked_when_the_new_feed_sends_its_old
     assert_eq!(setup.counted_amounts(), [600]);
 }
 
+/// The report of the marked purchase can take a copy that is still counted; the last report then takes the marked copy, in any order.
+#[test]
+fn a_mark_between_equal_purchases_holds_when_the_new_feed_sends_their_old_identifiers() {
+    let marked = |sent: &[&str]| {
+        let setup = setup();
+        let first = ["t-1", "t-2", "t-3"].map(|id| from_first_feed(id, 500));
+        setup.apply(update(Vec::from(first), vec![], &[], "c1"), 0);
+        setup
+            .owner(Operation::MarkDuplicate, |journal| {
+                journal.mark_duplicate(TransactionId(1), TransactionId(2))
+            })
+            .unwrap();
+        setup.replace_feed();
+        let again = sent.iter().map(|id| from_new_feed(id, 500)).collect();
+        setup.apply(update(again, vec![], &[], "c2"), 1);
+        setup.counted_amounts()
+    };
+    for sent in [
+        ["t-1", "t-2", "t-3"],
+        ["t-2", "t-1", "t-3"],
+        ["t-3", "t-2", "t-1"],
+    ] {
+        assert_eq!(marked(&sent), [500, 500], "sent as {sent:?}");
+    }
+    // A purchase the ended feed never sent is outside the mark, so it is counted too.
+    for sent in [
+        ["t-1", "t-2", "t-3", "n-1"],
+        ["t-1", "n-1", "t-2", "t-3"],
+        ["n-1", "t-1", "t-2", "t-3"],
+    ] {
+        assert_eq!(marked(&sent), [500, 500, 500], "sent as {sent:?}");
+    }
+    assert_eq!(marked(&["n-1", "t-2", "t-3"]), [500, 500, 500]);
+}
+
 #[test]
 fn a_withdrawn_purchase_the_new_feed_sends_again_under_its_old_identifier_is_live_from_that_feed() {
     let setup = setup();
