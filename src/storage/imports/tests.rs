@@ -1244,6 +1244,35 @@ fn a_transaction_the_provider_sends_first_as_modified_is_matched_like_an_added_o
 }
 
 #[test]
+fn a_pending_transaction_that_posts_under_the_same_identifier_links_to_the_file_row() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 645, "2026-12-01", "COFFEE")],
+        )
+        .unwrap();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 645, "2026-12-01", "COFFEE", true)],
+    );
+    setup.provider_changes(
+        &bank,
+        vec![],
+        vec![provider("p-1", 645, "2026-12-01", "COFFEE", false)],
+        &[],
+    );
+    let counted: Vec<_> = transactions(path(&setup))
+        .into_iter()
+        .filter(|transaction| transaction.counted)
+        .map(|transaction| transaction.id)
+        .collect();
+    assert_eq!(counted, [TransactionId(1)]);
+}
+
+#[test]
 fn a_sync_link_is_journaled_in_the_sync_batch_and_the_transaction_held_gets_no_new_entry() {
     let setup = setup();
     let bank = setup.bank();

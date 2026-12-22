@@ -2547,6 +2547,29 @@ fn a_purchase_sent_again_under_the_account_s_new_identifier_is_counted_once() {
 }
 
 #[test]
+fn a_pending_purchase_the_live_feed_posts_under_the_same_identifier_joins_the_ended_feed_s_copy() {
+    let pending = Transaction {
+        pending: true,
+        ..from_new_feed("n-1", 500)
+    };
+    let setup = both_feeds_sent(vec![from_first_feed("t-1", 500)], vec![pending]);
+    assert_eq!(setup.counted_amounts(), [500]);
+    setup.apply(
+        update(vec![], vec![from_new_feed("n-1", 500)], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", false),
+            feed_link(2, NEW_FEED, "n-1", true),
+            feed_link(1, NEW_FEED, "n-1", false)
+        ]
+    );
+}
+
+#[test]
 fn a_link_s_journal_entry_names_its_feed() {
     let setup = setup();
     setup.apply(
