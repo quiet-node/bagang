@@ -324,6 +324,13 @@ async fn each_code_has_its_status() {
             },
             StatusCode::CONFLICT,
         ),
+        (
+            OpError::ExclusionWouldCountTwice {
+                import: crate::storage::ImportId(2),
+                transactions: vec![TransactionId(1), TransactionId(3)],
+            },
+            StatusCode::CONFLICT,
+        ),
     ];
     for (error, expected) in cases {
         let code = error.code();
