@@ -65,7 +65,7 @@ This leaves the data folder in place, with the database, its backups, your Plaid
 
 Run every command below in a terminal, under your own account. Each step has one command, then what it does and what you should see.
 
-**Steps 3, 5, 6 and 8 need a release newer than `v0.0.2`,** which has no bank commands. To check yours, run `bagang bank --help`: if it answers `unrecognized subcommand`, your release is too old, and no bank can be connected with it, not even in the Sandbox.
+**Steps 3, 5, 6 and 8, and the `bagang sync-status` command in step 7, need a release newer than `v0.0.2`,** which has none of these commands. To check yours, run `bagang bank --help`: if it answers `unrecognized subcommand`, your release is too old, and no bank can be connected with it, not even in the Sandbox.
 
 ### 1. Install and check the server
 
@@ -158,10 +158,10 @@ The data folder is `~/Library/Application Support/bagang` on macOS and `~/.local
 To go back to a backup, run this while the server runs:
 
 ```bash
-bagang restore <file>
+bagang restore "<file>"
 ```
 
-It first backs up the current database, and keeps the last 3 of these safety copies. Then it replaces the database, so every change made after the backup is lost, and an agent key created after it stops working: create a new one, as in step 4. It asks before it loses a bank connection made after the backup.
+Write the full path of the backup, without `~`, and keep the quotes: the data folder on macOS has a space in its path. The engine first backs up the current database, and keeps the last 3 of these safety copies. Then it replaces the database, so every change made after the backup is lost, and an agent key created after it stops working: create a new one, as in step 4. It asks before it loses a bank connection made after the backup.
 
 ### 8. Repair or remove a connection
 
