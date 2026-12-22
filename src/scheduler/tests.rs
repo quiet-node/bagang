@@ -367,7 +367,7 @@ async fn a_poll_made_due_by_a_connect_runs_at_the_next_check_not_4_hours_after_t
     testing::add_account(&path, connection, "account-checking-1");
     check_with_bank(&setup, vec![sync_page()], 1).await;
     assert!(testing::transactions(&path).is_empty(), "not due yet");
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     check_with_bank(&setup, vec![sync_page()], 2).await;
     assert_eq!(testing::transactions(&path).len(), 1);
     assert_eq!(
@@ -459,7 +459,7 @@ async fn a_failed_connection_is_not_tried_again_by_a_poll_made_due_less_than_15_
     check_with_bank(&setup, vec![Reply::status(500, "{}")], 0).await;
     let second = testing::add_connection(&path, "item-2", "sentinel-second-token");
     testing::add_account(&path, second, "account-checking-1");
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
 }
@@ -474,7 +474,7 @@ async fn a_healthy_connection_is_synced_4_hours_after_its_sync_though_a_poll_ran
     check_with_bank(&setup, vec![sync_page()], 0).await;
     let second = testing::add_connection(&path, "item-2", "sentinel-second-token");
     testing::add_account(&path, second, "account-checking-1");
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 101).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
     assert_eq!(
@@ -498,7 +498,7 @@ async fn a_failed_connection_is_tried_again_15_minutes_after_its_own_failure_tho
     check_with_bank(&setup, vec![Reply::status(500, "{}")], 0).await;
     let second = testing::add_connection(&path, "item-2", "sentinel-second-token");
     testing::add_account(&path, second, "account-checking-1");
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     let tokens = check_with_bank_tokens(&setup, vec![Reply::status(500, "{}")], 5).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
     assert_eq!(
@@ -537,6 +537,14 @@ fn execute(path: &Path, sql: &str) {
         .unwrap()
         .execute_batch(sql)
         .unwrap();
+}
+
+/// Makes the stored bank poll due, as the finish of a connect or a repair does.
+fn make_poll_due(path: &Path) {
+    execute(
+        path,
+        "UPDATE scheduled_jobs SET next_try_at = last_run_at WHERE name = 'bank_poll'",
+    );
 }
 
 #[tokio::test]
@@ -626,7 +634,7 @@ async fn a_connection_repaired_while_the_poll_syncs_another_is_read_at_the_next_
     check_with_bank(&setup, vec![sync_page()], 0).await;
     let second = testing::add_connection(&path, "item-2", "sentinel-second-token");
     testing::add_account(&path, second, "account-checking-1");
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     repair_during_the_poll(&path, "item-2", "item-1", 5);
     let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 5).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
@@ -646,7 +654,7 @@ async fn a_failed_connection_is_tried_again_15_minutes_after_its_failure_though_
     check_with_bank(&setup, vec![Reply::status(500, "{}")], 0).await;
     let second = testing::add_connection(&path, "item-2", "sentinel-second-token");
     testing::add_account(&path, second, "account-checking-1");
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     execute(
         &path,
         "CREATE TRIGGER test_fail_record BEFORE UPDATE ON scheduled_jobs
@@ -675,7 +683,7 @@ async fn a_bank_connected_after_a_restore_is_read_at_the_next_check() {
     );
     let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
     testing::add_account(&path, connection, "account-checking-1");
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 1002).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
 }
@@ -690,7 +698,7 @@ async fn a_bank_connected_after_a_restore_of_a_backup_with_no_poll_is_read_at_th
     testing::forget_jobs(&path);
     let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
     testing::add_account(&path, connection, "account-checking-1");
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
 }
@@ -703,7 +711,7 @@ async fn a_bank_connected_while_the_poll_waits_to_save_its_run_is_read_at_the_ne
     let first = testing::add_connection(&path, "item-1", "sentinel-first-token");
     testing::add_account(&path, first, "account-checking-1");
     check_with_bank_tokens(&setup, vec![sync_page()], 0).await;
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     // The connect holds the write lock while the poll, which has nothing to sync, ends and waits to save its run.
     let connect = rusqlite::Connection::open(&path).unwrap();
     connect
@@ -744,7 +752,7 @@ async fn a_bank_connected_after_a_poll_that_could_not_be_recorded_is_read_at_the
     assert_eq!(setup.job(Job::BankPoll).await.unwrap().last_run_at, at(0));
     let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
     testing::add_account(&path, connection, "account-checking-1");
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 4 * 60 + 1).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
 }
@@ -803,7 +811,7 @@ async fn a_bank_connected_after_a_first_poll_that_could_not_be_recorded_is_read_
     assert_eq!(setup.job(Job::BankPoll).await, None);
     let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
     testing::add_account(&path, connection, "account-checking-1");
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
     let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 3).await;
@@ -823,7 +831,7 @@ async fn a_bank_connected_while_a_poll_that_could_not_read_the_connections_waits
     testing::add_account(&path, first, "account-checking-1");
     check_with_bank_tokens(&setup, vec![sync_page()], 0).await;
     execute(&path, UNREADABLE);
-    testing::make_poll_due(&path);
+    make_poll_due(&path);
     // The connect holds the write lock while the poll fails to read the connections and waits to save its run. The connections can be read again once the connect is saved.
     let connect = rusqlite::Connection::open(&path).unwrap();
     connect
