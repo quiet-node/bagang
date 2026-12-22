@@ -3,6 +3,7 @@
 //! Library code never reads an environment variable: `main` reads `BAGANG_DATA_DIR`, `HOME`, and the release mark once and passes them here.
 
 use crate::plaid::StandIn;
+use serde_json::value::RawValue;
 use std::path::{Path, PathBuf};
 
 /// The port of a release build when `settings.json` names none. Only a release build may use it.
@@ -45,7 +46,7 @@ pub(crate) enum SettingsError {
     )]
     StandInRefused { path: PathBuf },
     #[error(
-        "{} names a plaid_stand_in other than a loopback IP address with a port; name one such as 127.0.0.1:9000 or [::1]:9000, with no host name and nothing around it", path.display()
+        "{} names a plaid_stand_in other than a loopback IP address with a port that is not 12507; name one such as 127.0.0.1:9000 or [::1]:9000, with no host name and nothing around it", path.display()
     )]
     StandInInvalid { path: PathBuf },
     #[error("{} is not valid: {reason}", path.display())]
@@ -68,15 +69,15 @@ pub(crate) enum SettingsError {
 struct SettingsFile {
     port: Option<u16>,
     backups_folder: Option<PathBuf>,
-    /// Any value counts as present, `null` included, and no value is repeated in an error: a pasted address could hold a key.
+    /// Any value counts as present, `null` included, so it is kept as written and read only once its presence is allowed. No value is repeated in an error: a pasted address could hold a key.
     #[serde(default, deserialize_with = "present")]
-    plaid_stand_in: Option<serde_json::Value>,
+    plaid_stand_in: Option<Box<RawValue>>,
 }
 
 /// Reads a field that is present, whatever its value.
 fn present<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error> {
+) -> Result<Option<Box<RawValue>>, D::Error> {
     serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
@@ -120,10 +121,13 @@ pub(crate) fn load(
     let plaid_stand_in = match file.plaid_stand_in {
         None => None,
         Some(_) if release_build => return Err(SettingsError::StandInRefused { path }),
-        Some(value) => match value.as_str().and_then(StandIn::parse) {
-            Some(stand_in) => Some(stand_in),
-            None => return Err(SettingsError::StandInInvalid { path }),
-        },
+        Some(value) => {
+            let text = serde_json::from_str::<String>(value.get()).ok();
+            match text.as_deref().and_then(StandIn::parse) {
+                Some(stand_in) => Some(stand_in),
+                None => return Err(SettingsError::StandInInvalid { path }),
+            }
+        }
     };
     let port = file.port.unwrap_or(DEFAULT_PORT);
     if port == DEFAULT_PORT && !release_build {
