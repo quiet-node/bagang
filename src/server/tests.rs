@@ -609,6 +609,21 @@ async fn a_restore_on_a_running_server_removes_the_connections_it_brings_in_with
     assert_eq!(requests[0].body["access_token"], "sentinel-token");
 }
 
+/// Sends `body` to `path` of the owner routes at `address`, and returns the open connection before any answer. Dropping it is a client that leaves.
+async fn sent(address: std::net::SocketAddr, path: &str, body: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nhost: {address}\r\n{}: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        super::VERSION_HEADER,
+        crate::ops::VERSION,
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
 /// Restores, on a running server, a backup that holds one connection to remove. The client leaves while the restore runs when `disconnect`, and the data folder cannot be synced after the rename when `sync_fails`. Returns the status when the client waited, the connections to remove the database then holds, and how many removals Plaid was asked for.
 async fn restored_on_a_running_server(
     disconnect: bool,
@@ -621,7 +636,6 @@ async fn restored_on_a_running_server(
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::io::AsyncWriteExt;
 
     let data = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
@@ -677,14 +691,7 @@ async fn restored_on_a_running_server(
     let status = if disconnect {
         // A read still running keeps the restore from closing the readers, so the client leaves while it runs.
         let slow = database.read(|_| std::thread::sleep(Duration::from_millis(1500)));
-        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-        let head = format!(
-            "POST /owner/restore HTTP/1.1\r\nhost: {address}\r\n{}: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
-            super::VERSION_HEADER,
-            crate::ops::VERSION,
-            body.len()
-        );
-        stream.write_all(head.as_bytes()).await.unwrap();
+        let stream = sent(address, "/owner/restore", &body).await;
         tokio::time::sleep(Duration::from_millis(700)).await;
         drop(stream);
         slow.await.unwrap();
@@ -731,4 +738,105 @@ async fn a_restore_that_fails_after_the_rename_still_removes_the_connections_it_
     let (status, kept, asked) = restored_on_a_running_server(false, true).await;
     assert_eq!(status, Some(StatusCode::INTERNAL_SERVER_ERROR));
     assert_eq!((kept, asked), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connect_whose_client_left_keeps_other_keys_out_until_its_sign_in_is_stored() {
+    use crate::ops::{Caller, OpError, SetPlaidKeysRequest, set_plaid_keys};
+    use crate::plaid::tests::{Reply, fixture, serve};
+    use crate::plaid::{Bank, Environment};
+    use crate::secret::Secret;
+    use crate::sign_in::SignIns;
+    use crate::storage::{self, Opened};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let database = Arc::new(database);
+    let created = |token: &str| {
+        Reply::ok(
+            fixture("link_token_create.json")
+                .replace("link-token-placeholder-1", token)
+                .replace("2026-12-08T10:30:00Z", "2099-01-01T00:00:00Z"),
+        )
+    };
+    let old = serve(vec![
+        created("link-sandbox-sentinel"),
+        Reply::ok(fixture("link_token_get_waiting.json")),
+    ])
+    .await;
+    let new = serve(vec![created("link-production-sentinel")]).await;
+    let bank = Arc::new(Bank::new(Some(old.client())));
+    let sign_ins = Arc::new(SignIns::new(
+        Arc::clone(&database),
+        Arc::clone(&bank),
+        Duration::from_secs(60),
+    ));
+    let facts = super::owner::Facts {
+        data_dir: data.path().to_path_buf(),
+        backups: data.path().join("backups"),
+        upgrade: None,
+        bank: Arc::clone(&bank),
+        sign_ins: Arc::clone(&sign_ins),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::owner::router(Arc::clone(&database), facts);
+    let serving = tokio::spawn(async move { axum::serve(listener, router).await });
+    // Another writer keeps the new sign-in waiting to be stored while the client leaves.
+    let busy = rusqlite::Connection::open(&path).unwrap();
+    busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let stream = sent(address, "/owner/connect_bank", "{}").await;
+    for _ in 0..1000 {
+        if old.received() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let storing = set_plaid_keys(
+        &database,
+        Caller::Owner,
+        SetPlaidKeysRequest {
+            environment: Environment::Production,
+            client_id: Secret::new("sentinel-client-id".to_owned()),
+            secret: Secret::new("sentinel-secret".to_owned()),
+        },
+        &bank,
+        data.path(),
+        |keys| Ok(new.client_for(keys)),
+        jiff::Timestamp::now(),
+    );
+    let freeing = async {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        busy.execute_batch("COMMIT").unwrap();
+    };
+    let (stored, ()) = tokio::join!(storing, freeing);
+    let refused = stored.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            OpError::PlaidEnvironmentMismatch {
+                held: Environment::Sandbox
+            }
+        ),
+        "{refused}"
+    );
+    // The stored sign-in is watched, although nobody waits for its address.
+    for _ in 0..1000 {
+        if old.received() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sign_ins.stop().await;
+    serving.abort();
+    assert_eq!(old.received(), 2);
+    assert_eq!(new.received(), 0);
 }

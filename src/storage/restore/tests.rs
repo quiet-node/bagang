@@ -1468,7 +1468,7 @@ async fn a_backup_with_a_cancelled_connect_of_another_environment_is_refused_whi
         .unwrap();
 }
 
-/// The minutes from the expiry of the address of `cancelled_connect` until Plaid no longer keeps its result.
+/// The minute at which Plaid no longer keeps the result of `cancelled_connect`: its address expires at minute 30, and the result is kept for six hours after that.
 const KEPT: i64 = 30 + 6 * 60;
 
 #[tokio::test]
@@ -1482,6 +1482,11 @@ async fn a_cancelled_connect_whose_result_plaid_no_longer_keeps_holds_back_no_ba
         .await
         .unwrap_err();
     assert_environments(&error, Environment::Production, Environment::Sandbox);
+    // The check knows no time, so it leaves the cancelled connect to the restore.
+    setup
+        .lost_connections(&backup, Some(Environment::Sandbox))
+        .await
+        .unwrap();
     setup
         .restore_with(&backup, Environment::Sandbox, at(KEPT))
         .await
@@ -1520,6 +1525,7 @@ async fn with_no_keys_stored_a_cancelled_connect_that_can_make_no_connection_hol
         if settled {
             settle(&setup);
         }
+        setup.lost_connections(&backup, None).await.unwrap();
         setup
             .database
             .restore(&backup, &setup.backups(), None, &[], at(minute))

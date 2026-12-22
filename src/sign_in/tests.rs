@@ -1634,6 +1634,90 @@ async fn keys_of_another_environment_are_refused_while_a_connect_is_being_starte
     assert!(new.requests().is_empty());
 }
 
+#[tokio::test]
+async fn a_restore_started_while_other_keys_are_checked_mixes_no_environments() {
+    let source = setup();
+    add_connection(&source.path, "item-1", ACCESS_TOKEN);
+    let backup = source.saved().await;
+    let setup = setup();
+    let new = serve(vec![
+        created_in_production().after(Duration::from_millis(1500)),
+    ])
+    .await;
+    let bank = Bank::default();
+    let data_dir = setup.path.parent().unwrap();
+    let backups = data_dir.join("backups");
+    let restoring = async {
+        calls(&new, 1).await;
+        crate::ops::restore(
+            &setup.database,
+            Caller::Owner,
+            crate::ops::RestoreRequest {
+                file: backup,
+                lose_connections: Vec::new(),
+            },
+            data_dir,
+            &backups,
+            jiff::Timestamp::now(),
+        )
+        .await
+    };
+    let (stored, restored) = tokio::join!(setup.store_production_keys_in(&bank, &new), restoring);
+    assert_eq!(stored.unwrap(), Environment::Production);
+    let refused = restored.unwrap_err();
+    assert_eq!(refused.code(), "backup_environment_mismatch", "{refused}");
+    let held = setup
+        .database
+        .read(|reader| reader.connection_environments())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(held.is_empty());
+}
+
+#[tokio::test]
+async fn a_connect_that_waited_past_the_expiry_of_the_open_address_returns_no_address() {
+    let setup = setup();
+    let new = serve(vec![
+        created_in_production().after(Duration::from_millis(2000)),
+    ])
+    .await;
+    let bank = Arc::new(Bank::default());
+    let sign_ins = SignIns::new(
+        Arc::clone(&setup.database),
+        Arc::clone(&bank),
+        Duration::from_secs(60),
+    );
+    let open = NewSignIn {
+        kind: SignInKind::Connect,
+        link_token: Secret::new("link-production-sentinel".to_owned()),
+        url: Secret::new("https://hosted.plaid.example/link/sentinel-address".to_owned()),
+        expires_at: from_now(1000).parse().unwrap(),
+        now: jiff::Timestamp::now(),
+    };
+    let (open, _) = setup.database.start_sign_in(open).await.unwrap().unwrap();
+    let connecting = async {
+        calls(&new, 1).await;
+        connect_bank(
+            &setup.database,
+            Caller::Owner,
+            ConnectBankRequest {},
+            &bank,
+            &sign_ins,
+            jiff::Timestamp::now(),
+        )
+        .await
+    };
+    let (stored, started) = tokio::join!(setup.store_production_keys_in(&bank, &new), connecting);
+    sign_ins.stop().await;
+    assert_eq!(stored.unwrap(), Environment::Production);
+    let refused = started.unwrap_err();
+    assert!(
+        matches!(refused, crate::ops::OpError::SignInWaiting { id } if id == open.id),
+        "{refused}"
+    );
+}
+
 /// A new session on Plaid's hosted page, made with keys of Production.
 fn created_in_production() -> Reply {
     Reply::ok(
