@@ -1,7 +1,7 @@
 //! The scheduler (ADR-0015 decisions 6 to 8, ADR-0023 decision 12): about once a minute it compares each job's stored state with the real clock and runs the jobs that are due, one at a time.
 
 use crate::plaid::{Bank, PlaidClient};
-use crate::storage::{Database, JOBS, Job, PolledConnection, RETRY, StorageError, due};
+use crate::storage::{Database, JOBS, Job, RETRY, StorageError, due};
 use jiff::{SignedDuration, Timestamp};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -162,21 +162,13 @@ async fn bank_poll(
             reports.len()
         ))
     };
-    let next = Arc::new(move |connections: &[PolledConnection]| {
-        crate::sync::next_poll_in(connections, now, &reports)
-    });
-    let stored_next = Arc::clone(&next);
-    let recorded = database
-        .record_poll(now, outcome, move |connections| stored_next(connections))
-        .await;
-    if recorded {
-        return None;
-    }
     let connections = database.read(|reader| reader.connections_to_poll()).await;
-    Some(match connections {
-        Ok(Ok(connections)) => next(&connections).min(RETRY),
+    let wait = match connections {
+        Ok(Ok(connections)) => crate::sync::next_poll_in(&connections, now, &reports),
         _ => RETRY,
-    })
+    };
+    let recorded = database.record_poll(now, outcome, move |_| wait).await;
+    (!recorded).then_some(wait.min(RETRY))
 }
 
 /// An error and each of its sources, for the log.
