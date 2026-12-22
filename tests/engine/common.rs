@@ -72,7 +72,9 @@ pub fn stdout(output: &Output) -> String {
 /// A running `bagang serve`. Dropping it stops the server with SIGTERM and waits for it.
 pub struct Server {
     child: Option<Child>,
-    _stdout: BufReader<ChildStdout>,
+    /// The first line the server wrote, which reports its address.
+    line: String,
+    stdout: BufReader<ChildStdout>,
     /// The address the server reports it bound, such as `127.0.0.1:53211`.
     pub address: String,
 }
@@ -80,8 +82,12 @@ pub struct Server {
 impl Server {
     /// Starts `bagang serve` and waits for the line that reports the address it bound.
     pub fn start(folders: &Folders) -> Self {
-        let mut child = folders
-            .command(&["serve"])
+        Self::spawn(folders.command(&["serve"]))
+    }
+
+    /// Runs `serve`, a `bagang serve` command, and waits for the line that reports the address it bound.
+    pub fn spawn(mut serve: Command) -> Self {
+        let mut child = serve
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -103,7 +109,8 @@ impl Server {
         Self {
             address: address.to_owned(),
             child: Some(child),
-            _stdout: stdout,
+            line,
+            stdout,
         }
     }
 
@@ -114,6 +121,17 @@ impl Server {
     /// Stops the server with SIGTERM, a deliberate stop, and returns how it exited.
     pub fn stop(mut self) -> ExitStatus {
         stop(self.child.as_mut().unwrap())
+    }
+
+    /// Stops the server and returns everything it wrote to its standard output and its standard error.
+    pub fn stop_and_read(mut self) -> String {
+        let child = self.child.as_mut().unwrap();
+        stop(child);
+        let mut printed = std::mem::take(&mut self.line);
+        self.stdout.read_to_string(&mut printed).unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        stderr.read_to_string(&mut printed).unwrap();
+        printed
     }
 }
 

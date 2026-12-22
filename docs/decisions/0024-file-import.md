@@ -1,6 +1,6 @@
 # ADR-0024: File import
 
-- **Status:** Accepted; by the decision of 2026-12-22 switched off in version one once [#324](https://github.com/quiet-node/bagang/issues/324) is built, except listing and closing accounts, and excluding an earlier import and undoing that
+- **Status:** Accepted; by the decision of 2026-12-22 switched off in version one ([#324](https://github.com/quiet-node/bagang/issues/324)), except listing and closing accounts, and excluding an earlier import and undoing that
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-08, the CSV command states the currency, which must be US dollars, and a negative number in a debit or credit column makes its row unreadable; both open items closed (readiness audit, finding DEP-01)
 - **Amended:** 2026-12-09, the OFX and QFX parser is a small reader written in the project (decision 17); its open item closed (#37)
@@ -15,7 +15,7 @@
 
 Version one takes accounts and transactions only from Plaid, by the owner's decision in chat on 2026-12-22 ([#323](https://github.com/quiet-node/bagang/issues/323)).
 
-- **Switched off once [#324](https://github.com/quiet-node/bagang/issues/324) is built.** Importing a file and creating an account by hand (decisions 1 to 12, 17 and 18). Until then the program still accepts both. From then on each of these commands is refused with the code `plaid_only`, and nothing is stored. The code is kept, and those decisions describe it for when it is switched on again.
+- **Switched off ([#324](https://github.com/quiet-node/bagang/issues/324)).** Importing a file and creating an account by hand (decisions 1 to 12, 17 and 18). Each of these commands is refused with the code `plaid_only`, and nothing is stored. The code is kept, and those decisions describe it for when it is switched on again.
 - **Still in force.** Listing and closing accounts (decision 13), and excluding an earlier import and undoing that (decisions 14 and 16). An import made earlier stays counted until the owner excludes it.
 - **Which account a purchase belongs to** is settled by [ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5 and [ADR-0023](0023-data-model-and-money-rules.md) decision 1.
 
