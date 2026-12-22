@@ -6381,7 +6381,7 @@ fn excluding_the_source_a_chain_of_marks_ends_at_is_refused_while_any_row_of_the
     assert_eq!(setup.counted(), (1, 400));
 }
 
-/// A file's two equal purchases, each marked as a duplicate of its own row of the first file, and one of them reported again by a third: the copy added holds one purchase, not both, so it does not let the first file be excluded. The hint leaves both purchases of the second file counted: mark the copy as a duplicate of the kept row, undo the mark, and mark the kept row as a duplicate of the row that counts again (ADR-0006 decision 15, issue #290).
+/// A file's two equal purchases, each marked as a duplicate of its own row of the first file, and one of them reported again by a third: the copy added holds one purchase, not both, so it does not let the first file be excluded. The hint leaves both purchases of the second file counted: mark the copy as a duplicate of the kept row, undo the mark, and mark the kept row as a duplicate of the row that counts again (ADR-0006 decision 15, issue #316).
 #[test]
 fn excluding_a_file_that_keeps_two_marked_purchases_is_refused_while_one_copy_reported_again_counts()
  {
@@ -6419,7 +6419,7 @@ fn excluding_a_file_that_keeps_two_marked_purchases_is_refused_while_one_copy_re
     );
 }
 
-/// A file reports two equal purchases, the first marked as a duplicate of the first file's row, and a third file reports both again: the copy it adds is the one no source of the marked row reports, and joining that one, not the row both files report, leaves both purchases counted once the first file is excluded (ADR-0006 decision 15, issue #290).
+/// A file reports two equal purchases, the first marked as a duplicate of the first file's row, and a third file reports both again: the copy it adds is the one no source of the marked row reports, and joining that one, not the row both files report, leaves both purchases counted once the first file is excluded (ADR-0006 decision 15, issue #316).
 #[test]
 fn excluding_a_file_after_joining_the_copy_the_marked_row_s_file_does_not_report_counts_both_purchases()
  {
@@ -6449,7 +6449,7 @@ fn excluding_a_file_after_joining_the_copy_the_marked_row_s_file_does_not_report
     assert_eq!(setup.counted(), (2, 900));
 }
 
-/// Once the first file is excluded by the hint's route, the copy a third file added is still marked onto the first file's row, which counts nowhere, and the second file is the only source of the row that counts. Excluding the second file is refused; the undo of the copy's mark asks for the undo of the later mark first, then is refused for the two rows that would count, and no row can be marked onto the first file's row while its file is excluded. The way on is to undo that exclusion, exclude the second file, then exclude the first file again: the purchase is counted at every step (ADR-0006 decision 15, issue #290).
+/// Once the first file is excluded by the hint's route, the copy a third file added is still marked onto the first file's row, which counts nowhere, and the second file is the only source of the row that counts. Excluding the second file is refused; the undo of the copy's mark asks for the undo of the later mark first, then is refused for the two rows that would count, and no row can be marked onto the first file's row while its file is excluded. The way on is to undo that exclusion, exclude the second file, then exclude the first file again: the purchase is counted at every step (ADR-0006 decision 15, issue #316).
 #[test]
 fn excluding_a_second_file_after_the_first_one_the_marks_lead_to_counts_the_purchase_at_every_step()
 {
@@ -9157,7 +9157,7 @@ fn every_order_lets_a_separation_that_would_count_a_row_twice_stand() {
     .unwrap();
 }
 
-/// #290, ADR-0006 decision 15: file B reports 101, which the owner marks as a duplicate of file A's 100, and B is imported again while the mark stands, so its row is added again and counts. Excluding A is refused, and so is the undo of the mark. The hint, mark the added copy as a duplicate of A's row, undo the first mark, mark A's row as a duplicate of B's, then exclude again, keeps the purchase counted once.
+/// #316, ADR-0006 decision 15: file B reports 101, which the owner marks as a duplicate of file A's 100, and B is imported again while the mark stands, so its row is added again and counts. Excluding A is refused, and so is the undo of the mark. The hint, mark the added copy as a duplicate of A's row, undo the first mark, mark A's row as a duplicate of B's, then exclude again, keeps the purchase counted once.
 #[test]
 fn every_order_excludes_a_file_whose_marked_row_was_reported_again_by_another_file() {
     every_order(vec![
@@ -9170,7 +9170,7 @@ fn every_order_excludes_a_file_whose_marked_row_was_reported_again_by_another_fi
     .unwrap();
 }
 
-/// #290, ADR-0006 decision 15: a third file reports both the kept row and the marked row again, and is then the only live source of the kept one and of the copy it added. Excluding it is refused, and so is the undo of the mark. The hint, mark that copy as a duplicate of the kept row, undo the first mark, mark the kept row as a duplicate of the row that counts again, then exclude again, keeps the purchase counted once.
+/// #316, ADR-0006 decision 15: a third file reports both the kept row and the marked row again, and is then the only live source of the kept one and of the copy it added. Excluding it is refused, and so is the undo of the mark. The hint, mark that copy as a duplicate of the kept row, undo the first mark, mark the kept row as a duplicate of the row that counts again, then exclude again, keeps the purchase counted once.
 #[test]
 fn every_order_excludes_the_file_that_alone_reported_a_marked_row_and_its_kept_row_again() {
     every_order(vec![
@@ -9184,7 +9184,7 @@ fn every_order_excludes_the_file_that_alone_reported_a_marked_row_and_its_kept_r
     .unwrap();
 }
 
-/// #290, ADR-0006 decision 15: file B's 101 is marked as a duplicate of file A's 100 and reported again. Excluding A is refused and changes nothing; excluding B, whose row is marked, is accepted, and so is the undo of that exclusion: the purchase is counted after each step.
+/// #316, ADR-0006 decision 15: file B's 101 is marked as a duplicate of file A's 100 and reported again. Excluding A is refused and changes nothing; excluding B, whose row is marked, is accepted, and so is the undo of that exclusion: the purchase is counted after each step.
 #[test]
 fn every_order_excludes_the_marked_row_s_file_after_the_kept_row_s_file_was_refused() {
     every_order(vec![
@@ -9199,7 +9199,7 @@ fn every_order_excludes_the_marked_row_s_file_after_the_kept_row_s_file_was_refu
     .unwrap();
 }
 
-/// #290, ADR-0006 decision 15: the owner took the steps the hint names and excluded file A, so the added copy's mark leads through A's row to file B's. Excluding B is refused, and its hint, undo the exclusion of A, exclude B, then exclude A again, keeps the purchase counted. The undo of A's exclusion is accepted from there too.
+/// #316, ADR-0006 decision 15: the owner took the steps the hint names and excluded file A, so the added copy's mark leads through A's row to file B's. Excluding B is refused, and its hint, undo the exclusion of A, exclude B, then exclude A again, keeps the purchase counted. The undo of A's exclusion is accepted from there too.
 #[test]
 fn every_order_excludes_the_second_file_after_the_first_one_the_marks_lead_to() {
     every_order(vec![

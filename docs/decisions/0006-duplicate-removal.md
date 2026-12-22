@@ -26,7 +26,7 @@
 - **Amended:** 2026-12-21, a removal by a provider connection also ends every live link from a removed connection to the transaction it removed, as [ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 13 sets out, before the link move of decision 11 counts the live sources ([#288](https://github.com/quiet-node/bagang/issues/288))
 - **Amended:** 2026-12-21, by the owner's decision in chat on 2026-12-21 the bank, through the live connection, is the one source of truth, so its correction wins too (decision 14): a provider's correction of the amount or posted date of a transaction a removed connection also links ends that removed connection's link as a removal would, journaled in the same batch, and the purchase is counted only at the corrected facts ([#288](https://github.com/quiet-node/bagang/issues/288))
 - **Amended:** 2026-12-21, no command is refused for counting a purchase fewer times than a live source reports it, since only a provider update, which is never refused, leads there, and the every-order property test checks it (decision 16) ([#188](https://github.com/quiet-node/bagang/issues/188))
-- **Amended:** 2026-12-22, the way on when an exclusion is refused with `exclusion_leaves_uncounted` and the undo of the mark is refused too, because a source reported the marked row again while the mark stood (decision 15, [#290](https://github.com/quiet-node/bagang/issues/290))
+- **Amended:** 2026-12-22, the way on when an exclusion is refused with `exclusion_leaves_uncounted` and the undo of the mark is refused too, because a source reported the marked row again while the mark stood (decision 15, [#316](https://github.com/quiet-node/bagang/issues/316))
 
 ## Context
 
