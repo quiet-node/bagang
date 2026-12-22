@@ -75,6 +75,15 @@ fn accounts() -> Reply {
     Reply::ok(fixture("accounts_get.json"))
 }
 
+fn removed() -> Reply {
+    Reply::ok(fixture("item_remove.json"))
+}
+
+/// The time `milliseconds` from now, negative for a time past, as Plaid writes it.
+fn from_now(milliseconds: i64) -> String {
+    (jiff::Timestamp::now() + jiff::SignedDuration::from_millis(milliseconds)).to_string()
+}
+
 impl Setup {
     fn watcher(&self, fake: &Fake) -> SignIns {
         SignIns::new(
@@ -94,6 +103,18 @@ impl Setup {
             now: jiff::Timestamp::now(),
         };
         self.database.start_sign_in(new).await.unwrap().unwrap().0
+    }
+
+    /// Cancels `session`, as the owner's command does.
+    async fn cancel(&self, session: &SignIn) {
+        crate::ops::cancel_sign_in(
+            &self.database,
+            Caller::Owner,
+            crate::ops::SignInRequest { id: session.id },
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
     }
 
     /// Waits until the sign-ins stored are `expected`, for at most 10 seconds.
@@ -324,27 +345,41 @@ async fn a_sign_in_past_its_expiry_that_plaid_cannot_answer_is_asked_again() {
     let setup = setup();
     let fake = serve(vec![
         Reply::status(500, "{}"),
+        // A key Plaid refuses says nothing about the sign-in, though its status is 400 too.
+        Reply::status(400, fixture("error_invalid_api_keys.json")),
         connected(),
         exchanged(),
         accounts(),
     ])
     .await;
     let watcher = setup.watcher(&fake);
-    setup.stored(EXPIRED).await;
+    setup.stored(&from_now(-1000)).await;
     watcher.resume().await;
     setup.until(&[("finished", false)]).await;
     watcher.stop().await;
-    assert_eq!(paths(fake).len(), 4);
+    assert_eq!(paths(fake).len(), 5);
 }
 
 #[tokio::test]
-async fn a_sign_in_past_its_expiry_whose_result_plaid_refuses_ends_as_expired() {
+async fn a_sign_in_past_its_expiry_whose_link_token_plaid_refuses_ends_as_expired() {
     let setup = setup();
     let fake = serve(vec![Reply::status(
         400,
-        fixture("error_invalid_api_keys.json"),
+        fixture("error_invalid_link_token.json"),
     )])
     .await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(&from_now(-1000)).await;
+    watcher.resume().await;
+    setup.until(&[("expired", false)]).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake), ["/link/token/get"]);
+}
+
+#[tokio::test]
+async fn a_sign_in_plaid_still_cannot_answer_when_it_no_longer_keeps_the_result_ends_as_expired() {
+    let setup = setup();
+    let fake = serve(vec![Reply::status(500, "{}")]).await;
     let watcher = setup.watcher(&fake);
     setup.stored(EXPIRED).await;
     watcher.resume().await;
@@ -356,23 +391,10 @@ async fn a_sign_in_past_its_expiry_whose_result_plaid_refuses_ends_as_expired() 
 #[tokio::test]
 async fn a_cancel_of_a_connect_that_plaid_reports_finished_removes_its_connection_at_plaid() {
     let setup = setup();
-    let fake = serve(vec![
-        connected(),
-        exchanged(),
-        Reply::ok(fixture("item_remove.json")),
-    ])
-    .await;
+    let fake = serve(vec![connected(), exchanged(), removed()]).await;
     let watcher = setup.watcher(&fake);
     let session = setup.stored(LATER).await;
-    crate::ops::cancel_sign_in(
-        &setup.database,
-        Caller::Owner,
-        crate::ops::SignInRequest { id: session.id },
-        jiff::Timestamp::now(),
-    )
-    .await
-    .unwrap();
-    // The server's watcher reads Plaid's result once more after the cancel.
+    setup.cancel(&session).await;
     watcher.watch(session);
     calls(&fake, 3).await;
     watcher.stop().await;
@@ -394,6 +416,96 @@ async fn a_cancel_of_a_connect_that_plaid_reports_finished_removes_its_connectio
 }
 
 #[tokio::test]
+async fn a_connect_finished_at_plaid_long_after_its_cancel_is_removed_at_plaid() {
+    let setup = setup();
+    let fake = serve(vec![
+        waiting(),
+        waiting(),
+        Reply::status(500, "{}"),
+        connected(),
+        exchanged(),
+        removed(),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(LATER).await;
+    setup.cancel(&session).await;
+    watcher.watch(session);
+    calls(&fake, 6).await;
+    watcher.stop().await;
+    assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+    assert_eq!(
+        paths(fake)[3..],
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/item/remove"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_starts_again_removes_the_connection_of_a_connect_cancelled_before_the_stop()
+{
+    let setup = setup();
+    let fake = serve(vec![connected(), exchanged(), removed()]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(&from_now(-1000)).await;
+    setup.cancel(&session).await;
+    watcher.resume().await;
+    calls(&fake, 3).await;
+    watcher.stop().await;
+    assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+    assert_eq!(
+        paths(fake),
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/item/remove"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_finished_connect_whose_row_a_restore_replaced_is_removed_at_plaid() {
+    let setup = setup();
+    let fake = serve(vec![connected(), exchanged(), removed()]).await;
+    let watcher = setup.watcher(&fake);
+    // The restored database holds another waiting sign-in under the same identifier.
+    let other = setup.stored(LATER).await;
+    let session = SignIn {
+        link_token: Secret::new("sentinel-replaced-link-token".to_owned()),
+        ..other
+    };
+    watcher.watch(session);
+    calls(&fake, 3).await;
+    watcher.stop().await;
+    assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+    assert_eq!(paths(fake)[2], "/item/remove");
+}
+
+#[tokio::test]
+async fn a_cancelled_connect_whose_public_token_plaid_refuses_ends_after_one_exchange() {
+    let setup = setup();
+    let fake = serve(vec![
+        connected(),
+        Reply::status(400, fixture("error_invalid_public_token.json")),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(LATER).await;
+    setup.cancel(&session).await;
+    watcher.watch(session);
+    calls(&fake, 2).await;
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    assert_eq!(
+        paths(fake),
+        ["/link/token/get", "/item/public_token/exchange"]
+    );
+}
+
+#[tokio::test]
 async fn a_connection_dropped_after_its_exchange_is_removed_at_plaid_and_a_failed_removal_is_tried_again()
  {
     let captured = Captured::default();
@@ -410,7 +522,7 @@ async fn a_connection_dropped_after_its_exchange_is_removed_at_plaid_and_a_faile
         connected(),
         exchanged(),
         Reply::status(500, "{}"),
-        Reply::ok(fixture("item_remove.json")),
+        removed(),
     ])
     .await;
     let watcher = setup.watcher(&fake);
@@ -556,30 +668,71 @@ async fn a_finished_connect_whose_exchange_plaid_refuses_with_another_code_is_ex
 }
 
 #[tokio::test]
-async fn a_cancelled_sign_in_that_plaid_does_not_report_finished_is_no_longer_watched() {
+async fn a_cancelled_connect_past_its_expiry_is_read_once_and_no_longer_watched() {
     let setup = setup();
-    // At most one read before the cancel, and one after it.
-    let fake = serve(vec![waiting(), waiting()]).await;
+    let fake = serve(vec![waiting()]).await;
     let watcher = setup.watcher(&fake);
+    let session = setup.stored(&from_now(-1000)).await;
+    setup.cancel(&session).await;
+    watcher.watch(session);
+    calls(&fake, 1).await;
+    // A few more steps would run here if the sign-in were still watched.
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake), ["/link/token/get"]);
+    assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+}
+
+#[tokio::test]
+async fn a_cancelled_repair_is_no_longer_watched() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let fake = serve(vec![]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.repairing(connection, LATER).await;
+    setup.cancel(&session).await;
+    watcher.watch(session);
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_server_that_starts_again_never_asks_about_a_connect_a_restore_cancelled() {
+    let setup = setup();
     let session = setup.stored(LATER).await;
-    watcher.watch(session.clone());
+    let folder = setup.path.parent().unwrap();
+    let saved = setup
+        .database
+        .backup(&folder.join("saved"), jiff::Timestamp::now())
+        .await
+        .unwrap();
+    // The backup holds the sign-in open. It ended here, as a restore is refused while one is open.
     setup
         .database
-        .end_sign_in(
-            session.id,
-            storage::Ending::Cancelled,
-            jiff::Timestamp::now(),
-        )
+        .end_sign_in(session.id, storage::Ending::Expired, jiff::Timestamp::now())
         .await
         .unwrap()
         .unwrap();
-    tokio::time::sleep(EVERY * 10).await;
-    // The task ended by itself: stop has nothing to wait for.
-    tokio::time::timeout(Duration::from_secs(1), watcher.stop())
+    setup
+        .database
+        .restore(
+            &saved,
+            &folder.join("backups"),
+            None,
+            &[],
+            jiff::Timestamp::now(),
+        )
         .await
         .unwrap();
-    assert!(fake.requests().len() <= 2);
+    let fake = serve(vec![]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    // The replaced database may hold the connection, so the engine does not remove it at Plaid.
     assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+    assert!(fake.requests().is_empty());
 }
 
 #[tokio::test]
@@ -759,7 +912,7 @@ async fn no_token_or_key_appears_in_a_log_line_answer_or_error_of_a_repair_or_a_
 
     let fake = serve(vec![
         Reply::status(400, fixture("error_invalid_api_keys.json")),
-        Reply::ok(fixture("item_remove.json")),
+        removed(),
     ])
     .await;
     let bank = Bank::new(Some(fake.client()));

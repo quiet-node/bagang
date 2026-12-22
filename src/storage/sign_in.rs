@@ -139,6 +139,11 @@ const BY_ID: &str = "SELECT id, kind, provider_connection_id, link_token, url, e
 /// The open session, read by [`sign_in`].
 const OPEN: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state FROM sign_in_sessions WHERE state IN ('waiting', 'answering')";
 
+/// The connects cancelled in this database whose address expires after ?1, oldest first, read by [`sign_in`]. One cancelled by a restore is left out: its connection may be one the replaced database holds.
+const CANCELLED_CONNECTS: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state FROM sign_in_sessions
+WHERE kind = 'connect' AND state = 'cancelled' AND expires_at > ?1
+AND NOT EXISTS (SELECT 1 FROM batches WHERE operation = 'restore' AND created_at >= ended_at) ORDER BY id";
+
 fn unknown(what: &str) -> rusqlite::Error {
     rusqlite::Error::InvalidColumnType(0, what.to_owned(), rusqlite::types::Type::Text)
 }
@@ -179,6 +184,13 @@ impl Reader<'_> {
     /// The open session, waiting or answering, if there is one. At most one is open.
     pub(crate) fn open_sign_in(&self) -> Result<Option<SignIn>, StorageError> {
         open_in(self.conn)
+    }
+
+    /// The connects the owner cancelled whose address expires after `since`: the owner may still have finished them at Plaid.
+    pub(crate) fn cancelled_connects(&self, since: Timestamp) -> Result<Vec<SignIn>, StorageError> {
+        let mut statement = self.conn.prepare(CANCELLED_CONNECTS)?;
+        let rows = statement.query_map([since.as_millisecond()], sign_in)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// The connection an answering connect session holds.

@@ -1,0 +1,11 @@
+{
+  "error_type": "INVALID_INPUT",
+  "error_code": "INVALID_LINK_TOKEN",
+  "error_message": "invalid link_token provided",
+  "display_message": null,
+  "request_id": "request-placeholder-43",
+  "causes": [],
+  "status": 400,
+  "documentation_url": "https://plaid.com/docs/errors/",
+  "suggested_action": null
+}
