@@ -1561,7 +1561,7 @@ async fn a_backup_made_before_the_connections_to_remove_is_refused_under_keys_of
  {
     let setup = Setup::new().await;
     let older = setup.dir.path().join("older.sqlite3");
-    let before = upgrade::STEPS.partition_point(|step| step.version < 16);
+    let before = upgrade::STEPS.partition_point(|step| step.version < 17);
     let Opened::Ready(database) = open_with(&older, &upgrade::STEPS[..before]).unwrap() else {
         panic!("a new database is never newer");
     };

@@ -24,6 +24,7 @@ pub(crate) struct Reply {
     status: u16,
     body: String,
     location: Option<String>,
+    /// How long the stand-in waits before it answers.
     delay: Duration,
 }
 
