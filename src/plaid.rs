@@ -9,7 +9,6 @@ pub(crate) mod sandbox;
 mod stand_in;
 mod transactions;
 
-#[cfg(test)]
 pub(crate) use item::ConnectionState;
 pub(crate) use link::{SessionKind, SessionResult};
 pub(crate) use stand_in::StandIn;

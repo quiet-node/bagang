@@ -2,6 +2,8 @@
 //!
 //! A finished connect's public token is exchanged once, and the connection it gives is held in the sign-in until the owner's answers finish it, or at once when no new account matches a closed one. A finished repair is recorded in one owner batch, with no exchange, and its connection keeps its stored token. The server resumes the open sign-in at its start, and waits for each task to end its step at a stop.
 //!
+//! A connect that finished at a bank with a live connection is refused before its exchange: its public token is never exchanged, nothing of it is stored but the refusal, and the state of that connection is read at Plaid, as the second sign-in can have ended it.
+//!
 //! Plaid's result is read before the stored expiry is checked, so a sign-in the owner finished is carried on even when the check came late. A cancel does not close Plaid's page, which Plaid offers no way to do, so a cancelled connect is watched as long as an open one: until its address expires, or, while Plaid's result cannot be read, for the six hours Plaid keeps the result after that. The server resumes that watch at its start too, and after a restore. A connection the engine will not keep is removed at Plaid, with keys of the environment it was made in, and its access token is stored until then, so none is left there with its access token gone.
 
 use crate::ops::{Settled, settle};
@@ -9,8 +11,8 @@ use crate::plaid::{Bank, Environment, PlaidClient, PlaidError, SessionResult};
 use crate::scheduler::sources;
 use crate::secret::Secret;
 use crate::storage::{
-    Database, DroppedConnection, HeldConnection, RepairEnd, SignIn, SignInKind, SignInState,
-    StorageError,
+    Admission, Database, DroppedConnection, HeldConnection, RepairEnd, SignIn, SignInKind,
+    SignInState, StorageError,
 };
 use jiff::{SignedDuration, Timestamp};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -265,7 +267,7 @@ const INVALID_LINK_TOKEN: &str = "INVALID_LINK_TOKEN";
 /// Plaid's error code for an access token that is not valid.
 const INVALID_ACCESS_TOKEN: &str = "INVALID_ACCESS_TOKEN";
 
-/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, or whose link token Plaid refuses, ends as expired. A connect Plaid reports finished with no public token gives nothing to exchange: it goes on waiting, and ends as expired too, with a log line of its own. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed.
+/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, or whose link token Plaid refuses, ends as expired. A connect Plaid reports finished with no public token gives nothing to exchange: it goes on waiting, and ends as expired too, with a log line of its own. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed. A connect at a bank that is already connected ends with no exchange.
 ///
 /// A connect that was cancelled, or whose row a restore replaced, is asked about for as long, and its connection is removed at Plaid instead of stored.
 async fn waiting(
@@ -296,16 +298,17 @@ async fn waiting(
     {
         return of_another_environment(database, session, dropped, now).await;
     }
-    let public_token = match (
+    let (public_token, institution_id) = match (
         client.session_result(&session.link_token).await,
         session.kind,
     ) {
         (
             Ok(SessionResult::Finished {
                 public_token: Some(public_token),
+                institution_id,
             }),
             SignInKind::Connect,
-        ) => public_token,
+        ) => (public_token, institution_id),
         // Update mode keeps the stored token: a public token it may carry is never exchanged.
         (Ok(SessionResult::Finished { .. }), SignInKind::Repair(_)) => {
             // The clock is read again after Plaid's answer: by the time this step began, a sync made while Plaid answered would seem to come after the repair.
@@ -315,6 +318,31 @@ async fn waiting(
         (result, _) => return unfinished(database, session, result, dropped, now).await,
     };
     let environment = client.environment();
+    if let Some(institution) = institution_id {
+        match database
+            .admit_connect(session, environment, institution, now)
+            .await
+        {
+            Ok(Ok(Admission::Exchange)) => {}
+            Ok(Ok(Admission::AlreadyConnected(connection))) => {
+                tracing::warn!(
+                    op = "connect_bank",
+                    "a bank sign-in finished at a bank that is already connected, so it was refused and never exchanged; the state of the first connection is read"
+                );
+                crate::sync::check(database, client, connection, Timestamp::now()).await;
+                return Watch::Done;
+            }
+            Ok(Ok(Admission::OtherSignIn)) => {
+                tracing::warn!(
+                    op = "connect_bank",
+                    "a cancelled bank sign-in finished at the bank of the open one, so it was never exchanged"
+                );
+                return Watch::Done;
+            }
+            Ok(Err(error)) => return failed(&error, Watch::Waiting),
+            Err(error) => return failed(&error, Watch::Waiting),
+        }
+    }
     match client.exchange(&public_token).await {
         Ok(connection) => {
             let held = HeldConnection {

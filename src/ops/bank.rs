@@ -264,7 +264,7 @@ async fn token(database: &Database, connection: ConnectionId) -> Result<Connecti
         .ok_or(OpError::ConnectionNotFound)
 }
 
-/// Shows where a sign-in stands. While it is answering, its questions are read again from Plaid with the connection it holds. An owner command.
+/// Shows where a sign-in stands. While it is answering, its questions are read again from Plaid with the connection it holds. A connect that was refused, as its bank is already connected, is answered with that error. An owner command.
 pub(crate) async fn sign_in(
     database: &Database,
     caller: Caller,
@@ -274,6 +274,9 @@ pub(crate) async fn sign_in(
 ) -> Result<SignInView, OpError> {
     owner_only(&caller)?;
     let mut session = read(database, request.id).await?;
+    if let Some(connection) = session.refused_for {
+        return Err(OpError::BankAlreadyConnected { connection });
+    }
     let mut asked = Vec::new();
     if session.state == SignInState::Answering {
         let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;

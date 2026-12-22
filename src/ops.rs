@@ -428,7 +428,6 @@ pub(crate) enum OpError {
     SignInAnswersInvalid,
     /// The bank sign-in finished at a bank that already has a live connection, so it was refused and nothing of it was stored (ADR-0013 decision 5).
     #[error("this bank is already connected as connection {}, so the second sign-in was refused and nothing was added", connection.0)]
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #326"))]
     BankAlreadyConnected { connection: ConnectionId },
     /// No bank connection has this identifier.
     #[error("no bank connection has this identifier")]
