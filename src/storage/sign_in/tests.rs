@@ -819,7 +819,7 @@ fn poll_ran_at(setup: &Setup, minute: i64) {
 }
 
 #[test]
-fn finishing_a_connect_makes_the_bank_poll_due_at_once() {
+fn finishing_a_connect_makes_the_bank_poll_due_whatever_the_clock_says() {
     let setup = setup();
     poll_ran_at(&setup, 0);
     assert_eq!(poll_next_try(&setup), at(4 * 60));
@@ -830,15 +830,15 @@ fn finishing_a_connect_makes_the_bank_poll_due_at_once() {
             vec![plaid_account("account-checking-1", Some("0000"), None)],
         )
         .unwrap();
-    assert_eq!(poll_next_try(&setup), at(6));
+    assert_eq!(poll_next_try(&setup), at(0), "no later than its last run");
 }
 
 #[test]
-fn finishing_a_repair_makes_the_bank_poll_due_at_once() {
+fn finishing_a_repair_makes_the_bank_poll_due_whatever_the_clock_says() {
     let setup = setup();
     let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
     poll_ran_at(&setup, 0);
     let id = setup.repairing(connection);
     assert_eq!(setup.finish_repair(id), RepairEnd::Finished);
-    assert_eq!(poll_next_try(&setup), at(7));
+    assert_eq!(poll_next_try(&setup), at(0), "no later than its last run");
 }
