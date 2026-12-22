@@ -1833,6 +1833,31 @@ fn a_removed_copy_the_provider_sends_again_with_no_other_copy_is_live_again() {
 }
 
 #[test]
+fn a_removed_copy_sent_again_after_a_new_identifier_took_its_place_is_a_second_purchase() {
+    let setup = setup();
+    let bank = setup.bank();
+    let copy = |id| vec![provider(id, 400, "2026-12-01", "BUS", false)];
+    setup.sync(&bank, copy("p-1"));
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup.sync(&bank, copy("p-2"));
+    let applied = setup.sync(&bank, copy("p-1"));
+    assert_eq!((applied.added, applied.linked, applied.updated), (1, 0, 0));
+    assert_eq!(
+        setup.counted(),
+        (2, 800),
+        "the provider reports two purchases at 400"
+    );
+    assert_eq!(
+        provider_links(path(&setup)),
+        [
+            (1, "p-1".to_owned(), false),
+            (1, "p-2".to_owned(), true),
+            (2, "p-1".to_owned(), true)
+        ]
+    );
+}
+
+#[test]
 fn a_moved_link_carries_no_category_from_a_copy_another_live_source_keeps_counted() {
     let setup = setup();
     let bank = setup.bank();
@@ -2799,7 +2824,17 @@ fn a_correction_to_the_amount_of_a_copy_another_file_reports_moves_the_provider_
     let setup = setup();
     let bank = setup.bank();
     a_shared_purchase_beside_a_copy_at_450(&setup, &bank);
-    correct_p1(&setup, &bank, &[]);
+    let applied = correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        (
+            applied.added,
+            applied.linked,
+            applied.updated,
+            applied.removed
+        ),
+        (0, 1, 0, 1),
+        "the link to the first copy ends, and one to the second is made"
+    );
     assert_eq!(
         amounts(&setup),
         [(400, true), (450, true)],
