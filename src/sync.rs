@@ -2,8 +2,8 @@
 
 use crate::plaid::{History, PlaidClient, PlaidError, Skipped};
 use crate::scheduler::sources;
-use crate::storage::{Applied, ConnectionId, Database, Job, PolledConnection, StorageError};
-use jiff::Timestamp;
+use crate::storage::{Applied, ConnectionId, Database, Job, PolledConnection, RETRY, StorageError};
+use jiff::{SignedDuration, Timestamp};
 
 /// What one connection's sync did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,24 +98,24 @@ pub(crate) async fn sync(
                         skipped,
                         history,
                     },
-                    Err(reason) => failed(database, id, reason).await,
+                    Err(reason) => failed(database, id, reason, now).await,
                 },
             }
         }
         Err(PlaidError::ConnectionGone) => {
             match stored(database.remove_gone_connection(id, now).await) {
                 Ok(_) => Outcome::Removed,
-                Err(reason) => failed(database, id, reason).await,
+                Err(reason) => failed(database, id, reason, now).await,
             }
         }
         Err(error @ PlaidError::LoginRequired) => {
             let reason = error.to_string();
             match stored(database.record_repair_needed(id, reason.clone(), now).await) {
                 Ok(()) => Outcome::Failed { reason },
-                Err(reason) => failed(database, id, reason).await,
+                Err(reason) => failed(database, id, reason, now).await,
             }
         }
-        Err(error) => failed(database, id, owner_reason(&error)).await,
+        Err(error) => failed(database, id, owner_reason(&error), now).await,
     };
     Report {
         connection: id,
@@ -152,11 +152,16 @@ fn stored<T>(
     Err(error.to_string())
 }
 
-/// Records `reason` as the connection's error, and returns the failed outcome.
-async fn failed(database: &Database, connection: ConnectionId, reason: String) -> Outcome {
+/// Records `reason` as the connection's error and `now` as when its sync failed, and returns the failed outcome.
+async fn failed(
+    database: &Database,
+    connection: ConnectionId,
+    reason: String,
+    now: Timestamp,
+) -> Outcome {
     if let Err(error) = stored(
         database
-            .record_sync_error(connection, reason.clone(), Timestamp::UNIX_EPOCH)
+            .record_sync_error(connection, reason.clone(), now)
             .await,
     ) {
         tracing::error!(reason = %error, op = "bank_sync", "a sync error could not be recorded");
@@ -164,9 +169,64 @@ async fn failed(database: &Database, connection: ConnectionId, reason: String) -
     Outcome::Failed { reason }
 }
 
-/// Whether `connection` is synced at `now`.
-fn due(_connection: &PolledConnection, _now: Timestamp) -> bool {
-    true
+/// `duration` in milliseconds.
+fn millis(duration: SignedDuration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// When `connection` is next synced, in milliseconds (ADR-0013 decision 8), or `None` while it waits for the owner's repair. A connection whose last sync failed is due 15 minutes after that failure (a repair clears the failure, so a failure is always later than any repair), or at once when that failure lies in the future because the clock was set back or was stored before its time was kept. Otherwise it is due at once when it never synced, when the owner repaired it after its last sync, or when its last success lies in the future because the clock was set back; and else when its last success is as old as the poll's period.
+fn due_at(connection: &PolledConnection, now: i64) -> Option<i64> {
+    if connection.repair_needed {
+        return None;
+    }
+    if connection.failing {
+        return Some(match connection.poll_failed_at {
+            Some(failed) if failed <= now => failed.saturating_add(millis(RETRY)),
+            _ => i64::MIN,
+        });
+    }
+    let Some(ok) = connection.last_ok_at else {
+        return Some(i64::MIN);
+    };
+    if connection.repaired_at.is_some_and(|repaired| repaired > ok) || ok > now {
+        return Some(i64::MIN);
+    }
+    Some(ok.saturating_add(millis(Job::BankPoll.every())))
+}
+
+/// Whether `connection` is synced at `now`: [`due_at`] has come.
+fn due(connection: &PolledConnection, now: Timestamp) -> bool {
+    let now = now.as_millisecond();
+    due_at(connection, now).is_some_and(|at| at <= now)
+}
+
+/// How long after a poll at `now` that returned `reports` the bank poll runs again: when the first connection is due, no later than the poll's period and no sooner than at once. A connection that failed in this poll is due again 15 minutes later. Falls back to the poll's period when the connections cannot be read.
+pub(crate) async fn next_poll_in(
+    database: &Database,
+    now: Timestamp,
+    reports: &[Report],
+) -> SignedDuration {
+    let period = Job::BankPoll.every();
+    let Ok(connections) = stored(database.read(|reader| reader.connections_to_poll()).await) else {
+        return period;
+    };
+    let now = now.as_millisecond();
+    let next = connections
+        .iter()
+        .filter_map(|connection| {
+            let failed_now = reports
+                .iter()
+                .any(|report| report.connection == connection.id && report.failed());
+            if failed_now {
+                Some(now.saturating_add(millis(RETRY)))
+            } else {
+                due_at(connection, now)
+            }
+        })
+        .min();
+    next.map_or(period, |next| {
+        SignedDuration::from_millis(next.saturating_sub(now).max(0)).min(period)
+    })
 }
 
 /// Syncs every connection not removed that is due, one after another, and returns a report for each. One connection's failure never stops the others. Fails only when the connections cannot be read.
