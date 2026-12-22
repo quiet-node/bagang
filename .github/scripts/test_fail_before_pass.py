@@ -229,9 +229,12 @@ SUB_RIGHT_LIB = LIB.replace("#[cfg(test)]", "pub fn sub(a: i32, b: i32) -> i32 {
 DOC = "# demo\n"
 DOC_STUB = DOC + "sub subtracts\n"
 DOC_MAIN = DOC + "mul multiplies\n"
+# A document of the base commit, long enough that git sees a rename when its last line changes too.
+GUIDE = "".join(f"line {n}\n" for n in range(20))
 SUB_STUB = {"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}
 SUB_FIX = {"src/lib.rs": MUL + SUB_FIXED_LIB}
 READS_DOC = "\n#[test]\nfn the_document_names_sub() {\n    assert!(include_str!(\"../README.md\").contains(\"sub subtracts\"));\n}\n"
+READS_BOTH_TEXTS = READS_DOC.replace("names_sub", "names_both").replace(");\n}", " && include_str!(\"../README.md\").contains(\"mul multiplies\"));\n}")
 READS_DOC_LINE = "\n#[test]\nfn the_document_line_is_right() {\n    assert_eq!(include_str!(\"../README.md\").lines().%s, Some(\"%s\"));\n}\n"
 LIB_MUL_NEXT_TO_STUB = MAIN_NEXT_TO_STUB.replace("#[cfg(test)]", MUL.rstrip("\n") + "\n#[cfg(test)]")
 MAIN_MUL_NEXT_TO_STUB = {"src/lib.rs": LIB_MUL_NEXT_TO_STUB, "src/tests.rs": MAIN_MUL["src/tests.rs"]}
@@ -268,11 +271,26 @@ MERGE_CASES = [
     ("a new test that passes with the first commit's own document is refused, though it fails on the merged one",
      [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE % ("nth(1)", "sub subtracts"), "README.md": DOC_STUB}, {"README.md": DOC}],
      [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
-     r"the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
+     r"the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code[\s\S]*"
+     r"the documents as [0-9a-f]{40} has them: [^\n]*\n(?:- old run: [^\n]*\n)*- old run: [^\n]*the_document_line_is_right"),
     ("a new test that passes with main's own document is refused, though it fails on the merged one",
      [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE % ("last()", "mul multiplies"), "README.md": DOC_STUB}, {"README.md": DOC}],
      [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
      r"the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
+    ("a new test that finds the text of both versions in the conflicting document is refused",
+     [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_BOTH_TEXTS, "README.md": DOC_STUB}, {"README.md": DOC}],
+     [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
+     r"the_document_names_both \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
+    ("a conflicting document that the first commit renamed also runs with main's text under the new name",
+     [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE.replace("README", "MANUAL") % ("last()", "mul multiplies"),
+       "GUIDE.md": None, "MANUAL.md": GUIDE + "sub subtracts\n"}, {"GUIDE.md": GUIDE, "MANUAL.md": None}],
+     [{**MAIN_MUL, "GUIDE.md": GUIDE + "mul multiplies\n"}], [{**SUB_FIX, "MANUAL.md": GUIDE + "sub subtracts\nmul multiplies\n"}],
+     {"PR_BRANCH": "fix/1-sub"}, 1,
+     r"both versions: MANUAL\.md\n[\s\S]*subtracts \| fail/fail \| pass/pass \| [^\n]* \| ok \|\n"
+     r"[^\n]*the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
+    ("a conflicting document with a letter outside ASCII in its name",
+     [{**SUB_STUB, "docs/r\u00e9sum\u00e9.md": DOC_STUB}, {"docs/r\u00e9sum\u00e9.md": None}], [{**MAIN_MUL, "docs/r\u00e9sum\u00e9.md": DOC_MAIN}], [SUB_FIX],
+     {"PR_BRANCH": "fix/1-sub"}, 0, r"both versions: docs/r\u00e9sum\u00e9\.md\n[\s\S]*\| fail/fail \| pass/pass \|"),
     ("a conflict in code stops the replay, also when a document conflicts too",
      [{**SUB_STUB, "README.md": DOC_STUB}, {"src/lib.rs": STUB_TOP + LIB, "README.md": DOC}], [{**MAIN_MUL_NEXT_TO_STUB, "README.md": DOC_MAIN}],
      [{"src/lib.rs": STUB_TOP.replace("_a", "a").replace("_b", "b").replace("    0", "    a - b") + LIB_MUL_NEXT_TO_STUB}],
@@ -354,7 +372,7 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
         repo = Path(tmp) / "repo"
         repo.mkdir()
         git(repo, "init", "-q", "-b", "main")
-        write(repo, base_files or BASE)
+        write(repo, base_files or {**BASE, "GUIDE.md": GUIDE})
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "base")
         base = git(repo, "rev-parse", "HEAD").strip()
