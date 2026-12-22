@@ -10,7 +10,7 @@ The name comes from the three-span bag in the Vietnamese folk tale of the starfr
 
 Bagang is in early development. The engine is partly built: it installs and runs, bank sync is being tested against Plaid's Sandbox, and it is not ready for a real bank yet. Early releases, below 1.0.0, are published as pre-releases to test installing and upgrading ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
 
-**Connect only Plaid's Sandbox for now.** Bank sync is built and tested against saved answers, its test against Plaid's live Sandbox is not finished, and it has not yet passed the owner's trial against a real bank. A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet. What must happen first: the owner's trial of the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)), then the steps in [Production](#production-your-first-real-bank).
+**Connect only Plaid's Sandbox for now.** Bank sync is built and tested against saved answers, its test against Plaid's live Sandbox is not finished, and it has not yet passed the owner's trial against a real bank. A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet. What must happen first: the test against Plaid's live Sandbox and the owner's trial of the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)), then the steps in [Production](#production-your-first-real-bank).
 
 The design is in the documents below, and progress is tracked in the repository's issues.
 
