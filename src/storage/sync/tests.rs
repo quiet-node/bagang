@@ -2234,6 +2234,26 @@ fn removing_a_connection_that_does_not_exist_is_refused_and_saves_nothing() {
 }
 
 #[test]
+fn recording_an_error_or_a_repair_of_a_connection_that_does_not_exist_is_refused() {
+    let setup = setup();
+    let missing = ConnectionId(99);
+    let error = setup
+        .database
+        .record_sync_error(missing, "item_error".to_owned());
+    let repair =
+        setup
+            .database
+            .record_repair_needed(missing, "ITEM_LOGIN_REQUIRED".to_owned(), now(1));
+    for recorded in [error, repair] {
+        let refused = recorded.blocking_recv().unwrap().unwrap_err();
+        assert!(
+            matches!(refused, crate::storage::StorageError::Internal(_)),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
 fn a_connection_s_token_is_read_with_whether_it_was_removed() {
     let setup = setup();
     let read = |id: ConnectionId| {
