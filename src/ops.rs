@@ -291,9 +291,9 @@ pub(crate) enum OpError {
         "the backup is at schema version {found}, newer than version {known}, the newest this engine knows"
     )]
     BackupNewer { found: u32, known: u32 },
-    /// Plaid keys are stored, and the backup named for a restore holds bank connections made in another Plaid environment (ADR-0017 decision 15).
+    /// The backup named for a restore holds bank connections, or a cancelled bank sign-in that may still make one, of another Plaid environment than this data folder (ADR-0017 decision 15).
     #[error(
-        "the backup holds bank connections made in Plaid's {} environment, and the stored Plaid keys belong to the {} environment",
+        "the backup holds bank connections, or a cancelled bank sign-in that may still make one, of Plaid's {} environment, and this data folder belongs to the {} environment",
         backup.as_str(),
         keys.as_str()
     )]
@@ -405,9 +405,9 @@ pub(crate) enum OpError {
     /// Plaid could not be reached, or sent an answer the engine could not read.
     #[error("Plaid could not be reached; nothing was changed")]
     PlaidUnreachable,
-    /// The keys belong to another Plaid environment than the bank connections this data folder holds (ADR-0013 decision 12).
+    /// The keys belong to another Plaid environment than the bank connections this data folder holds, or than a bank sign-in that may still make one (ADR-0013 decision 12).
     #[error(
-        "this data folder holds bank connections made in Plaid's {} environment, and one data folder holds one environment",
+        "this data folder holds bank connections, or a bank sign-in that may still make one, of Plaid's {} environment, and one data folder holds one environment",
         held.as_str()
     )]
     PlaidEnvironmentMismatch { held: Environment },
