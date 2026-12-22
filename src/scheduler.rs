@@ -2,6 +2,7 @@
 
 use crate::plaid::{Bank, PlaidClient};
 use crate::storage::{Database, JOBS, Job, JobRecord, PolledConnection, RETRY, StorageError, due};
+use crate::sync::Report;
 use jiff::{SignedDuration, Timestamp};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,42 +40,83 @@ pub(crate) async fn run(
     }
 }
 
-/// The scheduler's own memory of each job's last run: when it ran, and when it is next tried. It holds a job back when the stored state misses that run, so a run whose record could not be written is not repeated at the next check. A next try stored after that run, such as a connect sets, still counts. A bank poll is remembered only when its record could not be written: otherwise the stored state alone decides, so a connect after a restore is read at the next check.
+/// The scheduler's own memory of its runs. It stands in for the stored state when that misses a run, so a run whose record could not be written is not repeated at the next check. A bank poll is remembered only when its record could not be written: otherwise the stored state alone decides, so a connect after a restore is read at the next check.
 #[derive(Debug, Default)]
-pub(crate) struct Runs([Option<Ran>; JOBS.len()]);
+pub(crate) struct Runs {
+    backup: Option<Ran>,
+    optimize: Option<Ran>,
+    unrecorded_poll: Option<Polled>,
+}
 
+impl Runs {
+    /// Whether `job`, stored as `record`, is due at `now`. While a bank poll is not recorded, the stored record is older than that poll, so the memory of it alone decides.
+    async fn due(
+        &self,
+        database: &Database,
+        job: Job,
+        record: Option<&JobRecord>,
+        now: Timestamp,
+    ) -> bool {
+        let ran = match job {
+            Job::Backup => self.backup,
+            Job::Optimize => self.optimize,
+            Job::BankPoll => {
+                if let Some(poll) = &self.unrecorded_poll {
+                    return poll.allows(database, now).await;
+                }
+                None
+            }
+        };
+        due(record, now) && ran.is_none_or(|ran| ran.allows(record, now))
+    }
+}
+
+/// A run of a daily job: when it ran, and when it is next tried.
 #[derive(Clone, Copy, Debug)]
 struct Ran {
     at: Timestamp,
     next_try: Timestamp,
 }
 
-impl Runs {
-    /// Whether this memory lets `job`, stored as `record`, run at `now`: it remembers no run, its next try has come, its last run lies in the future, or a next try set after that run is stored and has come.
-    fn allow(&self, job: Job, record: Option<&JobRecord>, now: Timestamp) -> bool {
-        self.0[index(job)].is_none_or(|ran| {
-            ran.at > now
-                || now >= ran.next_try
-                || record
-                    .is_some_and(|record| record.next_try_at > ran.at && now >= record.next_try_at)
-        })
-    }
-
-    /// Remembers a run of `job` at `at`, next tried `wait` later, or forgets its last run when `wait` is `None`.
-    fn remember(&mut self, job: Job, at: Timestamp, wait: Option<SignedDuration>) {
-        self.0[index(job)] = wait.map(|wait| Ran {
+impl Ran {
+    /// A run at `at`, next tried `wait` later.
+    fn new(at: Timestamp, wait: SignedDuration) -> Self {
+        Self {
             at,
             next_try: at.checked_add(wait).unwrap_or(Timestamp::MAX),
-        });
+        }
+    }
+
+    /// Whether the job, stored as `record`, may run again at `now`: its next try has come, this run lies in the future, or a next try set after this run, such as an owner's backup that failed sets, is stored and has come.
+    fn allows(&self, record: Option<&JobRecord>, now: Timestamp) -> bool {
+        self.at > now
+            || now >= self.next_try
+            || record
+                .is_some_and(|record| record.next_try_at > self.at && now >= record.next_try_at)
     }
 }
 
-/// The position of `job` in [`JOBS`].
-fn index(job: Job) -> usize {
-    match job {
-        Job::Backup => 0,
-        Job::Optimize => 1,
-        Job::BankPoll => 2,
+/// A bank poll: when it ran, and its report on each connection it synced, none when it could not read the connections.
+#[derive(Clone, Debug)]
+struct Polled {
+    at: Timestamp,
+    reports: Vec<Report>,
+}
+
+impl Polled {
+    /// Whether the bank poll may run again at `now` though this one could not be recorded: this one lies in the future, or a connection as stored now is due after it, so a bank connected or repaired since is read at the next check. It may in any case run 15 minutes after this one.
+    async fn allows(&self, database: &Database, now: Timestamp) -> bool {
+        let connections = database.read(|reader| reader.connections_to_poll()).await;
+        let wait = match connections {
+            Ok(Ok(connections)) => self.next_poll_in(&connections).min(RETRY),
+            _ => RETRY,
+        };
+        self.at > now || now.duration_since(self.at) >= wait
+    }
+
+    /// How long after this poll the next one runs, with `connections` as stored after it.
+    fn next_poll_in(&self, connections: &[PolledConnection]) -> SignedDuration {
+        crate::sync::next_poll_in(connections, self.at, &self.reports)
     }
 }
 
@@ -102,25 +144,34 @@ pub(crate) async fn run_due(
                 continue;
             }
         };
-        if !due(record.as_ref(), now) || !runs.allow(job, record.as_ref(), now) {
+        if !runs.due(database, job, record.as_ref(), now).await {
             continue;
         }
-        let wait = match job {
-            Job::Backup => match database.backup(backups, now).await {
-                Ok(_) => Some(job.every()),
-                Err(error) => {
-                    tracing::warn!(reason = %sources(&error), "the daily backup failed");
-                    Some(RETRY)
+        match job {
+            Job::Backup => {
+                let wait = match database.backup(backups, now).await {
+                    Ok(_) => job.every(),
+                    Err(error) => {
+                        tracing::warn!(reason = %sources(&error), "the daily backup failed");
+                        RETRY
+                    }
+                };
+                runs.backup = Some(Ran::new(now, wait));
+            }
+            Job::Optimize => {
+                let wait = if optimize(database, now).await {
+                    job.every()
+                } else {
+                    RETRY
+                };
+                runs.optimize = Some(Ran::new(now, wait));
+            }
+            Job::BankPoll => {
+                if let Some(client) = bank {
+                    runs.unrecorded_poll = bank_poll(database, client, now).await;
                 }
-            },
-            Job::Optimize if optimize(database, now).await => Some(job.every()),
-            Job::Optimize => Some(RETRY),
-            Job::BankPoll => match bank {
-                Some(client) => bank_poll(database, client, now).await,
-                None => continue,
-            },
-        };
-        runs.remember(job, now, wait);
+            }
+        }
     }
 }
 
@@ -145,43 +196,31 @@ async fn optimize(database: &Database, now: Timestamp) -> bool {
     ok
 }
 
-/// Runs the bank poll and records it. The next poll is when the first connection is due, or 15 minutes later when the connections could not be read. Returns `None` when the run was recorded, and otherwise how long the scheduler waits before the next poll: until the first connection is due, and at most 15 minutes.
-async fn bank_poll(
-    database: &Database,
-    client: &PlaidClient,
-    now: Timestamp,
-) -> Option<SignedDuration> {
-    let reports = match crate::sync::poll(database, client, now).await {
-        Ok(reports) => reports,
-        Err(reason) => {
-            let recorded = database.record_run(Job::BankPoll, now, Err(reason)).await;
-            return (!recorded).then_some(RETRY);
+/// Runs the bank poll and records it. The next poll is when the first connection is due, or 15 minutes later when the connections cannot be read as the poll is recorded. Returns the poll when it could not be recorded.
+async fn bank_poll(database: &Database, client: &PlaidClient, now: Timestamp) -> Option<Polled> {
+    let (reports, outcome) = match crate::sync::poll(database, client, now).await {
+        Ok(reports) => {
+            let failed = reports.iter().filter(|report| report.failed()).count();
+            let outcome = if failed == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{failed} of {} bank connections failed to sync",
+                    reports.len()
+                ))
+            };
+            (reports, outcome)
         }
+        Err(reason) => (Vec::new(), Err(reason)),
     };
-    let failed = reports.iter().filter(|report| report.failed()).count();
-    let outcome = if failed == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "{failed} of {} bank connections failed to sync",
-            reports.len()
-        ))
-    };
-    let next = Arc::new(move |connections: &[PolledConnection]| {
-        crate::sync::next_poll_in(connections, now, &reports)
-    });
-    let stored_next = Arc::clone(&next);
-    let recorded = database
-        .record_poll(now, outcome, move |connections| stored_next(connections))
+    let poll = Polled { at: now, reports };
+    let recorded = poll.clone();
+    let stored = database
+        .record_poll(now, outcome, move |connections| {
+            recorded.next_poll_in(connections)
+        })
         .await;
-    if recorded {
-        return None;
-    }
-    let connections = database.read(|reader| reader.connections_to_poll()).await;
-    Some(match connections {
-        Ok(Ok(connections)) => next(&connections).min(RETRY),
-        _ => RETRY,
-    })
+    (!stored).then_some(poll)
 }
 
 /// An error and each of its sources, for the log.

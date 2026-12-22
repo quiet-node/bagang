@@ -172,7 +172,8 @@ async fn waiting(
         ) => public_token,
         // Update mode keeps the stored token: a public token it may carry is never exchanged.
         (Ok(SessionResult::Finished { .. }), SignInKind::Repair(_)) => {
-            return repaired(database, session, now).await;
+            // The clock is read again after Plaid's answer: by the time this step began, a sync made while Plaid answered would seem to come after the repair.
+            return repaired(database, session, Timestamp::now()).await;
         }
         (Ok(_), _) => return Watch::Waiting,
         (Err(error), _) => return failed(&error, Watch::Waiting),

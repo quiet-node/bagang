@@ -427,7 +427,7 @@ impl super::Journal<'_> {
             "UPDATE sign_in_sessions SET state = 'finished', ended_at = ?1 WHERE id = ?2",
             params![self.now, id.0],
         )?;
-        jobs::make_due(self.tx, Job::BankPoll, self.now)?;
+        jobs::make_due(self.tx, Job::BankPoll)?;
         Ok(RepairEnd::Finished)
     }
 
@@ -478,7 +478,7 @@ impl super::Journal<'_> {
              WHERE id = ?3",
             params![self.now, connection.0, id.0],
         )?;
-        jobs::make_due(self.tx, Job::BankPoll, self.now)?;
+        jobs::make_due(self.tx, Job::BankPoll)?;
         Ok(Connected {
             connection,
             accounts: made,

@@ -98,7 +98,7 @@ impl Database {
         outcome: Result<(), String>,
     ) -> Reply<Result<(), StorageError>> {
         let wait = if outcome.is_ok() { job.every() } else { RETRY };
-        self.record_with(job, at, outcome, move |_| Ok(wait))
+        self.record_with(job, at, outcome, move |_| wait)
     }
 
     /// Records a run as [`Database::record_job`] does, with the next try as long after `at` as `wait` answers. `wait` reads the database inside the transaction that records the run, so no other change falls between what it reads and the record.
@@ -107,7 +107,7 @@ impl Database {
         job: Job,
         at: Timestamp,
         outcome: Result<(), String>,
-        wait: impl FnOnce(&Reader<'_>) -> Result<SignedDuration, StorageError> + Send + 'static,
+        wait: impl FnOnce(&Reader<'_>) -> SignedDuration + Send + 'static,
     ) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
@@ -116,17 +116,12 @@ impl Database {
         receiver
     }
 
-    /// Records a run as [`Database::record_job`] does, and logs a failure to record it: the job itself has run either way. Returns whether the run was recorded.
-    pub(crate) async fn record_run(
-        &self,
-        job: Job,
-        at: Timestamp,
-        outcome: Result<(), String>,
-    ) -> bool {
-        log_unrecorded(job, self.record_job(job, at, outcome).await)
+    /// Records a run as [`Database::record_job`] does, and logs a failure to record it: the job itself has run either way.
+    pub(crate) async fn record_run(&self, job: Job, at: Timestamp, outcome: Result<(), String>) {
+        log_unrecorded(job, self.record_job(job, at, outcome).await);
     }
 
-    /// Records a bank poll at `at` as [`Database::record_run`] does, whatever its result with the next try as long after `at` as `wait` answers for the connections stored then. A connect or a repair is saved either before this record, so `wait` sees it, or after it, so it makes the poll due itself.
+    /// Records a bank poll at `at` as [`Database::record_run`] does, whatever its result with the next try as long after `at` as `wait` answers for the connections stored then, or [`RETRY`] later when they cannot be read. A connect or a repair is saved either before this record, so `wait` sees it, or after it, so it makes the poll due itself. Returns whether the run was recorded.
     pub(crate) async fn record_poll(
         &self,
         at: Timestamp,
@@ -135,7 +130,9 @@ impl Database {
     ) -> bool {
         let recorded = self
             .record_with(Job::BankPoll, at, outcome, |reader| {
-                Ok(wait(&reader.connections_to_poll()?))
+                reader
+                    .connections_to_poll()
+                    .map_or(RETRY, |connections| wait(&connections))
             })
             .await;
         log_unrecorded(Job::BankPoll, recorded)
@@ -201,15 +198,11 @@ fn time(millis: i64) -> Result<Timestamp, StorageError> {
     Timestamp::from_millisecond(millis).map_err(|error| StorageError::Internal(Box::new(error)))
 }
 
-/// Makes `job` due at `now`, in milliseconds, inside the open transaction `tx`: a job that never ran is due already.
-pub(super) fn make_due(
-    tx: &rusqlite::Transaction<'_>,
-    job: Job,
-    now: i64,
-) -> Result<(), StorageError> {
+/// Makes `job` due inside the open transaction `tx`, whatever the clock says then or later: its next try is no later than its last run. A job that never ran is due already.
+pub(super) fn make_due(tx: &rusqlite::Transaction<'_>, job: Job) -> Result<(), StorageError> {
     tx.execute(
-        "UPDATE scheduled_jobs SET next_try_at = ?1 WHERE name = ?2",
-        params![now, job.name()],
+        "UPDATE scheduled_jobs SET next_try_at = last_run_at WHERE name = ?1",
+        [job.name()],
     )?;
     Ok(())
 }
@@ -220,7 +213,7 @@ fn record(
     job: Job,
     at: Timestamp,
     outcome: Result<(), String>,
-    wait: impl FnOnce(&Reader<'_>) -> Result<SignedDuration, StorageError>,
+    wait: impl FnOnce(&Reader<'_>) -> SignedDuration,
 ) -> Result<(), StorageError> {
     let (result, failure) = match outcome {
         Ok(()) => ("ok", None),
@@ -231,7 +224,7 @@ fn record(
     let failure_at = failure.is_some().then_some(run);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let next = at
-        .checked_add(wait(&Reader { conn: &tx })?)
+        .checked_add(wait(&Reader { conn: &tx }))
         .map_err(|error| StorageError::Internal(Box::new(error)))?;
     tx.execute(
         "INSERT INTO scheduled_jobs
