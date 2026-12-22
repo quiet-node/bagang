@@ -609,11 +609,20 @@ if command -v flock >/dev/null 2>&1; then
   out=
   err="the file behind the link changed"
   check "the lock path is a link: the file behind it is left alone" 0 stderr "changed"
-  bump
-  BAGANG_CARGO_LOCK="/proc/version" run stop-checks.sh "$(stop false)"
-  check "the lock path cannot be opened: the stop is allowed" 0 stdout ""
-  check "the lock path cannot be opened: one line says the lock was not taken" 0 stderr "without the build lock"
-  expect_runs "the lock path cannot be opened: the checks run" test 7
+  # A file of another account: /etc/hostname is owned by root and readable, but a user cannot open it for append, so this case reaches the failed open. The check that the opened file belongs to the user guards a file the user can open but does not own, which needs a second account to test and is read, not run.
+  foreign=/etc/hostname
+  if [ -f "$foreign" ] && [ ! -O "$foreign" ] && [ ! -w "$foreign" ]; then
+    before=$(ls -l "$foreign" | cut -c1-10)$(cat "$foreign")
+    bump
+    BAGANG_CARGO_LOCK="$foreign" run stop-checks.sh "$(stop false)"
+    check "the lock path is a root-owned file: the stop is allowed" 0 stdout ""
+    check "the lock path is a root-owned file: one line says the lock was not taken" 0 stderr "without the build lock"
+    expect_runs "the lock path is a root-owned file: the checks run" test 7
+    [ "$(ls -l "$foreign" | cut -c1-10)$(cat "$foreign")" = "$before" ] && code=0 || code=1
+    out=
+    err="the file of root changed"
+    check "the lock path is a root-owned file: its mode and content are left alone" 0 stderr "changed"
+  fi
 
   # The same directories, with a copy of the one that holds flock that has no flock in it.
   nolock_path=
