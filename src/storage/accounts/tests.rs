@@ -216,6 +216,7 @@ fn an_account_the_owner_closed_keeps_its_transactions_counted() {
         modified: vec![],
         removed: vec![],
         skipped: Skipped::default(),
+        refused: Vec::new(),
         cursor: "c1".to_owned(),
         history: History::Complete,
     };

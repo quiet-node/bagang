@@ -46,15 +46,14 @@ impl Report {
             Outcome::Synced {
                 applied, skipped, ..
             } => format!(
-                "added {}, linked {}, updated {}, removed {}, pending replaced {}; skipped {} not in US dollars, {} for an unknown account, {} unreadable",
+                "added {}, linked {}, updated {}, removed {}, pending replaced {}; skipped {} not in US dollars; kept {} refused and not counted",
                 applied.added,
                 applied.linked,
                 applied.updated,
                 applied.removed,
                 applied.replaced_pending,
                 skipped.not_usd,
-                applied.unknown_account,
-                skipped.unreadable
+                applied.refused
             ),
             Outcome::Removed => format!(
                 "the provider no longer knows bank connection {}; it is marked removed",

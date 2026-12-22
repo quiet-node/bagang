@@ -1,7 +1,7 @@
 //! The change journal (ADR-0003): every change is written with its journal entry, in one transaction, inside a batch.
 
 use super::rules::RuleId;
-use super::sync::{ConnectionId, LinkId, TransactionId};
+use super::sync::{ConnectionId, LinkId, RefusalId, TransactionId};
 use super::{AccountId, CategoryId, CategoryRequestId, ImportId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -111,7 +111,7 @@ pub(crate) struct NewBatch {
     pub(crate) now: jiff::Timestamp,
 }
 
-/// The record a journal entry names. Each kind of record has its own column, a foreign key. History shows it as `{"key": 3}`, `{"category_request": 1}`, `{"account": 2}`, `{"rule": 4}`, or `{"category": 5}`.
+/// The record a journal entry names. Each kind of record has its own column, a foreign key. History shows it as `{"key": 3}`, `{"category_request": 1}`, `{"account": 2}`, `{"rule": 4}`, `{"category": 5}`, or `{"refused_transaction": 6}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Record {
@@ -124,6 +124,7 @@ pub(crate) enum Record {
     Rule(RuleId),
     FileImport(ImportId),
     Category(CategoryId),
+    RefusedTransaction(RefusalId),
 }
 
 impl Record {
@@ -174,6 +175,11 @@ impl Record {
                 "INSERT INTO journal_entries (batch_id, category_id, field, old_value, new_value)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 category.0,
+            ),
+            Self::RefusedTransaction(refusal) => (
+                "INSERT INTO journal_entries (batch_id, refused_transaction_id, field, old_value, new_value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                refusal.0,
             ),
         }
     }

@@ -2,7 +2,7 @@
 
 use super::{
     AccountId, BatchId, CategoryId, CategoryRequestId, ConnectionId, ImportId, KeyId, LinkId,
-    Reader, Record, RuleId, StorageError, TransactionId,
+    Reader, Record, RefusalId, RuleId, StorageError, TransactionId,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -126,7 +126,7 @@ impl Reader<'_> {
                     journal_entries.key_id, category_request_id, journal_entries.account_id,
                     journal_entries.provider_connection_id, journal_entries.transaction_id, transaction_link_id,
                     journal_entries.file_import_id, journal_entries.rule_id, journal_entries.category_id,
-                    field, old_value, new_value, batches.undone_by_batch_id
+                    journal_entries.refused_transaction_id, field, old_value, new_value, batches.undone_by_batch_id
              FROM batches
              LEFT JOIN journal_entries ON journal_entries.batch_id = batches.id
              LEFT JOIN keys ON keys.id = batches.agent_key_id
@@ -159,11 +159,12 @@ impl Reader<'_> {
                         row.get(12)?,
                         row.get(13)?,
                         row.get(14)?,
+                        row.get(15)?,
                     ],
-                    field: row.get(15)?,
-                    old: row.get(16)?,
-                    new: row.get(17)?,
-                    undone_by: row.get(18)?,
+                    field: row.get(16)?,
+                    old: row.get(17)?,
+                    new: row.get(18)?,
+                    undone_by: row.get(19)?,
                 })
             },
         )?;
@@ -210,7 +211,7 @@ struct RawEntry {
     agent: Option<String>,
     operation: String,
     /// The record columns, in the order of [`Record`]'s variants; exactly one is set.
-    records: [Option<i64>; 9],
+    records: [Option<i64>; 10],
     field: Option<String>,
     old: Option<String>,
     new: Option<String>,
@@ -223,34 +224,129 @@ impl RawEntry {
         let actor = ActorKind::stored(&self.actor)?;
         let record = match self.records {
             // A batch that wrote no entry names no record.
-            [None, None, None, None, None, None, None, None, None] if self.id.is_none() => None,
-            [Some(id), None, None, None, None, None, None, None, None] => {
-                Some(Record::Key(KeyId(id)))
+            [None, None, None, None, None, None, None, None, None, None] if self.id.is_none() => {
+                None
             }
-            [None, Some(id), None, None, None, None, None, None, None] => {
-                Some(Record::CategoryRequest(CategoryRequestId(id)))
-            }
-            [None, None, Some(id), None, None, None, None, None, None] => {
-                Some(Record::Account(AccountId(id)))
-            }
-            [None, None, None, Some(id), None, None, None, None, None] => {
-                Some(Record::ProviderConnection(ConnectionId(id)))
-            }
-            [None, None, None, None, Some(id), None, None, None, None] => {
-                Some(Record::Transaction(TransactionId(id)))
-            }
-            [None, None, None, None, None, Some(id), None, None, None] => {
-                Some(Record::TransactionLink(LinkId(id)))
-            }
-            [None, None, None, None, None, None, Some(id), None, None] => {
-                Some(Record::FileImport(ImportId(id)))
-            }
-            [None, None, None, None, None, None, None, Some(id), None] => {
-                Some(Record::Rule(RuleId(id)))
-            }
-            [None, None, None, None, None, None, None, None, Some(id)] => {
-                Some(Record::Category(CategoryId(id)))
-            }
+            [
+                Some(id),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ] => Some(Record::Key(KeyId(id))),
+            [
+                None,
+                Some(id),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ] => Some(Record::CategoryRequest(CategoryRequestId(id))),
+            [
+                None,
+                None,
+                Some(id),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ] => Some(Record::Account(AccountId(id))),
+            [
+                None,
+                None,
+                None,
+                Some(id),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ] => Some(Record::ProviderConnection(ConnectionId(id))),
+            [
+                None,
+                None,
+                None,
+                None,
+                Some(id),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ] => Some(Record::Transaction(TransactionId(id))),
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(id),
+                None,
+                None,
+                None,
+                None,
+            ] => Some(Record::TransactionLink(LinkId(id))),
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(id),
+                None,
+                None,
+                None,
+            ] => Some(Record::FileImport(ImportId(id))),
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(id),
+                None,
+                None,
+            ] => Some(Record::Rule(RuleId(id))),
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(id),
+                None,
+            ] => Some(Record::Category(CategoryId(id))),
+            [
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(id),
+            ] => Some(Record::RefusedTransaction(RefusalId(id))),
             _ => return Err(internal("a journal entry names no single record")),
         };
         let value = |text: Option<String>| {

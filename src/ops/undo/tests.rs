@@ -200,6 +200,7 @@ impl Engine {
                 })
                 .collect(),
             skipped: Skipped::default(),
+            refused: Vec::new(),
             cursor: format!("{from}+"),
             history: History::Complete,
         };

@@ -540,34 +540,6 @@ fn step_12_indexes_links_by_transaction_and_keeps_each_link_unique_among_those_n
     assert_eq!(kept, 2);
 }
 
-/// Step 15 adds the time a bank consent ends to each connection. A connection stored before it is kept and has no such time until the next poll reads one.
-#[test]
-fn step_15_adds_an_empty_consent_end_and_keeps_every_connection() {
-    let (_dir, mut conn) = database();
-    run(&mut conn, &before_step(15)).unwrap();
-    conn.execute_batch(
-        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
-         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id)
-             VALUES (1, 'sandbox', 'item-1', 'token', 1);",
-    )
-    .unwrap();
-    run(&mut conn, STEPS).unwrap();
-    let (item, consent): (String, Option<i64>) = conn
-        .query_row(
-            "SELECT provider_item, consent_expires_at FROM provider_connections WHERE id = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(item, "item-1");
-    assert_eq!(consent, None);
-    conn.execute(
-        "UPDATE provider_connections SET consent_expires_at = 7 WHERE id = 1",
-        [],
-    )
-    .unwrap();
-}
-
 /// Step 10 lets the journal name a category, so an approved category request journals the category it creates. Entries written before it are kept, and an entry still names exactly one record.
 #[test]
 fn step_10_lets_the_journal_name_a_category_and_keeps_every_entry() {
@@ -940,6 +912,125 @@ fn step_14_holds_rename_merge_and_change_of_kind_requests_and_keeps_every_reques
     }
     conn.execute_batch(
         "UPDATE category_requests SET state = 'declined', answered_by = 'owner_command' WHERE change = 'merge'",
+    )
+    .unwrap();
+}
+
+/// Step 15 keeps each Plaid transaction the engine refuses as a refusal that is never deleted, whose received fields are frozen, and whose resolution is set once (ADR-0023 decision 36). It holds no description, and the schema refuses an amount that is not written as a number and a date that is not YYYY-MM-DD.
+#[test]
+fn step_15_keeps_refused_provider_transactions_frozen_and_journaled() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(15)).unwrap();
+    let prior = user_version(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1);
+         INSERT INTO batches (id, created_at, actor, operation) VALUES (2, 2, 'engine', 'provider_sync');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: prior,
+            to: SCHEMA_VERSION
+        }
+    );
+    conn.execute_batch(
+        "INSERT INTO refused_transactions (id, provider_connection_id, source_identifier, provider_account, amount_text, posted_date, reason, refused_batch_id)
+             VALUES (1, 1, 'transaction-1', 'account-1', '12.345', '2026-12-01', 'more_than_two_decimals', 2);
+         INSERT INTO refused_transactions (id, provider_connection_id, reason, refused_batch_id) VALUES (2, 1, 'unreadable', 2);
+         INSERT INTO refused_transactions (id, provider_connection_id, source_identifier, amount_text, reason, refused_batch_id)
+             VALUES (3, 1, 'transaction-3', '-1.5E2', 'unknown_account', 2);
+         INSERT INTO journal_entries (batch_id, refused_transaction_id, new_value) VALUES (2, 1, '{}');
+         INSERT INTO batches (id, created_at, actor, operation) VALUES (3, 3, 'engine', 'provider_sync');
+         UPDATE refused_transactions SET resolution = 'readable', resolved_batch_id = 3 WHERE id = 1;
+         INSERT INTO journal_entries (batch_id, refused_transaction_id, field, new_value) VALUES (3, 1, 'resolution', '\"readable\"');
+         INSERT INTO refused_transactions (provider_connection_id, source_identifier, reason, refused_batch_id) VALUES (1, 'transaction-1', 'unreadable', 3);
+         INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id) VALUES (1, 'unreadable', 3);",
+    )
+    .unwrap();
+    for refused in [
+        "INSERT INTO refused_transactions (provider_connection_id, source_identifier, reason, refused_batch_id) VALUES (1, 'transaction-3', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id) VALUES (1, 'not_usd', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, 'SHOP 12', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, '', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, '---', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, 'e-+.', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, '1.2.3', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, ' 1', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, char(10) || '12' || char(13) || char(10), 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, amount_text, reason, refused_batch_id) VALUES (1, '1234567890123456789012345678901234567890.5', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, posted_date, reason, refused_batch_id) VALUES (1, '01/12/2026', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, source_identifier, reason, refused_batch_id) VALUES (1, '', 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id) VALUES (9, 'unreadable', 3)",
+        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id, resolution) VALUES (1, 'unreadable', 3, 'readable')",
+        "INSERT INTO refused_transactions (provider_connection_id, reason, refused_batch_id, resolution, resolved_batch_id) VALUES (1, 'unreadable', 3, 'readable', 3)",
+        "UPDATE refused_transactions SET resolution = 'removed', resolved_batch_id = 3 WHERE id = 1",
+        "UPDATE refused_transactions SET amount_text = '12.34' WHERE id = 3",
+        "UPDATE refused_transactions SET source_identifier = 'transaction-9' WHERE id = 3",
+        "UPDATE refused_transactions SET reason = 'unreadable' WHERE id = 3",
+        "UPDATE refused_transactions SET refused_batch_id = 3 WHERE id = 3",
+        "UPDATE refused_transactions SET resolution = 'gone', resolved_batch_id = 3 WHERE id = 3",
+        "UPDATE refused_transactions SET resolution = 'removed' WHERE id = 3",
+        "DELETE FROM refused_transactions WHERE id = 2",
+        "INSERT INTO journal_entries (batch_id, refused_transaction_id, transaction_id, new_value) VALUES (3, 3, 1, '{}')",
+        "INSERT INTO journal_entries (batch_id, refused_transaction_id, new_value) VALUES (3, 99, '{}')",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
+    }
+    conn.execute_batch(
+        "UPDATE refused_transactions SET resolution = 'refused_again', resolved_batch_id = 3 WHERE id = 3",
+    )
+    .unwrap();
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('refused_transactions') ORDER BY cid")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        columns,
+        [
+            "id",
+            "provider_connection_id",
+            "source_identifier",
+            "provider_account",
+            "amount_text",
+            "posted_date",
+            "reason",
+            "refused_batch_id",
+            "resolution",
+            "resolved_batch_id"
+        ]
+    );
+}
+
+/// Step 16 adds the time a bank consent ends to each connection. A connection stored before it is kept and has no such time until the next sync reads one.
+#[test]
+fn step_16_adds_an_empty_consent_end_and_keeps_every_connection() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(16)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id)
+             VALUES (1, 'sandbox', 'item-1', 'token', 1);",
+    )
+    .unwrap();
+    run(&mut conn, STEPS).unwrap();
+    let (item, consent): (String, Option<i64>) = conn
+        .query_row(
+            "SELECT provider_item, consent_expires_at FROM provider_connections WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(item, "item-1");
+    assert_eq!(consent, None);
+    conn.execute(
+        "UPDATE provider_connections SET consent_expires_at = 7 WHERE id = 1",
+        [],
     )
     .unwrap();
 }

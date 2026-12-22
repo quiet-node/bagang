@@ -405,7 +405,7 @@ impl Tools {
     /// Accounts and sync status (ADR-0025 decision 1).
     #[tool(
         name = "accounts_and_sync_status",
-        description = "List each account, 50 a page with a cursor and a total, with whether it is closed and, for an account from a bank connection, its last successful update, any error, whether it needs the owner to sign in again (`needs_repair`), when its consent ends and a warning when that is within 14 days (`consent_expires_at`, `consent_warning`), and whether its initial import is still running. Also gives the time of the last backup and the last backup failure. Needs a read-only or full key."
+        description = "List each account, 50 a page with a cursor and a total, with whether it is closed and, for an account from a bank connection, its last successful update, any error, whether it needs the owner to sign in again (`needs_repair`), when its consent ends and a warning when that is within 14 days (`consent_expires_at`, `consent_warning`), and whether its initial import is still running. Also counts the bank transactions refused and not counted, per connection and reason, each count with a warning that totals can be lower than the bank reports, and gives the time of the last backup and the last backup failure. Needs a read-only or full key."
     )]
     async fn accounts_and_sync_status(
         &self,

@@ -1,10 +1,11 @@
 //! Provider connections, transactions, and their links as stored, and one provider update applied whole (ADR-0013 decisions 3, 10, 11 and 13, ADR-0023 decisions 2, 4, 5 and 28).
 
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
+use super::refusals::{self, NewRefusal, Resolution};
 use super::rules::Setter;
 use super::undo::Category;
 use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageError};
-use crate::plaid::{Changes, Environment, History};
+use crate::plaid::{Changes, Environment, History, List};
 use crate::secret::Secret;
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -58,6 +59,11 @@ pub(crate) struct TransactionId(pub(crate) i64);
 #[serde(transparent)]
 pub(crate) struct LinkId(pub(crate) i64);
 
+/// A stored refusal's identifier (ADR-0023 decision 36).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct RefusalId(pub(crate) i64);
+
 /// A connection the poll fetches: one that is not removed. Its `Debug` prints the token as `[redacted]`.
 #[derive(Debug)]
 pub(crate) struct PolledConnection {
@@ -91,8 +97,10 @@ pub(crate) struct Applied {
     pub(crate) removed: usize,
     /// Posted transactions linked to the pending transaction they replaced.
     pub(crate) replaced_pending: usize,
-    /// Transactions not stored because their account is not one of this connection's accounts.
+    /// Transactions not stored because their account is not one of this connection's accounts: each is kept as a refusal.
     pub(crate) unknown_account: usize,
+    /// Refused transactions kept, those for an unknown account included (ADR-0023 decision 36).
+    pub(crate) refused: usize,
 }
 
 impl Reader<'_> {
@@ -459,6 +467,16 @@ fn state(name: &str) -> rusqlite::Result<&'static str> {
     }
 }
 
+/// A refusal keeps no empty text: an empty identifier or account is no identifier or account.
+fn stored_text(text: Option<&str>) -> Option<&str> {
+    text.filter(|text| !text.is_empty())
+}
+
+/// A refusal keeps its date only as `YYYY-MM-DD` with a four-digit year; a date outside years 0000 to 9999 is kept as no date, so the refusal is still kept.
+fn stored_date(date: jiff::civil::Date) -> Option<String> {
+    (0..=9999).contains(&date.year()).then(|| date.to_string())
+}
+
 /// A journal value for an absent value: `None` when JSON null.
 fn value(value: serde_json::Value) -> Option<serde_json::Value> {
     (!value.is_null()).then_some(value)
@@ -499,6 +517,10 @@ impl Journal<'_> {
             })
             .map(|(_, transaction)| transaction)
             .collect();
+        // The bank's latest word on an identifier resolves its open refusal: a removal here, a readable copy in the matches (ADR-0023 decision 36).
+        for identifier in &removed {
+            self.resolve_refusal(connection, identifier, Resolution::Removed)?;
+        }
         // Each identifier the connection still links, and how the first pass treated it.
         let mut refreshed = std::collections::HashMap::new();
         for transaction in &sent {
@@ -540,11 +562,18 @@ impl Journal<'_> {
                 applied.removed += 1;
             }
         }
+        let mut unknown = Vec::new();
         for transaction in sent {
             let Some(account) = self.account_of(connection, &transaction.account_id)? else {
                 applied.unknown_account += 1;
+                unknown.push(transaction);
                 continue;
             };
+            self.resolve_refusal(
+                connection,
+                &transaction.transaction_id,
+                Resolution::Readable,
+            )?;
             let reported = Facts::reported(account, transaction);
             let refresh = refreshed.get(transaction.transaction_id.as_str()).copied();
             let id = if let Some(Refresh::Applied(rematch)) = refresh {
@@ -610,6 +639,60 @@ impl Journal<'_> {
             if let (false, Some(pending_id)) = (transaction.pending, pending_id) {
                 replacing.push((id, pending_id));
             }
+        }
+        // A refusal is kept unless the bank removed its identifier or sent a readable copy after it in this update; refusals are stored once every readable copy has resolved what it resolves. A refusal at place `at` came before the readable copy at `at`.
+        let position = |list: List, place: usize| match list {
+            List::Added => place,
+            List::Modified => changes.added.len() + place,
+        };
+        let mut last_refused = std::collections::HashMap::new();
+        for refusal in &changes.refused {
+            let at = position(refusal.list, refusal.place);
+            if let Some(identifier) = refusal.transaction_id.as_deref() {
+                last_refused.insert(identifier, at);
+            }
+        }
+        for refusal in &changes.refused {
+            let at = position(refusal.list, refusal.place);
+            if let Some(identifier) = refusal.transaction_id.as_deref()
+                && (removed.contains(identifier)
+                    || later.get(identifier).is_some_and(|place| *place >= at))
+            {
+                continue;
+            }
+            applied.refused += 1;
+            self.refuse(
+                connection,
+                NewRefusal {
+                    identifier: stored_text(refusal.transaction_id.as_deref()),
+                    account: stored_text(refusal.account_id.as_deref()),
+                    amount_text: refusal.amount_text.clone(),
+                    posted_date: refusal.date.and_then(stored_date),
+                    reason: refusal.reason.into(),
+                },
+            )?;
+        }
+        for transaction in unknown {
+            let identifier = transaction.transaction_id.as_str();
+            // A refused copy sent after this one is the bank's latest word.
+            if last_refused
+                .get(identifier)
+                .zip(later.get(identifier))
+                .is_some_and(|(refused, sent)| refused > sent)
+            {
+                continue;
+            }
+            applied.refused += 1;
+            self.refuse(
+                connection,
+                NewRefusal {
+                    identifier: stored_text(Some(&transaction.transaction_id)),
+                    account: stored_text(Some(&transaction.account_id)),
+                    amount_text: Some(refusals::amount_text(transaction.amount)),
+                    posted_date: stored_date(transaction.date),
+                    reason: refusals::Reason::UnknownAccount,
+                },
+            )?;
         }
         for (posted, pending_id) in replacing {
             if self.replace_pending(connection, posted, pending_id)? {
