@@ -186,8 +186,6 @@ async fn note_consent(
     }
 }
 
-/// The words the owner reads as a connection's error. Two Plaid codes name a step at the bank that update mode does not do, so they get an instruction and set no repair. Any other failure keeps its own text, which names no bank text.
-
 /// Reads the state of `connection` at Plaid at `now`, as a second sign-in at its bank can have ended it, and records as [`sync`] does that it needs a repair or that Plaid no longer knows it. Any other answer changes nothing: the connection's next sync reads its state again.
 pub(crate) async fn check(
     database: &Database,

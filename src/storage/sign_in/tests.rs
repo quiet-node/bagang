@@ -1,6 +1,6 @@
 use super::{
-    Admission, Connected, Ending, HeldConnection, NewAccount, NewSignIn, RepairEnd, SignIn,
-    SignInId, SignInKind, SignInState,
+    Connected, Ending, HeldConnection, NewAccount, NewSignIn, RepairEnd, SignIn, SignInId,
+    SignInKind, SignInState,
 };
 use crate::plaid::Environment;
 use crate::secret::Secret;
@@ -80,14 +80,6 @@ impl Setup {
     fn answered(&self, id: SignInId) -> bool {
         self.database
             .sign_in_answered(id, held())
-            .blocking_recv()
-            .unwrap()
-            .unwrap()
-    }
-
-    fn admit(&self, session: &SignIn, environment: Environment, institution: &str) -> Admission {
-        self.database
-            .admit_connect(session, environment, institution.to_owned(), at(4))
             .blocking_recv()
             .unwrap()
             .unwrap()
@@ -848,46 +840,4 @@ fn finishing_a_repair_makes_the_bank_poll_due_whatever_the_clock_says() {
     let id = setup.repairing(connection);
     assert_eq!(setup.finish_repair(id), RepairEnd::Finished);
     assert_eq!(poll_next_try(&setup), at(0), "no later than its last run");
-}
-
-#[test]
-fn a_connect_is_admitted_unless_a_live_connection_of_its_environment_is_at_its_bank() {
-    let setup = setup();
-    let (first, _) = setup.start();
-    assert_eq!(
-        setup.admit(&first, Environment::Sandbox, "ins_1"),
-        Admission::Exchange
-    );
-    // A crash or a failed exchange asks again: its own earlier admission does not stand in its way.
-    assert_eq!(
-        setup.admit(&first, Environment::Sandbox, "ins_1"),
-        Admission::Exchange
-    );
-    assert!(setup.answered(first.id));
-    let stored = setup
-        .finish(first.id, vec![plaid_account("account-1", None, None)])
-        .unwrap()
-        .connection;
-
-    let (second, _) = setup.start();
-    for (environment, institution) in [
-        (Environment::Sandbox, "ins_2"),
-        (Environment::Production, "ins_1"),
-    ] {
-        assert_eq!(
-            setup.admit(&second, environment, institution),
-            Admission::Exchange,
-            "{institution}"
-        );
-    }
-    assert_eq!(
-        setup.admit(&second, Environment::Sandbox, "ins_1"),
-        Admission::AlreadyConnected(stored)
-    );
-    let refused = setup.read(second.id).unwrap();
-    assert_eq!(
-        (refused.state, refused.refused_for),
-        (SignInState::Expired, Some(stored))
-    );
-    assert_eq!(setup.held_columns(second.id), (None, None));
 }

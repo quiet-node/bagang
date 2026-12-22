@@ -2142,6 +2142,21 @@ async fn a_sign_in_at_another_bank_is_not_refused() {
 }
 
 #[tokio::test]
+async fn a_connection_of_the_other_plaid_environment_does_not_block_a_sign_in_at_its_bank() {
+    let setup = setup();
+    rusqlite::Connection::open(&setup.path)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO batches (id, created_at, actor, operation) VALUES (900, 1, 'owner', 'connect_bank');
+             INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, institution_id)
+                 VALUES ('production', 'item-production', 'token-production', 900, 'institution-placeholder-1');",
+        )
+        .unwrap();
+    setup.connected_bank().await;
+    assert_eq!(live_connections(&setup), 2);
+}
+
+#[tokio::test]
 async fn a_removed_connection_does_not_block_a_new_sign_in_at_its_bank() {
     let setup = setup();
     let first = setup.connected_bank().await;

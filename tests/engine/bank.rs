@@ -112,6 +112,7 @@ fn connect_with_no_plaid_keys_asks_for_them_first() {
     let error = stderr(&output);
     assert!(error.contains("Enter the two Plaid keys"), "{error}");
     assert!(error.contains("nothing was stored"), "{error}");
+    assert!(!error.contains("already connected"), "{error}");
     assert!(!folders.data.join("plaid-keys.json").exists());
 }
 
@@ -119,12 +120,22 @@ fn connect_with_no_plaid_keys_asks_for_them_first() {
 fn connect_first_lists_the_connected_banks_and_what_a_second_sign_in_can_break() {
     let folders = Folders::new();
     let _server = Server::start(&folders);
-    let removed = seed::bank(&folders, "Removed Bank", true);
-    let mut banks = Vec::new();
+    let removed = seed::bank(&folders, Some("Removed Bank"), true);
+    seed::account(&folders, "Cash");
+    let mut banks = vec![
+        (
+            seed::bank(&folders, Some("Tartan\u{1b}[2J Bank"), false),
+            "Tartan[2J Bank".to_owned(),
+        ),
+        (
+            seed::bank(&folders, None, false),
+            "a bank with no name".to_owned(),
+        ),
+    ];
     // More accounts than one page of sync status holds.
     for number in 1..=60 {
         banks.push((
-            seed::bank(&folders, &format!("Bank {number}"), false),
+            seed::bank(&folders, Some(&format!("Bank {number}")), false),
             format!("Bank {number}"),
         ));
     }
@@ -141,6 +152,7 @@ fn connect_first_lists_the_connected_banks_and_what_a_second_sign_in_can_break()
         let line = format!("connection {connection}: {bank}\n");
         assert_eq!(list.matches(&line).count(), 1, "{line}{list}");
     }
+    assert_eq!(list.matches("\nconnection ").count(), banks.len(), "{list}");
     assert!(!list.contains("Removed Bank"), "{list}");
     assert!(!list.contains(&format!("connection {removed}:")), "{list}");
     assert!(list.contains("can break"), "{list}");

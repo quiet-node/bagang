@@ -159,19 +159,14 @@ async fn a_finished_connect_session_gives_its_public_token_and_its_institution()
         ("link_token_get_legacy.json", "public-token-placeholder-2"),
     ] {
         let result = result_of(name).await;
-        assert!(!format!("{result:?}").contains("placeholder"), "{name}");
+        let printed = format!("{result:?}");
+        assert!(!printed.contains("public-token"), "{name}");
+        assert!(printed.contains("\"institution-placeholder-1\""), "{name}");
         match result {
             SessionResult::Finished {
                 public_token: Some(public_token),
-                institution_id,
-            } => {
-                assert_eq!(public_token.expose(), token, "{name}");
-                assert_eq!(
-                    institution_id.as_deref(),
-                    Some("institution-placeholder-1"),
-                    "{name}"
-                );
-            }
+                ..
+            } => assert_eq!(public_token.expose(), token, "{name}"),
             other => panic!("{name}: {other:?}"),
         }
     }
@@ -183,7 +178,7 @@ async fn a_finished_repair_session_has_no_public_token() {
         result_of("link_token_get_repaired.json").await,
         SessionResult::Finished {
             public_token: None,
-            institution_id: None
+            ..
         }
     ));
 }

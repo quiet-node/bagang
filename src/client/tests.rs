@@ -844,35 +844,3 @@ fn a_csv_import_that_leaves_out_part_of_the_layout_is_a_usage_error() {
     two_digit_year.extend(["--date-format", "MM/DD/YY"]);
     usage_error(&two_digit_year);
 }
-
-#[test]
-fn the_connected_notice_names_each_live_connection_once_and_leaves_out_the_others() {
-    let accounts: Vec<super::SuppliedAccount> = serde_json::from_value(serde_json::json!([
-        {"institution": "First Platypus Bank", "connection": {"id": 2, "removed_at": null}},
-        {"institution": "First Platypus Bank", "connection": {"id": 2, "removed_at": null}},
-        {"institution": "Tartan\u{1b}[2J Bank", "connection": {"id": 3, "removed_at": null}},
-        {"institution": null, "connection": {"id": 4, "removed_at": null}},
-        {"institution": "Gone Bank", "connection": {"id": 1, "removed_at": "2026-12-01T00:00:00Z"}},
-        {"institution": "Cash", "connection": null},
-    ]))
-    .unwrap();
-    let notice = super::connected_notice(&accounts).unwrap();
-    assert!(
-        notice.starts_with(
-            "These banks are already connected:\nconnection 2: First Platypus Bank\nconnection 3: Tartan[2J Bank\nconnection 4: a bank with no name\n"
-        ),
-        "{notice}"
-    );
-    assert!(!notice.contains("Gone Bank"), "{notice}");
-    assert!(!notice.contains("Cash"), "{notice}");
-}
-
-#[test]
-fn no_live_connection_means_no_connected_notice() {
-    let accounts: Vec<super::SuppliedAccount> = serde_json::from_value(serde_json::json!([
-        {"institution": "Gone Bank", "connection": {"id": 1, "removed_at": "2026-12-01T00:00:00Z"}},
-        {"institution": null, "connection": null},
-    ]))
-    .unwrap();
-    assert_eq!(super::connected_notice(&accounts), None);
-}
