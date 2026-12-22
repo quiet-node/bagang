@@ -10,8 +10,8 @@ use crate::storage::testing::{
     connection, entries, links, repair_times, transactions,
 };
 use crate::storage::{
-    AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, Opened, PolledConnection,
-    open,
+    AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
+    PolledConnection, RepairEnd, SignInKind, open,
 };
 use jiff::Timestamp;
 use std::io::Write;
@@ -467,6 +467,60 @@ fn a_connection_is_due_by_its_own_state() {
         !due(&waiting, at(period * 10)),
         "it waits for the owner's repair"
     );
+}
+
+#[test]
+fn a_repair_time_in_the_future_does_not_make_a_healthy_connection_due() {
+    let repaired = PolledConnection {
+        repaired_at: Some(at(10_000).as_millisecond()),
+        ..polled()
+    };
+    assert!(!due(&repaired, at(1)), "the clock was set back");
+    assert!(due(&repaired, at(4 * 60)), "4 hours after its last success");
+}
+
+#[tokio::test]
+async fn a_failure_of_a_sync_that_began_before_a_repair_does_not_undo_the_repair() {
+    for failure in [
+        Reply::status(400, fixture("error_item_login_required.json")),
+        Reply::status(500, "{}"),
+    ] {
+        let setup = setup();
+        let read = setup
+            .database
+            .read(|reader| reader.connections_to_poll())
+            .await
+            .unwrap()
+            .unwrap()
+            .remove(0);
+        // The owner finishes a repair while the sync waits for the bank.
+        let (session, _) = setup
+            .database
+            .start_sign_in(NewSignIn {
+                kind: SignInKind::Repair(setup.connection),
+                link_token: Secret::new("sentinel-link-token".to_owned()),
+                url: Secret::new("https://example.com/link".to_owned()),
+                expires_at: at(30),
+                now: at(0),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let end = setup.database.finish_repair(session.id, at(1)).await;
+        assert_eq!(end.unwrap().unwrap(), RepairEnd::Finished);
+        let fake = serve(vec![failure]).await;
+        let report = sync(&setup.database, &fake.client(), read, at(0)).await;
+        assert!(report.failed());
+        assert_eq!(
+            repair_times(setup.path(), setup.connection),
+            (None, Some(at(1).as_millisecond()))
+        );
+        assert_eq!(connection(setup.path(), setup.connection).last_error, None);
+        let fake = serve(vec![page("first_loading.json")]).await;
+        let reports = poll(&setup.database, &fake.client(), at(2)).await.unwrap();
+        assert_eq!(reports.len(), 1, "the repaired connection is due at once");
+        assert!(!reports[0].failed());
+    }
 }
 
 /// A log writer that keeps every line in memory.
