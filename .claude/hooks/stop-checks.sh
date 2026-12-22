@@ -81,11 +81,12 @@ if command -v flock >/dev/null 2>&1; then
   case $lock in
     '') problem="neither XDG_CACHE_HOME nor HOME is set" ;;
     /*)
-      # The folder is made private, so no other account can reach the lock file in it.
+      # The folder of the lock is private to the user, so no other account can reach the lock file in it, also when an earlier `mkdir` made it open. The folder named by the test knob is not the hook's to change.
+      dir=${lock%/*}
       if [ -e "$lock" ] && [ ! -f "$lock" ]; then
         problem="$lock is not a plain file"
-      elif ! mkdir -p -m 700 "${lock%/*}" 2>/dev/null || ! { exec 9>>"$lock"; } 2>/dev/null; then
-        problem="$lock could not be made or opened"
+      elif ! mkdir -p -m 700 "$dir" 2>/dev/null || { [ -z "${BAGANG_CARGO_LOCK:-}" ] && ! chmod 700 "$dir" 2>/dev/null; } || ! { exec 9>>"$lock"; } 2>/dev/null; then
+        problem="$lock could not be set up as a private lock file"
       fi
       ;;
     *) problem="$lock is not an absolute path" ;;

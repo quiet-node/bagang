@@ -573,45 +573,70 @@ if command -v flock >/dev/null 2>&1; then
     err="stderr was: $err"
     check "$1" 0 stderr "stderr was"
   }
+  # mode_of <path>: the mode string of ls, such as drwx------, the same on Linux and macOS.
+  mode_of() { ls -ld "$1" | cut -c1-10; }
+  # n counts the test runs of the cargo stand-in so far.
+  n=2
   rm -rf "$work/home"
   mkdir -p "$work/home"
   bump
+  n=$((n + 1))
   run_with HOME="$work/home" XDG_CACHE_HOME=
   [ -f "$work/home/.cache/bagang/cargo.lock" ] && code=0 || code=1
   out=
   err="no lock file at \$HOME/.cache/bagang/cargo.lock"
   check "no XDG_CACHE_HOME: the lock is \$HOME/.cache/bagang/cargo.lock, made with its folder" 0 stderr "lock file"
-  expect_runs "no XDG_CACHE_HOME: the checks run" test 3
+  expect_runs "no XDG_CACHE_HOME: the checks run" test $n
   bump
+  n=$((n + 1))
   run_with HOME="$work/home" XDG_CACHE_HOME="$work/xdg"
   [ -f "$work/xdg/bagang/cargo.lock" ] && code=0 || code=1
   out=
   err="no lock file at \$XDG_CACHE_HOME/bagang/cargo.lock"
   check "XDG_CACHE_HOME set: the lock is \$XDG_CACHE_HOME/bagang/cargo.lock" 0 stderr "lock file"
-  [ "$(stat -c %a "$work/xdg/bagang")" = 700 ] && code=0 || code=1
+  [ "$(mode_of "$work/xdg/bagang")" = drwx------ ] && code=0 || code=1
   out=
-  err="mode of the lock's folder is $(stat -c %a "$work/xdg/bagang")"
+  err="mode of the lock's folder is $(mode_of "$work/xdg/bagang")"
   check "a lock folder the hook makes is private to the user" 0 stderr "mode"
+  # A folder that an earlier mkdir made open is made private too.
+  mkdir -p "$work/open/bagang"
+  chmod 755 "$work/open/bagang"
   bump
+  n=$((n + 1))
+  run_with HOME="$work/home" XDG_CACHE_HOME="$work/open"
+  [ "$(mode_of "$work/open/bagang")" = drwx------ ] && code=0 || code=1
+  out=
+  err="mode of the lock's folder is $(mode_of "$work/open/bagang")"
+  check "a lock folder that is open to others is made private to the user" 0 stderr "mode"
+  expect_runs "a lock folder that is open to others: the checks run" test $n
+  bump
+  n=$((n + 1))
   run_with -u HOME -u XDG_CACHE_HOME
   check "no HOME: the stop is allowed" 0 stdout ""
   expect_line "no HOME: one line says why the lock was not taken" "Stop checks run without the build lock: neither XDG_CACHE_HOME nor HOME is set."
-  expect_runs "no HOME: the checks run" test 5
+  expect_runs "no HOME: the checks run" test $n
   : >"$work/not-a-folder"
   bump
+  n=$((n + 1))
   run_with BAGANG_CARGO_LOCK="$work/not-a-folder/bagang/cargo.lock"
   check "the lock's folder cannot be made: the stop is allowed" 0 stdout ""
-  expect_line "the lock's folder cannot be made: one line says so" "Stop checks run without the build lock: $work/not-a-folder/bagang/cargo.lock could not be made or opened."
-  expect_runs "the lock's folder cannot be made: the checks run" test 6
-  # Mode 000 stops every user but root, so this case needs a user that is not root.
-  : >"$work/closed.lock"
-  chmod 000 "$work/closed.lock"
+  expect_line "the lock's folder cannot be made: one line says so" "Stop checks run without the build lock: $work/not-a-folder/bagang/cargo.lock could not be set up as a private lock file."
+  expect_runs "the lock's folder cannot be made: the checks run" test $n
+  # Mode 000 stops every user but root, so root skips this case.
+  if [ "$(id -u)" -ne 0 ]; then
+    : >"$work/closed.lock"
+    chmod 000 "$work/closed.lock"
+    bump
+    n=$((n + 1))
+    run_with BAGANG_CARGO_LOCK="$work/closed.lock"
+    check "a lock file that cannot be opened: the stop is allowed" 0 stdout ""
+    expect_line "a lock file that cannot be opened: one line says so" "Stop checks run without the build lock: $work/closed.lock could not be set up as a private lock file."
+    expect_runs "a lock file that cannot be opened: the checks run" test $n
+  else
+    echo "skip  a lock file that cannot be opened: root opens any file"
+  fi
   bump
-  run_with BAGANG_CARGO_LOCK="$work/closed.lock"
-  check "a lock file that cannot be opened: the stop is allowed" 0 stdout ""
-  expect_line "a lock file that cannot be opened: one line says so" "Stop checks run without the build lock: $work/closed.lock could not be made or opened."
-  expect_runs "a lock file that cannot be opened: the checks run" test 7
-  bump
+  n=$((n + 1))
   run_with XDG_CACHE_HOME=relative-cache
   check "a relative XDG_CACHE_HOME: the stop is allowed" 0 stdout ""
   expect_line "a relative XDG_CACHE_HOME: one line says the path is not absolute" "Stop checks run without the build lock: relative-cache/bagang/cargo.lock is not an absolute path."
@@ -619,17 +644,25 @@ if command -v flock >/dev/null 2>&1; then
   out=
   err="a folder relative-cache was made"
   check "a relative XDG_CACHE_HOME: no folder is made" 0 stderr "folder"
-  expect_runs "a relative XDG_CACHE_HOME: the checks run" test 8
+  expect_runs "a relative XDG_CACHE_HOME: the checks run" test $n
 
   # A named pipe at the lock path would block the open for good.
   bump
+  n=$((n + 1))
   mkfifo "$work/fifo.lock"
   printf '%s' "$(stop false)" | env BAGANG_CARGO_LOCK="$work/fifo.lock" timeout 20 bash "$here/stop-checks.sh" >"$work/out" 2>"$work/err"
   code=$?
   out=$(cat "$work/out")
   err=$(cat "$work/err")
   check "the lock path is a named pipe: the stop does not hang and is allowed" 0 stdout ""
-  expect_runs "the lock path is a named pipe: the checks run" test 9
+  expect_line "the lock path is a named pipe: one line says it is not a plain file" "Stop checks run without the build lock: $work/fifo.lock is not a plain file."
+  expect_runs "the lock path is a named pipe: the checks run" test $n
+  bump
+  n=$((n + 1))
+  mkdir "$work/dir.lock"
+  run_with BAGANG_CARGO_LOCK="$work/dir.lock"
+  expect_line "the lock path is a folder: one line says it is not a plain file" "Stop checks run without the build lock: $work/dir.lock is not a plain file."
+  expect_runs "the lock path is a folder: the checks run" test $n
 
   # The same directories, with a copy of the one that holds flock that has no flock in it.
   nolock_path=
