@@ -533,8 +533,10 @@ impl Journal<'_> {
             if !another {
                 self.name_feed(&held, feed)?;
             }
+            // A pending transaction takes no part in matching, so one that posts is matched for the first time.
             let rematch = held.facts.amount != reported.amount
-                || held.facts.posted_date != reported.posted_date;
+                || held.facts.posted_date != reported.posted_date
+                || held.facts.state != reported.state;
             let refresh = if another || self.corrects_shared(feed, &held, &reported)? {
                 Refresh::Shared(held.transaction, self.category_of(held.transaction)?)
             } else {
@@ -912,7 +914,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// The transaction `feed` reports under `identifier`, whose facts this update applied before its removals. When `rematch`, because the update changed its amount or posted date, it is matched again as a newly reported one would be (ADR-0006 decision 6): when another transaction of the new facts, which the feed does not report, has more live sources than the held one has besides this feed, the feed's link moves to it, unless the held one is counted and, with the link left on it, no purchase of the new facts is counted more often than the live source that reports the most of its copies, as [`Journal::counted_beyond_reported`] counts them, a source's rows marked as a duplicate of a copy included: then the move would count one of the purchases a source reports no more. The move is added to `moved` as (copy, transaction kept) for its category to carry.
+    /// The transaction `feed` reports under `identifier`, whose facts this update applied before its removals. When `rematch`, because the update changed its amount or posted date or posted a pending one (decision 10), it is matched again as a newly reported one would be (ADR-0006 decision 6): when another transaction of the new facts, which the feed does not report, has more live sources than the held one has besides this feed, the feed's link moves to it, unless the held one is counted and, with the link left on it, no purchase of the new facts is counted more often than the live source that reports the most of its copies, as [`Journal::counted_beyond_reported`] counts them, a source's rows marked as a duplicate of a copy included: then the move would count one of the purchases a source reports no more. The move is added to `moved` as (copy, transaction kept) for its category to carry.
     fn match_again(
         &mut self,
         feed: Feed<'_>,
