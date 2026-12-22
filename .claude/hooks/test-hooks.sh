@@ -58,8 +58,9 @@ pre() {
   jq -cn --arg c "$1" --arg d "${2:-$crate}" '{session_id: "test", cwd: $d, permission_mode: "default", hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: {command: $c}, tool_use_id: "toolu_test"}'
 }
 
+# stop <stop_hook_active> [cwd]: the Stop input, for the crate unless another cwd is given.
 stop() {
-  jq -cn --argjson a "$1" --arg d "$crate" '{session_id: "test", cwd: $d, permission_mode: "default", hook_event_name: "Stop", stop_hook_active: $a, last_assistant_message: "done"}'
+  jq -cn --argjson a "$1" --arg d "${2:-$crate}" '{session_id: "test", cwd: $d, permission_mode: "default", hook_event_name: "Stop", stop_hook_active: $a, last_assistant_message: "done"}'
 }
 
 subagent_stop() {
@@ -397,6 +398,52 @@ check "input that is not JSON: the hook fails, so onFailure blocks" 1 stderr "pa
 
 echo
 echo "Stop hook (stop-checks.sh)"
+# The stop hook cases put stand-ins for cargo and rustc first on PATH. The cargo stand-in logs each clippy and test run to $CARGO_LOG ("start", "end" and "test" lines, and a "leak" line when the lock's file descriptor 9 is open in it), takes $CARGO_SLOW seconds over a clippy run, and then runs the real cargo. The rustc stand-in adds $FAKE_TOOLCHAIN to the output of `rustc -vV`, which stands for a change of toolchain. The hook takes its own lock file and a short wait, so these cases never touch the lock that the builders use.
+export REAL_CARGO REAL_RUSTC CARGO_LOG FAKE_TOOLCHAIN CARGO_SLOW BAGANG_CARGO_LOCK BAGANG_CARGO_LOCK_WAIT
+REAL_CARGO=$(command -v cargo)
+REAL_RUSTC=$(command -v rustc)
+CARGO_LOG="$work/cargo.log"
+FAKE_TOOLCHAIN=one
+CARGO_SLOW=
+BAGANG_CARGO_LOCK="$work/cargo.lock"
+BAGANG_CARGO_LOCK_WAIT=120
+shim="$work/shim"
+mkdir -p "$shim"
+cat >"$shim/cargo" <<'EOF'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "clippy --all-targets")
+    printf 'start %s\n' "$PWD" >>"$CARGO_LOG"
+    [ ! -e /proc/self/fd/9 ] || printf 'leak %s\n' "$PWD" >>"$CARGO_LOG"
+    [ -z "$CARGO_SLOW" ] || sleep "$CARGO_SLOW"
+    "$REAL_CARGO" "$@"
+    rc=$?
+    printf 'end %s\n' "$PWD" >>"$CARGO_LOG"
+    exit $rc
+    ;;
+  "test --locked") printf 'test %s\n' "$PWD" >>"$CARGO_LOG" ;;
+esac
+exec "$REAL_CARGO" "$@"
+EOF
+cat >"$shim/rustc" <<'EOF'
+#!/usr/bin/env bash
+"$REAL_RUSTC" "$@"
+rc=$?
+[ "$*" != "-vV" ] || printf 'fake-toolchain: %s\n' "$FAKE_TOOLCHAIN"
+exit $rc
+EOF
+chmod +x "$shim/cargo" "$shim/rustc"
+PATH="$shim:$PATH"
+
+# expect_runs <name> <word> <n>: the cargo log holds n lines that start with the word.
+expect_runs() {
+  seen=$(grep -c "^$2 " "$CARGO_LOG")
+  [ "$seen" = "$3" ] && code=0 || code=1
+  out=
+  err="seen $seen $2 lines, expected $3"
+  check "$1" 0 stderr "seen"
+}
+
 make_crate b-fails
 run stop-checks.sh "$(stop false)"
 check "no change against origin/main: nothing runs" 0 stdout ""
@@ -442,6 +489,195 @@ make_crate b-passes
 printf 'pub fn two() -> u8 {\n    let unused = 3;\n    2\n}\n' >>src/a.rs
 run stop-checks.sh "$(stop false)"
 check "clippy warning in module a: the stop is blocked" 0 stdout "cargo clippy --all-targets --locked -- -D warnings"
+
+echo "-- a check that passed is not repeated"
+# bump: a change to module a that was not made before.
+changes=0
+bump() {
+  changes=$((changes + 1))
+  printf '// change %s\n' "$changes" >>src/a.rs
+}
+make_crate b-passes
+bump
+: >"$CARGO_LOG"
+run stop-checks.sh "$(stop false)"
+check "passing change: the stop is allowed" 0 stdout ""
+expect_runs "passing change: clippy runs" start 1
+expect_runs "passing change: the tests run" test 1
+run stop-checks.sh "$(stop false)"
+check "same files, same scope: the stop is allowed" 0 stdout ""
+expect_runs "same files, same scope: clippy does not run again" start 1
+expect_runs "same files, same scope: the tests do not run again" test 1
+run stop-checks.sh "$(subagent_stop)"
+check "same files, same scope on SubagentStop: the stop is allowed" 0 stdout ""
+expect_runs "same files, same scope on SubagentStop: the tests do not run again" test 1
+bump
+run stop-checks.sh "$(stop false)"
+expect_runs "a tracked file changed: the checks run again" test 2
+run stop-checks.sh "$(stop false)"
+expect_runs "no change after that: the checks do not run again" test 2
+printf 'x\n' >extra.txt
+run stop-checks.sh "$(stop false)"
+expect_runs "a new file: the checks run again" test 3
+printf 'y\n' >extra.txt
+run stop-checks.sh "$(stop false)"
+expect_runs "a new file with other content: the checks run again" test 4
+printf '# a\n' >>Cargo.lock
+run stop-checks.sh "$(stop false)"
+expect_runs "the lock file changed: every test runs" test 5
+run stop-checks.sh "$(stop false)"
+expect_runs "the lock file is the same: the checks do not run again" test 5
+printf '# b\n' >>Cargo.lock
+run stop-checks.sh "$(stop false)"
+expect_runs "the lock file changed again, same scope: the checks run again" test 6
+FAKE_TOOLCHAIN=two
+run stop-checks.sh "$(stop false)"
+expect_runs "the toolchain changed, same files: the checks run again" test 7
+run stop-checks.sh "$(stop false)"
+expect_runs "the toolchain is the same: the checks do not run again" test 7
+RUSTFLAGS="-C debuginfo=0"
+export RUSTFLAGS
+run stop-checks.sh "$(stop false)"
+expect_runs "the compiler flags changed, same files: the checks run again" test 8
+unset RUSTFLAGS
+FAKE_TOOLCHAIN=one
+
+make_crate b-fails
+bump
+printf '// changed\n' >>src/b.rs
+: >"$CARGO_LOG"
+run stop-checks.sh "$(stop false)"
+check "failing test: the stop is blocked" 0 stdout '"decision": "block"'
+run stop-checks.sh "$(stop false)"
+check "same files, the test still fails: the stop is blocked again" 0 stdout '"decision": "block"'
+expect_runs "a failed check is not remembered as passed: the tests ran both times" test 2
+
+# A file that changes while the checks run leaves the passed state unrecorded.
+make_crate b-passes
+bump
+: >"$CARGO_LOG"
+stop false | CARGO_SLOW=3 bash "$here/stop-checks.sh" >/dev/null 2>&1 &
+hook=$!
+for _ in $(seq 300); do grep -q '^start ' "$CARGO_LOG" && break; sleep 0.1; done
+bump
+wait "$hook"
+run stop-checks.sh "$(stop false)"
+expect_runs "a file changed while the checks ran: the next stop runs them again" test 2
+
+if grep -q '/tmp/bagang-cargo.lock' "$here/stop-checks.sh"; then code=0; else code=1; fi
+out=
+err="lock named"
+check "the default lock is the file the builders use by hand" 0 stderr "named"
+
+if command -v flock >/dev/null 2>&1; then
+  echo "-- one build at a time"
+  make_crate b-passes
+  bump
+  crate2="$work/crate2"
+  rm -rf "$crate2"
+  cp -R "$crate" "$crate2"
+  : >"$CARGO_LOG"
+  for d in "$crate" "$crate2"; do
+    stop false "$d" | CARGO_SLOW=1 bash "$here/stop-checks.sh" >/dev/null 2>&1 &
+  done
+  wait
+  order=$(awk '{ printf "%s ", $1 }' "$CARGO_LOG")
+  [ "$order" = "start end test start end test " ] && code=0 || code=1
+  out=
+  err="order: $order"
+  check "two stops at once: the second build starts after the first ended" 0 stderr "order"
+  expect_runs "two stops at once: cargo does not inherit the lock's file descriptor" leak 0
+
+  # hold <seconds>: another process takes the lock for that long, in the background as $holder.
+  hold() {
+    flock -o "$BAGANG_CARGO_LOCK" sleep "$1" &
+    holder=$!
+    for _ in $(seq 300); do flock -n "$BAGANG_CARGO_LOCK" true || break; sleep 0.1; done
+  }
+  echo "-- the wait for the lock"
+  make_crate b-passes
+  bump
+  : >"$CARGO_LOG"
+  BAGANG_CARGO_LOCK_WAIT=1
+  hold 6
+  SECONDS=0
+  run stop-checks.sh "$(stop false)"
+  secs=$SECONDS
+  check "lock held past the wait: the stop is blocked" 0 stdout '"decision": "block"'
+  check "same stop: the reason says the checks did not run" 0 stdout "did not run"
+  expect_runs "same stop: clippy does not run" start 0
+  expect_runs "same stop: the tests do not run" test 0
+  [ "$secs" -le 4 ] && code=0 || code=1
+  out=
+  err="waited $secs seconds"
+  check "same stop: the wait ends after the limit, not when the lock is free" 0 stderr "waited"
+  run stop-checks.sh "$(stop true)"
+  check "same lock, stop_hook_active true: the message says the checks did not run" 0 stdout "did not run"
+  check "same lock, stop_hook_active true: the stop is allowed" 0 stdout '"systemMessage"'
+  case "$out" in *'"decision"'*) echo "FAIL  stop_hook_active true still blocks when the wait ran out" && failures=$((failures + 1)) ;; esac
+  wait "$holder"
+  BAGANG_CARGO_LOCK_WAIT=120
+  run stop-checks.sh "$(stop false)"
+  check "lock free again: the stop is allowed" 0 stdout ""
+  expect_runs "lock free again: the wait that ran out was not remembered as a pass, the tests run" test 1
+
+  bump
+  hold 3
+  SECONDS=0
+  run stop-checks.sh "$(stop false)"
+  secs=$SECONDS
+  check "lock freed within the wait: the stop is allowed" 0 stdout ""
+  expect_runs "lock freed within the wait: the checks run" test 2
+  [ "$secs" -ge 1 ] && code=0 || code=1
+  out=
+  err="waited $secs seconds"
+  check "same stop: it waited for the lock" 0 stderr "waited"
+  wait "$holder"
+
+  hold 6
+  SECONDS=0
+  run stop-checks.sh "$(stop false)"
+  secs=$SECONDS
+  check "passed state, lock held: the stop is allowed" 0 stdout ""
+  expect_runs "passed state, lock held: nothing runs" test 2
+  [ "$secs" -le 4 ] && code=0 || code=1
+  out=
+  err="waited $secs seconds"
+  check "same stop: a passed check does not wait for the lock" 0 stderr "waited"
+  wait "$holder"
+
+  # The same directories, with a copy of the one that holds flock that has no flock in it.
+  nolock_path=
+  IFS=: read -r -a path_dirs <<<"$PATH"
+  i=0
+  for d in "${path_dirs[@]}"; do
+    if [ -x "$d/flock" ]; then
+      i=$((i + 1))
+      mkdir -p "$work/noflock$i"
+      ln -s "$d"/* "$work/noflock$i/"
+      rm "$work/noflock$i/flock"
+      d="$work/noflock$i"
+    fi
+    nolock_path="$nolock_path:$d"
+  done
+  nolock_path=${nolock_path#:}
+else
+  echo "-- no flock command here: the cases for the lock are skipped"
+  nolock_path=$PATH
+fi
+
+echo "-- no flock command"
+make_crate b-fails
+bump
+printf '// changed\n' >>src/b.rs
+rm -f "$BAGANG_CARGO_LOCK"
+: >"$CARGO_LOG"
+PATH="$nolock_path" run stop-checks.sh "$(stop false)"
+check "no flock command: the checks run and the failing test blocks the stop" 0 stdout '"decision": "block"'
+[ ! -e "$BAGANG_CARGO_LOCK" ] && code=0 || code=1
+out=
+err="lock file taken"
+check "no flock command: no lock file is made" 0 stderr "taken"
 
 echo
 if [ "$failures" -eq 0 ]; then
