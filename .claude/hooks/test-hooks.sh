@@ -398,11 +398,12 @@ check "input that is not JSON: the hook fails, so onFailure blocks" 1 stderr "pa
 
 echo
 echo "Stop hook (stop-checks.sh)"
-# The stop hook cases put stand-ins for cargo and rustc first on PATH. The cargo stand-in logs each clippy and test run to $CARGO_LOG ("start", "end" and "test" lines, and a "leak" line when the lock's file descriptor 9 is open in it), takes $CARGO_SLOW seconds over a clippy run, and then runs the real cargo. The hook takes its own lock file and a short wait, so these cases never touch the lock that the builders use.
-export REAL_CARGO CARGO_LOG CARGO_SLOW BAGANG_CARGO_LOCK BAGANG_CARGO_LOCK_WAIT
+# The stop hook cases put a stand-in for cargo first on PATH. It logs each clippy and test run to $CARGO_LOG ("start", "end" and "test" lines, a "leak" line when the lock's file descriptor 9 is open in a run, and an "early" line when a clippy run starts before the file $RELEASED exists, if that variable is set), takes $CARGO_SLOW seconds over a clippy run, and then runs the real cargo. The hook takes its own lock file and a short wait, so these cases never touch the lock that the builders use.
+export REAL_CARGO CARGO_LOG CARGO_SLOW RELEASED BAGANG_CARGO_LOCK BAGANG_CARGO_LOCK_WAIT
 REAL_CARGO=$(command -v cargo)
 CARGO_LOG="$work/cargo.log"
 CARGO_SLOW=
+RELEASED=
 BAGANG_CARGO_LOCK="$work/cargo.lock"
 BAGANG_CARGO_LOCK_WAIT=120
 shim="$work/shim"
@@ -413,13 +414,17 @@ case "$1 $2" in
   "clippy --all-targets")
     printf 'start %s\n' "$PWD" >>"$CARGO_LOG"
     [ ! -e /proc/self/fd/9 ] || printf 'leak %s\n' "$PWD" >>"$CARGO_LOG"
+    [ -z "$RELEASED" ] || [ -e "$RELEASED" ] || printf 'early %s\n' "$PWD" >>"$CARGO_LOG"
     [ -z "$CARGO_SLOW" ] || sleep "$CARGO_SLOW"
     "$REAL_CARGO" "$@"
     rc=$?
     printf 'end %s\n' "$PWD" >>"$CARGO_LOG"
     exit $rc
     ;;
-  "test --locked") printf 'test %s\n' "$PWD" >>"$CARGO_LOG" ;;
+  "test --locked")
+    printf 'test %s\n' "$PWD" >>"$CARGO_LOG"
+    [ ! -e /proc/self/fd/9 ] || printf 'leak %s\n' "$PWD" >>"$CARGO_LOG"
+    ;;
 esac
 exec "$REAL_CARGO" "$@"
 EOF
@@ -512,9 +517,9 @@ if command -v flock >/dev/null 2>&1; then
   check "two stops at once: the second build starts after the first ended" 0 stderr "order"
   expect_runs "two stops at once: cargo does not inherit the lock's file descriptor" leak 0
 
-  # hold <seconds>: another process takes the lock for that long, in the background as $holder.
+  # hold <seconds>: another process takes the lock for that long, in the background as $holder. Just before it lets go it makes the file $RELEASED, if that variable is set.
   hold() {
-    flock -o "$BAGANG_CARGO_LOCK" sleep "$1" &
+    flock -o "$BAGANG_CARGO_LOCK" sh -c 'sleep "$1"; [ -z "$RELEASED" ] || : >"$RELEASED"' sh "$1" &
     holder=$!
     for _ in $(seq 300); do flock -n "$BAGANG_CARGO_LOCK" true || break; sleep 0.1; done
   }
@@ -546,17 +551,15 @@ if command -v flock >/dev/null 2>&1; then
   expect_runs "lock free again: the tests run, the wait that ran out left no pass behind" test 1
 
   bump
+  RELEASED="$work/released"
+  rm -f "$RELEASED"
   hold 3
-  SECONDS=0
   run stop-checks.sh "$(stop false)"
-  secs=$SECONDS
   check "lock freed within the wait: the stop is allowed" 0 stdout ""
   expect_runs "lock freed within the wait: the checks run" test 2
-  [ "$secs" -ge 1 ] && code=0 || code=1
-  out=
-  err="waited $secs seconds"
-  check "same stop: it waited for the lock" 0 stderr "waited"
+  expect_runs "same stop: clippy started only after the other process let go of the lock" early 0
   wait "$holder"
+  RELEASED=
 
   # A named pipe at the lock path would block the open for good.
   bump
@@ -567,6 +570,50 @@ if command -v flock >/dev/null 2>&1; then
   err=$(cat "$work/err")
   check "the lock path is a named pipe: the stop does not hang and is allowed" 0 stdout ""
   expect_runs "the lock path is a named pipe: the checks run" test 3
+
+  # The lock is taken only on a plain file this user owns. The file itself is never replaced, and its mode is made private so no other account can hold it.
+  echo "-- the lock file"
+  plain="$work/plain.lock"
+  : >"$plain"
+  chmod 644 "$plain"
+  ln "$plain" "$work/plain.ref"
+  bump
+  BAGANG_CARGO_LOCK="$plain" run stop-checks.sh "$(stop false)"
+  check "a lock file of mode 644: the stop is allowed" 0 stdout ""
+  expect_runs "a lock file of mode 644: the checks run" test 4
+  [ "$(ls -l "$plain" | cut -c1-10)" = "-rw-------" ] && code=0 || code=1
+  out=
+  err="mode $(ls -l "$plain" | cut -c1-10)"
+  check "a lock file of mode 644: it is made private" 0 stderr "mode"
+  [ "$plain" -ef "$work/plain.ref" ] && code=0 || code=1
+  err="the lock file was replaced"
+  check "a lock file of mode 644: it is the same file after the stop" 0 stderr "replaced"
+  rm -f "$work/fresh.lock"
+  bump
+  BAGANG_CARGO_LOCK="$work/fresh.lock" run stop-checks.sh "$(stop false)"
+  [ "$(ls -l "$work/fresh.lock" | cut -c1-10)" = "-rw-------" ] && code=0 || code=1
+  out=
+  err="mode $(ls -l "$work/fresh.lock" | cut -c1-10)"
+  check "no lock file yet: the one the hook makes is private" 0 stderr "mode"
+
+  # A link at the lock path, or a path that cannot be opened: no lock, the checks still run, one line says so.
+  printf 'keep\n' >"$work/target.txt"
+  chmod 644 "$work/target.txt"
+  ln -sf "$work/target.txt" "$work/link.lock"
+  bump
+  BAGANG_CARGO_LOCK="$work/link.lock" run stop-checks.sh "$(stop false)"
+  check "the lock path is a link: the stop is allowed" 0 stdout ""
+  check "the lock path is a link: one line says the lock was not taken" 0 stderr "without the build lock"
+  expect_runs "the lock path is a link: the checks run" test 6
+  [ "$(ls -l "$work/target.txt" | cut -c1-10)" = "-rw-r--r--" ] && [ "$(cat "$work/target.txt")" = keep ] && code=0 || code=1
+  out=
+  err="the file behind the link changed"
+  check "the lock path is a link: the file behind it is left alone" 0 stderr "changed"
+  bump
+  BAGANG_CARGO_LOCK="/proc/version" run stop-checks.sh "$(stop false)"
+  check "the lock path cannot be opened: the stop is allowed" 0 stdout ""
+  check "the lock path cannot be opened: one line says the lock was not taken" 0 stderr "without the build lock"
+  expect_runs "the lock path cannot be opened: the checks run" test 7
 
   # The same directories, with a copy of the one that holds flock that has no flock in it.
   nolock_path=

@@ -74,11 +74,31 @@ not_run() {
   exit 0
 }
 
-# Without `flock` (macOS), or when the lock path is not a regular file or cannot be opened, the checks run as they always did. The cargo commands close the lock's file descriptor, so a process they leave behind never keeps the lock.
-if command -v flock >/dev/null 2>&1 && { [ ! -e "$lock" ] || [ -f "$lock" ]; } && { exec 9>>"$lock"; } 2>/dev/null; then
-  # Exit status 200 is the wait that ran out. Any other failure of `flock` leaves the checks to run as they always did.
-  flock -w "$wait_seconds" -E 200 9
-  [ "$?" -ne 200 ] || not_run
+# take_lock: open the lock file on descriptor 9, then check the file that was opened, not the path: it must be a plain file this user owns, and its mode is made private so no other account can hold the lock and stall the checks. The file is never deleted or replaced, so every build waits on the same one. A new file is made private from the start.
+take_lock() {
+  [ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || return 1
+  local old
+  old=$(umask)
+  umask 077
+  if { exec 9>>"$lock"; } 2>/dev/null; then
+    umask "$old"
+  else
+    umask "$old"
+    return 1
+  fi
+  [ -f /dev/fd/9 ] && [ -O /dev/fd/9 ] && chmod 600 /dev/fd/9
+}
+
+# Without `flock` (macOS) the checks run as they always did. So they do when the lock cannot be taken (a link, a file of another account, a path that is not a plain file or cannot be opened); one line says so. The cargo commands close the lock's file descriptor, so a process they leave behind never keeps the lock.
+if command -v flock >/dev/null 2>&1; then
+  if take_lock; then
+    # Exit status 200 is the wait that ran out. Any other failure of `flock` leaves the checks to run as they always did.
+    flock -w "$wait_seconds" -E 200 9
+    [ "$?" -ne 200 ] || not_run
+  else
+    exec 9>&-
+    echo "Stop checks run without the build lock: $lock is not a plain file this user owns." >&2
+  fi
 fi
 
 if ! out=$(cargo clippy --all-targets --locked -- -D warnings 2>&1 9>&-); then
