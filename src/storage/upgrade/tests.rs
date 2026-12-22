@@ -1048,17 +1048,17 @@ fn link_feeds(conn: &Connection) -> Vec<Option<String>> {
         .unwrap()
 }
 
-/// Reopens account 1 onto connection `to` as `account`, with the journal entries a sign-in writes in `batch`.
-fn reopen(conn: &Connection, batch: i64, to: i64, account: &str) {
+/// Reopens the account `row` onto connection `to` as `account`, with the journal entries a sign-in writes in `batch`.
+fn reopen(conn: &Connection, batch: i64, row: i64, to: i64, account: &str) {
     for sql in [
-        "INSERT INTO batches (id, created_at, actor, operation) VALUES (?1, 2, 'owner', 'connect_bank') RETURNING ?2, ?3",
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (?1, 2, 'owner', 'connect_bank') RETURNING ?2, ?3, ?4",
         "INSERT INTO journal_entries (batch_id, account_id, field, old_value, new_value)
-         SELECT ?1, 1, 'provider_connection', json_quote(provider_connection_id), json_quote(?2) FROM accounts WHERE id = 1 RETURNING ?3",
+         SELECT ?1, id, 'provider_connection', json_quote(provider_connection_id), json_quote(?2) FROM accounts WHERE id = ?4 RETURNING ?3",
         "INSERT INTO journal_entries (batch_id, account_id, field, old_value, new_value)
-         SELECT ?1, 1, 'provider_account', json_quote(provider_account), json_quote(?3) FROM accounts WHERE id = 1 RETURNING ?2",
-        "UPDATE accounts SET provider_connection_id = ?2, provider_account = ?3 WHERE id = 1 RETURNING ?1",
+         SELECT ?1, id, 'provider_account', json_quote(provider_account), json_quote(?3) FROM accounts WHERE id = ?4 RETURNING ?2",
+        "UPDATE accounts SET provider_connection_id = ?2, provider_account = ?3 WHERE id = ?4 RETURNING ?1",
     ] {
-        conn.query_row(sql, rusqlite::params![batch, to, account], |_| Ok(()))
+        conn.query_row(sql, rusqlite::params![batch, to, account, row], |_| Ok(()))
             .unwrap();
     }
 }
@@ -1076,12 +1076,12 @@ fn the_feed_step_fills_each_provider_link_from_its_account_row() {
 #[test]
 fn the_feed_step_fills_a_link_of_a_reopened_row_from_the_journal() {
     let (_dir, mut conn) = before_feed_step();
-    reopen(&conn, 2, 2, "acc-2");
+    reopen(&conn, 2, 1, 2, "acc-2");
     conn.execute_batch(
         "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 2, 'u-1');",
     )
     .unwrap();
-    reopen(&conn, 3, 3, "acc-3");
+    reopen(&conn, 3, 1, 3, "acc-3");
     run(&mut conn, STEPS).unwrap();
     assert_eq!(
         link_feeds(&conn),
@@ -1089,6 +1089,55 @@ fn the_feed_step_fills_a_link_of_a_reopened_row_from_the_journal() {
             Some("acc-1".to_owned()),
             Some("acc-1".to_owned()),
             None,
+            Some("acc-2".to_owned())
+        ]
+    );
+}
+
+/// A bank can move a purchase to another account of the connection. A link names the feed of the account its transaction belonged to while the link's connection reported it, whatever account a later connection moved it to.
+#[test]
+fn the_feed_step_fills_a_link_of_a_purchase_that_moved_to_another_account() {
+    let (_dir, mut conn) = before_feed_step();
+    let moved = |batch: i64, transaction: i64, from: i64, to: i64| {
+        conn.execute(
+            "INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value)
+             VALUES (?1, ?2, 'account', json_quote(?3), json_quote(?4))",
+            [batch, transaction, from, to],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE transactions SET account_id = ?2 WHERE id = ?1",
+            [transaction, to],
+        )
+        .unwrap();
+    };
+    conn.execute_batch(
+        "INSERT INTO accounts (id, name, provider_connection_id, provider_account) VALUES (2, 'Savings', 1, 'savings-1');",
+    )
+    .unwrap();
+    moved(1, 2, 1, 2);
+    conn.execute_batch(
+        "UPDATE provider_connections SET removed_at = 6 WHERE id = 1;
+         INSERT INTO journal_entries (batch_id, provider_connection_id, field, new_value) VALUES (1, 1, 'removed_at', '6');",
+    )
+    .unwrap();
+    reopen(&conn, 2, 1, 2, "acc-2");
+    reopen(&conn, 3, 2, 2, "savings-2");
+    conn.execute_batch(
+        "INSERT INTO accounts (id, name, provider_connection_id, provider_account) VALUES (3, 'Travel', 2, 'travel-2');
+         INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 2, 'u-1'), (2, 2, 'u-2');",
+    )
+    .unwrap();
+    moved(3, 1, 1, 3);
+    moved(3, 2, 2, 1);
+    run(&mut conn, STEPS).unwrap();
+    assert_eq!(
+        link_feeds(&conn),
+        [
+            Some("acc-1".to_owned()),
+            Some("savings-1".to_owned()),
+            None,
+            Some("travel-2".to_owned()),
             Some("acc-2".to_owned())
         ]
     );
@@ -1124,7 +1173,7 @@ fn feed_step_cost(size: i64) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     let (_dir, mut conn) = before_feed_step();
-    reopen(&conn, 2, 2, "acc-2");
+    reopen(&conn, 2, 1, 2, "acc-2");
     conn.execute(
         "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier, removed_at)
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
