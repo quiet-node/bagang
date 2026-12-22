@@ -176,7 +176,7 @@ It first backs up the current database, and keeps the last 3 of these safety cop
 
 ## Production: your first real bank
 
-Do this only after the Sandbox steps above work for you, and only once the warning in [Status](#status) is lifted. It is lifted when the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)) have passed the owner's trial against a real bank. These steps were checked on 2026-12-21 against [Plaid's Quickstart](https://plaid.com/docs/quickstart/), [billing page](https://plaid.com/docs/account/billing/) and [OAuth page](https://plaid.com/docs/link/oauth/); Plaid changes its pages, so read them again if a step does not match what you see.
+Do this only after the Sandbox steps above work for you, and only once the warning in [Status](#status) is lifted. It is lifted when both are done: the test of bank sync against Plaid's live Sandbox is finished, and the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)) has passed the owner's trial against a real bank. These steps were checked on 2026-12-21 against [Plaid's Quickstart](https://plaid.com/docs/quickstart/), [billing page](https://plaid.com/docs/account/billing/) and [OAuth page](https://plaid.com/docs/link/oauth/); Plaid changes its pages, so read them again if a step does not match what you see.
 
 **Know this first:**
 
