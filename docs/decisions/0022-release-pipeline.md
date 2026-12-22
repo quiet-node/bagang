@@ -10,6 +10,7 @@
 - **Amended:** 2026-12-08, the owner replaces the Homebrew tap with an install script in this repository, and the Linux programs need glibc 2.34 or later (decisions 1, 6, 7, and 13, Consequences, open items) (#11)
 - **Amended:** 2026-12-08, the install on a real Mac recorded: macOS shows no warning (Results, open items) (#11)
 - **Amended:** 2026-12-21, a release is refused while an issue with the label `money-loss` is open; ticket #214 builds the check (decision 14)
+- **Amended:** 2026-12-22, the release workflow checks for an open `money-loss` issue before it builds (decision 14) (#214)
 
 ## Context
 
@@ -46,7 +47,7 @@ The following was checked on 2026-12-08, for the install script.
 11. **Every action in every workflow is pinned to a full commit hash,** and each workflow asks for the least permission it needs.
 12. **The Linux programs are built on the oldest Ubuntu runner that GitHub still lists,** so that they link against an older C library and run on more systems. On 2026-12-08 that is Ubuntu 22.04: `ubuntu-22.04` builds `x86_64-unknown-linux-gnu`, and `ubuntu-22.04-arm` builds `aarch64-unknown-linux-gnu`. Each target is built natively on a runner of its own architecture, so the built-in SQLite needs no cross toolchain; `aarch64-apple-darwin` is built on `macos-latest`. The Linux programs need glibc 2.34 or later (Results). The agent that leads the work accepts that floor on 2026-12-08, with no musl target: Debian 11 is past its support, and Ubuntu 22.04 and later meet it. The install test on a clean Linux system ([#74](https://github.com/quiet-node/bagang/issues/74)) checks it, and a system there that the floor shuts out reopens the choice.
 13. **The install command downloads the script and runs it:** `curl -fsSL https://raw.githubusercontent.com/quiet-node/bagang/main/install.sh | sh`. Once the domain of [#26](https://github.com/quiet-node/bagang/issues/26) exists it becomes `curl -fsSL https://bagang.dev/install.sh | sh`. The README and the tickets write these forms only.
-14. **A release is refused while an issue with the label `money-loss` is open.** The label marks a ticket for a purchase that is counted wrong, or money that is lost or doubled, so a release never ships with a known money bug. The release workflow is to check this before it builds anything, and to fail naming each such issue. This decision is made but not yet built: ticket #214 builds the check, and until it does, the release workflow does not refuse a release for this reason.
+14. **A release is refused while an issue with the label `money-loss` is open.** The label marks a ticket for a purchase that is counted wrong, or money that is lost or doubled, so a release never ships with a known money bug. The release workflow checks this before it builds anything: the job `money-loss` in `.github/workflows/release.yml` runs `.github/scripts/money_loss.py open`, which fails and names each such issue, and every build job needs that job ([ADR-0026](0026-test-strategy-and-engineering-standards.md) decision 29, ticket #214).
 
 ## Alternatives considered
 
