@@ -14,6 +14,7 @@
 - **Amended:** 2026-12-08, by the owner's decision in chat to switch to milestone trials: only the pull request that closes a milestone ticket waits for the owner's trial ([ADR-0021](0021-gates-and-harness-build-order.md) decision 12), in the Context, decision 25 items 2, 5, and 6, decision 26, and the Consequences
 - **Amended:** 2026-12-21, a skipped money check cites an open `money-loss` ticket, and no release while one is open (decision 29, ticket #214)
 - **Amended:** 2026-12-21, decision 30: a new storage operation that reads or writes a variable number of rows gets a scaling test (ticket #219)
+- **Amended:** 2026-12-22, by the owner's decision in chat on 2026-12-22 to shorten the wait for macOS runners: the required check runs on Linux only for a pull request that changes no product code, and the advisory scaling tests run on macOS on the default branch only (decisions 22, 25 item 4, and 30, and the Consequences)
 
 ## Context
 
@@ -59,7 +60,7 @@ The tests that these decisions require are listed in `.github/required-tests.txt
 
 ### CI machines
 
-22. **The required check runs on Linux and on macOS.** macOS runs the full-flush path that Linux does not have ([ADR-0011](0011-database-access.md)).
+22. **The required check runs on Linux and on macOS.** macOS runs the full-flush path that Linux does not have ([ADR-0011](0011-database-access.md)). A pull request that changes no product code runs it on Linux only; [ADR-0021](0021-gates-and-harness-build-order.md) decision 7 lists the paths that count as no product code. Every push to the default branch runs it on both.
 23. **The Linux ARM build runs at release** ([ADR-0022](0022-release-pipeline.md)).
 
 ### Coverage
@@ -72,7 +73,7 @@ The tests that these decisions require are listed in `.github/required-tests.txt
     1. The implementation is complete, and the fast checks and the targeted tests for the new code pass.
     2. For a pull request that closes a milestone ticket ([ADR-0021](0021-gates-and-harness-build-order.md) decision 12), the owner has tried the change in a trial worktree at the head commit and confirmed that it works.
     3. The required tests for the areas it touches, and the coverage, are added to the same pull request.
-    4. The required check passes on Linux and macOS, or, for a pull request that changes no product code, the recorded stand-in of decision 27 exists.
+    4. The required check passes: on Linux and macOS for a pull request that changes product code, and on Linux for one that changes none (decision 22). For a pull request that changes no product code, the recorded stand-in of decision 27 also counts.
     5. The owner approves after the last push ([ADR-0021](0021-gates-and-harness-build-order.md), decisions 10 to 12). Deferred until the repository is public; until then, the merge rules of ADR-0021 decision 21 apply.
     6. A review round that ended clean is recorded on the pull request ([ADR-0027](0027-pull-request-review.md)). For product code the review runs after item 3, and also after item 2 for a pull request that closes a milestone ticket; for a pull request with no product code it runs once CI is green, or its recorded stand-in (decision 27) exists (ADR-0027 decision 13).
 26. **A test-first area is the exception.** Its tests are written before its code and are in the pull request before the review runs and, for a milestone ticket, when the owner tries the change.
@@ -90,7 +91,7 @@ The tests that these decisions require are listed in `.github/required-tests.txt
 
 ### Scaling tests
 
-30. **A new storage operation that reads or writes a variable number of rows gets a scaling test.** It runs the operation on real SQLite at N and at 10N rows, counts SQLite virtual machine steps with `Connection::progress_handler`, and asserts that the count at 10N is under 25 times the count at N (linear work grows 10 times, quadratic 100 times). It reads no clock, so it cannot flake on a shared runner. The scaling tests live in `src/storage/scaling_tests.rs`. They run in the advisory CI job `scaling` (the checks `scaling tests (advisory, ubuntu-latest)` and `scaling tests (advisory, macos-latest)`) (`cargo test -- --ignored`), outside the required check. They become part of the required check by a later harness pull request, after the step ratios stay identical across runs for 3 days and one runner image update, and a product pull request then removes their `#[ignore]`.
+30. **A new storage operation that reads or writes a variable number of rows gets a scaling test.** It runs the operation on real SQLite at N and at 10N rows, counts SQLite virtual machine steps with `Connection::progress_handler`, and asserts that the count at 10N is under 25 times the count at N (linear work grows 10 times, quadratic 100 times). It reads no clock, so it cannot flake on a shared runner. The scaling tests live in `src/storage/scaling_tests.rs`. They run in the advisory CI job `scaling` (the checks `scaling tests (advisory, ubuntu-latest)` and `scaling tests (advisory, macos-latest)`) (`cargo test -- --ignored`), outside the required check; the macOS one runs on the default branch only. They become part of the required check by a later harness pull request, after the step ratios stay identical across runs for 3 days and one runner image update, and a product pull request then removes their `#[ignore]`.
 
 ## Alternatives considered
 
@@ -106,7 +107,8 @@ The tests that these decisions require are listed in `.github/required-tests.txt
 - The upgrade test grows by one stored database with each release.
 - Recorded Plaid responses can fall behind Plaid's real answers. The Sandbox workflow is how the owner finds out.
 - A pull request can fail the required check on coverage until its tests are added. That is expected while the change is built with fast checks.
-- The required check waits for both the Linux and the macOS machine.
+- For a pull request that changes product code, the required check waits for both the Linux and the macOS machine.
+- A fault that only macOS shows in a change with no product code is found by the run on the default branch, after the merge.
 
 ## Open items
 

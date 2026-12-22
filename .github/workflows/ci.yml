@@ -51,12 +51,48 @@ jobs:
           key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: cargo clippy --all-targets --locked -- -D warnings
 
+  # A pull request that changes no product code does not run the tests on macOS (ADR-0021 decision 7). This job picks the systems the tests job runs on. Every path a pull request changes must match the list below for macOS to be left out; any other path counts as product code. The list leaves out the harness paths that change what the macOS tests build or run: `.claude/hooks/`, `.cargo/`, `rust-toolchain.toml`, and `Cargo.toml`. A push to the default branch and a run started by hand always use both systems. When this job fails or is cancelled, the tests job is skipped, and the required job fails.
+  product-code:
+    name: product code
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      test-os: ${{ steps.pick.outputs.test-os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test the product-code check
+        run: python3 .github/scripts/test_product_code.py
+      - name: Pick the systems the tests run on
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test_os='["ubuntu-latest", "macos-latest"]'
+          if [ "$EVENT" = pull_request ]; then
+            git diff --no-renames --name-only "$PR_BASE...$PR_HEAD" > "$RUNNER_TEMP/changed"
+            rc=0
+            grep -vE '^(docs/.+\.md|(README|CONTRIBUTING|SECURITY|CLAUDE)\.md|\.github/.+|\.claude/(skills/.+|settings\.json|keel\.toml)|(clippy|deny)\.toml)$' "$RUNNER_TEMP/changed" || rc=$?
+            if [ "$rc" -eq 1 ] && [ -s "$RUNNER_TEMP/changed" ]; then
+              echo "No product code changed: the tests run on Linux only."
+              test_os='["ubuntu-latest"]'
+            else
+              echo "Product code changed, in the paths above: the tests run on Linux and macOS."
+            fi
+          fi
+          echo "test-os=$test_os" >> "$GITHUB_OUTPUT"
+
   test:
     name: tests (${{ matrix.os }})
+    needs: product-code
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.product-code.outputs.test-os) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -425,13 +461,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: python3 .github/scripts/money_loss.py exemptions
 
-  # Advisory: scaling tests run each busy storage operation at N and at 10N on real SQLite and count SQLite virtual machine steps, never time, so the ratio is the same on every run and machine (ADR-0026 decision 30). The tests are ignored in the normal run, so this job runs them with `--ignored`. The job never fails the pull request and is not in the `required` job's needs. It becomes a gate by a later harness pull request, after the ratios stay identical across runs for 3 days and one runner image update. A run started by hand repeats the tests 20 times and fails when a printed step count differs between runs.
+  # Advisory: scaling tests run each busy storage operation at N and at 10N on real SQLite and count SQLite virtual machine steps, never time, so the ratio is the same on every run and machine (ADR-0026 decision 30). The macOS run is on the default branch only. The tests are ignored in the normal run, so this job runs them with `--ignored`. The job never fails the pull request and is not in the `required` job's needs. It becomes a gate by a later harness pull request, after the ratios stay identical across runs for 3 days and one runner image update. A run started by hand repeats the tests 20 times and fails when a printed step count differs between runs.
   scaling:
     name: scaling tests (advisory, ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(github.ref == 'refs/heads/main' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     continue-on-error: true
     timeout-minutes: 45
@@ -466,11 +502,11 @@ jobs:
           done
           grep -c 'test result: ok' "$RUNNER_TEMP/run-1.txt"
 
-  # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
+  # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it. The tests job counts as succeeded only when it passed on every system the product-code job picked.
   required:
     name: required
     if: always()
-    needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns, fail-before-pass, money-loss-exemptions]
+    needs: [fmt, clippy, product-code, test, deny, coverage, harness-paths, loaded-reruns, fail-before-pass, money-loss-exemptions]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
