@@ -63,7 +63,7 @@ This leaves the data folder in place, with the database, its backups, your Plaid
 
 ## From install to a connected bank
 
-Run every command below in a terminal, under your own account. Each step gives its commands, what they do and what you should see.
+Run every command below in a terminal, under your own account. Each step gives its commands and what they do.
 
 **Steps 3, 5, 6 and 8, and the `bagang sync-status` command in step 7, need a release newer than `v0.0.2`,** which has none of these commands. To check yours, run `bagang bank --help`: if it answers `unrecognized subcommand`, your release is too old, and no bank can be connected with it, not even in the Sandbox.
 
@@ -161,7 +161,7 @@ To go back to a backup, run this while the server runs:
 bagang restore "<file>"
 ```
 
-Write the full path of the backup, without `~`, and keep the quotes: the data folder on macOS has a space in its path. The engine first backs up the current database, and keeps the last 3 of these safety copies. Then it replaces the database, so every change made after the backup is lost, except that a key you removed stays removed. An agent key created after the backup stops working: create a new one, as in step 4, with a name no key has had, because a used name is refused. It asks before it loses a bank connection made after the backup.
+Write the full path of the backup, without `~`, and keep the quotes: the data folder on macOS has a space in its path. The engine first backs up the current database, and keeps the last 3 of these safety copies. Then it replaces the database, so every change made after the backup is lost. A key that was removed in the database being replaced stays removed. **On a new machine there is no such record, so a key you removed after the backup works again.** After every restore, read `active_keys` in the answer, which lists every key that works, and remove each one you do not want with `bagang key remove <id>`. An agent key created after the backup stops working: create a new one, as in step 4, with a name no key has had, because a used name is refused. It asks before it loses a bank connection made after the backup.
 
 ### 8. Repair or remove a connection
 
@@ -172,7 +172,7 @@ Write the full path of the backup, without `~`, and keep the quotes: the data fo
 
 - The server starts when you log in. On Linux it stops at your last logout unless lingering is on (see [Install](#install)).
 - The engine never keeps the machine awake and never wakes it. About once a minute it checks the clock, so a bank poll or a backup that fell due while the machine slept runs once after it wakes. A job that fails is tried again after 15 minutes.
-- The log files are in the `logs` folder inside the data folder, one file a day, the last 14 kept. If the installed server does not start, read `~/Library/Logs/bagang.log` on macOS or run `journalctl --user -u bagang.service` on Linux. A failure before the log opens, such as a mistake in `settings.json` or a data folder that another account can open, appears only there. A later one, such as a port already in use, is in the `logs` folder too.
+- The log files are in the `logs` folder inside the data folder, one file a day, the last 14 kept. If the installed server does not start, read `~/Library/Logs/bagang.log` on macOS or run `journalctl --user -u bagang.service` on Linux. A failure before the log opens, such as a mistake in `settings.json` or a data folder that another account can open, is not in the `logs` folder. A later one, such as a port already in use, is in both.
 
 ## Production: your first real bank
 
