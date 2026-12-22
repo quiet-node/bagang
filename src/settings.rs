@@ -46,7 +46,7 @@ pub(crate) enum SettingsError {
     )]
     StandInRefused { path: PathBuf },
     #[error(
-        "{} names a plaid_stand_in other than a loopback IP address with a port that is not 12507; name one such as 127.0.0.1:9000 or [::1]:9000, with no host name and nothing around it", path.display()
+        "{} names a plaid_stand_in other than a loopback IP address with a port other than 0 and 12507; name one such as 127.0.0.1:9000 or [::1]:9000, with no host name and nothing around it", path.display()
     )]
     StandInInvalid { path: PathBuf },
     #[error("{} is not valid: {reason}", path.display())]

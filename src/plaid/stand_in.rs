@@ -11,7 +11,7 @@ impl StandIn {
     /// Reads `text`, such as `127.0.0.1:9000` or `[::1]:9000`. It is `None` for a host name, which is never resolved, for an address of another computer, for port 0, for the port of a release build, which may be running on this computer, and for anything around the address and the port.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let address: SocketAddr = text.parse().ok()?;
-        let scoped = matches!(address, SocketAddr::V6(v6) if v6.scope_id() != 0);
+        let scoped = text.contains('%');
         let port_allowed = ![0, DEFAULT_PORT].contains(&address.port());
         (address.ip().is_loopback() && port_allowed && !scoped).then_some(Self(address))
     }
