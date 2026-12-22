@@ -380,16 +380,11 @@ fn save_failure(
     still: impl FnOnce(Option<i64>) -> bool,
 ) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let repaired_at: Option<Option<i64>> = tx
-        .query_row(
-            "SELECT repaired_at FROM provider_connections WHERE id = ?1",
-            [connection.0],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(repaired_at) = repaired_at else {
-        return Err(StorageError::ConnectionNotFound);
-    };
+    let repaired_at = tx.query_row(
+        "SELECT repaired_at FROM provider_connections WHERE id = ?1",
+        [connection.0],
+        |row| row.get(0),
+    )?;
     if still(repaired_at) {
         tx.execute(
             "UPDATE provider_connections SET last_error = ?1, last_failed_at = ?2,
