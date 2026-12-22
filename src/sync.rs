@@ -8,7 +8,6 @@ use crate::storage::{
 use jiff::{SignedDuration, Timestamp};
 
 /// How long after its last success a connection whose history is still loading is synced again (ADR-0013 decision 8). Plaid imports the history in about a minute and says it may take 2 minutes or more.
-#[expect(dead_code, reason = "used by the due time in #276")]
 const LOADING: SignedDuration = SignedDuration::from_mins(2);
 
 /// What one connection's sync did.
@@ -242,7 +241,7 @@ fn millis(duration: SignedDuration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// When `connection` is next synced, in milliseconds (ADR-0013 decision 8), or `None` while it waits for the owner's repair. A connection whose last sync failed is due 15 minutes after that failure, or at once when that failure lies in the future because the clock was set back or was stored before its time was kept. Otherwise it is due at once when it never synced, when the owner repaired it after its last sync, or when its last success lies in the future because the clock was set back; and else when its last success is as old as the poll's period. A repair later than `now` was finished while the poll ran, or before the clock was set back: it makes the connection due when its time comes, if that is before the poll's period ends.
+/// When `connection` is next synced, in milliseconds (ADR-0013 decision 8), or `None` while it waits for the owner's repair. A connection whose last sync failed is due 15 minutes after that failure, or at once when that failure lies in the future because the clock was set back or was stored before its time was kept. Otherwise it is due at once when it never synced, when the owner repaired it after its last sync, or when its last success lies in the future because the clock was set back; and else 2 minutes after its last success while its history is still loading, or the poll's period after it once the history is complete. A repair later than `now` was finished while the poll ran, or before the clock was set back: it makes the connection due when its time comes, if that is before the wait after its last success ends.
 fn due_at(connection: &PolledConnection, now: i64) -> Option<i64> {
     if connection.repair_needed {
         return None;
@@ -259,10 +258,15 @@ fn due_at(connection: &PolledConnection, now: i64) -> Option<i64> {
     if ok > now {
         return Some(i64::MIN);
     }
-    let period_ends = ok.saturating_add(millis(Job::BankPoll.every()));
+    let wait = if connection.history_complete {
+        Job::BankPoll.every()
+    } else {
+        LOADING
+    };
+    let wait_ends = ok.saturating_add(millis(wait));
     Some(match connection.repaired_at {
-        Some(repaired) if repaired > ok => repaired.min(period_ends),
-        _ => period_ends,
+        Some(repaired) if repaired > ok => repaired.min(wait_ends),
+        _ => wait_ends,
     })
 }
 

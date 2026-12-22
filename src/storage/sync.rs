@@ -94,7 +94,6 @@ pub(crate) struct PolledConnection {
     /// When the connection's last sync failed, in milliseconds, or `None` when it is not failing or failed before this time was kept.
     pub(crate) poll_failed_at: Option<i64>,
     /// Whether the provider reported the connection's whole history imported.
-    #[expect(dead_code, reason = "read by the due time in #276")]
     pub(crate) history_complete: bool,
 }
 
