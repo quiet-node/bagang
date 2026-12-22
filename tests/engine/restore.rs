@@ -88,7 +88,6 @@ fn a_newer_database_serves_only_status_and_restore_until_a_backup_is_restored() 
         &["key", "remove", "1"],
         &["backup"],
         &["account", "list"],
-        &["account", "create", "Checking"],
         &["account", "close", "1"],
     ] {
         let output = folders.run(args);
@@ -98,6 +97,18 @@ fn a_newer_database_serves_only_status_and_restore_until_a_backup_is_restored() 
             "{args:?} {output:?}"
         );
     }
+    // The command-line tool refuses `account create` before it reaches the engine, so the engine is asked directly.
+    let create = owner(
+        &folders.socket(),
+        &post(
+            "/owner/create_account",
+            &format!("Bagang-Version: {VERSION}\r\n"),
+        ),
+    );
+    assert!(
+        create.body.contains(r#""code":"database_newer""#),
+        "{create:?}"
+    );
     let unknown = owner(
         &folders.socket(),
         &post("/owner/nothing", &format!("Bagang-Version: {VERSION}\r\n")),
