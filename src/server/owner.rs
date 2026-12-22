@@ -162,6 +162,7 @@ async fn check_restore(
     answer(result)
 }
 
+/// Restores a backup, then takes up the bank sign-ins and removals at Plaid the restored database holds, as the server does at its start.
 async fn restore(
     State(database): State<Arc<Database>>,
     Extension(facts): Extension<Arc<Facts>>,
@@ -181,6 +182,9 @@ async fn restore(
         }
         Err(error) => Err(error),
     };
+    if result.is_ok() {
+        facts.sign_ins.resume().await;
+    }
     answer(result)
 }
 

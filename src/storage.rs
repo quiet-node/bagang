@@ -59,8 +59,8 @@ pub(crate) use restore::{LostConnection, RestoreError, named_connections};
 pub(crate) use rules::SetBy;
 pub(crate) use rules::{Classified, Explanation, QueueItem, Rule, RuleId};
 pub(crate) use sign_in::{
-    Connected, Ending, HeldConnection, NewAccount, NewSignIn, RepairEnd, SignIn, SignInId,
-    SignInKind, SignInState,
+    Connected, DroppedConnection, Ending, HeldConnection, NewAccount, NewSignIn, RepairEnd, SignIn,
+    SignInId, SignInKind, SignInState,
 };
 pub(crate) use sync::{
     Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId, TransactionId,

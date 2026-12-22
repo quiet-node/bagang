@@ -140,20 +140,22 @@ impl Reader<'_> {
             .optional()?)
     }
 
-    /// The Plaid environment of each stored provider connection, removed ones included, each named once. An environment the schema does not allow is an error.
+    /// The Plaid environment of each stored provider connection, removed ones included, and of each connection still to be removed at Plaid, each named once. An environment the schema does not allow is an error.
     pub(crate) fn connection_environments(&self) -> Result<Vec<Environment>, StorageError> {
         let mut statement = self.conn.prepare(
-            "SELECT DISTINCT environment FROM provider_connections ORDER BY environment",
+            "SELECT environment FROM provider_connections
+             UNION SELECT environment FROM connections_to_remove ORDER BY environment",
         )?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|name| {
-            let name = name?;
-            Environment::parse(&name).ok_or_else(|| {
-                StorageError::Internal("a provider connection names an unknown environment".into())
-            })
-        })
-        .collect()
+        rows.map(|name| environment(&name?)).collect()
     }
+}
+
+/// The environment of the stored name `name`.
+pub(super) fn environment(name: &str) -> Result<Environment, StorageError> {
+    Environment::parse(name).ok_or_else(|| {
+        StorageError::Internal("a provider connection names an unknown environment".into())
+    })
 }
 
 impl Database {

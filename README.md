@@ -121,7 +121,7 @@ bagang bank connect
 
 It prints an address on Plaid's hosted page. Open it in a browser, on any device, and sign in to the bank. In the Sandbox, Plaid shows test bank logins. The address works until the time the command prints. The command waits for the result. It asks a question only when a new account may be one you closed before.
 
-If you close the terminal, run `bagang account list` first, because the server can finish the sign-in without it. If the bank's accounts are listed with `"closed": false`, the bank is connected: do not connect it again. An account with `"closed": true` does not count. If none is open, run `bagang bank connect` again: while the sign-in is open, it shows the same address. `bagang bank cancel <id>`, with the identifier the command printed, cancels a waiting sign-in. A connection cannot be undone.
+If you close the terminal, run `bagang account list` first, because the server can finish the sign-in without it. If the bank's accounts are listed with `"closed": false`, the bank is connected: do not connect it again. An account with `"closed": true` does not count. If none is open, run `bagang bank connect` again: until the address expires, it shows the same one. After that, the command is refused until the server has ended the sign-in, which takes up to six hours while Plaid cannot be reached. `bagang bank cancel <id>`, with the identifier the command printed, cancels a waiting sign-in at once. A connection cannot be undone.
 
 **A real bank on the Trial plan uses one of ten connections that are never given back, even if you remove it. Repair a connection instead of connecting again.** Until the warning in [Status](#status) is lifted, connect only the Sandbox.
 

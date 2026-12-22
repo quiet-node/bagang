@@ -27,7 +27,7 @@ pub(crate) struct KeysStored {
     pub(crate) replaced: bool,
 }
 
-/// Checks the keys with Plaid at once and, only when they work, stores them in the key file of `data_dir` and gives the server a client of them. A refusal or a failure leaves the stored keys and the held client as they were. Keys of an environment other than that of the stored provider connections are refused before any call, because one data folder holds one environment. An owner command.
+/// Checks the keys with Plaid at once and, only when they work, stores them in the key file of `data_dir` and gives the server a client of them. A refusal or a failure leaves the stored keys and the held client as they were. Keys of an environment other than that of the stored provider connections, or of a connection still to be removed at Plaid, are refused before any call, because one data folder holds one environment. An owner command.
 ///
 /// `connect` builds the client of the new keys: [`PlaidClient::new`] in the server. `now` is the time of the check's sign-in session.
 pub(crate) async fn set_plaid_keys(

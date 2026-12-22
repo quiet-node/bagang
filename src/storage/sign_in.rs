@@ -92,6 +92,13 @@ pub(crate) struct HeldConnection {
     pub(crate) provider_item: String,
 }
 
+/// A connection the engine will not keep and still has to remove at Plaid, which only keys of its environment can do.
+#[derive(Clone, Debug)]
+pub(crate) struct DroppedConnection {
+    pub(crate) access_token: Secret,
+    pub(crate) environment: Environment,
+}
+
 /// One account of a new connection, as the connect stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NewAccount {
@@ -143,6 +150,9 @@ const OPEN: &str = "SELECT id, kind, provider_connection_id, link_token, url, ex
 const CANCELLED_CONNECTS: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state FROM sign_in_sessions
 WHERE kind = 'connect' AND state = 'cancelled' AND settled = 0 AND expires_at > ?1 ORDER BY id";
 
+/// Keeps a connection still to be removed at Plaid: its access token and its environment. Keeping it again changes nothing.
+pub(super) const KEEP_DROPPED: &str = "INSERT INTO connections_to_remove (access_token, environment) VALUES (?1, ?2) ON CONFLICT DO NOTHING";
+
 fn unknown(what: &str) -> rusqlite::Error {
     rusqlite::Error::InvalidColumnType(0, what.to_owned(), rusqlite::types::Type::Text)
 }
@@ -192,13 +202,22 @@ impl Reader<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The access tokens of the connections still to be removed at Plaid.
-    pub(crate) fn connections_to_remove(&self) -> Result<Vec<Secret>, StorageError> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT access_token FROM connections_to_remove ORDER BY access_token")?;
-        let rows = statement.query_map([], |row| row.get(0).map(Secret::new))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+    /// The connections still to be removed at Plaid.
+    pub(crate) fn connections_to_remove(&self) -> Result<Vec<DroppedConnection>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT access_token, environment FROM connections_to_remove ORDER BY access_token",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get(0).map(Secret::new)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (access_token, name) = row?;
+            Ok(DroppedConnection {
+                access_token,
+                environment: super::sync::environment(&name)?,
+            })
+        })
+        .collect()
     }
 
     /// The connection an answering connect session holds.
@@ -285,15 +304,11 @@ fn hold(
     Ok(changed == 1)
 }
 
-/// Marks the cancelled connect `id` whose link token is `link_token` settled, if there is one.
-fn mark_settled(
-    tx: &Transaction<'_>,
-    id: SignInId,
-    link_token: &Secret,
-) -> Result<(), StorageError> {
+/// Marks the cancelled connect whose link token is `link_token` settled, if there is one. The link token alone names it, as a restore can give it another identifier.
+fn mark_settled(tx: &Transaction<'_>, link_token: &Secret) -> Result<(), StorageError> {
     tx.execute(
-        "UPDATE sign_in_sessions SET settled = 1 WHERE id = ?1 AND link_token = ?2 AND state = 'cancelled'",
-        params![id.0, link_token.expose()],
+        "UPDATE sign_in_sessions SET settled = 1 WHERE link_token = ?1 AND state = 'cancelled'",
+        [link_token.expose()],
     )?;
     Ok(())
 }
@@ -369,26 +384,26 @@ impl Database {
         })
     }
 
-    /// Keeps `access_token`, of a connection `session` made and the engine will not store, until [`Database::connection_removed`], and settles the session when it was cancelled. Keeping it again changes nothing.
+    /// Keeps `dropped`, a connection `session` made and the engine will not store, until [`Database::connection_removed`], and settles the session when it was cancelled. Keeping it again changes nothing.
     pub(crate) fn drop_connection(
         &self,
         session: &SignIn,
-        access_token: Secret,
+        dropped: DroppedConnection,
     ) -> Reply<Result<(), StorageError>> {
-        let (id, link_token) = (session.id, session.link_token.clone());
+        let link_token = session.link_token.clone();
         keep(self, move |tx| {
             tx.execute(
-                "INSERT INTO connections_to_remove (access_token) VALUES (?1) ON CONFLICT DO NOTHING",
-                [access_token.expose()],
+                KEEP_DROPPED,
+                params![dropped.access_token.expose(), dropped.environment.as_str()],
             )?;
-            mark_settled(tx, id, &link_token)
+            mark_settled(tx, &link_token)
         })
     }
 
     /// Settles the cancelled connect `session`: Plaid is asked nothing more about it.
     pub(crate) fn settle_cancelled(&self, session: &SignIn) -> Reply<Result<(), StorageError>> {
-        let (id, link_token) = (session.id, session.link_token.clone());
-        keep(self, move |tx| mark_settled(tx, id, &link_token))
+        let link_token = session.link_token.clone();
+        keep(self, move |tx| mark_settled(tx, &link_token))
     }
 
     /// Forgets `access_token`, whose connection needs no removal at Plaid any more.
