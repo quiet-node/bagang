@@ -43,12 +43,10 @@ pub(crate) enum SettingsError {
     #[error(
         "{} names plaid_stand_in, which sends the Plaid keys to a local stand-in for Plaid, and only a development build may use it; remove it from the file", path.display()
     )]
-    #[expect(dead_code, reason = "the checks follow the failing tests")]
     StandInRefused { path: PathBuf },
     #[error(
         "{} names a plaid_stand_in other than a loopback IP address with a port; name one such as 127.0.0.1:9000 or [::1]:9000, with no host name and nothing around it", path.display()
     )]
-    #[expect(dead_code, reason = "the checks follow the failing tests")]
     StandInInvalid { path: PathBuf },
     #[error("{} is not valid: {reason}", path.display())]
     Invalid { path: PathBuf, reason: String },
@@ -70,12 +68,21 @@ pub(crate) enum SettingsError {
 struct SettingsFile {
     port: Option<u16>,
     backups_folder: Option<PathBuf>,
-    plaid_stand_in: Option<String>,
+    /// Any value counts as present, `null` included, and no value is repeated in an error: a pasted address could hold a key.
+    #[serde(default, deserialize_with = "present")]
+    plaid_stand_in: Option<serde_json::Value>,
+}
+
+/// Reads a field that is present, whatever its value.
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
 /// Loads the settings.
 ///
-/// `data_dir` is the value of `BAGANG_DATA_DIR`, `home` the owner's home folder, and `release_build` the release mark of ADR-0022 decision 5. Only a release build may use the default data folder and the default port; every other build needs `data_dir` and a `settings.json` there that names another port. The loader never writes a file.
+/// `data_dir` is the value of `BAGANG_DATA_DIR`, `home` the owner's home folder, and `release_build` the release mark of ADR-0022 decision 5. Only a release build may use the default data folder and the default port; every other build needs `data_dir` and a `settings.json` there that names another port. Only a development build may name a local stand-in for Plaid (ADR-0017 decision 17). The loader never writes a file.
 pub(crate) fn load(
     data_dir: Option<&Path>,
     home: Option<&Path>,
@@ -110,6 +117,14 @@ pub(crate) fn load(
         }
         Err(source) => return Err(SettingsError::Unreadable { path, source }),
     };
+    let plaid_stand_in = match file.plaid_stand_in {
+        None => None,
+        Some(_) if release_build => return Err(SettingsError::StandInRefused { path }),
+        Some(value) => match value.as_str().and_then(StandIn::parse) {
+            Some(stand_in) => Some(stand_in),
+            None => return Err(SettingsError::StandInInvalid { path }),
+        },
+    };
     let port = file.port.unwrap_or(DEFAULT_PORT);
     if port == DEFAULT_PORT && !release_build {
         return Err(SettingsError::DefaultPortRefused { path });
@@ -123,7 +138,7 @@ pub(crate) fn load(
         data_dir,
         port,
         backups_dir,
-        plaid_stand_in: file.plaid_stand_in.as_deref().and_then(StandIn::parse),
+        plaid_stand_in,
     })
 }
 

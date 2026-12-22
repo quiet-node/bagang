@@ -175,11 +175,12 @@ impl PlaidClient {
         client_id: Secret,
         secret: Secret,
     ) -> Result<Self, PlaidError> {
-        let base = match stand_in {
-            Some(stand_in) => stand_in.base(),
-            None => environment.host().to_owned(),
+        // A stand-in is called in plain HTTP, so a proxy named by the environment would receive the keys.
+        let (base, builder) = match stand_in {
+            Some(stand_in) => (stand_in.base(), reqwest::Client::builder().no_proxy()),
+            None => (environment.host().to_owned(), reqwest::Client::builder()),
         };
-        let http = reqwest::Client::builder()
+        let http = builder
             .redirect(reqwest::redirect::Policy::none())
             .timeout(CALL_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
