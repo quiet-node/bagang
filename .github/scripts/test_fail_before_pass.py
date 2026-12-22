@@ -224,6 +224,17 @@ MAIN_MUL = {"src/lib.rs": MUL + LIB, "src/tests.rs": TESTS + "\n#[test]\nfn mult
 STUB_TOP = "pub fn sub(_a: i32, _b: i32) -> i32 {\n    0\n}\n\n"
 MAIN_NEXT_TO_STUB = LIB.replace("}\n\n#[cfg(test)]", "}\n// add ends here\n#[cfg(test)]")
 SUB_RIGHT_LIB = LIB.replace("#[cfg(test)]", "pub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]")
+# Two changes to the same line of a file: the first commit's and main's. The branch drops its own
+# line before it merges main, so only the replay of the first commit conflicts.
+DOC = "# demo\n"
+DOC_STUB = DOC + "sub subtracts\n"
+DOC_MAIN = DOC + "mul multiplies\n"
+SUB_STUB = {"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}
+SUB_FIX = {"src/lib.rs": MUL + SUB_FIXED_LIB}
+READS_DOC = "\n#[test]\nfn the_document_names_sub() {\n    assert!(include_str!(\"../README.md\").contains(\"sub subtracts\"));\n}\n"
+LIB_MUL_NEXT_TO_STUB = MAIN_NEXT_TO_STUB.replace("#[cfg(test)]", MUL.rstrip("\n") + "\n#[cfg(test)]")
+MAIN_MUL_NEXT_TO_STUB = {"src/lib.rs": LIB_MUL_NEXT_TO_STUB, "src/tests.rs": MAIN_MUL["src/tests.rs"]}
+NOT_BUILT = r"its changes do not apply on the merge base[\s\S]*head tests do not compile on old code or stub commit"
 
 # Each case: name, commits on the branch before main moves, commits on main, commits on the branch
 # after it merges main, environment, expected exit code, pattern the output must match.
@@ -241,6 +252,28 @@ MERGE_CASES = [
      [{"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}, {"src/lib.rs": STUB_TOP + LIB}], [{"src/lib.rs": MAIN_NEXT_TO_STUB}],
      [{"src/lib.rs": STUB_TOP.replace("_a", "a").replace("_b", "b").replace("    0", "    a - b") + MAIN_NEXT_TO_STUB}],
      {"PR_BRANCH": "fix/1-sub"}, 0, re.escape("| fail/fail | pass/pass |")),
+    ("a replay that conflicts only in a document keeps both texts",
+     [{**SUB_STUB, "README.md": DOC_STUB}, {"README.md": DOC}], [{**MAIN_MUL, "README.md": DOC_MAIN}], [SUB_FIX],
+     {"PR_BRANCH": "fix/1-sub"}, 0,
+     r"conflict only in documents, so the old side keeps the lines of both versions: README\.md\n(?=[\s\S]*\| fail/fail \| pass/pass \|)"
+     r"[\s\S]*\| git -c core\.attributesFile=\S+ apply --3way\n[^\n]*with the first commit's changes \([0-9a-f]{40}\) applied: "),
+    ("a document conflict does not excuse a new test that already passes",
+     [{**SUB_STUB, "src/lib.rs": SUB_RIGHT_LIB, "README.md": DOC_STUB}, {"README.md": DOC}], [{**MAIN_MUL, "README.md": DOC_MAIN}], [SUB_FIX],
+     {"PR_BRANCH": "fix/1-sub"}, 1, re.escape("passes on the old code and is not listed under Guard tests:")),
+    ("a new test that reads the conflicting document sees the first commit's text",
+     [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC, "README.md": DOC_STUB}, {"README.md": DOC}], [{**MAIN_MUL, "README.md": DOC_MAIN}],
+     [{**SUB_FIX, "README.md": DOC_MAIN + "sub subtracts\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
+     r"the_document_names_sub \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
+    ("a conflict in code stops the replay, also when a document conflicts too",
+     [{**SUB_STUB, "README.md": DOC_STUB}, {"src/lib.rs": STUB_TOP + LIB, "README.md": DOC}], [{**MAIN_MUL_NEXT_TO_STUB, "README.md": DOC_MAIN}],
+     [{"src/lib.rs": STUB_TOP.replace("_a", "a").replace("_b", "b").replace("    0", "    a - b") + LIB_MUL_NEXT_TO_STUB}],
+     {"PR_BRANCH": "fix/1-sub"}, 1, NOT_BUILT),
+    ("a conflict in a Markdown file inside src stops the replay",
+     [{**SUB_STUB, "src/notes.md": DOC_STUB}, {"src/notes.md": None}], [{**MAIN_MUL, "src/notes.md": DOC_MAIN}], [SUB_FIX],
+     {"PR_BRANCH": "fix/1-sub"}, 1, NOT_BUILT),
+    ("a document that main deleted stops the replay",
+     [{**SUB_STUB, "README.md": DOC_STUB}, {"README.md": DOC}], [{**MAIN_MUL, "README.md": None}], [SUB_FIX],
+     {"PR_BRANCH": "fix/1-sub"}, 1, NOT_BUILT),
 ]
 
 # Each case: name, base files, commits on the branch, environment, expected exit code, pattern the output must match.
@@ -284,8 +317,11 @@ def git(repo, *args):
 
 
 def write(repo, files):
-    """Write each file into repo."""
+    """Write each file into repo, or delete it when its text is None."""
     for path, text in files.items():
+        if text is None:
+            (repo / path).unlink()
+            continue
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
         (repo / path).write_text(text)
 

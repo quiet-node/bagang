@@ -23,10 +23,12 @@ old side is the merge base with the head's test files (`src/**/tests.rs`, `tests
 copied onto it, or, when that does not build, the merge base with the changes that the pull
 request's first commit made to other files applied, and the same copy. The fallback replays the
 first commit on the merge base, not the commit itself, so a change of the default branch that the
-pull request merged stays on the old side with the head's test files that hold its tests. When
-that does not build, or the changes do not apply, the last attempt is the first commit itself with
-the same copy. A pull request of one commit has no such fallback, and merge commits are never its
-first commit. A copied `src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its
+pull request merged stays on the old side with the head's test files that hold its tests. When the
+changes conflict only in documents (`.md` files outside `src/` and `tests/`), the old side keeps the
+lines of both versions of each conflicting part, so a test that reads a document finds the text of
+either version; a conflict in any other file stops the replay. When that does not build, or the
+changes do not apply, the last attempt is the first commit itself with the same copy. A pull request
+of one commit has no such fallback, and merge commits are never its first commit. A copied `src/**/tests.rs` is declared (`#[cfg(test)] mod tests;`) in its
 parent module when the old code does not declare it. The head and the old side build in separate target
 directories, so a test that runs the crate's own binary runs that side's binary. Each
 new test runs alone (`--exact`), twice on each side, and a run that lasts longer than
@@ -54,6 +56,8 @@ RUNS = 2
 TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
 TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)$")
 CODE_FILES = re.compile(r"^(?:src|tests)/")
+# Git attributes that merge a conflicting document by keeping the lines of both versions.
+DOCUMENT_ATTRIBUTES = "*.md merge=union\n/src/** !merge\n/tests/** !merge\n"
 RESULT = re.compile(
     r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; \d+ filtered out"
 )
@@ -295,16 +299,31 @@ def first_commit_diff(commit):
 def apply_first_commit(repo, commit, directory):
     """Apply the changes commit made to files other than test files onto the worktree at directory.
 
-    Raises BuildError when the changes do not apply.
+    When they conflict, they are applied again with DOCUMENT_ATTRIBUTES, which leaves only a
+    conflict outside the documents. Returns the git command that applied them. Raises
+    BuildError when they do not apply.
     """
+    apply = ["git", "apply", "--3way"]
     patch = subprocess.run(first_commit_diff(commit), cwd=repo, capture_output=True, check=True).stdout
     if not patch:
-        return
+        return apply
     patch_file = Path(directory).parent / "first-commit.patch"
     patch_file.write_bytes(patch)
-    result = run(["git", "apply", "--3way", str(patch_file)], directory)
+    result = run([*apply, str(patch_file)], directory)
     if result.returncode != 0:
-        raise BuildError(f"its changes do not apply on the merge base: {result.stdout}{result.stderr}")
+        conflicts = git(directory, "diff", "--name-only", "--diff-filter=U").split("\n")
+        git(directory, "reset", "-q", "--hard")
+        attributes = Path(directory).parent / "document-attributes"
+        attributes.write_text(DOCUMENT_ATTRIBUTES, encoding="utf-8")
+        apply = ["git", "-c", f"core.attributesFile={attributes}", "apply", "--3way"]
+        result = run([*apply, str(patch_file)], directory)
+        if result.returncode != 0:
+            raise BuildError(f"its changes do not apply on the merge base: {result.stdout}{result.stderr}")
+        print(
+            "The first commit's changes conflict only in documents, so the old side keeps the lines of both versions: "
+            + ", ".join(path for path in conflicts if path)
+        )
+    return apply
 
 
 def ticket_labels(body):
@@ -391,13 +410,13 @@ def main():
                     git(repo, "worktree", "prune")
                     worktree(repo, old_dir, checkout)
                 if replay:
-                    apply_first_commit(repo, first, old_dir)
+                    apply = apply_first_commit(repo, first, old_dir)
                 copy_head_tests(repo, head, old_dir)
                 old_binaries = build(old_dir, old_env)
                 if replay:
                     commands.append(
                         f"old side apply, the first commit's changes to other files on the merge base {merge_base}: "
-                        f"{shown(old_dir, first_commit_diff(first))} | git apply --3way"
+                        f"{shown(old_dir, first_commit_diff(first))} | {shlex.join(apply)}"
                     )
                 commands.append(f"old side build, the head's test files on {attempt}: {shown(old_dir, BUILD, old_env['CARGO_TARGET_DIR'])}")
             except BuildError as error:
