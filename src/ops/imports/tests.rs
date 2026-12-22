@@ -701,14 +701,10 @@ async fn excluding_the_only_source_of_the_transaction_a_live_row_is_marked_onto_
     );
     assert!(refused.hint().contains("bagang undo <batch> --owner"));
     assert!(
-        refused
-            .hint()
-            .contains("bagang duplicate <copy> --of <other>"),
-        "the way on when the undo of the mark is refused"
-    );
-    assert!(
-        refused.hint().contains("undo that exclusion"),
-        "the way on when the kept transaction's import is excluded"
+        refused.hint().contains(
+            "when that undo is refused, follow its hint; then exclude the import again. When nothing more can be undone or marked and the exclusion is still refused, the import cannot be excluded for now: it stays live, and nothing is lost"
+        ),
+        "the hint ends where the mark has to stay"
     );
     assert_eq!(
         batches(&fixture.path).len(),

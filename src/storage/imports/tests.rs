@@ -6384,78 +6384,9 @@ fn excluding_the_source_a_chain_of_marks_ends_at_is_refused_while_any_row_of_the
     assert_eq!(setup.counted(), (1, 400));
 }
 
-/// A file's two equal purchases, each marked as a duplicate of its own row of the first file, and one of them reported again by a third: the copy added holds one purchase, not both, so it does not let the first file be excluded. The hint leaves both purchases of the second file counted: mark the copy as a duplicate of the kept row, undo the mark, and mark the kept row as a duplicate of the row that counts again (ADR-0006 decision 15, issue #316).
+/// File B's row, marked as a duplicate of file A's, is reported again by a third import while the mark stands, so the copy added counts. Excluding A is refused, the undo of the mark is refused since that copy already counts the row, and excluding A again is refused the same way: A stays live and the count never changes (ADR-0006 decision 15, issue #316).
 #[test]
-fn excluding_a_file_that_keeps_two_marked_purchases_is_refused_while_one_copy_reported_again_counts()
- {
-    let setup = setup();
-    let import = |amounts: &[i64]| {
-        let rows = amounts
-            .iter()
-            .map(|amount| row(None, *amount, "2026-12-01", "COFFEE"))
-            .collect();
-        setup
-            .import(setup.account, Format::Csv, rows)
-            .unwrap()
-            .import
-    };
-    let first = import(&[400, 400]);
-    import(&[450, 450]);
-    let first_mark = setup.mark(TransactionId(3), TransactionId(1));
-    let second_mark = setup.mark(TransactionId(4), TransactionId(2));
-    import(&[450]);
-    assert_eq!(setup.counted(), (3, 1250));
-    setup.exclusion_refused(first, 3, 1);
-    mark(&setup, 5, 1);
-    setup.undo_mark(first_mark).unwrap();
-    mark(&setup, 1, 3);
-    assert_eq!(setup.counted(), (2, 850));
-    setup.exclusion_refused(first, 4, 2);
-    setup.undo_mark(second_mark).unwrap();
-    let (Some(_), true) = setup.exclude(first).unwrap() else {
-        panic!("the import was not excluded");
-    };
-    assert_eq!(
-        setup.counted(),
-        (2, 900),
-        "the second file reports two purchases"
-    );
-}
-
-/// A file reports two equal purchases, the first marked as a duplicate of the first file's row, and a third file reports both again: the copy it adds is the one no source of the marked row reports, and joining that one, not the row both files report, leaves both purchases counted once the first file is excluded (ADR-0006 decision 15, issue #316).
-#[test]
-fn excluding_a_file_after_joining_the_copy_the_marked_row_s_file_does_not_report_counts_both_purchases()
- {
-    let setup = setup();
-    let import = |amounts: &[i64]| {
-        let rows = amounts
-            .iter()
-            .map(|amount| row(None, *amount, "2026-12-01", "COFFEE"))
-            .collect();
-        setup
-            .import(setup.account, Format::Csv, rows)
-            .unwrap()
-            .import
-    };
-    let first = import(&[400]);
-    import(&[450, 450]);
-    let marked = setup.mark(TransactionId(2), TransactionId(1));
-    import(&[450, 450]);
-    assert_eq!(setup.counted(), (3, 1300));
-    setup.exclusion_refused(first, 2, 1);
-    mark(&setup, 4, 1);
-    setup.undo_mark(marked).unwrap();
-    mark(&setup, 1, 2);
-    let (Some(_), true) = setup.exclude(first).unwrap() else {
-        panic!("the import was not excluded");
-    };
-    assert_eq!(setup.counted(), (2, 900));
-}
-
-/// Once the first file is excluded by the hint's route, the copy a third file added is still marked onto the first file's row, which counts nowhere, and the second file is the only source of the row that counts. Excluding the second file is refused; the undo of the copy's mark asks for the undo of the later mark first, then is refused for the two rows that would count, and no row can be marked onto the first file's row while its file is excluded. The way on is to undo that exclusion, exclude the second file, then exclude the first file again: the purchase is counted at every step (ADR-0006 decision 15, issue #316).
-#[test]
-fn excluding_a_second_file_after_the_first_one_the_marks_lead_to_counts_the_purchase_at_every_step()
-{
+fn excluding_a_file_whose_marked_row_was_reported_again_stays_refused_and_changes_no_count() {
     let setup = setup();
     let import = |amount: i64| {
         setup
@@ -6468,66 +6399,24 @@ fn excluding_a_second_file_after_the_first_one_the_marks_lead_to_counts_the_purc
             .import
     };
     let first = import(400);
-    let second = import(450);
+    import(450);
     let marked = setup.mark(TransactionId(2), TransactionId(1));
     import(450);
+    assert_eq!(setup.counted(), (2, 850));
     setup.exclusion_refused(first, 2, 1);
-    let copy_marked = setup.mark(TransactionId(3), TransactionId(1));
-    setup.undo_mark(marked).unwrap();
-    let kept_marked = setup.mark(TransactionId(1), TransactionId(2));
-    let (Some(exclusion), true) = setup.exclude(first).unwrap() else {
-        panic!("the import was not excluded");
-    };
-    assert_eq!(setup.counted(), (1, 450));
-
-    setup.exclusion_refused(second, 3, 1);
-    let refused = setup.undo_mark(copy_marked);
+    let refused = setup.undo_mark(marked);
     assert!(
         matches!(
             &refused,
-            Err(StorageError::UndoWouldCountTwice { transactions, cause: crate::storage::CountedTwice::Kept, .. })
-                if transactions[..] == [TransactionId(3), TransactionId(2)]
+            Err(StorageError::UndoWouldCountTwice {
+                cause: crate::storage::CountedTwice::Reported,
+                ..
+            })
         ),
         "{refused:?}"
     );
-    setup.undo_mark(kept_marked).unwrap();
-    assert_eq!(setup.counted(), (1, 450));
-    let refused = setup.undo_mark(copy_marked);
-    assert!(
-        matches!(
-            &refused,
-            Err(StorageError::UndoWouldCountTwice { transactions, cause: crate::storage::CountedTwice::Reported, .. })
-                if transactions[..] == [TransactionId(2), TransactionId(3)]
-        ),
-        "{refused:?}"
-    );
-    let refused = setup
-        .database
-        .write(
-            owner(Operation::MarkDuplicate),
-            Mode::Save,
-            move |journal| journal.mark_duplicate(TransactionId(2), TransactionId(1)),
-        )
-        .blocking_recv()
-        .unwrap();
-    assert!(
-        matches!(refused, Err(StorageError::KeptNotCounted(TransactionId(1)))),
-        "{refused:?}"
-    );
-
-    setup.undo_exclusion(exclusion).unwrap();
-    assert_eq!(setup.counted(), (2, 850), "both files are live again");
-    let (Some(_), true) = setup.exclude(second).unwrap() else {
-        panic!("the import was not excluded");
-    };
-    assert_eq!(setup.counted(), (1, 400));
-    setup.exclusion_refused(first, 3, 1);
-    setup.undo_mark(copy_marked).unwrap();
-    assert_eq!(setup.counted(), (2, 850), "no mark joins the two rows now");
-    let (Some(_), true) = setup.exclude(first).unwrap() else {
-        panic!("the import was not excluded");
-    };
-    assert_eq!(setup.counted(), (1, 450), "the third file's row counts");
+    setup.exclusion_refused(first, 2, 1);
+    assert_eq!(setup.counted(), (2, 850));
 }
 
 #[test]
@@ -7000,6 +6889,14 @@ fn counted_nowhere(
         .iter()
         .map(|&(_, marked, kept)| (marked, kept))
         .collect();
+    let counted = |transaction: i64| -> bool {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
+            [transaction],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
     let live = |transaction: i64| -> bool {
         conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM live_transaction_links WHERE transaction_id = ?1)",
@@ -7013,9 +6910,7 @@ fn counted_nowhere(
         while let Some(&next) = kept.get(&last) {
             last = next;
         }
-        live(marked)
-            && counted_before.get(&last).is_some_and(|before| before.1)
-            && !is_counted(conn, last)
+        live(marked) && counted_before.get(&last).is_some_and(|before| before.1) && !counted(last)
     })
 }
 
@@ -7632,6 +7527,10 @@ fn hinted(
                 .ok_or_else(none)?;
             Ok((vec![OwnerStep::Mark(copy, other)], true))
         }
+        // Undo the duplicate mark of the transaction named first, then exclude the import again; [`follow`] ends where the mark has to stay.
+        (OwnerStep::Exclude(_), StorageError::ExclusionLeavesUncounted { transaction, .. }) => {
+            Ok((vec![OwnerStep::Undo(kept_by(transaction.0)?.0)], true))
+        }
         // Mark one copy named, never a transaction a mark keeps, as a duplicate of another copy named of the same amount and posted date, then exclude the import again.
         (OwnerStep::Exclude(_), StorageError::ExclusionWouldCountTwice { transactions, .. }) => {
             let named: Vec<i64> = transactions
@@ -7667,7 +7566,7 @@ fn apply_hinted(
     }
 }
 
-/// Follows the hint of `error`, the refusal of `refused`, as [`hinted`] reads it at `copy`: each step it names, each of their refusals followed in turn, then the refused step again when the hint says so. Fails past 8 steps deep, a hint that never ends.
+/// Follows the hint of `error`, the refusal of `refused`, as [`hinted`] reads it at `copy`: each step it names, each of their refusals followed in turn, then the refused step again when the hint says so. An exclusion refused with `ExclusionLeavesUncounted` again once those steps changed no mark and no exclusion stands, as its hint says: the import stays live (ADR-0006 decision 15). Fails past 8 steps deep, a hint that never ends.
 fn follow(
     database: &Database,
     copy: &Path,
@@ -7682,157 +7581,25 @@ fn follow(
         refused,
         error
     );
-    if let (
-        OwnerStep::Exclude(import),
-        &StorageError::ExclusionLeavesUncounted { transaction, .. },
-    ) = (refused, error)
-    {
-        return follow_uncounted(database, copy, model, import, transaction.0, depth);
-    }
     let conn = rusqlite::Connection::open(copy).unwrap();
     let (steps, again) = hinted(&conn, model, refused, error).map_err(TestCaseError::fail)?;
     drop(conn);
+    let before = (model.marks.clone(), model.exclusions.clone());
     for step in steps {
         apply_hinted(database, copy, model, step, depth + 1)?;
     }
-    if again {
-        apply_hinted(database, copy, model, refused, depth + 1)?;
+    if !again {
+        return Ok(());
     }
-    Ok(())
-}
-
-/// Follows the hint of the refusal to exclude `import` because it would leave the row of `marked` counted nowhere: undo the mark, then exclude again. While the undo is refused because later marks hold the purchase, undo them, then undo again. While it is refused because other transactions already count that row, mark one it names that no source of the marked transaction reports as a duplicate of the last kept transaction, then undo again; once that lets the undo through, mark the last kept transaction as a duplicate of the marked one, then exclude again. When the last kept transaction is not counted because its own import is excluded, undo that exclusion instead, exclude `import`, then exclude that other import again (ADR-0006 decision 15).
-fn follow_uncounted(
-    database: &Database,
-    copy: &Path,
-    model: &mut Model,
-    import: i64,
-    marked: i64,
-    depth: usize,
-) -> Result<(), TestCaseError> {
-    use crate::storage::CountedTwice;
-    prop_assert!(
-        depth < 8,
-        "the hints of the refused exclusion of {} go past 8 steps",
-        import
-    );
-    let mark = model.marks.iter().find(|mark| mark.1 == marked);
-    let undo = OwnerStep::Undo(mark.expect("the refusal names a standing mark").0);
-    let mut joined = None;
-    loop {
-        let error = match apply(database, model, undo) {
-            Ok(()) => break,
-            Err(error) => error,
-        };
-        let StorageError::UndoWouldCountTwice {
-            transactions,
-            cause: cause @ (CountedTwice::Kept | CountedTwice::Reported),
-            ..
-        } = &error
-        else {
-            follow(database, copy, model, undo, &error, depth + 1)?;
-            break;
-        };
-        let conn = rusqlite::Connection::open(copy).unwrap();
-        if *cause == CountedTwice::Kept {
-            let (later, _) = hinted(&conn, model, undo, &error).map_err(TestCaseError::fail)?;
-            drop(conn);
-            for step in later {
-                apply_hinted(database, copy, model, step, depth + 1)?;
-            }
-            return follow_uncounted(database, copy, model, import, marked, depth + 1);
+    match apply(database, model, refused) {
+        Ok(()) => Ok(()),
+        Err(StorageError::ExclusionLeavesUncounted { .. })
+            if (&model.marks, &model.exclusions) == (&before.0, &before.1) =>
+        {
+            Ok(())
         }
-        let standing = model.standing();
-        let kept = last_kept(&standing, marked);
-        if !is_counted(&conn, kept) {
-            let excluded = model.exclusions.iter().copied().find(|&(_, other)| {
-                conn.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM transaction_links
-                         WHERE transaction_id = ?1 AND file_import_id = ?2 AND removed_at IS NULL)",
-                    [kept, other],
-                    |row| row.get(0),
-                )
-                .unwrap()
-            });
-            drop(conn);
-            // Only a provider's removal leaves the kept transaction uncounted with no exclusion to undo, and no refusal's hint covers it.
-            let Some((exclusion, other)) = excluded else {
-                break;
-            };
-            for step in [
-                OwnerStep::Undo(exclusion),
-                OwnerStep::Exclude(import),
-                OwnerStep::Exclude(other),
-            ] {
-                apply_hinted(database, copy, model, step, depth + 1)?;
-                let conn = rusqlite::Connection::open(copy).unwrap();
-                prop_assert!(
-                    facts_and_live_sources(&conn, marked).1.is_empty()
-                        || is_counted(&conn, last_kept(&model.standing(), marked)),
-                    "{:?} left the row of {} counted nowhere",
-                    step,
-                    marked
-                );
-            }
-            return Ok(());
-        }
-        let own = facts_and_live_sources(&conn, marked).1;
-        let reported_by_own = |named: i64| {
-            standing
-                .keys()
-                .copied()
-                .filter(|&row| row != marked && last_kept(&standing, row) == named)
-                .chain([named])
-                .any(|row| !facts_and_live_sources(&conn, row).1.is_disjoint(&own))
-        };
-        let other = transactions
-            .iter()
-            .map(|transaction| transaction.0)
-            .find(|&named| named != marked && named != kept && !reported_by_own(named))
-            .ok_or_else(|| {
-                TestCaseError::fail(format!(
-                    "the refused undo of the mark of {marked} names no copy only another source reports: {transactions:?}"
-                ))
-            })?;
-        drop(conn);
-        apply_hinted(
-            database,
-            copy,
-            model,
-            OwnerStep::Mark(other, kept),
-            depth + 1,
-        )?;
-        joined = Some(kept);
+        Err(error) => follow(database, copy, model, refused, &error, depth + 1),
     }
-    if let Some(kept) = joined {
-        apply_hinted(
-            database,
-            copy,
-            model,
-            OwnerStep::Mark(kept, marked),
-            depth + 1,
-        )?;
-    }
-    apply_hinted(database, copy, model, OwnerStep::Exclude(import), depth + 1)
-}
-
-/// Whether the database on `conn` counts `transaction`.
-fn is_counted(conn: &rusqlite::Connection, transaction: i64) -> bool {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
-        [transaction],
-        |row| row.get(0),
-    )
-    .unwrap()
-}
-
-/// The transaction the marks in `standing` lead to from `transaction`, the last of the chain.
-fn last_kept(standing: &std::collections::BTreeMap<i64, i64>, transaction: i64) -> i64 {
-    let mut last = transaction;
-    while let Some(&next) = standing.get(&last) {
-        last = next;
-    }
-    last
 }
 
 /// Follows the hint of `error`, the engine's refusal of `refused` in the state at `path` that `model` describes, on a copy of the database, so nothing changes, then checks the copy's count in both directions with [`check_counts`]. A refusal passes only when its hint names an owner's step that the journal holds and the owner can undo, or ADR-0006 lets it stand (#212, ADR-0006 decision 9).
@@ -9160,9 +8927,9 @@ fn every_order_lets_a_separation_that_would_count_a_row_twice_stand() {
     .unwrap();
 }
 
-/// #316, ADR-0006 decision 15: file B reports 101, which the owner marks as a duplicate of file A's 100, and B is imported again while the mark stands, so its row is added again and counts. Excluding A is refused, and so is the undo of the mark. The hint, mark the added copy as a duplicate of A's row, undo the first mark, mark A's row as a duplicate of B's, then exclude again, keeps the purchase counted once.
+/// #316, ADR-0006 decision 15: file B's row is marked as a duplicate of file A's and reported again while the mark stands. Excluding A is refused, and so is the undo of the mark, so A stays live.
 #[test]
-fn every_order_excludes_a_file_whose_marked_row_was_reported_again_by_another_file() {
+fn every_order_leaves_a_file_live_while_its_marked_row_was_reported_again_by_another_file() {
     every_order(vec![
         Step::Import(vec![(0, 1)]),
         Step::Import(vec![(1, 1)]),
@@ -9173,9 +8940,9 @@ fn every_order_excludes_a_file_whose_marked_row_was_reported_again_by_another_fi
     .unwrap();
 }
 
-/// #316, ADR-0006 decision 15: a third file reports both the kept row and the marked row again, and is then the only live source of the kept one and of the copy it added. Excluding it is refused, and so is the undo of the mark. The hint, mark that copy as a duplicate of the kept row, undo the first mark, mark the kept row as a duplicate of the row that counts again, then exclude again, keeps the purchase counted once.
+/// #316, ADR-0006 decision 15: a third file reports both the kept row and the marked row again and is then the only live source of the kept one. Excluding it stays refused.
 #[test]
-fn every_order_excludes_the_file_that_alone_reported_a_marked_row_and_its_kept_row_again() {
+fn every_order_leaves_the_file_live_that_alone_reported_a_marked_row_and_its_kept_row_again() {
     every_order(vec![
         Step::Import(vec![(1, 1)]),
         Step::Import(vec![(0, 1)]),
@@ -9187,35 +8954,18 @@ fn every_order_excludes_the_file_that_alone_reported_a_marked_row_and_its_kept_r
     .unwrap();
 }
 
-/// #316, ADR-0006 decision 15: file B's 101 is marked as a duplicate of file A's 100 and reported again. Excluding A is refused and changes nothing; excluding B, whose row is marked, is accepted, and so is the undo of that exclusion: the purchase is counted after each step.
+/// #316, ADR-0006 decision 15: the provider removed the kept transaction after the marked row was reported again. The undo of the mark stays refused once the later mark is undone, and excluding the import again is then accepted, as the hint says.
 #[test]
-fn every_order_excludes_the_marked_row_s_file_after_the_kept_row_s_file_was_refused() {
+fn every_order_excludes_a_file_again_once_the_later_mark_is_undone_and_the_kept_row_was_removed() {
     every_order(vec![
-        Step::Import(vec![(0, 1)]),
-        Step::Import(vec![(1, 1)]),
-        Step::Mark(1, 0),
-        Step::Reimport(1),
-        Step::Exclude(0),
-        Step::Exclude(1),
-        Step::Include(0),
-    ])
-    .unwrap();
-}
-
-/// #316, ADR-0006 decision 15: the owner took the steps the hint names and excluded file A, so the added copy's mark leads through A's row to file B's. Excluding B is refused, and its hint, undo the exclusion of A, exclude B, then exclude A again, keeps the purchase counted. The undo of A's exclusion is accepted from there too.
-#[test]
-fn every_order_excludes_the_second_file_after_the_first_one_the_marks_lead_to() {
-    every_order(vec![
-        Step::Import(vec![(0, 1)]),
+        Step::Sync(vec![(0, 1, false)]),
         Step::Import(vec![(1, 1)]),
         Step::Mark(0, 0),
-        Step::Reimport(1),
-        Step::Mark(0, 0),
-        Step::UndoMark(0),
+        Step::Reimport(0),
+        Step::Remove(0),
+        Step::Import(vec![(1, 2)]),
         Step::Mark(0, 1),
-        Step::Exclude(0),
-        Step::Exclude(1),
-        Step::Include(0),
+        Step::Exclude(2),
     ])
     .unwrap();
 }
