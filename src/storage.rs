@@ -47,7 +47,9 @@ pub(crate) use find::{Filter, FoundTransaction, TransactionState};
 pub(crate) use history::EntryId;
 pub(crate) use history::{Entry, HistoryFilter, Place};
 pub(crate) use imports::{Format, ImportId, ImportedRow};
-pub(crate) use jobs::{JOBS, Job, JobRecord, RETRY, due};
+#[cfg(test)]
+pub(crate) use jobs::JobRecord;
+pub(crate) use jobs::{JOBS, Job, RETRY, due};
 pub(crate) use journal::{Actor, BatchId, Journal, Mode, NewBatch, Operation, Record};
 pub(crate) use keys::{Key, KeyId, KeyKind};
 pub(crate) use overview::{CategorySpending, Line};

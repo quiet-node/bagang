@@ -29,7 +29,7 @@ pub(crate) enum Outcome {
     Removed,
     /// The owner removed the connection while its update was fetched, so nothing was saved.
     RemovedMeanwhile,
-    /// The sync failed and is tried again at the next poll. The reason names no secret.
+    /// The sync failed. It is tried again 15 minutes after the failure, or after the owner's repair when it needs one. The reason names no secret.
     Failed { reason: String },
 }
 
@@ -190,7 +190,7 @@ fn millis(duration: SignedDuration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// When `connection` is next synced, in milliseconds (ADR-0013 decision 8), or `None` while it waits for the owner's repair. A connection whose last sync failed is due 15 minutes after that failure, or at once when that failure lies in the future because the clock was set back or was stored before its time was kept. Otherwise it is due at once when it never synced, when the owner repaired it after its last sync, or when its last success lies in the future because the clock was set back; and else when its last success is as old as the poll's period. A repair that lies in the future because the clock was set back counts as older than the last sync.
+/// When `connection` is next synced, in milliseconds (ADR-0013 decision 8), or `None` while it waits for the owner's repair. A connection whose last sync failed is due 15 minutes after that failure, or at once when that failure lies in the future because the clock was set back or was stored before its time was kept. Otherwise it is due at once when it never synced, when the owner repaired it after its last sync, or when its last success lies in the future because the clock was set back; and else when its last success is as old as the poll's period. A repair later than `now` was finished while the poll ran, or before the clock was set back: it makes the connection due when its time comes, if that is before the poll's period ends.
 fn due_at(connection: &PolledConnection, now: i64) -> Option<i64> {
     if connection.repair_needed {
         return None;
@@ -204,14 +204,14 @@ fn due_at(connection: &PolledConnection, now: i64) -> Option<i64> {
     let Some(ok) = connection.last_ok_at else {
         return Some(i64::MIN);
     };
-    if connection
-        .repaired_at
-        .is_some_and(|repaired| repaired > ok && repaired <= now)
-        || ok > now
-    {
+    if ok > now {
         return Some(i64::MIN);
     }
-    Some(ok.saturating_add(millis(Job::BankPoll.every())))
+    let period_ends = ok.saturating_add(millis(Job::BankPoll.every()));
+    Some(match connection.repaired_at {
+        Some(repaired) if repaired > ok => repaired.min(period_ends),
+        _ => period_ends,
+    })
 }
 
 /// Whether `connection` is synced at `now`: [`due_at`] has come.

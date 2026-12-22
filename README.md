@@ -171,7 +171,7 @@ Write the full path of the backup, without `~`, and keep the quotes: the data fo
 ### Sleep, restart and logs
 
 - The server starts when you log in. On Linux it stops at your last logout unless lingering is on (see [Install](#install)).
-- The engine never keeps the machine awake and never wakes it. About once a minute it checks the clock, so a bank poll or a backup that fell due while the machine slept runs once after it wakes. A job that fails is tried again after 15 minutes.
+- The engine never keeps the machine awake and never wakes it. About once a minute it checks the clock, so a bank poll or a backup that fell due while the machine slept runs once after it wakes. A daily backup that fails is tried again after 15 minutes. After a bank fails to sync, only that bank is tried again after 15 minutes, unless it waits for you to repair it.
 - The log files are in the `logs` folder inside the data folder, one file a day, the last 14 kept. If the installed server does not start, read `~/Library/Logs/bagang.log` on macOS or run `journalctl --user -u bagang.service` on Linux. A failure before the log opens, such as a mistake in `settings.json` or a data folder that another account can open, is not in the `logs` folder. A later one, such as a port already in use, is in both.
 
 ## Production: your first real bank

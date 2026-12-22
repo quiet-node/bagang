@@ -20,7 +20,7 @@ pub(crate) enum Job {
 /// Every job, in the order a check runs them.
 pub(crate) const JOBS: [Job; 3] = [Job::Backup, Job::Optimize, Job::BankPoll];
 
-/// A job that failed is due again this long after it failed (ADR-0015 decision 8).
+/// A job that failed is due again this long after it failed. The bank poll is the exception: it is due again when its first connection is, and this is how long a connection that failed waits (ADR-0015 decision 8, ADR-0013 decision 8).
 pub(crate) const RETRY: SignedDuration = SignedDuration::from_mins(15);
 
 impl Job {
@@ -116,9 +116,14 @@ impl Database {
         receiver
     }
 
-    /// Records a run as [`Database::record_job`] does, and logs a failure to record it: the job itself has run either way.
-    pub(crate) async fn record_run(&self, job: Job, at: Timestamp, outcome: Result<(), String>) {
-        log_unrecorded(job, self.record_job(job, at, outcome).await);
+    /// Records a run as [`Database::record_job`] does, and logs a failure to record it: the job itself has run either way. Returns whether the run was recorded.
+    pub(crate) async fn record_run(
+        &self,
+        job: Job,
+        at: Timestamp,
+        outcome: Result<(), String>,
+    ) -> bool {
+        log_unrecorded(job, self.record_job(job, at, outcome).await)
     }
 
     /// Records a bank poll at `at` as [`Database::record_run`] does, whatever its result with the next try as long after `at` as `wait` answers for the connections stored then. A connect or a repair is saved either before this record, so `wait` sees it, or after it, so it makes the poll due itself.
@@ -127,13 +132,13 @@ impl Database {
         at: Timestamp,
         outcome: Result<(), String>,
         wait: impl FnOnce(&[PolledConnection]) -> SignedDuration + Send + 'static,
-    ) {
+    ) -> bool {
         let recorded = self
             .record_with(Job::BankPoll, at, outcome, |reader| {
                 Ok(wait(&reader.connections_to_poll()?))
             })
             .await;
-        log_unrecorded(Job::BankPoll, recorded);
+        log_unrecorded(Job::BankPoll, recorded)
     }
 
     /// Runs `PRAGMA optimize` on the write connection (ADR-0011 decision 6).
@@ -149,17 +154,18 @@ impl Database {
     }
 }
 
-/// Logs that a run of `job` could not be recorded, when `recorded` says so.
+/// Logs that a run of `job` could not be recorded, when `recorded` says so. Returns whether it was recorded.
 fn log_unrecorded(
     job: Job,
     recorded: Result<Result<(), StorageError>, tokio::sync::oneshot::error::RecvError>,
-) {
+) -> bool {
     let reason = match recorded {
-        Ok(Ok(())) => return,
+        Ok(Ok(())) => return true,
         Ok(Err(error)) => format!("{error:?}"),
         Err(error) => error.to_string(),
     };
     tracing::error!(reason = %reason, op = job.name(), "a scheduled job's run could not be recorded");
+    false
 }
 
 /// A job's row before its times are checked.
