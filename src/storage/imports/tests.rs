@@ -1273,7 +1273,7 @@ fn a_sync_link_is_journaled_in_the_sync_batch_and_the_transaction_held_gets_no_n
         journal,
         [(
             "transaction_link_id",
-            serde_json::json!({"transaction": 1, "provider_connection": bank.connection.0, "source_identifier": "p-1"})
+            serde_json::json!({"transaction": 1, "provider_connection": bank.connection.0, "provider_account": "acct-1", "source_identifier": "p-1"})
         )]
     );
 }

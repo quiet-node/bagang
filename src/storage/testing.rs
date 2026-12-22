@@ -575,8 +575,8 @@ pub(crate) fn add_transaction(
     .unwrap();
     let id = conn.last_insert_rowid();
     conn.execute(
-        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier)
-         SELECT ?1, provider_connection_id, 'transaction-' || ?1 FROM accounts WHERE id = ?2",
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier)
+         SELECT ?1, provider_connection_id, provider_account, 'transaction-' || ?1 FROM accounts WHERE id = ?2",
         rusqlite::params![id, account.0],
     )
     .unwrap();

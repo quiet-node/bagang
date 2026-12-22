@@ -509,7 +509,7 @@ fn step_12_indexes_links_by_transaction_and_keeps_each_link_unique_among_those_n
          INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier, removed_at) VALUES (1, 1, 't-1', 5);",
     )
     .unwrap();
-    run(&mut conn, STEPS).unwrap();
+    run(&mut conn, &before_step(13)).unwrap();
     let columns: Vec<String> = conn
         .prepare(
             "SELECT name FROM pragma_index_info('transaction_links_by_transaction') ORDER BY seqno",

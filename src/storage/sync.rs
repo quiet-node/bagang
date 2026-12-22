@@ -11,13 +11,14 @@ use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
-/// The transaction held that a posted transaction of account `?1`, with amount `?2` on posted date `?3`, matches for provider connection `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and with no live link to the connection, whatever its other links. The one the most live sources report is taken first; among those no live source reports, one that holds a category is taken before one that holds none, so a purchase sent again is counted on the copy that holds its category; then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
+/// The transaction held that a posted transaction of account `?1`, with amount `?2` on posted date `?3`, matches for provider connection `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and with no live link to the account's live feed on the connection, whatever its other links, so a purchase only an ended feed of the account links is matched (ADR-0023 decision 18). The one the most live sources report is taken first; among those no live source reports, one that holds a category is taken before one that holds none, so a purchase sent again is counted on the copy that holds its category; then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
 pub(super) const MATCH: &str = "SELECT id FROM transactions
      WHERE account_id = ?1 AND amount = ?2 AND posted_date = ?3
          AND state = 'posted' AND duplicate_of_id IS NULL
          AND NOT EXISTS (
              SELECT 1 FROM transaction_links
              WHERE transaction_links.transaction_id = transactions.id AND transaction_links.provider_connection_id = ?4
+                 AND transaction_links.provider_account = (SELECT provider_account FROM accounts WHERE id = ?1)
                  AND transaction_links.removed_at IS NULL
          )
      ORDER BY (
@@ -35,6 +36,14 @@ pub(super) const MATCH: &str = "SELECT id FROM transactions
 )]
 #[serde(transparent)]
 pub(crate) struct ConnectionId(pub(crate) i64);
+
+/// One provider account of one connection, the source a provider link names (ADR-0023 decision 5). An account row names its live feed; a feed whose identifier the provider replaced has ended.
+#[derive(Clone, Copy)]
+struct Feed<'a> {
+    connection: ConnectionId,
+    /// The provider's identifier for the account.
+    account: &'a str,
+}
 
 /// A transaction's identifier.
 #[derive(
@@ -414,6 +423,8 @@ struct Held {
     transaction: TransactionId,
     removed_at: Option<i64>,
     facts: Facts,
+    /// The provider's identifier for the account of the link's feed.
+    provider_account: String,
 }
 
 /// Another copy of a purchase that a connection reports: its live link, the identifier it holds, and the transaction it joins.
@@ -511,10 +522,20 @@ impl Journal<'_> {
             else {
                 continue;
             };
+            let feed = Feed {
+                connection,
+                account: &transaction.account_id,
+            };
             let reported = Facts::reported(account, transaction);
+            // The transaction already has the live feed's link under another identifier, so this report is another purchase.
+            let another = held.provider_account != feed.account
+                && self.has_live_link(feed, held.transaction)?;
+            if !another {
+                self.name_feed(&held, feed)?;
+            }
             let rematch = held.facts.amount != reported.amount
                 || held.facts.posted_date != reported.posted_date;
-            let refresh = if self.corrects_shared(connection, &held, &reported)? {
+            let refresh = if another || self.corrects_shared(feed, &held, &reported)? {
                 Refresh::Shared(held.transaction, self.category_of(held.transaction)?)
             } else {
                 if self.update(&held, &reported)? {
@@ -552,11 +573,15 @@ impl Journal<'_> {
                 &transaction.transaction_id,
                 Resolution::Readable,
             )?;
+            let feed = Feed {
+                connection,
+                account: &transaction.account_id,
+            };
             let reported = Facts::reported(account, transaction);
             let refresh = refreshed.get(transaction.transaction_id.as_str()).copied();
             let id = if let Some(Refresh::Applied(rematch)) = refresh {
                 self.match_again(
-                    connection,
+                    feed,
                     &transaction.transaction_id,
                     &reported,
                     rematch,
@@ -565,11 +590,11 @@ impl Journal<'_> {
             } else if let Some(Refresh::Shared(left, category)) = refresh {
                 let id = if let Some(matched) = self.matching(connection, &reported)? {
                     applied.linked += 1;
-                    self.link(connection, matched, &transaction.transaction_id)?;
+                    self.link(feed, matched, &transaction.transaction_id)?;
                     matched
                 } else {
                     applied.added += 1;
-                    self.add(connection, &transaction.transaction_id, &reported)?
+                    self.add(feed, &transaction.transaction_id, &reported)?
                 };
                 self.carry(left, category, id)?;
                 id
@@ -582,15 +607,16 @@ impl Journal<'_> {
                 match (held, matched) {
                     (Some(held), Some(matched)) if matched != held.transaction => {
                         applied.linked += 1;
-                        self.link(connection, matched, &transaction.transaction_id)?;
+                        self.link(feed, matched, &transaction.transaction_id)?;
                         supplied.push(matched);
                         matched
                     }
                     (Some(held), _)
                         if held.removed_at.is_none()
-                            || (!self.has_live_link(connection, held.transaction)?
-                                && !self.corrects_shared(connection, &held, &reported)?) =>
+                            || (!self.has_live_link(feed, held.transaction)?
+                                && !self.corrects_shared(feed, &held, &reported)?) =>
                     {
+                        self.name_feed(&held, feed)?;
                         if self.update(&held, &reported)? {
                             applied.updated += 1;
                         }
@@ -598,13 +624,13 @@ impl Journal<'_> {
                     }
                     (_, Some(matched)) => {
                         applied.linked += 1;
-                        self.link(connection, matched, &transaction.transaction_id)?;
+                        self.link(feed, matched, &transaction.transaction_id)?;
                         supplied.push(matched);
                         matched
                     }
                     (_, None) => {
                         applied.added += 1;
-                        let id = self.add(connection, &transaction.transaction_id, &reported)?;
+                        let id = self.add(feed, &transaction.transaction_id, &reported)?;
                         supplied.push(id);
                         id
                     }
@@ -710,7 +736,7 @@ impl Journal<'_> {
             .tx
             .query_row(
                 "SELECT transaction_links.id, transaction_id, removed_at, account_id, amount, posted_date, authorized_date,
-                        description, state
+                        description, state, provider_account
                  FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
                  WHERE provider_connection_id = ?1 AND source_identifier = ?2
                  ORDER BY removed_at IS NOT NULL, transaction_links.id DESC
@@ -729,6 +755,7 @@ impl Journal<'_> {
                             description: row.get(7)?,
                             state: state(&row.get::<_, String>(8)?)?,
                         },
+                        provider_account: row.get(9)?,
                     })
                 },
             )
@@ -759,10 +786,10 @@ impl Journal<'_> {
             .optional()?)
     }
 
-    /// Stores a new transaction and its link to this connection, each with its journal entry.
+    /// Stores a new transaction and its link to `feed`, each with its journal entry.
     fn add(
         &mut self,
-        connection: ConnectionId,
+        feed: Feed<'_>,
         identifier: &str,
         facts: &Facts,
     ) -> Result<TransactionId, StorageError> {
@@ -785,25 +812,43 @@ impl Journal<'_> {
             None,
             Some(&facts.row()),
         )?;
-        self.link(connection, transaction, identifier)?;
+        self.link(feed, transaction, identifier)?;
         Ok(transaction)
     }
 
-    /// Links `transaction` to this connection under `identifier`, and journals the link.
+    /// Links `transaction` to `feed` under `identifier`, and journals the link.
     fn link(
         &mut self,
-        connection: ConnectionId,
+        feed: Feed<'_>,
         transaction: TransactionId,
         identifier: &str,
     ) -> Result<(), StorageError> {
         self.tx.execute(
-            "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (?1, ?2, ?3)",
-            params![transaction.0, connection.0, identifier],
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![transaction.0, feed.connection.0, feed.account, identifier],
         )?;
         let link = LinkId(self.tx.last_insert_rowid());
-        let row = json!({"transaction": transaction.0, "provider_connection": connection.0, "source_identifier": identifier});
+        let row = json!({"transaction": transaction.0, "provider_connection": feed.connection.0, "provider_account": feed.account, "source_identifier": identifier});
         self.record(Record::TransactionLink(link), None, None, Some(&row))?;
         Ok(())
+    }
+
+    /// Makes the held link name `feed`, which now reports its identifier, and journals the change. A link that already names it changes nothing.
+    fn name_feed(&mut self, held: &Held, feed: Feed<'_>) -> Result<(), StorageError> {
+        if held.provider_account == feed.account {
+            return Ok(());
+        }
+        self.tx.execute(
+            "UPDATE transaction_links SET provider_account = ?1 WHERE id = ?2",
+            params![feed.account, held.link.0],
+        )?;
+        self.record(
+            Record::TransactionLink(held.link),
+            Some("provider_account"),
+            Some(&json!(held.provider_account)),
+            Some(&json!(feed.account)),
+        )
     }
 
     /// Applies the provider's facts to a transaction it already supplied, journaling each fact that changed, and makes a link the connection had removed live again. Returns whether anything changed.
@@ -850,39 +895,40 @@ impl Journal<'_> {
         Ok(changed || revived)
     }
 
-    /// Whether `transaction` has a live link to this connection.
+    /// Whether `transaction` has a live link to `feed`.
     fn has_live_link(
         &self,
-        connection: ConnectionId,
+        feed: Feed<'_>,
         transaction: TransactionId,
     ) -> Result<bool, StorageError> {
         Ok(self.tx.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM transaction_links
-                 WHERE transaction_id = ?1 AND provider_connection_id = ?2 AND removed_at IS NULL
+                 WHERE transaction_id = ?1 AND provider_connection_id = ?2 AND provider_account = ?3
+                     AND removed_at IS NULL
              )",
-            params![transaction.0, connection.0],
+            params![transaction.0, feed.connection.0, feed.account],
             |row| row.get(0),
         )?)
     }
 
-    /// The transaction this connection reports under `identifier`, whose facts this update applied before its removals. When `rematch`, because the update changed its amount or posted date, it is matched again as a newly reported one would be (ADR-0006 decision 6): when another transaction of the new facts, which the connection does not report, has more live sources than the held one has besides this connection, the connection's link moves to it, unless the held one is counted and, with the link left on it, no purchase of the new facts is counted more often than the live source that reports the most of its copies, as [`Journal::counted_beyond_reported`] counts them, a source's rows marked as a duplicate of a copy included: then the move would count one of the purchases a source reports no more. The move is added to `moved` as (copy, transaction kept) for its category to carry.
+    /// The transaction `feed` reports under `identifier`, whose facts this update applied before its removals. When `rematch`, because the update changed its amount or posted date, it is matched again as a newly reported one would be (ADR-0006 decision 6): when another transaction of the new facts, which the feed does not report, has more live sources than the held one has besides this feed, the feed's link moves to it, unless the held one is counted and, with the link left on it, no purchase of the new facts is counted more often than the live source that reports the most of its copies, as [`Journal::counted_beyond_reported`] counts them, a source's rows marked as a duplicate of a copy included: then the move would count one of the purchases a source reports no more. The move is added to `moved` as (copy, transaction kept) for its category to carry.
     fn match_again(
         &mut self,
-        connection: ConnectionId,
+        feed: Feed<'_>,
         identifier: &str,
         reported: &Facts,
         rematch: bool,
         moved: &mut Vec<(TransactionId, TransactionId)>,
     ) -> Result<TransactionId, StorageError> {
         let held = self
-            .held(connection, identifier)?
+            .held(feed.connection, identifier)?
             .filter(|held| held.removed_at.is_none())
             .ok_or_else(|| StorageError::Internal("a refreshed link is no longer live".into()))?;
         if !rematch {
             return Ok(held.transaction);
         }
-        let Some(matched) = self.matching(connection, reported)? else {
+        let Some(matched) = self.matching(feed.connection, reported)? else {
             return Ok(held.transaction);
         };
         let (more, counted): (bool, bool) = self.tx.query_row(
@@ -901,15 +947,15 @@ impl Journal<'_> {
             return Ok(held.transaction);
         }
         self.end(held.link)?;
-        self.link(connection, matched, identifier)?;
+        self.link(feed, matched, identifier)?;
         moved.push((held.transaction, matched));
         Ok(matched)
     }
 
-    /// Whether `reported` changes the amount or posted date of the transaction `held` joins while a source other than this connection links it, whatever the state of that link: a file import, excluded or not, or another provider connection, whether or not it removed the transaction. Such a correction never rewrites the transaction (ADR-0006 decision 14).
+    /// Whether `reported` changes the amount or posted date of the transaction `held` joins while a source other than `feed` links it, whatever the state of that link: a file import, excluded or not, or another feed, of this connection or another, whether or not it removed the transaction. Such a correction never rewrites the transaction (ADR-0006 decision 14).
     fn corrects_shared(
         &self,
-        connection: ConnectionId,
+        feed: Feed<'_>,
         held: &Held,
         reported: &Facts,
     ) -> Result<bool, StorageError> {
@@ -919,14 +965,20 @@ impl Journal<'_> {
         Ok(self.tx.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM transaction_links
-                 WHERE transaction_id = ?1 AND (provider_connection_id IS NULL OR provider_connection_id <> ?2)
+                 WHERE transaction_id = ?1 AND id <> ?2
+                     AND (provider_connection_id IS NOT ?3 OR provider_account IS NOT ?4)
              )",
-            params![held.transaction.0, connection.0],
+            params![
+                held.transaction.0,
+                held.link.0,
+                feed.connection.0,
+                feed.account
+            ],
             |row| row.get(0),
         )?)
     }
 
-    /// Ends this connection's link to the transaction it removed or corrected (ADR-0006 decisions 11 and 14), and every live link to that transaction from a removed connection (ADR-0013 decision 13). When another live source still reports that transaction, and the connection reports another copy of the same purchase that fewer other live sources report, under an identifier not in `shared`, the connection's link to that copy moves to the transaction it removed, so the copies each source reports stay nested and the purchase is counted once, and the move is added to `moved` as (copy, transaction kept) for its category to carry. Returns whether a live link ended.
+    /// Ends this connection's link to the transaction it removed or corrected (ADR-0006 decisions 11 and 14), and, when the link's feed is the live feed of the transaction's account, every live link to that transaction from a removed connection (ADR-0013 decision 13) or from an ended feed of this connection. A withdrawal for an ended feed ends that feed's link only. When another live source still reports that transaction, and the link's feed reports another copy of the same purchase that fewer other live sources report, under an identifier not in `shared`, the feed's link to that copy moves to the transaction it removed, so the copies each source reports stay nested and the purchase is counted once, and the move is added to `moved` as (copy, transaction kept) for its category to carry. Returns whether a live link ended.
     fn end_link(
         &mut self,
         connection: ConnectionId,
@@ -937,28 +989,47 @@ impl Journal<'_> {
         let link = self
             .tx
             .query_row(
-                "SELECT id, transaction_id FROM transaction_links
-                 WHERE provider_connection_id = ?1 AND source_identifier = ?2 AND removed_at IS NULL",
+                "SELECT links.id, links.transaction_id, links.provider_account,
+                        accounts.provider_connection_id IS links.provider_connection_id
+                            AND accounts.provider_account IS links.provider_account
+                 FROM transaction_links AS links
+                 JOIN transactions ON transactions.id = links.transaction_id
+                 JOIN accounts ON accounts.id = transactions.account_id
+                 WHERE links.provider_connection_id = ?1 AND links.source_identifier = ?2 AND links.removed_at IS NULL",
                 params![connection.0, identifier],
-                |row| Ok((LinkId(row.get(0)?), TransactionId(row.get(1)?))),
+                |row| {
+                    Ok((
+                        LinkId(row.get(0)?),
+                        TransactionId(row.get(1)?),
+                        row.get::<_, String>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((link, removed)) = link else {
+        let Some((link, removed, account, live)) = link else {
             return Ok(false);
         };
         self.end(link)?;
-        self.end_removed_connections_links(removed)?;
-        if let Some(copy) = self.fewer_reported_copy(connection, removed, shared)? {
+        if live {
+            self.end_ended_feeds_links(connection, removed)?;
+        }
+        let feed = Feed {
+            connection,
+            account: &account,
+        };
+        if let Some(copy) = self.fewer_reported_copy(feed, removed, shared)? {
             self.end(copy.link)?;
-            self.link(connection, removed, &copy.identifier)?;
+            self.link(feed, removed, &copy.identifier)?;
             moved.push((copy.transaction, removed));
         }
         Ok(true)
     }
 
-    /// Ends every live link to `transaction` from a removed connection, each with its journal entry: the live connection alone decides whether a purchase it reported still exists (ADR-0013 decision 13).
-    fn end_removed_connections_links(
+    /// Ends every live link to `transaction` from a removed connection or from `connection`, whose live feed's link has ended, each with its journal entry: the live feed alone decides whether a purchase it reported still exists (ADR-0013 decision 13).
+    fn end_ended_feeds_links(
         &mut self,
+        connection: ConnectionId,
         transaction: TransactionId,
     ) -> Result<(), StorageError> {
         let links = {
@@ -966,10 +1037,12 @@ impl Journal<'_> {
                 "SELECT transaction_links.id FROM transaction_links
                  JOIN provider_connections ON provider_connections.id = transaction_links.provider_connection_id
                  WHERE transaction_links.transaction_id = ?1 AND transaction_links.removed_at IS NULL
-                     AND provider_connections.removed_at IS NOT NULL
+                     AND (provider_connections.removed_at IS NOT NULL OR provider_connections.id = ?2)
                  ORDER BY transaction_links.id",
             )?;
-            let rows = statement.query_map(params![transaction.0], |row| row.get(0).map(LinkId))?;
+            let rows = statement.query_map(params![transaction.0, connection.0], |row| {
+                row.get(0).map(LinkId)
+            })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
         for link in links {
@@ -978,34 +1051,42 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// Nests again the copies of each purchase that `import` reports, once the owner's undo of the exclusion `exclusion` made it live again (ADR-0006 decision 13). For each transaction the import links that a provider connection no longer links live, the connection's link to a copy of the same purchase that fewer other live sources report moves to it, as a removal moves it (decision 11), and the copy's category carries. A purchase the import reports that is still counted more often than the live source that reports the most of its copies, as [`Journal::counted_beyond_reported`] counts them, refuses the undo with [`StorageError::UndoWouldCountTwice`], naming its counted copies, and the caller's error rolls the whole batch back.
+    /// Nests again the copies of each purchase that `import` reports, once the owner's undo of the exclusion `exclusion` made it live again (ADR-0006 decision 13). For each transaction the import links that a feed no longer links live, the feed's link to a copy of the same purchase that fewer other live sources report moves to it, as a removal moves it (decision 11), and the copy's category carries. A purchase the import reports that is still counted more often than the live source that reports the most of its copies, as [`Journal::counted_beyond_reported`] counts them, refuses the undo with [`StorageError::UndoWouldCountTwice`], naming its counted copies, and the caller's error rolls the whole batch back.
     pub(super) fn nest_again(
         &mut self,
         exclusion: BatchId,
         import: super::ImportId,
     ) -> Result<(), StorageError> {
-        let ended: Vec<(TransactionId, ConnectionId)> = {
+        let ended: Vec<(TransactionId, ConnectionId, String)> = {
             let mut statement = self.tx.prepare(
-                "SELECT DISTINCT imported.transaction_id, ended.provider_connection_id
+                "SELECT DISTINCT imported.transaction_id, ended.provider_connection_id, ended.provider_account
                  FROM transaction_links AS imported
                  JOIN transaction_links AS ended ON ended.transaction_id = imported.transaction_id
                      AND ended.provider_connection_id IS NOT NULL AND ended.removed_at IS NOT NULL
                  WHERE imported.file_import_id = ?1
-                 ORDER BY imported.transaction_id, ended.provider_connection_id",
+                 ORDER BY imported.transaction_id, ended.provider_connection_id, ended.provider_account",
             )?;
             let rows = statement.query_map(params![import.0], |row| {
-                Ok((TransactionId(row.get(0)?), ConnectionId(row.get(1)?)))
+                Ok((
+                    TransactionId(row.get(0)?),
+                    ConnectionId(row.get(1)?),
+                    row.get(2)?,
+                ))
             })?;
             rows.collect::<Result<_, _>>()?
         };
         let mut moved = Vec::new();
-        for (transaction, connection) in ended {
-            if self.has_live_link(connection, transaction)? {
+        for (transaction, connection, account) in ended {
+            let feed = Feed {
+                connection,
+                account: &account,
+            };
+            if self.has_live_link(feed, transaction)? {
                 continue;
             }
-            if let Some(copy) = self.fewer_reported_copy(connection, transaction, &[])? {
+            if let Some(copy) = self.fewer_reported_copy(feed, transaction, &[])? {
                 self.end(copy.link)?;
-                self.link(connection, transaction, &copy.identifier)?;
+                self.link(feed, transaction, &copy.identifier)?;
                 moved.push((copy.transaction, transaction));
             }
         }
@@ -1046,10 +1127,10 @@ impl Journal<'_> {
         )
     }
 
-    /// The connection's live link to the copy of the same purchase as `removed` that the fewest live sources report, under an identifier not in `shared`, when `removed` is posted and not marked as a duplicate, and fewer other live sources report that copy than still report `removed`. A copy is a posted transaction of the same account, amount and posted date, not marked as a duplicate.
+    /// The live link of `feed` to the copy of the same purchase as `removed` that the fewest live sources report, under an identifier not in `shared`, when `removed` is posted and not marked as a duplicate, and fewer other live sources report that copy than still report `removed`. A copy is a posted transaction of the same account, amount and posted date, not marked as a duplicate.
     fn fewer_reported_copy(
         &self,
-        connection: ConnectionId,
+        feed: Feed<'_>,
         removed: TransactionId,
         shared: &[&str],
     ) -> Result<Option<OtherCopy>, StorageError> {
@@ -1060,19 +1141,21 @@ impl Journal<'_> {
                      AND copies.amount = removed.amount AND copies.posted_date = removed.posted_date
                      AND copies.state = 'posted' AND copies.duplicate_of_id IS NULL AND copies.id <> removed.id
                  JOIN transaction_links AS copy_links ON copy_links.transaction_id = copies.id
-                     AND copy_links.provider_connection_id = ?2 AND copy_links.removed_at IS NULL
+                     AND copy_links.provider_connection_id = ?2 AND copy_links.provider_account = ?3
+                     AND copy_links.removed_at IS NULL
                  WHERE removed.id = ?1 AND removed.state = 'posted' AND removed.duplicate_of_id IS NULL
                      AND (SELECT count(*) FROM live_transaction_links WHERE transaction_id = copies.id) - 1
                          < (SELECT count(*) FROM live_transaction_links WHERE transaction_id = removed.id)
                  ORDER BY (SELECT count(*) FROM live_transaction_links WHERE transaction_id = copies.id), copies.id DESC",
         )?;
-        let copies = statement.query_map(params![removed.0, connection.0], |row| {
-            Ok(OtherCopy {
-                link: LinkId(row.get(0)?),
-                identifier: row.get(1)?,
-                transaction: TransactionId(row.get(2)?),
-            })
-        })?;
+        let copies =
+            statement.query_map(params![removed.0, feed.connection.0, feed.account], |row| {
+                Ok(OtherCopy {
+                    link: LinkId(row.get(0)?),
+                    identifier: row.get(1)?,
+                    transaction: TransactionId(row.get(2)?),
+                })
+            })?;
         for copy in copies {
             let copy = copy?;
             if !shared.contains(&copy.identifier.as_str()) {

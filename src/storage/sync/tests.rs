@@ -927,7 +927,7 @@ fn a_transaction_another_live_source_reports_stays_counted_after_a_removal() {
     setup
         .raw()
         .execute(
-            "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (?1, ?2, 'other-1')",
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (?1, ?2, 'account-other', 'other-1')",
             [id.0, other.0],
         )
         .unwrap();
@@ -1590,19 +1590,19 @@ fn a_link_keeps_what_it_joins_and_its_identifier_is_unique_within_its_source() {
     );
     refused(
         &conn,
-        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (2, 1, 't-1')",
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (2, 1, 'account-checking-1', 't-1')",
     );
     refused(
         &conn,
-        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-3')",
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (1, 1, 'account-checking-1', 't-3')",
     );
     refused(
         &conn,
-        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, NULL, 't-4')",
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (1, NULL, 'account-checking-1', 't-4')",
     );
     refused(
         &conn,
-        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, NULL)",
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (1, 1, 'account-checking-1', NULL)",
     );
 }
 
@@ -1622,12 +1622,12 @@ fn an_ended_link_leaves_its_identifier_and_its_transaction_free_for_a_live_link_
     let conn = setup.raw();
     conn.execute_batch(
         "UPDATE transaction_links SET removed_at = 1 WHERE id = 1;
-         INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-1');",
+         INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (1, 1, 'account-checking-1', 't-1');",
     )
     .unwrap();
     refused(
         &conn,
-        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-2')",
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (1, 1, 'account-checking-1', 't-2')",
     );
     refused(
         &conn,
@@ -2739,7 +2739,7 @@ fn the_undo_of_a_mark_across_an_ended_and_a_live_feed_is_refused_when_it_would_c
     );
     let (batch, _) = setup
         .owner(Operation::MarkDuplicate, |journal| {
-            journal.mark_duplicate(TransactionId(2), TransactionId(1))
+            journal.mark_duplicate(TransactionId(1), TransactionId(2))
         })
         .unwrap();
     setup.apply(
@@ -2753,6 +2753,29 @@ fn the_undo_of_a_mark_across_an_ended_and_a_live_feed_is_refused_when_it_would_c
         matches!(undone, Err(StorageError::UndoWouldCountTwice { .. })),
         "each feed reports one purchase of 5.00"
     );
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+#[test]
+fn the_undo_of_a_mark_on_a_copy_whose_link_moved_to_the_ended_feed_s_purchase_counts_it_once() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 600)],
+    );
+    let (batch, _) = setup
+        .owner(Operation::MarkDuplicate, |journal| {
+            journal.mark_duplicate(TransactionId(2), TransactionId(1))
+        })
+        .unwrap();
+    setup.apply(
+        update(vec![], vec![from_new_feed("n-1", 500)], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+    let mark = batch.unwrap();
+    setup
+        .owner(Operation::Undo, move |journal| journal.owner_undo(mark))
+        .unwrap();
     assert_eq!(setup.counted_amounts(), [500]);
 }
 
