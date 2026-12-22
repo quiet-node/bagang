@@ -1049,3 +1049,48 @@ fn step_16_adds_when_a_connection_s_sync_last_failed_and_keeps_every_connection(
     )
     .unwrap();
 }
+
+/// Step 17 keeps the access token of a connection until Plaid removed it, and marks each cancelled connect Plaid needs to be asked nothing more about (ADR-0013 decision 5). One cancelled before the step is marked as set aside, as the engine never learned what became of it.
+#[test]
+fn step_17_keeps_connections_to_remove_and_settles_the_sign_ins_cancelled_before_it() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(17)).unwrap();
+    let prior = user_version(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sign_in_sessions (id, kind, link_token, url, created_at, expires_at, state, ended_at)
+             VALUES (1, 'connect', 'link-1', 'url-1', 1, 9, 'cancelled', 2), (2, 'connect', 'link-2', 'url-2', 1, 9, 'expired', 2);
+         INSERT INTO sign_in_sessions (id, kind, link_token, url, created_at, expires_at, state)
+             VALUES (3, 'connect', 'link-3', 'url-3', 1, 9, 'waiting');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: prior,
+            to: SCHEMA_VERSION
+        }
+    );
+    let settled: Vec<(i64, i64)> = conn
+        .prepare("SELECT id, settled FROM sign_in_sessions ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(settled, [(1, 2), (2, 0), (3, 0)]);
+    conn.execute_batch(
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('token-1', 'sandbox'), ('token-2', 'production')",
+    )
+    .unwrap();
+    for refused in [
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('token-1', 'sandbox')",
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('', 'sandbox')",
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES (NULL, 'sandbox')",
+        "INSERT INTO connections_to_remove (access_token) VALUES ('token-3')",
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('token-3', 'development')",
+        "UPDATE sign_in_sessions SET settled = 3",
+        "UPDATE sign_in_sessions SET settled = NULL",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
+    }
+}

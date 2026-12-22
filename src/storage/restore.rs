@@ -6,11 +6,15 @@ use super::backup::{BackupError, Kind, Temporary, passes_quick_check, safety_bac
 use super::connection::{self, Role};
 use super::journal::{self, Actor, Mode, NewBatch, Operation};
 use super::keys::CarriedKey;
+use super::sign_in::{DroppedConnection, KEEP_DROPPED};
+use super::sync::environment;
 use super::{
     Account, AccountId, ConnectionId, Database, NewerDatabase, Reader, SafetyBackup, SignInId,
     StorageError, upgrade, worker,
 };
 use crate::plaid::Environment;
+use crate::secret::Secret;
+use crate::sign_in::RESULT_KEPT;
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BTreeSet, HashSet};
@@ -39,9 +43,9 @@ pub(crate) enum RestoreError {
     /// A bank sign-in is open, so its token could be written into a database about to be replaced (ADR-0017 decision 15).
     #[error("bank sign-in {} is open; finish or cancel it before a restore", id.0)]
     SignInWaiting { id: SignInId },
-    /// Plaid keys are stored, and the backup holds a provider connection made in another Plaid environment (ADR-0017 decision 15, ADR-0013 decision 12).
+    /// The backup holds a provider connection, one still to be removed at Plaid, or a cancelled bank sign-in that may still make one, of another Plaid environment than `keys`: that of the stored Plaid keys or, with none stored, that of what the restore carries over (ADR-0017 decision 15, ADR-0013 decision 12).
     #[error(
-        "the backup holds bank connections made in Plaid's {} environment, and the stored Plaid keys belong to the {} environment",
+        "the backup holds bank connections, or a cancelled bank sign-in that may still make one, of Plaid's {} environment, and this data folder belongs to the {} environment",
         backup.as_str(),
         keys.as_str()
     )]
@@ -99,6 +103,7 @@ impl Database {
             writer: worker::Worker::closed("bagang-writer"),
             path: path.to_path_buf(),
             maintenance: tokio::sync::Mutex::new(()),
+            environment: tokio::sync::Mutex::new(()),
             newer: std::sync::Mutex::new(Some(newer)),
             steps,
         }
@@ -109,7 +114,7 @@ impl Database {
         *self.newer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Checks the backup at `backup` as a restore of it would, with `keys` the environment of the stored Plaid keys, and names every provider connection the restore would lose. It reads both databases on connections of its own, so it runs while the database waits for a restore too, and it changes nothing.
+    /// Checks the backup at `backup` as a restore of it would, with `keys` the environment of the stored Plaid keys, and names every provider connection the restore would lose. It is given no time, so it leaves a cancelled bank sign-in of another environment to the restore. It reads both databases on connections of its own, so it runs while the database waits for a restore too, and it changes nothing.
     pub(crate) async fn lost_connections(
         self: &Arc<Self>,
         backup: &Path,
@@ -154,21 +159,25 @@ impl Database {
         .map_err(|error| StorageError::Internal(Box::new(error)))?
     }
 
-    /// Checks the backup at `backup` as `check_copy` does, reading the backup itself.
+    /// Checks the backup at `backup` as `check_copy` does, reading the backup itself and comparing no cancelled bank sign-in.
     fn check(&self, backup: &Path, keys: Option<Environment>) -> Result<Connection, RestoreError> {
-        self.check_copy(backup, backup, keys)
+        self.check_copy(backup, backup, keys, None)
     }
 
-    /// Checks the backup at `backup` by reading `read`, the backup itself or a copy of it, and, when Plaid keys of the environment `keys` are stored, refuses one holding a provider connection made in another environment. Returns a read-only connection to `read`.
+    /// Checks the backup at `backup` by reading `read`, the backup itself or a copy of it, and refuses one holding a provider connection, one still to be removed at Plaid, or a cancelled bank sign-in that may still make one, of another environment than `keys`, that of the stored Plaid keys. With no keys stored, it compares with what the restore carries over instead, so one database never holds both environments. A cancelled bank sign-in may still make a connection when its address expires after `since`; with none given, no cancelled one is compared. Returns a read-only connection to `read`.
     fn check_copy(
         &self,
         backup: &Path,
         read: &Path,
         keys: Option<Environment>,
+        since: Option<Timestamp>,
     ) -> Result<Connection, RestoreError> {
         let checked = check_backup(backup, read, self.steps)?;
-        if let Some(keys) = keys
-            && let Some(&other) = environments(&checked)?.iter().find(|held| **held != keys)
+        let carried = carried(&self.path)?;
+        if let Some(keys) = keys.or_else(|| carried.environment(since))
+            && let Some(&other) = environments(&checked, &carried, since)?
+                .iter()
+                .find(|held| **held != keys)
         {
             return Err(RestoreError::EnvironmentMismatch {
                 backup: other,
@@ -189,7 +198,7 @@ impl Database {
     ) -> Result<Restored, RestoreError> {
         let prepared = Temporary::create(&self.path).map_err(internal)?;
         copy_backup(backup, &prepared.0)?;
-        let checked = self.check_copy(backup, &prepared.0, keys)?;
+        let checked = self.check_copy(backup, &prepared.0, keys, Some(now - RESULT_KEPT))?;
         let was_ready = self.newer().is_none();
         if was_ready {
             // The readers close first and the writer last: the last connection to close checkpoints the write-ahead file, which a read-only connection cannot do.
@@ -369,12 +378,34 @@ fn made_by_sqlite(object: &SchemaObject) -> bool {
     })
 }
 
-/// The Plaid environment of each provider connection the database on `conn` holds, removed ones included, each named once. A database older than provider connections holds none.
-fn environments(conn: &Connection) -> Result<Vec<Environment>, StorageError> {
+/// The Plaid environment of each provider connection the database on `conn` holds, removed ones included, of each one still to be removed at Plaid, and of each cancelled connect that may still make one: its address expires after `since`, and neither it nor `carried` holds it as settled. With no `since`, no cancelled connect is read. A database of an older engine can lack either table.
+fn environments(
+    conn: &Connection,
+    carried: &Carried,
+    since: Option<Timestamp>,
+) -> Result<Vec<Environment>, StorageError> {
+    if holds_table(conn, "connections_to_remove")? {
+        let reader = Reader { conn };
+        let mut held = reader.connection_environments()?;
+        // An open one does not count, as a restore sets it aside.
+        if let Some(since) = since {
+            held.extend(
+                reader
+                    .cancelled_connects(since)?
+                    .iter()
+                    .filter(|connect| !carried.settled(&connect.link_token))
+                    .filter_map(|connect| Environment::of_link_token(&connect.link_token)),
+            );
+        }
+        return Ok(held);
+    }
     if !holds_table(conn, "provider_connections")? {
         return Ok(Vec::new());
     }
-    Reader { conn }.connection_environments()
+    conn.prepare("SELECT DISTINCT environment FROM provider_connections ORDER BY environment")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|name| environment(&name?))
+        .collect()
 }
 
 /// Every provider connection of the database on `current` not yet removed, whose provider item the database on `backup` lacks, oldest first, each with its accounts. A removed connection's item was already removed at Plaid, or Plaid no longer knows it, so a restore loses nothing live with it. The provider item tells them apart, not the identifier: an identifier can name another connection after an earlier restore.
@@ -435,6 +466,43 @@ struct Carried {
     last_batch: i64,
     /// Its open bank sign-in, waiting or answering, if any.
     open_sign_in: Option<SignInId>,
+    /// The connections it still has to remove at Plaid.
+    to_remove: Vec<DroppedConnection>,
+    /// Its cancelled connects, without those a restore set aside, whose end it does not know. The owner may still have finished one that is not settled at Plaid.
+    cancelled: Vec<CancelledConnect>,
+}
+
+impl Carried {
+    /// The Plaid environment of a connection still to be removed, or of a cancelled connect that is not settled and whose address expires after `since`, if there is one. With no `since`, no cancelled connect counts.
+    fn environment(&self, since: Option<Timestamp>) -> Option<Environment> {
+        self.to_remove
+            .first()
+            .map(|dropped| dropped.environment)
+            .or_else(|| {
+                let since = since?.as_millisecond();
+                self.cancelled
+                    .iter()
+                    .filter(|connect| !connect.settled && connect.expires_at > since)
+                    .find_map(|connect| Environment::of_link_token(&connect.link_token))
+            })
+    }
+
+    /// Whether it knows what became of the cancelled connect whose link token is `link_token`.
+    fn settled(&self, link_token: &Secret) -> bool {
+        self.cancelled
+            .iter()
+            .any(|connect| connect.settled && connect.link_token.expose() == link_token.expose())
+    }
+}
+
+/// A cancelled connect, as its row holds it. The times are in milliseconds.
+struct CancelledConnect {
+    link_token: Secret,
+    url: Secret,
+    created_at: i64,
+    expires_at: i64,
+    ended_at: i64,
+    settled: bool,
 }
 
 /// Whether the database on `conn` holds the table `name`, which a database of an older engine can lack.
@@ -446,7 +514,7 @@ fn holds_table(conn: &Connection, name: &str) -> Result<bool, StorageError> {
     )?)
 }
 
-/// Reads the keys, the highest batch identifier, and the open bank sign-in of the database at `path`, on a read-only connection.
+/// Reads the keys, the highest batch identifier, the open bank sign-in, the connections still to be removed, and the cancelled connects not set aside of the database at `path`, on a read-only connection.
 fn carried(path: &Path) -> Result<Carried, StorageError> {
     let conn = connection::open(path, Role::Reader)?;
     let mut statement =
@@ -479,14 +547,38 @@ fn carried(path: &Path) -> Result<Carried, StorageError> {
     } else {
         None
     };
+    // One upgrade step added this table and the column `settled`.
+    let (to_remove, cancelled) = if holds_table(&conn, "connections_to_remove")? {
+        let cancelled = conn
+            .prepare(
+                "SELECT link_token, url, created_at, expires_at, ended_at, settled FROM sign_in_sessions
+                 WHERE kind = 'connect' AND state = 'cancelled' AND settled IN (0, 1) ORDER BY id",
+            )?
+            .query_map([], |row| {
+                Ok(CancelledConnect {
+                    link_token: Secret::new(row.get(0)?),
+                    url: Secret::new(row.get(1)?),
+                    created_at: row.get(2)?,
+                    expires_at: row.get(3)?,
+                    ended_at: row.get(4)?,
+                    settled: row.get(5)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        (Reader { conn: &conn }.connections_to_remove()?, cancelled)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(Carried {
         keys,
         last_batch,
         open_sign_in,
+        to_remove,
+        cancelled,
     })
 }
 
-/// Upgrades the restored copy at `file` with `steps` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it. A bank sign-in open in the backup is cancelled and its token dropped: its result belonged to the database the backup was made from.
+/// Upgrades the restored copy at `file` with `steps` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it. A bank sign-in open in the backup is cancelled and its token dropped: its result belonged to the database the backup was made from. It is set aside as well, so the engine never removes its connection at Plaid, which may be one the replaced database holds. Whether a cancelled connect is settled is then taken from the replaced database when that holds it and did not set it aside, as it knows what became of it since the backup.
 fn prepare(
     file: &Path,
     carried: &Carried,
@@ -512,9 +604,34 @@ fn prepare(
     )?;
     if holds_table(&tx, "sign_in_sessions")? {
         tx.execute(
-            "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1, access_token = NULL, provider_item = NULL
+            "UPDATE sign_in_sessions SET state = 'cancelled', settled = 2, ended_at = ?1, access_token = NULL, provider_item = NULL
              WHERE state IN ('waiting', 'answering')",
             params![now.as_millisecond()],
+        )?;
+    }
+    for connect in &carried.cancelled {
+        let held = tx.execute(
+            "UPDATE sign_in_sessions SET settled = ?2 WHERE link_token = ?1 AND state = 'cancelled'",
+            params![connect.link_token.expose(), connect.settled],
+        )?;
+        if held == 0 && !connect.settled {
+            tx.execute(
+                "INSERT INTO sign_in_sessions (kind, link_token, url, created_at, expires_at, state, ended_at)
+                 VALUES ('connect', ?1, ?2, ?3, ?4, 'cancelled', ?5)",
+                params![
+                    connect.link_token.expose(),
+                    connect.url.expose(),
+                    connect.created_at,
+                    connect.expires_at,
+                    connect.ended_at
+                ],
+            )?;
+        }
+    }
+    for dropped in &carried.to_remove {
+        tx.execute(
+            KEEP_DROPPED,
+            params![dropped.access_token.expose(), dropped.environment.as_str()],
         )?;
     }
     tx.commit()?;

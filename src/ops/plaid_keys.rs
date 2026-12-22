@@ -4,7 +4,8 @@ use super::{Caller, OpError, gone, owner_only};
 use crate::key_file::{self, PlaidKeys};
 use crate::plaid::{Bank, Environment, PlaidClient, PlaidError, SessionKind};
 use crate::secret::Secret;
-use crate::storage::Database;
+use crate::sign_in::RESULT_KEPT;
+use crate::storage::{Database, StorageError};
 use jiff::Timestamp;
 use std::path::Path;
 
@@ -27,7 +28,7 @@ pub(crate) struct KeysStored {
     pub(crate) replaced: bool,
 }
 
-/// Checks the keys with Plaid at once and, only when they work, stores them in the key file of `data_dir` and gives the server a client of them. A refusal or a failure leaves the stored keys and the held client as they were. Keys of an environment other than that of the stored provider connections are refused before any call, because one data folder holds one environment. An owner command.
+/// Checks the keys with Plaid at once and, only when they work, stores them in the key file of `data_dir` and gives the server a client of them. A refusal or a failure leaves the stored keys and the held client as they were. Keys of an environment other than that of the stored provider connections, of a connection still to be removed at Plaid, or of a bank sign-in that may still make a connection, are refused before any call, because one data folder holds one environment. An owner command.
 ///
 /// `connect` builds the client of the new keys: [`PlaidClient::new`] in the server. `now` is the time of the check's sign-in session.
 pub(crate) async fn set_plaid_keys(
@@ -45,8 +46,14 @@ pub(crate) async fn set_plaid_keys(
         client_id: request.client_id,
         secret: request.secret,
     };
+    // Held until the keys are stored, so no connect is started under the old keys, and no restore brings in a connection of another environment, meanwhile.
+    let _turn = database.environment_turn().await;
     let held = database
-        .read(|reader| reader.connection_environments())
+        .read(move |reader| {
+            let mut held = reader.connection_environments()?;
+            held.extend(reader.connect_environments(now - RESULT_KEPT)?);
+            Ok::<_, StorageError>(held)
+        })
         .await
         .map_err(gone)??;
     if let Some(&held) = held.iter().find(|held| **held != keys.environment) {
@@ -58,7 +65,6 @@ pub(crate) async fn set_plaid_keys(
         .create_session(SessionKind::Connect, now)
         .await
         .map_err(refused)?;
-    let _turn = bank.turn().await;
     let replaced = key_file::read(data_dir)
         .map(|stored| stored.is_some())
         .unwrap_or(true);

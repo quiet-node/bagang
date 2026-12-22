@@ -57,8 +57,8 @@ pub(crate) use restore::{LostConnection, RestoreError, named_connections};
 pub(crate) use rules::SetBy;
 pub(crate) use rules::{Classified, Explanation, QueueItem, Rule, RuleId};
 pub(crate) use sign_in::{
-    Connected, Ending, HeldConnection, NewAccount, NewSignIn, RepairEnd, SignIn, SignInId,
-    SignInKind, SignInState,
+    Connected, DroppedConnection, Ending, HeldConnection, NewAccount, NewSignIn, RepairEnd, SignIn,
+    SignInId, SignInKind, SignInState,
 };
 pub(crate) use sync::{
     Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId, SyncFailure,
@@ -326,6 +326,8 @@ pub(crate) struct Database {
     path: PathBuf,
     /// Held while a backup or a restore runs, so one runs at a time.
     maintenance: tokio::sync::Mutex<()>,
+    /// Held while Plaid keys are checked and stored, a connect is started, or a restore runs: see [`Database::environment_turn`].
+    environment: tokio::sync::Mutex<()>,
     /// Set while the database is newer than this engine knows and no connection is open.
     newer: std::sync::Mutex<Option<NewerDatabase>>,
     /// The upgrade steps this engine knows: every step, except in a test that plays an older engine.
@@ -377,6 +379,7 @@ fn open_with(path: &Path, steps: &'static [upgrade::Step]) -> Result<Opened, Sto
         writer: worker::Worker::start("bagang-writer", vec![writer])?,
         path: path.to_path_buf(),
         maintenance: tokio::sync::Mutex::new(()),
+        environment: tokio::sync::Mutex::new(()),
         newer: std::sync::Mutex::new(None),
         steps,
     }))
@@ -418,6 +421,11 @@ impl Database {
             let _ = reply.send(journal::write_batch(conn, &batch, mode, change));
         }));
         receiver
+    }
+
+    /// Waits until no keys are being replaced, no connect or repair is being started, and no restore runs, and holds the turn until the guard is dropped. Each of them compares the Plaid environment of the stored keys with that of what the database holds, so two at once could leave keys of one environment beside a connection of the other.
+    pub(crate) async fn environment_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.environment.lock().await
     }
 
     /// The database file.

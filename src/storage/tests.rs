@@ -132,6 +132,7 @@ fn opening_a_new_file_creates_the_current_schema() {
             "batches",
             "categories",
             "category_requests",
+            "connections_to_remove",
             "file_imports",
             "journal_entries",
             "keys",
