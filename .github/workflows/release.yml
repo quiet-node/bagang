@@ -93,10 +93,6 @@ jobs:
           persist-credentials: false
       - name: Install the pinned compiler
         run: rustup toolchain install
-      # The macOS pull request tests are off (ADR-0026 decision 22), so a release tests the tagged commit on macOS before it builds the program: no macOS program ships from a commit without a green macOS test run.
-      - name: Run the tests on macOS
-        if: runner.os == 'macOS'
-        run: cargo test --locked
       - name: Record the C library the program links against
         if: runner.os == 'Linux'
         run: ldd --version | head -n 1
@@ -106,6 +102,17 @@ jobs:
           BAGANG_RELEASE_BUILD: "1"
           TARGET: ${{ matrix.target }}
         run: cargo build --release --locked --target "$TARGET"
+      # The macOS pull request tests are off (ADR-0026 decision 22), so a release tests the tagged commit on macOS: no macOS program is released from a commit without a green macOS test run. The program is built first, so test code never runs before the release build, and the publish job needs this job to pass.
+      - name: Run the tests on macOS
+        if: runner.os == 'macOS'
+        run: cargo test --locked
+      - name: Test the local hooks on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d ' ' -f 1)"
+          export RUSTUP_TOOLCHAIN
+          bash .claude/hooks/test-hooks.sh
       - name: Pack the archive
         env:
           COPYFILE_DISABLE: "1"
