@@ -1,6 +1,6 @@
 //! File import (ADR-0024): the owner commands that import a bank file into an account.
 
-use super::{Caller, OpError, UnreadableRow, gone, owner_only};
+use super::{Caller, OpError, UnreadableRow, gone, not_plaid_only, owner_only};
 use crate::import::{csv, ofx};
 use crate::storage::{
     AccountId, Actor, BatchId, Database, Format, ImportId, ImportedRow, Mode, NewBatch, Operation,
@@ -55,6 +55,7 @@ pub(crate) async fn import_ofx(
     now: jiff::Timestamp,
 ) -> Result<ImportReport, OpError> {
     owner_only(&caller)?;
+    not_plaid_only()?;
     let bytes = read(&request.file).await?;
     let parsed = ofx::parse(&bytes).map_err(|refusal| OpError::FileRefused {
         reason: refusal.to_string(),
@@ -101,6 +102,7 @@ pub(crate) async fn import_csv(
     now: jiff::Timestamp,
 ) -> Result<ImportReport, OpError> {
     owner_only(&caller)?;
+    not_plaid_only()?;
     let bytes = read(&request.file).await?;
     let rows = csv::parse(&bytes, &request.layout)?
         .into_iter()
