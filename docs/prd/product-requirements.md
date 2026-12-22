@@ -14,6 +14,7 @@
 - **Amended:** 2026-12-20, pull request review is Keel's, with at most 4 rounds ([ADR-0027](../decisions/0027-pull-request-review.md))
 - **Amended:** 2026-12-22, the systems CI runs the tests on are named by ADR-0026 decision 22 and not repeated here (Test strategy and engineering standards)
 - **Amended:** 2026-12-22, a key removed in the database a restore replaces stays removed (Restore; [ADR-0017](../decisions/0017-data-folder-backups-and-upgrades.md) decision 15, #314)
+- **Amended:** 2026-12-22, the pull request review item points to Keel's README for the rules of a round instead of repeating them ([ADR-0027](../decisions/0027-pull-request-review.md))
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
@@ -383,7 +384,7 @@ Decided so far:
 
 - **Test strategy and engineering standards:** property tests for the money invariants, an upgrade test from every released version, a backup and restore round trip, and an authorization table with one row for every operation and kind of key. SQL uses bound parameters only, a panic ends the process, line coverage is at least 85%, and CI runs the tests on the systems that ADR-0026 decision 22 names. See [ADR-0026](../decisions/0026-test-strategy-and-engineering-standards.md).
 
-- **Pull request review:** every pull request gets Keel review, run by the owner's Keel plugin ([ADR-0027](../decisions/0027-pull-request-review.md) decisions 1 and 12). Fresh agents review it: correctness, security, and tests every round, and a rules-weakening reviewer when the pull request changes a rules path (a harness path of [ADR-0021](../decisions/0021-gates-and-harness-build-order.md) decision 15 that a glob can express, [ADR-0027](../decisions/0027-pull-request-review.md) decision 2). A verifier proves or refutes each claim by running it or quoting the line, and a claim counts only when it is proven. The author fixes each proven defect the pull request owns, with a failing test first unless the fix is to text only, and the review runs again until a round ends clean: at most 4 rounds, and after a fourth round that is not clean the owner decides. Each round is one review on the pull request. Only Claude Code's own commands and subagents are used. See [ADR-0027](../decisions/0027-pull-request-review.md).
+- **Pull request review:** every pull request gets Keel review, run by the owner's Keel plugin ([ADR-0027](../decisions/0027-pull-request-review.md) decisions 1 and 12). Fresh agents review it, and a verifier proves or refutes each claim with a command or a quoted line; a claim counts only when it is proven. The author fixes each defect that blocks the merge, and the review runs again until a round ends clean. Each round is one review on the pull request. The section "Review rules" of Keel's README, at the commit `.claude/settings.json` pins, sets the rest: which reviewers run in a round, which proven defects block the merge, how a defect is fixed, and how many rounds run before the owner decides. Only Claude Code's own commands and subagents are used. See [ADR-0027](../decisions/0027-pull-request-review.md).
 
 Open items are listed in each decision record.
 
