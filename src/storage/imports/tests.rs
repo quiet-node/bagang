@@ -7557,10 +7557,6 @@ fn hinted(
                 .ok_or_else(none)?;
             Ok((vec![OwnerStep::Mark(copy, other)], true))
         }
-        // Undo the duplicate mark of the transaction named first, then exclude the import again.
-        (OwnerStep::Exclude(_), StorageError::ExclusionLeavesUncounted { transaction, .. }) => {
-            Ok((vec![OwnerStep::Undo(kept_by(transaction.0)?.0)], true))
-        }
         // Mark one copy named, never a transaction a mark keeps, as a duplicate of another copy named of the same amount and posted date, then exclude the import again.
         (OwnerStep::Exclude(_), StorageError::ExclusionWouldCountTwice { transactions, .. }) => {
             let named: Vec<i64> = transactions
@@ -7611,6 +7607,13 @@ fn follow(
         refused,
         error
     );
+    if let (
+        OwnerStep::Exclude(import),
+        &StorageError::ExclusionLeavesUncounted { transaction, .. },
+    ) = (refused, error)
+    {
+        return follow_uncounted(database, copy, model, import, transaction.0, depth);
+    }
     let conn = rusqlite::Connection::open(copy).unwrap();
     let (steps, again) = hinted(&conn, model, refused, error).map_err(TestCaseError::fail)?;
     drop(conn);
@@ -7621,6 +7624,84 @@ fn follow(
         apply_hinted(database, copy, model, refused, depth + 1)?;
     }
     Ok(())
+}
+
+/// Follows the hint of the refusal to exclude `import` because it would leave the row of `marked` counted nowhere: undo the mark, then exclude again. While the undo is refused because other transactions already count that row, mark one it names that no source of the marked transaction reports as a duplicate of the last kept transaction, then undo again; once that lets the undo through, mark the last kept transaction as a duplicate of the marked one, then exclude again (ADR-0006 decision 15).
+fn follow_uncounted(
+    database: &Database,
+    copy: &Path,
+    model: &mut Model,
+    import: i64,
+    marked: i64,
+    depth: usize,
+) -> Result<(), TestCaseError> {
+    let kept = last_kept(&model.standing(), marked);
+    let mark = model.marks.iter().find(|mark| mark.1 == marked);
+    let undo = OwnerStep::Undo(mark.expect("the refusal names a standing mark").0);
+    let mut joined = false;
+    loop {
+        match apply(database, model, undo) {
+            Ok(()) => break,
+            Err(StorageError::UndoWouldCountTwice {
+                transactions,
+                cause: crate::storage::CountedTwice::Reported,
+                ..
+            }) => {
+                let conn = rusqlite::Connection::open(copy).unwrap();
+                let standing = model.standing();
+                let own = facts_and_live_sources(&conn, marked).1;
+                let reported_by_own = |named: i64| {
+                    standing
+                        .keys()
+                        .copied()
+                        .filter(|&row| row != marked && last_kept(&standing, row) == named)
+                        .chain([named])
+                        .any(|row| !facts_and_live_sources(&conn, row).1.is_disjoint(&own))
+                };
+                let other = transactions
+                    .iter()
+                    .map(|transaction| transaction.0)
+                    .find(|&named| named != marked && named != kept && !reported_by_own(named))
+                    .ok_or_else(|| {
+                        TestCaseError::fail(format!(
+                            "the refused undo of the mark of {marked} names no copy only another source reports: {transactions:?}"
+                        ))
+                    })?;
+                drop(conn);
+                apply_hinted(
+                    database,
+                    copy,
+                    model,
+                    OwnerStep::Mark(other, kept),
+                    depth + 1,
+                )?;
+                joined = true;
+            }
+            Err(error) => {
+                follow(database, copy, model, undo, &error, depth + 1)?;
+                break;
+            }
+        }
+    }
+    if joined {
+        apply_hinted(
+            database,
+            copy,
+            model,
+            OwnerStep::Mark(kept, marked),
+            depth + 1,
+        )?;
+    }
+    apply_hinted(database, copy, model, OwnerStep::Exclude(import), depth + 1)
+}
+
+/// The transaction the marks in `standing` lead to from `transaction`, the last of the chain.
+fn last_kept(standing: &std::collections::BTreeMap<i64, i64>, transaction: i64) -> i64 {
+    let mut last = transaction;
+    while let Some(&next) = standing.get(&last) {
+        last = next;
+    }
+    last
 }
 
 /// Follows the hint of `error`, the engine's refusal of `refused` in the state at `path` that `model` describes, on a copy of the database, so nothing changes, then checks the copy's count in both directions with [`check_counts`]. A refusal passes only when its hint names an owner's step that the journal holds and the owner can undo, or ADR-0006 lets it stand (#212, ADR-0006 decision 9).
