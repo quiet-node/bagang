@@ -1,12 +1,13 @@
-//! The server's watch over bank sign-ins (ADR-0013 decision 5, ADR-0023 decision 3): a task per open sign-in asks Plaid for its result until it finishes or its address expires, so a command that is closed does not strand a finished sign-in.
+//! The server's watch over bank sign-ins (ADR-0013 decision 5, ADR-0023 decision 3): a task per open sign-in asks Plaid for its result until it finishes or ends, so a command that is closed does not strand a finished sign-in.
 //!
 //! A finished connect's public token is exchanged once, and the connection it gives is held in the sign-in until the owner's answers finish it, or at once when no new account matches a closed one. A finished repair is recorded in one owner batch, with no exchange, and its connection keeps its stored token. The server resumes the open sign-in at its start, and waits for each task to end its step at a stop.
 //!
-//! Plaid's result is read before the stored expiry is checked, so a sign-in the owner finished is carried on even when the check came late. A cancel does not close Plaid's page, which Plaid offers no way to do, so a cancelled connect is watched until its address expires, and the server resumes that watch at its start too. A connection the engine will not keep is removed at Plaid, so none is left there with its access token gone.
+//! Plaid's result is read before the stored expiry is checked, so a sign-in the owner finished is carried on even when the check came late. A cancel does not close Plaid's page, which Plaid offers no way to do, so a cancelled connect is watched as long as an open one: until its address expires, or, while Plaid's result cannot be read, for the six hours Plaid keeps the result after that. The server resumes that watch at its start too. A connection the engine will not keep is removed at Plaid, and its access token is stored until then, so none is left there with its access token gone.
 
 use crate::ops::{Settled, settle};
 use crate::plaid::{Bank, PlaidClient, PlaidError, SessionResult};
 use crate::scheduler::sources;
+use crate::secret::Secret;
 use crate::storage::{
     Database, Ending, HeldConnection, RepairEnd, SignIn, SignInKind, SignInState, StorageError,
 };
@@ -18,7 +19,7 @@ use tokio::task::JoinSet;
 /// How often the server asks Plaid for a sign-in's result.
 pub(crate) const EVERY: Duration = Duration::from_secs(5);
 
-/// How long past its expiry a sign-in's result is asked for while Plaid does not answer: Plaid keeps a session's result for six hours after the session ended (ADR-0013 decision 5).
+/// How long past its expiry a sign-in's result is asked for while Plaid does not answer: Plaid keeps a session's result for six hours after the session ended (ADR-0013, Context and decision 5).
 const RESULT_KEPT: SignedDuration = SignedDuration::from_hours(6);
 
 /// The tasks that watch the open sign-ins.
@@ -47,13 +48,26 @@ impl SignIns {
         let database = Arc::clone(&self.database);
         let bank = Arc::clone(&self.bank);
         let (every, stopping) = (self.every, self.stopping.subscribe());
+        self.spawn(watch(database, bank, session, every, stopping));
+    }
+
+    /// Removes at Plaid the connection of `access_token`, which a stop left to be removed, in a task of its own.
+    fn remove(&self, access_token: Secret) {
+        let database = Arc::clone(&self.database);
+        let bank = Arc::clone(&self.bank);
+        let (every, stopping) = (self.every, self.stopping.subscribe());
+        self.spawn(remove_kept(database, bank, access_token, every, stopping));
+    }
+
+    /// Runs `task` until it ends or the server stops.
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         // Tasks that ended are dropped, so the set holds only those still running.
         while tasks.try_join_next().is_some() {}
-        tasks.spawn(watch(database, bank, session, every, stopping));
+        tasks.spawn(task);
     }
 
-    /// Watches the open sign-in, if there is one, and each cancelled connect the owner may still have finished at Plaid, as the server does at its start.
+    /// Watches the open sign-in, if there is one, and each cancelled connect the owner may still have finished at Plaid, and removes each connection still to be removed there, as the server does at its start.
     pub(crate) async fn resume(&self) {
         if self.database.newer().is_some() {
             return;
@@ -62,10 +76,13 @@ impl SignIns {
         let read = self.database.read(move |reader| {
             let mut sessions = reader.cancelled_connects(since)?;
             sessions.extend(reader.open_sign_in()?);
-            Ok::<_, StorageError>(sessions)
+            Ok::<_, StorageError>((sessions, reader.connections_to_remove()?))
         });
         match read.await {
-            Ok(Ok(sessions)) => sessions.into_iter().for_each(|session| self.watch(session)),
+            Ok(Ok((sessions, tokens))) => {
+                sessions.into_iter().for_each(|session| self.watch(session));
+                tokens.into_iter().for_each(|token| self.remove(token));
+            }
             Ok(Err(error)) => {
                 tracing::error!(reason = %sources(&error), op = "sign_in", "the sign-ins to watch could not be read");
             }
@@ -97,8 +114,8 @@ enum Watch {
     Exchanged(HeldConnection),
     /// The connection is stored; the connect finishes once no answer is needed.
     Answering,
-    /// The sign-in ended before its connection was stored: the connection is held in memory until Plaid removed it.
-    Removing(HeldConnection),
+    /// The sign-in ended before its connection was stored: the connection of this access token is still to be removed at Plaid.
+    Removing(Secret),
     Done,
 }
 
@@ -125,6 +142,29 @@ async fn watch(
     }
 }
 
+/// Removes at Plaid the connection of `access_token`, and tries again every `every` until it is removed or the server stops.
+async fn remove_kept(
+    database: Arc<Database>,
+    bank: Arc<Bank>,
+    access_token: Secret,
+    every: Duration,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut checks = tokio::time::interval(every);
+    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = checks.tick() => {}
+            _ = stopping.wait_for(|stop| *stop) => return,
+        }
+        if let Some(client) = bank.client()
+            && removed(&database, &client, &access_token).await
+        {
+            return;
+        }
+    }
+}
+
 /// Takes one step of watching `session` at `now`, from `state`, and returns where it then stands. Every failure is logged and tried again at the next step.
 async fn step(
     database: &Database,
@@ -140,7 +180,7 @@ async fn step(
         Watch::Waiting => waiting(database, &client, session, now).await,
         Watch::Exchanged(held) => store(database, &client, session, held, now).await,
         Watch::Answering => answering(database, &client, session, now).await,
-        Watch::Removing(held) => remove(&client, held).await,
+        Watch::Removing(access_token) => remove(database, &client, session, access_token).await,
         Watch::Done => Watch::Done,
     }
 }
@@ -150,6 +190,9 @@ const INVALID_PUBLIC_TOKEN: &str = "INVALID_PUBLIC_TOKEN";
 
 /// Plaid's error code for a link token it does not know or that expired.
 const INVALID_LINK_TOKEN: &str = "INVALID_LINK_TOKEN";
+
+/// Plaid's error code for an access token that is not valid, or one of another environment.
+const INVALID_ACCESS_TOKEN: &str = "INVALID_ACCESS_TOKEN";
 
 /// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, or whose link token Plaid refuses, ends as expired. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed.
 ///
@@ -190,23 +233,7 @@ async fn waiting(
         (Ok(SessionResult::Finished { .. }), SignInKind::Repair(_)) => {
             return repaired(database, session, now).await;
         }
-        (result, _) => {
-            let asked_until = match &result {
-                Err(error) if !refused_as(error, INVALID_LINK_TOKEN) => {
-                    session.expires_at + RESULT_KEPT
-                }
-                _ => session.expires_at,
-            };
-            let next = match result {
-                Ok(_) => Watch::Waiting,
-                Err(error) => failed(&error, Watch::Waiting),
-            };
-            return match (now >= asked_until, dropped) {
-                (false, _) => next,
-                (true, true) => Watch::Done,
-                (true, false) => expire(database, session, now).await,
-            };
-        }
+        (result, _) => return unfinished(database, session, result, dropped, now).await,
     };
     match client.exchange(&public_token).await {
         Ok(connection) => {
@@ -215,7 +242,7 @@ async fn waiting(
                 provider_item: connection.item_id,
             };
             if dropped {
-                remove(client, held).await
+                remove(database, client, session, held.access_token).await
             } else {
                 store(database, client, session, held, now).await
             }
@@ -227,11 +254,64 @@ async fn waiting(
                     reason = INVALID_PUBLIC_TOKEN,
                     "Plaid refused the public token of a cancelled bank sign-in that was finished. The engine received no access token for it now, so it cannot remove a connection that Plaid may still hold"
                 );
-                Watch::Done
+                settle_cancelled(database, session).await
             } else {
                 refused(database, session, now).await
             }
         }
+        Err(error) => failed(&error, Watch::Waiting),
+    }
+}
+
+/// Goes on waiting after `result`, which gave nothing to store, until the sign-in's time is past, then ends the sign-in, or settles it when it was `dropped`.
+async fn unfinished(
+    database: &Database,
+    session: &SignIn,
+    result: Result<SessionResult, PlaidError>,
+    dropped: bool,
+    now: Timestamp,
+) -> Watch {
+    let unread = result
+        .as_ref()
+        .err()
+        .filter(|error| !refused_as(error, INVALID_LINK_TOKEN));
+    let asked_until = match unread {
+        Some(_) => session.expires_at + RESULT_KEPT,
+        None => session.expires_at,
+    };
+    if now < asked_until {
+        return match result {
+            Ok(_) => Watch::Waiting,
+            Err(error) => failed(&error, Watch::Waiting),
+        };
+    }
+    let next = if dropped {
+        settle_cancelled(database, session).await
+    } else {
+        expire(database, session, now).await
+    };
+    if matches!(next, Watch::Done) {
+        if let Some(error) = unread {
+            tracing::warn!(
+                op = "sign_in",
+                reason = %sources(error),
+                "Plaid's result of a bank sign-in could not be read for as long as Plaid keeps it, so the sign-in ended. Plaid may still hold a connection that was finished on its page"
+            );
+        } else if let Ok(SessionResult::Finished { .. }) = result {
+            tracing::warn!(
+                op = "connect_bank",
+                "Plaid reported a bank sign-in finished with no public token, so there was no connection to store or remove, and the sign-in ended"
+            );
+        }
+    }
+    next
+}
+
+/// Settles a dropped connect: the engine asks Plaid nothing more about it, now or after a start.
+async fn settle_cancelled(database: &Database, session: &SignIn) -> Watch {
+    match database.settle_cancelled(session).await {
+        Ok(Ok(())) => Watch::Done,
+        Ok(Err(error)) => failed(&error, Watch::Waiting),
         Err(error) => failed(&error, Watch::Waiting),
     }
 }
@@ -303,26 +383,76 @@ async fn store(
     held: HeldConnection,
     now: Timestamp,
 ) -> Watch {
-    match database.sign_in_answered(session.id, held.clone()).await {
+    match database.hold_connection(session, held.clone()).await {
         Ok(Ok(true)) => answering(database, client, session, now).await,
-        Ok(Ok(false)) => remove(client, held).await,
+        Ok(Ok(false)) => remove(database, client, session, held.access_token).await,
         Ok(Err(error)) => failed(&error, Watch::Exchanged(held)),
         Err(error) => failed(&error, Watch::Exchanged(held)),
     }
 }
 
-/// Removes at Plaid a connection the engine will not keep, so it is not left there with its access token gone. A failed removal is tried again at the next step.
-async fn remove(client: &PlaidClient, held: HeldConnection) -> Watch {
-    match client.remove(&held.access_token).await {
-        Ok(()) | Err(PlaidError::ConnectionGone) => {
-            tracing::warn!(
-                op = "sign_in",
-                "a bank sign-in ended before its connection was stored; the connection was removed at Plaid"
-            );
-            Watch::Done
-        }
-        Err(error) => failed(&error, Watch::Removing(held)),
+/// Removes at Plaid a connection the engine will not keep, so it is not left there with its access token gone. The token is stored first, so a stop does not lose it, and a failed removal is tried again at the next step. A token that cannot be stored does not hold the removal back.
+async fn remove(
+    database: &Database,
+    client: &PlaidClient,
+    session: &SignIn,
+    access_token: Secret,
+) -> Watch {
+    let kept = match database
+        .drop_connection(session, access_token.clone())
+        .await
+    {
+        Ok(kept) => kept.map_err(|error| sources(&error)),
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(reason) = kept {
+        tracing::error!(
+            reason,
+            op = "sign_in",
+            "the access token of a bank connection to remove at Plaid could not be stored; a stop before its removal would lose it"
+        );
     }
+    if removed(database, client, &access_token).await {
+        Watch::Done
+    } else {
+        Watch::Removing(access_token)
+    }
+}
+
+/// Asks Plaid to remove the connection of `access_token`, then forgets the token, and returns whether nothing is left to do. A token Plaid refuses as not valid is forgotten too, as no later removal with it can succeed.
+async fn removed(database: &Database, client: &PlaidClient, access_token: &Secret) -> bool {
+    let refused = match client.remove(access_token).await {
+        Ok(()) | Err(PlaidError::ConnectionGone) => false,
+        Err(error) if refused_as(&error, INVALID_ACCESS_TOKEN) => true,
+        Err(error) => {
+            log_failed(&error);
+            return false;
+        }
+    };
+    match database.connection_removed(access_token.clone()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            log_failed(&error);
+            return false;
+        }
+        Err(error) => {
+            log_failed(&error);
+            return false;
+        }
+    }
+    if refused {
+        tracing::warn!(
+            op = "sign_in",
+            reason = INVALID_ACCESS_TOKEN,
+            "a bank sign-in ended before its connection was stored, and Plaid refused to remove the connection: its access token is not valid, or it belongs to another Plaid environment than the stored keys. Plaid may still hold the connection, and the engine cannot remove it"
+        );
+    } else {
+        tracing::warn!(
+            op = "sign_in",
+            "a bank sign-in ended before its connection was stored; the connection was removed at Plaid"
+        );
+    }
+    true
 }
 
 /// Finishes an answering connect when no answer is needed.
@@ -348,8 +478,13 @@ async fn answering(
 
 /// Logs a failed step, and returns the state to try again from.
 fn failed(error: &dyn std::error::Error, state: Watch) -> Watch {
-    tracing::warn!(reason = %sources(error), op = "sign_in", "a step of a bank sign-in failed; it is tried again");
+    log_failed(error);
     state
+}
+
+/// Logs a step that failed and is tried again.
+fn log_failed(error: &dyn std::error::Error) {
+    tracing::warn!(reason = %sources(error), op = "sign_in", "a step of a bank sign-in failed; it is tried again");
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ use super::{
     StorageError, upgrade, worker,
 };
 use crate::plaid::Environment;
+use crate::secret::Secret;
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::collections::{BTreeSet, HashSet};
@@ -435,6 +436,8 @@ struct Carried {
     last_batch: i64,
     /// Its open bank sign-in, waiting or answering, if any.
     open_sign_in: Option<SignInId>,
+    /// The access tokens of the connections it still has to remove at Plaid.
+    to_remove: Vec<Secret>,
 }
 
 /// Whether the database on `conn` holds the table `name`, which a database of an older engine can lack.
@@ -446,7 +449,7 @@ fn holds_table(conn: &Connection, name: &str) -> Result<bool, StorageError> {
     )?)
 }
 
-/// Reads the keys, the highest batch identifier, and the open bank sign-in of the database at `path`, on a read-only connection.
+/// Reads the keys, the highest batch identifier, the open bank sign-in, and the connections still to be removed of the database at `path`, on a read-only connection.
 fn carried(path: &Path) -> Result<Carried, StorageError> {
     let conn = connection::open(path, Role::Reader)?;
     let mut statement =
@@ -479,14 +482,22 @@ fn carried(path: &Path) -> Result<Carried, StorageError> {
     } else {
         None
     };
+    let to_remove = if holds_table(&conn, "connections_to_remove")? {
+        conn.prepare("SELECT access_token FROM connections_to_remove")?
+            .query_map([], |row| row.get(0).map(Secret::new))?
+            .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
     Ok(Carried {
         keys,
         last_batch,
         open_sign_in,
+        to_remove,
     })
 }
 
-/// Upgrades the restored copy at `file` with `steps` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it. A bank sign-in open in the backup is cancelled and its token dropped: its result belonged to the database the backup was made from.
+/// Upgrades the restored copy at `file` with `steps` and carries forward what the replaced database held, then leaves write-ahead mode, so the copy is one file with no write-ahead file beside it. A bank sign-in open in the backup is cancelled and its token dropped: its result belonged to the database the backup was made from. It is settled as well, so the engine never removes its connection at Plaid, which may be one the replaced database holds.
 fn prepare(
     file: &Path,
     carried: &Carried,
@@ -512,9 +523,15 @@ fn prepare(
     )?;
     if holds_table(&tx, "sign_in_sessions")? {
         tx.execute(
-            "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1, access_token = NULL, provider_item = NULL
+            "UPDATE sign_in_sessions SET state = 'cancelled', settled = 1, ended_at = ?1, access_token = NULL, provider_item = NULL
              WHERE state IN ('waiting', 'answering')",
             params![now.as_millisecond()],
+        )?;
+    }
+    for access_token in &carried.to_remove {
+        tx.execute(
+            "INSERT INTO connections_to_remove (access_token) VALUES (?1) ON CONFLICT DO NOTHING",
+            [access_token.expose()],
         )?;
     }
     tx.commit()?;

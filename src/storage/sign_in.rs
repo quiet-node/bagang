@@ -139,10 +139,9 @@ const BY_ID: &str = "SELECT id, kind, provider_connection_id, link_token, url, e
 /// The open session, read by [`sign_in`].
 const OPEN: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state FROM sign_in_sessions WHERE state IN ('waiting', 'answering')";
 
-/// The connects cancelled in this database whose address expires after ?1, oldest first, read by [`sign_in`]. One cancelled by a restore is left out: its connection may be one the replaced database holds.
+/// The cancelled connects that are not settled and whose address expires after ?1, oldest first, read by [`sign_in`].
 const CANCELLED_CONNECTS: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state FROM sign_in_sessions
-WHERE kind = 'connect' AND state = 'cancelled' AND expires_at > ?1
-AND NOT EXISTS (SELECT 1 FROM batches WHERE operation = 'restore' AND created_at >= ended_at) ORDER BY id";
+WHERE kind = 'connect' AND state = 'cancelled' AND settled = 0 AND expires_at > ?1 ORDER BY id";
 
 fn unknown(what: &str) -> rusqlite::Error {
     rusqlite::Error::InvalidColumnType(0, what.to_owned(), rusqlite::types::Type::Text)
@@ -186,10 +185,19 @@ impl Reader<'_> {
         open_in(self.conn)
     }
 
-    /// The connects the owner cancelled whose address expires after `since`: the owner may still have finished them at Plaid.
+    /// The connects the owner cancelled that are not settled and whose address expires after `since`: the owner may still have finished them at Plaid.
     pub(crate) fn cancelled_connects(&self, since: Timestamp) -> Result<Vec<SignIn>, StorageError> {
         let mut statement = self.conn.prepare(CANCELLED_CONNECTS)?;
         let rows = statement.query_map([since.as_millisecond()], sign_in)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The access tokens of the connections still to be removed at Plaid.
+    pub(crate) fn connections_to_remove(&self) -> Result<Vec<Secret>, StorageError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT access_token FROM connections_to_remove ORDER BY access_token")?;
+        let rows = statement.query_map([], |row| row.get(0).map(Secret::new))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -257,6 +265,39 @@ fn keep<T: Send + 'static>(
     receiver
 }
 
+/// Holds `held` in the waiting connect session `id` whose link token is `link_token`, and returns whether there was one. The link token is matched too, as a restore can put another session under the identifier.
+fn hold(
+    tx: &Transaction<'_>,
+    id: SignInId,
+    link_token: &Secret,
+    held: &HeldConnection,
+) -> Result<bool, StorageError> {
+    let changed = tx.execute(
+        "UPDATE sign_in_sessions SET state = 'answering', access_token = ?1, provider_item = ?2
+         WHERE id = ?3 AND link_token = ?4 AND kind = 'connect' AND state = 'waiting'",
+        params![
+            held.access_token.expose(),
+            held.provider_item,
+            id.0,
+            link_token.expose()
+        ],
+    )?;
+    Ok(changed == 1)
+}
+
+/// Marks the cancelled connect `id` whose link token is `link_token` settled, if there is one.
+fn mark_settled(
+    tx: &Transaction<'_>,
+    id: SignInId,
+    link_token: &Secret,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE sign_in_sessions SET settled = 1 WHERE id = ?1 AND link_token = ?2 AND state = 'cancelled'",
+        params![id.0, link_token.expose()],
+    )?;
+    Ok(())
+}
+
 impl Database {
     /// Stores `new` as a waiting session, unless a session is open: then nothing is stored, and the open one is returned with `false`. One sign-in is open at a time. A repair of a removed connection is refused with [`StorageError::ConnectionRemoved`], and of an unknown one with [`StorageError::ConnectionNotFound`], and stores nothing.
     pub(crate) fn start_sign_in(
@@ -303,19 +344,64 @@ impl Database {
         })
     }
 
-    /// Holds the connection a waiting connect session made at Plaid until the owner answers. Returns false, and holds nothing, when the session is no longer waiting.
+    /// Holds the connection the waiting connect `session` made at Plaid until the owner answers. Returns false, and holds nothing, when the session is no longer waiting or a restore replaced it.
+    pub(crate) fn hold_connection(
+        &self,
+        session: &SignIn,
+        held: HeldConnection,
+    ) -> Reply<Result<bool, StorageError>> {
+        let (id, link_token) = (session.id, session.link_token.clone());
+        keep(self, move |tx| hold(tx, id, &link_token, &held))
+    }
+
+    /// [`Database::hold_connection`] for a test that names the session by its identifier.
+    #[cfg(test)]
     pub(crate) fn sign_in_answered(
         &self,
         id: SignInId,
         held: HeldConnection,
     ) -> Reply<Result<bool, StorageError>> {
         keep(self, move |tx| {
-            let changed = tx.execute(
-                "UPDATE sign_in_sessions SET state = 'answering', access_token = ?1, provider_item = ?2
-                 WHERE id = ?3 AND kind = 'connect' AND state = 'waiting'",
-                params![held.access_token.expose(), held.provider_item, id.0],
+            let session = tx.query_row(BY_ID, [id.0], sign_in).optional()?;
+            session.map_or(Ok(false), |session| {
+                hold(tx, id, &session.link_token, &held)
+            })
+        })
+    }
+
+    /// Keeps `access_token`, of a connection `session` made and the engine will not store, until [`Database::connection_removed`], and settles the session when it was cancelled. Keeping it again changes nothing.
+    pub(crate) fn drop_connection(
+        &self,
+        session: &SignIn,
+        access_token: Secret,
+    ) -> Reply<Result<(), StorageError>> {
+        let (id, link_token) = (session.id, session.link_token.clone());
+        keep(self, move |tx| {
+            tx.execute(
+                "INSERT INTO connections_to_remove (access_token) VALUES (?1) ON CONFLICT DO NOTHING",
+                [access_token.expose()],
             )?;
-            Ok(changed == 1)
+            mark_settled(tx, id, &link_token)
+        })
+    }
+
+    /// Settles the cancelled connect `session`: Plaid is asked nothing more about it.
+    pub(crate) fn settle_cancelled(&self, session: &SignIn) -> Reply<Result<(), StorageError>> {
+        let (id, link_token) = (session.id, session.link_token.clone());
+        keep(self, move |tx| mark_settled(tx, id, &link_token))
+    }
+
+    /// Forgets `access_token`, whose connection needs no removal at Plaid any more.
+    pub(crate) fn connection_removed(
+        &self,
+        access_token: Secret,
+    ) -> Reply<Result<(), StorageError>> {
+        keep(self, move |tx| {
+            tx.execute(
+                "DELETE FROM connections_to_remove WHERE access_token = ?1",
+                [access_token.expose()],
+            )?;
+            Ok(())
         })
     }
 

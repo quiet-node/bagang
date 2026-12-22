@@ -119,7 +119,7 @@ pub(crate) struct SignInCancelled {
     pub(crate) state: SignInState,
 }
 
-/// Starts a sign-in on Plaid's hosted page that connects a new bank, asking for 730 days of history, and has the server watch it. An open connect sign-in is returned as it is, so a command run again resumes it; an open repair is refused. An owner command.
+/// Starts a sign-in on Plaid's hosted page that connects a new bank, asking for 730 days of history, and has the server watch it. An open connect sign-in is returned as it is, so a command run again resumes it; an open repair is refused, and so is a waiting connect whose address expired, until the server ended it. An owner command.
 pub(crate) async fn connect_bank(
     database: &Database,
     caller: Caller,
@@ -135,7 +135,7 @@ pub(crate) async fn connect_bank(
         .await
         .map_err(gone)??;
     if let Some(open) = open {
-        return resumed(open);
+        return resumed(open, SignInKind::Connect, now);
     }
     let session = client
         .create_session(SessionKind::Connect, now)
@@ -151,21 +151,23 @@ pub(crate) async fn connect_bank(
     let (stored, made) = database.start_sign_in(new).await.map_err(gone)??;
     if !made {
         // Another command opened a sign-in meanwhile; the session just made at Plaid is left to expire.
-        return resumed(stored);
+        return resumed(stored, SignInKind::Connect, now);
     }
     sign_ins.watch(stored.clone());
     Ok(stored.into())
 }
 
-/// The open sign-in a connect resumes: a connect, never a repair.
-fn resumed(open: SignIn) -> Result<SignInStarted, OpError> {
-    match open.kind {
-        SignInKind::Connect => Ok(open.into()),
-        SignInKind::Repair(_) => Err(OpError::SignInWaiting { id: open.id }),
+/// The open sign-in a command for `kind` resumes at `now`: one of the same kind, never another sign-in, and never one still waiting whose address expired, as its address no longer works.
+fn resumed(open: SignIn, kind: SignInKind, now: Timestamp) -> Result<SignInStarted, OpError> {
+    let expired = open.state == SignInState::Waiting && open.expires_at <= now;
+    if open.kind == kind && !expired {
+        Ok(open.into())
+    } else {
+        Err(OpError::SignInWaiting { id: open.id })
     }
 }
 
-/// Starts a sign-in on Plaid's hosted page that repairs `request.connection` in Plaid's update mode, from its stored access token, and has the server watch it (ADR-0013 decision 6). No exchange takes place, the stored token is kept, and no connection is made. An open repair of the same connection is returned as it is, so a command run again resumes it; any other open sign-in is refused. A removed connection, or one Plaid no longer knows, is not repaired. An owner command.
+/// Starts a sign-in on Plaid's hosted page that repairs `request.connection` in Plaid's update mode, from its stored access token, and has the server watch it (ADR-0013 decision 6). No exchange takes place, the stored token is kept, and no connection is made. An open repair of the same connection is returned as it is, so a command run again resumes it, unless its address expired; any other open sign-in is refused. A removed connection, or one Plaid no longer knows, is not repaired. An owner command.
 pub(crate) async fn repair_connection(
     database: &Database,
     caller: Caller,
@@ -186,7 +188,7 @@ pub(crate) async fn repair_connection(
         .await
         .map_err(gone)??;
     if let Some(open) = open {
-        return repair_resumed(open, connection);
+        return resumed(open, SignInKind::Repair(connection), now);
     }
     let session = match client
         .create_session(
@@ -212,19 +214,10 @@ pub(crate) async fn repair_connection(
     let (stored, made) = database.start_sign_in(new).await.map_err(gone)??;
     if !made {
         // Another command opened a sign-in meanwhile; the session just made at Plaid is left to expire.
-        return repair_resumed(stored, connection);
+        return resumed(stored, SignInKind::Repair(connection), now);
     }
     sign_ins.watch(stored.clone());
     Ok(stored.into())
-}
-
-/// The open sign-in a repair of `connection` resumes: a repair of the same connection, never another sign-in.
-fn repair_resumed(open: SignIn, connection: ConnectionId) -> Result<SignInStarted, OpError> {
-    if open.kind == SignInKind::Repair(connection) {
-        Ok(open.into())
-    } else {
-        Err(OpError::SignInWaiting { id: open.id })
-    }
 }
 
 /// Removes `request.connection`: Plaid's remove call first, then one owner batch that marks the connection removed at `now`, so polling it stops, ends its links to pending transactions, and closes its accounts, whose links to posted transactions stay live (ADR-0013 decision 13). A connection Plaid no longer knows is still marked removed; any other failure at Plaid changes nothing. Removing a removed connection calls nothing and changes nothing. An owner command; it cannot be undone.
