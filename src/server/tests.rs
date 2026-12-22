@@ -13,6 +13,7 @@ fn settings(data_dir: &Path, port: u16) -> Settings {
         data_dir: data_dir.to_path_buf(),
         port,
         backups_dir: data_dir.join("backups"),
+        plaid_stand_in: None,
     }
 }
 

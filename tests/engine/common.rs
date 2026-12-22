@@ -80,8 +80,12 @@ pub struct Server {
 impl Server {
     /// Starts `bagang serve` and waits for the line that reports the address it bound.
     pub fn start(folders: &Folders) -> Self {
-        let mut child = folders
-            .command(&["serve"])
+        Self::spawn(folders.command(&["serve"]))
+    }
+
+    /// Runs `serve`, a `bagang serve` command, and waits for the line that reports the address it bound.
+    pub fn spawn(mut serve: Command) -> Self {
+        let mut child = serve
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

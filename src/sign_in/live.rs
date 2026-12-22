@@ -198,6 +198,7 @@ impl Live {
     fn start(keys: &PlaidKeys, pace: Pace) -> Result<Self, Fail> {
         let client = PlaidClient::new(
             Environment::Sandbox,
+            None,
             keys.client_id.clone(),
             keys.secret.clone(),
         )?;

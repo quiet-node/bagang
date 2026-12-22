@@ -176,6 +176,7 @@ async fn keys_a_request_cannot_carry_are_refused_and_nothing_is_stored() {
         |keys| {
             PlaidClient::new(
                 keys.environment,
+                None,
                 keys.client_id.clone(),
                 keys.secret.clone(),
             )

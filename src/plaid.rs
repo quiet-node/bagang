@@ -6,11 +6,13 @@ mod item;
 mod link;
 #[cfg(test)]
 pub(crate) mod sandbox;
+mod stand_in;
 mod transactions;
 
 #[cfg(test)]
 pub(crate) use item::ConnectionState;
 pub(crate) use link::{SessionKind, SessionResult};
+pub(crate) use stand_in::StandIn;
 pub(crate) use transactions::{Changes, History, List, Refused, Skipped, Transaction};
 #[cfg(test)]
 pub(crate) use transactions::{Refusal, Removed};
@@ -166,32 +168,17 @@ pub(crate) struct PlaidClient {
 }
 
 impl PlaidClient {
-    /// A client that calls the environment the keys belong to. Building it makes no call.
+    /// A client that calls the environment the keys belong to, or `stand_in` in its place when the settings name one. Building it makes no call.
     pub(crate) fn new(
         environment: Environment,
+        stand_in: Option<StandIn>,
         client_id: Secret,
         secret: Secret,
     ) -> Result<Self, PlaidError> {
-        Self::at(
-            environment,
-            environment.host().to_owned(),
-            client_id,
-            secret,
-        )
-    }
-
-    /// The environment the client's keys belong to.
-    pub(crate) fn environment(&self) -> Environment {
-        self.environment
-    }
-
-    /// A client of `environment` that calls `base`. Tests point it at a local stand-in for Plaid.
-    fn at(
-        environment: Environment,
-        base: String,
-        client_id: Secret,
-        secret: Secret,
-    ) -> Result<Self, PlaidError> {
+        let base = match stand_in {
+            Some(stand_in) => stand_in.base(),
+            None => environment.host().to_owned(),
+        };
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(CALL_TIMEOUT)
@@ -207,6 +194,11 @@ impl PlaidClient {
             #[cfg(test)]
             recorder: None,
         })
+    }
+
+    /// The environment the client's keys belong to.
+    pub(crate) fn environment(&self) -> Environment {
+        self.environment
     }
 
     /// Posts `request` to `path` and reads the fields of type `T` from the answer.

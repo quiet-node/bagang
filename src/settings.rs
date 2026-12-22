@@ -2,6 +2,7 @@
 //!
 //! Library code never reads an environment variable: `main` reads `BAGANG_DATA_DIR`, `HOME`, and the release mark once and passes them here.
 
+use crate::plaid::StandIn;
 use std::path::{Path, PathBuf};
 
 /// The port of a release build when `settings.json` names none. Only a release build may use it.
@@ -13,6 +14,8 @@ pub(crate) struct Settings {
     pub(crate) data_dir: PathBuf,
     pub(crate) port: u16,
     pub(crate) backups_dir: PathBuf,
+    /// The local stand-in for Plaid that a development build calls in place of Plaid, if the settings file names one.
+    pub(crate) plaid_stand_in: Option<StandIn>,
 }
 
 /// The line a development build's `settings.json` needs, printed when it is missing or names the default port.
@@ -37,6 +40,16 @@ pub(crate) enum SettingsError {
         "{} names port 12507 or no port, and only a release build may use port 12507; name another port, as in this line: {LINE_TO_ADD}", path.display()
     )]
     DefaultPortRefused { path: PathBuf },
+    #[error(
+        "{} names plaid_stand_in, which sends the Plaid keys to a local stand-in for Plaid, and only a development build may use it; remove it from the file", path.display()
+    )]
+    #[expect(dead_code, reason = "the checks follow the failing tests")]
+    StandInRefused { path: PathBuf },
+    #[error(
+        "{} names a plaid_stand_in other than a loopback IP address with a port; name one such as 127.0.0.1:9000 or [::1]:9000, with no host name and nothing around it", path.display()
+    )]
+    #[expect(dead_code, reason = "the checks follow the failing tests")]
+    StandInInvalid { path: PathBuf },
     #[error("{} is not valid: {reason}", path.display())]
     Invalid { path: PathBuf, reason: String },
     #[error("{} cannot be read", path.display())]
@@ -57,6 +70,7 @@ pub(crate) enum SettingsError {
 struct SettingsFile {
     port: Option<u16>,
     backups_folder: Option<PathBuf>,
+    plaid_stand_in: Option<String>,
 }
 
 /// Loads the settings.
@@ -109,6 +123,7 @@ pub(crate) fn load(
         data_dir,
         port,
         backups_dir,
+        plaid_stand_in: file.plaid_stand_in.as_deref().and_then(StandIn::parse),
     })
 }
 
