@@ -2328,3 +2328,54 @@ fn a_connection_the_provider_no_longer_knows_ends_its_waiting_repair() {
         .unwrap();
     assert!(made, "no open sign-in blocks a connect");
 }
+
+/// An identifier that starts with a NUL character is still text: the refusal keeps it whole, so the update is not refused and the bookmark still moves.
+#[test]
+fn a_refusal_whose_identifier_starts_with_a_nul_character_is_kept_with_its_identifier() {
+    let setup = setup();
+    let mut changes = update(vec![], vec![], &[], "c1");
+    changes.refused = vec![refusal(
+        Some("\u{0}abc"),
+        Refused::Unreadable,
+        List::Added,
+        0,
+    )];
+    assert_kept(
+        &setup,
+        changes,
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: Some("\u{0}abc".to_owned()),
+            account: Some("account-checking-1".to_owned()),
+            amount_text: Some("12.345".to_owned()),
+            posted_date: Some("2026-12-01".to_owned()),
+            reason: "unreadable".to_owned(),
+            resolution: None,
+        },
+    );
+}
+
+/// An account that starts with a NUL character is still text: the refusal for the unknown account keeps it whole, and the bookmark still moves.
+#[test]
+fn a_transaction_for_an_account_that_starts_with_a_nul_character_is_kept_with_its_account() {
+    let setup = setup();
+    let mut unknown = posted("t-1", 100, "2026-12-01", "A");
+    unknown.account_id = "\u{0}x".to_owned();
+    assert_kept(
+        &setup,
+        update(vec![unknown], vec![], &[], "c1"),
+        "c1",
+        StoredRefusal {
+            id: 1,
+            connection: setup.connection.0,
+            identifier: Some("t-1".to_owned()),
+            account: Some("\u{0}x".to_owned()),
+            amount_text: Some("1.00".to_owned()),
+            posted_date: Some("2026-12-01".to_owned()),
+            reason: "unknown_account".to_owned(),
+            resolution: None,
+        },
+    );
+}

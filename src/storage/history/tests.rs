@@ -469,3 +469,70 @@ fn history_hides_the_merchant_text_of_a_rule_and_names_the_rule() {
     assert!(!shown.to_lowercase().contains("ignore"), "{shown}");
     assert!(shown.contains(r#""record":{"rule":1}"#), "{shown}");
 }
+
+/// A refusal's journal entry is shown as a refused transaction record with the values the sync wrote, and its text is left as written.
+#[test]
+fn history_shows_a_refused_transaction_as_its_refusal_with_the_journaled_values() {
+    use crate::plaid::{Changes, History, List, Refusal, Refused, Skipped};
+    let (dir, database) = database();
+    let path = dir.path().join(DATABASE_FILE);
+    let connection = crate::storage::testing::add_connection(&path, "item-1", "token");
+    crate::storage::testing::add_account(&path, connection, "account-1");
+    let changes = Changes {
+        added: Vec::new(),
+        modified: Vec::new(),
+        removed: Vec::new(),
+        skipped: Skipped::default(),
+        refused: vec![Refusal {
+            transaction_id: Some("t-cents".to_owned()),
+            account_id: Some("account-1".to_owned()),
+            amount_text: Some("12.345".to_owned()),
+            date: Some("2026-12-01".parse().unwrap()),
+            reason: Refused::MoreThanTwoDecimals,
+            list: List::Added,
+            place: 0,
+        }],
+        cursor: "c1".to_owned(),
+        history: History::Complete,
+    };
+    let from = crate::storage::testing::connection(&path, connection).cursor;
+    let applied = database
+        .apply_changes(
+            connection,
+            "item-1".to_owned(),
+            from,
+            changes,
+            jiff::Timestamp::from_millisecond(NOW).unwrap(),
+        )
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(applied.refused, 1);
+    let stored = crate::storage::testing::refusals(&path);
+    assert_eq!(stored.len(), 1);
+    let (entries, _) = history(&database, None, None, 10);
+    let journaled: Vec<_> = entries.iter().filter(|entry| entry.id.is_some()).collect();
+    let [entry] = journaled.as_slice() else {
+        panic!("one refusal makes one journal entry: {entries:?}");
+    };
+    assert_eq!(
+        entry.record,
+        Some(Record::RefusedTransaction(crate::storage::RefusalId(
+            stored[0].id
+        )))
+    );
+    assert_eq!(entry.actor, ActorKind::Engine);
+    assert_eq!(entry.field, None);
+    assert_eq!(entry.old, None);
+    assert_eq!(
+        entry.new,
+        Some(json!({
+            "connection": connection.0,
+            "source_identifier": "t-cents",
+            "provider_account": "account-1",
+            "amount_text": "12.345",
+            "posted_date": "2026-12-01",
+            "reason": "more_than_two_decimals",
+        }))
+    );
+}
