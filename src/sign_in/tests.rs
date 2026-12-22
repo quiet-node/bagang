@@ -1,5 +1,8 @@
 use super::SignIns;
-use crate::ops::{Caller, ConnectBankRequest, connect_bank};
+use crate::ops::{
+    Caller, ConnectBankRequest, OpError, RepairConnectionRequest, RestoreRequest, connect_bank,
+    repair_connection, restore,
+};
 use crate::plaid::tests::{Fake, Reply, fixture, serve};
 use crate::plaid::{Bank, Environment};
 use crate::secret::Secret;
@@ -136,6 +139,17 @@ impl Setup {
             .backup(&folder, jiff::Timestamp::now())
             .await
             .unwrap()
+    }
+
+    /// Puts another sign-in under the identifier of the stored one, as a restore can.
+    fn replace_sign_in(&self) {
+        rusqlite::Connection::open(&self.path)
+            .unwrap()
+            .execute(
+                "UPDATE sign_in_sessions SET link_token = 'sentinel-replaced-link-token'",
+                [],
+            )
+            .unwrap();
     }
 
     /// Restores the backup `saved`, with no Plaid keys stored.
@@ -1151,18 +1165,50 @@ async fn an_exchanged_connection_is_never_stored_in_another_sign_in_of_the_same_
     calls(&fake, 2).await;
     // Let a few steps fail to store the exchanged connection, then put another sign-in under its identifier, as a restore does.
     tokio::time::sleep(EVERY * 5).await;
-    rusqlite::Connection::open(&setup.path)
-        .unwrap()
-        .execute(
-            "UPDATE sign_in_sessions SET link_token = 'sentinel-replaced-link-token'",
-            [],
-        )
-        .unwrap();
+    setup.replace_sign_in();
     stop_failing_sign_in_answers(&setup.path);
     calls(&fake, 3).await;
     watcher.stop().await;
     assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
     assert_eq!(paths(fake)[2], "/item/remove");
+}
+
+#[tokio::test]
+async fn a_connect_that_ends_never_ends_another_sign_in_of_the_same_identifier() {
+    let slow = Duration::from_millis(500);
+    let refused = Reply::status(400, fixture("error_invalid_public_token.json"));
+    for (expires_at, replies) in [
+        (EXPIRED, vec![waiting().after(slow)]),
+        (LATER, vec![connected(), refused.after(slow)]),
+    ] {
+        let setup = setup();
+        let asked = replies.len();
+        let fake = serve(replies).await;
+        let watcher = setup.watcher(&fake);
+        setup.stored(expires_at).await;
+        watcher.resume().await;
+        calls(&fake, asked).await;
+        setup.replace_sign_in();
+        watcher.stop().await;
+        assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+    }
+}
+
+#[tokio::test]
+async fn a_finished_repair_never_finishes_another_sign_in_of_the_same_identifier() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-1", ACCESS_TOKEN);
+    let repaired = Reply::ok(fixture("link_token_get_repaired.json"));
+    let fake = serve(vec![repaired.after(Duration::from_millis(500))]).await;
+    let watcher = setup.watcher(&fake);
+    setup.repairing(connection, LATER).await;
+    let before = batches(&setup.path).len();
+    watcher.resume().await;
+    calls(&fake, 1).await;
+    setup.replace_sign_in();
+    watcher.stop().await;
+    assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+    assert_eq!(batches(&setup.path).len(), before);
 }
 
 #[tokio::test]
@@ -1276,7 +1322,7 @@ impl Setup {
         assert!(
             matches!(
                 refused,
-                crate::ops::OpError::PlaidEnvironmentMismatch {
+                OpError::PlaidEnvironmentMismatch {
                     held: Environment::Sandbox
                 }
             ),
@@ -1625,7 +1671,7 @@ async fn keys_of_another_environment_are_refused_while_a_connect_is_being_starte
     assert!(
         matches!(
             refused,
-            crate::ops::OpError::PlaidEnvironmentMismatch {
+            OpError::PlaidEnvironmentMismatch {
                 held: Environment::Sandbox
             }
         ),
@@ -1649,10 +1695,10 @@ async fn a_restore_started_while_other_keys_are_checked_mixes_no_environments() 
     let backups = data_dir.join("backups");
     let restoring = async {
         calls(&new, 1).await;
-        crate::ops::restore(
+        restore(
             &setup.database,
             Caller::Owner,
-            crate::ops::RestoreRequest {
+            RestoreRequest {
                 file: backup,
                 lose_connections: Vec::new(),
             },
@@ -1673,6 +1719,57 @@ async fn a_restore_started_while_other_keys_are_checked_mixes_no_environments() 
         .unwrap()
         .unwrap();
     assert!(held.is_empty());
+}
+
+#[tokio::test]
+async fn a_restore_started_while_a_repair_starts_waits_for_its_sign_in() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-1", ACCESS_TOKEN);
+    let backup = setup.saved().await;
+    let fake = serve(vec![
+        created().after(Duration::from_millis(1000)),
+        waiting(),
+    ])
+    .await;
+    let bank = Arc::new(Bank::new(Some(fake.client())));
+    let sign_ins = SignIns::new(
+        Arc::clone(&setup.database),
+        Arc::clone(&bank),
+        Duration::from_secs(60),
+    );
+    let data_dir = setup.path.parent().unwrap();
+    let backups = data_dir.join("backups");
+    let repairing = repair_connection(
+        &setup.database,
+        Caller::Owner,
+        RepairConnectionRequest { connection },
+        &bank,
+        &sign_ins,
+        jiff::Timestamp::now(),
+    );
+    let restoring = async {
+        calls(&fake, 1).await;
+        restore(
+            &setup.database,
+            Caller::Owner,
+            RestoreRequest {
+                file: backup,
+                lose_connections: Vec::new(),
+            },
+            data_dir,
+            &backups,
+            jiff::Timestamp::now(),
+        )
+        .await
+    };
+    let (started, restored) = tokio::join!(repairing, restoring);
+    sign_ins.stop().await;
+    let started = started.unwrap();
+    let refused = restored.unwrap_err();
+    assert!(
+        matches!(refused, OpError::SignInWaiting { id } if id == started.id),
+        "{refused}"
+    );
 }
 
 #[tokio::test]
@@ -1713,7 +1810,7 @@ async fn a_connect_that_waited_past_the_expiry_of_the_open_address_returns_no_ad
     assert_eq!(stored.unwrap(), Environment::Production);
     let refused = started.unwrap_err();
     assert!(
-        matches!(refused, crate::ops::OpError::SignInWaiting { id } if id == open.id),
+        matches!(refused, OpError::SignInWaiting { id } if id == open.id),
         "{refused}"
     );
 }

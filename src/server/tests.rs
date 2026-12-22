@@ -625,6 +625,30 @@ async fn sent(address: std::net::SocketAddr, path: &str, body: &str) -> tokio::n
     stream
 }
 
+/// Serves the owner routes of `database`, whose data folder is `data`, and returns their address and the task that serves them.
+async fn owner_server(
+    database: &std::sync::Arc<crate::storage::Database>,
+    data: &std::path::Path,
+    bank: &std::sync::Arc<crate::plaid::Bank>,
+    sign_ins: &std::sync::Arc<crate::sign_in::SignIns>,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let facts = super::owner::Facts {
+        data_dir: data.to_path_buf(),
+        backups: data.join("backups"),
+        upgrade: None,
+        bank: std::sync::Arc::clone(bank),
+        sign_ins: std::sync::Arc::clone(sign_ins),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::owner::router(std::sync::Arc::clone(database), facts);
+    let serving = tokio::spawn(async move { axum::serve(listener, router).await });
+    (address, serving)
+}
+
 /// Restores, on a running server, a backup that holds one connection to remove. The client leaves while the restore runs when `disconnect`, and the data folder cannot be synced after the rename when `sync_fails`. Returns the status when the client waited, the connections to remove the database then holds, and how many removals Plaid was asked for.
 async fn restored_on_a_running_server(
     disconnect: bool,
@@ -777,17 +801,7 @@ async fn a_connect_whose_client_left_keeps_other_keys_out_until_its_sign_in_is_s
         Arc::clone(&bank),
         Duration::from_secs(60),
     ));
-    let facts = super::owner::Facts {
-        data_dir: data.path().to_path_buf(),
-        backups: data.path().join("backups"),
-        upgrade: None,
-        bank: Arc::clone(&bank),
-        sign_ins: Arc::clone(&sign_ins),
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = super::owner::router(Arc::clone(&database), facts);
-    let serving = tokio::spawn(async move { axum::serve(listener, router).await });
+    let (address, serving) = owner_server(&database, data.path(), &bank, &sign_ins).await;
     // Another writer keeps the new sign-in waiting to be stored while the client leaves.
     let busy = rusqlite::Connection::open(&path).unwrap();
     busy.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -840,4 +854,62 @@ async fn a_connect_whose_client_left_keeps_other_keys_out_until_its_sign_in_is_s
     serving.abort();
     assert_eq!(old.received(), 2);
     assert_eq!(new.received(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_whose_client_left_is_watched() {
+    use crate::plaid::Bank;
+    use crate::plaid::tests::{Reply, fixture, serve};
+    use crate::sign_in::SignIns;
+    use crate::storage::{self, Opened, testing};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let database = Arc::new(database);
+    let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
+    let fake = serve(vec![
+        Reply::ok(
+            fixture("link_token_create.json")
+                .replace("link-token-placeholder-1", "link-sandbox-sentinel")
+                .replace("2026-12-08T10:30:00Z", "2099-01-01T00:00:00Z"),
+        ),
+        Reply::ok(fixture("link_token_get_repaired.json")),
+    ])
+    .await;
+    let bank = Arc::new(Bank::new(Some(fake.client())));
+    let sign_ins = Arc::new(SignIns::new(
+        Arc::clone(&database),
+        Arc::clone(&bank),
+        Duration::from_secs(60),
+    ));
+    let (address, serving) = owner_server(&database, data.path(), &bank, &sign_ins).await;
+    // Another writer keeps the new sign-in waiting to be stored while the client leaves.
+    let busy = rusqlite::Connection::open(&path).unwrap();
+    busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let body = serde_json::json!({ "connection": connection }).to_string();
+    let stream = sent(address, "/owner/repair_connection", &body).await;
+    for _ in 0..1000 {
+        if fake.received() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    busy.execute_batch("COMMIT").unwrap();
+    for _ in 0..1000 {
+        if testing::sign_ins(&path) == [("finished".to_owned(), false)] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sign_ins.stop().await;
+    serving.abort();
+    assert_eq!(testing::sign_ins(&path), [("finished".to_owned(), false)]);
 }
