@@ -7,6 +7,10 @@ use crate::storage::{
 };
 use jiff::{SignedDuration, Timestamp};
 
+/// How long after its last success a connection whose history is still loading is synced again (ADR-0013 decision 8). Plaid imports the history in about a minute and says it may take 2 minutes or more.
+#[expect(dead_code, reason = "used by the due time in #276")]
+const LOADING: SignedDuration = SignedDuration::from_mins(2);
+
 /// What one connection's sync did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Report {
