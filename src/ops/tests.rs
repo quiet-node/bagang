@@ -85,6 +85,7 @@ fn every_error() -> Vec<OpError> {
         OpError::AccountNotFound,
         OpError::AccountClosed,
         OpError::ImportNotFound,
+        OpError::PlaidOnly,
         OpError::FileUnreadable {
             file: PathBuf::from("/tmp/march.ofx"),
         },
@@ -289,7 +290,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::AccountNotFound
             | OpError::AccountClosed
             | OpError::AccountConnected
-            | OpError::ImportNotFound => {}
+            | OpError::ImportNotFound
+            | OpError::PlaidOnly => {}
             OpError::PlaidKeysRefused { .. }
             | OpError::PlaidUnreachable
             | OpError::PlaidEnvironmentMismatch { .. } => {}
@@ -402,6 +404,7 @@ fn codes_are_stable() {
             "plaid_environment_mismatch",
             "plaid_keys_missing",
             "plaid_keys_refused",
+            "plaid_only",
             "plaid_unreachable",
             "request_too_large",
             "restore_loses_connections",
@@ -1648,6 +1651,26 @@ fn the_authorization_table_has_a_row_for_every_operation() {
 fn operations_are_found_by_their_caller_parameter() {
     let source = "pub(crate) async fn classify(\n    database: &Database,\n    caller: Caller,\n) {}\nfn owner_only(caller: &Caller) {}\npub(crate) fn status(caller: Caller, _request: StatusRequest) {}";
     assert_eq!(operations_in(source), ["classify", "status"]);
+}
+
+#[test]
+fn a_switched_off_operation_checks_for_the_owner_first() {
+    let imports = include_str!("imports.rs");
+    let accounts = include_str!("accounts.rs");
+    for (source, operation) in [
+        (imports, "import_ofx"),
+        (imports, "import_csv"),
+        (accounts, "create_account"),
+    ] {
+        let (_, rest) = source
+            .split_once(&format!("pub(crate) async fn {operation}("))
+            .unwrap();
+        let (_, body) = rest.split_once("OpError> {\n").unwrap();
+        assert!(
+            body.starts_with("    owner_only(&caller)?;\n    not_plaid_only()?;\n"),
+            "{operation}"
+        );
+    }
 }
 
 #[tokio::test]

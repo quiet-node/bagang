@@ -5,6 +5,7 @@ use crate::server::Server;
 use crate::settings::{self, Settings};
 use crate::{client, data_folder};
 use anyhow::Context;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -40,13 +41,13 @@ pub enum Command {
     /// Create, list, and remove agent keys. Owner commands: they need no key and run over the owner socket.
     #[command(subcommand)]
     Key(KeyCommand),
-    /// List, create, and close accounts. Owner commands: they need no key and run over the owner socket.
+    /// List and close accounts. Owner commands: they need no key and run over the owner socket.
     #[command(subcommand)]
     Account(AccountCommand),
     /// Bank connections through Plaid. Owner commands: they need no key and run over the owner socket.
     #[command(subcommand)]
     Bank(BankCommand),
-    /// Import a bank file into an account. Owner commands: they need no key and run over the owner socket. An import is not undone; it is excluded.
+    /// Exclude a file import that the data folder already holds. An owner command: it needs no key and runs over the owner socket.
     #[command(subcommand)]
     Import(ImportCommand),
     /// Mark a transaction as a duplicate of another that the engine did not match, such as one purchase that two sources report on different dates. The duplicate must be posted, and may be in another account or of another amount; it is kept and is no longer counted. The transaction kept must be counted. An owner command: it needs no key and runs over the owner socket. Undo it with bagang undo <batch> --owner.
@@ -357,11 +358,12 @@ pub enum AccountCommand {
         cursor: Option<i64>,
     },
     /// Create an account with no bank connection, fed by bank file import. It cannot be undone; close an account created by mistake.
+    #[command(hide = true)]
     Create {
         /// The account's name: 1 to 40 characters on one line.
         name: String,
     },
-    /// Close an account, by the identifier the list shows. It keeps its history, its transactions stay counted, and it accepts no import. An account of a bank connection closes when the connection is removed.
+    /// Close an account, by the identifier the list shows. It keeps its history, and its transactions stay counted. An account of a bank connection closes when the connection is removed.
     Close {
         /// The account's identifier.
         id: i64,
@@ -372,6 +374,7 @@ pub enum AccountCommand {
 #[derive(Debug, clap::Subcommand)]
 pub enum ImportCommand {
     /// Import an OFX or QFX file downloaded from the bank. Either every transaction in US dollars is stored, or nothing is and the answer names the rows that cannot be read.
+    #[command(hide = true)]
     Ofx {
         /// The file.
         file: PathBuf,
@@ -380,6 +383,7 @@ pub enum ImportCommand {
         account: i64,
     },
     /// Import a CSV file downloaded from the bank. The command states the file's whole layout, and the engine never guesses it: the currency, the date column and its format, the description column, and the amount, either one column with its sign or a debit column and a credit column. Either every row is stored, or nothing is and the answer names the rows that cannot be read.
+    #[command(hide = true)]
     #[command(group(clap::ArgGroup::new("amount").required(true).args(["amount_column", "debit_column"])))]
     Csv {
         /// The file.
@@ -412,7 +416,7 @@ pub enum ImportCommand {
         #[arg(long, requires = "debit_column", conflicts_with_all = ["amount_column", "sign"])]
         credit_column: Option<String>,
     },
-    /// Exclude an import, by the identifier its answer gave, such as one imported into the wrong account. Its transactions are kept and stop being counted unless another source supplies them. The file can then be imported again into the right account.
+    /// Exclude an import, by the identifier its answer gave, such as one imported into the wrong account. Its transactions are kept and stop being counted unless another source supplies them.
     Exclude {
         /// The import's identifier.
         id: i64,
@@ -475,6 +479,20 @@ pub enum Kind {
     Sorter,
     /// Every operation available to agents.
     Full,
+}
+
+/// Prints the refusal of a command that version one switches off, and returns its exit code; `None` for every other command line. `args` is the whole command line, the program's name first. The refusal comes before the arguments after the command's name are read, so one that is missing or wrong cannot hide it.
+pub fn refuse_switched_off(args: &[OsString]) -> Option<ExitCode> {
+    let word = |at: usize| args.get(at).and_then(|arg| arg.to_str());
+    if !matches!(
+        (word(1), word(2)),
+        (Some("import"), Some("ofx" | "csv")) | (Some("account"), Some("create"))
+    ) {
+        return None;
+    }
+    crate::ops::not_plaid_only()
+        .err()
+        .map(|error| client::print_refusal(&error))
 }
 
 /// Sets the file creation mask so every file and folder the engine creates is for the owner's account only, then loads the settings and runs `command`. Returns the exit code; an error is a fatal path and exits non-zero.

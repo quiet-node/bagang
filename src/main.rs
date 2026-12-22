@@ -1,6 +1,6 @@
 //! The `bagang` program. It reads the environment, the release mark, and the command line once and calls into the engine.
 
-use bagang::app::{Cli, Startup, run};
+use bagang::app::{Cli, Startup, refuse_switched_off, run};
 use bagang::secret::Secret;
 use clap::Parser;
 use std::env;
@@ -8,7 +8,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> anyhow::Result<ExitCode> {
-    let cli = Cli::parse();
+    let args: Vec<_> = env::args_os().collect();
+    if let Some(refused) = refuse_switched_off(&args) {
+        return Ok(refused);
+    }
+    let cli = Cli::parse_from(args);
     run(
         &Startup {
             data_dir: env::var_os("BAGANG_DATA_DIR").map(PathBuf::from),

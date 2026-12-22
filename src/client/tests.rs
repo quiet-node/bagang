@@ -367,7 +367,9 @@ fn the_yes_flag_answers_in_advance_and_reads_nothing() {
 
 #[test]
 fn the_refusal_is_an_error_envelope_with_its_stable_code_and_no_provider_identifier() {
-    let refusal = super::refusal(vec![crate::storage::ConnectionId(2)]);
+    let refusal = super::refusal(&crate::ops::OpError::RestoreLosesConnections {
+        connections: vec![crate::storage::ConnectionId(2)],
+    });
     assert_eq!(refusal["ok"], false);
     assert_eq!(refusal["error"]["code"], "restore_loses_connections");
     let message = refusal["error"]["message"].as_str().unwrap();
@@ -717,4 +719,128 @@ fn following_an_expired_connect_or_repair_prints_its_expired_notice() {
     ] {
         assert_eq!(printed.matches(&notice).count(), 1, "{printed}");
     }
+}
+
+/// The arguments of `bagang import csv` with the whole layout of a file, its amount in a debit and a credit column.
+const CSV_ARGS: [&str; 17] = [
+    "import",
+    "csv",
+    "april.csv",
+    "--account",
+    "7",
+    "--currency",
+    "USD",
+    "--date-column",
+    "Date",
+    "--date-format",
+    "MM/DD/YYYY",
+    "--description-column",
+    "Description",
+    "--debit-column",
+    "Debit",
+    "--credit-column",
+    "Credit",
+];
+
+/// `CSV_ARGS` without `flags` and their values.
+fn csv_without(flags: &[&str]) -> Vec<&'static str> {
+    let mut args = CSV_ARGS.to_vec();
+    for flag in flags {
+        let at = args.iter().position(|arg| arg == flag).unwrap();
+        args.drain(at..at + 2);
+    }
+    args
+}
+
+/// The owner command and the request that `bagang` with `args`, an import command, sends.
+fn import_sent(args: &[&str]) -> (&'static str, serde_json::Value) {
+    let args = std::iter::once("bagang").chain(args.iter().copied());
+    let cli = <crate::app::Cli as clap::Parser>::try_parse_from(args).unwrap();
+    let crate::app::Command::Import(command) = cli.command else {
+        panic!("not an import command: {cli:?}");
+    };
+    super::import_request(command).unwrap()
+}
+
+#[test]
+fn an_ofx_import_sends_the_full_path_and_the_account() {
+    let (operation, request) = import_sent(&["import", "ofx", "march.qfx", "--account", "7"]);
+    assert_eq!(operation, "import_ofx");
+    let file = std::env::current_dir().unwrap().join("march.qfx");
+    assert_eq!(request, serde_json::json!({"file": file, "account": 7}));
+}
+
+#[test]
+fn a_csv_import_sends_the_full_path_the_account_and_the_layout_as_stated() {
+    let (operation, request) = import_sent(&CSV_ARGS);
+    assert_eq!(operation, "import_csv");
+    let file = std::env::current_dir().unwrap().join("april.csv");
+    let stated = serde_json::json!({
+        "file": file,
+        "account": 7,
+        "layout": {
+            "currency": "USD",
+            "date_column": "Date",
+            "date_format": "MM/DD/YYYY",
+            "description_column": "Description",
+            "amount": {"debit_credit": {"debit": "Debit", "credit": "Credit"}},
+        },
+    });
+    assert_eq!(request, stated);
+}
+
+#[test]
+fn a_csv_import_sends_the_sign_rule_and_the_date_format_it_was_given() {
+    for (sign, rule) in [
+        ("positive-left", "positive_left"),
+        ("positive-entered", "positive_entered"),
+    ] {
+        let mut args = csv_without(&["--debit-column", "--credit-column"]);
+        args.extend(["--amount-column", "Amount", "--sign", sign]);
+        let (_, request) = import_sent(&args);
+        assert_eq!(
+            request["layout"]["amount"],
+            serde_json::json!({"signed": {"column": "Amount", "sign": rule}})
+        );
+    }
+    for format in ["YYYY-MM-DD", "MM/DD/YYYY", "DD/MM/YYYY"] {
+        let mut args = csv_without(&["--date-format"]);
+        args.extend(["--date-format", format]);
+        assert_eq!(import_sent(&args).1["layout"]["date_format"], format);
+    }
+}
+
+/// Checks that `bagang` with `args` is a usage error.
+fn usage_error(args: &[&str]) {
+    let args = std::iter::once("bagang").chain(args.iter().copied());
+    let error = <crate::app::Cli as clap::Parser>::try_parse_from(args).unwrap_err();
+    assert_eq!(error.exit_code(), 2, "{error}");
+}
+
+#[test]
+fn an_ofx_import_without_an_account_is_a_usage_error() {
+    usage_error(&["import", "ofx", "march.ofx"]);
+}
+
+#[test]
+fn a_csv_import_that_leaves_out_part_of_the_layout_is_a_usage_error() {
+    for flag in [
+        "--currency",
+        "--date-column",
+        "--date-format",
+        "--description-column",
+        "--debit-column",
+        "--credit-column",
+    ] {
+        usage_error(&csv_without(&[flag]));
+    }
+    let mut both = CSV_ARGS.to_vec();
+    both.extend(["--amount-column", "Amount", "--sign", "positive-left"]);
+    usage_error(&both);
+    let mut no_sign = csv_without(&["--debit-column", "--credit-column"]);
+    no_sign.extend(["--amount-column", "Amount"]);
+    usage_error(&no_sign);
+    let mut two_digit_year = csv_without(&["--date-format"]);
+    two_digit_year.extend(["--date-format", "MM/DD/YY"]);
+    usage_error(&two_digit_year);
 }
