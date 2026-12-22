@@ -622,7 +622,9 @@ impl Journal<'_> {
                 let matched = match &held {
                     Some(held) if held.removed_at.is_none() => None,
                     _ => match self.matching(connection, &reported)? {
-                        None => self.marked_duplicate(feed, &transaction.transaction_id)?,
+                        None => {
+                            self.marked_duplicate(feed, &transaction.transaction_id, &reported)?
+                        }
                         matched => matched,
                     },
                 };
@@ -810,29 +812,51 @@ impl Journal<'_> {
             .optional()?)
     }
 
-    /// The transaction marked as a duplicate that an ended feed of `feed`'s connection links live under `identifier` and `feed` does not: the owner's mark holds for the same identifier from the account's new feed.
+    /// The transaction marked as a duplicate that `reported`, sent by `feed` under an identifier an ended feed of its connection links live, joins: the owner's mark holds for the same purchases from the account's new feed. It is the marked transaction under that identifier. Or else it is a marked one of the same account, amount and posted date whose own identifier `feed` already sent, because that report took the copy still counted. `feed` links neither live yet.
     fn marked_duplicate(
         &self,
         feed: Feed<'_>,
         identifier: &str,
+        reported: &Facts,
     ) -> Result<Option<TransactionId>, StorageError> {
-        let marked = self
+        Ok(self
             .tx
             .query_row(
-                "SELECT transactions.id
-                 FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
-                 WHERE provider_connection_id = ?1 AND provider_account <> ?2 AND source_identifier = ?3
-                     AND removed_at IS NULL AND duplicate_of_id IS NOT NULL
-                 ORDER BY transaction_links.id DESC
+                "SELECT marked.id
+                 FROM transactions AS marked JOIN transaction_links AS ended ON ended.transaction_id = marked.id
+                 WHERE marked.account_id = ?4 AND marked.amount = ?5 AND marked.posted_date = ?6
+                     AND marked.state = 'posted' AND marked.duplicate_of_id IS NOT NULL
+                     AND ended.provider_connection_id = ?1 AND ended.provider_account <> ?2 AND ended.removed_at IS NULL
+                     AND (ended.source_identifier = ?3 OR (
+                         EXISTS (
+                             SELECT 1 FROM transaction_links AS sent
+                             WHERE sent.provider_connection_id = ?1 AND sent.provider_account = ?2
+                                 AND sent.source_identifier = ended.source_identifier AND sent.removed_at IS NULL
+                         )
+                         AND EXISTS (
+                             SELECT 1 FROM transaction_links AS earlier
+                             WHERE earlier.provider_connection_id = ?1 AND earlier.provider_account <> ?2
+                                 AND earlier.source_identifier = ?3 AND earlier.removed_at IS NULL
+                         )
+                     ))
+                     AND NOT EXISTS (
+                         SELECT 1 FROM transaction_links AS own
+                         WHERE own.transaction_id = marked.id AND own.provider_connection_id = ?1
+                             AND own.provider_account = ?2 AND own.removed_at IS NULL
+                     )
+                 ORDER BY ended.source_identifier = ?3 DESC, marked.id
                  LIMIT 1",
-                params![feed.connection.0, feed.account, identifier],
+                params![
+                    feed.connection.0,
+                    feed.account,
+                    identifier,
+                    reported.account,
+                    reported.amount,
+                    reported.posted_date
+                ],
                 |row| row.get(0).map(TransactionId),
             )
-            .optional()?;
-        match marked {
-            Some(marked) if !self.has_live_link(feed, marked)? => Ok(Some(marked)),
-            _ => Ok(None),
-        }
+            .optional()?)
     }
 
     /// The transaction already held that a reported transaction matches for this connection (ADR-0006 decisions 2, 6 and 10), or `None`. A pending transaction matches none.
