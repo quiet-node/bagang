@@ -148,6 +148,23 @@ impl Write for Captured {
     }
 }
 
+/// Keeps every log line of this test's thread until the guard is dropped.
+fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    (captured, tracing::subscriber::set_default(subscriber))
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
 /// Waits until the stand-in received `count` requests, for at most 10 seconds.
 async fn calls(fake: &Fake, count: usize) {
     for _ in 0..1000 {
@@ -490,6 +507,10 @@ async fn a_cancelled_connect_whose_public_token_plaid_refuses_ends_after_one_exc
     let fake = serve(vec![
         connected(),
         Reply::status(400, fixture("error_invalid_public_token.json")),
+        // Served only if the refused exchange were tried again.
+        connected(),
+        exchanged(),
+        removed(),
     ])
     .await;
     let watcher = setup.watcher(&fake);
@@ -670,7 +691,8 @@ async fn a_finished_connect_whose_exchange_plaid_refuses_with_another_code_is_ex
 #[tokio::test]
 async fn a_cancelled_connect_past_its_expiry_is_read_once_and_no_longer_watched() {
     let setup = setup();
-    let fake = serve(vec![waiting()]).await;
+    // The replies after the first are served only if the sign-in were still watched.
+    let fake = serve(vec![waiting(), waiting(), waiting()]).await;
     let watcher = setup.watcher(&fake);
     let session = setup.stored(&from_now(-1000)).await;
     setup.cancel(&session).await;
@@ -687,7 +709,8 @@ async fn a_cancelled_connect_past_its_expiry_is_read_once_and_no_longer_watched(
 async fn a_cancelled_repair_is_no_longer_watched() {
     let setup = setup();
     let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
-    let fake = serve(vec![]).await;
+    // Served only if the repair were still watched.
+    let fake = serve(vec![waiting(), waiting()]).await;
     let watcher = setup.watcher(&fake);
     let session = setup.repairing(connection, LATER).await;
     setup.cancel(&session).await;
@@ -725,7 +748,8 @@ async fn a_server_that_starts_again_never_asks_about_a_connect_a_restore_cancell
         )
         .await
         .unwrap();
-    let fake = serve(vec![]).await;
+    // Served only if the engine asked about it.
+    let fake = serve(vec![connected(), exchanged(), removed()]).await;
     let watcher = setup.watcher(&fake);
     watcher.resume().await;
     tokio::time::sleep(EVERY * 10).await;
@@ -942,4 +966,223 @@ async fn no_token_or_key_appears_in_a_log_line_answer_or_error_of_a_repair_or_a_
     for printed in printed {
         assert!(!printed.contains("sentinel"), "{printed}");
     }
+}
+
+/// The access tokens kept until Plaid removed their connections.
+fn to_remove(path: &std::path::Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT access_token FROM connections_to_remove")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_connect_cancelled_before_a_backup_is_still_removed_at_plaid_after_a_restore() {
+    let setup = setup();
+    let session = setup.stored(LATER).await;
+    setup.cancel(&session).await;
+    let folder = setup.path.parent().unwrap();
+    let saved = setup
+        .database
+        .backup(&folder.join("saved"), jiff::Timestamp::now())
+        .await
+        .unwrap();
+    // A key made after the backup is carried over as removed, so the restore writes a batch of its own.
+    crate::ops::create_key(
+        &setup.database,
+        Caller::Owner,
+        crate::ops::CreateKeyRequest {
+            name: "later".to_owned(),
+            kind: crate::storage::KeyKind::Full,
+        },
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    setup
+        .database
+        .restore(
+            &saved,
+            &folder.join("backups"),
+            None,
+            &[],
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        batches(&setup.path)
+            .iter()
+            .any(|batch| batch.operation == "restore")
+    );
+    let fake = serve(vec![connected(), exchanged(), removed()]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    calls(&fake, 3).await;
+    watcher.stop().await;
+    assert_eq!(
+        paths(fake),
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/item/remove"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_removal_that_failed_before_a_stop_is_tried_again_when_the_server_starts() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    let fake = serve(vec![connected(), exchanged(), Reply::status(500, "{}")]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(LATER).await;
+    setup.cancel(&session).await;
+    watcher.watch(session);
+    calls(&fake, 3).await;
+    watcher.stop().await;
+    assert_eq!(to_remove(&setup.path), [ACCESS_TOKEN]);
+
+    // The second reply is served only if the removal were tried again after it succeeded.
+    let fake = serve(vec![removed(), removed()]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    calls(&fake, 1).await;
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/item/remove");
+    assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
+    assert!(to_remove(&setup.path).is_empty());
+    let logged = captured.text();
+    assert!(!logged.contains("sentinel"), "{logged}");
+}
+
+#[tokio::test]
+async fn a_server_that_starts_again_asks_nothing_about_a_cancelled_connect_already_removed() {
+    let setup = setup();
+    let fake = serve(vec![connected(), exchanged(), removed()]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(LATER).await;
+    setup.cancel(&session).await;
+    watcher.watch(session);
+    calls(&fake, 3).await;
+    watcher.stop().await;
+
+    // Served only if the engine asked again.
+    let fake = serve(vec![waiting(), waiting()]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_sign_in_ended_because_plaid_s_answer_could_not_be_read_is_not_logged_as_tried_again() {
+    for cancelled in [false, true] {
+        let (captured, _guard) = capture();
+        let setup = setup();
+        let fake = serve(vec![Reply::status(500, "{}")]).await;
+        let watcher = setup.watcher(&fake);
+        let session = setup.stored(EXPIRED).await;
+        if cancelled {
+            setup.cancel(&session).await;
+        }
+        watcher.watch(session);
+        calls(&fake, 1).await;
+        tokio::time::sleep(EVERY * 5).await;
+        watcher.stop().await;
+        let state = if cancelled { "cancelled" } else { "expired" };
+        assert_eq!(sign_ins(&setup.path), [(state.to_owned(), false)]);
+        let logged = captured.text();
+        assert!(!logged.contains("tried again"), "{logged}");
+        assert!(logged.contains("could not be read"), "{logged}");
+        assert!(!logged.contains("sentinel"), "{logged}");
+    }
+}
+
+#[tokio::test]
+async fn an_exchanged_connection_is_never_stored_in_another_sign_in_of_the_same_identifier() {
+    let setup = setup();
+    fail_sign_in_answers(&setup.path);
+    let fake = serve(vec![connected(), exchanged(), removed(), removed()]).await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(LATER).await;
+    watcher.resume().await;
+    calls(&fake, 2).await;
+    // Let a few steps fail to store the exchanged connection, then put another sign-in under its identifier, as a restore does.
+    tokio::time::sleep(EVERY * 5).await;
+    rusqlite::Connection::open(&setup.path)
+        .unwrap()
+        .execute(
+            "UPDATE sign_in_sessions SET link_token = 'sentinel-replaced-link-token'",
+            [],
+        )
+        .unwrap();
+    stop_failing_sign_in_answers(&setup.path);
+    calls(&fake, 3).await;
+    watcher.stop().await;
+    assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+    assert_eq!(paths(fake)[2], "/item/remove");
+}
+
+#[tokio::test]
+async fn a_connect_finished_with_no_public_token_ends_with_a_log_line_that_says_so() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    let fake = serve(vec![Reply::ok(fixture("link_token_get_repaired.json"))]).await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(EXPIRED).await;
+    watcher.resume().await;
+    setup.until(&[("expired", false)]).await;
+    watcher.stop().await;
+    let logged = captured.text();
+    assert!(logged.contains("no public token"), "{logged}");
+    assert!(!logged.contains("sentinel"), "{logged}");
+}
+
+#[tokio::test]
+async fn a_removal_plaid_refuses_for_an_invalid_access_token_is_not_tried_again() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    let fake = serve(vec![
+        connected(),
+        exchanged(),
+        Reply::status(
+            400,
+            fixture("error_invalid_public_token.json")
+                .replace("INVALID_PUBLIC_TOKEN", "INVALID_ACCESS_TOKEN"),
+        ),
+        // Served only if the refused removal were tried again.
+        removed(),
+        removed(),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(LATER).await;
+    setup.cancel(&session).await;
+    watcher.watch(session);
+    calls(&fake, 3).await;
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    assert_eq!(
+        paths(fake),
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/item/remove"
+        ]
+    );
+    assert!(to_remove(&setup.path).is_empty());
+    let logged = captured.text();
+    assert!(logged.contains("INVALID_ACCESS_TOKEN"), "{logged}");
+    assert!(!logged.contains("tried again"), "{logged}");
+    assert!(!logged.contains("sentinel"), "{logged}");
 }

@@ -1006,3 +1006,44 @@ fn step_15_keeps_refused_provider_transactions_frozen_and_journaled() {
         ]
     );
 }
+
+/// Step 16 keeps the access token of a connection until Plaid removed it, and marks each cancelled connect Plaid needs to be asked nothing more about (ADR-0013 decision 5). One cancelled before the step is marked, as the engine never watched it.
+#[test]
+fn step_16_keeps_connections_to_remove_and_settles_the_sign_ins_cancelled_before_it() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(16)).unwrap();
+    let prior = user_version(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sign_in_sessions (id, kind, link_token, url, created_at, expires_at, state, ended_at)
+             VALUES (1, 'connect', 'link-1', 'url-1', 1, 9, 'cancelled', 2), (2, 'connect', 'link-2', 'url-2', 1, 9, 'expired', 2);
+         INSERT INTO sign_in_sessions (id, kind, link_token, url, created_at, expires_at, state)
+             VALUES (3, 'connect', 'link-3', 'url-3', 1, 9, 'waiting');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: prior,
+            to: SCHEMA_VERSION
+        }
+    );
+    let settled: Vec<(i64, bool)> = conn
+        .prepare("SELECT id, settled FROM sign_in_sessions ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(settled, [(1, true), (2, false), (3, false)]);
+    conn.execute_batch("INSERT INTO connections_to_remove (access_token) VALUES ('token-1')")
+        .unwrap();
+    for refused in [
+        "INSERT INTO connections_to_remove (access_token) VALUES ('token-1')",
+        "INSERT INTO connections_to_remove (access_token) VALUES ('')",
+        "INSERT INTO connections_to_remove (access_token) VALUES (NULL)",
+        "UPDATE sign_in_sessions SET settled = 2",
+        "UPDATE sign_in_sessions SET settled = NULL",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
+    }
+}

@@ -923,6 +923,39 @@ async fn a_sign_in_open_in_the_backup_is_cancelled_in_the_restored_database() {
     }
 }
 
+#[tokio::test]
+async fn a_connection_still_to_be_removed_at_plaid_is_carried_into_the_restored_database() {
+    let setup = Setup::new().await;
+    let keep = |token: &str| {
+        Connection::open(setup.file())
+            .unwrap()
+            .execute(
+                "INSERT INTO connections_to_remove (access_token) VALUES (?1)",
+                [token],
+            )
+            .unwrap();
+    };
+    keep("sentinel-in-both");
+    let backup = back_up(
+        &setup.file(),
+        &setup.dir.path().join("with-removal"),
+        Kind::Daily,
+        at(3),
+    )
+    .unwrap();
+    keep("sentinel-after-the-backup");
+    setup.restore(&backup).await.unwrap();
+    let kept: Vec<String> = Connection::open(setup.file())
+        .unwrap()
+        .prepare("SELECT access_token FROM connections_to_remove ORDER BY access_token")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(kept, ["sentinel-after-the-backup", "sentinel-in-both"]);
+}
+
 /// Connects the provider item `item`, made in `environment`, with one account named `name`, as a finished connect sign-in stores it, and returns the connection and its account.
 async fn connect(
     database: &Database,

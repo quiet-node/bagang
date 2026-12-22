@@ -223,6 +223,35 @@ async fn connect_run_again_resumes_the_open_sign_in_with_no_call_to_plaid() {
 }
 
 #[tokio::test]
+async fn an_expired_sign_in_still_being_read_is_reported_as_waiting_and_its_address_is_not_given() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", "sentinel-old-token");
+    for kind in [SignInKind::Connect, SignInKind::Repair(connection)] {
+        let new = NewSignIn {
+            kind,
+            link_token: Secret::new(LINK_TOKEN.to_owned()),
+            url: Secret::new(URL.to_owned()),
+            expires_at: now(),
+            now: now(),
+        };
+        let (open, _) = setup.database.start_sign_in(new).await.unwrap().unwrap();
+        let fake = serve(vec![]).await;
+        let bank = bank_of(&fake);
+        let error = match kind {
+            SignInKind::Connect => setup.connect(&bank).await.unwrap_err(),
+            SignInKind::Repair(connection) => setup.repair(&bank, connection).await.unwrap_err(),
+        };
+        assert!(
+            matches!(error, OpError::SignInWaiting { id } if id == open.id),
+            "{error}"
+        );
+        assert!(fake.requests().is_empty());
+        setup.cancel(open.id).await.unwrap();
+    }
+    setup.sign_ins.stop().await;
+}
+
+#[tokio::test]
 async fn connect_without_plaid_keys_is_refused_and_stores_nothing() {
     let setup = setup();
     let error = setup.connect(&Bank::default()).await.unwrap_err();
