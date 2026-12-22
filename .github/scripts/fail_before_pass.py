@@ -299,9 +299,9 @@ def copy_head_tests(repo, head, directory):
                 declare_tests_module(directory, path)
 
 
-def first_commit_diff(commit):
+def first_commit_diff(commit, *options):
     """Return the command that prints the changes commit made to files other than test files."""
-    return ["git", "diff", "--binary", f"{commit}^", commit, "--", ".", ":(exclude)tests", ":(exclude,glob)src/**/tests.rs"]
+    return ["git", "diff", *(options or ["--binary"]), f"{commit}^", commit, "--", ".", ":(exclude)tests", ":(exclude,glob)src/**/tests.rs"]
 
 
 def apply_first_commit(repo, commit, directory):
@@ -309,19 +309,24 @@ def apply_first_commit(repo, commit, directory):
 
     When they conflict, they are applied again with DOCUMENT_ATTRIBUTES, which leaves a conflict
     only outside the documents, or in a document that git cannot merge as text, such as one that a
-    side deleted. Returns the git command that applied them and the documents that hold the lines of
-    both versions. Raises BuildError when they do not apply.
+    side deleted. Returns the git command that applied them and, for each document that holds the
+    lines of both versions, its path and its path before commit, which differ when commit renamed
+    it. Raises BuildError when they do not apply.
     """
     apply = ["git", "apply", "--3way"]
     patch = subprocess.run(first_commit_diff(commit), cwd=repo, capture_output=True, check=True).stdout
-    documents = []
+    documents = {}
     if not patch:
         return apply, documents
     patch_file = Path(directory).parent / "first-commit.patch"
     patch_file.write_bytes(patch)
     result = run([*apply, str(patch_file)], directory)
     if result.returncode != 0:
-        documents = git(directory, "diff", "--name-only", "--diff-filter=U").splitlines()
+        conflicts = git(directory, "diff", "-z", "--name-only", "--diff-filter=U").split("\0")[:-1]
+        # Each renamed file is three fields: the status, the old path, the new path.
+        renames = git(repo, *first_commit_diff(commit, "-z", "--name-status", "--diff-filter=R")[1:]).split("\0")
+        old_paths = dict(zip(renames[2::3], renames[1::3]))
+        documents = {path: old_paths.get(path, path) for path in conflicts}
         git(directory, "reset", "-q", "--hard")
         attributes = Path(directory).parent / "document-attributes"
         attributes.write_text(DOCUMENT_ATTRIBUTES, encoding="utf-8")
@@ -414,7 +419,7 @@ def main():
         for n, (attempt, checkout, replay) in enumerate(attempts):
             if old_binaries:
                 break
-            documents = []
+            documents = {}
             try:
                 if n:
                     shutil.rmtree(old_dir, ignore_errors=True)
@@ -435,19 +440,31 @@ def main():
         if not old_binaries:
             print("::error::head tests do not compile on old code or stub commit")
             return 1
-        old_runs = {(label, name): run_twice(old_binaries, label, name, old_dir) for label, name in new_tests}
-        # A failure on merged documents can come from their text alone, which no commit holds.
-        for commit in (first, merge_base) if documents else ():
-            restore = ["git", "checkout", "-q", commit, "--", *documents]
-            run(restore, old_dir, check=True)
+        old_runs = {}
+        for label, name in new_tests:
+            old_runs[label, name] = run_twice(old_binaries, label, name, old_dir)
+            if label in old_binaries:
+                commands.append(f"old run: {shown(old_dir, test_command(old_binaries[label], name))}")
+        # A failure on merged documents can come from their text alone, which no commit holds. A
+        # renamed document takes the merge base's text under both names, so what embeds it builds.
+        take = ["git", "--literal-pathspecs", "checkout", "-q"]
+        copies = [["cp", "--", old_path, path] for path, old_path in documents.items() if old_path != path]
+        restores = [
+            (first, [[*take, first, "--", *documents]]),
+            (merge_base, [[*take, merge_base, "--", *documents.values()], *copies]),
+        ]
+        for commit, restore in restores if documents else ():
+            for command in restore:
+                run(command, old_dir, check=True)
             binaries = build(old_dir, old_env)
             commands.append(
                 f"old side build, the documents as {commit} has them: "
-                f"{shown(old_dir, restore)} && {shown(old_dir, BUILD, old_env['CARGO_TARGET_DIR'])}"
+                + " && ".join([*(shown(old_dir, command) for command in restore), shown(old_dir, BUILD, old_env["CARGO_TARGET_DIR"])])
             )
             for (label, name), old in old_runs.items():
                 if {verdict for verdict, _ in old} == {"fail"}:
                     again = run_twice(binaries, label, name, old_dir)
+                    commands.append(f"old run: {shown(old_dir, test_command(binaries[label], name))}")
                     if {verdict for verdict, _ in again} != {"fail"}:
                         print(f"{label} {name} does not fail with the documents as {commit} has them.")
                         old_runs[label, name] = again
@@ -464,10 +481,8 @@ def main():
         return 2
     print(render_table(rows))
     for label, name in new_tests:
-        if label in old_binaries:
-            commands.append(f"old run: {shown(old_dir, test_command(old_binaries[label], name))}")
         commands.append(f"head run: {shown(repo, test_command(head_binaries[label], name))}")
-    print(f"Commands (each run command runs {RUNS} times):\n" + "\n".join(f"- {command}" for command in commands))
+    print(f"Commands (each run command runs {RUNS} times, and an old run uses the old side build listed before it):\n" + "\n".join(f"- {command}" for command in commands))
     unused = sorted(set(guards) - {name for _, name in new_tests})
     if unused:
         print("::warning::Guard tests that are not new tests: " + ", ".join(unused))
