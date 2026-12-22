@@ -169,6 +169,8 @@ jobs:
         run: python3 .github/scripts/test_harness_paths.py
       - name: Test that the macOS tests run at night and at a release
         run: python3 .github/scripts/test_macos_workflows.py
+      - name: Test that the macOS workflow check fails when a rule is broken
+        run: python3 .github/scripts/test_macos_workflows_mutations.py
       - name: Test the nightly property run script
         run: bash .github/scripts/test-nightly-run.sh
       - name: Check that a harness change stands alone
