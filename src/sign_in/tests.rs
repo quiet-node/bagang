@@ -1,7 +1,7 @@
 use super::SignIns;
 use crate::ops::{Caller, ConnectBankRequest, connect_bank};
-use crate::plaid::Bank;
 use crate::plaid::tests::{Fake, Reply, fixture, serve};
+use crate::plaid::{Bank, Environment};
 use crate::secret::Secret;
 use crate::storage::testing::{
     StoredBatch, add_closed_account, add_connection, batches, entries, fail_sign_in_answers,
@@ -98,7 +98,7 @@ impl Setup {
         let new = NewSignIn {
             kind: SignInKind::Connect,
             link_token: Secret::new(LINK_TOKEN.to_owned()),
-            url: Secret::new("https://hosted.plaid.example/link/placeholder-1".to_owned()),
+            url: Secret::new("https://hosted.plaid.example/link/sentinel-address".to_owned()),
             expires_at: expires_at.parse().unwrap(),
             now: jiff::Timestamp::now(),
         };
@@ -115,6 +115,35 @@ impl Setup {
         )
         .await
         .unwrap();
+    }
+
+    /// Starts another server on the same database, and checks that it asks Plaid nothing.
+    async fn asks_nothing_after_a_start(&self) {
+        // Served only if the server asked.
+        let fake = serve(vec![waiting(), waiting()]).await;
+        let watcher = self.watcher(&fake);
+        watcher.resume().await;
+        tokio::time::sleep(EVERY * 10).await;
+        watcher.stop().await;
+        assert!(fake.requests().is_empty());
+    }
+
+    /// Backs the database up now, and returns the backup.
+    async fn saved(&self) -> PathBuf {
+        let folder = self.path.parent().unwrap().join("saved");
+        self.database
+            .backup(&folder, jiff::Timestamp::now())
+            .await
+            .unwrap()
+    }
+
+    /// Restores the backup `saved`, with no Plaid keys stored.
+    async fn restored(&self, saved: &std::path::Path) {
+        let backups = self.path.parent().unwrap().join("backups");
+        self.database
+            .restore(saved, &backups, None, &[], jiff::Timestamp::now())
+            .await
+            .unwrap();
     }
 
     /// Waits until the sign-ins stored are `expected`, for at most 10 seconds.
@@ -524,6 +553,7 @@ async fn a_cancelled_connect_whose_public_token_plaid_refuses_ends_after_one_exc
         paths(fake),
         ["/link/token/get", "/item/public_token/exchange"]
     );
+    setup.asks_nothing_after_a_start().await;
 }
 
 #[tokio::test]
@@ -703,6 +733,7 @@ async fn a_cancelled_connect_past_its_expiry_is_read_once_and_no_longer_watched(
     watcher.stop().await;
     assert_eq!(paths(fake), ["/link/token/get"]);
     assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+    setup.asks_nothing_after_a_start().await;
 }
 
 #[tokio::test]
@@ -792,7 +823,7 @@ impl Setup {
         let new = NewSignIn {
             kind: SignInKind::Repair(connection),
             link_token: Secret::new(LINK_TOKEN.to_owned()),
-            url: Secret::new("https://hosted.plaid.example/link/placeholder-1".to_owned()),
+            url: Secret::new("https://hosted.plaid.example/link/sentinel-address".to_owned()),
             expires_at: expires_at.parse().unwrap(),
             now: jiff::Timestamp::now(),
         };
@@ -1184,5 +1215,205 @@ async fn a_removal_plaid_refuses_for_an_invalid_access_token_is_not_tried_again(
     let logged = captured.text();
     assert!(logged.contains("INVALID_ACCESS_TOKEN"), "{logged}");
     assert!(!logged.contains("tried again"), "{logged}");
+    assert!(!logged.contains("sentinel"), "{logged}");
+}
+
+/// Keys of Plaid's Production environment; the stand-in's own client is of the Sandbox.
+fn production_keys() -> crate::key_file::PlaidKeys {
+    crate::key_file::PlaidKeys {
+        environment: Environment::Production,
+        client_id: Secret::new("sentinel-other-id".to_owned()),
+        secret: Secret::new("sentinel-other-secret".to_owned()),
+    }
+}
+
+/// Plaid's refusal of an access token that is not valid.
+fn invalid_access_token() -> Reply {
+    Reply::status(
+        400,
+        fixture("error_invalid_public_token.json")
+            .replace("INVALID_PUBLIC_TOKEN", "INVALID_ACCESS_TOKEN"),
+    )
+}
+
+impl Setup {
+    /// Leaves a connection of the Sandbox to remove at Plaid, whose removal failed before the server stopped.
+    async fn with_a_connection_to_remove(&self) {
+        let fake = serve(vec![connected(), exchanged(), Reply::status(500, "{}")]).await;
+        let watcher = self.watcher(&fake);
+        let session = self.stored(LATER).await;
+        self.cancel(&session).await;
+        watcher.watch(session);
+        calls(&fake, 3).await;
+        watcher.stop().await;
+        assert_eq!(to_remove(&self.path), [ACCESS_TOKEN]);
+    }
+}
+
+#[tokio::test]
+async fn keys_of_another_environment_are_refused_while_a_connection_is_still_to_be_removed() {
+    let setup = setup();
+    setup.with_a_connection_to_remove().await;
+    let fake = serve(vec![created()]).await;
+    let keys = production_keys();
+    let refused = crate::ops::set_plaid_keys(
+        &setup.database,
+        Caller::Owner,
+        crate::ops::SetPlaidKeysRequest {
+            environment: keys.environment,
+            client_id: keys.client_id,
+            secret: keys.secret,
+        },
+        &Bank::default(),
+        setup.path.parent().unwrap(),
+        |keys| Ok(fake.client_for(keys)),
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            crate::ops::OpError::PlaidEnvironmentMismatch {
+                held: Environment::Sandbox
+            }
+        ),
+        "{refused}"
+    );
+    assert!(fake.requests().is_empty());
+    assert_eq!(to_remove(&setup.path), [ACCESS_TOKEN]);
+}
+
+#[tokio::test]
+async fn a_connection_is_removed_only_with_keys_of_the_environment_it_was_made_in() {
+    let setup = setup();
+    setup.with_a_connection_to_remove().await;
+    let fake = serve(vec![invalid_access_token()]).await;
+    let bank = Arc::new(Bank::new(Some(fake.client_for(&production_keys()))));
+    let watcher = SignIns::new(Arc::clone(&setup.database), Arc::clone(&bank), EVERY);
+    watcher.resume().await;
+    tokio::time::sleep(EVERY * 10).await;
+    assert!(fake.requests().is_empty());
+    assert_eq!(to_remove(&setup.path), [ACCESS_TOKEN]);
+
+    let fake = serve(vec![removed()]).await;
+    bank.replace(fake.client());
+    calls(&fake, 1).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake), ["/item/remove"]);
+    assert!(to_remove(&setup.path).is_empty());
+}
+
+#[tokio::test]
+async fn a_connect_cancelled_after_the_backup_is_still_removed_at_plaid_after_a_restore() {
+    // The backup is made before the sign-in, or while it waits.
+    for waiting_in_the_backup in [false, true] {
+        let setup = setup();
+        let (session, saved) = if waiting_in_the_backup {
+            let session = setup.stored(LATER).await;
+            (session, setup.saved().await)
+        } else {
+            let saved = setup.saved().await;
+            (setup.stored(LATER).await, saved)
+        };
+        setup.cancel(&session).await;
+        setup.restored(&saved).await;
+        assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+        let fake = serve(vec![connected(), exchanged(), removed()]).await;
+        let watcher = setup.watcher(&fake);
+        watcher.resume().await;
+        calls(&fake, 3).await;
+        watcher.stop().await;
+        assert_eq!(
+            paths(fake),
+            [
+                "/link/token/get",
+                "/item/public_token/exchange",
+                "/item/remove"
+            ]
+        );
+        setup.asks_nothing_after_a_start().await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_connect_a_restore_gave_another_identifier_is_settled_by_the_task_that_watched_it()
+ {
+    let setup = setup();
+    let saved = setup.saved().await;
+    // An earlier sign-in the backup lacks, so the restored database gives the cancelled one another identifier.
+    let earlier = setup.stored(LATER).await;
+    setup
+        .database
+        .end_sign_in(earlier.id, storage::Ending::Expired, jiff::Timestamp::now())
+        .await
+        .unwrap()
+        .unwrap();
+    let session = setup.stored(LATER).await;
+    setup.cancel(&session).await;
+    setup.restored(&saved).await;
+    assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+    let fake = serve(vec![connected(), exchanged(), removed()]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.watch(session);
+    calls(&fake, 3).await;
+    watcher.stop().await;
+    assert!(to_remove(&setup.path).is_empty());
+    setup.asks_nothing_after_a_start().await;
+}
+
+#[tokio::test]
+async fn resuming_while_a_sign_in_is_watched_or_its_connection_removed_starts_no_second_task() {
+    // Each task takes its first step at once and no other during the test, so every further request is a second task's.
+    let every = Duration::from_secs(60);
+    for (first, asked) in [
+        (vec![waiting()], 1),
+        (vec![connected(), exchanged(), Reply::status(500, "{}")], 3),
+    ] {
+        let setup = setup();
+        let mut replies = first;
+        replies.extend([waiting(), waiting()]);
+        let fake = serve(replies).await;
+        let watcher = SignIns::new(
+            Arc::clone(&setup.database),
+            Arc::new(Bank::new(Some(fake.client()))),
+            every,
+        );
+        let session = setup.stored(LATER).await;
+        setup.cancel(&session).await;
+        watcher.resume().await;
+        calls(&fake, asked).await;
+        watcher.resume().await;
+        watcher.resume().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        watcher.stop().await;
+        assert_eq!(fake.requests().len(), asked);
+    }
+}
+
+#[tokio::test]
+async fn a_connection_whose_token_cannot_be_stored_is_still_removed_at_plaid() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    rusqlite::Connection::open(&setup.path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_tokens BEFORE INSERT ON connections_to_remove
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        )
+        .unwrap();
+    let fake = serve(vec![connected(), exchanged(), removed()]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(LATER).await;
+    setup.cancel(&session).await;
+    watcher.watch(session);
+    calls(&fake, 3).await;
+    watcher.stop().await;
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].path, "/item/remove");
+    assert_eq!(requests[2].body["access_token"], ACCESS_TOKEN);
+    let logged = captured.text();
+    assert!(logged.contains("could not be stored"), "{logged}");
     assert!(!logged.contains("sentinel"), "{logged}");
 }

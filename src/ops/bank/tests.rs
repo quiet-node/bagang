@@ -306,6 +306,17 @@ async fn connect_when_plaid_cannot_be_reached_stores_nothing() {
 }
 
 #[tokio::test]
+async fn a_connect_that_waits_for_answers_is_shown_again_after_its_address_expired() {
+    let setup = setup();
+    // Its address expires at the time every command of these tests runs.
+    let id = setup.answering().await;
+    let fake = serve(vec![]).await;
+    let shown = setup.connect(&bank_of(&fake)).await.unwrap();
+    assert_eq!((shown.id, shown.state), (id, SignInState::Answering));
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
 async fn an_answering_sign_in_asks_about_each_new_account_with_its_closed_matches() {
     let setup = setup();
     let closed = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "0000");

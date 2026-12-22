@@ -1035,12 +1035,16 @@ fn step_16_keeps_connections_to_remove_and_settles_the_sign_ins_cancelled_before
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(settled, [(1, true), (2, false), (3, false)]);
-    conn.execute_batch("INSERT INTO connections_to_remove (access_token) VALUES ('token-1')")
-        .unwrap();
+    conn.execute_batch(
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('token-1', 'sandbox'), ('token-2', 'production')",
+    )
+    .unwrap();
     for refused in [
-        "INSERT INTO connections_to_remove (access_token) VALUES ('token-1')",
-        "INSERT INTO connections_to_remove (access_token) VALUES ('')",
-        "INSERT INTO connections_to_remove (access_token) VALUES (NULL)",
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('token-1', 'sandbox')",
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('', 'sandbox')",
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES (NULL, 'sandbox')",
+        "INSERT INTO connections_to_remove (access_token) VALUES ('token-3')",
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('token-3', 'development')",
         "UPDATE sign_in_sessions SET settled = 2",
         "UPDATE sign_in_sessions SET settled = NULL",
     ] {

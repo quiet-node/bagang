@@ -538,3 +538,73 @@ async fn a_key_file_that_cannot_be_read_stops_the_start_naming_the_file_and_none
     assert!(message.contains(crate::data_folder::KEY_FILE), "{message}");
     assert!(!message.contains("sentinel"), "{message}");
 }
+
+#[tokio::test]
+async fn a_restore_on_a_running_server_removes_the_connections_it_brings_in_without_a_restart() {
+    use crate::plaid::Bank;
+    use crate::plaid::tests::{Reply, fixture, serve};
+    use crate::sign_in::SignIns;
+    use crate::storage::{self, Opened};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join(DATABASE_FILE);
+    let Opened::Ready(database) = storage::open(&path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    let database = Arc::new(database);
+    let sql = |text: &str| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(text)
+            .unwrap();
+    };
+    sql(
+        "INSERT INTO connections_to_remove (access_token, environment) VALUES ('sentinel-token', 'sandbox')",
+    );
+    let saved = database
+        .backup(&data.path().join("saved"), jiff::Timestamp::now())
+        .await
+        .unwrap();
+    sql("DELETE FROM connections_to_remove");
+    let fake = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
+    let bank = Arc::new(Bank::new(Some(fake.client())));
+    let sign_ins = Arc::new(SignIns::new(
+        Arc::clone(&database),
+        Arc::clone(&bank),
+        Duration::from_millis(10),
+    ));
+    sign_ins.resume().await;
+    let facts = super::owner::Facts {
+        data_dir: data.path().to_path_buf(),
+        backups: data.path().join("backups"),
+        upgrade: None,
+        bank,
+        sign_ins: Arc::clone(&sign_ins),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::owner::router(Arc::clone(&database), facts);
+    let serving = tokio::spawn(async move { axum::serve(listener, router).await });
+    let answered = reqwest::Client::new()
+        .post(format!("http://{address}/owner/restore"))
+        .header(super::VERSION_HEADER, crate::ops::VERSION)
+        .json(&serde_json::json!({ "file": saved }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    for _ in 0..1000 {
+        if fake.received() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sign_ins.stop().await;
+    serving.abort();
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/item/remove");
+    assert_eq!(requests[0].body["access_token"], "sentinel-token");
+}

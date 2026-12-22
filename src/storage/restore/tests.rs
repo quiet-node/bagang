@@ -930,7 +930,7 @@ async fn a_connection_still_to_be_removed_at_plaid_is_carried_into_the_restored_
         Connection::open(setup.file())
             .unwrap()
             .execute(
-                "INSERT INTO connections_to_remove (access_token) VALUES (?1)",
+                "INSERT INTO connections_to_remove (access_token, environment) VALUES (?1, 'production')",
                 [token],
             )
             .unwrap();
@@ -947,13 +947,49 @@ async fn a_connection_still_to_be_removed_at_plaid_is_carried_into_the_restored_
     setup.restore(&backup).await.unwrap();
     let kept: Vec<String> = Connection::open(setup.file())
         .unwrap()
-        .prepare("SELECT access_token FROM connections_to_remove ORDER BY access_token")
+        .prepare("SELECT access_token || ' ' || environment FROM connections_to_remove ORDER BY access_token")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(kept, ["sentinel-after-the-backup", "sentinel-in-both"]);
+    assert_eq!(
+        kept,
+        [
+            "sentinel-after-the-backup production",
+            "sentinel-in-both production"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_backup_with_a_connection_to_remove_in_another_environment_is_refused_while_keys_are_stored()
+ {
+    let setup = Setup::new().await;
+    Connection::open(setup.file())
+        .unwrap()
+        .execute_batch("INSERT INTO connections_to_remove (access_token, environment) VALUES ('sentinel-token', 'sandbox')")
+        .unwrap();
+    let backup = setup.back_up_now("to-remove", 3);
+    let backups = setup.backups();
+    let restore = |keys| {
+        setup
+            .database
+            .restore(&backup, &backups, Some(keys), &[], at(60))
+    };
+    let error = restore(Environment::Production).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RestoreError::EnvironmentMismatch {
+                backup: Environment::Sandbox,
+                keys: Environment::Production
+            }
+        ),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("sentinel"), "{error}");
+    restore(Environment::Sandbox).await.unwrap();
 }
 
 /// Connects the provider item `item`, made in `environment`, with one account named `name`, as a finished connect sign-in stores it, and returns the connection and its account.
