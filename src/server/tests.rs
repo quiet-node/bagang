@@ -146,6 +146,7 @@ async fn each_code_has_its_status() {
         (OpError::CategoryNameTaken, StatusCode::CONFLICT),
         (OpError::AccountClosed, StatusCode::CONFLICT),
         (OpError::ImportNotFound, StatusCode::NOT_FOUND),
+        (OpError::PlaidOnly, StatusCode::FORBIDDEN),
         (
             OpError::FileUnreadable {
                 file: "/tmp/march.ofx".into(),

@@ -1,7 +1,7 @@
 //! Accounts (ADR-0024 decisions 12 and 13, ADR-0023 decision 1): the owner commands that list accounts, create an account with no provider, and close an account.
 
 use super::categories::clean;
-use super::{Caller, OpError, PAGE, gone, owner_only};
+use super::{Caller, OpError, PAGE, gone, not_plaid_only, owner_only};
 use crate::storage::{
     Account, AccountId, Actor, BatchId, Database, Mode, NewBatch, Operation, StorageError,
 };
@@ -22,7 +22,7 @@ pub(crate) struct AccountList {
     pub(crate) total: u64,
 }
 
-/// The request of `create_account`: the account's name. An account the owner creates has no provider; file import feeds it.
+/// The request of `create_account`: the account's name. An account the owner creates has no provider; file import feeds it. Refused while [`super::PLAID_ONLY`] is set.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateAccountRequest {
@@ -78,6 +78,7 @@ pub(crate) async fn create_account(
     now: jiff::Timestamp,
 ) -> Result<Account, OpError> {
     owner_only(&caller)?;
+    not_plaid_only()?;
     let name = clean(&request.name).ok_or(OpError::AccountNameInvalid)?;
     let batch = NewBatch {
         actor: Actor::Owner,
