@@ -31,7 +31,7 @@ The following was checked on 2026-12-06.
 - **History depth is set once.** A sign-in session asks for a number of days of transaction history. The default is 90 days, and it cannot be changed after the connection is made. Some banks return less than was asked for.
 - **The first fetch can be empty.** Right after a connection is made, a fetch of transaction changes can return nothing while Plaid is still loading the history. Each response carries an update status, `transactions_update_status`, which reads `HISTORICAL_UPDATE_COMPLETE` once the whole history is loaded.
 - **A posted transaction names the pending one it replaces.** Plaid gives it the field `pending_transaction_id`. The field can be empty.
-- **Repair has its own mode.** Plaid's update mode opens a sign-in session for a connection that already exists, so the owner signs in again without a new connection being made. Plaid reports a connection that needs it with the error `ITEM_LOGIN_REQUIRED` or `ACCESS_NOT_GRANTED`. Two other errors do not mark the connection as needing repair; the connection's error tells the owner what to do. `ITEM_LOCKED` needs a step that update mode does not do: the owner unlocks the account at the bank. `INSUFFICIENT_CREDENTIALS` means that the bank asks for more sign-in details. A new sign-in at the same bank is refused (decision 5), so the message names the repair command first, and the remove command for when the repair fails. Whether a repair clears this error is not known yet (Open items).
+- **Repair has its own mode.** Plaid's update mode opens a sign-in session for a connection that already exists, so the owner signs in again without a new connection being made. Plaid reports a connection that needs it with the error `ITEM_LOGIN_REQUIRED` or `ACCESS_NOT_GRANTED`. Two other errors do not mark the connection as needing repair; the connection's error tells the owner what to do. `ITEM_LOCKED` needs a step that update mode does not do: the owner unlocks the account at the bank. `INSUFFICIENT_CREDENTIALS` means that the bank asks for more sign-in details. A new sign-in at the same bank is refused (decision 5), so from the build of that refusal ([#326](https://github.com/quiet-node/bagang/issues/326)) the message names the repair command first, and the remove command for when the repair fails; until then it tells the owner to connect the bank again. Whether a repair clears this error is not known yet (Open items).
 - **An account's identifier can change.** Plaid may give an account a new `account_id` when it cannot match the account to the one it knew.
 
 ## Decision
@@ -75,7 +75,7 @@ The following was checked on 2026-12-06.
 - The owner can open the address on a phone; whether a bank's own app is used is untested.
 - The engine depends on the way of fetching the result that Plaid describes as secondary.
 - A real connection on the Trial plan uses one of ten that are never given back, so development uses the Sandbox.
-- Version one has no history older than what the bank returns: loading bank files is switched off ([ADR-0024](0024-file-import.md)).
+- Version one has no history older than what the bank returns: loading bank files is switched off once [#324](https://github.com/quiet-node/bagang/issues/324) is built ([ADR-0024](0024-file-import.md)).
 - The owner answers one question for every account learned after the first sign-in. A wrong "new" counts an account twice, and a wrong "the same as" can hide one of two equal purchases. Both can be taken back.
 
 ## Open items
@@ -85,4 +85,4 @@ The following was checked on 2026-12-06.
 - A test of one bank that sends the owner to its own site to sign in, opened on a phone, during the Sandbox and Trial check.
 - Whether Plaid sends an account's earlier history again when it gives the account a new `account_id`. The account is held under the new identifier, and the answer "the same as" joins it to its row (decision 5).
 - Whether a finished sign-in that is never exchanged uses a Trial slot. To be checked with Plaid.
-- Whether a repair clears `INSUFFICIENT_CREDENTIALS`. To be checked with Plaid; until then the message also names the remove command, for when the repair fails.
+- Whether a repair clears `INSUFFICIENT_CREDENTIALS`. To be checked with Plaid; until that is known, the message built with [#326](https://github.com/quiet-node/bagang/issues/326) also names the remove command, for when the repair fails.
