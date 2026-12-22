@@ -16,6 +16,7 @@
 - **Amended:** 2026-12-12, the owner's undo of a duplicate mark is also refused while the transaction the mark kept has no live link because a provider link it held moved to another transaction since the mark (issue #159)
 - **Amended:** 2026-12-12, the owner's undo of a duplicate mark is also refused while counting the marked transaction again would leave its purchase counted more often than the live source that reports the most of its copies ([#176](https://github.com/quiet-node/bagang/issues/176))
 - **Amended:** 2026-12-21, the owner's read of accounts and sync status is a log line that names no agent ([#191](https://github.com/quiet-node/bagang/issues/191))
+- **Amended:** 2026-12-22, the owner's answer about a held account, and taking an answer back, are owner batches that can be undone ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5; decision 8) ([#323](https://github.com/quiet-node/bagang/issues/323))
 
 ## Context
 
@@ -35,7 +36,7 @@ The engine keeps a change journal next to its normal tables.
 8. **Undo is limited by the channel that made the batch.**
    - The agent undo operation accepts only a batch created by an agent change operation: classify, correct, or an earlier agent undo.
    - A batch created by a provider sync is never undone, by anyone. Bank facts stay frozen.
-   - A batch created on the owner channel, such as key creation and removal, connecting, repairing, or removing a bank connection, a file import, a duplicate mark, an excluded import, or a restore, can be undone only by an owner command, and only where the record for that command says it can. The batch that applies an approved category change is an owner batch too, whichever path approved it, because the approval is the owner's act ([ADR-0009](0009-owner-approval-for-category-changes.md) decision 5). Key creation, key removal, restore, and connecting, repairing, or removing a connection cannot be undone. A key created by mistake is removed.
+   - A batch created on the owner channel, such as key creation and removal, connecting, repairing, or removing a bank connection, a file import, a duplicate mark, an excluded import, or a restore, can be undone only by an owner command, and only where the record for that command says it can. The batch that applies an approved category change is an owner batch too, whichever path approved it, because the approval is the owner's act ([ADR-0009](0009-owner-approval-for-category-changes.md) decision 5). Key creation, key removal, restore, and connecting, repairing, or removing a connection cannot be undone. The owner's answer about a held account, taking an answer back, and the owner's choice to keep a purchase that only a replaced feed has or to end its old report are owner batches that can be undone; an undo that a later change blocks is refused and names that change ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5). A key created by mistake is removed.
    - An undo that would change the category list is a category change. An agent key cannot perform it ([ADR-0009](0009-owner-approval-for-category-changes.md)).
 
 There is no point-in-time restore in version 1. Every agent change operation accepts a preview flag that runs the change and rolls it back, so a preview leaves no journal entry ([ADR-0025](0025-operation-contract.md)).

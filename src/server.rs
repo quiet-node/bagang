@@ -329,6 +329,7 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::HostRefused
         | OpError::OriginRefused
         | OpError::NotAllowed
+        | OpError::PlaidOnly
         | OpError::TransferNeedsFullKey { .. } => StatusCode::FORBIDDEN,
         OpError::InvalidRequest | OpError::KeyNameInvalid | OpError::VersionMissing { .. } => {
             StatusCode::BAD_REQUEST
