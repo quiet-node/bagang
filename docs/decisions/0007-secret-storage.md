@@ -5,6 +5,7 @@
 - **Amended:** 2026-12-03, version 1 is a plain program that runs under the owner's account ([ADR-0015](0015-packaging-and-running.md))
 - **Amended:** 2026-12-06, backup method and folder, restore, agent keys and logs never shown, Plaid environment stored with the keys, backup and restore steps kept in ADR-0017 only, what a restore keeps connected, restore refused during a sign-in ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-11, restore asks before it loses a connection made after the backup, and a lost connection stays live at Plaid until the owner removes it (decision 4; #151)
+- **Amended:** 2026-12-22, only a restore over a database with no record of a key's removal, such as on a new machine, brings the key back (Consequences; #314)
 
 ## Context
 
@@ -48,5 +49,5 @@ The engine is self-hosted by one owner and runs on the owner's own machine. Setu
 - A program running under the engine's account can read both files. The engine does not defend against that, as recorded in [ADR-0005](0005-agent-keys.md).
 - Automatic backups sit on the same disk as the database unless the owner points the backups folder at another disk. Otherwise a disk failure loses both.
 - A finished backup file may be stored in a synced folder ([ADR-0017](0017-data-folder-backups-and-upgrades.md)). The provider of that folder then holds the full transaction history and the bank tokens, unencrypted.
-- A restored backup brings back every key that was removed after the backup was made. The owner removes those keys again from the list the server shows.
+- A backup restored on a new machine brings back every agent key that was removed after the backup was made, because the database it replaces holds no record of the removal ([ADR-0017](0017-data-folder-backups-and-upgrades.md) decision 15). The owner removes those keys again from the list the server shows. A key made after the backup no longer works after any restore.
 - Sandbox data and real data never share a database.
