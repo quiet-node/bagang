@@ -1653,6 +1653,26 @@ fn operations_are_found_by_their_caller_parameter() {
     assert_eq!(operations_in(source), ["classify", "status"]);
 }
 
+#[test]
+fn a_switched_off_operation_checks_for_the_owner_first() {
+    let imports = include_str!("imports.rs");
+    let accounts = include_str!("accounts.rs");
+    for (source, operation) in [
+        (imports, "import_ofx"),
+        (imports, "import_csv"),
+        (accounts, "create_account"),
+    ] {
+        let (_, rest) = source
+            .split_once(&format!("pub(crate) async fn {operation}("))
+            .unwrap();
+        let (_, body) = rest.split_once("OpError> {\n").unwrap();
+        assert!(
+            body.starts_with("    owner_only(&caller)?;\n    not_plaid_only()?;\n"),
+            "{operation}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn each_caller_may_run_exactly_what_the_authorization_table_allows() {
     let dir = tempfile::tempdir().unwrap();

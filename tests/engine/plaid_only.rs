@@ -1,4 +1,4 @@
-//! Runs the commands that version one switches off against `bagang serve`: the two file imports and the account made by hand. Each is refused, because every account and transaction comes from Plaid.
+//! The commands that version one switches off, the two file imports and the account made by hand, because every account and transaction comes from Plaid. The command-line tool refuses each one without asking an engine, and the engine refuses its operation when a request reaches the owner socket of `bagang serve`.
 
 use crate::common::{Folders, Server, VERSION, owner, stdout};
 use rusqlite::Connection;
@@ -43,8 +43,8 @@ fn refused_by_the_engine(folders: &Folders, operation: &str, request: &Value) {
     assert_eq!(rows(folders), before, "{request}");
 }
 
-/// How many batches, journal entries, accounts, file imports, and transactions the data folder holds.
-fn rows(folders: &Folders) -> [i64; 5] {
+/// How many batches, journal entries, accounts, file imports, transactions, and links of a transaction to its source the data folder holds.
+fn rows(folders: &Folders) -> [i64; 6] {
     let conn = Connection::open(folders.data.join("bagang.db")).unwrap();
     [
         "SELECT count(*) FROM batches",
@@ -52,6 +52,7 @@ fn rows(folders: &Folders) -> [i64; 5] {
         "SELECT count(*) FROM accounts",
         "SELECT count(*) FROM file_imports",
         "SELECT count(*) FROM transactions",
+        "SELECT count(*) FROM transaction_links",
     ]
     .map(|count| conn.query_row(count, [], |row| row.get(0)).unwrap())
 }

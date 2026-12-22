@@ -16,11 +16,13 @@ const TWO_ROWS: [seed::Row; 2] = [
 ];
 
 #[test]
-fn the_owner_excludes_an_import_once_and_an_unknown_import_is_refused() {
+fn the_owner_excludes_an_import_the_folder_already_held_once_and_an_unknown_import_is_refused() {
     let folders = Folders::new();
-    let _server = Server::start(&folders);
+    let server = Server::start(&folders);
     let account = seed::account(&folders, "Checking");
     let import = seed::import(&folders, &account, &TWO_ROWS, &[]);
+    assert_eq!(server.stop().code(), Some(0));
+    let _server = Server::start(&folders);
 
     let excluded = folders.run(&["import", "exclude", &import]);
     assert!(excluded.status.success(), "{excluded:?}");
