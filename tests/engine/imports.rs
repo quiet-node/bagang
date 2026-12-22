@@ -32,60 +32,6 @@ fn the_owner_excludes_an_import_once_and_an_unknown_import_is_refused() {
     assert_eq!(printed(&unknown)["error"]["code"], "import_not_found");
 }
 
-/// The arguments of `bagang import csv` with the whole layout of a file.
-const CSV_ARGS: [&str; 17] = [
-    "import",
-    "csv",
-    "april.csv",
-    "--account",
-    "1",
-    "--currency",
-    "USD",
-    "--date-column",
-    "Date",
-    "--date-format",
-    "MM/DD/YYYY",
-    "--description-column",
-    "Description",
-    "--debit-column",
-    "Debit",
-    "--credit-column",
-    "Credit",
-];
-
-#[test]
-fn a_csv_import_that_leaves_out_part_of_the_layout_is_a_usage_error() {
-    let folders = Folders::new();
-    let full = CSV_ARGS.to_vec();
-    let without = |flag: &str| -> Vec<&str> {
-        let at = full.iter().position(|arg| *arg == flag).unwrap();
-        let mut args = full.clone();
-        args.drain(at..at + 2);
-        args
-    };
-    for flag in [
-        "--currency",
-        "--date-column",
-        "--date-format",
-        "--description-column",
-        "--debit-column",
-        "--credit-column",
-    ] {
-        let output = folders.run(&without(flag));
-        assert_eq!(output.status.code(), Some(2), "{flag}: {output:?}");
-    }
-    let mut both = full.clone();
-    both.extend(["--amount-column", "Amount", "--sign", "positive-left"]);
-    assert_eq!(folders.run(&both).status.code(), Some(2));
-    let mut no_sign = without("--debit-column");
-    no_sign.retain(|arg| *arg != "--credit-column" && *arg != "Credit");
-    no_sign.extend(["--amount-column", "Amount"]);
-    assert_eq!(folders.run(&no_sign).status.code(), Some(2));
-    let mut two_digit_year = full;
-    two_digit_year[10] = "MM/DD/YY";
-    assert_eq!(folders.run(&two_digit_year).status.code(), Some(2));
-}
-
 #[test]
 fn the_owner_marks_a_copy_from_a_second_file_as_a_duplicate_and_undoes_the_mark() {
     let folders = Folders::new();

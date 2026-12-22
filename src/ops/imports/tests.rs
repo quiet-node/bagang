@@ -70,10 +70,7 @@ impl Fixture {
         import_ofx(
             &self.database,
             Caller::Owner,
-            ImportOfxRequest {
-                file,
-                account: Some(account),
-            },
+            ImportOfxRequest { file, account },
             now(),
         )
         .await
@@ -391,19 +388,6 @@ async fn an_import_names_an_account_that_exists_and_is_open() {
 }
 
 #[tokio::test]
-async fn an_ofx_import_that_names_no_account_is_refused_and_stores_nothing() {
-    let fixture = fixture().await;
-    let content = ofx("USD", &[("-1.00", "20261201", "F-1", "X")]);
-    let file = fixture.file("march.ofx", content.as_bytes());
-    let request = serde_json::from_value(serde_json::json!({ "file": file })).unwrap();
-    let refused = import_ofx(&fixture.database, Caller::Owner, request, now())
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code(), "invalid_request");
-    fixture.nothing_stored();
-}
-
-#[tokio::test]
 async fn importing_a_file_again_is_a_new_source() {
     let fixture = fixture().await;
     let content = ofx("USD", &[("-1.00", "20261201", "F-1", "X")]);
@@ -420,9 +404,10 @@ fn the_request_names_the_file_and_the_account_and_nothing_else() {
         serde_json::from_str(r#"{"file": "/tmp/march.ofx", "account": 2}"#).unwrap();
     assert_eq!(
         (request.file, request.account),
-        (PathBuf::from("/tmp/march.ofx"), Some(AccountId(2)))
+        (PathBuf::from("/tmp/march.ofx"), AccountId(2))
     );
     for invalid in [
+        r#"{"file": "/tmp/march.ofx"}"#,
         r#"{"account": 2}"#,
         r#"{"file": "/tmp/march.ofx", "account": 2, "preview": true}"#,
     ] {

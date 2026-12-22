@@ -1291,7 +1291,7 @@ async fn run(
             std::fs::write(&file, "<OFX><STMTRS><CURDEF>USD</CURDEF></STMTRS></OFX>").unwrap();
             let request = ImportOfxRequest {
                 file,
-                account: Some(account.id),
+                account: account.id,
             };
             import_ofx(database, caller, request, now).await.map(drop)
         }

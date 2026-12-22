@@ -7,13 +7,12 @@ use crate::storage::{
 };
 use std::path::{Path, PathBuf};
 
-/// The request of `import_ofx`: the file, by its full path, and the account it goes into. A request that names no account is refused by the operation, not by its reader, so that [`OpError::PlaidOnly`] comes first.
+/// The request of `import_ofx`: the file, by its full path, and the account it goes into.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ImportOfxRequest {
     pub(crate) file: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) account: Option<AccountId>,
+    pub(crate) account: AccountId,
 }
 
 /// The request of `import_csv`: the file, the account it goes into, and the layout of the file, every part of which is stated (ADR-0024 decision 5).
@@ -57,7 +56,6 @@ pub(crate) async fn import_ofx(
 ) -> Result<ImportReport, OpError> {
     owner_only(&caller)?;
     not_plaid_only()?;
-    let account = request.account.ok_or(OpError::InvalidRequest)?;
     let bytes = read(&request.file).await?;
     let parsed = ofx::parse(&bytes).map_err(|refusal| OpError::FileRefused {
         reason: refusal.to_string(),
@@ -83,7 +81,15 @@ pub(crate) async fn import_ofx(
             description: row.description,
         })
         .collect();
-    let mut report = store(database, &request.file, account, Format::Ofx, rows, now).await?;
+    let mut report = store(
+        database,
+        &request.file,
+        request.account,
+        Format::Ofx,
+        rows,
+        now,
+    )
+    .await?;
     report.skipped = parsed.skipped_not_usd;
     Ok(report)
 }

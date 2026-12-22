@@ -118,7 +118,7 @@ fn owner_only(caller: &Caller) -> Result<(), OpError> {
 const PLAID_ONLY: bool = !cfg!(test);
 
 /// Refuses an operation that brings in an account or a transaction from anywhere but Plaid, while [`PLAID_ONLY`] is set.
-fn not_plaid_only() -> Result<(), OpError> {
+pub(crate) fn not_plaid_only() -> Result<(), OpError> {
     if PLAID_ONLY {
         return Err(OpError::PlaidOnly);
     }

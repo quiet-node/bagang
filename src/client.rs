@@ -108,7 +108,8 @@ async fn restore_asking(
             .map(|lost| lost.id)
             .collect();
         if !confirmed(&notice, yes, terminals, input, prompts)? {
-            writeln!(answers, "{}", refusal(lost))?;
+            let error = OpError::RestoreLosesConnections { connections: lost };
+            writeln!(answers, "{}", refusal(&error))?;
             return Ok(ExitCode::from(ENGINE_ERROR));
         }
         request.lose_connections = lost;
@@ -162,13 +163,18 @@ fn confirmed(
     Ok(confirmed)
 }
 
-/// The answer the command prints when the owner did not accept the loss of the provider connections `lost`: the error envelope of the code the server refuses such a restore with (ADR-0025 decisions 7 and 8).
-fn refusal(lost: Vec<ConnectionId>) -> serde_json::Value {
-    let error = OpError::RestoreLosesConnections { connections: lost };
+/// The error envelope of `error`, as the server answers it, for a refusal the tool prints without asking the server (ADR-0025 decision 7).
+fn refusal(error: &OpError) -> serde_json::Value {
     serde_json::json!({
         "ok": false,
         "error": {"code": error.code(), "message": error.to_string(), "hint": error.hint()},
     })
+}
+
+/// Prints the refusal `error` as an answer of the server is printed, and returns the exit code of an engine error.
+pub(crate) fn print_refusal(error: &OpError) -> ExitCode {
+    println!("{}", refusal(error));
+    ExitCode::from(ENGINE_ERROR)
 }
 
 /// The fields of `check_restore`'s answer the command reads.
@@ -582,18 +588,24 @@ fn ask_answers(
     Ok(answers)
 }
 
-/// Runs `bagang import ofx`, `csv`, or `exclude`, owner commands, as [`status`] does. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
+/// Runs `bagang import ofx`, `csv`, or `exclude`, owner commands, as [`status`] does.
 pub(crate) async fn import(
     settings: &Settings,
     command: ImportCommand,
 ) -> anyhow::Result<ExitCode> {
-    match command {
+    let (operation, request) = import_request(command)?;
+    owner_command(settings, operation, &request).await
+}
+
+/// The owner command that `command` runs, and its request. A relative path names a file in the folder the command runs in, so the server, which runs elsewhere, gets the full path.
+fn import_request(command: ImportCommand) -> anyhow::Result<(&'static str, serde_json::Value)> {
+    Ok(match command {
         ImportCommand::Ofx { file, account } => {
             let request = ImportOfxRequest {
                 file: std::path::absolute(file)?,
-                account: account.map(AccountId),
+                account: AccountId(account),
             };
-            owner_command(settings, "import_ofx", &request).await
+            ("import_ofx", serde_json::to_value(request)?)
         }
         ImportCommand::Csv {
             file,
@@ -638,15 +650,15 @@ pub(crate) async fn import(
                     amount,
                 },
             };
-            owner_command(settings, "import_csv", &request).await
+            ("import_csv", serde_json::to_value(request)?)
         }
         ImportCommand::Exclude { id } => {
             let request = ExcludeImportRequest {
                 import: ImportId(id),
             };
-            owner_command(settings, "exclude_import", &request).await
+            ("exclude_import", serde_json::to_value(request)?)
         }
-    }
+    })
 }
 
 /// Runs `bagang duplicate`: the owner command `mark_duplicate`, as [`status`] does.

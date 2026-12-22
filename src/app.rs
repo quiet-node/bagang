@@ -5,6 +5,7 @@ use crate::server::Server;
 use crate::settings::{self, Settings};
 use crate::{client, data_folder};
 use anyhow::Context;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -379,7 +380,7 @@ pub enum ImportCommand {
         file: PathBuf,
         /// The identifier of the account the file belongs to, as bagang account list shows it. It must be open.
         #[arg(long)]
-        account: Option<i64>,
+        account: i64,
     },
     /// Import a CSV file downloaded from the bank. The command states the file's whole layout, and the engine never guesses it: the currency, the date column and its format, the description column, and the amount, either one column with its sign or a debit column and a credit column. Either every row is stored, or nothing is and the answer names the rows that cannot be read.
     #[command(hide = true)]
@@ -478,6 +479,20 @@ pub enum Kind {
     Sorter,
     /// Every operation available to agents.
     Full,
+}
+
+/// Prints the refusal of a command that version one switches off, and returns its exit code; `None` for every other command line. `args` is the whole command line, the program's name first. The refusal comes before the arguments after the command's name are read, so one that is missing or wrong cannot hide it.
+pub fn refuse_switched_off(args: &[OsString]) -> Option<ExitCode> {
+    let word = |at: usize| args.get(at).and_then(|arg| arg.to_str());
+    if !matches!(
+        (word(1), word(2)),
+        (Some("import"), Some("ofx" | "csv")) | (Some("account"), Some("create"))
+    ) {
+        return None;
+    }
+    crate::ops::not_plaid_only()
+        .err()
+        .map(|error| client::print_refusal(&error))
 }
 
 /// Sets the file creation mask so every file and folder the engine creates is for the owner's account only, then loads the settings and runs `command`. Returns the exit code; an error is a fatal path and exits non-zero.
