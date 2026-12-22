@@ -6449,6 +6449,84 @@ fn excluding_a_file_after_joining_the_copy_the_marked_row_s_file_does_not_report
     assert_eq!(setup.counted(), (2, 900));
 }
 
+/// Once the first file is excluded by the hint's route, the copy a third file added is still marked onto the first file's row, which counts nowhere, and the second file is the only source of the row that counts. Excluding the second file is refused; the undo of the copy's mark asks for the undo of the later mark first, then is refused for the two rows that would count, and no row can be marked onto the first file's row while its file is excluded. The way on is to undo that exclusion, exclude the second file, then exclude the first file again: the purchase is counted at every step (ADR-0006 decision 15, issue #290).
+#[test]
+fn excluding_a_second_file_after_the_first_one_the_marks_lead_to_counts_the_purchase_at_every_step()
+{
+    let setup = setup();
+    let import = |amount: i64| {
+        setup
+            .import(
+                setup.account,
+                Format::Csv,
+                vec![row(None, amount, "2026-12-01", "COFFEE")],
+            )
+            .unwrap()
+            .import
+    };
+    let first = import(400);
+    let second = import(450);
+    let marked = setup.mark(TransactionId(2), TransactionId(1));
+    import(450);
+    setup.exclusion_refused(first, 2, 1);
+    let copy_marked = setup.mark(TransactionId(3), TransactionId(1));
+    setup.undo_mark(marked).unwrap();
+    let kept_marked = setup.mark(TransactionId(1), TransactionId(2));
+    let (Some(exclusion), true) = setup.exclude(first).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    assert_eq!(setup.counted(), (1, 450));
+
+    setup.exclusion_refused(second, 3, 1);
+    let refused = setup.undo_mark(copy_marked);
+    assert!(
+        matches!(
+            &refused,
+            Err(StorageError::UndoWouldCountTwice { transactions, cause: crate::storage::CountedTwice::Kept, .. })
+                if transactions[..] == [TransactionId(3), TransactionId(2)]
+        ),
+        "{refused:?}"
+    );
+    setup.undo_mark(kept_marked).unwrap();
+    assert_eq!(setup.counted(), (1, 450));
+    let refused = setup.undo_mark(copy_marked);
+    assert!(
+        matches!(
+            &refused,
+            Err(StorageError::UndoWouldCountTwice { transactions, cause: crate::storage::CountedTwice::Reported, .. })
+                if transactions[..] == [TransactionId(2), TransactionId(3)]
+        ),
+        "{refused:?}"
+    );
+    let refused = setup
+        .database
+        .write(
+            owner(Operation::MarkDuplicate),
+            Mode::Save,
+            move |journal| journal.mark_duplicate(TransactionId(2), TransactionId(1)),
+        )
+        .blocking_recv()
+        .unwrap();
+    assert!(
+        matches!(refused, Err(StorageError::KeptNotCounted(TransactionId(1)))),
+        "{refused:?}"
+    );
+
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(setup.counted(), (2, 850), "both files are live again");
+    let (Some(_), true) = setup.exclude(second).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    assert_eq!(setup.counted(), (1, 400));
+    setup.exclusion_refused(first, 3, 1);
+    setup.undo_mark(copy_marked).unwrap();
+    assert_eq!(setup.counted(), (2, 850), "no mark joins the two rows now");
+    let (Some(_), true) = setup.exclude(first).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    assert_eq!(setup.counted(), (1, 450), "the third file's row counts");
+}
+
 #[test]
 fn excluding_a_file_that_holds_both_a_marked_row_and_the_row_it_keeps_is_accepted_and_its_undo_counts_the_purchase_once()
  {
@@ -9052,6 +9130,39 @@ fn every_order_excludes_the_file_that_alone_reported_a_marked_row_and_its_kept_r
         Step::Import(vec![(0, 1), (1, 1)]),
         Step::Exclude(1),
         Step::Exclude(2),
+    ])
+    .unwrap();
+}
+
+/// #290, ADR-0006 decision 15: file B's 101 is marked as a duplicate of file A's 100 and reported again. Excluding A is refused and changes nothing; excluding B, whose row is marked, is accepted, and so is the undo of that exclusion: the purchase is counted after each step.
+#[test]
+fn every_order_excludes_the_marked_row_s_file_after_the_kept_row_s_file_was_refused() {
+    every_order(vec![
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Mark(1, 0),
+        Step::Reimport(1),
+        Step::Exclude(0),
+        Step::Exclude(1),
+        Step::Include(0),
+    ])
+    .unwrap();
+}
+
+/// #290, ADR-0006 decision 15: the owner took the steps the hint names and excluded file A, so the added copy's mark leads through A's row to file B's. Excluding B is refused, and its hint, undo the exclusion of A, exclude B, then exclude A again, keeps the purchase counted. The undo of A's exclusion is accepted from there too.
+#[test]
+fn every_order_excludes_the_second_file_after_the_first_one_the_marks_lead_to() {
+    every_order(vec![
+        Step::Import(vec![(0, 1)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Mark(0, 0),
+        Step::Reimport(1),
+        Step::Mark(0, 0),
+        Step::UndoMark(0),
+        Step::Mark(0, 1),
+        Step::Exclude(0),
+        Step::Exclude(1),
+        Step::Include(0),
     ])
     .unwrap();
 }
