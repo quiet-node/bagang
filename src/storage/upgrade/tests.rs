@@ -1094,3 +1094,68 @@ fn step_17_keeps_connections_to_remove_and_settles_the_sign_ins_cancelled_before
         assert!(conn.execute_batch(refused).is_err(), "{refused}");
     }
 }
+
+#[test]
+fn step_18_stores_one_live_connection_per_institution_and_what_a_refused_sign_in_names() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(18)).unwrap();
+    let prior = user_version(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id)
+             VALUES (1, 'sandbox', 'item-1', 'token-1', 1), (2, 'sandbox', 'item-2', 'token-2', 1);
+         INSERT INTO sign_in_sessions (id, kind, link_token, url, created_at, expires_at, state, ended_at)
+             VALUES (1, 'connect', 'link-1', 'url-1', 1, 9, 'expired', 2), (2, 'connect', 'link-2', 'url-2', 1, 9, 'cancelled', 2);
+         INSERT INTO sign_in_sessions (id, kind, link_token, url, created_at, expires_at, state)
+             VALUES (3, 'connect', 'link-3', 'url-3', 1, 9, 'waiting');",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut conn, STEPS).unwrap(),
+        Outcome::Upgraded {
+            from: prior,
+            to: SCHEMA_VERSION
+        }
+    );
+    // What an earlier step stored names no institution, and nothing is made up for it.
+    let unnamed: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM provider_connections WHERE institution_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unnamed, 2);
+    conn.execute_batch(
+        "INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id, institution_id)
+             VALUES (3, 'sandbox', 'item-3', 'token-3', 1, 'bank-1'), (4, 'production', 'item-4', 'token-4', 1, 'bank-1'), (5, 'sandbox', 'item-5', 'token-5', 1, 'bank-2');
+         UPDATE sign_in_sessions SET institution_id = 'bank-3' WHERE id = 3;
+         UPDATE sign_in_sessions SET refused_for = 3 WHERE id = 1;",
+    )
+    .unwrap();
+    for refused in [
+        "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, institution_id) VALUES ('sandbox', 'item-6', 'token-6', 1, 'bank-1')",
+        "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, institution_id) VALUES ('sandbox', 'item-6', 'token-6', 1, '')",
+        "UPDATE provider_connections SET institution_id = 'bank-9' WHERE id = 3",
+        "UPDATE provider_connections SET institution_id = NULL WHERE id = 3",
+        "UPDATE provider_connections SET provider_item = 'item-9' WHERE id = 3",
+        "DELETE FROM provider_connections WHERE id = 3",
+        "UPDATE sign_in_sessions SET institution_id = '' WHERE id = 3",
+        "UPDATE sign_in_sessions SET refused_for = 99 WHERE id = 1",
+        "UPDATE sign_in_sessions SET refused_for = 3 WHERE id = 2",
+        "UPDATE sign_in_sessions SET refused_for = 3 WHERE id = 3",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
+    }
+    // A removed connection leaves its place free, and its removal is still recorded once.
+    conn.execute_batch(
+        "UPDATE provider_connections SET removed_at = 5 WHERE id = 3;
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id, institution_id)
+             VALUES (6, 'sandbox', 'item-6', 'token-6', 1, 'bank-1');",
+    )
+    .unwrap();
+    assert!(
+        conn.execute_batch("UPDATE provider_connections SET removed_at = NULL WHERE id = 3")
+            .is_err()
+    );
+}

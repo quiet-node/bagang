@@ -362,6 +362,7 @@ fn codes_are_stable() {
             "backup_invalid",
             "backup_newer",
             "backups_unreachable",
+            "bank_already_connected",
             "batch_not_found",
             "batch_not_undoable",
             "category_changed",
