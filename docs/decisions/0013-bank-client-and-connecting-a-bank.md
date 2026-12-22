@@ -81,7 +81,7 @@ The following was checked on 2026-12-06.
 - The owner can open the address on a phone; whether a bank's own app is used is untested.
 - The engine depends on the way of fetching the result that Plaid describes as secondary.
 - A real connection on the Trial plan uses one of ten that are never given back, so development uses the Sandbox.
-- Version one has no history older than what the bank returns: loading bank files is switched off once [#324](https://github.com/quiet-node/bagang/issues/324) is built ([ADR-0024](0024-file-import.md)).
+- Version one has no history older than what the bank returns: loading bank files is switched off ([#324](https://github.com/quiet-node/bagang/issues/324), [ADR-0024](0024-file-import.md)).
 - The owner answers one question for every account learned after the first sign-in. A wrong "new" counts an account twice, and a wrong "the same as" can hide one of two equal purchases. Both can be taken back.
 
 ## Open items

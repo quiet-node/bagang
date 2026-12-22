@@ -2,7 +2,7 @@
 
 use super::{answer, refuse_while_newer, request, same_version};
 use crate::ops::{self, Caller, OpError};
-use crate::plaid::{Bank, PlaidClient};
+use crate::plaid::{Bank, PlaidClient, StandIn};
 use crate::sign_in::SignIns;
 use crate::storage::{Database, SafetyBackup};
 use axum::body::Bytes;
@@ -14,12 +14,13 @@ use axum::{Extension, Router};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// What the owner commands read besides the database: the data folder, the backups folder, the backup this server made before it upgraded the database, the client of the stored Plaid keys, and the tasks that watch bank sign-ins.
+/// What the owner commands read besides the database: the data folder, the backups folder, the backup this server made before it upgraded the database, the local stand-in for Plaid if the settings name one, the client of the stored Plaid keys, and the tasks that watch bank sign-ins.
 #[derive(Clone)]
 pub(super) struct Facts {
     pub(super) data_dir: PathBuf,
     pub(super) backups: PathBuf,
     pub(super) upgrade: Option<SafetyBackup>,
+    pub(super) plaid_stand_in: Option<StandIn>,
     pub(super) bank: Arc<Bank>,
     pub(super) sign_ins: Arc<SignIns>,
 }
@@ -239,6 +240,7 @@ async fn set_plaid_keys(
                 |keys| {
                     PlaidClient::new(
                         keys.environment,
+                        facts.plaid_stand_in,
                         keys.client_id.clone(),
                         keys.secret.clone(),
                     )

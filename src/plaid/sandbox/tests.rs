@@ -465,6 +465,7 @@ async fn a_record_folder_that_holds_anything_is_refused_before_anything_is_writt
 async fn a_client_not_asked_to_record_records_nothing() {
     let built = PlaidClient::new(
         Environment::Sandbox,
+        None,
         Secret::new(CLIENT_ID.to_owned()),
         Secret::new(SECRET.to_owned()),
     )

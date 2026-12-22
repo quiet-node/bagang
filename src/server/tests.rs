@@ -13,6 +13,7 @@ fn settings(data_dir: &Path, port: u16) -> Settings {
         data_dir: data_dir.to_path_buf(),
         port,
         backups_dir: data_dir.join("backups"),
+        plaid_stand_in: None,
     }
 }
 
@@ -582,6 +583,7 @@ async fn a_restore_on_a_running_server_removes_the_connections_it_brings_in_with
         backups: data.path().join("backups"),
         upgrade: None,
         bank,
+        plaid_stand_in: None,
         sign_ins: Arc::clone(&sign_ins),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -640,6 +642,7 @@ async fn owner_server(
         backups: data.join("backups"),
         upgrade: None,
         bank: std::sync::Arc::clone(bank),
+        plaid_stand_in: None,
         sign_ins: std::sync::Arc::clone(sign_ins),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -699,6 +702,7 @@ async fn restored_on_a_running_server(
         backups: elsewhere.path().join("backups"),
         upgrade: None,
         bank,
+        plaid_stand_in: None,
         sign_ins: Arc::clone(&sign_ins),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
