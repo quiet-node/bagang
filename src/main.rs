@@ -20,3 +20,5 @@ fn main() -> anyhow::Result<ExitCode> {
         cli.command,
     )
 }
+
+// Throwaway line: proves that product code runs the macOS tests.
