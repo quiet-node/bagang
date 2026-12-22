@@ -60,6 +60,8 @@ fn every_other_address_is_refused() {
         "127.0.0.1:9000@example.com:443",
         "127.0.0.1:9000\\@example.com",
         "[::1%1]:9000",
+        "[::1%0]:9000",
+        "[::1%000]:9000",
         // Another spelling of an IP address, which a resolver may read as one.
         "127.1:9000",
         "2130706433:9000",

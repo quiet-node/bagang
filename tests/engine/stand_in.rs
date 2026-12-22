@@ -247,7 +247,7 @@ fn a_redirect_from_the_stand_in_is_not_followed() {
 }
 
 #[test]
-fn a_stand_in_that_is_not_a_loopback_ip_address_stops_every_command_at_startup() {
+fn a_stand_in_that_is_not_a_loopback_ip_address_stops_every_command_that_loads_the_settings() {
     let folders = Folders::new();
     for address in [
         "localhost:9000",

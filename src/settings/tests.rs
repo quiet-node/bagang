@@ -234,6 +234,7 @@ fn a_stand_in_that_is_not_a_loopback_address_with_a_port_is_refused_and_never_pr
         r#""192.168.1.10:9000""#,
         r#""0.0.0.0:9000""#,
         r#""127.0.0.1""#,
+        r#""127.0.0.1:0""#,
         r#""127.0.0.1:12507""#,
         r#""http://127.0.0.1:9000""#,
         r#""sentinel-client-id:sentinel-plaid-secret@127.0.0.1:9000""#,
@@ -259,6 +260,10 @@ fn a_stand_in_that_is_not_a_loopback_address_with_a_port_is_refused_and_never_pr
         let message = error.to_string();
         assert!(message.contains(&path.display().to_string()), "{message}");
         assert!(message.contains("plaid_stand_in"), "{message}");
+        assert!(
+            message.contains("a port other than 0 and 12507"),
+            "{message}"
+        );
         for printed in [message, format!("{error:?}")] {
             assert!(!printed.contains("sentinel"), "{printed}");
             assert!(!printed.contains("192.168.1.10"), "{printed}");
