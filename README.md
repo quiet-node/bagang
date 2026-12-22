@@ -10,7 +10,7 @@ The name comes from the three-span bag in the Vietnamese folk tale of the starfr
 
 Bagang is in early development. The engine is partly built: it installs and runs, bank sync is being tested against Plaid's Sandbox, and it is not ready for a real bank yet. Early releases, below 1.0.0, are published as pre-releases to test installing and upgrading ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
 
-**Connect only Plaid's Sandbox for now.** Bank sync is built and tested against recorded answers, its test against Plaid's live Sandbox is not finished, and it has not yet passed the owner's trial against a real bank. A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet. What must happen first: the owner's trial of the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)), then the steps in [Production](#production-your-first-real-bank).
+**Connect only Plaid's Sandbox for now.** Bank sync is built and tested against saved answers, its test against Plaid's live Sandbox is not finished, and it has not yet passed the owner's trial against a real bank. A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet. What must happen first: the owner's trial of the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)), then the steps in [Production](#production-your-first-real-bank).
 
 The design is in the documents below, and progress is tracked in the repository's issues.
 
@@ -22,7 +22,15 @@ Bagang runs on Apple Silicon Macs and on Linux (x86_64 and arm64, glibc 2.34 or 
 curl -fsSL https://raw.githubusercontent.com/quiet-node/bagang/main/install.sh | sh
 ```
 
-The script installs the newest release as `~/.local/bin/bagang`, after checking the download against its `.sha256` file, and starts the server as a launch agent on macOS or a systemd user unit on Linux. To install a given version, add it: `sh -s -- v0.0.1`. Check the server with `bagang status`.
+The script installs the newest release as `~/.local/bin/bagang`, after checking the download against its `.sha256` file, and starts the server as a launch agent on macOS or a systemd user unit on Linux. To install a given version, end the command with `| sh -s -- v0.0.2` instead of `| sh`.
+
+If the script says to add `~/.local/bin` to your PATH (the list of folders your terminal searches for programs), the command `bagang` is not found until you do. On macOS, run this once, then open a new terminal:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
+Check the server with `bagang status`.
 
 On Linux, the server stops at your last logout unless lingering is on:
 
@@ -51,11 +59,13 @@ rm ~/.config/systemd/user/bagang.service ~/.local/bin/bagang
 systemctl --user daemon-reload
 ```
 
-This leaves the data folder, which holds the database and its backups, in place ([ADR-0017](docs/decisions/0017-data-folder-backups-and-upgrades.md)).
+This leaves the data folder in place, with the database, its backups, your Plaid keys and your bank tokens ([ADR-0017](docs/decisions/0017-data-folder-backups-and-upgrades.md)).
 
 ## From install to a connected bank
 
 Run every command below in a terminal, under your own account. Each step has one command, then what it does and what you should see.
+
+**Steps 3, 5, 6 and 8 need a release newer than `v0.0.2`,** which has no bank commands. To check yours, run `bagang bank --help`: if it answers `unrecognized subcommand`, your release is too old, and no bank can be connected with it, not even in the Sandbox.
 
 ### 1. Install and check the server
 
@@ -85,7 +95,7 @@ Plaid has two environments. **Sandbox** is Plaid's practice bank: made-up accoun
    BAGANG_DATA_DIR=~/bagang-sandbox bagang serve
    ```
 
-   In a second window, run `export BAGANG_DATA_DIR=~/bagang-sandbox`, then the commands below. Check that it answers with `bagang status`.
+   In a second window, run `export BAGANG_DATA_DIR=~/bagang-sandbox`, then the commands below. Check that it answers with `bagang status`. Run the `export` line again in every new terminal: without it, the commands talk to the installed server.
 
 ### 3. Store the Plaid keys
 
@@ -93,7 +103,7 @@ Plaid has two environments. **Sandbox** is Plaid's practice bank: made-up accoun
 bagang bank keys
 ```
 
-The engine asks for the environment (`sandbox` or `production`), then your Plaid `client_id` and `secret` from the Keys page of the Plaid dashboard. Type them only into this prompt: they are not shown as you type, and never paste them into a chat, a file, a settings file or an agent's configuration. The engine checks them with Plaid first and keeps any keys it already holds unless the new ones work. Use `sandbox` and your Sandbox keys here.
+The engine asks for the environment (`sandbox` or `production`), then your Plaid `client_id` and `secret` from the Keys page of the [Plaid dashboard](https://dashboard.plaid.com). If you have no Plaid account, create one there first. Type them only into this prompt: they are not shown as you type, and never paste them into a chat, a file, a settings file or an agent's configuration. The engine checks them with Plaid first and keeps any keys it already holds unless the new ones work. Use `sandbox` and your Sandbox keys here.
 
 ### 4. Create an agent key
 
@@ -109,7 +119,9 @@ This prints the key once. The kinds are `read-only`, `sorter` and `full`: pick t
 bagang bank connect
 ```
 
-It prints an address on Plaid's hosted page. Open it in a browser, on any device, and sign in to the bank. In the Sandbox, Plaid shows test bank logins. The command waits, and then asks whether each new account is one you closed before. If you close the terminal, run the command again to resume the sign-in; `bagang bank cancel <id>` cancels a waiting one. A connection cannot be undone.
+It prints an address on Plaid's hosted page. Open it in a browser, on any device, and sign in to the bank. In the Sandbox, Plaid shows test bank logins. The address works until the time the command prints. The command waits for the result. It asks a question only when a new account may be one you closed before.
+
+If you close the terminal, run `bagang account list` first, because the server can finish the sign-in without it. If the bank's accounts are listed, the bank is connected: do not connect it again. If they are not, run `bagang bank connect` again: while the sign-in is open, it shows the same address. `bagang bank cancel <id>`, with the identifier the command printed, cancels a waiting sign-in. A connection cannot be undone.
 
 **A real bank on the Trial plan uses one of ten connections that are never given back, even if you remove it. Repair a connection instead of connecting again.** Until the warning in [Status](#status) is lifted, connect only the Sandbox.
 
@@ -119,34 +131,48 @@ It prints an address on Plaid's hosted page. Open it in a browser, on any device
 bagang account list
 ```
 
-This lists your accounts, closed ones included. It needs no key. The engine then polls the bank about every 4 hours while it runs. To see each account's connection state and the last backup, run `bagang sync-status --owner`. It needs no key. Each connection shows its last successful sync in `last_ok_at` and, while a sync is failing, the reason in `error`. An account marked `needs_repair` needs step 8. An agent reads the same with `bagang sync-status` and a `read-only` or `full` key.
+This lists your accounts, closed ones included. It needs no key. The engine polls the bank about every 4 hours while it runs, so the first transactions can take up to about 4 hours to appear. To see each account's connection state and the last backup, run:
+
+```bash
+bagang sync-status --owner
+```
+
+It needs no key. Under `connection`, each account shows its last successful sync in `last_ok_at`, which is `null` before the first one, and, while a sync is failing, the reason in `error`. `"needs_repair": true` means the connection needs step 8. Read any warning the answer shows. An agent reads the same with `bagang sync-status` and a `read-only` or `full` key.
 
 ### 7. Backups
 
-The engine makes a backup every day and keeps the last 14. Make one now with:
+The engine makes a backup every day while it runs and keeps the newest 14, counting the ones you make yourself. Make one now with:
 
 ```bash
 bagang backup
 ```
 
-Backups go in a `backups` folder inside the data folder. A backup holds your full transaction history and your bank tokens, so keep copies only in encrypted storage. To put backups on another disk, put `backups_folder` in `settings.json` in the data folder, creating the file if it is not there, then restart the server:
+Backups go in a `backups` folder inside the data folder. A backup holds your full transaction history and your bank tokens, so keep copies only in encrypted storage. It does not hold your Plaid keys: after a restore on a new machine, do step 3 again. To put backups on another disk, put `backups_folder` in `settings.json` in the data folder, creating the file if it is not there, then restart the server:
 
 ```json
 {"backups_folder": "/Volumes/Backup/bagang"}
 ```
 
-The data folder is `~/Library/Application Support/bagang` on macOS and `~/.local/share/bagang` on Linux. If the other disk is not connected, the daily backup fails, and `bagang sync-status --owner` shows the failure. Keep the `port` line in the file if you set one. To restart the installed server, run `launchctl kickstart -k gui/$(id -u)/com.github.quiet-node.bagang` on macOS or `systemctl --user restart bagang.service` on Linux. Restore a backup with `bagang restore <file>`: it backs up the current database first and asks before it loses a bank connection made after the backup.
+The data folder is `~/Library/Application Support/bagang` on macOS and `~/.local/share/bagang` on Linux. For `backups_folder`, write the full path, without `~`. The folder that holds it (`/Volumes/Backup` here) must exist; the engine makes the last folder. Backups already made are not moved. If the other disk is not connected, the backup fails and is tried again every 15 minutes, and `bagang sync-status --owner` shows the failure in `last_failure`, which stays there after a later backup works: compare it with `last_backup_at`. Keep the `port` line in the file if you set one. To restart the installed server, run `launchctl kickstart -k gui/$(id -u)/com.github.quiet-node.bagang` on macOS or `systemctl --user restart bagang.service` on Linux.
+
+To go back to a backup, run this while the server runs:
+
+```bash
+bagang restore <file>
+```
+
+It first backs up the current database, and keeps the last 3 of these safety copies. Then it replaces the database, so every change made after the backup is lost, and an agent key created after it stops working: create a new one, as in step 4. It asks before it loses a bank connection made after the backup.
 
 ### 8. Repair or remove a connection
 
-- When the bank asks you to sign in again, `bagang sync-status --owner` shows `needs_repair`. Run `bagang bank repair <connection>` with the connection's identifier from `bagang sync-status --owner`. It prints an address to open in a browser. The stored connection is kept and no new one is used.
-- To stop a connection, run `bagang bank remove <connection>`. Polling stops and its accounts close, and their transactions stay counted. A removal cannot be undone, and a real connection's Trial slot is not given back.
+- When the bank asks you to sign in again, `bagang sync-status --owner` shows `"needs_repair": true`. Run `bagang bank repair <connection>` with the `id` inside `connection`, not the account's own `id`. It prints an address to open in a browser. The stored connection is kept and no new one is used.
+- To stop a connection, run `bagang bank remove <connection>`. It acts at once, with no question. Polling stops and its accounts close. Their posted transactions stay counted, and pending ones do not. A removal cannot be undone, and a real connection's Trial slot is not given back.
 
 ### Sleep, restart and logs
 
 - The server starts when you log in. On Linux it stops at your last logout unless lingering is on (see [Install](#install)).
 - The engine never keeps the machine awake and never wakes it. About once a minute it checks the clock, so a bank poll or a backup that fell due while the machine slept runs once after it wakes. A job that fails is tried again after 15 minutes.
-- The log files are in the `logs` folder inside the data folder, one file a day, the last 14 kept. The service's own output also goes to `~/Library/Logs/bagang.log` on macOS and to `journalctl --user -u bagang.service` on Linux.
+- The log files are in the `logs` folder inside the data folder, one file a day, the last 14 kept. If the installed server does not start, read `~/Library/Logs/bagang.log` on macOS or run `journalctl --user -u bagang.service` on Linux: the reason for a failed start, such as a mistake in `settings.json`, appears only there.
 
 ## Production: your first real bank
 
@@ -160,14 +186,14 @@ Do this only after the Sandbox steps above work for you, and only once the warni
 
 ### P1. Start the Plaid Trial
 
-Plaid has a command-line tool for this ([Quickstart](https://plaid.com/docs/quickstart/)). Install it by the instructions on that page, then run:
+Plaid has a command-line tool for this ([Quickstart](https://plaid.com/docs/quickstart/)). Install it by the instructions on that page. The Trial is open only to new Plaid teams in the US and Canada, created on or after 2026-04-15 ([billing](https://plaid.com/docs/account/billing/), checked on 2026-12-22). If you have no Plaid account yet, run `plaid register` first. Then run:
 
 ```bash
 plaid login
 plaid trial
 ```
 
-`plaid login` signs you in to your Plaid account in a browser. `plaid trial` asks Plaid to start the Trial. Approval takes about 1 minute. The Trial gives 10 Production connections ([billing](https://plaid.com/docs/account/billing/)). Your Trial keys then appear on the Keys page of the Plaid dashboard.
+`plaid login` signs you in to your Plaid account in a browser. `plaid trial` opens the Trial's application form in a browser. Approval usually takes under a minute. The Plaid tool then saves your Production keys on this computer, and they also appear on the Keys page of the Plaid dashboard. Do not connect your bank with `plaid link`: that connection would use one of the ten, and Bagang could not use it.
 
 ### P2. Fill in the application profile
 
@@ -182,7 +208,7 @@ unset BAGANG_DATA_DIR
 bagang status
 ```
 
-You should see the server's version. If it says it cannot reach the engine, start it as in [Install](#install).
+You should see the server's version. If it says it cannot reach the engine, run the start command that the error prints.
 
 ### P4. Store the Production keys
 
@@ -200,13 +226,13 @@ An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid
 bagang bank connect
 ```
 
-Open the address it prints in a browser, sign in to the bank, and answer the question about each new account, as in step 5. Then check the result with `bagang account list`. Step 6 shows the sync state, and steps 7 and 8 cover backups and repair.
+Open the address it prints in a browser, sign in to the bank, and answer any question it asks, as in step 5. Then check the result with `bagang account list`. Step 6 shows the sync state, and steps 7 and 8 cover backups and repair.
 
-If a bank refuses or fails, do not run `bagang bank connect` again at once, because a connection that finished uses a slot. Run `bagang bank cancel <id>` for a waiting sign-in, and read the log (see [Sleep, restart and logs](#sleep-restart-and-logs)) before you try again.
+If a bank refuses or fails, check `bagang account list` first, because a connection that finished uses a slot. If the bank's accounts are not there, open the same address again while it is valid. To give up, run `bagang bank cancel <id>`, and read the log (see [Sleep, restart and logs](#sleep-restart-and-logs)) before you try again.
 
 ## For agents
 
-Create each agent's key as in step 4 above. The Agent Skill that teaches an agent to use the `bagang` command-line tool is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. Key limits hold only against an agent that cannot run programs under your account. An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under your account. The command-line tool is for you and for agents you supervise. Bagang cannot stop an agent from sending out data it was allowed to read, so an agent that reads bank text should also have no way to send messages or reach the web: that is a second setup rule beside the first, and the risk that remains if you ignore it ([ADR-0008](docs/decisions/0008-untrusted-bank-text.md)). The Skill tells an agent never to send transaction data anywhere and never to open a link found in bank text. No agent is listed as supported yet: the owner chooses them from the clients below.
+Create each agent's key as in step 4 above. An agent connects through MCP at `http://127.0.0.1:12507/mcp`, with the header `Authorization: Bearer <key>`, the key read from `BAGANG_API_KEY`. The Agent Skill that teaches an agent to use the `bagang` command-line tool is the folder [`skills/bagang`](skills/bagang/SKILL.md). Copy it, or link it, into the skills folder of your agent. Key limits hold only against an agent that cannot run programs under your account. An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under your account. The command-line tool is for you and for agents you supervise. Bagang cannot stop an agent from sending out data it was allowed to read, so an agent that reads bank text should also have no way to send messages or reach the web: that is a second setup rule beside the first, and the risk that remains if you ignore it ([ADR-0008](docs/decisions/0008-untrusted-bank-text.md)). The Skill tells an agent never to send transaction data anywhere and never to open a link found in bank text. No agent is listed as supported yet: the owner chooses them from the clients below.
 
 ### Clients tested
 
@@ -218,7 +244,7 @@ Every client below, as tested, has the owner's power, so no key limits it. The f
 | OpenAI Codex CLI | Yes, directly. Tool calls need `default_tools_approval_mode = "approve"` in `codex exec`. | macOS: `--sandbox workspace-write` with `sandbox_workspace_write.network_access` set to `true`, which turns on network access for its commands in general. Linux: not tested. |
 | Claude desktop app (Chat) | Yes, through a local helper program, `mcp-remote`. | Not tested: its commands run in a virtual machine, not on your machine. |
 
-Use the address `127.0.0.1`, never `localhost`: the engine refuses `localhost`. Use the port in `settings.json`, never a fixed 12507.
+Use the address `127.0.0.1`, never `localhost`: the engine refuses `localhost`. The port is 12507 unless `settings.json` in the data folder names another.
 
 ## Documents
 
