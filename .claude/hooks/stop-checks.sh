@@ -47,8 +47,9 @@ EOF
 [ "$rust" -eq 1 ] || exit 0
 [ "$full" -eq 0 ] || set --
 
-# BAGANG_CARGO_LOCK and BAGANG_CARGO_LOCK_WAIT exist for the hook tests, which must not take the builders' lock.
-lock=${BAGANG_CARGO_LOCK:-/tmp/bagang-cargo.lock}
+# The lock file lives in a folder only the user can write to, so no other account can hold it. BAGANG_CARGO_LOCK and BAGANG_CARGO_LOCK_WAIT exist for the hook tests, which must not take the builders' lock.
+cache=${XDG_CACHE_HOME:-${HOME:+$HOME/.cache}}
+lock=${BAGANG_CARGO_LOCK:-${cache:+$cache/bagang/cargo.lock}}
 wait_seconds=${BAGANG_CARGO_LOCK_WAIT:-300}
 
 fail() {
@@ -74,30 +75,14 @@ not_run() {
   exit 0
 }
 
-# take_lock: open the lock file on descriptor 9, then check the file that was opened, not the path: it must be a plain file this user owns, and its mode is made private so no other account can hold the lock and stall the checks. The file is never deleted or replaced, so every build waits on the same one. A new file is made private from the start.
-take_lock() {
-  [ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || return 1
-  local old
-  old=$(umask)
-  umask 077
-  if { exec 9>>"$lock"; } 2>/dev/null; then
-    umask "$old"
-  else
-    umask "$old"
-    return 1
-  fi
-  [ -f /dev/fd/9 ] && [ -O /dev/fd/9 ] && chmod 600 /dev/fd/9
-}
-
-# Without `flock` (macOS) the checks run as they always did. So they do when the lock cannot be taken (a link, a file of another account, a path that is not a plain file or cannot be opened); one line says so. The cargo commands close the lock's file descriptor, so a process they leave behind never keeps the lock.
+# Without `flock` (macOS) the checks run as they always did. So they do when the lock file cannot be made or opened, or no home folder is known; one line says so. The cargo commands close the lock's file descriptor, so a process they leave behind never keeps the lock.
 if command -v flock >/dev/null 2>&1; then
-  if take_lock; then
+  if [ -n "$lock" ] && mkdir -p "${lock%/*}" 2>/dev/null && { exec 9>>"$lock"; } 2>/dev/null; then
     # Exit status 200 is the wait that ran out. Any other failure of `flock` leaves the checks to run as they always did.
     flock -w "$wait_seconds" -E 200 9
     [ "$?" -ne 200 ] || not_run
   else
-    exec 9>&-
-    echo "Stop checks run without the build lock: $lock is not a plain file this user owns." >&2
+    echo "Stop checks run without the build lock: ${lock:-no lock file is known, HOME is not set} could not be made or opened." >&2
   fi
 fi
 

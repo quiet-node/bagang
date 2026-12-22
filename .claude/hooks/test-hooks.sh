@@ -493,11 +493,6 @@ bump() {
   printf '// change %s\n' "$changes" >>src/a.rs
 }
 
-if grep -q '/tmp/bagang-cargo.lock' "$here/stop-checks.sh"; then code=0; else code=1; fi
-out=
-err="lock named"
-check "the default lock is the file the builders use by hand" 0 stderr "named"
-
 if command -v flock >/dev/null 2>&1; then
   echo "-- one build at a time"
   make_crate b-passes
@@ -561,68 +556,42 @@ if command -v flock >/dev/null 2>&1; then
   wait "$holder"
   RELEASED=
 
-  # A named pipe at the lock path would block the open for good.
+  # The lock file is in a folder only the user can write to: $XDG_CACHE_HOME/bagang/cargo.lock, or $HOME/.cache/bagang/cargo.lock. If it cannot be made or opened, or no home folder is known, the checks run without the lock and one line says so.
+  echo "-- where the lock file is"
+  # run_with <words for env, such as VARIABLE=value or -u VARIABLE>: the stop hook with that environment, and a toolchain found from the real home.
+  toolchain="RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}"
+  run_with() {
+    printf '%s' "$(stop false)" | env -u BAGANG_CARGO_LOCK "$@" $toolchain bash "$here/stop-checks.sh" >"$work/out" 2>"$work/err"
+    code=$?
+    out=$(cat "$work/out")
+    err=$(cat "$work/err")
+  }
+  rm -rf "$work/home"
+  mkdir -p "$work/home"
   bump
-  mkfifo "$work/fifo.lock"
-  printf '%s' "$(stop false)" | BAGANG_CARGO_LOCK="$work/fifo.lock" timeout 20 bash "$here/stop-checks.sh" >"$work/out" 2>"$work/err"
-  code=$?
-  out=$(cat "$work/out")
-  err=$(cat "$work/err")
-  check "the lock path is a named pipe: the stop does not hang and is allowed" 0 stdout ""
-  expect_runs "the lock path is a named pipe: the checks run" test 3
-
-  # The lock is taken only on a plain file this user owns. The file itself is never replaced, and its mode is made private so no other account can hold it.
-  echo "-- the lock file"
-  plain="$work/plain.lock"
-  : >"$plain"
-  chmod 644 "$plain"
-  ln "$plain" "$work/plain.ref"
-  bump
-  BAGANG_CARGO_LOCK="$plain" run stop-checks.sh "$(stop false)"
-  check "a lock file of mode 644: the stop is allowed" 0 stdout ""
-  expect_runs "a lock file of mode 644: the checks run" test 4
-  [ "$(ls -l "$plain" | cut -c1-10)" = "-rw-------" ] && code=0 || code=1
+  run_with HOME="$work/home" XDG_CACHE_HOME=
+  [ -f "$work/home/.cache/bagang/cargo.lock" ] && code=0 || code=1
   out=
-  err="mode $(ls -l "$plain" | cut -c1-10)"
-  check "a lock file of mode 644: it is made private" 0 stderr "mode"
-  [ "$plain" -ef "$work/plain.ref" ] && code=0 || code=1
-  err="the lock file was replaced"
-  check "a lock file of mode 644: it is the same file after the stop" 0 stderr "replaced"
-  rm -f "$work/fresh.lock"
+  err="no lock file at \$HOME/.cache/bagang/cargo.lock"
+  check "no XDG_CACHE_HOME: the lock is \$HOME/.cache/bagang/cargo.lock, made with its folder" 0 stderr "lock file"
+  expect_runs "no XDG_CACHE_HOME: the checks run" test 3
   bump
-  BAGANG_CARGO_LOCK="$work/fresh.lock" run stop-checks.sh "$(stop false)"
-  [ "$(ls -l "$work/fresh.lock" | cut -c1-10)" = "-rw-------" ] && code=0 || code=1
+  run_with HOME="$work/home" XDG_CACHE_HOME="$work/xdg"
+  [ -f "$work/xdg/bagang/cargo.lock" ] && code=0 || code=1
   out=
-  err="mode $(ls -l "$work/fresh.lock" | cut -c1-10)"
-  check "no lock file yet: the one the hook makes is private" 0 stderr "mode"
-
-  # A link at the lock path, or a path that cannot be opened: no lock, the checks still run, one line says so.
-  printf 'keep\n' >"$work/target.txt"
-  chmod 644 "$work/target.txt"
-  ln -sf "$work/target.txt" "$work/link.lock"
+  err="no lock file at \$XDG_CACHE_HOME/bagang/cargo.lock"
+  check "XDG_CACHE_HOME set: the lock is \$XDG_CACHE_HOME/bagang/cargo.lock" 0 stderr "lock file"
   bump
-  BAGANG_CARGO_LOCK="$work/link.lock" run stop-checks.sh "$(stop false)"
-  check "the lock path is a link: the stop is allowed" 0 stdout ""
-  check "the lock path is a link: one line says the lock was not taken" 0 stderr "without the build lock"
-  expect_runs "the lock path is a link: the checks run" test 6
-  [ "$(ls -l "$work/target.txt" | cut -c1-10)" = "-rw-r--r--" ] && [ "$(cat "$work/target.txt")" = keep ] && code=0 || code=1
-  out=
-  err="the file behind the link changed"
-  check "the lock path is a link: the file behind it is left alone" 0 stderr "changed"
-  # A file of another account: /etc/hostname is owned by root and readable, but a user cannot open it for append, so this case reaches the failed open. The check that the opened file belongs to the user guards a file the user can open but does not own, which needs a second account to test and is read, not run.
-  foreign=/etc/hostname
-  if [ -f "$foreign" ] && [ ! -O "$foreign" ] && [ ! -w "$foreign" ]; then
-    before=$(ls -l "$foreign" | cut -c1-10)$(cat "$foreign")
-    bump
-    BAGANG_CARGO_LOCK="$foreign" run stop-checks.sh "$(stop false)"
-    check "the lock path is a root-owned file: the stop is allowed" 0 stdout ""
-    check "the lock path is a root-owned file: one line says the lock was not taken" 0 stderr "without the build lock"
-    expect_runs "the lock path is a root-owned file: the checks run" test 7
-    [ "$(ls -l "$foreign" | cut -c1-10)$(cat "$foreign")" = "$before" ] && code=0 || code=1
-    out=
-    err="the file of root changed"
-    check "the lock path is a root-owned file: its mode and content are left alone" 0 stderr "changed"
-  fi
+  run_with -u HOME -u XDG_CACHE_HOME
+  check "no HOME: the stop is allowed" 0 stdout ""
+  check "no HOME: one line says the lock was not taken" 0 stderr "without the build lock"
+  expect_runs "no HOME: the checks run" test 5
+  : >"$work/not-a-folder"
+  bump
+  run_with BAGANG_CARGO_LOCK="$work/not-a-folder/bagang/cargo.lock"
+  check "the lock's folder cannot be made: the stop is allowed" 0 stdout ""
+  check "the lock's folder cannot be made: one line says the lock was not taken" 0 stderr "without the build lock"
+  expect_runs "the lock's folder cannot be made: the checks run" test 6
 
   # The same directories, with a copy of the one that holds flock that has no flock in it.
   nolock_path=
