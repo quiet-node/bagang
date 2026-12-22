@@ -726,6 +726,7 @@ impl Setup {
                 })
                 .collect(),
             skipped: crate::plaid::Skipped::default(),
+            refused: Vec::new(),
             cursor: format!("{from}+"),
             history: crate::plaid::History::Complete,
         };
@@ -744,6 +745,7 @@ impl Setup {
             modified: vec![transaction],
             removed: vec![],
             skipped: crate::plaid::Skipped::default(),
+            refused: Vec::new(),
             cursor: format!("{from}+"),
             history: crate::plaid::History::Complete,
         };
@@ -1227,6 +1229,7 @@ fn a_transaction_the_provider_sends_first_as_modified_is_matched_like_an_added_o
         modified: vec![provider("p-1", 645, "2026-12-01", "COFFEE", false)],
         removed: vec![],
         skipped: crate::plaid::Skipped::default(),
+        refused: Vec::new(),
         cursor: format!("{from}+"),
         history: crate::plaid::History::Complete,
     };

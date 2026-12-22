@@ -502,7 +502,8 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
     let mut statement = conn
         .prepare(
             "SELECT batch_id, key_id, category_request_id, account_id, provider_connection_id, transaction_id,
-                    transaction_link_id, file_import_id, rule_id, category_id, field, old_value, new_value
+                    transaction_link_id, file_import_id, rule_id, category_id, refused_transaction_id, field, old_value,
+                    new_value
              FROM journal_entries ORDER BY id",
         )
         .unwrap();
@@ -518,6 +519,7 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
                 "file_import_id",
                 "rule_id",
                 "category_id",
+                "refused_transaction_id",
             ];
             let mut record = None;
             for (index, column) in columns.into_iter().enumerate() {
@@ -528,9 +530,9 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
             Ok(StoredEntry {
                 batch: row.get(0)?,
                 record: record.unwrap(),
-                field: row.get(10)?,
-                old: row.get(11)?,
-                new: row.get(12)?,
+                field: row.get(11)?,
+                old: row.get(12)?,
+                new: row.get(13)?,
             })
         })
         .unwrap()
@@ -815,6 +817,47 @@ pub(crate) fn file_links(path: &Path) -> Vec<StoredFileLink> {
                 transaction: super::TransactionId(row.get(0)?),
                 import: super::ImportId(row.get(1)?),
                 identifier: row.get(2)?,
+            })
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A stored refusal of a provider transaction (ADR-0023 decision 36).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StoredRefusal {
+    pub(crate) id: i64,
+    pub(crate) connection: i64,
+    pub(crate) identifier: Option<String>,
+    pub(crate) account: Option<String>,
+    pub(crate) amount_text: Option<String>,
+    pub(crate) posted_date: Option<String>,
+    pub(crate) reason: String,
+    pub(crate) resolution: Option<String>,
+}
+
+/// Every refusal, in the order stored.
+pub(crate) fn refusals(path: &Path) -> Vec<StoredRefusal> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT id, provider_connection_id, source_identifier, provider_account, amount_text, posted_date, reason,
+                    resolution
+             FROM refused_transactions ORDER BY id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok(StoredRefusal {
+                id: row.get(0)?,
+                connection: row.get(1)?,
+                identifier: row.get(2)?,
+                account: row.get(3)?,
+                amount_text: row.get(4)?,
+                posted_date: row.get(5)?,
+                reason: row.get(6)?,
+                resolution: row.get(7)?,
             })
         })
         .unwrap()

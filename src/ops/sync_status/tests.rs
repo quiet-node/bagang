@@ -5,7 +5,9 @@ use crate::ops::{
     Agent, BackupFailure, BackupRequest, Caller, CloseAccountRequest, CreateAccountRequest,
     OpError, PAGE, backup, close_account, create_account,
 };
-use crate::plaid::{Changes, History, PlaidError, Skipped, Transaction};
+use crate::plaid::{
+    Changes, History, List, PlaidError, Refusal, Refused, Removed, Skipped, Transaction,
+};
 use crate::secret::Secret;
 use crate::storage::testing::{add_account, add_connection, connection};
 use crate::storage::{
@@ -93,6 +95,7 @@ impl Setup {
             modified: Vec::new(),
             removed: Vec::new(),
             skipped: Skipped::default(),
+            refused: Vec::new(),
             cursor: format!("{from}+"),
             history,
         };
@@ -109,6 +112,66 @@ impl Setup {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Applies one provider update to `connection` that adds `added`, removes the identifiers `removed`, and refuses `refused`.
+    async fn update(
+        &self,
+        connection_id: ConnectionId,
+        added: Vec<Transaction>,
+        removed: &[&str],
+        refused: Vec<Refusal>,
+    ) {
+        let from = connection(&self.path, connection_id).cursor;
+        let changes = Changes {
+            added,
+            modified: Vec::new(),
+            removed: removed
+                .iter()
+                .map(|identifier| Removed {
+                    transaction_id: (*identifier).to_owned(),
+                })
+                .collect(),
+            skipped: Skipped::default(),
+            refused,
+            cursor: format!("{from}+"),
+            history: History::Complete,
+        };
+        self.database
+            .apply_changes(connection_id, "item-1".to_owned(), from, changes, now())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The refused counts sync status serves, as connection, reason, and count.
+    async fn refused_counts(&self) -> Vec<(i64, String, i64)> {
+        let answer = serde_json::to_value(self.status(SyncStatusRequest::default()).await).unwrap();
+        answer["refused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|count| {
+                (
+                    count["connection"].as_i64().unwrap(),
+                    count["reason"].as_str().unwrap().to_owned(),
+                    count["count"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// A refusal of the transaction `id` in the account `checking`.
+fn refusal(id: &str, reason: Refused) -> Refusal {
+    Refusal {
+        transaction_id: Some(id.to_owned()),
+        account_id: Some("checking".to_owned()),
+        amount_text: Some("12.345".to_owned()),
+        date: Some(jiff::civil::date(2026, 12, 1)),
+        reason,
+        list: List::Added,
+        place: 0,
     }
 }
 
@@ -290,6 +353,152 @@ async fn a_removed_connection_does_not_need_repair() {
     assert_eq!(
         removed["connection"]["needs_repair"], false,
         "a removed connection is no longer polled or repaired"
+    );
+}
+
+/// Sync status lists the refused transactions still open, counted per connection and reason with a plain warning, and serves no identifier, amount, or date of one (ADR-0023 decision 36, ADR-0025 decision 27).
+#[tokio::test]
+async fn status_counts_the_open_refused_transactions_with_a_warning() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    add_account(&s.path, link, "checking");
+    assert!(
+        s.status(SyncStatusRequest::default())
+            .await
+            .refused
+            .is_empty()
+    );
+    let refusal = |id: &str, reason: Refused| Refusal {
+        transaction_id: Some(id.to_owned()),
+        account_id: Some("checking".to_owned()),
+        amount_text: Some("12.345".to_owned()),
+        date: Some(jiff::civil::date(2026, 12, 1)),
+        reason,
+        list: List::Added,
+        place: 0,
+    };
+    let from = connection(&s.path, link).cursor;
+    let changes = Changes {
+        added: Vec::new(),
+        modified: Vec::new(),
+        removed: Vec::new(),
+        skipped: Skipped::default(),
+        refused: vec![
+            refusal("t-sentinel-1", Refused::MoreThanTwoDecimals),
+            refusal("t-sentinel-2", Refused::MoreThanTwoDecimals),
+            refusal("t-sentinel-3", Refused::Unreadable),
+        ],
+        cursor: format!("{from}+"),
+        history: History::Complete,
+    };
+    s.database
+        .apply_changes(link, "item-1".to_owned(), from, changes, now())
+        .await
+        .unwrap()
+        .unwrap();
+    let answer = serde_json::to_value(s.status(SyncStatusRequest::default()).await).unwrap();
+    let refused = answer["refused"].as_array().unwrap();
+    let counts: Vec<(i64, &str, i64)> = refused
+        .iter()
+        .map(|count| {
+            (
+                count["connection"].as_i64().unwrap(),
+                count["reason"].as_str().unwrap(),
+                count["count"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            (link.0, "more_than_two_decimals", 2),
+            (link.0, "unreadable", 1)
+        ]
+    );
+    for count in refused {
+        let warning = count["warning"].as_str().unwrap();
+        assert!(warning.contains("not counted"), "{warning}");
+    }
+    let printed = answer["refused"].to_string();
+    for hidden in ["t-sentinel", "12.345", "2026-12-01", "checking"] {
+        assert!(!printed.contains(hidden), "{hidden} in {printed}");
+    }
+}
+
+/// A refusal resolved by a readable copy, a removal, or a second refusal is no longer counted; only the refusals still open are (ADR-0023 decision 36, ADR-0025 decision 27).
+#[tokio::test]
+async fn a_resolved_refusal_is_no_longer_counted() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    add_account(&s.path, link, "checking");
+    let refused = ["t-1", "t-2", "t-3", "t-4"]
+        .into_iter()
+        .map(|id| refusal(id, Refused::MoreThanTwoDecimals))
+        .collect();
+    s.update(link, Vec::new(), &[], refused).await;
+    let decimals = |count: i64| (link.0, "more_than_two_decimals".to_owned(), count);
+    assert_eq!(s.refused_counts().await, [decimals(4)]);
+    let readable = Transaction {
+        transaction_id: "t-1".to_owned(),
+        account_id: "checking".to_owned(),
+        amount: Cents::new(1234),
+        date: "2026-12-01".parse().unwrap(),
+        authorized_date: None,
+        description: BankText::new("Coffee".to_owned()),
+        pending: false,
+        pending_transaction_id: None,
+    };
+    s.update(link, vec![readable], &[], Vec::new()).await;
+    assert_eq!(
+        s.refused_counts().await,
+        [decimals(3)],
+        "resolved as readable"
+    );
+    s.update(link, Vec::new(), &["t-2"], Vec::new()).await;
+    assert_eq!(
+        s.refused_counts().await,
+        [decimals(2)],
+        "resolved as removed"
+    );
+    s.update(
+        link,
+        Vec::new(),
+        &[],
+        vec![refusal("t-3", Refused::Unreadable)],
+    )
+    .await;
+    assert_eq!(
+        s.refused_counts().await,
+        [decimals(1), (link.0, "unreadable".to_owned(), 1)],
+        "resolved as refused again, and its new refusal counted once"
+    );
+}
+
+/// The open refusals of a removed connection are still counted (ADR-0023 decision 36, ADR-0025 decision 27).
+#[tokio::test]
+async fn a_removed_connection_still_counts_its_open_refusals() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let account = add_account(&s.path, link, "checking");
+    s.update(
+        link,
+        Vec::new(),
+        &[],
+        vec![refusal("t-1", Refused::MoreThanTwoDecimals)],
+    )
+    .await;
+    s.database
+        .remove_gone_connection(link, later(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        s.account(account).await["connection"]["removed_at"],
+        later(1).to_string()
+    );
+    assert_eq!(
+        s.refused_counts().await,
+        [(link.0, "more_than_two_decimals".to_owned(), 1)]
     );
 }
 
