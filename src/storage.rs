@@ -61,7 +61,8 @@ pub(crate) use sign_in::{
     SignInKind, SignInState,
 };
 pub(crate) use sync::{
-    Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId, TransactionId,
+    Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId, SyncFailure,
+    TransactionId,
 };
 pub(crate) use sync_status::AccountStatus;
 #[cfg(test)]

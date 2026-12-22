@@ -2,7 +2,7 @@
 //!
 //! A run is the engine's own bookkeeping, not a change to the owner's records, so it writes no batch and no journal entry.
 
-use super::{Database, Reader, Reply, StorageError};
+use super::{Database, PolledConnection, Reader, Reply, StorageError};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -91,50 +91,49 @@ impl Reader<'_> {
 
 impl Database {
     /// Records a run of `job` at `at`: its result, and its next try, the job's period later after a success and [`RETRY`] later after a failure. A failure keeps the time of the last success, and a success keeps the last failure.
-    #[cfg(test)]
     pub(crate) fn record_job(
         &self,
         job: Job,
         at: Timestamp,
         outcome: Result<(), String>,
     ) -> Reply<Result<(), StorageError>> {
-        self.record_job_every(job, at, outcome, job.every())
+        let wait = if outcome.is_ok() { job.every() } else { RETRY };
+        self.record_with(job, at, outcome, move |_| Ok(wait))
     }
 
-    /// Records a run as [`Database::record_job`] does, with the next try `every` later after a success, or [`RETRY`] later after a failure when that is sooner.
-    fn record_job_every(
+    /// Records a run as [`Database::record_job`] does, with the next try as long after `at` as `wait` answers. `wait` reads the database inside the transaction that records the run, so no other change falls between what it reads and the record.
+    fn record_with(
         &self,
         job: Job,
         at: Timestamp,
         outcome: Result<(), String>,
-        every: SignedDuration,
+        wait: impl FnOnce(&Reader<'_>) -> Result<SignedDuration, StorageError> + Send + 'static,
     ) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
-            let _ = reply.send(record(conn, job, at, outcome, every));
+            let _ = reply.send(record(conn, job, at, outcome, wait));
         }));
         receiver
     }
 
     /// Records a run as [`Database::record_job`] does, and logs a failure to record it: the job itself has run either way.
     pub(crate) async fn record_run(&self, job: Job, at: Timestamp, outcome: Result<(), String>) {
-        self.record_run_every(job, at, outcome, job.every()).await;
+        log_unrecorded(job, self.record_job(job, at, outcome).await);
     }
 
-    /// Records a run as [`Database::record_run`] does, with the next try as [`Database::record_job_every`] sets it.
-    pub(crate) async fn record_run_every(
+    /// Records a bank poll at `at` as [`Database::record_run`] does, whatever its result with the next try as long after `at` as `wait` answers for the connections stored then. A connect or a repair is saved either before this record, so `wait` sees it, or after it, so it makes the poll due itself.
+    pub(crate) async fn record_poll(
         &self,
-        job: Job,
         at: Timestamp,
         outcome: Result<(), String>,
-        every: SignedDuration,
+        wait: impl FnOnce(&[PolledConnection]) -> SignedDuration + Send + 'static,
     ) {
-        let reason = match self.record_job_every(job, at, outcome, every).await {
-            Ok(Ok(())) => return,
-            Ok(Err(error)) => format!("{error:?}"),
-            Err(error) => error.to_string(),
-        };
-        tracing::error!(reason = %reason, op = job.name(), "a scheduled job's run could not be recorded");
+        let recorded = self
+            .record_with(Job::BankPoll, at, outcome, |reader| {
+                Ok(wait(&reader.connections_to_poll()?))
+            })
+            .await;
+        log_unrecorded(Job::BankPoll, recorded);
     }
 
     /// Runs `PRAGMA optimize` on the write connection (ADR-0011 decision 6).
@@ -148,6 +147,19 @@ impl Database {
         }));
         receiver
     }
+}
+
+/// Logs that a run of `job` could not be recorded, when `recorded` says so.
+fn log_unrecorded(
+    job: Job,
+    recorded: Result<Result<(), StorageError>, tokio::sync::oneshot::error::RecvError>,
+) {
+    let reason = match recorded {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => format!("{error:?}"),
+        Err(error) => error.to_string(),
+    };
+    tracing::error!(reason = %reason, op = job.name(), "a scheduled job's run could not be recorded");
 }
 
 /// A job's row before its times are checked.
@@ -183,7 +195,7 @@ fn time(millis: i64) -> Result<Timestamp, StorageError> {
     Timestamp::from_millisecond(millis).map_err(|error| StorageError::Internal(Box::new(error)))
 }
 
-/// Makes `job` due at `now`, in milliseconds, inside the open transaction `tx`: a job that never ran is due already. A bank poll that began before a connect or repair finished then keeps this time when its own run is recorded, instead of waiting a whole period.
+/// Makes `job` due at `now`, in milliseconds, inside the open transaction `tx`: a job that never ran is due already.
 pub(super) fn make_due(
     tx: &rusqlite::Transaction<'_>,
     job: Job,
@@ -196,25 +208,25 @@ pub(super) fn make_due(
     Ok(())
 }
 
-/// Writes a run of `job` in one immediate transaction on the write connection.
+/// Writes a run of `job`, next tried as long after `at` as `wait` answers, in one immediate transaction on the write connection.
 fn record(
     conn: &mut Connection,
     job: Job,
     at: Timestamp,
     outcome: Result<(), String>,
-    every: SignedDuration,
+    wait: impl FnOnce(&Reader<'_>) -> Result<SignedDuration, StorageError>,
 ) -> Result<(), StorageError> {
-    let (result, wait, failure) = match outcome {
-        Ok(()) => ("ok", every, None),
-        Err(reason) => ("failed", RETRY.min(every), Some(reason)),
+    let (result, failure) = match outcome {
+        Ok(()) => ("ok", None),
+        Err(reason) => ("failed", Some(reason)),
     };
-    let next = at
-        .checked_add(wait)
-        .map_err(|error| StorageError::Internal(Box::new(error)))?;
     let run = at.as_millisecond();
     let ok_at = failure.is_none().then_some(run);
     let failure_at = failure.is_some().then_some(run);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let next = at
+        .checked_add(wait(&Reader { conn: &tx })?)
+        .map_err(|error| StorageError::Internal(Box::new(error)))?;
     tx.execute(
         "INSERT INTO scheduled_jobs
              (name, last_run_at, last_result, last_ok_at, last_failure_at, last_failure, next_try_at)
@@ -225,12 +237,7 @@ fn record(
              last_ok_at = coalesce(excluded.last_ok_at, last_ok_at),
              last_failure_at = coalesce(excluded.last_failure_at, last_failure_at),
              last_failure = coalesce(excluded.last_failure, last_failure),
-             next_try_at = CASE
-                 WHEN scheduled_jobs.last_run_at <= excluded.last_run_at AND scheduled_jobs.next_try_at > excluded.last_run_at
-                     AND scheduled_jobs.next_try_at < excluded.next_try_at
-                 THEN scheduled_jobs.next_try_at
-                 ELSE excluded.next_try_at
-             END",
+             next_try_at = excluded.next_try_at",
         params![
             job.name(),
             run,
