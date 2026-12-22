@@ -2810,10 +2810,10 @@ fn a_purchase_the_new_feed_corrects_under_its_old_identifier_is_counted_once_and
         setup.feed_links(),
         [
             feed_link(1, FIRST_FEED, "t-1", true),
-            feed_link(2, NEW_FEED, "t-1", false)
+            feed_link(1, NEW_FEED, "t-1", false)
         ]
     );
-    assert_eq!(transactions(path(&setup))[1].category, Some(category));
+    assert_eq!(transactions(path(&setup))[0].category, Some(category));
 }
 
 #[test]
