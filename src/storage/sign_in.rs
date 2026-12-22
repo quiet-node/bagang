@@ -2,6 +2,7 @@
 //!
 //! A session's own rows are the engine's bookkeeping and write no batch. Finishing a connect is one owner batch that cannot be undone (ADR-0013 decision 13): the new connection, journaled without its access token, and each of its accounts, created or reopened. Finishing a repair is one owner batch too: the time of the repair, journaled on the connection, whose access token is kept.
 
+use super::jobs::{self, Job};
 use super::journal::{self, Actor, Mode, NewBatch, Operation, Record};
 use super::{AccountId, ConnectionId, Database, Reader, Reply, StorageError};
 use crate::plaid::Environment;
@@ -413,7 +414,7 @@ impl super::Journal<'_> {
             return Ok(RepairEnd::ConnectionRemoved);
         }
         self.tx.execute(
-            "UPDATE provider_connections SET repaired_at = ?1, repair_needed_at = NULL, last_error = NULL WHERE id = ?2",
+            "UPDATE provider_connections SET repaired_at = ?1, repair_needed_at = NULL, last_error = NULL, last_failed_at = NULL WHERE id = ?2",
             params![self.now, connection],
         )?;
         self.record(
@@ -426,6 +427,7 @@ impl super::Journal<'_> {
             "UPDATE sign_in_sessions SET state = 'finished', ended_at = ?1 WHERE id = ?2",
             params![self.now, id.0],
         )?;
+        jobs::make_due(self.tx, Job::BankPoll)?;
         Ok(RepairEnd::Finished)
     }
 
@@ -476,6 +478,7 @@ impl super::Journal<'_> {
              WHERE id = ?3",
             params![self.now, connection.0, id.0],
         )?;
+        jobs::make_due(self.tx, Job::BankPoll)?;
         Ok(Connected {
             connection,
             accounts: made,

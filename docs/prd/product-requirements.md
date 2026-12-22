@@ -298,7 +298,7 @@ The engine reads transactions through a provider layer, so the source can be cha
 - A duplicate the engine did not match can be repaired by the owner. An owner command marks one transaction as a duplicate of another: the row is kept but no longer counted, the two are linked, and the change is journaled and can be undone by an owner command. Agents are offered no such operation, so an agent cannot remove a transaction from the record. A transaction an agent classifies as a transfer still appears in the overview's transfer line.
 - Classification must work on short or truncated descriptions.
 - The engine applies the provider's own updates: a pending transaction replaced by its posted version is linked to it through the provider's own pending identifier, in the same write transaction as the update, and its category carries over, except that a transaction already held that has a category keeps it, and rules run only for a posted transaction that still has none; corrections are applied; and a transaction the provider removes stops being counted only when no other live source still reports it.
-- Connections are polled every 4 hours while the engine runs, and a poll that fails is tried again after 15 minutes. Nothing requires a publicly reachable server.
+- Connections are polled every 4 hours while the engine runs, and a connection that fails to sync is tried again after 15 minutes, unless it waits for the owner's repair. Nothing requires a publicly reachable server.
 
 ### Secrets
 
@@ -363,7 +363,7 @@ Decided so far:
 
 - **Building blocks:** the established standard Rust packages for the runtime, the HTTP server and client, JSON, the command line, errors, logging, and dates. Money is a whole number of cents with checked arithmetic only. The server builds two routers, and the owner router is mounted on the Unix socket only. Certificates are checked by the operating system, and none is pinned. See [ADR-0014](../decisions/0014-standard-building-blocks.md).
 
-- **Packaging and running:** a plain program, not a container, installed with an install script and kept running by the system's service manager under the owner's own account. It starts at login, never keeps the machine awake, and runs a scheduled job that fell due during sleep once the machine wakes. One job runs at a time, and a failed job is tried again after 15 minutes. See [ADR-0015](../decisions/0015-packaging-and-running.md).
+- **Packaging and running:** a plain program, not a container, installed with an install script and kept running by the system's service manager under the owner's own account. It starts at login, never keeps the machine awake, and runs a scheduled job that fell due during sleep once the machine wakes. One job runs at a time, and a failed job is tried again after 15 minutes, except the bank poll, which runs again when its first connection is due. See [ADR-0015](../decisions/0015-packaging-and-running.md).
 
 - **Local address and keys in use:** the server listens on 127.0.0.1, port 12507, kept in `settings.json`, and stops with an error if the port is taken. A key reaches a client through the environment variable `BAGANG_API_KEY`, set in that agent's own settings, never through a command-line option or a shared file. A request without a key is refused. The command-line tool refuses to talk to a server of a different version. See [ADR-0016](../decisions/0016-local-address-and-finding-the-engine.md).
 
