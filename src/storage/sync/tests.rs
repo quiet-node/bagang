@@ -1266,28 +1266,83 @@ fn stored(path: &Path) -> BTreeMap<i64, (serde_json::Value, bool)> {
         .collect()
 }
 
+/// Applies `updates` in order and checks after each that replaying the journal gives what is stored.
+fn check_replay(updates: Vec<Vec<Change>>) {
+    let setup = setup();
+    for (minute, changes) in (0_i64..).zip(updates) {
+        let mut next = update(vec![], vec![], &[], &format!("c{minute}"));
+        for change in changes {
+            match change {
+                Change::Add {
+                    id,
+                    amount,
+                    day,
+                    pending,
+                } => {
+                    let mut transaction = posted(
+                        &format!("t-{id}"),
+                        amount,
+                        &format!("2026-12-0{day}"),
+                        &format!("T{id}"),
+                    );
+                    transaction.pending = pending;
+                    next.added.push(transaction);
+                }
+                Change::Modify { id, amount, day } => next.modified.push(posted(
+                    &format!("t-{id}"),
+                    amount,
+                    &format!("2026-12-0{day}"),
+                    &format!("T{id}"),
+                )),
+                Change::Remove { id } => next.removed.push(Removed {
+                    transaction_id: format!("t-{id}"),
+                }),
+            }
+        }
+        setup.apply(next, minute);
+        assert_eq!(replay(path(&setup)), stored(path(&setup)));
+    }
+}
+
+#[test]
+fn a_purchase_sent_again_under_a_new_identifier_has_its_journal_entries() {
+    check_replay(vec![
+        vec![Change::Modify {
+            id: 1,
+            amount: -204,
+            day: 2,
+        }],
+        vec![
+            Change::Remove { id: 1 },
+            Change::Modify {
+                id: 0,
+                amount: -204,
+                day: 2,
+            },
+        ],
+    ]);
+}
+
+#[test]
+fn a_purchase_sent_again_under_its_first_identifier_has_its_journal_entries() {
+    let sent = |id| Change::Modify {
+        id,
+        amount: -204,
+        day: 2,
+    };
+    check_replay(vec![
+        vec![sent(1)],
+        vec![Change::Remove { id: 1 }, sent(0)],
+        vec![Change::Remove { id: 0 }, sent(1)],
+    ]);
+}
+
 proptest! {
     #![proptest_config(crate::proptest_cases::config(48))]
 
     #[test]
     fn every_change_from_the_provider_has_its_journal_entry(updates in prop::collection::vec(prop::collection::vec(change(), 0..5), 1..5)) {
-        let setup = setup();
-        for (minute, changes) in (0_i64..).zip(updates) {
-            let mut next = update(vec![], vec![], &[], &format!("c{minute}"));
-            for change in changes {
-                match change {
-                    Change::Add { id, amount, day, pending } => {
-                        let mut transaction = posted(&format!("t-{id}"), amount, &format!("2026-12-0{day}"), &format!("T{id}"));
-                        transaction.pending = pending;
-                        next.added.push(transaction);
-                    }
-                    Change::Modify { id, amount, day } => next.modified.push(posted(&format!("t-{id}"), amount, &format!("2026-12-0{day}"), &format!("T{id}"))),
-                    Change::Remove { id } => next.removed.push(Removed { transaction_id: format!("t-{id}") }),
-                }
-            }
-            setup.apply(next, minute);
-            prop_assert_eq!(replay(path(&setup)), stored(path(&setup)));
-        }
+        check_replay(updates);
     }
 }
 
