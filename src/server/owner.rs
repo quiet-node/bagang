@@ -259,6 +259,7 @@ async fn import_ofx(State(database): State<Arc<Database>>, body: Bytes) -> Respo
     answer(result)
 }
 
+/// Starts a connect in a task of its own, so a client that leaves neither lets keys of another environment in before the sign-in is stored nor leaves it unwatched.
 async fn connect_bank(
     State(database): State<Arc<Database>>,
     Extension(facts): Extension<Arc<Facts>>,
@@ -266,15 +267,20 @@ async fn connect_bank(
 ) -> Response {
     let result = match request(&body) {
         Ok(request) => {
-            ops::connect_bank(
-                &database,
-                Caller::Owner,
-                request,
-                &facts.bank,
-                &facts.sign_ins,
-                jiff::Timestamp::now(),
-            )
-            .await
+            let connecting = tokio::spawn(async move {
+                ops::connect_bank(
+                    &database,
+                    Caller::Owner,
+                    request,
+                    &facts.bank,
+                    &facts.sign_ins,
+                    jiff::Timestamp::now(),
+                )
+                .await
+            });
+            connecting
+                .await
+                .unwrap_or_else(|error| Err(OpError::Internal(Box::new(error))))
         }
         Err(error) => Err(error),
     };

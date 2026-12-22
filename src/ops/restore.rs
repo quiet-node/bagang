@@ -70,6 +70,8 @@ pub(crate) async fn restore(
     now: jiff::Timestamp,
 ) -> Result<RestoreDone, OpError> {
     owner_only(&caller)?;
+    // Held until the restored database is in place, so no keys of another environment are stored meanwhile.
+    let _turn = database.environment_turn().await;
     let keys = stored_environment(data_dir)?;
     let restored = database
         .restore(&request.file, backups, keys, &request.lose_connections, now)

@@ -241,11 +241,10 @@ fn an_environment_is_named_as_the_key_file_and_the_database_hold_it() {
     assert_eq!(Environment::parse("development"), None);
 }
 
-#[tokio::test]
-async fn the_bank_holds_the_client_stored_last() {
+#[test]
+fn the_bank_holds_the_client_stored_last() {
     let bank = super::Bank::default();
     assert!(bank.client().is_none());
-    let _turn = bank.turn().await;
     bank.replace(
         PlaidClient::new(
             Environment::Production,

@@ -103,6 +103,7 @@ impl Database {
             writer: worker::Worker::closed("bagang-writer"),
             path: path.to_path_buf(),
             maintenance: tokio::sync::Mutex::new(()),
+            environment: tokio::sync::Mutex::new(()),
             newer: std::sync::Mutex::new(Some(newer)),
             steps,
         }

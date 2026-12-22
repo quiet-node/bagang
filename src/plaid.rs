@@ -253,8 +253,6 @@ impl PlaidClient {
 #[derive(Debug, Default)]
 pub(crate) struct Bank {
     client: std::sync::RwLock<Option<Arc<PlaidClient>>>,
-    /// Held while keys are checked and stored, and while a connect is started, so none of them interleave.
-    replacing: tokio::sync::Mutex<()>,
 }
 
 impl Bank {
@@ -262,7 +260,6 @@ impl Bank {
     pub(crate) fn new(client: Option<PlaidClient>) -> Self {
         Self {
             client: std::sync::RwLock::new(client.map(Arc::new)),
-            replacing: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -277,11 +274,6 @@ impl Bank {
     /// Holds `client` in place of the one held.
     pub(crate) fn replace(&self, client: PlaidClient) {
         *self.client.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(client));
-    }
-
-    /// Waits until no keys are being replaced and no connect is being started, and holds the turn until the guard is dropped. A connect started between the check and the storing of keys of another environment would leave the engine with keys that cannot ask about it.
-    pub(crate) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.replacing.lock().await
     }
 }
 

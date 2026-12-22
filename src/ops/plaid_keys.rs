@@ -46,8 +46,8 @@ pub(crate) async fn set_plaid_keys(
         client_id: request.client_id,
         secret: request.secret,
     };
-    // Held until the keys are stored, so no connect is started under the old keys meanwhile.
-    let _turn = bank.turn().await;
+    // Held until the keys are stored, so no connect is started under the old keys, and no restore brings in a connection of another environment, meanwhile.
+    let _turn = database.environment_turn().await;
     let held = database
         .read(move |reader| {
             let mut held = reader.connection_environments()?;

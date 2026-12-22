@@ -119,7 +119,7 @@ pub(crate) struct SignInCancelled {
     pub(crate) state: SignInState,
 }
 
-/// Starts a sign-in on Plaid's hosted page that connects a new bank, asking for 730 days of history, and has the server watch it. An open connect sign-in is returned as it is, so a command run again resumes it; an open repair is refused, and so is a waiting connect whose address expired, until the server ended it. An owner command.
+/// Starts a sign-in on Plaid's hosted page that connects a new bank, asking for 730 days of history, and has the server watch it. An open connect sign-in is returned as it is, so a command run again resumes it; an open repair is refused, and so is a waiting connect whose address expired, until the server ended it. `now` is the time of the call; a wait for keys being checked or a restore is added to it. Dropping the future lets go of the turn before a sign-in being stored is stored, so the server runs it in a task of its own. An owner command.
 pub(crate) async fn connect_bank(
     database: &Database,
     caller: Caller,
@@ -129,8 +129,11 @@ pub(crate) async fn connect_bank(
     now: Timestamp,
 ) -> Result<SignInStarted, OpError> {
     owner_only(&caller)?;
+    let asked = std::time::Instant::now();
     // Held until the sign-in is stored, so keys of another environment are not stored meanwhile.
-    let _turn = bank.turn().await;
+    let _turn = database.environment_turn().await;
+    // The turn can take as long as a check of keys at Plaid, and an address can expire meanwhile.
+    let now = now + asked.elapsed();
     let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
     let open = database
         .read(|reader| reader.open_sign_in())
