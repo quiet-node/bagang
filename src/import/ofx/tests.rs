@@ -785,6 +785,37 @@ fn an_end_tag_with_no_open_element_refuses_the_file() {
 }
 
 #[test]
+fn a_transaction_outside_the_statement_s_transaction_list_refuses_the_file() {
+    let file = sgml_file(&[transaction("1.00", "20261201", "A-1", "X")]);
+    let in_another_list = file.replace("BANKTRANLIST>", "OTHERLIST>");
+    let in_a_deeper_list = file
+        .replace("<BANKTRANLIST>", "<OTHER><BANKTRANLIST>")
+        .replace("</BANKTRANLIST>", "</BANKTRANLIST></OTHER>");
+    for misplaced in [in_another_list, in_a_deeper_list] {
+        assert_eq!(
+            parse(misplaced.as_bytes()),
+            Err(Refusal::Malformed),
+            "{misplaced}"
+        );
+    }
+}
+
+#[test]
+fn text_beside_the_transactions_or_split_by_a_comment_refuses_the_file() {
+    let beside = sgml_file(&[transaction("1.00", "20261201", "A-1", "X")])
+        .replace("</BANKTRANLIST>", "stray</BANKTRANLIST>");
+    let split = sgml_file(&[transaction(
+        "1.00",
+        "20261201",
+        "A-1",
+        "COFFEE<!-- x -->SHOP",
+    )]);
+    for file in [beside, split] {
+        assert_eq!(parse(file.as_bytes()), Err(Refusal::Malformed), "{file}");
+    }
+}
+
+#[test]
 fn deep_nesting_refuses_the_file() {
     let file = format!("<OFX>{}", "<A>".repeat(100_000));
     assert_eq!(parse(file.as_bytes()), Err(Refusal::Malformed));
@@ -797,9 +828,12 @@ fn a_cdata_section_refuses_the_file() {
 }
 
 #[test]
-fn comments_and_processing_instructions_are_ignored() {
+fn comments_processing_instructions_declarations_and_empty_elements_are_ignored() {
     let file = sgml_file(&[transaction("1.00", "20261201", "A-1", "X")]);
-    let annotated = file.replace("<STMTTRN>", "<!-- a <note> --><?pi x?><STMTTRN>");
+    let annotated = file.replace(
+        "<STMTTRN>",
+        "<!-- a <note> --><?pi x?><!NOTE x><EMPTY/><STMTTRN>",
+    );
     assert_eq!(parsed(&annotated).rows, parsed(&file).rows);
 }
 
