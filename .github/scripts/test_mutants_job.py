@@ -111,14 +111,18 @@ def mismatched_hunks(repo, diff):
     return bad
 
 
-def run_mutate_step(rc, missed, tmp, timeouts="", ran=True):
-    """Run the mutate step with a stub cargo that exits with rc, and return the step's exit code and summary."""
+def run_mutate_step(rc, missed, tmp, timeouts="", ran=True, shard="1"):
+    """Run the mutate step with a stub cargo that exits with rc, and return the step's exit code, its summary, and the commands it ran.
+
+    `ulimit` is a stub too, because macOS refuses to set the limit that Linux sets.
+    """
     work = Path(tmp) / "work"
     stubs = Path(tmp) / "stubs"
     work.mkdir()
     stubs.mkdir()
     (stubs / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
-    writes = ""
+    commands = Path(tmp) / "commands"
+    writes = f"echo \"cargo $*\" >> '{commands}'\n"
     if ran:
         writes += "mkdir -p mutants.out\necho '{}' > mutants.out/outcomes.json\n"
     if missed:
@@ -134,11 +138,11 @@ def run_mutate_step(rc, missed, tmp, timeouts="", ran=True):
     runner_temp.mkdir()
     (runner_temp / "mutants.diff").write_text("")
     result = subprocess.run(
-        ["bash", "-e", "-c", step_script(MUTATE_STEP)], cwd=work, capture_output=True, text=True,
+        ["bash", "-e", "-c", f"ulimit() {{ echo \"ulimit $*\" >> '{commands}'; }}\n{step_script(MUTATE_STEP)}"], cwd=work, capture_output=True, text=True,
         env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "RUNNER_TEMP": str(runner_temp),
-             "GITHUB_STEP_SUMMARY": str(summary)},
+             "GITHUB_STEP_SUMMARY": str(summary), "SHARD": shard},
     )
-    return result.returncode, summary.read_text()
+    return result.returncode, summary.read_text(), commands.read_text().splitlines()
 
 
 # One file and one file under the directory for every path of the diff step's pathspec.
@@ -184,7 +188,7 @@ MUTATE_CASES = [
     (2, "src/money.rs:63:9: replace Cents::is_large -> bool with true", ["exit code: 2", "src/money.rs:63:9"], ["No survivor."]),
     (3, "", ["exit code: 3", "No survivor."], ["did not finish", "No verdict"], "src/money.rs:70:5: replace Cents::negate -> Cents with Default::default()"),
     (3, "", ["Timeouts:", "src/money.rs:70:5"], [], "src/money.rs:70:5: replace Cents::negate -> Cents with Default::default()"),
-    (0, "", ["exit code: 0", "No mutant was generated for the changed lines."], ["No survivor."], "", False),
+    (0, "", ["exit code: 0", "No mutant was generated for this part of the changed lines."], ["No survivor."], "", False),
     (1, "", ["exit code: 1"], ["No survivor."]),
     (4, "", ["exit code: 4"], ["No survivor."]),
     (5, "", ["exit code: 5", "does not match the source"], ["No survivor."]),
@@ -198,9 +202,18 @@ def mutate_cases():
     """Yield (name, passed, detail) for the mutate step."""
     for rc, missed, holds, lacks, *timeouts in MUTATE_CASES:
         with tempfile.TemporaryDirectory() as tmp:
-            code, summary = run_mutate_step(rc, missed, tmp, *timeouts)
+            code, summary, _ = run_mutate_step(rc, missed, tmp, *timeouts)
         ok = code == 0 and all(t in summary for t in holds) and not any(t in summary for t in lacks)
         yield (f"cargo-mutants exit code {rc}: the step ends 0 and the summary says what happened", ok, f"exit {code}\n{summary}")
+    for shard in ("1", "2", "3"):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, summary, commands = run_mutate_step(0, "", tmp, shard=shard)
+        ok = (
+            len(commands) == 2 and commands[0].startswith("ulimit -v ")
+            and f"--shard {int(shard) - 1}/3 " in commands[1] and "--timeout-multiplier 2" in commands[1]
+            and f"{shard} of 3" in summary
+        )
+        yield (f"runner {shard} of 3 caps the memory first, then tests its own share of the planted bugs", ok, f"{commands}\n{summary}")
 
 
 def main():
