@@ -6454,6 +6454,29 @@ fn excluding_a_file_whose_marked_row_was_reported_again_stays_refused_and_change
     assert_eq!(setup.counted(), (2, 850));
 }
 
+/// The property test lets a file stay live only while its exclusion would leave the transaction named counted nowhere: with the mark in place that is so, and once the kept transaction is not counted, or the mark is undone, it is not (ADR-0006 decision 15, issue #316).
+#[test]
+fn a_refused_exclusion_stands_only_while_it_would_leave_the_transaction_named_counted_nowhere() {
+    let setup = setup();
+    let import = |amount: i64| {
+        setup
+            .import(
+                setup.account,
+                Format::Csv,
+                vec![row(None, amount, "2026-12-01", "COFFEE")],
+            )
+            .unwrap()
+            .import
+    };
+    let first = import(400);
+    let second = import(450);
+    let marked = setup.mark(TransactionId(2), TransactionId(1));
+    refusal_is_due(path(&setup), first, TransactionId(2)).unwrap();
+    assert!(refusal_is_due(path(&setup), second, TransactionId(2)).is_err());
+    setup.undo_mark(marked).unwrap();
+    assert!(refusal_is_due(path(&setup), first, TransactionId(2)).is_err());
+}
+
 #[test]
 fn excluding_a_file_that_holds_both_a_marked_row_and_the_row_it_keeps_is_accepted_and_its_undo_counts_the_purchase_once()
  {
@@ -7601,6 +7624,15 @@ fn apply_hinted(
     }
 }
 
+/// Checks that the refusal of the exclusion of `import`, which names `transaction`, is due in the state at `path`.
+fn refusal_is_due(
+    _path: &Path,
+    _import: ImportId,
+    _transaction: TransactionId,
+) -> Result<(), TestCaseError> {
+    Ok(())
+}
+
 /// Follows the hint of `error`, the refusal of `refused`, as [`hinted`] reads it at `copy`: each step it names, each of their refusals followed in turn, then the refused step again when the hint says so. An exclusion refused with `ExclusionLeavesUncounted` again once those steps changed no mark and no exclusion stands, as its hint says: the import stays live (ADR-0006 decision 15). Fails past 8 steps deep, a hint that never ends.
 fn follow(
     database: &Database,
@@ -7628,10 +7660,12 @@ fn follow(
     }
     match apply(database, model, refused) {
         Ok(()) => Ok(()),
-        Err(StorageError::ExclusionLeavesUncounted { .. })
-            if (&model.marks, &model.exclusions) == (&before.0, &before.1) =>
-        {
-            Ok(())
+        Err(StorageError::ExclusionLeavesUncounted {
+            import,
+            transaction,
+            ..
+        }) if (&model.marks, &model.exclusions) == (&before.0, &before.1) => {
+            refusal_is_due(copy, import, transaction)
         }
         Err(error) => follow(database, copy, model, refused, &error, depth + 1),
     }
