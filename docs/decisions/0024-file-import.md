@@ -1,6 +1,6 @@
 # ADR-0024: File import
 
-- **Status:** Accepted
+- **Status:** Accepted; switched off in version one since 2026-12-22, except listing and closing accounts, and excluding an earlier import and undoing that
 - **Date:** 2026-12-06
 - **Amended:** 2026-12-08, the CSV command states the currency, which must be US dollars, and a negative number in a debit or credit column makes its row unreadable; both open items closed (readiness audit, finding DEP-01)
 - **Amended:** 2026-12-09, the OFX and QFX parser is a small reader written in the project (decision 17); its open item closed (#37)
@@ -9,10 +9,19 @@
 - **Amended:** 2026-12-11, the owner's undo of an exclusion is refused when it would count a purchase twice (decision 14, [ADR-0006](0006-duplicate-removal.md) decision 13, [#156](https://github.com/quiet-node/bagang/pull/156))
 - **Amended:** 2026-12-11, a removed connection's links to posted transactions stay live, and its links to pending transactions end ([#155](https://github.com/quiet-node/bagang/issues/155))
 - **Amended:** 2026-12-21, the owner's exclusion of an import is refused when it would leave a purchase a live source reports counted nowhere through a duplicate mark (decision 14, [ADR-0006](0006-duplicate-removal.md) decision 15, [#250](https://github.com/quiet-node/bagang/issues/250))
+- **Amended:** 2026-12-22, by the owner's decision in chat on 2026-12-22 version one takes accounts and transactions only from Plaid: importing a file and creating an account by hand are switched off, and their code is kept ("Version one" below; decisions 13 and 16) ([#323](https://github.com/quiet-node/bagang/issues/323))
+
+## Version one
+
+Version one takes accounts and transactions only from Plaid, by the owner's decision in chat on 2026-12-22 ([#323](https://github.com/quiet-node/bagang/issues/323)).
+
+- **Switched off.** Importing a file and creating an account by hand (decisions 1 to 12, 17 and 18). The code is kept, and those decisions describe it for when it is switched on again. Each of these commands is refused with the code `plaid_only`, and nothing is stored ([#324](https://github.com/quiet-node/bagang/issues/324)).
+- **Still in force.** Listing and closing accounts (decision 13), and excluding an earlier import and undoing that (decisions 14 to 16). An import made earlier stays counted until the owner excludes it.
+- **Which account a purchase belongs to** is settled by [ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5 and [ADR-0023](0023-data-model-and-money-rules.md) decision 1.
 
 ## Context
 
-Version 1 imports bank files as well as reading from Plaid ([PRD](../prd/product-requirements.md) section 6). A file downloaded from a bank is free, available at every bank, and the fallback if an aggregator becomes unavailable. The engine asks Plaid for 730 days of history, and some banks return less, so history older than that comes from files. The engine reads OFX and QFX files and CSV files.
+When this record was written, version 1 was to import bank files as well as read from Plaid ([PRD](../prd/product-requirements.md) section 6). A file downloaded from a bank is free, available at every bank, and the fallback if an aggregator becomes unavailable. The engine asks Plaid for 730 days of history, and some banks return less, so history older than that comes from files. The engine reads OFX and QFX files and CSV files.
 
 The formats differ in what they carry. An OFX file carries the bank's identifier for each transaction and a defined sign ([ADR-0006](0006-duplicate-removal.md), [ADR-0023](0023-data-model-and-money-rules.md)). A CSV file carries no identifier and no account, and each bank lays out its columns, dates, and signs its own way.
 
@@ -35,13 +44,13 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 ### Accounts for file import
 
 12. **The owner can create an account with no provider.** The command names the account. Such an account receives transactions only from file import.
-13. **The owner can list accounts and close an account.** An account that belongs to a provider connection cannot be closed while the connection exists. Removing the connection closes its accounts. The removed connection is kept, and its links to posted transactions stay live until a live provider connection removes or corrects the transaction a link joins ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 13). A closed account keeps its history, and its transactions stay counted. It accepts no import. A closed account is also reopened when the owner confirms, while connecting a bank, that an account the new connection supplies is the same account; it then belongs to the new connection ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5). Closing an account is journaled, and the owner can undo it. Creating an account is journaled and is not undone; an account created by mistake is closed.
+13. **The owner can list accounts and close an account.** An account that belongs to a provider connection cannot be closed while the connection exists. Removing the connection closes its accounts. The removed connection is kept, and its links to posted transactions stay live until a live provider connection removes or corrects the transaction a link joins ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 13). A closed account keeps its history, and its transactions stay counted. It accepts no import. A closed account is also reopened when the owner answers that a held account is the same as it; the row then takes its purchases from the new connection ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5). Closing an account is journaled, and the owner can undo it. Creating an account is journaled and is not undone; an account created by mistake is closed.
 
 ### Excluding an import
 
 14. **The owner can exclude one import.** The command names the import, and the import is marked excluded. Its links are kept and are no longer live. A transaction is counted only while it has at least one live link to a source ([ADR-0023](0023-data-model-and-money-rules.md) decisions 5 and 29). A transaction that no other live source supplies is kept and stops being counted. A transaction that another live source also supplies, before or after the import, stays counted. The exclusion is one journaled batch, and the owner can undo it, unless including the import again would count a purchase twice that no link move counts once; that undo is refused with `undo_would_count_twice` and changes nothing ([ADR-0006](0006-duplicate-removal.md) decision 13). The exclusion itself is refused with `exclusion_leaves_uncounted`, and changes nothing, when it would leave a purchase a live source reports counted nowhere through a duplicate mark ([ADR-0006](0006-duplicate-removal.md) decision 15), and with `exclusion_would_count_twice` when it would leave a purchase counted more often than a live source reports it ([ADR-0006](0006-duplicate-removal.md) decision 17).
 15. **Withdrawn.** It said that a later source is never linked to an excluded transaction. A later source now links to a transaction that has no live link, as [ADR-0006](0006-duplicate-removal.md) matches it, and the transaction is counted again. Undoing an exclusion therefore never creates a duplicate. The number stays so that other records can still cite it.
-16. **An import is not undone; it is excluded.** Undo restores old values, and an import has none to restore, because nothing is erased. An excluded import can be imported again into the right account as a new source.
+16. **An import is not undone; it is excluded.** Undo restores old values, and an import has none to restore, because nothing is erased. An excluded import can be imported again into the right account as a new source, once importing is switched on again.
 
 ### The OFX and QFX parser
 
@@ -91,7 +100,7 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 - A bank file whose debit or credit column holds negative numbers is refused, and the owner edits it before importing it.
 - Two files that overlap, or a file and a provider sync, are matched by amount and date. When they report different dates, a visible duplicate results and the owner marks it ([ADR-0006](0006-duplicate-removal.md) decision 9).
 - An excluded import stays in the database. Its size is small next to the transactions.
-- File import is the only reason version 1 matches duplicates across sources.
+- Matching across sources joins an earlier file import with a bank connection, and the old and the new feed of one account row ([ADR-0023](0023-data-model-and-money-rules.md) decision 1).
 
 ## Open items
 
