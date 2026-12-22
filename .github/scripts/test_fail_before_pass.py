@@ -33,6 +33,26 @@ def result(passed=0, failed=0, ignored=0):
     return f"test result: ok. {passed} passed; {failed} failed; {ignored} ignored; 0 measured; 0 filtered out"
 
 
+def fields_of_a_tree(name):
+    """Return the file names that git_fields reads from a git tree that holds one file with this name, given as bytes."""
+    with tempfile.TemporaryDirectory() as repo:
+        def git(*args, data=b""):
+            return subprocess.run(["git", *args], cwd=repo, input=data, capture_output=True, check=True).stdout.strip()
+        git("init", "-q")
+        blob = git("hash-object", "-w", "--stdin")
+        tree = git("mktree", "-z", data=b"100644 blob " + blob + b"\t" + name + b"\0")
+        return fbp.git_fields(repo, "ls-tree", "-z", "--name-only", tree.decode())
+
+
+def error_of(call, *args):
+    """Return the text of the error that call raises, or the empty string when it raises none."""
+    try:
+        call(*args)
+    except (fbp.CheckError, subprocess.CalledProcessError) as error:
+        return str(error)
+    return ""
+
+
 PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
 
 # Each case: name, actual, expected.
@@ -50,6 +70,9 @@ UNIT_CASES = [
     ("bash reads a quoted file name back as it was",
      subprocess.run(["bash", "-c", "printf %s " + fbp.quoted("##[error]'\\\r\n\udce9.md")], capture_output=True).stdout, b"##[error]'\\\r\n\xe9.md"),
     ("a tool's output starts no command of its own", fbp.inert("error: a\r::error::b\n##[error]c"), "error: a\n| ::error::b\n| #\\#[error]c"),
+    ("a file name that git lists is read exactly", fields_of_a_tree(b"a\xe9\r\n.md"), ["a\udce9\r\n.md"]),
+    ("a git command that fails while it lists file names says why",
+     "not-a-commit" in error_of(fbp.git_fields, CHECK.parent, "ls-tree", "-z", "not-a-commit").partition("failed: ")[2], True),
     ("a ticket from Closes", fbp.ticket_numbers("Closes #12.\n"), [12]),
     ("a ticket from Part of", fbp.ticket_numbers("Part of #7"), [7]),
     ("a ticket named in a link is not a ticket", fbp.ticket_numbers("See #5 and issue 6"), []),
@@ -303,6 +326,18 @@ MERGE_CASES = [
        "GUIDE.md": None, "MANUAL.md": GUIDE + "sub subtracts\n"}, {"MANUAL.md": None, "GUIDE.md": GUIDE}],
      [{**MAIN_MUL, "GUIDE.md": GUIDE + "mul multiplies\n", "MANUAL.md": "main manual\n"}], [SUB_FIX], {"PR_BRANCH": "fix/1-sub"}, 1,
      r"both versions: MANUAL\.md\n[\s\S]*the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
+    ("a new test that passes with main's own document is refused, also when that document's name holds line breaks",
+     [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE.replace("README.md", FORGING_NAME.replace("\r", "\\r").replace("\n", "\\n")) % ("last()", "main manual"),
+       "GUIDE.md": None, FORGING_NAME: GUIDE + "sub subtracts\n"}, {FORGING_NAME: None, "GUIDE.md": GUIDE}],
+     [{**MAIN_MUL, "GUIDE.md": GUIDE + "mul multiplies\n", FORGING_NAME: "main manual\n"}], [SUB_FIX], {"PR_BRANCH": "fix/1-sub"}, 1,
+     r"the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
+    ("a conflicting document that the first commit moved into a folder with the document's old name",
+     [{**SUB_STUB, "GUIDE.md": None, "GUIDE.md/a.md": GUIDE + "sub subtracts\n"}, {"GUIDE.md/a.md": None}, {"GUIDE.md": GUIDE}],
+     [{**MAIN_MUL, "GUIDE.md": GUIDE + "mul multiplies\n"}], [SUB_FIX], {"PR_BRANCH": "fix/1-sub"}, 0,
+     r"both versions: GUIDE\.md/a\.md\n[\s\S]*\| fail/fail \| pass/pass \|"),
+    ("a head whose build script fails starts no command for GitHub with the script's output",
+     [SUB_STUB], [MAIN_MUL], [{"build.rs": 'fn main() {\n    panic!("a\\n::error::forged ##[error]b");\n}\n'}], {"PR_BRANCH": "fix/1-sub"}, 2,
+     r"\A(?![\s\S]*(?:\n\s*::error::forged|##\[))[\s\S]*could not run: [\s\S]*::error::forged"),
     ("a conflicting document that the first commit renamed only in letter case",
      [{**SUB_STUB, "GUIDE.md": None, "guide.md": GUIDE + "sub subtracts\n"}, {"guide.md": None, "GUIDE.md": GUIDE}],
      [{**MAIN_MUL, "GUIDE.md": GUIDE + "mul multiplies\n"}], [SUB_FIX], {"PR_BRANCH": "fix/1-sub"}, 0,
