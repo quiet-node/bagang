@@ -10,6 +10,7 @@ mod mcp;
 mod operations;
 mod plaid_only;
 mod restore;
+mod seed;
 mod server;
 mod skill;
 mod startup;

@@ -1,6 +1,7 @@
 //! Runs the first agent operations against `bagang serve`: `bagang category create` and `bagang history` with the key from `BAGANG_API_KEY`, and `POST /op/<operation>` with its version check, size limit, and refusal log (ADR-0025, ADR-0016 decisions 7 to 13).
 
 use crate::common::{Folders, Response, Server, VERSION, create_key, http, logs, point_at, stdout};
+use crate::seed;
 use serde_json::Value;
 use std::process::Output;
 
@@ -574,25 +575,14 @@ fn the_queue_classify_and_explain_commands_run_by_key_kind_and_log_no_bank_text(
     assert!(!log.contains("SENTINEL"), "the log holds bank text: {log}");
 }
 
-/// An OFX file with one purchase in US dollars.
-const ONE_PURCHASE: &str = "OFXHEADER:100\nDATA:OFXSGML\nVERSION:102\n\n<OFX>\n<BANKMSGSRSV1>\n<STMTTRNRS>\n<STMTRS>\n<CURDEF>USD\n<BANKTRANLIST>\n<STMTTRN>\n<TRNTYPE>DEBIT\n<DTPOSTED>20261201\n<TRNAMT>-12.34\n<FITID>F-1\n<NAME>SENTINEL COFFEE\n</STMTTRN>\n</BANKTRANLIST>\n</STMTRS>\n</STMTTRNRS>\n</BANKMSGSRSV1>\n</OFX>\n";
+/// A purchase whose description the log must never hold.
+const ONE_PURCHASE: seed::Row = ("2026-12-01", 1234, "SENTINEL COFFEE");
 
 #[test]
 fn a_full_key_undoes_a_classify_batch_once_and_other_batches_and_keys_are_refused() {
     let e = engine();
-    let account = printed(&e.folders.run(&["account", "create", "Checking"]));
-    let account = account["data"]["id"].to_string();
-    let work = tempfile::tempdir().unwrap();
-    let file = work.path().join("december.ofx");
-    std::fs::write(&file, ONE_PURCHASE).unwrap();
-    let imported = e.folders.run(&[
-        "import",
-        "ofx",
-        file.to_str().unwrap(),
-        "--account",
-        &account,
-    ]);
-    assert!(imported.status.success(), "{imported:?}");
+    let account = seed::account(&e.folders, "Checking");
+    seed::import(&e.folders, &account, &[ONE_PURCHASE], &[]);
     let classified = agent(
         &e.folders,
         &e.full,
@@ -665,19 +655,8 @@ fn a_full_key_undoes_a_classify_batch_once_and_other_batches_and_keys_are_refuse
 #[test]
 fn a_full_key_corrects_a_category_it_expects_once_and_other_keys_are_refused() {
     let e = engine();
-    let account = printed(&e.folders.run(&["account", "create", "Checking"]));
-    let account = account["data"]["id"].to_string();
-    let work = tempfile::tempdir().unwrap();
-    let file = work.path().join("december.ofx");
-    std::fs::write(&file, ONE_PURCHASE).unwrap();
-    let imported = e.folders.run(&[
-        "import",
-        "ofx",
-        file.to_str().unwrap(),
-        "--account",
-        &account,
-    ]);
-    assert!(imported.status.success(), "{imported:?}");
+    let account = seed::account(&e.folders, "Checking");
+    seed::import(&e.folders, &account, &[ONE_PURCHASE], &[]);
     let classified = agent(
         &e.folders,
         &e.full,
@@ -801,10 +780,7 @@ fn classify_states_its_scope_on_the_command_line() {
 #[test]
 fn a_read_only_or_full_key_finds_transactions_and_reads_accounts_and_sync_status() {
     let e = engine();
-    let created = e
-        .folders
-        .run(&["account", "create", "Credit union checking"]);
-    assert!(created.status.success(), "{created:?}");
+    seed::account(&e.folders, "Credit union checking");
     for key in [&e.read_only, &e.full] {
         let found = agent(
             &e.folders,
@@ -849,10 +825,7 @@ fn a_read_only_or_full_key_finds_transactions_and_reads_accounts_and_sync_status
 #[test]
 fn the_owner_reads_accounts_and_sync_status_with_no_key_and_without_owner_a_key_is_needed() {
     let e = engine();
-    let created = e
-        .folders
-        .run(&["account", "create", "Credit union checking"]);
-    assert!(created.status.success(), "{created:?}");
+    seed::account(&e.folders, "Credit union checking");
     refused(&e.folders.run(&["sync-status"]), "key_missing");
     let owner = e.folders.run(&["sync-status", "--owner"]);
     assert!(owner.status.success(), "{owner:?}");
@@ -1053,20 +1026,8 @@ fn the_overview_answers_a_read_only_or_full_key_and_a_sorter_s_refusal_is_logged
 #[test]
 fn a_sorter_s_overview_refusal_is_logged_with_no_key_and_no_bank_text_while_bank_text_is_stored() {
     let e = engine();
-    let account = printed(&e.folders.run(&["account", "create", "Checking"]));
-    let account = account["data"]["id"].to_string();
-    let work = tempfile::tempdir().unwrap();
-    let file = work.path().join("december.ofx");
-    std::fs::write(&file, ONE_PURCHASE).unwrap();
-    let imported = e.folders.run(&[
-        "import",
-        "ofx",
-        file.to_str().unwrap(),
-        "--account",
-        &account,
-    ]);
-    assert!(imported.status.success(), "{imported:?}");
-    assert_eq!(printed(&imported)["data"]["added"], 1);
+    let account = seed::account(&e.folders, "Checking");
+    seed::import(&e.folders, &account, &[ONE_PURCHASE], &[]);
     let queue = agent(&e.folders, &e.full, &["queue"]);
     assert!(stdout(&queue).contains("SENTINEL COFFEE"), "{queue:?}");
 

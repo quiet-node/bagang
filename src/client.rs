@@ -591,7 +591,7 @@ pub(crate) async fn import(
         ImportCommand::Ofx { file, account } => {
             let request = ImportOfxRequest {
                 file: std::path::absolute(file)?,
-                account: AccountId(account),
+                account: account.map(AccountId),
             };
             owner_command(settings, "import_ofx", &request).await
         }

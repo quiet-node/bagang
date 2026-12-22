@@ -114,6 +114,17 @@ fn owner_only(caller: &Caller) -> Result<(), OpError> {
     }
 }
 
+/// Whether accounts and transactions come only from Plaid. This one constant refuses `import_ofx`, `import_csv`, and `create_account`; nothing outside the source changes it. It is off in the unit tests, which keep running the code behind it.
+const PLAID_ONLY: bool = !cfg!(test);
+
+/// Refuses an operation that brings in an account or a transaction from anywhere but Plaid, while [`PLAID_ONLY`] is set.
+fn not_plaid_only() -> Result<(), OpError> {
+    if PLAID_ONLY {
+        return Err(OpError::PlaidOnly);
+    }
+    Ok(())
+}
+
 /// The request of `status`. It takes no fields; an unknown field is refused.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -334,6 +345,9 @@ pub(crate) enum OpError {
     /// The account is closed, so it accepts no import (ADR-0024 decision 13).
     #[error("the account is closed, and a closed account accepts no import")]
     AccountClosed,
+    /// The operation takes data from somewhere other than Plaid, which this version does not.
+    #[error("this version takes accounts and transactions only from Plaid; nothing was stored")]
+    PlaidOnly,
     /// No file import has this identifier.
     #[error("no file import has this identifier")]
     ImportNotFound,
@@ -585,6 +599,7 @@ impl OpError {
             Self::AccountNameInvalid => "account_name_invalid",
             Self::AccountNotFound => "account_not_found",
             Self::AccountClosed => "account_closed",
+            Self::PlaidOnly => "plaid_only",
             Self::FileUnreadable { .. } => "file_unreadable",
             Self::ImportNotFound => "import_not_found",
             Self::FileRefused { .. } => "file_refused",
@@ -703,6 +718,7 @@ impl OpError {
             Self::AccountClosed => {
                 "import the file into an open account; list the accounts to find one"
             }
+            Self::PlaidOnly => "connect the bank through Plaid: bagang bank connect",
             Self::ImportNotFound => "use the import identifier that the import's answer gave",
             Self::FileUnreadable { .. } => {
                 "name a file the engine can read, by its path; the engine runs as your user"

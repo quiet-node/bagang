@@ -40,13 +40,13 @@ pub enum Command {
     /// Create, list, and remove agent keys. Owner commands: they need no key and run over the owner socket.
     #[command(subcommand)]
     Key(KeyCommand),
-    /// List, create, and close accounts. Owner commands: they need no key and run over the owner socket.
+    /// List and close accounts. Owner commands: they need no key and run over the owner socket.
     #[command(subcommand)]
     Account(AccountCommand),
     /// Bank connections through Plaid. Owner commands: they need no key and run over the owner socket.
     #[command(subcommand)]
     Bank(BankCommand),
-    /// Import a bank file into an account. Owner commands: they need no key and run over the owner socket. An import is not undone; it is excluded.
+    /// Exclude a file import that the data folder already holds. An owner command: it needs no key and runs over the owner socket.
     #[command(subcommand)]
     Import(ImportCommand),
     /// Mark a transaction as a duplicate of another that the engine did not match, such as one purchase that two sources report on different dates. The duplicate must be posted, and may be in another account or of another amount; it is kept and is no longer counted. The transaction kept must be counted. An owner command: it needs no key and runs over the owner socket. Undo it with bagang undo <batch> --owner.
@@ -357,11 +357,12 @@ pub enum AccountCommand {
         cursor: Option<i64>,
     },
     /// Create an account with no bank connection, fed by bank file import. It cannot be undone; close an account created by mistake.
+    #[command(hide = true)]
     Create {
         /// The account's name: 1 to 40 characters on one line.
         name: String,
     },
-    /// Close an account, by the identifier the list shows. It keeps its history, its transactions stay counted, and it accepts no import. An account of a bank connection closes when the connection is removed.
+    /// Close an account, by the identifier the list shows. It keeps its history, and its transactions stay counted. An account of a bank connection closes when the connection is removed.
     Close {
         /// The account's identifier.
         id: i64,
@@ -372,14 +373,16 @@ pub enum AccountCommand {
 #[derive(Debug, clap::Subcommand)]
 pub enum ImportCommand {
     /// Import an OFX or QFX file downloaded from the bank. Either every transaction in US dollars is stored, or nothing is and the answer names the rows that cannot be read.
+    #[command(hide = true)]
     Ofx {
         /// The file.
         file: PathBuf,
         /// The identifier of the account the file belongs to, as bagang account list shows it. It must be open.
         #[arg(long)]
-        account: i64,
+        account: Option<i64>,
     },
     /// Import a CSV file downloaded from the bank. The command states the file's whole layout, and the engine never guesses it: the currency, the date column and its format, the description column, and the amount, either one column with its sign or a debit column and a credit column. Either every row is stored, or nothing is and the answer names the rows that cannot be read.
+    #[command(hide = true)]
     #[command(group(clap::ArgGroup::new("amount").required(true).args(["amount_column", "debit_column"])))]
     Csv {
         /// The file.
@@ -412,7 +415,7 @@ pub enum ImportCommand {
         #[arg(long, requires = "debit_column", conflicts_with_all = ["amount_column", "sign"])]
         credit_column: Option<String>,
     },
-    /// Exclude an import, by the identifier its answer gave, such as one imported into the wrong account. Its transactions are kept and stop being counted unless another source supplies them. The file can then be imported again into the right account.
+    /// Exclude an import, by the identifier its answer gave, such as one imported into the wrong account. Its transactions are kept and stop being counted unless another source supplies them.
     Exclude {
         /// The import's identifier.
         id: i64,

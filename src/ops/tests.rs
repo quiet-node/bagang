@@ -85,6 +85,7 @@ fn every_error() -> Vec<OpError> {
         OpError::AccountNotFound,
         OpError::AccountClosed,
         OpError::ImportNotFound,
+        OpError::PlaidOnly,
         OpError::FileUnreadable {
             file: PathBuf::from("/tmp/march.ofx"),
         },
@@ -289,7 +290,8 @@ fn every_error() -> Vec<OpError> {
             | OpError::AccountNotFound
             | OpError::AccountClosed
             | OpError::AccountConnected
-            | OpError::ImportNotFound => {}
+            | OpError::ImportNotFound
+            | OpError::PlaidOnly => {}
             OpError::PlaidKeysRefused { .. }
             | OpError::PlaidUnreachable
             | OpError::PlaidEnvironmentMismatch { .. } => {}
@@ -402,6 +404,7 @@ fn codes_are_stable() {
             "plaid_environment_mismatch",
             "plaid_keys_missing",
             "plaid_keys_refused",
+            "plaid_only",
             "plaid_unreachable",
             "request_too_large",
             "restore_loses_connections",
@@ -1288,7 +1291,7 @@ async fn run(
             std::fs::write(&file, "<OFX><STMTRS><CURDEF>USD</CURDEF></STMTRS></OFX>").unwrap();
             let request = ImportOfxRequest {
                 file,
-                account: account.id,
+                account: Some(account.id),
             };
             import_ofx(database, caller, request, now).await.map(drop)
         }
