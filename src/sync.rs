@@ -74,7 +74,7 @@ impl Report {
     }
 }
 
-/// Syncs `connection` at `now`: fetches every page after its stored bookmark and applies them together. A failure partway drops the pages fetched, records the error on the connection, and the next poll starts again from the stored bookmark. A fetch that Plaid refuses because the owner must sign in again also records that the connection needs repair (ADR-0013 decision 6).
+/// Syncs `connection` at `now`: fetches every page after its stored bookmark and applies them together. A failure partway drops the pages fetched, records the error on the connection, and the connection's next sync starts again from the stored bookmark. A fetch that Plaid refuses because the owner must sign in again also records that the connection needs repair (ADR-0013 decision 6).
 pub(crate) async fn sync(
     database: &Database,
     client: &PlaidClient,

@@ -33,7 +33,7 @@ impl Job {
         }
     }
 
-    /// How long after a run that succeeded the job is due again.
+    /// How long after a run that succeeded the job is due again. For the bank poll this is the longest wait: it runs again when its first connection is due.
     pub(crate) fn every(self) -> SignedDuration {
         match self {
             Self::Backup | Self::Optimize => SignedDuration::from_hours(24),
