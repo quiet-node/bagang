@@ -9071,7 +9071,7 @@ fn every_order_leaves_a_file_live_while_its_marked_row_was_reported_again_by_ano
     .unwrap();
 }
 
-/// #316, ADR-0006 decision 15: a third file reports both the kept row and the marked row again and is then the only live source of the kept one. Excluding it stays refused.
+/// #316, ADR-0006 decision 15: file B's row is marked, reported again while the mark stands, and the copy that adds is marked too. Excluding A stays refused.
 #[test]
 fn every_order_leaves_a_file_live_while_both_reports_of_a_row_are_marked_onto_its_row() {
     every_order(vec![
@@ -9085,6 +9085,7 @@ fn every_order_leaves_a_file_live_while_both_reports_of_a_row_are_marked_onto_it
     .unwrap();
 }
 
+/// #316, ADR-0006 decision 15: a third file reports both the kept row and the marked row again and is then the only live source of the kept one. Excluding it stays refused.
 #[test]
 fn every_order_leaves_the_file_live_that_alone_reported_a_marked_row_and_its_kept_row_again() {
     every_order(vec![
@@ -9096,6 +9097,69 @@ fn every_order_leaves_the_file_live_that_alone_reported_a_marked_row_and_its_kep
         Step::Exclude(2),
     ])
     .unwrap();
+}
+
+/// #316, ADR-0006 decision 15: marks undone by following the hint of a refused exclusion. A mark whose kept transaction is not counted any more is refused when made again, and a mark onto the counted copy of the purchase brings the count back.
+#[test]
+fn a_mark_undone_for_a_refused_exclusion_is_made_again_only_onto_a_counted_transaction() {
+    let setup = setup();
+    let bank = setup.bank();
+    let file = |amounts: &[i64]| {
+        let rows = amounts
+            .iter()
+            .map(|amount| row(None, *amount, "2026-12-01", "COFFEE"))
+            .collect();
+        setup
+            .import(setup.account, Format::Csv, rows)
+            .unwrap()
+            .import
+    };
+    let [t1, t2, t3, t4] = [1, 2, 3, 4].map(TransactionId);
+    let first = file(&[400, 500]);
+    file(&[450]);
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 600, "2026-12-01", "SHOP", false)],
+    );
+    let third_mark = setup.mark(t3, t1);
+    let first_mark = setup.mark(t1, t4);
+    let fourth_mark = setup.mark(t4, t2);
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    file(&[450]);
+    assert_eq!(setup.counted(), (2, 950));
+
+    let refused = |outcome| {
+        assert!(
+            matches!(
+                outcome,
+                Err(StorageError::ExclusionLeavesUncounted { transaction, .. }) if transaction == t3
+            ),
+            "{outcome:?}"
+        );
+    };
+    refused(setup.exclude(first));
+    assert!(setup.undo_mark(third_mark).is_err());
+    setup.undo_mark(fourth_mark).unwrap();
+    setup.undo_mark(first_mark).unwrap();
+    assert!(setup.undo_mark(third_mark).is_err());
+    refused(setup.exclude(first));
+
+    setup.mark(t4, t2);
+    let again = setup
+        .database
+        .write(
+            owner(Operation::MarkDuplicate),
+            Mode::Save,
+            move |journal| journal.mark_duplicate(t1, t4),
+        )
+        .blocking_recv()
+        .unwrap();
+    assert!(
+        matches!(again, Err(StorageError::KeptNotCounted(kept)) if kept == t4),
+        "no live source reports T4, so nothing is marked onto it: {again:?}"
+    );
+    setup.mark(t1, t2);
+    assert_eq!(setup.counted(), (2, 950));
 }
 
 /// #316, ADR-0006 decision 15: the provider removed the kept transaction after the marked row was reported again. The undo of the mark stays refused once the later mark is undone, and excluding the import again is then accepted, as the hint says.

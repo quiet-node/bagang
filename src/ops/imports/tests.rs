@@ -777,7 +777,7 @@ async fn excluding_the_only_source_of_the_transaction_a_live_row_is_marked_onto_
     assert!(refused.hint().contains("bagang undo <batch> --owner"));
     assert!(
         refused.hint().contains(
-            "then exclude the import again. When that undo is refused, follow its hint, but mark nothing more when it says that the transactions named already count the marked transaction's row. When the mark stays and the exclusion is refused again for the same transaction, stop: these steps do not exclude the import, it stays live, nothing is lost, and a mark undone on the way can be made again"
+            "then exclude the import again. When that undo is refused, follow its hint, but mark nothing more when it says that the transactions named already count the marked transaction's row. When the mark stays and the exclusion is refused again for the same transaction, stop: these steps do not exclude the import, it stays live, and no purchase is lost. A mark undone on the way can be made again only while the transaction it was a duplicate of is counted; when it is not, mark the transaction as a duplicate of the counted copy of its purchase instead"
         ),
         "the hint ends where the mark has to stay"
     );
