@@ -245,7 +245,9 @@ def git(cwd, *args):
 
 def git_fields(cwd, *args):
     """Run git in cwd with its -z option among args and return the fields it prints, each file name exact."""
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=True)
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    if result.returncode != 0:
+        raise CheckError(f"`{' '.join(['git', *args])}` failed: {result.stderr.decode('utf-8', 'replace')}")
     return os.fsdecode(result.stdout).split("\0")[:-1]
 
 
@@ -475,13 +477,15 @@ def main():
                 commands.append(f"old run: {shown(old_dir, test_command(old_binaries[label], name))}")
         # A failure on merged documents can come from their text alone, which no commit holds. When
         # the merge base has no file at a renamed document's new name, its text goes there too, so
-        # that what embeds the document builds.
+        # that what embeds the document builds. It cannot go there when a document of the merge
+        # base has the name of a folder on that path.
         take = ["git", "--literal-pathspecs", "checkout", "-q"]
         base_files = set(git_fields(repo, "ls-tree", "-r", "-z", "--name-only", merge_base))
         base_documents = sorted({*documents, *documents.values()} & base_files)
         copies = [
             ["sh", "-c", f"{shlex.join(['git', 'show', f'{merge_base}:{old_path}'])} > {shlex.quote(path)}"]
-            for path, old_path in documents.items() if path not in base_files
+            for path, old_path in documents.items()
+            if path not in base_files and not any(str(folder) in base_documents for folder in Path(path).parents)
         ]
         restores = [
             (first, [[*take, first, "--", *documents]]),
@@ -511,7 +515,7 @@ def main():
             failed = failed or bool(problem)
             rows.append((f"{label} {name}", [v for v, _ in old], [v for v, _ in new], old[0][1], problem))
     except (CheckError, BuildError, subprocess.CalledProcessError, OSError, ValueError, LookupError) as error:
-        print(f"::error::The fail-before-pass check could not run: {error}")
+        print(f"::error::The fail-before-pass check could not run: {inert(str(error))}")
         return 2
     print(render_table(rows))
     for label, name in new_tests:
