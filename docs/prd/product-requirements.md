@@ -13,7 +13,7 @@
 - **Amended:** 2026-12-11, restore asks before it loses a bank connection made after the backup ([ADR-0017](../decisions/0017-data-folder-backups-and-upgrades.md) decision 15, #151)
 - **Amended:** 2026-12-20, pull request review is Keel's, with at most 4 rounds ([ADR-0027](../decisions/0027-pull-request-review.md))
 - **Amended:** 2026-12-22, a key removed in the database a restore replaces stays removed (Restore; [ADR-0017](../decisions/0017-data-folder-backups-and-upgrades.md) decision 15, #314)
-- **Amended:** 2026-12-22, by the owner's decision in chat on 2026-12-22 version one serves one person with one login per bank and takes accounts and transactions only from Plaid; file import, kept on 2026-12-08, and accounts made by hand are switched off with their code kept, and an account learned after the first sign-in is held until the owner answers ([ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md) decision 5, [ADR-0023](../decisions/0023-data-model-and-money-rules.md) decision 1; sections 3 to 8) ([#323](https://github.com/quiet-node/bagang/issues/323))
+- **Amended:** 2026-12-22, by the owner's decision in chat on 2026-12-22 version one serves one person with one login per bank and takes accounts and transactions only from Plaid; file import, kept on 2026-12-08, and accounts made by hand are to be switched off with their code kept, and an account learned after the first sign-in is held until the owner answers ([ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md) decision 5, [ADR-0023](../decisions/0023-data-model-and-money-rules.md) decision 1; sections 3 to 8) ([#323](https://github.com/quiet-node/bagang/issues/323))
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
@@ -73,7 +73,7 @@ Version 1 removes one manual chore: sorting transactions into categories by hand
 
 Approved by the owner on 2026-12-08 ([#21](https://github.com/quiet-node/bagang/issues/21)), and changed by the owner's decision in chat on 2026-12-22 ([#323](https://github.com/quiet-node/bagang/issues/323)).
 
-- **One person, one login per bank, accounts only from Plaid.** Version one takes accounts and transactions only from Plaid. Importing bank files and creating an account by hand are switched off, and their code is kept ([ADR-0024](../decisions/0024-file-import.md)). Excluding an earlier import, and undoing that, still work. A second person, an account shared under two logins, and a second login at one bank are outside version one.
+- **One person, one login per bank, accounts only from Plaid.** Version one takes accounts and transactions only from Plaid. Importing bank files and creating an account by hand are switched off once [#324](https://github.com/quiet-node/bagang/issues/324) is built, and their code is kept ([ADR-0024](../decisions/0024-file-import.md)). Excluding an earlier import, and undoing that, still work. A second person, an account shared under two logins, and a second login at one bank are outside version one.
 - **US dollars only.** A transaction in another currency is not stored. The report of a sync counts it as skipped.
 - **History.** Every bank connection asks Plaid for 730 days of history. Some banks return less. Version one has no older history.
 - **Pending transactions.** A pending transaction is stored and can be classified. It is not counted in spending and is not matched across sources. It appears on the overview's pending line. When the posted version arrives, the two are linked through the provider's own pending identifier, in the same write transaction as the update. A posted version that is added as a new transaction takes the pending category. When the posted version is linked to a transaction already held, that transaction keeps its category, and the pending category fills it only when it has none. Rules run only for a posted transaction that still has no category. Undoing the change or rule that set the pending category also reaches the posted transaction, unless its category was changed again since.
@@ -87,7 +87,7 @@ Approved by the owner on 2026-12-08 ([#21](https://github.com/quiet-node/bagang/
 
 The owner answered these on 2026-12-08 ([#21](https://github.com/quiet-node/bagang/issues/21)).
 
-- **File import was kept in version 1 on 2026-12-08 and is switched off since 2026-12-22.** Its code is kept, and its rules are in [ADR-0024](../decisions/0024-file-import.md).
+- **File import was kept in version 1 on 2026-12-08; on 2026-12-22 the owner decided to switch it off.** The program still accepts files until [#324](https://github.com/quiet-node/bagang/issues/324) is built. Its code is kept, and its rules are in [ADR-0024](../decisions/0024-file-import.md).
 - **Approval by owner command is accepted.** Where the agent's client has no dialog, the owner approves or declines a category change with an owner command (section 5).
 - **The Linux install is a ticket of its own,** first sprint step 8b ([#74](https://github.com/quiet-node/bagang/issues/74)). The upgrade step after it waits only for the Mac install ([#11](https://github.com/quiet-node/bagang/issues/11)). The Linux build stays in CI and in the release.
 - **The detailed boundaries above are approved as written on 2026-12-08.** The owner changed them on 2026-12-22, as their opening line says.
@@ -282,7 +282,7 @@ The engine reads transactions through a provider layer, so the source can be cha
 ### Version 1
 
 - **Plaid (first provider).** The free Trial plan gives real bank data for up to 10 bank logins, updates one to four times a day, and reports pending transactions where the institution provides them. The 10 logins do not refill when one is removed. The owner connects a bank by running an owner command and signing in on a page hosted by Plaid. Each bank has one login: a second sign-in at a connected bank is refused before its temporary token is exchanged. At the first sign-in the owner selects every account. The server keeps the sign-in session and polls for its result, so a lost command does not strand a finished sign-in. Every sign-in session asks for 730 days of history, because Plaid's default is 90 days and cannot be changed after the connection is made. Repairing a connection uses Plaid's update mode on the existing connection and never creates a new one, since a new one uses a Trial slot that is never given back. Until the first history is complete, the status reports that the initial import is still running. Development uses Plaid's Sandbox, in a data folder of its own, so real logins are not consumed and Sandbox data never mixes with real data. See [ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md).
-- **File import (switched off).** Version one imports no bank file, and the code is kept. The owner can still exclude an earlier import, and undo that. The formats and rules are in [ADR-0024](../decisions/0024-file-import.md).
+- **File import (to be switched off).** Once [#324](https://github.com/quiet-node/bagang/issues/324) is built, version one imports no bank file, and the code is kept. The owner can still exclude an earlier import, and undo that. The formats and rules are in [ADR-0024](../decisions/0024-file-import.md).
 
 ### After version 1
 
@@ -377,7 +377,7 @@ Decided so far:
 
 - **Data model and money rules:** the entities, the invariants the schema itself enforces, the actor recorded on each batch (an agent key, the owner, or the engine), key names that are never reused, and the indexes the known queries need. An amount is an `i64` count of cents, positive when money left the account, and one rule defines what every total counts. See [ADR-0023](../decisions/0023-data-model-and-money-rules.md).
 
-- **File import:** switched off in version one; its code is kept. The owner can close an account and exclude an earlier import. See [ADR-0024](../decisions/0024-file-import.md).
+- **File import:** switched off in version one once [#324](https://github.com/quiet-node/bagang/issues/324) is built; its code is kept. The owner can close an account and exclude an earlier import. See [ADR-0024](../decisions/0024-file-import.md).
 
 - **Operation contract:** every operation listed once with the kinds of key that may use it, each one function in the engine with its authorization check inside, and the command-line tool and MCP as thin adapters. It sets the response envelope, the one labeled field for bank text, lists of 50 items with a cursor and a total, 50 transactions per classify call, a request limit of 1 MiB, and a preview flag on every agent change operation. See [ADR-0025](../decisions/0025-operation-contract.md).
 
@@ -418,7 +418,7 @@ In this order:
 5. The work queue, classify, and rules.
 6. Correct, undo, and history.
 7. Find transactions, and accounts and sync status.
-8. File import: OFX and QFX, then CSV. Built, and switched off since 2026-12-22.
+8. File import: OFX and QFX, then CSV. Built; by the decision of 2026-12-22 it is switched off once [#324](https://github.com/quiet-node/bagang/issues/324) is built.
 9. Duplicate removal across sources.
 10. Owner approval for category changes.
 11. The spending overview.
