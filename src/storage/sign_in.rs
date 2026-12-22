@@ -2,6 +2,7 @@
 //!
 //! A session's own rows are the engine's bookkeeping and write no batch. Finishing a connect is one owner batch that cannot be undone (ADR-0013 decision 13): the new connection, journaled without its access token, and each of its accounts, created or reopened. Finishing a repair is one owner batch too: the time of the repair, journaled on the connection, whose access token is kept.
 
+use super::jobs::{self, Job};
 use super::journal::{self, Actor, Mode, NewBatch, Operation, Record};
 use super::{AccountId, ConnectionId, Database, Reader, Reply, StorageError};
 use crate::plaid::Environment;
@@ -92,6 +93,13 @@ pub(crate) struct HeldConnection {
     pub(crate) provider_item: String,
 }
 
+/// A connection the engine will not keep and still has to remove at Plaid, which only keys of its environment can do.
+#[derive(Clone, Debug)]
+pub(crate) struct DroppedConnection {
+    pub(crate) access_token: Secret,
+    pub(crate) environment: Environment,
+}
+
 /// One account of a new connection, as the connect stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NewAccount {
@@ -139,6 +147,13 @@ const BY_ID: &str = "SELECT id, kind, provider_connection_id, link_token, url, e
 /// The open session, read by [`sign_in`].
 const OPEN: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state FROM sign_in_sessions WHERE state IN ('waiting', 'answering')";
 
+/// The cancelled connects that are not settled and whose address expires after ?1, oldest first, read by [`sign_in`].
+const CANCELLED_CONNECTS: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state FROM sign_in_sessions
+WHERE kind = 'connect' AND state = 'cancelled' AND settled = 0 AND expires_at > ?1 ORDER BY id";
+
+/// Keeps a connection still to be removed at Plaid: its access token and its environment. Keeping it again changes nothing.
+pub(super) const KEEP_DROPPED: &str = "INSERT INTO connections_to_remove (access_token, environment) VALUES (?1, ?2) ON CONFLICT DO NOTHING";
+
 fn unknown(what: &str) -> rusqlite::Error {
     rusqlite::Error::InvalidColumnType(0, what.to_owned(), rusqlite::types::Type::Text)
 }
@@ -179,6 +194,47 @@ impl Reader<'_> {
     /// The open session, waiting or answering, if there is one. At most one is open.
     pub(crate) fn open_sign_in(&self) -> Result<Option<SignIn>, StorageError> {
         open_in(self.conn)
+    }
+
+    /// The connects the owner cancelled that are not settled and whose address expires after `since`: the owner may still have finished them at Plaid.
+    pub(crate) fn cancelled_connects(&self, since: Timestamp) -> Result<Vec<SignIn>, StorageError> {
+        let mut statement = self.conn.prepare(CANCELLED_CONNECTS)?;
+        let rows = statement.query_map([since.as_millisecond()], sign_in)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The Plaid environment of each connect that may still make a connection: the open one, and each of [`Reader::cancelled_connects`]. A link token that names no environment is left out.
+    pub(crate) fn connect_environments(
+        &self,
+        since: Timestamp,
+    ) -> Result<Vec<Environment>, StorageError> {
+        let mut connects = self.cancelled_connects(since)?;
+        connects.extend(
+            self.open_sign_in()?
+                .filter(|open| open.kind == SignInKind::Connect),
+        );
+        Ok(connects
+            .iter()
+            .filter_map(|connect| Environment::of_link_token(&connect.link_token))
+            .collect())
+    }
+
+    /// The connections still to be removed at Plaid.
+    pub(crate) fn connections_to_remove(&self) -> Result<Vec<DroppedConnection>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT access_token, environment FROM connections_to_remove ORDER BY access_token",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get(0).map(Secret::new)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (access_token, name) = row?;
+            Ok(DroppedConnection {
+                access_token,
+                environment: super::sync::environment(&name)?,
+            })
+        })
+        .collect()
     }
 
     /// The connection an answering connect session holds.
@@ -245,6 +301,35 @@ fn keep<T: Send + 'static>(
     receiver
 }
 
+/// Holds `held` in the waiting connect session `id` whose link token is `link_token`, and returns whether there was one. The link token is matched too, as a restore can put another session under the identifier.
+fn hold(
+    tx: &Transaction<'_>,
+    id: SignInId,
+    link_token: &Secret,
+    held: &HeldConnection,
+) -> Result<bool, StorageError> {
+    let changed = tx.execute(
+        "UPDATE sign_in_sessions SET state = 'answering', access_token = ?1, provider_item = ?2
+         WHERE id = ?3 AND link_token = ?4 AND kind = 'connect' AND state = 'waiting'",
+        params![
+            held.access_token.expose(),
+            held.provider_item,
+            id.0,
+            link_token.expose()
+        ],
+    )?;
+    Ok(changed == 1)
+}
+
+/// Marks the cancelled connect whose link token is `link_token` settled, if there is one. The link token alone names it, as a restore can give it another identifier.
+fn mark_settled(tx: &Transaction<'_>, link_token: &Secret) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE sign_in_sessions SET settled = 1 WHERE link_token = ?1 AND state = 'cancelled'",
+        [link_token.expose()],
+    )?;
+    Ok(())
+}
+
 impl Database {
     /// Stores `new` as a waiting session, unless a session is open: then nothing is stored, and the open one is returned with `false`. One sign-in is open at a time. A repair of a removed connection is refused with [`StorageError::ConnectionRemoved`], and of an unknown one with [`StorageError::ConnectionNotFound`], and stores nothing.
     pub(crate) fn start_sign_in(
@@ -291,19 +376,91 @@ impl Database {
         })
     }
 
-    /// Holds the connection a waiting connect session made at Plaid until the owner answers. Returns false, and holds nothing, when the session is no longer waiting.
+    /// Holds the connection the waiting connect `session` made at Plaid until the owner answers. Returns false, and holds nothing, when the session is no longer waiting or a restore replaced it.
+    pub(crate) fn hold_connection(
+        &self,
+        session: &SignIn,
+        held: HeldConnection,
+    ) -> Reply<Result<bool, StorageError>> {
+        let (id, link_token) = (session.id, session.link_token.clone());
+        keep(self, move |tx| hold(tx, id, &link_token, &held))
+    }
+
+    /// [`Database::hold_connection`] for a test that names the session by its identifier.
+    #[cfg(test)]
     pub(crate) fn sign_in_answered(
         &self,
         id: SignInId,
         held: HeldConnection,
     ) -> Reply<Result<bool, StorageError>> {
         keep(self, move |tx| {
-            let changed = tx.execute(
-                "UPDATE sign_in_sessions SET state = 'answering', access_token = ?1, provider_item = ?2
-                 WHERE id = ?3 AND kind = 'connect' AND state = 'waiting'",
-                params![held.access_token.expose(), held.provider_item, id.0],
+            let session = tx.query_row(BY_ID, [id.0], sign_in).optional()?;
+            session.map_or(Ok(false), |session| {
+                hold(tx, id, &session.link_token, &held)
+            })
+        })
+    }
+
+    /// Keeps `dropped`, a connection `session` made and the engine will not store, until [`Database::connection_removed`], and settles the session when it was cancelled. Keeping it again changes nothing.
+    pub(crate) fn drop_connection(
+        &self,
+        session: &SignIn,
+        dropped: DroppedConnection,
+    ) -> Reply<Result<(), StorageError>> {
+        let link_token = session.link_token.clone();
+        keep(self, move |tx| {
+            tx.execute(
+                KEEP_DROPPED,
+                params![dropped.access_token.expose(), dropped.environment.as_str()],
             )?;
-            Ok(changed == 1)
+            mark_settled(tx, &link_token)
+        })
+    }
+
+    /// Settles the cancelled connect `session`: Plaid is asked nothing more about it.
+    pub(crate) fn settle_cancelled(&self, session: &SignIn) -> Reply<Result<(), StorageError>> {
+        let link_token = session.link_token.clone();
+        keep(self, move |tx| mark_settled(tx, &link_token))
+    }
+
+    /// Settles each cancelled connect whose address expired at `since` or before: Plaid no longer keeps its result.
+    pub(crate) fn settle_past(&self, since: Timestamp) -> Reply<Result<(), StorageError>> {
+        keep(self, move |tx| {
+            tx.execute(
+                "UPDATE sign_in_sessions SET settled = 1 WHERE kind = 'connect' AND state = 'cancelled' AND settled = 0 AND expires_at <= ?1",
+                [since.as_millisecond()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forgets `access_token`, whose connection needs no removal at Plaid any more.
+    pub(crate) fn connection_removed(
+        &self,
+        access_token: Secret,
+    ) -> Reply<Result<(), StorageError>> {
+        keep(self, move |tx| {
+            tx.execute(
+                "DELETE FROM connections_to_remove WHERE access_token = ?1",
+                [access_token.expose()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Ends the waiting `session` as expired at `now`. Changes nothing when it is no longer waiting or a restore replaced it.
+    pub(crate) fn expire_sign_in(
+        &self,
+        session: &SignIn,
+        now: Timestamp,
+    ) -> Reply<Result<(), StorageError>> {
+        let (id, link_token) = (session.id, session.link_token.clone());
+        keep(self, move |tx| {
+            tx.execute(
+                "UPDATE sign_in_sessions SET state = 'expired', ended_at = ?1 WHERE id = ?2 AND link_token = ?3 AND state = 'waiting'",
+                params![now.as_millisecond(), id.0, link_token.expose()],
+            )?;
+            Ok(())
         })
     }
 
@@ -369,10 +526,10 @@ impl Database {
 }
 
 impl Database {
-    /// Finishes the waiting repair session `id`, which Plaid reports finished in update mode, in one owner batch that cannot be undone (ADR-0013 decisions 6 and 13): journals the time of the repair on its connection, clears the connection's need of repair and its error, and marks the session finished. The connection's access token is kept, and no connection is made.
-    pub(crate) fn finish_repair(
+    /// Finishes the waiting repair `session`, which Plaid reports finished in update mode, in one owner batch that cannot be undone (ADR-0013 decisions 6 and 13): journals the time of the repair on its connection, clears the connection's need of repair and its error, and marks the session finished. The connection's access token is kept, and no connection is made. Nothing changes when the session is no longer waiting or a restore replaced it.
+    pub(crate) fn finish_repair_of(
         &self,
-        id: SignInId,
+        session: &SignIn,
         now: Timestamp,
     ) -> Reply<Result<RepairEnd, StorageError>> {
         let batch = NewBatch {
@@ -380,10 +537,11 @@ impl Database {
             operation: Operation::RepairConnection,
             now,
         };
+        let (id, link_token) = (session.id, session.link_token.clone());
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
             let written = journal::write_batch(conn, &batch, Mode::Save, |journal| {
-                journal.finish_repair(id)
+                journal.finish_repair(id, &link_token)
             });
             let _ = reply.send(written.map(|(_, end)| end));
         }));
@@ -392,12 +550,16 @@ impl Database {
 }
 
 impl super::Journal<'_> {
-    fn finish_repair(&mut self, id: SignInId) -> Result<RepairEnd, StorageError> {
+    fn finish_repair(
+        &mut self,
+        id: SignInId,
+        link_token: &Secret,
+    ) -> Result<RepairEnd, StorageError> {
         let Some(connection) = self
             .tx
             .query_row(
-                "SELECT provider_connection_id FROM sign_in_sessions WHERE id = ?1 AND kind = 'repair' AND state = 'waiting'",
-                [id.0],
+                "SELECT provider_connection_id FROM sign_in_sessions WHERE id = ?1 AND link_token = ?2 AND kind = 'repair' AND state = 'waiting'",
+                params![id.0, link_token.expose()],
                 |row| row.get::<_, i64>(0),
             )
             .optional()?
@@ -413,7 +575,7 @@ impl super::Journal<'_> {
             return Ok(RepairEnd::ConnectionRemoved);
         }
         self.tx.execute(
-            "UPDATE provider_connections SET repaired_at = ?1, repair_needed_at = NULL, last_error = NULL WHERE id = ?2",
+            "UPDATE provider_connections SET repaired_at = ?1, repair_needed_at = NULL, last_error = NULL, last_failed_at = NULL WHERE id = ?2",
             params![self.now, connection],
         )?;
         self.record(
@@ -426,6 +588,7 @@ impl super::Journal<'_> {
             "UPDATE sign_in_sessions SET state = 'finished', ended_at = ?1 WHERE id = ?2",
             params![self.now, id.0],
         )?;
+        jobs::make_due(self.tx, Job::BankPoll)?;
         Ok(RepairEnd::Finished)
     }
 
@@ -476,6 +639,7 @@ impl super::Journal<'_> {
              WHERE id = ?3",
             params![self.now, connection.0, id.0],
         )?;
+        jobs::make_due(self.tx, Job::BankPoll)?;
         Ok(Connected {
             connection,
             accounts: made,

@@ -58,6 +58,12 @@ impl Environment {
         }
     }
 
+    /// The environment a link token was made in, which its prefix names, such as `link-sandbox-`. `None` when the token has another shape.
+    pub(crate) fn of_link_token(link_token: &Secret) -> Option<Self> {
+        let (name, _) = link_token.expose().strip_prefix("link-")?.split_once('-')?;
+        Self::parse(name)
+    }
+
     /// The address of the environment's API.
     fn host(self) -> &'static str {
         match self {
@@ -247,8 +253,6 @@ impl PlaidClient {
 #[derive(Debug, Default)]
 pub(crate) struct Bank {
     client: std::sync::RwLock<Option<Arc<PlaidClient>>>,
-    /// Held while keys are checked and stored, so two replacements never interleave.
-    replacing: tokio::sync::Mutex<()>,
 }
 
 impl Bank {
@@ -256,7 +260,6 @@ impl Bank {
     pub(crate) fn new(client: Option<PlaidClient>) -> Self {
         Self {
             client: std::sync::RwLock::new(client.map(Arc::new)),
-            replacing: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -271,11 +274,6 @@ impl Bank {
     /// Holds `client` in place of the one held.
     pub(crate) fn replace(&self, client: PlaidClient) {
         *self.client.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(client));
-    }
-
-    /// Waits until no other replacement runs, and holds the turn until the guard is dropped.
-    pub(crate) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.replacing.lock().await
     }
 }
 

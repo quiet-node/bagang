@@ -286,6 +286,24 @@ fn a_currency_that_cannot_be_read_is_refused_and_another_currency_is_skipped() {
     assert_eq!(page.skipped.not_usd, 1);
 }
 
+/// A transaction with a field of the wrong type stays skipped when its currency is missing, null or another currency, and is refused when its currency is US dollars (ADR-0023 decision 25).
+#[test]
+fn a_malformed_transaction_is_skipped_in_another_or_no_currency_and_refused_in_us_dollars() {
+    let malformed = |currency: &str| {
+        page_with("12.34", currency).replace(r#""pending": false"#, r#""pending": "no""#)
+    };
+    let missing = malformed("null").replace(r#""iso_currency_code": null, "#, "");
+    for body in [malformed(r#""EUR""#), malformed("null"), missing] {
+        let page = read_page(body.as_bytes()).unwrap();
+        assert!(page.refused.is_empty(), "{body}");
+        assert_eq!(page.skipped.not_usd, 1, "{body}");
+    }
+    let page = read_page(malformed(r#""USD""#).as_bytes()).unwrap();
+    assert_eq!(page.refused.len(), 1);
+    assert_eq!(page.refused[0].reason, Refused::Unreadable);
+    assert_eq!(page.skipped.not_usd, 0);
+}
+
 /// A transaction that is not a JSON object is refused with nothing read of it.
 #[test]
 fn a_transaction_that_is_not_an_object_is_refused_with_nothing_read() {

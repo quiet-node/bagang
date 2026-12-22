@@ -117,6 +117,45 @@ async fn a_second_file_that_overlaps_the_first_reports_its_rows_as_linked_not_ad
 }
 
 #[tokio::test]
+async fn the_owner_imports_an_ofx_file_into_an_open_account_and_not_into_a_closed_one() {
+    let fixture = fixture().await;
+    let file = fixture.file(
+        "march.qfx",
+        ofx(
+            "USD",
+            &[
+                ("-12.34", "20261201", "F-1", "COFFEE SHOP"),
+                ("2500.00", "20261202", "F-2", "PAYROLL"),
+            ],
+        )
+        .as_bytes(),
+    );
+    for (import, added, linked) in [(1, 2, 0), (2, 0, 2)] {
+        let report = fixture.import(file.clone(), fixture.account).await;
+        assert_eq!(
+            report.unwrap(),
+            ImportReport {
+                import: ImportId(import),
+                added,
+                linked,
+                skipped: 0
+            }
+        );
+    }
+    let missing = fixture.dir.path().join("april.ofx");
+    let missing = fixture.import(missing, fixture.account).await.unwrap_err();
+    assert_eq!(missing.code(), "file_unreadable");
+    let request = CloseAccountRequest {
+        id: fixture.account,
+    };
+    close_account(&fixture.database, Caller::Owner, request, now())
+        .await
+        .unwrap();
+    let closed = fixture.import(file, fixture.account).await.unwrap_err();
+    assert_eq!(closed.code(), "account_closed");
+}
+
+#[tokio::test]
 async fn an_ofx_file_is_imported_into_the_named_account_with_each_sign_reversed() {
     let fixture = fixture().await;
     let file = fixture.file(
@@ -652,6 +691,42 @@ async fn excluding_an_import_stops_counting_its_transactions_and_keeps_them() {
     assert_eq!(unknown.code(), "import_not_found");
 }
 
+#[tokio::test]
+async fn the_owner_excludes_a_csv_import_and_imports_the_file_again_into_the_right_account() {
+    let fixture = fixture().await;
+    let request = CreateAccountRequest {
+        name: "Savings".to_owned(),
+    };
+    let right = create_account(&fixture.database, Caller::Owner, request, now())
+        .await
+        .unwrap()
+        .id;
+    let file = fixture.file(
+        "april.csv",
+        b"Date,Description,Debit,Credit\n12/1/2026,COFFEE SHOP,12.34,\n12/02/2026,PAYROLL,,2500.00\n",
+    );
+    let wrong = fixture.import_csv(file.clone(), debit_credit()).await;
+    let wrong = wrong.unwrap().import;
+    assert!(fixture.exclude(wrong).await.unwrap().excluded);
+    assert!(!fixture.exclude(wrong).await.unwrap().excluded);
+
+    let request = ImportCsvRequest {
+        file,
+        account: right,
+        layout: debit_credit(),
+    };
+    let moved = import_csv(&fixture.database, Caller::Owner, request, now())
+        .await
+        .unwrap();
+    assert_ne!(moved.import, wrong);
+    assert_eq!(moved.added, 2);
+    let counted: Vec<_> = transactions(&fixture.path)
+        .iter()
+        .map(|row| row.counted)
+        .collect();
+    assert_eq!(counted, [false, false, true, true]);
+}
+
 #[test]
 fn an_exclude_request_names_the_import_and_nothing_else() {
     let request: ExcludeImportRequest = serde_json::from_str(r#"{"import": 3}"#).unwrap();
@@ -700,6 +775,12 @@ async fn excluding_the_only_source_of_the_transaction_a_live_row_is_marked_onto_
         "{refused:?}"
     );
     assert!(refused.hint().contains("bagang undo <batch> --owner"));
+    assert!(
+        refused.hint().contains(
+            "then exclude the import again. When that undo is refused, follow its hint, but mark nothing more when it says that the transactions named already count the marked transaction's row. When the mark stays and the exclusion is refused again for the same transaction, stop: these steps do not exclude the import, it stays live, and no purchase is lost. A mark undone on the way can be made again only while the transaction it was a duplicate of is counted; when it is not, mark the transaction as a duplicate of the counted copy of its purchase instead"
+        ),
+        "the hint ends where the mark has to stay"
+    );
     assert_eq!(
         batches(&fixture.path).len(),
         batches_before,

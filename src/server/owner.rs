@@ -165,6 +165,7 @@ async fn check_restore(
     answer(result)
 }
 
+/// Restores a backup, then takes up the bank sign-ins and removals at Plaid the database holds, as the server does at its start. Both run in a task of their own, so a client that leaves does not end them, and they are taken up after a failure too, as a restore can fail after the backup is in place.
 async fn restore(
     State(database): State<Arc<Database>>,
     Extension(facts): Extension<Arc<Facts>>,
@@ -172,15 +173,22 @@ async fn restore(
 ) -> Response {
     let result = match request(&body) {
         Ok(request) => {
-            ops::restore(
-                &database,
-                Caller::Owner,
-                request,
-                &facts.data_dir,
-                &facts.backups,
-                jiff::Timestamp::now(),
-            )
-            .await
+            let restoring = tokio::spawn(async move {
+                let result = ops::restore(
+                    &database,
+                    Caller::Owner,
+                    request,
+                    &facts.data_dir,
+                    &facts.backups,
+                    jiff::Timestamp::now(),
+                )
+                .await;
+                facts.sign_ins.resume().await;
+                result
+            });
+            restoring
+                .await
+                .unwrap_or_else(|error| Err(OpError::Internal(Box::new(error))))
         }
         Err(error) => Err(error),
     };
@@ -254,6 +262,7 @@ async fn import_ofx(State(database): State<Arc<Database>>, body: Bytes) -> Respo
     answer(result)
 }
 
+/// Starts a connect in a task of its own, so a client that leaves neither lets keys of another environment in before the sign-in is stored nor leaves it unwatched.
 async fn connect_bank(
     State(database): State<Arc<Database>>,
     Extension(facts): Extension<Arc<Facts>>,
@@ -261,15 +270,20 @@ async fn connect_bank(
 ) -> Response {
     let result = match request(&body) {
         Ok(request) => {
-            ops::connect_bank(
-                &database,
-                Caller::Owner,
-                request,
-                &facts.bank,
-                &facts.sign_ins,
-                jiff::Timestamp::now(),
-            )
-            .await
+            let connecting = tokio::spawn(async move {
+                ops::connect_bank(
+                    &database,
+                    Caller::Owner,
+                    request,
+                    &facts.bank,
+                    &facts.sign_ins,
+                    jiff::Timestamp::now(),
+                )
+                .await
+            });
+            connecting
+                .await
+                .unwrap_or_else(|error| Err(OpError::Internal(Box::new(error))))
         }
         Err(error) => Err(error),
     };
@@ -368,6 +382,7 @@ async fn separate_purchases(State(database): State<Arc<Database>>, body: Bytes) 
     answer(result)
 }
 
+/// Starts a repair in a task of its own, as a connect is started.
 async fn repair_connection(
     State(database): State<Arc<Database>>,
     Extension(facts): Extension<Arc<Facts>>,
@@ -375,15 +390,20 @@ async fn repair_connection(
 ) -> Response {
     let result = match request(&body) {
         Ok(request) => {
-            ops::repair_connection(
-                &database,
-                Caller::Owner,
-                request,
-                &facts.bank,
-                &facts.sign_ins,
-                jiff::Timestamp::now(),
-            )
-            .await
+            let repairing = tokio::spawn(async move {
+                ops::repair_connection(
+                    &database,
+                    Caller::Owner,
+                    request,
+                    &facts.bank,
+                    &facts.sign_ins,
+                    jiff::Timestamp::now(),
+                )
+                .await
+            });
+            repairing
+                .await
+                .unwrap_or_else(|error| Err(OpError::Internal(Box::new(error))))
         }
         Err(error) => Err(error),
     };

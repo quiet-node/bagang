@@ -4,6 +4,7 @@ use super::{Environment, PlaidClient, PlaidCode, PlaidError};
 use crate::secret::Secret;
 use std::error::Error as _;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -23,6 +24,8 @@ pub(crate) struct Reply {
     status: u16,
     body: String,
     location: Option<String>,
+    /// How long the stand-in waits before it answers.
+    delay: Duration,
 }
 
 impl Reply {
@@ -35,6 +38,7 @@ impl Reply {
             status,
             body: body.into(),
             location: None,
+            delay: Duration::ZERO,
         }
     }
 
@@ -43,7 +47,13 @@ impl Reply {
             status: 302,
             body: String::new(),
             location: Some(location),
+            delay: Duration::ZERO,
         }
+    }
+
+    /// The same reply, sent `delay` after its request arrived.
+    pub(crate) fn after(self, delay: Duration) -> Self {
+        Self { delay, ..self }
     }
 }
 
@@ -83,6 +93,7 @@ pub(crate) async fn serve(replies: Vec<Reply>) -> Fake {
             let (mut stream, _) = listener.accept().await.unwrap();
             let request = read_request(&mut stream).await;
             log.lock().unwrap().push(request);
+            tokio::time::sleep(reply.delay).await;
             let mut head = format!(
                 "HTTP/1.1 {} Reply\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
                 reply.status,
@@ -185,6 +196,11 @@ impl Fake {
         }
     }
 
+    /// How many requests the stand-in received so far.
+    pub(crate) fn received(&self) -> usize {
+        self.received.lock().unwrap().len()
+    }
+
     /// The requests received so far. Every request a finished call made is here, because the stand-in records a request before it answers.
     pub(crate) fn requests(self) -> Vec<Request> {
         self.task.abort();
@@ -226,11 +242,10 @@ fn an_environment_is_named_as_the_key_file_and_the_database_hold_it() {
     assert_eq!(Environment::parse("development"), None);
 }
 
-#[tokio::test]
-async fn the_bank_holds_the_client_stored_last() {
+#[test]
+fn the_bank_holds_the_client_stored_last() {
     let bank = super::Bank::default();
     assert!(bank.client().is_none());
-    let _turn = bank.turn().await;
     bank.replace(
         PlaidClient::new(
             Environment::Production,

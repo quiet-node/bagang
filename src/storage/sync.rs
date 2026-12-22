@@ -8,7 +8,7 @@ use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageErro
 use crate::plaid::{Changes, Environment, History, List};
 use crate::secret::Secret;
 use jiff::Timestamp;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 /// The transaction held that a posted transaction of account `?1`, with amount `?2` on posted date `?3`, matches for provider connection `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and with no live link to the connection, whatever its other links. The one the most live sources report is taken first; among those no live source reports, one that holds a category is taken before one that holds none, so a purchase sent again is counted on the copy that holds its category; then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
@@ -64,6 +64,16 @@ pub(crate) struct LinkId(pub(crate) i64);
 #[serde(transparent)]
 pub(crate) struct RefusalId(pub(crate) i64);
 
+/// A sync that failed.
+pub(crate) struct SyncFailure {
+    /// The words the owner reads as the connection's error. They name no secret.
+    pub(crate) reason: String,
+    /// Whether the owner must sign in again (ADR-0013 decision 6).
+    pub(crate) needs_repair: bool,
+    /// When the sync failed.
+    pub(crate) now: Timestamp,
+}
+
 /// A connection the poll fetches: one that is not removed. Its `Debug` prints the token as `[redacted]`.
 #[derive(Debug)]
 pub(crate) struct PolledConnection {
@@ -73,6 +83,16 @@ pub(crate) struct PolledConnection {
     pub(crate) access_token: Secret,
     /// The stored bookmark, empty before the first fetch.
     pub(crate) cursor: String,
+    /// When a sync last succeeded, in milliseconds, or `None` before the first.
+    pub(crate) last_ok_at: Option<i64>,
+    /// Whether the last sync failed.
+    pub(crate) failing: bool,
+    /// Whether Plaid asked for a repair that the owner has not made.
+    pub(crate) repair_needed: bool,
+    /// When the owner last repaired the connection, in milliseconds.
+    pub(crate) repaired_at: Option<i64>,
+    /// When the connection's last sync failed, in milliseconds, or `None` when it is not failing or failed before this time was kept.
+    pub(crate) poll_failed_at: Option<i64>,
 }
 
 /// A connection's access token, read for an owner command, and whether the connection was removed. Its `Debug` prints the token as `[redacted]`.
@@ -104,10 +124,11 @@ pub(crate) struct Applied {
 }
 
 impl Reader<'_> {
-    /// Every connection that is not removed, oldest first.
+    /// Every connection that is not removed, oldest first, with the state that tells whether its sync is due.
     pub(crate) fn connections_to_poll(&self) -> Result<Vec<PolledConnection>, StorageError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, provider_item, access_token, cursor FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
+            "SELECT id, provider_item, access_token, cursor, last_ok_at, last_error IS NOT NULL, repair_needed_at IS NOT NULL, repaired_at, last_failed_at
+             FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(PolledConnection {
@@ -115,6 +136,11 @@ impl Reader<'_> {
                 provider_item: row.get(1)?,
                 access_token: Secret::new(row.get(2)?),
                 cursor: row.get(3)?,
+                last_ok_at: row.get(4)?,
+                failing: row.get(5)?,
+                repair_needed: row.get(6)?,
+                repaired_at: row.get(7)?,
+                poll_failed_at: row.get(8)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -140,26 +166,28 @@ impl Reader<'_> {
             .optional()?)
     }
 
-    /// The Plaid environment of each stored provider connection, removed ones included, each named once. An environment the schema does not allow is an error.
+    /// The Plaid environment of each stored provider connection, removed ones included, and of each connection still to be removed at Plaid, each named once. An environment the schema does not allow is an error.
     pub(crate) fn connection_environments(&self) -> Result<Vec<Environment>, StorageError> {
         let mut statement = self.conn.prepare(
-            "SELECT DISTINCT environment FROM provider_connections ORDER BY environment",
+            "SELECT environment FROM provider_connections
+             UNION SELECT environment FROM connections_to_remove ORDER BY environment",
         )?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.map(|name| {
-            let name = name?;
-            Environment::parse(&name).ok_or_else(|| {
-                StorageError::Internal("a provider connection names an unknown environment".into())
-            })
-        })
-        .collect()
+        rows.map(|name| environment(&name?)).collect()
     }
+}
+
+/// The environment of the stored name `name`.
+pub(super) fn environment(name: &str) -> Result<Environment, StorageError> {
+    Environment::parse(name).ok_or_else(|| {
+        StorageError::Internal("a provider connection names an unknown environment".into())
+    })
 }
 
 impl Database {
     /// Applies one whole update from `connection` in one write transaction: the bank facts of the transactions the connection still links, then the removed transactions, then the added and modified ones matched or stored, then the links from posted to pending transactions, then the new bookmark and the history status (ADR-0013 decision 3). An update that changes nothing writes no batch, but its bookmark is still saved. Any failure saves nothing, the bookmark included.
     ///
-    /// `provider_item` is the provider's identifier of the connection the update was fetched for, and `from` the bookmark the fetch began from. When the connection stored under `connection` is no longer that one, or its bookmark is no longer `from`, such as after a restore replaced the database while the update was fetched, nothing is saved, so no change is applied to another connection and no change between the two bookmarks is skipped; the next poll fetches again from the stored one. When the connection was removed while the update was fetched, nothing is saved and the answer is [`StorageError::ConnectionRemoved`].
+    /// `provider_item` is the provider's identifier of the connection the update was fetched for, and `from` the bookmark the fetch began from. When the connection stored under `connection` is no longer that one, or its bookmark is no longer `from`, such as after a restore replaced the database while the update was fetched, nothing is saved, so no change is applied to another connection and no change between the two bookmarks is skipped; the connection's next sync fetches again from the stored one. When the connection was removed while the update was fetched, nothing is saved and the answer is [`StorageError::ConnectionRemoved`].
     pub(crate) fn apply_changes(
         &self,
         connection: ConnectionId,
@@ -186,49 +214,67 @@ impl Database {
         receiver
     }
 
-    /// Records `reason` as the connection's current error. It is the engine's own bookkeeping and writes no batch.
-    pub(crate) fn record_sync_error(
+    /// Records `failure` on `connection`, unless the owner finished a repair after the sync read `repaired_at`: the failure then says nothing about the repaired connection, which stays due at once. It is the engine's own bookkeeping and writes no batch.
+    pub(crate) fn record_sync_failure(
         &self,
         connection: ConnectionId,
-        reason: String,
+        repaired_at: Option<i64>,
+        failure: SyncFailure,
     ) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
-            let recorded = (|| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let changed = tx.execute(
-                    "UPDATE provider_connections SET last_error = ?1 WHERE id = ?2",
-                    params![reason, connection.0],
-                )?;
-                one_row(changed)?;
-                tx.commit()?;
-                Ok(())
-            })();
-            let _ = reply.send(recorded);
+            let _ = reply.send(save_failure(conn, connection, failure, |stored| {
+                stored == repaired_at
+            }));
         }));
         receiver
     }
 
-    /// Records `reason` as the connection's current error, and that it needs the owner to sign in again (ADR-0013 decision 6). The time it was first learned, `now`, is kept until a finished repair or a successful update clears it. It is the engine's own bookkeeping and writes no batch.
+    /// Records `reason` as the connection's current error, whatever its last repair.
+    #[cfg(test)]
+    pub(crate) fn record_sync_error(
+        &self,
+        connection: ConnectionId,
+        reason: String,
+        now: Timestamp,
+    ) -> Reply<Result<(), StorageError>> {
+        self.record_any_failure(
+            connection,
+            SyncFailure {
+                reason,
+                needs_repair: false,
+                now,
+            },
+        )
+    }
+
+    /// Records `reason` as the connection's current error, and that it needs the owner's repair, whatever its last repair.
+    #[cfg(test)]
     pub(crate) fn record_repair_needed(
         &self,
         connection: ConnectionId,
         reason: String,
         now: Timestamp,
     ) -> Reply<Result<(), StorageError>> {
+        self.record_any_failure(
+            connection,
+            SyncFailure {
+                reason,
+                needs_repair: true,
+                now,
+            },
+        )
+    }
+
+    #[cfg(test)]
+    fn record_any_failure(
+        &self,
+        connection: ConnectionId,
+        failure: SyncFailure,
+    ) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
-            let recorded = (|| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let changed = tx.execute(
-                    "UPDATE provider_connections SET last_error = ?1, repair_needed_at = coalesce(repair_needed_at, ?2) WHERE id = ?3",
-                    params![reason, now.as_millisecond(), connection.0],
-                )?;
-                one_row(changed)?;
-                tx.commit()?;
-                Ok(())
-            })();
-            let _ = reply.send(recorded);
+            let _ = reply.send(save_failure(conn, connection, failure, |_| true));
         }));
         receiver
     }
@@ -321,7 +367,7 @@ fn keep(
 ) -> Result<(), StorageError> {
     let changed = tx.execute(
         "UPDATE provider_connections
-         SET cursor = ?1, history_complete = max(history_complete, ?2), last_ok_at = ?3, last_error = NULL, repair_needed_at = NULL
+         SET cursor = ?1, history_complete = max(history_complete, ?2), last_ok_at = ?3, last_error = NULL, last_failed_at = NULL, repair_needed_at = NULL
          WHERE id = ?4 AND provider_item = ?5 AND cursor = ?6 AND removed_at IS NULL",
         params![
             changes.cursor,
@@ -351,15 +397,34 @@ fn keep(
     }
 }
 
-/// Fails unless a statement changed exactly one row.
-fn one_row(changed: usize) -> Result<(), StorageError> {
-    if changed == 1 {
-        Ok(())
-    } else {
-        Err(StorageError::Internal(
-            "no provider connection has this identifier".into(),
-        ))
+/// Saves `failure` on `connection` in one immediate transaction, when `still` accepts the time of its last repair as stored. The time a needed repair was first learned is kept until a finished repair or a successful update clears it.
+fn save_failure(
+    conn: &mut Connection,
+    connection: ConnectionId,
+    failure: SyncFailure,
+    still: impl FnOnce(Option<i64>) -> bool,
+) -> Result<(), StorageError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let repaired_at = tx.query_row(
+        "SELECT repaired_at FROM provider_connections WHERE id = ?1",
+        [connection.0],
+        |row| row.get(0),
+    )?;
+    if still(repaired_at) {
+        tx.execute(
+            "UPDATE provider_connections SET last_error = ?1, last_failed_at = ?2,
+                 repair_needed_at = CASE WHEN ?3 THEN coalesce(repair_needed_at, ?2) ELSE repair_needed_at END
+             WHERE id = ?4",
+            params![
+                failure.reason,
+                failure.now.as_millisecond(),
+                failure.needs_repair,
+                connection.0
+            ],
+        )?;
+        tx.commit()?;
     }
+    Ok(())
 }
 
 /// A transaction's bank facts, as stored and as journaled.
