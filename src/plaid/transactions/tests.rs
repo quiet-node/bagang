@@ -288,7 +288,7 @@ fn a_currency_that_cannot_be_read_is_refused_and_another_currency_is_skipped() {
 
 /// A transaction with a field of the wrong type stays skipped when its currency is missing, null or another currency, and is refused when its currency is US dollars (ADR-0023 decision 25).
 #[test]
-fn a_transaction_that_cannot_be_read_whole_is_skipped_unless_it_is_in_us_dollars() {
+fn a_malformed_transaction_is_skipped_in_another_or_no_currency_and_refused_in_us_dollars() {
     let malformed = |currency: &str| {
         page_with("12.34", currency).replace(r#""pending": false"#, r#""pending": "no""#)
     };
