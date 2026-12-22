@@ -232,6 +232,7 @@ DOC_MAIN = DOC + "mul multiplies\n"
 SUB_STUB = {"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}
 SUB_FIX = {"src/lib.rs": MUL + SUB_FIXED_LIB}
 READS_DOC = "\n#[test]\nfn the_document_names_sub() {\n    assert!(include_str!(\"../README.md\").contains(\"sub subtracts\"));\n}\n"
+READS_DOC_LINE = "\n#[test]\nfn the_document_line_is_right() {\n    assert_eq!(include_str!(\"../README.md\").lines().%s, Some(\"%s\"));\n}\n"
 LIB_MUL_NEXT_TO_STUB = MAIN_NEXT_TO_STUB.replace("#[cfg(test)]", MUL.rstrip("\n") + "\n#[cfg(test)]")
 MAIN_MUL_NEXT_TO_STUB = {"src/lib.rs": LIB_MUL_NEXT_TO_STUB, "src/tests.rs": MAIN_MUL["src/tests.rs"]}
 NOT_BUILT = r"its changes do not apply on the merge base[\s\S]*head tests do not compile on old code or stub commit"
@@ -264,6 +265,14 @@ MERGE_CASES = [
      [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC, "README.md": DOC_STUB}, {"README.md": DOC}], [{**MAIN_MUL, "README.md": DOC_MAIN}],
      [{**SUB_FIX, "README.md": DOC_MAIN + "sub subtracts\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
      r"the_document_names_sub \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
+    ("a new test that passes with the first commit's own document is refused, though it fails on the merged one",
+     [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE % ("nth(1)", "sub subtracts"), "README.md": DOC_STUB}, {"README.md": DOC}],
+     [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
+     r"the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
+    ("a new test that passes with main's own document is refused, though it fails on the merged one",
+     [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE % ("last()", "mul multiplies"), "README.md": DOC_STUB}, {"README.md": DOC}],
+     [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
+     r"the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
     ("a conflict in code stops the replay, also when a document conflicts too",
      [{**SUB_STUB, "README.md": DOC_STUB}, {"src/lib.rs": STUB_TOP + LIB, "README.md": DOC}], [{**MAIN_MUL_NEXT_TO_STUB, "README.md": DOC_MAIN}],
      [{"src/lib.rs": STUB_TOP.replace("_a", "a").replace("_b", "b").replace("    0", "    a - b") + LIB_MUL_NEXT_TO_STUB}],
