@@ -24,8 +24,13 @@ pub(crate) struct Account {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ItemState {
     pub(crate) state: ConnectionState,
-    pub(crate) consent_expires_at: Option<Timestamp>,
+    /// `None` when Plaid reports no end.
+    pub(crate) consent_expires_at: Result<Option<Timestamp>, UnreadableTime>,
 }
+
+/// Plaid sent a time that cannot be read. It is not the same as no time.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UnreadableTime;
 
 /// The state Plaid reports for a connection.
 #[derive(Debug, PartialEq, Eq)]
@@ -91,7 +96,7 @@ impl PlaidClient {
         })
     }
 
-    /// Reads the state of a connection and when its consent ends. A time that cannot be read counts as none, because a field the client does not understand never causes a failure (ADR-0013 decision 2).
+    /// Reads the state of a connection and when its consent ends. A time that cannot be read does not fail the read, because a field the client does not understand never causes a failure (ADR-0013 decision 2), and it is kept apart from no time, so it never clears a stored one.
     pub(crate) async fn connection_state(
         &self,
         access_token: &Secret,
@@ -103,7 +108,8 @@ impl PlaidClient {
         let consent_expires_at = response
             .item
             .consent_expiration_time
-            .and_then(|time| time.parse().ok());
+            .map(|time| time.parse().map_err(|_| UnreadableTime))
+            .transpose();
         let state = match response.item.error.map(WireError::code) {
             None => ConnectionState::Healthy,
             Some(Some(code))

@@ -648,18 +648,32 @@ async fn a_consent_ending_within_14_days_warns_and_a_later_or_missing_one_does_n
         unset["connection"]["consent_warning"],
         serde_json::Value::Null
     );
-    for (hours, warns) in [(24 * 15, false), (24 * 14, true), (1, true), (-1, true)] {
+    let ended = "the bank's consent has ended: sign in again with the repair command".to_owned();
+    let to_end = |ends: jiff::Timestamp| {
+        format!("the bank's consent ends {ends}: sign in again with the repair command before then")
+    };
+    for (hours, warning) in [
+        (24 * 15, None),
+        (24 * 14, Some(to_end(later(24 * 14)))),
+        (1, Some(to_end(later(1)))),
+        (0, Some(ended.clone())),
+        (-1, Some(ended)),
+    ] {
         s.database
-            .record_consent_expiry(link, Some(later(hours)))
+            .record_consent_expiry(link, "item-1".to_owned(), Some(later(hours)))
             .await
             .unwrap()
             .unwrap();
         let connection = s.account(account).await["connection"].clone();
         assert!(connection["consent_expires_at"].is_string(), "{hours}");
-        assert_eq!(connection["consent_warning"].is_string(), warns, "{hours}");
+        assert_eq!(
+            connection["consent_warning"],
+            serde_json::json!(warning),
+            "{hours}"
+        );
     }
     s.database
-        .record_consent_expiry(link, None)
+        .record_consent_expiry(link, "item-1".to_owned(), None)
         .await
         .unwrap()
         .unwrap();
@@ -680,7 +694,7 @@ async fn a_removed_connection_gives_no_consent_warning() {
     let link = add_connection(&s.path, "item-1", "sentinel-access-token");
     let account = add_account(&s.path, link, "checking");
     s.database
-        .record_consent_expiry(link, Some(later(1)))
+        .record_consent_expiry(link, "item-1".to_owned(), Some(later(1)))
         .await
         .unwrap()
         .unwrap();

@@ -6,7 +6,7 @@ use crate::plaid::tests::{Fake, Reply, fixture, serve};
 use crate::plaid::{History, Skipped};
 use crate::storage::testing::{
     account_closed, add_account, add_connection, add_spending_category, batches, classify,
-    connection, entries, links, repair_times, transactions,
+    connection, entries, item_and_consent, links, repair_times, transactions,
 };
 use crate::storage::{
     AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, Opened, open,
@@ -387,15 +387,26 @@ impl Write for Captured {
     }
 }
 
-#[tokio::test]
-async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_line() {
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// Captures every log line of this thread until the guard is dropped.
+fn capture_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
     let captured = Captured::default();
     let writer = captured.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(move || writer.clone())
         .with_max_level(tracing::Level::TRACE)
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    (captured, tracing::subscriber::set_default(subscriber))
+}
+
+#[tokio::test]
+async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_line() {
+    let (captured, _guard) = capture_logs();
 
     let setup = setup();
     let fake = serve(vec![
@@ -420,7 +431,7 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
         "{:?}\n",
         connection(setup.path(), setup.connection)
     ));
-    outside.push_str(&String::from_utf8(captured.0.lock().unwrap().clone()).unwrap());
+    outside.push_str(&captured.text());
     assert!(
         outside.contains("bank_sync"),
         "the poll logs each sync: {outside}"
@@ -689,28 +700,38 @@ async fn a_sync_stores_when_the_consent_ends_and_the_next_one_clears_it_when_pla
 }
 
 #[tokio::test]
-async fn a_state_read_that_fails_leaves_the_sync_result_and_the_stored_time_alone() {
-    let setup = setup();
-    setup
-        .poll_once(
-            vec![
-                page("first_loading.json"),
-                item_get_with_consent(Some("2025-12-15T00:00:00Z")),
-            ],
-            0,
-        )
-        .await;
-    let (report, _) = setup
-        .poll_once(
-            vec![
-                page("history_complete.json"),
-                Reply::status(500, "{\"error_code\":\"INTERNAL_SERVER_ERROR\"}"),
-            ],
-            1,
-        )
-        .await;
-    assert!(!report.failed(), "{}", report.summary());
-    assert_eq!(consent_in_status(&setup, 1).await.0, "2025-12-15T00:00:00Z");
+async fn a_state_that_cannot_be_read_is_logged_and_leaves_the_sync_result_and_the_stored_time_alone()
+ {
+    for (state, line) in [
+        (
+            Reply::status(500, "{\"error_code\":\"INTERNAL_SERVER_ERROR\"}"),
+            "a connection's state could not be read",
+        ),
+        (
+            item_get_with_consent(Some("2025-12-16T00:00:00")),
+            "a consent time could not be read",
+        ),
+    ] {
+        let setup = setup();
+        setup
+            .poll_once(
+                vec![
+                    page("first_loading.json"),
+                    item_get_with_consent(Some("2025-12-15T00:00:00Z")),
+                ],
+                0,
+            )
+            .await;
+        let (captured, _guard) = capture_logs();
+        let (report, _) = setup
+            .poll_once(vec![page("history_complete.json"), state], 1)
+            .await;
+        assert!(!report.failed(), "{}", report.summary());
+        assert_eq!(consent_in_status(&setup, 1).await.0, "2025-12-15T00:00:00Z");
+        let log = captured.text();
+        assert!(log.contains(line), "{line} missing in: {log}");
+        assert!(!log.contains("2025-12-16"), "the value is logged: {log}");
+    }
 }
 
 #[tokio::test]
@@ -737,28 +758,100 @@ async fn no_state_is_read_for_a_connection_the_provider_no_longer_knows() {
 
 #[tokio::test]
 async fn no_state_is_read_for_a_connection_the_owner_removed_while_its_update_was_fetched() {
-    let setup = setup();
+    for (fetch, failed) in [
+        (page("first_loading.json"), false),
+        (Reply::status(500, "{}"), true),
+    ] {
+        let setup = setup();
+        let fake = serve(vec![fetch, item_get_with_consent(None)]).await;
+        let polled = setup
+            .database
+            .read(|reader| reader.connections_to_poll())
+            .await
+            .unwrap()
+            .unwrap()
+            .remove(0);
+        assert!(
+            setup
+                .database
+                .remove_connection(setup.connection, at(0))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        let report = sync_and_note_consent(&setup.database, &fake.client(), polled, at(1)).await;
+        assert_eq!(report.failed(), failed, "{}", report.summary());
+        assert_eq!(fake.requests().len(), 1, "only the fetch was sent");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_during_a_sync_never_puts_one_items_consent_end_on_another() {
+    let other = tempfile::tempdir().unwrap();
+    let other_path = other.path().join(DATABASE_FILE);
+    let backups = other.path().join("backups");
+    let Opened::Ready(other_database) = open(&other_path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    add_connection(&other_path, "item-2", "sentinel-other-token");
+    let backup = other_database.backup(&backups, at(0)).await.unwrap();
+
+    let Setup {
+        _dir,
+        path,
+        database,
+        connection,
+        ..
+    } = setup();
+    let database = Arc::new(database);
     let fake = serve(vec![
         page("first_loading.json"),
-        item_get_with_consent(None),
+        item_get_with_consent(Some("2025-12-15T00:00:00Z")),
     ])
     .await;
-    let polled = setup
-        .database
+    let polled = database
         .read(|reader| reader.connections_to_poll())
         .await
         .unwrap()
         .unwrap()
         .remove(0);
-    assert!(
-        setup
-            .database
-            .remove_connection(setup.connection, at(0))
-            .await
-            .unwrap()
-            .unwrap()
+    database
+        .restore(&backup, &backups, None, &[connection], at(0))
+        .await
+        .unwrap();
+    let report = sync_and_note_consent(&database, &fake.client(), polled, at(1)).await;
+    assert!(report.failed(), "{}", report.summary());
+    assert_eq!(
+        item_and_consent(&path, connection),
+        ("item-2".to_owned(), None)
     );
-    let report = sync_and_note_consent(&setup.database, &fake.client(), polled, at(1)).await;
-    assert_eq!(report.outcome, Outcome::RemovedMeanwhile);
-    assert_eq!(fake.requests().len(), 1, "only the fetch was sent");
+}
+
+#[tokio::test]
+async fn a_consent_end_that_arrives_after_the_removal_changes_nothing() {
+    let setup = setup();
+    setup
+        .poll_once(
+            vec![
+                page("first_loading.json"),
+                item_get_with_consent(Some("2025-12-15T00:00:00Z")),
+            ],
+            0,
+        )
+        .await;
+    let stored = item_and_consent(setup.path(), setup.connection);
+    assert!(stored.1.is_some());
+    setup
+        .database
+        .remove_connection(setup.connection, at(1))
+        .await
+        .unwrap()
+        .unwrap();
+    setup
+        .database
+        .record_consent_expiry(setup.connection, "item-1".to_owned(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item_and_consent(setup.path(), setup.connection), stored);
 }

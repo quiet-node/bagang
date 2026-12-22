@@ -448,6 +448,17 @@ pub(crate) fn connection(path: &Path, id: super::ConnectionId) -> StoredConnecti
     .unwrap()
 }
 
+/// A connection's identifier at the provider, and its stored consent end in milliseconds.
+pub(crate) fn item_and_consent(path: &Path, id: super::ConnectionId) -> (String, Option<i64>) {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT provider_item, consent_expires_at FROM provider_connections WHERE id = ?1",
+        [id.0],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
 /// When a connection was learned to need repair, and when it was last repaired.
 pub(crate) fn repair_times(path: &Path, id: super::ConnectionId) -> (Option<i64>, Option<i64>) {
     let conn = Connection::open(path).unwrap();

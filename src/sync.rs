@@ -2,7 +2,6 @@
 
 use crate::plaid::{History, PlaidClient, PlaidError, Skipped};
 use crate::scheduler::sources;
-use crate::secret::Secret;
 use crate::storage::{Applied, ConnectionId, Database, PolledConnection, StorageError};
 use jiff::Timestamp;
 
@@ -123,40 +122,51 @@ pub(crate) async fn sync(
     }
 }
 
-/// Syncs `connection`, then reads its state once unless the sync found it removed.
+/// Syncs `connection`, then reads its state once unless it is removed by then.
 async fn sync_and_note_consent(
     database: &Database,
     client: &PlaidClient,
     connection: PolledConnection,
     now: Timestamp,
 ) -> Report {
-    let (id, access_token) = (connection.id, connection.access_token.clone());
+    let (id, provider_item) = (connection.id, connection.provider_item.clone());
     let report = sync(database, client, connection, now).await;
-    if !matches!(report.outcome, Outcome::Removed | Outcome::RemovedMeanwhile) {
-        note_consent(database, client, id, &access_token).await;
-    }
+    note_consent(database, client, id, provider_item).await;
     report
 }
 
-/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). The poll makes this one call per connection, after its sync; a sync run on its own reads nothing. A failed read or write is logged and changes nothing else: the sync's own result stands.
+/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). The poll makes this one call per connection, after its sync; a sync run on its own reads nothing. A connection removed by then is not read, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
 async fn note_consent(
     database: &Database,
     client: &PlaidClient,
     connection: ConnectionId,
-    access_token: &Secret,
+    provider_item: String,
 ) {
-    match client.connection_state(access_token).await {
-        Ok(item) => {
-            let reply = database
-                .record_consent_expiry(connection, item.consent_expires_at)
-                .await;
-            if let Err(reason) = stored(reply) {
-                tracing::warn!(op = "bank_sync", reason = %reason, "a consent time could not be recorded");
-            }
-        }
+    let token = stored(
+        database
+            .read(move |reader| reader.connection_token(connection))
+            .await,
+    );
+    let Ok(Some(token)) = token else { return };
+    if token.removed {
+        return;
+    }
+    let ends = match client.connection_state(&token.access_token).await {
+        Ok(item) => item.consent_expires_at,
         Err(error) => {
             tracing::warn!(op = "bank_sync", reason = %error, "a connection's state could not be read");
+            return;
         }
+    };
+    let Ok(ends) = ends else {
+        tracing::warn!(op = "bank_sync", "a consent time could not be read");
+        return;
+    };
+    let reply = database
+        .record_consent_expiry(connection, provider_item, ends)
+        .await;
+    if let Err(reason) = stored(reply) {
+        tracing::warn!(op = "bank_sync", reason = %reason, "a consent time could not be recorded");
     }
 }
 

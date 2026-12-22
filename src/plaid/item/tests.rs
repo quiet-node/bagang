@@ -1,4 +1,4 @@
-use super::ConnectionState;
+use super::{ConnectionState, UnreadableTime};
 use crate::plaid::PlaidCode;
 use crate::plaid::tests::{ACCESS_TOKEN, Reply, access_token, fixture, serve};
 
@@ -116,11 +116,15 @@ async fn removing_a_connection_sends_its_token() {
 }
 
 #[tokio::test]
-async fn the_time_consent_ends_is_read_and_a_missing_or_unreadable_time_is_none() {
+async fn the_time_consent_ends_is_read_and_an_unreadable_time_is_told_apart_from_none() {
     for (time, expected) in [
-        (serde_json::Value::Null, None),
-        ("2026-12-30T00:00:00Z".into(), Some("2026-12-30T00:00:00Z")),
-        ("not a time".into(), None),
+        (serde_json::Value::Null, Ok(None)),
+        (
+            "2026-12-30T00:00:00Z".into(),
+            Ok(Some("2026-12-30T00:00:00Z".parse().unwrap())),
+        ),
+        ("2026-12-30T00:00:00".into(), Err(UnreadableTime)),
+        ("not a time".into(), Err(UnreadableTime)),
     ] {
         let mut body: serde_json::Value =
             serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
@@ -132,11 +136,6 @@ async fn the_time_consent_ends_is_read_and_a_missing_or_unreadable_time_is_none(
             .await
             .unwrap();
         assert_eq!(item.state, ConnectionState::Healthy);
-        assert_eq!(
-            item.consent_expires_at
-                .map(|time| time.to_string())
-                .as_deref(),
-            expected
-        );
+        assert_eq!(item.consent_expires_at, expected);
     }
 }
