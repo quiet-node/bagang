@@ -1745,10 +1745,10 @@ fn change() -> impl Strategy<Value = Change> {
     ]
 }
 
-/// The row that replaying the journal gives for each transaction, with its link's removal, keyed by transaction.
-fn replay(path: &Path) -> BTreeMap<i64, (serde_json::Value, bool)> {
+/// The row of each transaction, keyed by transaction, and every link in the order stored, as replaying the journal gives them.
+fn replay(path: &Path) -> (BTreeMap<i64, serde_json::Value>, Vec<StoredLink>) {
     let mut rows = BTreeMap::new();
-    let mut link_of = BTreeMap::new();
+    let mut links = BTreeMap::new();
     for entry in entries(path) {
         let new = entry
             .new
@@ -1756,32 +1756,35 @@ fn replay(path: &Path) -> BTreeMap<i64, (serde_json::Value, bool)> {
             .map(|text| serde_json::from_str::<serde_json::Value>(text).unwrap());
         match (entry.record, entry.field.as_deref()) {
             (("transaction_id", id), None) => {
-                rows.insert(id, (new.unwrap(), false));
+                rows.insert(id, new.unwrap());
             }
             (("transaction_id", id), Some(field)) => {
-                let (row, _) = rows.get_mut(&id).unwrap();
-                row[field] = new.unwrap_or(serde_json::Value::Null);
+                rows.get_mut(&id).unwrap()[field] = new.unwrap_or(serde_json::Value::Null);
             }
             (("transaction_link_id", link), None) => {
-                let transaction = new.unwrap()["transaction"].as_i64().unwrap();
-                link_of.insert(link, transaction);
+                let row = new.unwrap();
+                links.insert(
+                    link,
+                    StoredLink {
+                        transaction: TransactionId(row["transaction"].as_i64().unwrap()),
+                        connection: ConnectionId(row["provider_connection"].as_i64().unwrap()),
+                        identifier: row["source_identifier"].as_str().unwrap().to_owned(),
+                        removed: false,
+                    },
+                );
             }
             (("transaction_link_id", link), Some("removed_at")) => {
-                rows.get_mut(&link_of[&link]).unwrap().1 = new.is_some();
+                links.get_mut(&link).unwrap().removed = new.is_some();
             }
             other => panic!("unexpected entry {other:?}"),
         }
     }
-    rows
+    (rows, links.into_values().collect())
 }
 
-/// Each transaction's row and its link's removal as stored.
-fn stored(path: &Path) -> BTreeMap<i64, (serde_json::Value, bool)> {
-    let removed: BTreeMap<_, _> = links(path)
-        .into_iter()
-        .map(|link| (link.transaction.0, link.removed))
-        .collect();
-    transactions(path)
+/// The row of each transaction, keyed by transaction, and every link in the order stored, as stored.
+fn stored(path: &Path) -> (BTreeMap<i64, serde_json::Value>, Vec<StoredLink>) {
+    let rows = transactions(path)
         .into_iter()
         .map(|row| {
             let value = serde_json::json!({
@@ -1792,9 +1795,81 @@ fn stored(path: &Path) -> BTreeMap<i64, (serde_json::Value, bool)> {
                 "description": row.description,
                 "state": row.state,
             });
-            (row.id.0, (value, removed[&row.id.0]))
+            (row.id.0, value)
         })
-        .collect()
+        .collect();
+    (rows, links(path))
+}
+
+/// Applies `updates` in order and checks after each that replaying the journal gives what is stored.
+fn check_replay(updates: Vec<Vec<Change>>) {
+    let setup = setup();
+    for (minute, changes) in (0_i64..).zip(updates) {
+        let mut next = update(vec![], vec![], &[], &format!("c{minute}"));
+        for change in changes {
+            match change {
+                Change::Add {
+                    id,
+                    amount,
+                    day,
+                    pending,
+                } => {
+                    let mut transaction = posted(
+                        &format!("t-{id}"),
+                        amount,
+                        &format!("2026-12-0{day}"),
+                        &format!("T{id}"),
+                    );
+                    transaction.pending = pending;
+                    next.added.push(transaction);
+                }
+                Change::Modify { id, amount, day } => next.modified.push(posted(
+                    &format!("t-{id}"),
+                    amount,
+                    &format!("2026-12-0{day}"),
+                    &format!("T{id}"),
+                )),
+                Change::Remove { id } => next.removed.push(Removed {
+                    transaction_id: format!("t-{id}"),
+                }),
+            }
+        }
+        setup.apply(next, minute);
+        assert_eq!(replay(path(&setup)), stored(path(&setup)));
+    }
+}
+
+#[test]
+fn a_purchase_sent_again_under_a_new_identifier_has_its_journal_entries() {
+    check_replay(vec![
+        vec![Change::Modify {
+            id: 1,
+            amount: -204,
+            day: 2,
+        }],
+        vec![
+            Change::Remove { id: 1 },
+            Change::Modify {
+                id: 0,
+                amount: -204,
+                day: 2,
+            },
+        ],
+    ]);
+}
+
+#[test]
+fn a_purchase_sent_again_under_its_first_identifier_has_its_journal_entries() {
+    let sent = |id| Change::Modify {
+        id,
+        amount: -204,
+        day: 2,
+    };
+    check_replay(vec![
+        vec![sent(1)],
+        vec![Change::Remove { id: 1 }, sent(0)],
+        vec![Change::Remove { id: 0 }, sent(1)],
+    ]);
 }
 
 proptest! {
@@ -1802,23 +1877,7 @@ proptest! {
 
     #[test]
     fn every_change_from_the_provider_has_its_journal_entry(updates in prop::collection::vec(prop::collection::vec(change(), 0..5), 1..5)) {
-        let setup = setup();
-        for (minute, changes) in (0_i64..).zip(updates) {
-            let mut next = update(vec![], vec![], &[], &format!("c{minute}"));
-            for change in changes {
-                match change {
-                    Change::Add { id, amount, day, pending } => {
-                        let mut transaction = posted(&format!("t-{id}"), amount, &format!("2026-12-0{day}"), &format!("T{id}"));
-                        transaction.pending = pending;
-                        next.added.push(transaction);
-                    }
-                    Change::Modify { id, amount, day } => next.modified.push(posted(&format!("t-{id}"), amount, &format!("2026-12-0{day}"), &format!("T{id}"))),
-                    Change::Remove { id } => next.removed.push(Removed { transaction_id: format!("t-{id}") }),
-                }
-            }
-            setup.apply(next, minute);
-            prop_assert_eq!(replay(path(&setup)), stored(path(&setup)));
-        }
+        check_replay(updates);
     }
 }
 
