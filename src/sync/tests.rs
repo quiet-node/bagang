@@ -986,9 +986,12 @@ async fn no_state_is_read_for_a_connection_the_provider_no_longer_knows() {
 
 #[tokio::test]
 async fn no_state_is_read_for_a_connection_the_owner_removed_while_its_update_was_fetched() {
-    for (fetch, failed) in [
-        (page("first_loading.json"), false),
-        (Reply::status(500, "{}"), true),
+    let removed_meanwhile: fn(&Outcome) -> bool =
+        |outcome| matches!(outcome, Outcome::RemovedMeanwhile);
+    let failed: fn(&Outcome) -> bool = |outcome| matches!(outcome, Outcome::Failed { .. });
+    for (fetch, expected) in [
+        (page("first_loading.json"), removed_meanwhile),
+        (Reply::status(500, "{}"), failed),
     ] {
         let setup = setup();
         let fake = serve(vec![fetch, item_get_with_consent(None)]).await;
@@ -1008,9 +1011,73 @@ async fn no_state_is_read_for_a_connection_the_owner_removed_while_its_update_wa
                 .unwrap()
         );
         let report = sync_and_note_consent(&setup.database, &fake.client(), polled, at(1)).await;
-        assert_eq!(report.failed(), failed, "{}", report.summary());
+        assert!(expected(&report.outcome), "{}", report.summary());
         assert_eq!(fake.requests().len(), 1, "only the fetch was sent");
     }
+}
+
+#[tokio::test]
+async fn no_state_is_read_for_a_connection_the_provider_no_longer_knows_when_its_removal_cannot_be_saved()
+ {
+    let setup = setup();
+    setup
+        .poll_once(
+            vec![page("first_loading.json"), item_get_with_consent(None)],
+            0,
+        )
+        .await;
+    rusqlite::Connection::open(setup.path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_removal BEFORE UPDATE OF removed_at ON provider_connections
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    let (report, fake) = setup
+        .poll_once(
+            vec![
+                Reply::status(400, fixture("error_item_not_found.json")),
+                item_get_with_consent(None),
+            ],
+            1,
+        )
+        .await;
+    assert!(report.failed(), "{}", report.summary());
+    assert_eq!(fake.requests().len(), 1, "only the failed fetch was sent");
+}
+
+#[tokio::test]
+async fn a_token_that_cannot_be_read_after_a_sync_is_logged_in_its_own_words() {
+    let setup = setup();
+    let fake = serve(vec![
+        page("first_loading.json"),
+        item_get_with_consent(None),
+    ])
+    .await;
+    let polled = setup
+        .database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap()
+        .remove(0);
+    rusqlite::Connection::open(setup.path())
+        .unwrap()
+        .execute(
+            "UPDATE provider_connections SET access_token = CAST(X'FF' AS TEXT)",
+            [],
+        )
+        .unwrap();
+    let (captured, _guard) = capture();
+    let report = sync_and_note_consent(&setup.database, &fake.client(), polled, at(1)).await;
+    assert!(!report.failed(), "{}", report.summary());
+    assert_eq!(fake.requests().len(), 1, "only the fetch was sent");
+    let log = captured.text();
+    assert!(
+        log.contains("a connection's token could not be read"),
+        "missing in: {log}"
+    );
+    assert!(!log.contains("a sync could not be saved"), "in: {log}");
 }
 
 #[tokio::test]
@@ -1049,6 +1116,7 @@ async fn a_restore_during_a_sync_never_puts_one_items_consent_end_on_another() {
         .unwrap();
     let report = sync_and_note_consent(&database, &fake.client(), polled, at(1)).await;
     assert!(report.failed(), "{}", report.summary());
+    assert_eq!(fake.requests().len(), 1, "only the fetch was sent");
     assert_eq!(
         item_and_consent(&path, connection),
         ("item-2".to_owned(), None)
