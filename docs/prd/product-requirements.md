@@ -298,7 +298,7 @@ The engine reads transactions through a provider layer, so the source can be cha
 - A duplicate the engine did not match can be repaired by the owner. An owner command marks one transaction as a duplicate of another: the row is kept but no longer counted, the two are linked, and the change is journaled and can be undone by an owner command. Agents are offered no such operation, so an agent cannot remove a transaction from the record. A transaction an agent classifies as a transfer still appears in the overview's transfer line.
 - Classification must work on short or truncated descriptions.
 - The engine applies the provider's own updates: a pending transaction replaced by its posted version is linked to it through the provider's own pending identifier, in the same write transaction as the update, and its category carries over, except that a transaction already held that has a category keeps it, and rules run only for a posted transaction that still has none; corrections are applied; and a transaction the provider removes stops being counted only when no other live source still reports it.
-- Connections are polled every 4 hours while the engine runs, and a connection that fails to sync is tried again after 15 minutes, unless it waits for the owner's repair. Nothing requires a publicly reachable server.
+- Connections are polled every 4 hours while the engine runs, or every 2 minutes while the bank is still importing a connection's history, and a connection that fails to sync is tried again after 15 minutes, unless it waits for the owner's repair. Nothing requires a publicly reachable server.
 
 ### Secrets
 

@@ -309,6 +309,15 @@ fn sync_page() -> crate::plaid::tests::Reply {
     crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture("sync/first_loading.json"))
 }
 
+fn complete_page() -> crate::plaid::tests::Reply {
+    crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture("sync/history_complete.json"))
+}
+
+/// The answer to the state read that follows each sync.
+fn item_page() -> crate::plaid::tests::Reply {
+    crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture("item_get_healthy.json"))
+}
+
 #[tokio::test]
 async fn the_bank_poll_runs_every_4_hours_and_a_failed_poll_again_after_15_minutes() {
     use crate::plaid::tests::Reply;
@@ -330,27 +339,20 @@ async fn the_bank_poll_runs_every_4_hours_and_a_failed_poll_again_after_15_minut
         "not tried before 15 minutes"
     );
 
-    check_with_bank(&setup, vec![sync_page()], 15).await;
-    assert_eq!(testing::transactions(&path).len(), 1);
+    check_with_bank(&setup, vec![complete_page()], 15).await;
+    assert_eq!(testing::transactions(&path).len(), 2);
     let record = setup.job(Job::BankPoll).await.unwrap();
     assert!(record.last_ok);
     assert_eq!(record.next_try_at, at(15 + 4 * 60));
 
     check_with_bank(&setup, vec![], 15 + 4 * 60 - 1).await;
     assert_eq!(setup.job(Job::BankPoll).await.unwrap().last_run_at, at(15));
-    check_with_bank(
-        &setup,
-        vec![Reply::ok(crate::plaid::tests::fixture(
-            "sync/history_complete.json",
-        ))],
-        15 + 4 * 60,
-    )
-    .await;
+    check_with_bank(&setup, vec![complete_page()], 15 + 4 * 60).await;
     assert_eq!(
         setup.job(Job::BankPoll).await.unwrap().last_run_at,
         at(15 + 4 * 60)
     );
-    assert_eq!(testing::transactions(&path).len(), 3);
+    assert_eq!(testing::transactions(&path).len(), 2);
 }
 
 #[tokio::test]
@@ -365,14 +367,96 @@ async fn a_poll_made_due_by_a_connect_runs_at_the_next_check_not_4_hours_after_t
     );
     let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
     testing::add_account(&path, connection, "account-checking-1");
-    check_with_bank(&setup, vec![sync_page()], 1).await;
+    check_with_bank(&setup, vec![complete_page()], 1).await;
     assert!(testing::transactions(&path).is_empty(), "not due yet");
     make_poll_due(&path);
-    check_with_bank(&setup, vec![sync_page()], 2).await;
-    assert_eq!(testing::transactions(&path).len(), 1);
+    check_with_bank(&setup, vec![complete_page()], 2).await;
+    assert_eq!(testing::transactions(&path).len(), 2);
     assert_eq!(
         setup.job(Job::BankPoll).await.unwrap().next_try_at,
         at(2 + 4 * 60)
+    );
+}
+
+#[tokio::test]
+async fn a_poll_that_finds_history_loading_is_repeated_2_minutes_later_until_it_is_complete() {
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
+    testing::add_account(&path, connection, "account-checking-1");
+
+    check_with_bank(&setup, vec![sync_page()], 0).await;
+    assert_eq!(testing::transactions(&path).len(), 1);
+    let record = setup.job(Job::BankPoll).await.unwrap();
+    assert!(record.last_ok);
+    assert_eq!(record.next_try_at, at(2), "the history is still loading");
+
+    check_with_bank(&setup, vec![], 1).await;
+    assert_eq!(setup.job(Job::BankPoll).await.unwrap().last_run_at, at(0));
+
+    check_with_bank(&setup, vec![sync_page()], 2).await;
+    assert_eq!(setup.job(Job::BankPoll).await.unwrap().next_try_at, at(4));
+
+    check_with_bank(&setup, vec![complete_page()], 4).await;
+    assert_eq!(testing::transactions(&path).len(), 3);
+    assert_eq!(
+        setup.job(Job::BankPoll).await.unwrap().next_try_at,
+        at(4 + 4 * 60),
+        "the history is complete"
+    );
+}
+
+#[tokio::test]
+async fn a_loading_connection_is_read_again_after_2_minutes_and_a_failed_one_still_after_15() {
+    use crate::plaid::tests::Reply;
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    for (item, token) in [
+        ("item-1", "sentinel-loading-token"),
+        ("item-2", "sentinel-failed-token"),
+    ] {
+        let connection = testing::add_connection(&path, item, token);
+        testing::add_account(&path, connection, "account-checking-1");
+    }
+    // The first connection's fetch, then its state read, then the second connection's fetch.
+    let replies = vec![sync_page(), item_page(), Reply::status(500, "{}")];
+    check_with_bank(&setup, replies, 0).await;
+    let record = setup.job(Job::BankPoll).await.unwrap();
+    assert!(!record.last_ok);
+    assert_eq!(record.next_try_at, at(2), "the loading connection is first");
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 2).await;
+    assert_eq!(tokens, ["sentinel-loading-token"]);
+    assert_eq!(setup.job(Job::BankPoll).await.unwrap().next_try_at, at(15));
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 15).await;
+    assert_eq!(tokens, ["sentinel-failed-token"]);
+}
+
+#[tokio::test]
+async fn a_loading_connection_never_makes_a_complete_one_be_read_again() {
+    use crate::storage::testing;
+    let setup = Setup::new();
+    let path = setup.dir.path().join(DATABASE_FILE);
+    for (item, token) in [
+        ("item-1", "sentinel-loading-token"),
+        ("item-2", "sentinel-complete-token"),
+    ] {
+        let connection = testing::add_connection(&path, item, token);
+        testing::add_account(&path, connection, "account-checking-1");
+    }
+    // The first connection's fetch, then its state read, then the second connection's fetch.
+    let replies = vec![sync_page(), item_page(), complete_page()];
+    check_with_bank(&setup, replies, 0).await;
+    let record = setup.job(Job::BankPoll).await.unwrap();
+    assert!(record.last_ok);
+    assert_eq!(record.next_try_at, at(2), "the loading connection is first");
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 2).await;
+    assert_eq!(tokens, ["sentinel-loading-token"]);
+    assert_eq!(
+        setup.job(Job::BankPoll).await.unwrap().next_try_at,
+        at(4 * 60),
+        "the connection with a complete history is due 4 hours after its sync"
     );
 }
 
@@ -460,7 +544,7 @@ async fn a_failed_connection_is_not_tried_again_by_a_poll_made_due_less_than_15_
     let second = testing::add_connection(&path, "item-2", "sentinel-second-token");
     testing::add_account(&path, second, "account-checking-1");
     make_poll_due(&path);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 2).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
 }
 
@@ -471,18 +555,18 @@ async fn a_healthy_connection_is_synced_4_hours_after_its_sync_though_a_poll_ran
     let path = setup.dir.path().join(DATABASE_FILE);
     let first = testing::add_connection(&path, "item-1", "sentinel-first-token");
     testing::add_account(&path, first, "account-checking-1");
-    check_with_bank(&setup, vec![sync_page()], 0).await;
+    check_with_bank(&setup, vec![complete_page()], 0).await;
     let second = testing::add_connection(&path, "item-2", "sentinel-second-token");
     testing::add_account(&path, second, "account-checking-1");
     make_poll_due(&path);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 101).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 101).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
     assert_eq!(
         setup.job(Job::BankPoll).await.unwrap().next_try_at,
         at(4 * 60),
         "the next poll is when the first connection is due"
     );
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 4 * 60).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 4 * 60).await;
     assert_eq!(tokens, ["sentinel-first-token"]);
 }
 
@@ -506,7 +590,7 @@ async fn a_failed_connection_is_tried_again_15_minutes_after_its_own_failure_tho
         at(15),
         "the next poll is when the first connection is due"
     );
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 15).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 15).await;
     assert_eq!(tokens, ["sentinel-first-token"]);
 }
 
@@ -563,9 +647,9 @@ async fn a_bank_connected_while_the_poll_runs_is_read_at_the_next_check() {
              VALUES ('sandbox', 'item-2', 'sentinel-second-token', NEW.created_batch_id);
          END;",
     );
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 0).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 0).await;
     assert_eq!(tokens, ["sentinel-first-token"]);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 1).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 1).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
 }
 
@@ -590,7 +674,7 @@ async fn a_connection_repaired_after_it_failed_in_the_running_poll_is_read_at_th
         ),
     );
     check_with_bank(&setup, vec![Reply::status(500, "{}")], 0).await;
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 1).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 1).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
 }
 
@@ -617,10 +701,10 @@ async fn a_connection_repaired_while_the_poll_syncs_it_is_read_at_the_next_check
     let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
     testing::add_account(&path, connection, "account-checking-1");
     repair_during_the_poll(&path, "item-1", "item-1", 0);
-    check_with_bank(&setup, vec![sync_page()], 0).await;
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 1).await;
+    check_with_bank(&setup, vec![complete_page()], 0).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 1).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 2).await;
     assert_eq!(tokens, [""; 0], "the repair was read");
 }
 
@@ -631,14 +715,14 @@ async fn a_connection_repaired_while_the_poll_syncs_another_is_read_at_the_next_
     let path = setup.dir.path().join(DATABASE_FILE);
     let first = testing::add_connection(&path, "item-1", "sentinel-first-token");
     testing::add_account(&path, first, "account-checking-1");
-    check_with_bank(&setup, vec![sync_page()], 0).await;
+    check_with_bank(&setup, vec![complete_page()], 0).await;
     let second = testing::add_connection(&path, "item-2", "sentinel-second-token");
     testing::add_account(&path, second, "account-checking-1");
     make_poll_due(&path);
     repair_during_the_poll(&path, "item-2", "item-1", 5);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 5).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 5).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 6).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 6).await;
     assert_eq!(tokens, ["sentinel-first-token"]);
 }
 
@@ -660,9 +744,9 @@ async fn a_failed_connection_is_tried_again_15_minutes_after_its_failure_though_
         "CREATE TRIGGER test_fail_record BEFORE UPDATE ON scheduled_jobs
          BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
     );
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 5).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 5).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 15).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 15).await;
     assert_eq!(tokens, ["sentinel-first-token"]);
 }
 
@@ -684,7 +768,7 @@ async fn a_bank_connected_after_a_restore_is_read_at_the_next_check() {
     let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
     testing::add_account(&path, connection, "account-checking-1");
     make_poll_due(&path);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 1002).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 1002).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
 }
 
@@ -699,7 +783,7 @@ async fn a_bank_connected_after_a_restore_of_a_backup_with_no_poll_is_read_at_th
     let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
     testing::add_account(&path, connection, "account-checking-1");
     make_poll_due(&path);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 2).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
 }
 
@@ -710,7 +794,7 @@ async fn a_bank_connected_while_the_poll_waits_to_save_its_run_is_read_at_the_ne
     let path = setup.dir.path().join(DATABASE_FILE);
     let first = testing::add_connection(&path, "item-1", "sentinel-first-token");
     testing::add_account(&path, first, "account-checking-1");
-    check_with_bank_tokens(&setup, vec![sync_page()], 0).await;
+    check_with_bank_tokens(&setup, vec![complete_page()], 0).await;
     make_poll_due(&path);
     // The connect holds the write lock while the poll, which has nothing to sync, ends and waits to save its run.
     let connect = rusqlite::Connection::open(&path).unwrap();
@@ -726,7 +810,7 @@ async fn a_bank_connected_while_the_poll_waits_to_save_its_run_is_read_at_the_ne
         connect.execute_batch("COMMIT").unwrap();
     });
     assert!(tokens.is_empty());
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 2).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
 }
 
@@ -753,7 +837,7 @@ async fn a_bank_connected_after_a_poll_that_could_not_be_recorded_is_read_at_the
     let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
     testing::add_account(&path, connection, "account-checking-1");
     make_poll_due(&path);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 4 * 60 + 1).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 4 * 60 + 1).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
 }
 
@@ -812,9 +896,9 @@ async fn a_bank_connected_after_a_first_poll_that_could_not_be_recorded_is_read_
     let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
     testing::add_account(&path, connection, "account-checking-1");
     make_poll_due(&path);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 2).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 3).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 3).await;
     assert_eq!(tokens, [""; 0], "a bank that was read is not read again");
 }
 
@@ -829,7 +913,7 @@ async fn a_bank_connected_while_a_poll_that_could_not_read_the_connections_waits
     let path = setup.dir.path().join(DATABASE_FILE);
     let first = testing::add_connection(&path, "item-1", "sentinel-first-token");
     testing::add_account(&path, first, "account-checking-1");
-    check_with_bank_tokens(&setup, vec![sync_page()], 0).await;
+    check_with_bank_tokens(&setup, vec![complete_page()], 0).await;
     execute(&path, UNREADABLE);
     make_poll_due(&path);
     // The connect holds the write lock while the poll fails to read the connections and waits to save its run. The connections can be read again once the connect is saved.
@@ -851,7 +935,7 @@ async fn a_bank_connected_while_a_poll_that_could_not_read_the_connections_waits
     assert!(tokens.is_empty());
     let record = setup.job(Job::BankPoll).await.unwrap();
     assert!(!record.last_ok, "the poll could not read the connections");
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 2).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 2).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
 }
 
@@ -922,9 +1006,9 @@ async fn an_unrecorded_poll_runs_again_when_the_clock_is_set_back_before_it() {
     let connection = testing::add_connection(&path, "item-1", "sentinel-access-token");
     testing::add_account(&path, connection, "account-checking-1");
     fail_to_record_the_poll(&path);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 1000).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 1000).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 0).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 0).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
 }
 
@@ -946,7 +1030,7 @@ async fn a_bank_connected_while_another_fails_in_the_poll_is_read_at_the_next_ch
     );
     let tokens = check_with_bank_tokens(&setup, vec![Reply::status(500, "{}")], 0).await;
     assert_eq!(tokens, ["sentinel-first-token"]);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 1).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 1).await;
     assert_eq!(tokens, ["sentinel-second-token"]);
 }
 
@@ -964,9 +1048,9 @@ async fn a_failed_connection_is_tried_again_15_minutes_later_though_the_stored_p
     // The clock is set back 10 minutes, and the poll that then runs cannot be recorded.
     let tokens = check_with_bank_tokens(&setup, vec![Reply::status(500, "{}")], 90).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 104).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 104).await;
     assert_eq!(tokens, [""; 0], "not tried before 15 minutes");
-    let tokens = check_with_bank_tokens(&setup, vec![sync_page()], 105).await;
+    let tokens = check_with_bank_tokens(&setup, vec![complete_page()], 105).await;
     assert_eq!(tokens, ["sentinel-access-token"]);
 }
 
