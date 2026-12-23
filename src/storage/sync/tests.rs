@@ -3003,7 +3003,9 @@ fn a_mark_between_two_purchases_is_undone_after_the_new_feed_sends_one_old_ident
     assert_eq!(setup.counted_amounts(), [500]);
     let mark = batch.unwrap();
     setup
-        .owner(Operation::Undo, move |journal| journal.owner_undo(mark))
+        .owner(Operation::Undo, move |journal| {
+            journal.owner_undo_with_marks(mark)
+        })
         .unwrap();
     assert_eq!(setup.counted_amounts(), [500, 500]);
 }
@@ -3455,7 +3457,9 @@ fn the_undo_of_a_mark_follows_the_kept_purchase_to_the_new_feed_s_copy() {
     );
     assert_eq!(setup.counted_amounts(), [600]);
     let mark = batch.unwrap();
-    let undone = setup.owner(Operation::Undo, move |journal| journal.owner_undo(mark));
+    let undone = setup.owner(Operation::Undo, move |journal| {
+        journal.owner_undo_with_marks(mark)
+    });
     assert!(matches!(
         undone,
         Err(StorageError::UndoWouldCountTwice { .. })
@@ -3508,7 +3512,9 @@ fn the_undo_of_a_mark_across_an_ended_and_a_live_feed_is_refused_when_it_would_c
     );
     assert_eq!(setup.counted_amounts(), [500]);
     let mark = batch.unwrap();
-    let undone = setup.owner(Operation::Undo, move |journal| journal.owner_undo(mark));
+    let undone = setup.owner(Operation::Undo, move |journal| {
+        journal.owner_undo_with_marks(mark)
+    });
     assert!(
         matches!(undone, Err(StorageError::UndoWouldCountTwice { .. })),
         "each feed reports one purchase of 5.00"
@@ -3534,7 +3540,9 @@ fn the_undo_of_a_mark_on_a_copy_whose_link_moved_to_the_ended_feed_s_purchase_co
     assert_eq!(setup.counted_amounts(), [500]);
     let mark = batch.unwrap();
     setup
-        .owner(Operation::Undo, move |journal| journal.owner_undo(mark))
+        .owner(Operation::Undo, move |journal| {
+            journal.owner_undo_with_marks(mark)
+        })
         .unwrap();
     assert_eq!(setup.counted_amounts(), [500]);
 }

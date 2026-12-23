@@ -4,8 +4,7 @@ use crate::money::Cents;
 use crate::ops::{Agent, Caller, OpError, PAGE};
 use crate::plaid::{Changes, History, Removed, Skipped, Transaction};
 use crate::storage::testing::{
-    add_account, add_connection, add_spending_category, classify, connection, mark_duplicate,
-    transactions,
+    add_account, add_connection, add_spending_category, classify, connection, transactions,
 };
 use crate::storage::{
     self, AccountId, CategoryId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, Opened,
@@ -120,7 +119,7 @@ impl Setup {
     /// 2 checking, 2,500.00 received, 2026-03-02, posted.
     /// 3 savings, 45.99 spent, 2026-03-03, posted, in Zebra market.
     /// 4 checking, 8.00 spent, 2026-03-04, pending.
-    /// 5 savings, 12.50 spent, 2026-03-05, posted, marked as a duplicate of 3.
+    /// 5 savings, 12.50 spent, 2026-03-05, posted.
     /// 6 checking, 30.00 spent, 2026-03-06, posted, removed by its source.
     async fn six(&self) -> CategoryId {
         let mut pending = posted("t4", "checking", 800, "2026-03-04", "starbucks reserve");
@@ -138,7 +137,6 @@ impl Setup {
         )
         .await;
         self.sync(Vec::new(), &["t6"]).await;
-        mark_duplicate(&self.path, TransactionId(5), TransactionId(3));
         let groceries = add_spending_category(&self.path, "Zebra market");
         classify(&self.path, TransactionId(3), groceries);
         CategoryId(groceries)
@@ -258,7 +256,6 @@ async fn find_lists_every_transaction_and_says_which_are_counted() {
     assert_eq!(three.authorized_date, None);
     assert_eq!(three.state, TransactionState::Posted);
     assert_eq!(three.category, Some(groceries));
-    assert_eq!(three.duplicate_of, None);
     assert!(three.counted);
     assert_eq!(
         row(2).amount,
@@ -267,8 +264,6 @@ async fn find_lists_every_transaction_and_says_which_are_counted() {
     );
     assert_eq!(row(4).state, TransactionState::Pending);
     assert!(!row(4).counted, "a pending transaction is not counted");
-    assert_eq!(row(5).duplicate_of, Some(TransactionId(3)));
-    assert!(!row(5).counted, "a duplicate is not counted");
     assert!(
         !row(6).counted,
         "a transaction with no live link is not counted"
@@ -380,12 +375,12 @@ async fn find_filters_by_whether_a_transaction_is_counted() {
         counted: Some(true),
         ..FindRequest::default()
     };
-    assert_eq!(s.ids(counted).await, [3, 2, 1]);
+    assert_eq!(s.ids(counted).await, [5, 3, 2, 1]);
     let not_counted = FindRequest {
         counted: Some(false),
         ..FindRequest::default()
     };
-    assert_eq!(s.ids(not_counted).await, [6, 5, 4]);
+    assert_eq!(s.ids(not_counted).await, [6, 4]);
 }
 
 #[tokio::test]
@@ -434,7 +429,6 @@ async fn bank_text_appears_only_in_its_field_cleaned_and_cut_at_200_characters()
             "bank_text",
             "category",
             "counted",
-            "duplicate_of",
             "id",
             "posted_date",
             "state",

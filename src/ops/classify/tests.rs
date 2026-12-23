@@ -454,13 +454,10 @@ async fn only_a_category_that_is_offered_is_assigned() {
 #[tokio::test]
 async fn a_transaction_outside_the_queue_is_refused() {
     let engine = engine();
-    let duplicate = engine.add("SHOP");
-    let original = engine.add("SHOP");
-    testing::mark_duplicate(&engine.path, duplicate, original);
     let unreported = engine.add("SHOP");
     testing::end_links(&engine.path, unreported);
     let caller = engine.agent(KeyKind::Full).await;
-    for transaction in [duplicate, unreported, TransactionId(999)] {
+    for transaction in [unreported, TransactionId(999)] {
         let refused = engine
             .classify(&caller, vec![only(transaction, GROCERIES)], false)
             .await;

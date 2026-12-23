@@ -12,6 +12,7 @@
 - **Amended:** 2026-12-21, a release is refused while an issue with the label `money-loss` is open; ticket #214 builds the check (decision 14)
 - **Amended:** 2026-12-22, the systems the tests run on are named by ADR-0026 decision 22, not here (decision 5) (#346)
 - **Amended:** 2026-12-22, the release workflow checks for an open `money-loss` issue before it builds (decision 14) (#214)
+- **Amended:** 2026-12-23, by the owner's decision in chat on that date, a release is tagged only after a green run of the live Sandbox workflow on the release commit, started by hand (decision 15) ([#386](https://github.com/quiet-node/bagang/issues/386))
 
 ## Context
 
@@ -49,6 +50,7 @@ The following was checked on 2026-12-08, for the install script.
 12. **The Linux programs are built on the oldest Ubuntu runner that GitHub still lists,** so that they link against an older C library and run on more systems. On 2026-12-08 that is Ubuntu 22.04: `ubuntu-22.04` builds `x86_64-unknown-linux-gnu`, and `ubuntu-22.04-arm` builds `aarch64-unknown-linux-gnu`. Each target is built natively on a runner of its own architecture, so the built-in SQLite needs no cross toolchain; `aarch64-apple-darwin` is built on `macos-latest`. The Linux programs need glibc 2.34 or later (Results). The agent that leads the work accepts that floor on 2026-12-08, with no musl target: Debian 11 is past its support, and Ubuntu 22.04 and later meet it. The install test on a clean Linux system ([#74](https://github.com/quiet-node/bagang/issues/74)) checks it, and a system there that the floor shuts out reopens the choice.
 13. **The install command downloads the script and runs it:** `curl -fsSL https://raw.githubusercontent.com/quiet-node/bagang/main/install.sh | sh`. Once the domain of [#26](https://github.com/quiet-node/bagang/issues/26) exists it becomes `curl -fsSL https://bagang.dev/install.sh | sh`. The README and the tickets write these forms only.
 14. **A release is refused while an issue with the label `money-loss` is open.** The label marks a ticket for a purchase that is counted wrong, or money that is lost or doubled, so a release never ships with a known money bug. The release workflow checks this before it builds anything: the job `money-loss` in `.github/workflows/release.yml` runs `.github/scripts/money_loss.py open`, which fails and names each such issue, and every build job needs that job ([ADR-0026](0026-test-strategy-and-engineering-standards.md) decision 29, ticket #214).
+15. **A release is tagged only after a green Sandbox run.** The owner or the agent that leads the work starts the live Sandbox workflow (`plaid-sandbox.yml`) on the default branch at the commit to release, and reads the result before the tag is pushed. A failed run stops the release until the cause is fixed and a run is green ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 4, ticket #386). The release workflow does not start or check the run.
 
 ## Alternatives considered
 

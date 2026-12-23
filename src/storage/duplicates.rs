@@ -8,6 +8,13 @@ use serde_json::json;
 
 impl Journal<'_> {
     /// Marks `transaction` as a duplicate of `of`, and journals the mark on `transaction`. Its category and links are kept. The same mark made again changes nothing and returns false. A transaction marked as a duplicate of another transaction, a transaction named as a duplicate of itself, a pending transaction, whose mark would not pass to its posted version, and a kept transaction that is not counted are refused. The two may be in different accounts and of different amounts.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "called by tests only until #371 removes the duplicate mark from storage"
+        )
+    )]
     pub(crate) fn mark_duplicate(
         &mut self,
         transaction: TransactionId,
@@ -47,7 +54,14 @@ impl Journal<'_> {
         Ok(true)
     }
 
-    /// Ends the duplicate mark of `transaction`, and journals it on `transaction`, on the owner's word that it and `from` are two purchases (ADR-0006 decision 9). `from` is the transaction that bank link moves made after the mark lead to from the kept transaction, which the refusal of the owner's undo of the mark names with [`super::CountedTwice::Moved`], or the kept transaction itself while no link moved, as after the owner's undo of a separation, when the mark's own batch has changed since and only a separation ends the mark again. Any other `from`, or a later mark on the path, is refused: the owner undoes that mark first. It is refused with [`StorageError::SeparationWouldCountTwice`] while `transaction`, counted again, would count its purchase, or the purchase of the kept transaction, more often than the live source that reports the most of its copies. A transaction marked as a duplicate of none changes nothing and returns false. The owner's undo of the separation marks `transaction` again as a duplicate of the kept transaction, and is refused while that transaction is not counted, as a new mark is, as it is after the link moves the separation answers until a live source links it again: the owner's way back is then a new mark of `transaction` onto `from`.
+    /// Ends the duplicate mark of `transaction`, and journals it on `transaction`, on the owner's word that it and `from` are two purchases (ADR-0006 decision 9). `from` is the transaction that bank link moves made after the mark lead to from the kept transaction, which the refusal of the owner's undo of the mark names with [`super::CountedTwice::Moved`], or the kept transaction itself while no link moved, as after the owner's undo of a separation, when the mark's own batch has changed since and only a separation ends the mark again. Any other `from`, or a later mark on the path, is refused: the owner undoes that mark first. It is refused with [`StorageError::SeparationWouldCountTwice`] while `transaction`, counted again, would count its purchase, or the purchase of the kept transaction, more often than the live source that reports the most of its copies. A transaction marked as a duplicate of none changes nothing and returns false. No command calls this since the upgrade step that ends every mark, and the owner undo command refuses a separation made before it. The undo that the tests of this code still reach marks `transaction` again as a duplicate of the kept transaction, and is refused while that transaction is not counted, as a new mark is, as it is after the link moves the separation answers until a live source links it again: the owner's way back is then a new mark of `transaction` onto `from`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "called by tests only until #371 removes the duplicate mark from storage"
+        )
+    )]
     pub(crate) fn separate_purchases(
         &mut self,
         transaction: TransactionId,
