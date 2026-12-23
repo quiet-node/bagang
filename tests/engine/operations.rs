@@ -1024,6 +1024,28 @@ fn the_overview_answers_a_read_only_or_full_key_and_a_sorter_s_refusal_is_logged
 }
 
 #[test]
+fn the_overview_names_a_bank_that_is_still_loading_and_not_a_removed_one() {
+    let e = engine();
+    let period = ["overview", "--from", "2026-03-01", "--to", "2026-03-31"];
+    let still_loading = || {
+        let output = agent(&e.folders, &e.read_only, &period);
+        assert!(output.status.success(), "{output:?}");
+        printed(&output)["data"]["still_loading"].clone()
+    };
+    seed::bank(&e.folders, Some("Test Bank"), true);
+    assert_eq!(still_loading(), serde_json::json!([]));
+    let bank: i64 = seed::bank(&e.folders, Some("Test Bank"), false)
+        .parse()
+        .unwrap();
+    let notice = still_loading();
+    assert_eq!(notice.as_array().map(Vec::len), Some(1), "{notice}");
+    assert_eq!(notice[0]["connection"], bank);
+    assert_eq!(notice[0]["last_sync_failed"], false);
+    let warning = notice[0]["warning"].as_str().unwrap();
+    assert!(warning.contains("can still be too low"), "{warning}");
+}
+
+#[test]
 fn a_sorter_s_overview_refusal_is_logged_with_no_key_and_no_bank_text_while_bank_text_is_stored() {
     let e = engine();
     let account = seed::account(&e.folders, "Checking");
