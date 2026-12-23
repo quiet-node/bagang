@@ -1,4 +1,4 @@
-use super::{LostConnection, RestoreError, Temporary, copy_backup, replace};
+use super::{LostConnection, RestoreError, replace};
 use crate::plaid::Environment;
 use crate::storage::backup::{Kind, back_up, before_upgrade};
 use crate::storage::keys::Key;
@@ -10,12 +10,11 @@ use crate::storage::{
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
-use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::fs;
-use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -395,6 +394,9 @@ fn make_pipe(path: &Path) {
 /// How long an operation on a named pipe may run before it counts as waiting for a writer.
 const WRITER_LIMIT: Duration = Duration::from_secs(10);
 
+/// How long a test may go on with a path that is swapped all the time.
+const SWAPS_LIMIT: Duration = Duration::from_secs(60);
+
 /// The answer of `work`, which is given `path`. When `work` still waits for a writer of the named pipe there after `WRITER_LIMIT`, the pipe gets one, so the waiting thread ends, and the test fails.
 async fn without_a_writer<T>(path: &Path, work: impl Future<Output = T>) -> T {
     match tokio::time::timeout(WRITER_LIMIT, work).await {
@@ -407,9 +409,10 @@ async fn without_a_writer<T>(path: &Path, work: impl Future<Output = T>) -> T {
     }
 }
 
-/// Asserts that the check before a restore of `file`, and the restore itself, are refused because it is not a regular file, without waiting for a writer.
+/// Asserts that the check before a restore of `file`, and the restore itself, are refused because it is not a regular file, without waiting for a writer and with nothing left beside the database.
 async fn assert_refused_as_not_a_regular_file(setup: &Setup, file: &Path) {
     let refused = |error: &RestoreError| matches!(error, RestoreError::NotABackup { file: named, reason } if named == file && *reason == "it is not a regular file");
+    let before = names(setup.dir.path());
     let error = without_a_writer(file, setup.lost_connections(file, None))
         .await
         .unwrap_err();
@@ -418,6 +421,29 @@ async fn assert_refused_as_not_a_regular_file(setup: &Setup, file: &Path) {
         .await
         .unwrap_err();
     assert!(refused(&error), "the restore of {file:?}: {error}");
+    assert_eq!(names(setup.dir.path()), before, "{file:?}");
+}
+
+/// The header of a SQLite database of `pages` pages of 4096 bytes, whose byte 19, the read version, is `read_version`: 2 in write-ahead mode, else 1.
+fn header(pages: u32, read_version: u8) -> [u8; 100] {
+    let mut header = [0; 100];
+    header[..16].copy_from_slice(b"SQLite format 3\0");
+    header[16..18].copy_from_slice(&4096_u16.to_be_bytes());
+    header[18..20].fill(read_version);
+    header[28..32].copy_from_slice(&pages.to_be_bytes());
+    header
+}
+
+/// Swaps the files at `one` and `other` over and over, until the answer is dropped.
+fn keep_swapping(one: &Path, other: &Path) -> mpsc::Sender<()> {
+    let (running, ended) = mpsc::channel();
+    let (one, other) = (one.to_path_buf(), other.to_path_buf());
+    std::thread::spawn(move || {
+        while ended.try_recv() == Err(TryRecvError::Empty)
+            && renameat_with(CWD, &one, CWD, &other, RenameFlags::EXCHANGE).is_ok()
+        {}
+    });
+    running
 }
 
 #[tokio::test]
@@ -460,60 +486,40 @@ async fn a_pipe_a_folder_a_device_or_a_socket_is_refused_and_a_backup_and_a_rest
 }
 
 #[tokio::test]
-async fn a_path_swapped_while_it_is_copied_is_judged_by_the_file_that_was_opened() {
-    let dir = tempfile::tempdir().unwrap();
-    let (path, other, copy, pipe) = (
-        dir.path().join("backup"),
-        dir.path().join("other"),
-        dir.path().join("copy"),
-        dir.path().join("pipe"),
+async fn a_path_swapped_during_the_check_is_judged_by_the_file_that_was_opened() {
+    let setup = Setup::new().await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (path, other, pipe) = (
+        elsewhere.path().join("backup"),
+        elsewhere.path().join("other"),
+        elsewhere.path().join("pipe"),
     );
-    fs::write(&path, "a backup").unwrap();
+    // A header in write-ahead mode has a refusal of its own, which shows that the header was read from this file and not from the pipe.
+    fs::write(&path, header(1, 2)).unwrap();
     make_pipe(&pipe);
     // A second name of the pipe, so `pipe` still names it while the swaps go on.
     fs::hard_link(&pipe, &other).unwrap();
-    // The copies go into a pipe that is read here, as a sync to disk for each of them would take too long. A pipe cannot be synced, so a copy that is made ends with a storage error.
-    make_pipe(&copy);
-    let mut copied_bytes = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
-        .open(&copy)
-        .unwrap();
     let started = Instant::now();
-    let copies = tokio::task::spawn_blocking(move || {
-        // The swaps end once `running` is dropped, also when an assertion below fails.
-        let (running, ended) = mpsc::channel::<()>();
-        let swapped = path.clone();
-        let swaps = std::thread::spawn(move || {
-            while ended.try_recv() == Err(TryRecvError::Empty) {
-                renameat_with(CWD, &swapped, CWD, &other, RenameFlags::EXCHANGE).unwrap();
-            }
-        });
-        let (mut copied, mut refused) = (0, 0);
-        // A type read from the path and not from the open file is wrong only when a swap falls between the two, about once in a thousand copies.
-        while copied < 5000 || refused < 5000 {
-            let outcome = copy_backup(&path, &copy);
-            // `without_a_writer` frees a copy that waits only once, and the next one would wait for good.
-            assert!(started.elapsed() < WRITER_LIMIT, "the copies took too long");
-            match outcome {
-                Ok(()) | Err(RestoreError::Storage(_)) => {
-                    let mut bytes = [0; 16];
-                    let read = copied_bytes.read(&mut bytes).unwrap();
-                    assert_eq!(&bytes[..read], b"a backup");
-                    copied += 1;
-                }
-                Err(RestoreError::NotABackup { reason, .. }) => {
-                    assert_eq!(reason, "it is not a regular file");
-                    refused += 1;
-                }
-                Err(error) => panic!("{error}"),
-            }
+    let _swaps = keep_swapping(&path, &other);
+    let (mut read, mut refused) = (0, 0);
+    // A type read from the path and not from the open file is wrong only when a swap falls between the two, about once in a thousand checks.
+    while read < 5000 || refused < 5000 {
+        assert!(started.elapsed() < SWAPS_LIMIT, "the checks took too long");
+        let error = without_a_writer(&pipe, setup.lost_connections(&path, None))
+            .await
+            .unwrap_err();
+        match error {
+            RestoreError::NotABackup {
+                reason: "it is a live database, not a backup",
+                ..
+            } => read += 1,
+            RestoreError::NotABackup {
+                reason: "it is not a regular file",
+                ..
+            } => refused += 1,
+            error => panic!("{error}"),
         }
-        drop(running);
-        swaps.join().unwrap();
-    });
-    without_a_writer(&pipe, copies).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -564,25 +570,97 @@ async fn a_refused_file_leaves_nothing_beside_the_database() {
     }
 }
 
-#[cfg(target_os = "linux")]
+/// Names the folder of the files that `a_copy_that_does_not_fit_is_a_failure_that_changes_nothing` makes, in the process it starts.
+const LARGE_FILES: &str = "BAGANG_TEST_LARGE_FILES";
+
 #[tokio::test]
-async fn a_disk_too_full_for_the_copy_is_a_failure_that_changes_nothing() {
+async fn a_copy_that_does_not_fit_is_a_failure_that_changes_nothing() {
+    // Both are sparse, so they take no room themselves.
+    let files = [
+        // 8 TiB, more than the disk has free.
+        ("larger-than-the-disk", 1 << 31, "no room"),
+        // 256 MiB, more than the process started below may write to one file, which stops the copy as a disk that fills up meanwhile does.
+        ("larger-than-the-limit", 1 << 16, "File too large"),
+    ];
+    let Some(folder) = std::env::var_os(LARGE_FILES) else {
+        let folder = tempfile::tempdir().unwrap();
+        for (name, pages, _) in files {
+            let path = folder.path().join(name);
+            fs::write(&path, header(pages, 1)).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(u64::from(pages) * 4096).unwrap();
+        }
+        // The limit counts blocks of 512 bytes, or of 1024 in some shells. With its signal ignored, a write over it fails and does not end the process.
+        let run = Command::new("sh")
+            .args(["-c", r#"trap '' XFSZ; ulimit -f 131072; exec "$0" "$@""#])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::restore::tests::a_copy_that_does_not_fit_is_a_failure_that_changes_nothing",
+            ])
+            .env(LARGE_FILES, folder.path())
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && printed.contains("1 passed"),
+            "{printed}"
+        );
+        return;
+    };
     let setup = Setup::new().await;
     let (file, stored) = (setup.file(), keys(&setup.database).await);
     let (before, content) = (names(setup.dir.path()), fs::read(&file).unwrap());
-    let copy = Temporary::create(&file).unwrap();
-    // Every write to this device fails as on a full disk.
-    fs::remove_file(&copy.0).unwrap();
-    symlink("/dev/full", &copy.0).unwrap();
-    let copied = copy_backup(&setup.backup, &copy.0);
-    drop(copy);
-    assert!(
-        matches!(copied, Err(RestoreError::Storage(_))),
-        "a full disk says nothing about the backup: {copied:?}"
-    );
-    assert_eq!(names(setup.dir.path()), before, "the copy is removed");
+    for (name, _, expected) in files {
+        let large = Path::new(&folder).join(name);
+        for failed in [
+            setup.lost_connections(&large, None).await.map(|_| ()),
+            setup.restore(&large).await.map(|_| ()),
+        ] {
+            let shown = format!("{failed:?}");
+            assert!(
+                matches!(failed, Err(RestoreError::Storage(_))) && shown.contains(expected),
+                "a full disk says nothing about the backup {name}: {shown}"
+            );
+            assert_eq!(names(setup.dir.path()), before, "{name}");
+        }
+    }
     assert_eq!(fs::read(&file).unwrap(), content);
     assert_eq!(keys(&setup.database).await, stored);
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_as_long_as_its_header_states_is_refused() {
+    let setup = Setup::new().await;
+    let content = fs::read(&setup.backup).unwrap();
+    let longer = setup.dir.path().join("longer.db");
+    fs::write(&longer, [&content[..], &[0; 4096]].concat()).unwrap();
+    let shorter = setup.dir.path().join("shorter.db");
+    fs::write(&shorter, &content[..content.len() - 4096]).unwrap();
+    let before = names(setup.dir.path());
+    for file in [&longer, &shorter] {
+        for refused in [
+            setup.lost_connections(file, None).await.map(|_| ()),
+            setup.restore(file).await.map(|_| ()),
+        ] {
+            assert!(
+                matches!(refused, Err(RestoreError::NotABackup { reason, .. }) if reason == "its size is not the size it states"),
+                "{file:?}: {refused:?}"
+            );
+            assert_eq!(names(setup.dir.path()), before, "{file:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_check_before_a_restore_waits_for_a_running_backup_or_restore() {
+    let setup = Setup::new().await;
+    let running = setup.database.maintenance.lock().await;
+    let mut check = std::pin::pin!(setup.lost_connections(&setup.backup, None));
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut check).await;
+    assert!(early.is_err(), "two copies at once: {early:?}");
+    drop(running);
+    assert_eq!(check.await.unwrap(), []);
 }
 
 /// The locks this process holds on the file at `path`.
@@ -624,6 +702,49 @@ async fn the_live_database_is_refused_as_a_backup_and_keeps_its_locks() {
         let error = setup.restore(named).await.unwrap_err();
         assert!(refused(&error), "the restore of {named:?}: {error}");
         assert_eq!(held(), before, "after the restore of {named:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_path_swapped_for_the_live_database_leaves_its_locks() {
+    let setup = Setup::new().await;
+    let file = setup.file();
+    let mut shared = file.clone().into_os_string();
+    shared.push("-shm");
+    let shared = PathBuf::from(shared);
+    let held = || (locks_on(&file), locks_on(&shared));
+    let before = held();
+    let started = Instant::now();
+    for live in [&file, &shared] {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (path, link) = (
+            elsewhere.path().join("backup"),
+            elsewhere.path().join("link"),
+        );
+        fs::write(&path, "not a database").unwrap();
+        symlink(live, &link).unwrap();
+        let _swaps = keep_swapping(&path, &link);
+        // A swap falls between the look at the path and the opening of the file about once in thirty calls.
+        for _ in 0..500 {
+            assert!(started.elapsed() < SWAPS_LIMIT, "the calls took too long");
+            for refused in [
+                setup.lost_connections(&path, None).await.map(|_| ()),
+                setup.restore(&path).await.map(|_| ()),
+            ] {
+                assert!(
+                    matches!(
+                        refused,
+                        Err(RestoreError::NotABackup {
+                            reason: "it is not a database" | "it is a live database, not a backup",
+                            ..
+                        })
+                    ),
+                    "{refused:?}"
+                );
+            }
+        }
+        assert_eq!(held(), before, "after the swaps with {live:?}");
     }
 }
 
