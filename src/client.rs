@@ -516,7 +516,10 @@ async fn follow(
                 return Ok(ExitCode::from(ENGINE_ERROR));
             }
             _ => {
-                eprintln!("{}", cancelled_notice(view.error_code.as_deref(), resume));
+                eprintln!(
+                    "{}",
+                    cancelled_notice(view.error_code.as_deref(), resume, connects)
+                );
                 println!("{}", answered.body);
                 return Ok(ExitCode::from(ENGINE_ERROR));
             }
@@ -580,17 +583,24 @@ fn expired_notice(resume: &str, connects: bool) -> String {
     notice
 }
 
-/// What the command says when the sign-in it follows was cancelled: by the owner, or because it failed at Plaid, with Plaid's error `code` when the engine kept one. Plaid offers no way to close its page, so the notice warns against the old address.
-fn cancelled_notice(code: Option<&str>, resume: &str) -> String {
+/// What the command says when the sign-in it follows was cancelled: because it failed at Plaid, with Plaid's error `code` when the engine kept one, or by the owner, a restore, or, for a repair, the removal of its connection. A repair of a removed connection is refused, so the notice then names a new connect. Plaid offers no way to close its page, so the notice warns against the old address.
+fn cancelled_notice(code: Option<&str>, resume: &str, connects: bool) -> String {
     let ended = match code {
         Some(code) => {
             let code = shown(code);
-            format!("The sign-in ended because it failed at Plaid with the error code {code}.")
+            format!(
+                "The sign-in ended because it failed at Plaid with the error code {code}. To try again, run {resume} again"
+            )
         }
-        None => "The sign-in ended: it was cancelled, or it failed at Plaid.".to_owned(),
+        None if connects => format!(
+            "The sign-in ended: it was cancelled, or it failed at Plaid. To try again, run {resume} again"
+        ),
+        None => format!(
+            "The sign-in ended: it was cancelled, it failed at Plaid, or its connection was removed. If the connection was removed, run bagang bank connect to connect the bank again. Otherwise run {resume} again"
+        ),
     };
     format!(
-        "{ended} To try again, run {resume} again and open the new address. Do not use the old address: the engine does not keep a sign-in finished there."
+        "{ended} and open the new address. Do not use the old address: the engine does not keep a sign-in finished there."
     )
 }
 

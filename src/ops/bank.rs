@@ -95,8 +95,9 @@ impl From<SignIn> for SignInStarted {
 pub(crate) struct SignInView {
     pub(crate) id: SignInId,
     pub(crate) state: SignInState,
-    #[serde(serialize_with = "crate::secret::send")]
-    pub(crate) url: Secret,
+    /// The address the owner opens to sign in, while the sign-in waits for it. An ended sign-in never shows it: a sign-in finished there is not kept.
+    #[serde(serialize_with = "crate::secret::send_optional")]
+    pub(crate) url: Option<Secret>,
     pub(crate) expires_at: Timestamp,
     pub(crate) questions: Vec<Question>,
     pub(crate) connection: Option<ConnectionId>,
@@ -290,7 +291,7 @@ pub(crate) async fn sign_in(
     Ok(SignInView {
         id: session.id,
         state: session.state,
-        url: session.url,
+        url: (session.state == SignInState::Waiting).then_some(session.url),
         expires_at: session.expires_at,
         questions: asked,
         connection: match session.kind {

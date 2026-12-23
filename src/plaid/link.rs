@@ -115,6 +115,7 @@ struct GetResponse {
 
 #[derive(serde::Deserialize)]
 struct WireSession {
+    started_at: Option<String>,
     finished_at: Option<String>,
     results: Option<WireResults>,
     on_success: Option<WireOnSuccess>,
@@ -160,6 +161,11 @@ struct WireInstitution {
 /// Plaid's identifier for `institution`, when it names one.
 fn identifier(institution: Option<WireInstitution>) -> Option<String> {
     named(institution?.institution_id)
+}
+
+/// A time in Plaid's answer about a session, when it is there and can be read.
+fn time(text: Option<&str>) -> Option<jiff::Timestamp> {
+    text?.parse().ok()
 }
 
 impl WireSession {
@@ -259,7 +265,7 @@ impl PlaidClient {
         })
     }
 
-    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in another, and an error in one over an exit without. While another session is open, an error is not the result yet: the owner is trying again.
+    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in another, and an error in one over an exit without. An error is not the result yet while a session that started after it is open: the owner is trying again. A session opened before the error and left open does not hold it back.
     pub(crate) async fn session_result(
         &self,
         link_token: &Secret,
@@ -269,20 +275,27 @@ impl PlaidClient {
         };
         let response: GetResponse = self.call("/link/token/get", &request).await?;
         let mut result = SessionResult::Waiting;
-        let mut open = false;
+        let mut open = Vec::new();
+        // The error of the session that failed last, and when that session ended.
+        let mut failure: Option<(Option<jiff::Timestamp>, WireError)> = None;
         for session in response.link_sessions.unwrap_or_default() {
-            if session.finished_at.is_none() {
-                open = true;
+            let Some(finished_at) = &session.finished_at else {
+                open.push(time(session.started_at.as_deref()));
                 continue;
-            }
+            };
+            let ended = time(Some(finished_at));
             if let Some(exit) = session.exit {
-                let error = exit.error.filter(|error| error.error_code.is_some());
-                result = match (result, error) {
-                    (finished @ SessionResult::Finished { .. }, _) => finished,
-                    (_, Some(error)) => SessionResult::Failed { code: error.code() },
-                    (SessionResult::Waiting, None) => SessionResult::Exited,
-                    (other, None) => other,
-                };
+                match exit.error.filter(|error| error.error_code.is_some()) {
+                    Some(error) => {
+                        if failure.as_ref().is_none_or(|(last, _)| *last <= ended) {
+                            failure = Some((ended, error));
+                        }
+                    }
+                    None if matches!(result, SessionResult::Waiting) => {
+                        result = SessionResult::Exited;
+                    }
+                    None => {}
+                }
                 continue;
             }
             match session.success() {
@@ -300,10 +313,21 @@ impl PlaidClient {
                 }
             }
         }
-        if open && matches!(result, SessionResult::Failed { .. }) {
-            return Ok(SessionResult::Waiting);
+        match failure {
+            Some((ended, error)) if !matches!(result, SessionResult::Finished { .. }) => {
+                // A time Plaid did not give, or that cannot be read, counts as a new try, so no sign-in ends too early.
+                let trying_again = open.iter().any(|started| match (started, ended) {
+                    (Some(started), Some(ended)) => *started >= ended,
+                    _ => true,
+                });
+                Ok(if trying_again {
+                    SessionResult::Waiting
+                } else {
+                    SessionResult::Failed { code: error.code() }
+                })
+            }
+            _ => Ok(result),
         }
-        Ok(result)
     }
 
     /// Exchanges a finished session's public token for the connection's access token.
