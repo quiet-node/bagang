@@ -77,8 +77,8 @@ impl Setup {
         let provider = |removed: Option<i64>| {
             self.conn
                 .execute(
-                    "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier, removed_at)
-                     VALUES (?1, 1, 't-' || ?1, ?2)",
+                    "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier, removed_at)
+                     VALUES (?1, 1, 'account-1', 't-' || ?1, ?2)",
                     params![id, removed],
                 )
                 .unwrap();

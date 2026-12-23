@@ -509,7 +509,7 @@ fn step_12_indexes_links_by_transaction_and_keeps_each_link_unique_among_those_n
          INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier, removed_at) VALUES (1, 1, 't-1', 5);",
     )
     .unwrap();
-    run(&mut conn, STEPS).unwrap();
+    run(&mut conn, &before_step(13)).unwrap();
     let columns: Vec<String> = conn
         .prepare(
             "SELECT name FROM pragma_index_info('transaction_links_by_transaction') ORDER BY seqno",
@@ -1188,4 +1188,223 @@ fn step_19_stores_one_live_connection_per_institution_and_what_a_refused_sign_in
         conn.execute_batch("UPDATE provider_connections SET removed_at = NULL WHERE id = 3")
             .is_err()
     );
+}
+
+/// The place in `STEPS` of the step that gives each provider link its feed.
+fn feed_step() -> usize {
+    STEPS
+        .iter()
+        .position(|step| {
+            step.sql
+                .contains("ALTER TABLE transaction_links ADD COLUMN provider_account")
+        })
+        .unwrap()
+}
+
+/// A database just before the feed step: account 1 of connection 1, with one live and one ended link, and a file link.
+fn before_feed_step() -> (tempfile::TempDir, Connection) {
+    let (dir, mut conn) = database();
+    run(&mut conn, &STEPS[..feed_step()]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (1, 1, 'owner', 'connect_bank');
+         INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id) VALUES
+             (1, 'sandbox', 'item-1', 'token', 1), (2, 'sandbox', 'item-2', 'token', 1), (3, 'sandbox', 'item-3', 'token', 1);
+         INSERT INTO accounts (id, name, provider_connection_id, provider_account) VALUES (1, 'Checking', 1, 'acc-1');
+         INSERT INTO file_imports (id, account_id, file_name, format, imported_at) VALUES (1, 1, 'a.ofx', 'ofx', 2);
+         INSERT INTO transactions (id, account_id, amount, posted_date, description, state) VALUES
+             (1, 1, 500, '2026-12-01', 'A', 'posted'), (2, 1, 600, '2026-12-01', 'B', 'posted');
+         INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier, removed_at) VALUES
+             (1, 1, 't-1', NULL), (2, 1, 't-2', 5);
+         INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (1, 1, 'F-1');",
+    )
+    .unwrap();
+    (dir, conn)
+}
+
+/// Every link's feed, as the provider's identifier for its account, in the order stored.
+fn link_feeds(conn: &Connection) -> Vec<Option<String>> {
+    conn.prepare("SELECT provider_account FROM transaction_links ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Reopens the account `row` onto connection `to` as `account`, with the journal entries a sign-in writes in `batch`.
+fn reopen(conn: &Connection, batch: i64, row: i64, to: i64, account: &str) {
+    for sql in [
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (?1, 2, 'owner', 'connect_bank') RETURNING ?2, ?3, ?4",
+        "INSERT INTO journal_entries (batch_id, account_id, field, old_value, new_value)
+         SELECT ?1, id, 'provider_connection', json_quote(provider_connection_id), json_quote(?2) FROM accounts WHERE id = ?4 RETURNING ?3",
+        "INSERT INTO journal_entries (batch_id, account_id, field, old_value, new_value)
+         SELECT ?1, id, 'provider_account', json_quote(provider_account), json_quote(?3) FROM accounts WHERE id = ?4 RETURNING ?2",
+        "UPDATE accounts SET provider_connection_id = ?2, provider_account = ?3 WHERE id = ?4 RETURNING ?1",
+    ] {
+        conn.query_row(sql, rusqlite::params![batch, to, account, row], |_| Ok(()))
+            .unwrap();
+    }
+}
+
+/// The feed step gives each provider link, live or ended, the provider's identifier of the account its transaction belongs to, and a file link none.
+#[test]
+fn the_feed_step_fills_each_provider_link_from_its_account_row() {
+    let (_dir, mut conn) = before_feed_step();
+    run(&mut conn, STEPS).unwrap();
+    let feed = Some("acc-1".to_owned());
+    assert_eq!(link_feeds(&conn), [feed.clone(), feed, None]);
+}
+
+/// A row reopened onto a later connection names that connection's feed, so a link of an earlier connection takes the feed the journal says the row had then.
+#[test]
+fn the_feed_step_fills_a_link_of_a_reopened_row_from_the_journal() {
+    let (_dir, mut conn) = before_feed_step();
+    reopen(&conn, 2, 1, 2, "acc-2");
+    conn.execute_batch(
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 2, 'u-1');",
+    )
+    .unwrap();
+    reopen(&conn, 3, 1, 3, "acc-3");
+    run(&mut conn, STEPS).unwrap();
+    assert_eq!(
+        link_feeds(&conn),
+        [
+            Some("acc-1".to_owned()),
+            Some("acc-1".to_owned()),
+            None,
+            Some("acc-2".to_owned())
+        ]
+    );
+}
+
+/// A bank can move a purchase to another account of the connection. A link names the feed of the account its transaction belonged to while the link's connection reported it, whatever account a later connection moved it to.
+#[test]
+fn the_feed_step_fills_a_link_of_a_purchase_that_moved_to_another_account() {
+    let (_dir, mut conn) = before_feed_step();
+    let moved = |batch: i64, transaction: i64, from: i64, to: i64| {
+        conn.execute(
+            "INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value)
+             VALUES (?1, ?2, 'account', json_quote(?3), json_quote(?4))",
+            [batch, transaction, from, to],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE transactions SET account_id = ?2 WHERE id = ?1",
+            [transaction, to],
+        )
+        .unwrap();
+    };
+    conn.execute_batch(
+        "INSERT INTO accounts (id, name, provider_connection_id, provider_account) VALUES (2, 'Savings', 1, 'savings-1');",
+    )
+    .unwrap();
+    moved(1, 2, 1, 2);
+    conn.execute_batch(
+        "UPDATE provider_connections SET removed_at = 6 WHERE id = 1;
+         INSERT INTO journal_entries (batch_id, provider_connection_id, field, new_value) VALUES (1, 1, 'removed_at', '6');",
+    )
+    .unwrap();
+    reopen(&conn, 2, 1, 2, "acc-2");
+    reopen(&conn, 3, 2, 2, "savings-2");
+    conn.execute_batch(
+        "INSERT INTO accounts (id, name, provider_connection_id, provider_account) VALUES (3, 'Travel', 2, 'travel-2');
+         INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 2, 'u-1'), (2, 2, 'u-2');",
+    )
+    .unwrap();
+    moved(3, 1, 1, 3);
+    moved(3, 2, 2, 1);
+    moved(3, 1, 3, 2);
+    run(&mut conn, STEPS).unwrap();
+    assert_eq!(
+        link_feeds(&conn),
+        [
+            Some("acc-1".to_owned()),
+            Some("savings-1".to_owned()),
+            None,
+            Some("savings-2".to_owned()),
+            Some("acc-2".to_owned())
+        ]
+    );
+}
+
+/// A link whose feed neither its account row nor the journal names stops the upgrade, and the database stays as it was.
+#[test]
+fn the_feed_step_cancels_the_upgrade_when_it_cannot_fill_a_link() {
+    let (_dir, mut conn) = before_feed_step();
+    conn.execute_batch(
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 2, 'u-1');",
+    )
+    .unwrap();
+    let prior = user_version(&conn).unwrap();
+    let error = run(&mut conn, STEPS).unwrap_err();
+    assert!(format!("{error:?}").contains("names its feed"), "{error:?}");
+    assert_eq!(user_version(&conn).unwrap(), prior);
+    assert!(
+        conn.prepare("SELECT provider_account FROM transaction_links")
+            .is_err()
+    );
+    let links: i64 = conn
+        .query_row("SELECT count(*) FROM transaction_links", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(links, 4);
+}
+
+/// The database steps the feed step takes to fill `size` links of a reopened row, with as many unrelated journal entries after the reopening.
+fn feed_step_cost(size: i64) -> u64 {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let (_dir, mut conn) = before_feed_step();
+    reopen(&conn, 2, 1, 2, "acc-2");
+    conn.execute(
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier, removed_at)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         SELECT 1, 1, 'old-' || i, 5 FROM n",
+        [size],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         SELECT 1, 1, 'category', NULL, '1' FROM n",
+        [size],
+    )
+    .unwrap();
+    let steps = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&steps);
+    conn.progress_handler(
+        1,
+        Some(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    run(&mut conn, &STEPS[..=feed_step()]).unwrap();
+    steps.load(Ordering::Relaxed)
+}
+
+/// Ten times the links and journal entries cost about ten times the work, not a hundred times.
+#[test]
+fn the_feed_step_s_cost_grows_with_the_size_of_the_database() {
+    let (small, large) = (feed_step_cost(100), feed_step_cost(1_000));
+    assert!(large < small * 20, "{small} steps, then {large}");
+}
+
+/// Two feeds of one connection can each hold an identifier live, and one feed holds it once.
+#[test]
+fn an_identifier_is_unique_among_the_live_links_of_its_feed() {
+    let (_dir, mut conn) = before_feed_step();
+    run(&mut conn, STEPS).unwrap();
+    let insert = |feed: &str| {
+        conn.execute(
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier)
+             VALUES (2, 1, ?1, 't-1')",
+            [feed],
+        )
+    };
+    insert("acc-1").unwrap_err();
+    insert("acc-2").unwrap();
 }
