@@ -17,9 +17,11 @@ use crate::secret::Secret;
 use crate::sign_in::RESULT_KEPT;
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rustix::fs::OFlags;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
@@ -271,7 +273,15 @@ impl Database {
     }
 }
 
-/// Copies the backup at `file` into the empty file `into` and syncs the copy. A file named by a relative path, or one that cannot be opened as a file, is refused as `check_backup` refuses it.
+/// Why a path that names no regular file is refused.
+const NOT_REGULAR: &str = "it is not a regular file";
+
+/// Whether `path`, or the file a symbolic link there names, exists and is not a regular file. It does not open the file: SQLite drops its locks on a database when this process closes another handle to it, and `path` can name the live database.
+fn not_regular(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| !metadata.is_file())
+}
+
+/// Copies the backup at `file` into the empty file `into` and syncs the copy. A file named by a relative path, one that cannot be opened, or one that is not a regular file is refused as `check_backup` refuses it. The file is opened without waiting, as a named pipe would otherwise wait for a writer, and its type is read from the open file, so a path replaced meanwhile is judged by what is copied.
 fn copy_backup(file: &Path, into: &Path) -> Result<(), RestoreError> {
     let refuse = |reason| RestoreError::NotABackup {
         file: file.to_path_buf(),
@@ -280,9 +290,20 @@ fn copy_backup(file: &Path, into: &Path) -> Result<(), RestoreError> {
     if !file.is_absolute() {
         return Err(refuse("name it by its full path"));
     }
-    let mut from = fs::File::open(file).map_err(|_| refuse("it cannot be read"))?;
-    if !from.metadata().is_ok_and(|metadata| metadata.is_file()) {
-        return Err(refuse("it cannot be read"));
+    let mut from = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+        .open(file)
+        .map_err(|_| {
+            // A socket cannot be opened at all.
+            refuse(if not_regular(file) {
+                NOT_REGULAR
+            } else {
+                "it cannot be read"
+            })
+        })?;
+    if !from.metadata().map_err(internal)?.is_file() {
+        return Err(refuse(NOT_REGULAR));
     }
     let mut copy = fs::OpenOptions::new()
         .write(true)
@@ -292,7 +313,7 @@ fn copy_backup(file: &Path, into: &Path) -> Result<(), RestoreError> {
     copy.sync_all().map_err(internal)
 }
 
-/// Refuses the file named `file`, read at `read`, which is `file` itself or a copy of it, when it is not a backup this engine made: one named by a relative path, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, and one that fails its check. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked `read` on.
+/// Refuses the file named `file`, read at `read`, which is `file` itself or a copy of it, when it is not a backup this engine made: one named by a relative path, one that is not a regular file, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, and one that fails its check. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked `read` on.
 fn check_backup(
     file: &Path,
     read: &Path,
@@ -304,6 +325,9 @@ fn check_backup(
     };
     if !file.is_absolute() {
         return Err(refuse("name it by its full path"));
+    }
+    if not_regular(read) {
+        return Err(refuse(NOT_REGULAR));
     }
     let conn = Connection::open_with_flags(
         read,
