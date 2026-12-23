@@ -1,8 +1,9 @@
 //! Helpers shared by the tests of every module.
 
 use std::io::Write;
-use std::sync::{Arc, Mutex};
-use tracing::subscriber::DefaultGuard;
+use std::sync::{Arc, LazyLock, Mutex};
+use tracing::Dispatch;
+use tracing::subscriber::{DefaultGuard, NoSubscriber};
 
 /// Whether an invariant test waives one of its checks for this case, until the open `money-loss` ticket `issue` is fixed.
 ///
@@ -35,8 +36,15 @@ impl Captured {
     }
 }
 
+/// A second subscriber beside the one of a capture, which wants no line and stays registered until the process ends.
+///
+/// While only one is registered, tracing asks just the default subscriber of the thread that runs a log statement first whether it wants the lines, and keeps the answer for every thread. A thread that captures nothing then turns the statement off for the test that captures. With two registered, tracing asks both (issue #369).
+static SECOND_SUBSCRIBER: LazyLock<Dispatch> =
+    LazyLock::new(|| Dispatch::new(NoSubscriber::default()));
+
 /// Keeps every log line of this thread until the guard is dropped. A test that captures its log always uses this function.
 pub(crate) fn capture() -> (Captured, DefaultGuard) {
+    LazyLock::force(&SECOND_SUBSCRIBER);
     let captured = Captured::default();
     let writer = captured.clone();
     let subscriber = tracing_subscriber::fmt()
