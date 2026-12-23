@@ -1,9 +1,9 @@
 //! Offline tests of the live runs' own steps against a stand-in for Plaid: the by-hand sign-in and repair through the server's watch, waiting for a sign-in to end, the removal at a run's end, the legs that try again, how the first sync and a pending transaction that posts judge the transactions the engine refuses, and how the sync after a restore judges what is counted. No test here calls the network or reads a real key.
 
-use super::{FIRST_SYNC_TRIES, Live, POST_TRIES, Pace};
+use super::{FIRST_SYNC_TRIES, Live, POST_TRIES, Pace, report};
 use crate::key_file::PlaidKeys;
 use crate::plaid::Environment;
-use crate::plaid::sandbox::Fail;
+use crate::plaid::sandbox::{Fail, Leg};
 use crate::plaid::tests::{ACCESS_TOKEN, CLIENT_ID, Fake, Reply, SECRET, fixture, serve};
 use crate::secret::Secret;
 use crate::storage::testing::{add_account, add_connection, add_transaction, repair_times};
@@ -497,7 +497,7 @@ fn since_the_backup() -> Vec<String> {
     ]
 }
 
-/// The leg of a sync after a restore: the backup is made after a first sync, a second one stores what `since_the_backup` names, and Plaid answers the syncs after the restore with `again`. Returns the leg's result and the bookmark each sync began from.
+/// The leg of a sync after a restore: the round trip's own order makes the backup after a first sync, `pending_posts` stores what `since_the_backup` names, and Plaid answers the syncs after the restore with `again`. Returns the leg's result and the bookmark each sync began from.
 async fn after_restore(again: Vec<Reply>) -> (Result<(), Fail>, Vec<String>) {
     let mut replies = vec![
         page(
@@ -508,6 +508,7 @@ async fn after_restore(again: Vec<Reply>) -> (Result<(), Fail>, Vec<String>) {
             ],
             &[],
         ),
+        refreshed(),
         page_to("cursor-2", &since_the_backup(), &["tx-p", "tx-old"]),
     ];
     replies.extend(again);
@@ -516,12 +517,12 @@ async fn after_restore(again: Vec<Reply>) -> (Result<(), Fail>, Vec<String>) {
     let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
     add_account(&live.path, connection, "acc-1");
     live.first_sync(connection).await.unwrap();
-    let file = live.back_up().await.unwrap();
-    live.sync_once(connection).await.unwrap();
-    let result = live.sync_after_restore(connection, file).await;
+    let (posted, result) = live.post_then_restore(connection).await;
+    posted.unwrap();
     let bookmarks = fake
         .requests()
         .iter()
+        .filter(|request| request.path == "/transactions/sync")
         .map(|request| request.body["cursor"].as_str().unwrap_or("").to_owned())
         .collect();
     (result, bookmarks)
@@ -530,8 +531,9 @@ async fn after_restore(again: Vec<Reply>) -> (Result<(), Fail>, Vec<String>) {
 #[tokio::test]
 async fn a_sync_after_a_restore_that_counts_every_purchase_once_passes_beside_a_new_purchase() {
     let mut added = since_the_backup();
-    // Bought, and posted, after the restore began.
+    // Bought after the restore.
     added.push(transaction("tx-3", "7.00", false));
+    // Pending before the restore, posted since.
     added[3] = transaction("tx-later", "3.00", false);
     let (result, bookmarks) = after_restore(vec![
         rate_limited(),
@@ -598,4 +600,61 @@ async fn a_sync_after_a_restore_that_changes_something_on_every_try_fails_as_cha
     let (result, bookmarks) = after_restore(again).await;
     assert_eq!(result.unwrap_err().code(), "CHANGES_LEFT");
     assert_eq!(bookmarks.len(), 20);
+}
+
+#[tokio::test]
+async fn a_sync_after_a_restore_fails_at_a_refusal_for_any_cause_but_a_sub_cent_amount() {
+    let mut added = since_the_backup();
+    added.push(transaction("tx-3", "1.00", false).replace(r#""name": "Coffee", "#, ""));
+    let (result, _) = after_restore(vec![page_to("cursor-3", &added, &["tx-p", "tx-old"])]).await;
+    assert_eq!(result.unwrap_err().code(), "UNREADABLE_MISSING_NAME");
+}
+
+#[tokio::test]
+async fn a_sync_after_a_restore_that_never_ends_fails_as_its_last_try_did() {
+    let mut again: Vec<Reply> = (0..FIRST_SYNC_TRIES)
+        .map(|n| page(&[transaction(&format!("tx-n{n}"), "1.00", false)], &[]))
+        .collect();
+    again[0] = rate_limited();
+    let (result, _) = after_restore(again).await;
+    assert_eq!(result.unwrap_err().code(), "CHANGES_LEFT");
+
+    let mut again: Vec<Reply> = (1..FIRST_SYNC_TRIES)
+        .map(|n| page(&[transaction(&format!("tx-n{n}"), "1.00", false)], &[]))
+        .collect();
+    again.push(rate_limited());
+    let (result, _) = after_restore(again).await;
+    assert_eq!(result.unwrap_err().code(), "TRANSACTIONS_SYNC_LIMIT");
+}
+
+#[tokio::test]
+async fn a_restore_is_skipped_and_fails_the_run_when_nothing_posted() {
+    let fake = serve(vec![invalid()]).await;
+    let live = live(&fake);
+    let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
+    let (posted, restored) = live.post_then_restore(connection).await;
+    assert_eq!(posted.unwrap_err().code(), "INVALID_FIELD");
+    assert_eq!(restored.as_ref().unwrap_err().code(), "SKIPPED");
+    assert!(!report(Leg::Restore, &restored));
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_backup_that_cannot_be_made_fails_the_restore_after_the_pending_transaction_posted() {
+    let fake = serve(vec![
+        page(&[transaction("tx-p", "4.50", true)], &[]),
+        refreshed(),
+        page_to("cursor-2", &since_the_backup(), &["tx-p"]),
+    ])
+    .await;
+    let live = live(&fake);
+    let connection = add_connection(&live.path, "item-live", ACCESS_TOKEN);
+    add_account(&live.path, connection, "acc-1");
+    live.first_sync(connection).await.unwrap();
+    // A file where the backups folder belongs, so no backup can be made.
+    std::fs::write(live.backups(), "").unwrap();
+    let (posted, restored) = live.post_then_restore(connection).await;
+    posted.unwrap();
+    assert_eq!(restored.unwrap_err().code(), "BACKUPS_UNREACHABLE");
+    assert_eq!(fake.requests().len(), 3);
 }

@@ -94,22 +94,11 @@ async fn sandbox_round_trip() {
     };
     print(first_sync_lines(&synced));
     passed &= synced.is_ok();
-    // Made before anything posts, so its bookmark is older than what the next leg stores.
-    let backed_up = match &synced {
-        Ok(_) => live.back_up().await,
-        Err(_) => skipped(),
-    };
-    let posted = match (&connected, &synced) {
-        (Ok(connection), Ok(_)) => live.pending_posts(*connection).await,
-        _ => skipped(),
+    let (posted, restored) = match (&connected, &synced) {
+        (Ok(connection), Ok(_)) => live.post_then_restore(*connection).await,
+        _ => (skipped(), skipped()),
     };
     passed &= report(Leg::PendingPosts, &posted);
-    // With nothing posted since the backup, a restore of it proves nothing.
-    let restored = match (&connected, &posted, backed_up) {
-        (Ok(connection), Ok(()), Ok(file)) => live.sync_after_restore(*connection, file).await,
-        (_, Ok(()), Err(fail)) => Err(fail),
-        _ => skipped(),
-    };
     passed &= report(Leg::Restore, &restored);
     let repaired = match &connected {
         Ok(connection) => live.repair(*connection).await,
@@ -457,6 +446,21 @@ impl Live {
         Err(ended)
     }
 
+    /// The two legs after a first sync, in their order, and the result of each. The backup is made before anything posts, so its bookmark is older than what the first of them stores. When nothing posted since the backup, a restore of it proves nothing, so the second is skipped.
+    async fn post_then_restore(
+        &self,
+        connection: ConnectionId,
+    ) -> (Result<(), Fail>, Result<(), Fail>) {
+        let backed_up = self.back_up().await;
+        let posted = self.pending_posts(connection).await;
+        let restored = match (&posted, backed_up) {
+            (Err(_), _) => skipped(),
+            (Ok(()), Err(fail)) => Err(fail),
+            (Ok(()), Ok(file)) => self.sync_after_restore(connection, file).await,
+        };
+        (posted, restored)
+    }
+
     /// The folder of the run's backups, inside its temporary folder.
     fn backups(&self) -> PathBuf {
         self.dir.path().join("backups")
@@ -508,7 +512,7 @@ impl Live {
             .collect()
     }
 
-    /// A sync after a restore: the real `restore` puts back `file`, the backup made before the last leg, and its older bookmark. The poll's own sync then runs until one changes nothing, 18 times at most, and what is counted must be what was counted just before the restore: the same identifiers with the same amounts, so the same total. Plaid can add purchases meanwhile, so an identifier the engine had not linked before the restore is left out, and so is one that was still pending. A purchase Plaid sends under a new identifier is a new one here, since two real purchases can be equal in everything else; the old identifier it replaces must then no longer count. Each transaction a sync skips as unreadable must be refused for a sub-cent amount, as in the first sync. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
+    /// A sync after a restore: the real `restore` puts back `file`, the backup made before the last leg, and its older bookmark. The poll's own sync then runs until one changes nothing, 18 times at most, and what is counted must be what was counted just before the restore: the same identifiers with the same amounts, so the same total. Plaid can add purchases meanwhile, so an identifier the engine had not linked before the restore is left out, and so is one that was still pending. A purchase Plaid sends under a new identifier is a new one here, since two real purchases can be equal in everything else; the old identifier it replaces must then no longer count. So a purchase counted a second time under an identifier never seen before is not detected. Each transaction a sync skips as unreadable must be refused for a sub-cent amount, as in the first sync. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
     async fn sync_after_restore(
         &self,
         connection: ConnectionId,
