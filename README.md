@@ -220,7 +220,15 @@ Answer `production`, then type your Production `client_id` and `secret` from the
 
 ### P5. Connect your first bank
 
-An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid states that these sign-ins "will function properly on web even if you don't set up a redirect URI" ([OAuth](https://plaid.com/docs/link/oauth/)), and the hosted page that `bagang bank connect` uses is a web sign-in ([ADR-0013](docs/decisions/0013-bank-client-and-connecting-a-bank.md)), so you do not register one. Connect each bank once: a second sign-in at a connected bank can break the first connection, and Bagang refuses it when Plaid says it is the same bank. To sign in again or to share one more account, run `bagang bank repair <connection>`. Bagang has not yet been tried against an OAuth bank, so that first sign-in is also the test.
+An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid states that these sign-ins "will function properly on web even if you don't set up a redirect URI" ([OAuth](https://plaid.com/docs/link/oauth/)), and the hosted page that `bagang bank connect` uses is a web sign-in ([ADR-0013](docs/decisions/0013-bank-client-and-connecting-a-bank.md)), so you do not register one. Connect each bank once: a second sign-in at a connected bank can break the first connection, and Bagang refuses it when Plaid says it is the same bank. To sign in again, run `bagang bank repair <connection>`. Bagang has not yet been tried against an OAuth bank, so that first sign-in is also the test.
+
+A repair offers no choice of accounts until [#328](https://github.com/quiet-node/bagang/issues/328), so it cannot share one more account of a connected bank. To share one today, run `bagang bank remove <connection>`, then `bagang bank connect`, and tick every account to share on the bank's page, the earlier ones too. What this does to your history:
+
+- Posted purchases and their categories stay, and stay counted.
+- Pending purchases of the removed connection leave the pending line. The new connection reports those that are still pending.
+- The connect command can ask which stored account a reported account continues. With the right answer, a purchase that both connections report is counted once.
+- A purchase whose amount or date the bank changed while it was disconnected can count twice, and one the bank withdrew in that time stays counted.
+- The removal cannot be undone, and on Plaid's Trial plan the new connection uses one more of the ten that are never given back.
 
 ```bash
 bagang bank connect

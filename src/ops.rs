@@ -779,7 +779,7 @@ impl OpError {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
             }
             Self::BankAlreadyConnected { .. } => {
-                "to sign in again or to share one more account, run bagang bank repair <connection>; if the repair fails, run bagang bank remove <connection> and then bagang bank connect"
+                "to sign in again, run bagang bank repair <connection>; if the repair fails, or to share one more account, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay"
             }
             Self::ConnectionNotFound => {
                 "name a bank connection by the identifier bagang sync-status --owner shows for it"

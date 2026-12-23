@@ -402,7 +402,7 @@ fn connected_notice(accounts: &[SuppliedAccount]) -> Option<String> {
     for (connection, bank) in banks {
         notice.push_str(&format!("connection {}: {}\n", connection.0, shown(bank)));
     }
-    notice.push_str("A second sign-in at one of them can break its connection, and is refused when Plaid says it is the same bank. To sign in again there, or to share one more account of that bank, run bagang bank repair <connection> instead.");
+    notice.push_str("A second sign-in at one of them can break its connection, and is refused when Plaid says it is the same bank. To sign in again there, run bagang bank repair <connection> instead. To share one more account of that bank, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay.");
     Some(notice)
 }
 
