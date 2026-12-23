@@ -65,8 +65,6 @@ async fn the_queue_lists_live_transactions_with_no_category_pending_or_posted_in
     let classified = engine.add("2026-11-30", "CLASSIFIED", "posted");
     let coffee = testing::add_spending_category(&engine.path, "Test coffee");
     testing::classify(&engine.path, classified, coffee);
-    let duplicate = engine.add("2026-11-29", "DUPLICATE", "posted");
-    testing::mark_duplicate(&engine.path, duplicate, later);
     let unreported = engine.add("2026-11-28", "UNREPORTED", "posted");
     testing::end_links(&engine.path, unreported);
     let earlier = engine.add("2026-12-01", "SAME DAY, LATER ID", "posted");

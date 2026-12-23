@@ -50,22 +50,6 @@ pub enum Command {
     /// Exclude a file import that the data folder already holds. An owner command: it needs no key and runs over the owner socket.
     #[command(subcommand)]
     Import(ImportCommand),
-    /// Mark a transaction as a duplicate of another that the engine did not match, such as one purchase that two sources report on different dates. The duplicate must be posted, and may be in another account or of another amount; it is kept and is no longer counted. The transaction kept must be counted. An owner command: it needs no key and runs over the owner socket. Undo it with bagang undo <batch> --owner.
-    Duplicate {
-        /// The identifier of the transaction to mark as a duplicate.
-        transaction: i64,
-        /// The identifier of the transaction it duplicates, which is kept.
-        #[arg(long)]
-        of: i64,
-    },
-    /// Confirm that a transaction marked as a duplicate and the transaction its mark now leads to are two separate purchases, when bagang undo <batch> --owner refuses to undo the mark because bank link moves made after it lead to that transaction; while no link moved, name the transaction the mark kept. The mark ends, so each is counted while a live source reports it, unless that would count a purchase more often than a source reports it. One purchase that a bank connected again reports in another account is one purchase: leave its mark. An owner command: it needs no key and runs over the owner socket. Undo it with bagang undo <batch> --owner while the transaction the mark kept is counted; after a bank link move it is not until a live source links it again, and the way back is then a new mark with bagang duplicate.
-    Separate {
-        /// The identifier of the transaction marked as a duplicate.
-        transaction: i64,
-        /// The identifier of the transaction the refusal names second, which its mark leads to, or the transaction the mark kept while no link moved.
-        #[arg(long)]
-        from: i64,
-    },
     /// Back up the database into the backups folder now. An owner command. The file holds your full transaction history and the bank tokens: keep it in encrypted storage.
     Backup,
     /// Replace the database with a backup the engine made. An owner command. It cannot be undone: the database as it is now is backed up first, and the command lists every key that is active afterward. When the restore would lose a bank connection made after the backup, the command asks first, and with no terminal it refuses unless given --yes.
@@ -132,7 +116,7 @@ pub enum Command {
         /// Show what would change, and save nothing.
         #[arg(long)]
         preview: bool,
-        /// Undo an owner batch instead: the exclusion of an import, the closing of an account, a duplicate mark, the separation of two purchases, or an approved rename, merge, or change of kind of a category. Each command that writes such a batch prints its identifier. An owner command: it needs no key and runs over the owner socket. An approved new category is not undone; merge it into another. Any other owner batch, and a bank sync, cannot be undone.
+        /// Undo an owner batch instead: the exclusion of an import, the closing of an account, or an approved rename, merge, or change of kind of a category. Each command that writes such a batch prints its identifier. An owner command: it needs no key and runs over the owner socket. An approved new category is not undone; merge it into another. Any other owner batch, and a bank sync, cannot be undone.
         #[arg(long, conflicts_with = "preview")]
         owner: bool,
     },
@@ -512,12 +496,6 @@ pub fn run(startup: &Startup, command: Command) -> anyhow::Result<ExitCode> {
         }
         Command::Bank(command) => client_runtime()?.block_on(client::bank(&settings, command)),
         Command::Import(command) => client_runtime()?.block_on(client::import(&settings, command)),
-        Command::Duplicate { transaction, of } => {
-            client_runtime()?.block_on(client::mark_duplicate(&settings, transaction, of))
-        }
-        Command::Separate { transaction, from } => {
-            client_runtime()?.block_on(client::separate_purchases(&settings, transaction, from))
-        }
         Command::Backup => client_runtime()?.block_on(client::backup(&settings)),
         Command::Restore { file, yes } => {
             client_runtime()?.block_on(client::restore(&settings, &file, yes))

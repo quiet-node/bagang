@@ -66,6 +66,13 @@ pub(crate) enum Operation {
     /// The owner's batch that marks one transaction as a duplicate of another (ADR-0006 decision 9). The owner undo command undoes it.
     MarkDuplicate,
     /// The owner's batch that ends a duplicate mark on the owner's word that the marked transaction and the transaction the mark leads to through bank link moves are two purchases (ADR-0006 decision 9). The owner undo command undoes it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "called by tests only until #371 removes the duplicate mark from storage"
+        )
+    )]
     SeparatePurchases,
 }
 

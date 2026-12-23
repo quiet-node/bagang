@@ -1458,7 +1458,7 @@ async fn the_owner_undoes_an_approved_merge_and_every_total_adds_up_to_the_same_
     let by_rule = e.add("COFFEE SHOP 1");
     let beans = testing::add_amount(&e.path, e.account, 500, "posted");
     let tea = testing::add_amount(&e.path, e.account, 700, "posted");
-    let copy = testing::add_amount(&e.path, e.account, 700, "posted");
+    let unreported = testing::add_amount(&e.path, e.account, 700, "posted");
     let diner = testing::add_amount(&e.path, e.account, 2_000, "posted");
     e.sync(vec![provided("p-1", "CAFE", true)], &[])
         .await
@@ -1471,13 +1471,13 @@ async fn the_owner_undoes_an_approved_merge_and_every_total_adds_up_to_the_same_
                 merchant(by_rule, coffee, "COFFEE SHOP"),
                 direct(beans, coffee),
                 direct(tea, coffee),
-                direct(copy, coffee),
+                direct(unreported, coffee),
                 direct(pending, coffee),
                 direct(diner, DINING),
             ],
         )
         .await;
-    testing::mark_duplicate(&e.path, copy, tea);
+    testing::end_links(&e.path, unreported);
     let rule = testing::rules(&e.path)[0].id;
     assert_eq!(
         totals(&e),
@@ -1532,7 +1532,7 @@ async fn the_owner_undoes_an_approved_merge_and_every_total_adds_up_to_the_same_
         (by_rule, (Some(coffee.0), None, Some(rule))),
         (synced, (Some(coffee.0), None, Some(rule))),
         (tea, (Some(coffee.0), Some(classified), None)),
-        (copy, (Some(coffee.0), Some(classified), None)),
+        (unreported, (Some(coffee.0), Some(classified), None)),
         (pending, (Some(coffee.0), Some(classified), None)),
         (posted, (Some(coffee.0), Some(classified), None)),
         (beans, (Some(GROCERIES.0), Some(corrected), None)),

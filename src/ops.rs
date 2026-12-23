@@ -8,7 +8,6 @@ mod categories_and_rules;
 mod category_requests;
 mod classify;
 mod correct;
-mod duplicates;
 mod find;
 mod history;
 mod imports;
@@ -41,9 +40,6 @@ pub(crate) use category_requests::{
 pub(crate) use classify::Classification;
 pub(crate) use classify::{ClassifyRequest, classify};
 pub(crate) use correct::{CorrectRequest, Correction, correct};
-pub(crate) use duplicates::{
-    MarkDuplicateRequest, SeparatePurchasesRequest, mark_duplicate, separate_purchases,
-};
 pub(crate) use find::{FindRequest, find_transactions, parse_day};
 pub(crate) use history::{HistoryRequest, history, parse_cursor, parse_time};
 pub(crate) use imports::{
@@ -802,7 +798,7 @@ impl OpError {
                 cause: CountedTwice::Copies,
                 ..
             } => {
-                "nothing changed; the transactions named are counted copies of one purchase, more than any live source reports once the import is included again: exclude the other import that reports one of them, then undo again; when no other import reports one of them, mark one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undo again, and repeat only while the undo is refused"
+                "nothing changed; the transactions named are counted copies of one purchase, more than any live source reports once the import is included again: exclude another import that reports one of them, then undo again; when no other import reports one of them, the import stays excluded"
             }
             Self::UndoWouldCountTwice {
                 cause: CountedTwice::Reported,
@@ -859,7 +855,7 @@ impl OpError {
                 "nothing changed, and the import stays live; undo the duplicate mark of the first transaction named with bagang undo <batch> --owner first, bagang history shows its batch, then exclude the import again. When that undo is refused, follow its hint, but mark nothing more when it says that the transactions named already count the marked transaction's row. When the mark stays and the exclusion is refused again for the same transaction, stop: these steps do not exclude the import, it stays live, and no purchase is lost. A mark undone on the way can be made again only while the transaction it was a duplicate of is counted; when it is not, mark the transaction as a duplicate of the counted copy of its purchase instead"
             }
             Self::ExclusionWouldCountTwice { .. } => {
-                "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: mark one copy named as a duplicate of another copy named, with bagang duplicate <copy> --of <other>, which the owner can undo, then exclude the import again"
+                "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: exclude another import that reports one of them first, then exclude this import again; when a provider update left the purchase counted too often and each of those exclusions is refused too, the import stays live until the provider corrects or removes its purchase"
             }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {

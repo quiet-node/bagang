@@ -144,7 +144,7 @@ impl Setup {
 
     fn undo(&self, target: BatchId) -> Result<(Option<BatchId>, Undone), StorageError> {
         self.write(Actor::Owner, Operation::Undo, move |journal| {
-            journal.owner_undo(target)
+            journal.owner_undo_with_marks(target)
         })
     }
 
