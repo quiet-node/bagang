@@ -1,4 +1,5 @@
 use super::{Outcome, SCHEMA_VERSION, STEPS, Step, run, user_version};
+use crate::storage::testing::marked_folder;
 use crate::storage::{NewerDatabase, StorageError};
 use rusqlite::Connection;
 use std::path::Path;
@@ -720,6 +721,16 @@ fn step_11_cancels_the_upgrade_when_two_categories_would_share_a_folded_name() {
     assert_eq!(folded, "stra\u{df}e");
 }
 
+/// The identifiers `sql` answers.
+fn ids(conn: &Connection, sql: &str) -> Vec<i64> {
+    let mut statement = conn.prepare(sql).unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 /// Step 13 writes the counted predicate's shared part once, as `live_transactions`, and builds the counted set and the overview's pending set on it: the counted set holds the same transactions as before, and the two sets share none.
 #[test]
 fn step_13_keeps_the_counted_set_and_reads_the_pending_line_from_the_same_predicate() {
@@ -751,17 +762,9 @@ fn step_13_keeps_the_counted_set_and_reads_the_pending_line_from_the_same_predic
              (5, 2, 'F-5'), (6, 1, 'F-6');",
     )
     .unwrap();
-    let ids = |conn: &Connection, sql: &str| -> Vec<i64> {
-        let mut statement = conn.prepare(sql).unwrap();
-        statement
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    };
     let before = ids(&conn, "SELECT id FROM counted_transactions ORDER BY id");
     assert_eq!(before, [1, 6]);
-    run(&mut conn, STEPS).unwrap();
+    run(&mut conn, &before_step(14)).unwrap();
     assert_eq!(
         ids(&conn, "SELECT id FROM counted_transactions ORDER BY id"),
         before
@@ -1407,4 +1410,133 @@ fn an_identifier_is_unique_among_the_live_links_of_its_feed() {
     };
     insert("acc-1").unwrap_err();
     insert("acc-2").unwrap();
+}
+
+/// A database that holds duplicate marks, just before the step that ends them.
+fn marked() -> (tempfile::TempDir, Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = marked_folder(&dir.path().join("test.db"));
+    (dir, conn)
+}
+
+/// Every row `sql` answers.
+fn rows(conn: &Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut statement = conn.prepare(sql).unwrap();
+    let columns = statement.column_count();
+    statement
+        .query_map([], |row| {
+            (0..columns).map(|column| row.get(column)).collect()
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn the_marks_step_counts_every_marked_transaction_again_by_its_live_links() {
+    let (_dir, mut conn) = marked();
+    assert_eq!(
+        ids(&conn, "SELECT id FROM counted_transactions ORDER BY id"),
+        [1]
+    );
+    run(&mut conn, STEPS).unwrap();
+    assert_eq!(
+        ids(
+            &conn,
+            "SELECT id FROM transactions WHERE duplicate_of_id IS NOT NULL"
+        ),
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        ids(&conn, "SELECT id FROM counted_transactions ORDER BY id"),
+        [1, 2, 3, 6]
+    );
+    assert_eq!(
+        ids(
+            &conn,
+            "SELECT id FROM live_pending_transactions ORDER BY id"
+        ),
+        [4]
+    );
+    assert_eq!(
+        ids(&conn, "SELECT id FROM work_queue ORDER BY id"),
+        [1, 2, 3, 4]
+    );
+}
+
+/// Nothing but the mark changes: every other column of every transaction, every link, and every earlier batch and journal entry.
+#[test]
+fn the_marks_step_keeps_every_purchase_category_link_and_history_entry() {
+    let kept = [
+        "SELECT id, account_id, amount, posted_date, authorized_date, description, state, replaced_pending_id, category_id, category_set_by_rule_id, category_set_by_batch_id FROM transactions ORDER BY id",
+        "SELECT * FROM transaction_links ORDER BY id",
+        "SELECT * FROM batches WHERE id <= 12 ORDER BY id",
+        "SELECT * FROM journal_entries WHERE batch_id <= 12 ORDER BY id",
+    ];
+    let (_dir, mut conn) = marked();
+    let before = kept.map(|sql| rows(&conn, sql));
+    run(&mut conn, STEPS).unwrap();
+    assert_eq!(kept.map(|sql| rows(&conn, sql)), before);
+}
+
+#[test]
+fn the_marks_step_journals_each_mark_it_ends_in_one_engine_batch() {
+    let (_dir, mut conn) = marked();
+    run(&mut conn, STEPS).unwrap();
+    let batches: Vec<(i64, String, String, bool)> = conn
+        .prepare(
+            "SELECT id, actor, operation, created_at > 1700000000000 FROM batches WHERE id > 12",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        batches,
+        [(
+            13,
+            "engine".to_owned(),
+            "end_duplicate_marks".to_owned(),
+            true
+        )]
+    );
+    let entries: Vec<String> = conn
+        .prepare(
+            "SELECT json_array(batch_id, transaction_id, field, old_value, new_value)
+             FROM journal_entries WHERE batch_id > 12 ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        entries,
+        [
+            r#"[13,2,"duplicate_of","1",null]"#,
+            r#"[13,3,"duplicate_of","2",null]"#,
+            r#"[13,4,"duplicate_of","1",null]"#,
+            r#"[13,5,"duplicate_of","1",null]"#,
+            r#"[13,6,"duplicate_of","1",null]"#
+        ]
+    );
+}
+
+#[test]
+fn the_marks_step_writes_no_batch_when_no_mark_stands() {
+    let (_dir, mut conn) = marked();
+    conn.execute("UPDATE transactions SET duplicate_of_id = NULL", [])
+        .unwrap();
+    run(&mut conn, STEPS).unwrap();
+    assert_eq!(
+        ids(&conn, "SELECT id FROM batches WHERE id > 12"),
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        ids(&conn, "SELECT id FROM journal_entries WHERE batch_id > 12"),
+        Vec::<i64>::new()
+    );
 }

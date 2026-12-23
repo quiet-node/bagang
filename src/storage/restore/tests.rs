@@ -4,9 +4,9 @@ use crate::storage::backup::{Kind, back_up, before_upgrade};
 use crate::storage::keys::Key;
 use crate::storage::testing;
 use crate::storage::{
-    Account, AccountId, Actor, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, Mode,
-    NewBatch, NewerDatabase, Opened, Operation, SCHEMA_VERSION, StorageError, open, open_with,
-    upgrade,
+    Account, AccountId, Actor, ConnectionId, DATABASE_FILE, Database, HistoryFilter, KeyId,
+    KeyKind, Mode, NewBatch, NewerDatabase, Opened, Operation, SCHEMA_VERSION, StorageError, open,
+    open_with, upgrade,
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
@@ -592,6 +592,62 @@ async fn a_backup_of_every_schema_version_the_engine_knows_restores() {
         setup.restore(&backup).await.unwrap();
         assert_eq!(testing::user_version(&setup.file()), SCHEMA_VERSION);
     }
+}
+
+/// A backup made while the owner could still mark a duplicate restores: its marks end, and history shows the owner's old batches beside the entries that ended the marks.
+#[tokio::test]
+async fn a_backup_that_holds_duplicate_marks_restores_with_its_marks_ended_and_its_history_readable()
+ {
+    let setup = Setup::new().await;
+    let older = setup.dir.path().join("older.db");
+    drop(testing::marked_folder(&older));
+    let backup = back_up(&older, &setup.dir.path().join("older"), Kind::Daily, at(1)).unwrap();
+    setup.restore(&backup).await.unwrap();
+    let counted: Vec<i64> = testing::transactions(&setup.file())
+        .into_iter()
+        .filter(|transaction| transaction.counted)
+        .map(|transaction| transaction.id.0)
+        .collect();
+    assert_eq!(counted, [1, 2, 3, 6]);
+    let marks = setup
+        .database
+        .read(|reader| reader.history(&HistoryFilter::default(), None, 100))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.field.as_deref() == Some("duplicate_of"))
+        .map(|entry| (entry.batch.0, entry.operation, entry.old, entry.new))
+        .collect::<Vec<_>>();
+    let ended = |of: i64| {
+        (
+            13,
+            "end_duplicate_marks".to_owned(),
+            Some(of.into()),
+            None::<serde_json::Value>,
+        )
+    };
+    let marked = |batch: i64, of: i64| (batch, "mark_duplicate".to_owned(), None, Some(of.into()));
+    let separated = |batch: i64| (batch, "separate_purchases".to_owned(), Some(1.into()), None);
+    assert_eq!(
+        marks,
+        [
+            ended(1),
+            ended(1),
+            ended(1),
+            ended(2),
+            ended(1),
+            (12, "undo".to_owned(), None, Some(1.into())),
+            separated(11),
+            marked(10, 1),
+            marked(8, 1),
+            marked(7, 1),
+            marked(6, 1),
+            marked(5, 2),
+            separated(4),
+            marked(3, 1),
+        ]
+    );
 }
 
 #[tokio::test]
