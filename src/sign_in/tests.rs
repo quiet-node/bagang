@@ -1,4 +1,5 @@
 use super::SignIns;
+use crate::captured_log::capture;
 use crate::ops::{
     Caller, ConnectBankRequest, OpError, RepairConnectionRequest, RestoreRequest, connect_bank,
     repair_connection, restore,
@@ -11,7 +12,6 @@ use crate::storage::testing::{
     repair_times, sign_ins, stop_failing_sign_in_answers, stored_token,
 };
 use crate::storage::{self, DATABASE_FILE, Database, NewSignIn, Opened, SignIn, SignInKind};
-use crate::testing::capture;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;

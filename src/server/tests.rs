@@ -398,7 +398,7 @@ async fn no_refusal_on_the_rule_path_carries_the_merchant_text_in_its_answer_or_
     };
     use crate::storage::{KeyKind, Opened, testing};
 
-    let (captured, _guard) = crate::testing::capture();
+    let (captured, _guard) = crate::captured_log::capture();
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DATABASE_FILE);

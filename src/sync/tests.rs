@@ -1,6 +1,7 @@
 //! Syncs on the hand-written responses in `tests/fixtures/plaid/sync/`, through a local stand-in for Plaid: a first sync, a pending transaction that posts, a correction, a removal, a failure partway, and a connection the provider no longer knows (#32).
 
 use super::{Outcome, due, poll, sync, sync_and_note_consent};
+use crate::captured_log::capture;
 use crate::ops::{Agent, Caller, SyncStatusRequest, accounts_and_sync_status};
 use crate::plaid::tests::{Fake, Reply, fixture, serve};
 use crate::plaid::{History, Skipped};
@@ -13,7 +14,6 @@ use crate::storage::{
     AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
     PolledConnection, RepairEnd, SignInKind, open,
 };
-use crate::testing::capture;
 use jiff::Timestamp;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
