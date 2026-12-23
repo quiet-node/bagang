@@ -45,7 +45,7 @@ enum Flag {
     },
 }
 
-/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13). A source is one feed or one file import, and reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group. Since `duplicate_of_id` has no index, the rows marked as a duplicate of a copy are found in one pass over the links; every other step reads an index, and the copies are found once.
+/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 11). A source is one feed or one file import, and reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group. Since `duplicate_of_id` has no index, the rows marked as a duplicate of a copy are found in one pass over the links; every other step reads an index, and the copies are found once.
 pub(super) const COUNTED_BEYOND_REPORTED: &str = "WITH purchases AS (
          SELECT DISTINCT account_id, amount, posted_date FROM transactions
          WHERE id IN (SELECT value FROM json_each(?1))
@@ -355,7 +355,7 @@ impl Journal<'_> {
         Ok(Some((copies, cause)))
     }
 
-    /// The counted copies of the purchases of `transactions`, when more of a purchase's copies are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13), in one statement: [`COUNTED_BEYOND_REPORTED`].
+    /// The counted copies of the purchases of `transactions`, when more of a purchase's copies are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 11), in one statement: [`COUNTED_BEYOND_REPORTED`].
     pub(super) fn counted_beyond_reported(
         &self,
         transactions: &[TransactionId],

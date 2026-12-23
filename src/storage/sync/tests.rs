@@ -3688,13 +3688,47 @@ fn a_withdrawal_leaves_equal_purchases_counted_as_the_source_that_reports_the_mo
     );
 }
 
+/// Withdraws the purchase `id` of 20.00, or corrects it to 23.00 when `corrected`, and then reports it as before, each in one update that `send` applies and answers the total of. The total is 40.00, then `between`, then 40.00 again, and every provider link is live on the transaction where it was live before.
+fn assert_reported_again(
+    setup: &Setup,
+    variant: &str,
+    purchase: fn(&str, i64) -> Transaction,
+    id: &str,
+    corrected: bool,
+    between: i64,
+    send: impl Fn(Changes, i64) -> i64,
+) {
+    let total = || setup.counted_amounts().iter().sum::<i64>();
+    let live = || {
+        let mut live = setup.feed_links();
+        live.retain(|link| !link.3);
+        live.sort_unstable();
+        live
+    };
+    let before = live();
+    assert_eq!(total(), 4_000, "{variant}: before");
+    let (gone, again) = if corrected {
+        (
+            update(vec![], vec![purchase(id, 2_300)], &[], "d2"),
+            update(vec![], vec![purchase(id, 2_000)], &[], "d3"),
+        )
+    } else {
+        (
+            update(vec![], vec![], &[id], "d2"),
+            update(vec![purchase(id, 2_000)], vec![], &[], "d3"),
+        )
+    };
+    assert_eq!(send(gone, 3), between, "{variant}: between");
+    assert_eq!(send(again, 4), 4_000, "{variant}: reported again");
+    assert_eq!(live(), before, "{variant}: live links");
+}
+
 /// One feed reported two purchases of 20.00 on one day, and a later feed of the same account reports one of them, then withdraws or changes it, and then reports it as before.
 #[test]
 fn a_purchase_reported_again_goes_back_to_the_purchase_it_was_withdrawn_from() {
-    let mut totals = Vec::new();
     for reconnect in [false, true] {
         for second_first in [false, true] {
-            for changed in [false, true] {
+            for corrected in [false, true] {
                 let setup = setup();
                 let old = vec![from_first_feed("o-1", 2_000), from_first_feed("o-2", 2_000)];
                 setup.apply(update(old, vec![], &[], "c1"), 0);
@@ -3733,28 +3767,73 @@ fn a_purchase_reported_again_goes_back_to_the_purchase_it_was_withdrawn_from() {
                 if second_first {
                     first.push(from_new_feed("n-2", 2_000));
                 }
+                let sent = first.len();
                 send(update(first, vec![], &[], "d1"), 2);
-                if changed {
-                    send(
-                        update(vec![], vec![from_new_feed("n-1", 2_300)], &[], "d2"),
-                        3,
-                    );
-                } else {
-                    send(update(vec![], vec![], &["n-1"], "d2"), 3);
-                }
-                let total = send(
-                    update(vec![from_new_feed("n-1", 2_000)], vec![], &[], "d3"),
-                    4,
+                let live = setup.feed_links().iter().filter(|link| !link.3).count();
+                assert_eq!(
+                    live,
+                    2 + sent,
+                    "the older links are live beside the new ones"
                 );
-                totals.push(((reconnect, second_first, changed), total));
+                assert_reported_again(
+                    &setup,
+                    &format!(
+                        "reconnect {reconnect}, both copies first {second_first}, corrected {corrected}"
+                    ),
+                    from_new_feed,
+                    "n-1",
+                    corrected,
+                    if corrected { 4_300 } else { 2_000 },
+                    send,
+                );
             }
         }
     }
-    let wrong: Vec<_> = totals.iter().filter(|(_, total)| *total != 4_000).collect();
-    assert!(
-        wrong.is_empty(),
-        "(reconnect, both copies first, changed), total: {wrong:?}"
-    );
+}
+
+#[test]
+fn one_of_two_equal_purchases_reported_again_by_the_only_feed_goes_back_to_its_purchase() {
+    for corrected in [false, true] {
+        let setup = setup();
+        let sent = vec![from_first_feed("t-1", 2_000), from_first_feed("t-2", 2_000)];
+        setup.apply(update(sent, vec![], &[], "d1"), 0);
+        assert_reported_again(
+            &setup,
+            &format!("corrected {corrected}"),
+            from_first_feed,
+            "t-1",
+            corrected,
+            if corrected { 4_300 } else { 2_000 },
+            |changes, minute| {
+                setup.apply(changes, minute);
+                setup.counted_amounts().iter().sum()
+            },
+        );
+    }
+}
+
+/// The file reports both purchases throughout, so both stay counted while the bank has withdrawn or corrected one.
+#[test]
+fn one_of_two_equal_purchases_reported_again_beside_a_file_of_both_goes_back_to_its_purchase() {
+    for corrected in [false, true] {
+        let setup = both_feeds_sent(
+            vec![from_first_feed("o-1", 2_000), from_first_feed("o-2", 2_000)],
+            vec![from_new_feed("n-1", 2_000)],
+        );
+        setup.import(&[2_000, 2_000]);
+        assert_reported_again(
+            &setup,
+            &format!("corrected {corrected}"),
+            from_new_feed,
+            "n-1",
+            corrected,
+            if corrected { 6_300 } else { 4_000 },
+            |changes, minute| {
+                setup.apply(changes, minute);
+                setup.counted_amounts().iter().sum()
+            },
+        );
+    }
 }
 
 /// One step of the feeds property. A purchase of the new feed has one of the first feed's identifiers or one of its own.

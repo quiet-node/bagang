@@ -288,7 +288,7 @@ pub(super) fn write_batch_keeping<T, E: From<StorageError>>(
     Ok((id, value))
 }
 
-/// In test builds, before a write commits, a debug assertion that no purchase is counted more often than the live source that reports the most of its copies reports it (ADR-0006 decisions 6 and 13), by [`super::owner_undo::COUNTED_BEYOND_REPORTED`] over every counted transaction. A schema of an older release, written by an upgrade test before the counted view exists, has nothing to check.
+/// In test builds, before a write commits, a debug assertion that no purchase is counted more often than the live source that reports the most of its copies reports it (ADR-0006 decisions 6 and 11), by [`super::owner_undo::COUNTED_BEYOND_REPORTED`] over every counted transaction. A schema of an older release, written by an upgrade test before the counted view exists, has nothing to check.
 #[cfg(test)]
 fn assert_counted_once(tx: &Transaction<'_>) -> Result<(), StorageError> {
     let current: bool = tx.query_row(
