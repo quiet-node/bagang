@@ -112,6 +112,7 @@ fn the_overview_drops_what_only_an_excluded_import_supplied_and_the_owner_s_undo
             "transfers": {"total": 30000, "count": 1},
             "pending": {"total": 0, "count": 0},
             "uncategorized": {"total": 0, "count": 0},
+            "still_loading": [],
         })
     );
 
@@ -129,6 +130,7 @@ fn the_overview_drops_what_only_an_excluded_import_supplied_and_the_owner_s_undo
             "transfers": {"total": 0, "count": 0},
             "pending": {"total": 0, "count": 0},
             "uncategorized": {"total": 0, "count": 0},
+            "still_loading": [],
         })
     );
 
