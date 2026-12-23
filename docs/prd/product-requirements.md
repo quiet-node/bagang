@@ -253,7 +253,7 @@ Change operations. Full keys can use all of them; a sorter key can use only clas
 
 No key of any kind approves a category request.
 
-Owner commands are not offered to agents. They travel only over the owner channel, a Unix socket named `owner.sock` in the data folder, and need no key. The HTTP port does not offer them. They are: status; create, list, and remove keys; connect a bank, repair a connection, and remove a connection; list and close accounts; list the accounts a connected bank reports, and answer or correct which stored account each belongs to; read accounts and sync status; exclude an earlier import; mark a duplicate; separate two purchases a duplicate mark joined; list, approve, and decline category requests; back up; restore; and undo of an owner batch where its record allows it.
+Owner commands are not offered to agents. They travel only over the owner channel, a Unix socket named `owner.sock` in the data folder, and need no key. The HTTP port does not offer them. They are: status; create, list, and remove keys; connect a bank, repair a connection, and remove a connection; list and close accounts; list the accounts of a bank, those of a removed connection included, and answer or correct which stored account each belongs to; read accounts and sync status; exclude an earlier import; mark a duplicate; separate two purchases a duplicate mark joined; list, approve, and decline category requests; back up; restore; and undo of an owner batch where its record allows it.
 
 ### Owner approval for category changes
 
@@ -360,7 +360,7 @@ Decided so far:
 
 - **MCP library:** rmcp, the official Rust library, pinned to one exact version. The engine's own key check, a size limit, and a time limit run before it, and its checks against requests from web pages are switched on. See [ADR-0012](../decisions/0012-mcp-library.md).
 
-- **Bank client:** a small client written in the project for the seven Plaid calls the engine needs. It is tested on every pull request against recorded responses, and against Plaid's live Sandbox in a separate workflow that the owner starts. See [ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md).
+- **Bank client:** a small client written in the project for the seven Plaid calls the engine needs. It is tested on every pull request against stored responses, and against Plaid's live Sandbox in a separate workflow that the owner starts. See [ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md).
 
 - **Building blocks:** the established standard Rust packages for the runtime, the HTTP server and client, JSON, the command line, errors, logging, and dates. Money is a whole number of cents with checked arithmetic only. The server builds two routers, and the owner router is mounted on the Unix socket only. Certificates are checked by the operating system, and none is pinned. See [ADR-0014](../decisions/0014-standard-building-blocks.md).
 
