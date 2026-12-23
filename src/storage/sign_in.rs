@@ -5,7 +5,7 @@
 use super::jobs::{self, Job};
 use super::journal::{self, Actor, Mode, NewBatch, Operation, Record};
 use super::{AccountId, ConnectionId, Database, Reader, Reply, StorageError};
-use crate::plaid::Environment;
+use crate::plaid::{Environment, PlaidCode};
 use crate::secret::Secret;
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -76,6 +76,8 @@ pub(crate) struct SignIn {
     pub(crate) connection: Option<ConnectionId>,
     /// The live connection at whose bank this connect finished, which is why it was refused. Its state is then expired.
     pub(crate) refused_for: Option<ConnectionId>,
+    /// Plaid's error code, when the sign-in failed at Plaid with one the engine can keep. Its state is then cancelled.
+    pub(crate) error_code: Option<PlaidCode>,
 }
 
 /// Whether a finished connect's public token is exchanged, as [`Database::admit_connect`] decides.
@@ -155,13 +157,13 @@ pub(crate) enum Ending {
 }
 
 /// The session of one identifier, read by [`sign_in`].
-const BY_ID: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state, refused_for FROM sign_in_sessions WHERE id = ?1";
+const BY_ID: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state, refused_for, error_code FROM sign_in_sessions WHERE id = ?1";
 
 /// The open session, read by [`sign_in`].
-const OPEN: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state, refused_for FROM sign_in_sessions WHERE state IN ('waiting', 'answering')";
+const OPEN: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state, refused_for, error_code FROM sign_in_sessions WHERE state IN ('waiting', 'answering')";
 
-/// The cancelled connects that are not settled and whose address expires after ?1, oldest first, read by [`sign_in`].
-const CANCELLED_CONNECTS: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state, refused_for FROM sign_in_sessions
+/// The connects cancelled by the owner or by a failure at Plaid that are not settled and whose address expires after ?1, oldest first, read by [`sign_in`].
+const CANCELLED_CONNECTS: &str = "SELECT id, kind, provider_connection_id, link_token, url, expires_at, state, refused_for, error_code FROM sign_in_sessions
 WHERE kind = 'connect' AND state = 'cancelled' AND settled = 0 AND expires_at > ?1 ORDER BY id";
 
 /// Keeps a connection still to be removed at Plaid: its access token and its environment. Keeping it again changes nothing.
@@ -191,6 +193,10 @@ fn sign_in(row: &Row<'_>) -> rusqlite::Result<SignIn> {
         state: SignInState::parse(&row.get::<_, String>(6)?)?,
         connection,
         refused_for: row.get::<_, Option<i64>>(7)?.map(ConnectionId),
+        error_code: row
+            .get::<_, Option<String>>(8)?
+            .map(|code| PlaidCode::parse(&code).ok_or_else(|| unknown("Plaid's error code")))
+            .transpose()?,
     })
 }
 
@@ -210,7 +216,7 @@ impl Reader<'_> {
         open_in(self.conn)
     }
 
-    /// The connects the owner cancelled that are not settled and whose address expires after `since`: the owner may still have finished them at Plaid.
+    /// The connects cancelled by the owner or by a failure at Plaid that are not settled and whose address expires after `since`: the owner may still have finished them at Plaid.
     pub(crate) fn cancelled_connects(&self, since: Timestamp) -> Result<Vec<SignIn>, StorageError> {
         let mut statement = self.conn.prepare(CANCELLED_CONNECTS)?;
         let rows = statement.query_map([since.as_millisecond()], sign_in)?;
@@ -572,6 +578,28 @@ impl Database {
                 params![now.as_millisecond(), id.0, link_token.expose()],
             )?;
             Ok(())
+        })
+    }
+
+    /// Ends the waiting `session` as cancelled at `now` because it failed at Plaid, with Plaid's error `code`. A connect the owner still finishes on Plaid's page is then removed there, as after the owner's cancel. Returns false, and changes nothing, when the session is no longer waiting or a restore replaced it.
+    pub(crate) fn fail_sign_in(
+        &self,
+        session: &SignIn,
+        code: Option<PlaidCode>,
+        now: Timestamp,
+    ) -> Reply<Result<bool, StorageError>> {
+        let (id, link_token) = (session.id, session.link_token.clone());
+        keep(self, move |tx| {
+            let changed = tx.execute(
+                "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1, error_code = ?2 WHERE id = ?3 AND link_token = ?4 AND state = 'waiting'",
+                params![
+                    now.as_millisecond(),
+                    code.as_ref().map(PlaidCode::as_str),
+                    id.0,
+                    link_token.expose()
+                ],
+            )?;
+            Ok(changed == 1)
         })
     }
 
