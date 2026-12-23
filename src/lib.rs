@@ -2,6 +2,8 @@
 
 pub mod app;
 mod bank_text;
+#[cfg(test)]
+mod captured_log;
 mod client;
 mod data_folder;
 mod import;
