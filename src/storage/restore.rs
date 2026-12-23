@@ -21,7 +21,8 @@ use rustix::fs::OFlags;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::fd::IntoRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
@@ -116,7 +117,7 @@ impl Database {
         *self.newer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Checks the backup at `backup` as a restore of it would, with `keys` the environment of the stored Plaid keys, and names every provider connection the restore would lose. It is given no time, so it leaves a cancelled bank sign-in of another environment to the restore. It reads a copy of the backup and the current database on connections of its own, so it runs while the database waits for a restore too, and it changes nothing.
+    /// Checks the backup at `backup` as a restore of it would, with `keys` the environment of the stored Plaid keys, and names every provider connection the restore would lose. It is given no time, so it leaves a cancelled bank sign-in of another environment to the restore. It reads a copy of the backup and the current database on connections of its own, so it runs while the database waits for a restore too, and it changes nothing. It waits for a running backup or restore, so one copy at a time takes room on the disk.
     pub(crate) async fn lost_connections(
         self: &Arc<Self>,
         backup: &Path,
@@ -125,6 +126,8 @@ impl Database {
         let database = Arc::clone(self);
         let backup = backup.to_path_buf();
         tokio::task::spawn_blocking(move || {
+            // Held by this thread, so it is not released early when the caller goes away.
+            let _one_at_a_time = database.maintenance.blocking_lock();
             let checked = database.check(&backup, keys)?;
             if database.newer().is_none()
                 && let Some(id) = carried(&database.path)?.open_sign_in
@@ -168,18 +171,27 @@ impl Database {
         self.check_copy(backup, &copy.0, keys, None)
     }
 
-    /// Copies the backup at `backup` to a temporary file beside the database. The live database and its shared memory file are refused before they are opened: SQLite drops its locks on a file when this process closes another handle to it.
+    /// Copies the backup at `backup` to a temporary file beside the database, once `open_backup` and `stated_length` accept it, and syncs the copy. It is not copied when that would leave less free than the current database takes, so a large file cannot fill the disk the engine writes to.
     fn copy_of(&self, backup: &Path) -> Result<Temporary, RestoreError> {
         let mut shared = self.path.clone().into_os_string();
         shared.push("-shm");
-        if is_same_file(backup, &self.path) || is_same_file(backup, Path::new(&shared)) {
-            return Err(RestoreError::NotABackup {
-                file: backup.to_path_buf(),
-                reason: LIVE_DATABASE,
-            });
-        }
+        let from = open_backup(backup, &[&self.path, Path::new(&shared)])?;
+        let length = stated_length(backup, &from)?;
+        let current = fs::metadata(&self.path).map_err(internal)?.len();
         let copy = Temporary::create(&self.path).map_err(internal)?;
-        copy_backup(backup, &copy.0)?;
+        let mut into = fs::OpenOptions::new()
+            .write(true)
+            .open(&copy.0)
+            .map_err(internal)?;
+        let disk = rustix::fs::fstatvfs(&into).map_err(|error| internal(error.into()))?;
+        if length.saturating_add(current) > disk.f_bavail.saturating_mul(disk.f_frsize) {
+            return Err(StorageError::Internal(
+                "the disk has no room for a copy of the backup".into(),
+            )
+            .into());
+        }
+        std::io::copy(&mut from.take(length), &mut into).map_err(internal)?;
+        into.sync_all().map_err(internal)?;
         Ok(copy)
     }
 
@@ -295,27 +307,35 @@ const NOT_REGULAR: &str = "it is not a regular file";
 /// Why the live database is refused.
 const LIVE_DATABASE: &str = "it is a live database, not a backup";
 
-/// Whether both paths, or the files symbolic links there name, exist and are one file.
-fn is_same_file(one: &Path, other: &Path) -> bool {
-    let id = |path| fs::metadata(path).map(|file| (file.dev(), file.ino()));
-    matches!((id(one), id(other)), (Ok(one), Ok(other)) if one == other)
-}
+/// Why a file that SQLite cannot read is refused.
+const NOT_A_DATABASE: &str = "it is not a database";
 
 /// Whether `path`, or the file a symbolic link there names, exists and is not a regular file.
 fn not_regular(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| !metadata.is_file())
 }
 
-/// Copies the backup at `file` into the empty file `into` and syncs the copy. A file named by a relative path, one that cannot be opened, or one that is not a regular file is refused. The file is opened without waiting, as a named pipe would otherwise wait for a writer, and its type is read from the open file, so a path replaced meanwhile is judged by what is copied.
-fn copy_backup(file: &Path, into: &Path) -> Result<(), RestoreError> {
+/// Opens the backup at `file` for reading. A file named by a relative path, one that cannot be opened, one that is not a regular file, and one of `live`, the live database and its shared memory file, are refused. The file is opened without waiting, as a named pipe would otherwise wait for a writer, and it is judged by the open file, so a path replaced meanwhile is judged by what is read.
+///
+/// SQLite drops its locks on a file when this process closes any handle to it. So a live file is refused by its path before it is opened, and one that replaced the path just after that is refused with its handle left open for good.
+fn open_backup(file: &Path, live: &[&Path]) -> Result<fs::File, RestoreError> {
     let refuse = |reason| RestoreError::NotABackup {
         file: file.to_path_buf(),
         reason,
     };
+    let is_live = |found: &fs::Metadata| {
+        live.iter().any(|live| {
+            fs::metadata(live)
+                .is_ok_and(|live| (live.dev(), live.ino()) == (found.dev(), found.ino()))
+        })
+    };
     if !file.is_absolute() {
         return Err(refuse("name it by its full path"));
     }
-    let mut from = fs::OpenOptions::new()
+    if fs::metadata(file).is_ok_and(|named| is_live(&named)) {
+        return Err(refuse(LIVE_DATABASE));
+    }
+    let from = fs::OpenOptions::new()
         .read(true)
         .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
         .open(file)
@@ -327,25 +347,51 @@ fn copy_backup(file: &Path, into: &Path) -> Result<(), RestoreError> {
                 "it cannot be read"
             })
         })?;
-    if !from.metadata().map_err(internal)?.is_file() {
+    let opened = from.metadata().map_err(internal)?;
+    if is_live(&opened) {
+        // The raw handle closes nothing when it is dropped.
+        let _ = from.into_raw_fd();
+        return Err(refuse(LIVE_DATABASE));
+    }
+    if !opened.is_file() {
         return Err(refuse(NOT_REGULAR));
     }
-    let mut copy = fs::OpenOptions::new()
-        .write(true)
-        .open(into)
-        .map_err(internal)?;
-    std::io::copy(&mut from, &mut copy).map_err(internal)?;
-    copy.sync_all().map_err(internal)
+    Ok(from)
 }
 
-/// Whether the header of the file at `path` is one of a SQLite database in write-ahead mode: its byte 19, the read version, is 2. SQLite is not asked, as it makes two more files beside such a database when it reads it, and leaves them there.
-fn in_write_ahead_mode(path: &Path) -> std::io::Result<bool> {
-    let mut header = Vec::new();
-    fs::File::open(path)?.take(20).read_to_end(&mut header)?;
-    Ok(header.starts_with(b"SQLite format 3\0") && header.get(19) == Some(&2))
+/// The length of the database in `from`, the open backup at `file`, as its header states it: the page size times the number of pages. Refused by the header alone, before anything is copied, are a file that is not a SQLite database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), and one of another length than it states. SQLite is not asked for the mode, as it makes two more files beside such a database when it reads it, and leaves them there.
+fn stated_length(file: &Path, from: &fs::File) -> Result<u64, RestoreError> {
+    let refuse = |reason| RestoreError::NotABackup {
+        file: file.to_path_buf(),
+        reason,
+    };
+    let mut header = [0; 100];
+    from.read_exact_at(&mut header, 0)
+        .map_err(|error| match error.kind() {
+            ErrorKind::UnexpectedEof => refuse(NOT_A_DATABASE),
+            _ => internal(error),
+        })?;
+    if !header.starts_with(b"SQLite format 3\0") {
+        return Err(refuse(NOT_A_DATABASE));
+    }
+    // The read version, which is 2 in write-ahead mode.
+    if header[19] == 2 {
+        return Err(refuse(LIVE_DATABASE));
+    }
+    // A page size of 65536 does not fit its two bytes and is written as 1.
+    let page = match u16::from_be_bytes([header[16], header[17]]) {
+        1 => 65536,
+        size => u64::from(size),
+    };
+    let pages = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
+    let length = page * u64::from(pages);
+    if from.metadata().map_err(internal)?.len() != length {
+        return Err(refuse("its size is not the size it states"));
+    }
+    Ok(length)
 }
 
-/// Refuses the file named `file`, read at `read`, a copy of it, when it is not a backup this engine made: one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, and one that fails its check. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked `read` on.
+/// Refuses the file named `file`, read at `read`, a copy of it, when it is not a backup this engine made: one that cannot be read as a database, one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, and one that fails its check. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked `read` on.
 fn check_backup(
     file: &Path,
     read: &Path,
@@ -355,9 +401,6 @@ fn check_backup(
         file: file.to_path_buf(),
         reason,
     };
-    if in_write_ahead_mode(read).map_err(internal)? {
-        return Err(refuse(LIVE_DATABASE));
-    }
     let conn = Connection::open_with_flags(
         read,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -365,7 +408,7 @@ fn check_backup(
     .map_err(|_| refuse("it cannot be read"))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| refuse("it cannot be read"))?;
-    let found = upgrade::user_version(&conn).map_err(|_| refuse("it is not a database"))?;
+    let found = upgrade::user_version(&conn).map_err(|_| refuse(NOT_A_DATABASE))?;
     if found == 0 {
         return Err(refuse("it holds no schema of this engine"));
     }
@@ -373,7 +416,7 @@ fn check_backup(
     if found > known {
         return Err(RestoreError::Newer { found, known });
     }
-    let held = schema(&conn).map_err(|_| refuse("it is not a database"))?;
+    let held = schema(&conn).map_err(|_| refuse(NOT_A_DATABASE))?;
     let made = engine_schema(steps, found)?;
     if !made.is_subset(&held) || !held.difference(&made).all(made_by_sqlite) {
         return Err(refuse("its schema is not this engine's"));
