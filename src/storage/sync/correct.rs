@@ -1,8 +1,9 @@
 //! The owner's correction of which stored account a bank's account belongs to (issue #329). A feed moves to another account, and what every feed of the two accounts said is said again, as the journal holds it, so the purchases are the ones the right answer would have given from the start (ADR-0013 decision 5). Nothing is asked from the bank.
 
-use super::{ConnectionId, Facts, Feed, state};
+use super::{Applied, ConnectionId, Facts, Feed, Held, LinkId, Purchase, TransactionId, state};
 use crate::storage::journal::{Journal, Operation};
 use crate::storage::sign_in::NewAccount;
+use crate::storage::undo::Category;
 use crate::storage::{Account, AccountId, Reader, StorageError};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -49,10 +50,6 @@ type Reported = (usize, String);
 type Place = (i64, i64);
 
 /// What a feed said of a purchase in one sync: its bank facts, or that it is gone.
-#[expect(
-    dead_code,
-    reason = "read by the move of the purchases, the next commit of #329"
-)]
 struct Statement {
     /// The time of the sync, which tells the reports that ended together.
     time: i64,
@@ -500,6 +497,12 @@ impl Journal<'_> {
         }
         let accounts = stored_accounts(self.tx)?;
         let (left, left_reported) = find(&accounts, from)?;
+        let mut places = BTreeMap::new();
+        for place in 0..history.feeds.len() {
+            if let Some(holder) = self::holder(self.tx, &history, history.feed(place))? {
+                places.insert(place, holder);
+            }
+        }
         let named = self.account_of(connection, provider_account)? == Some(from);
         let live = named && !removed;
         let joined = if let Some(to) = to {
@@ -540,9 +543,14 @@ impl Journal<'_> {
             }
             new
         };
+        let unsure = self
+            .replay(feed, from, joined, &history, &places)?
+            .into_iter()
+            .map(|other| find(&accounts, other).map(|(account, _)| account.clone()))
+            .collect::<Result<_, _>>()?;
         Ok(Corrected {
             account: joined,
-            unsure: Vec::new(),
+            unsure,
         })
     }
 
@@ -555,6 +563,367 @@ impl Journal<'_> {
                      AND (provider_connection_id IS NOT ?2 OR provider_account IS NOT ?3)
              )",
             params![account.0, feed.connection.0, feed.account],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Says again what the feeds of the accounts `from` and `to` said, with `feed` as one of `to`: every report of theirs ends, and each feed, the oldest first, repeats its syncs as they came, by the rules of a sync (ADR-0006 decision 6). `places` holds the account each feed had before. A purchase that a feed of another account spoke of last stays as it is. Returns the accounts of the other feeds that reported a purchase of these.
+    fn replay(
+        &mut self,
+        feed: Feed<'_>,
+        from: AccountId,
+        to: AccountId,
+        history: &History,
+        places: &BTreeMap<usize, AccountId>,
+    ) -> Result<Vec<AccountId>, StorageError> {
+        let account = |place: usize| {
+            let held = places.get(&place).copied();
+            if history.feed(place) == feed {
+                Some(to)
+            } else {
+                held.filter(|held| [from, to].contains(held))
+            }
+        };
+        let name = |(place, identifier): &Reported| (history.feeds[*place].0, identifier.clone());
+        let mut last = BTreeMap::new();
+        for statement in &history.statements {
+            last.insert(name(&statement.reported), statement.reported.0);
+        }
+        let ours: BTreeSet<_> = history
+            .said
+            .keys()
+            .filter(|(place, _)| account(*place).is_some())
+            .map(name)
+            .collect();
+        let unsure: BTreeSet<AccountId> = history
+            .said
+            .keys()
+            .filter(|reported| account(reported.0).is_none() && ours.contains(&name(reported)))
+            .filter_map(|(place, _)| places.get(place).copied())
+            .collect();
+        let pending = |transaction: &i64| {
+            history
+                .transactions
+                .get(transaction)
+                .is_some_and(|facts| facts["state"] == "pending")
+        };
+        let still: BTreeSet<_> = history
+            .live
+            .iter()
+            .filter(|(_, (transaction, _))| pending(transaction))
+            .map(|(reported, _)| name(reported))
+            .collect();
+        let moves = |reported: &Reported| {
+            let name = name(reported);
+            account(reported.0).is_some()
+                && !still.contains(&name)
+                && last.get(&name).is_some_and(|last| account(*last).is_some())
+        };
+        self.move_pending(feed, to)?;
+
+        let old: BTreeMap<&Reported, Place> = history
+            .live
+            .iter()
+            .filter(|(reported, _)| moves(reported))
+            .map(|(reported, place)| (reported, *place))
+            .collect();
+        let counted: BTreeSet<i64> = {
+            let mut statement = self
+                .tx
+                .prepare("SELECT id FROM counted_transactions WHERE account_id IN (?1, ?2)")?;
+            let rows = statement.query_map(params![from.0, to.0], |row| row.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let start = self.newest_link()?;
+        let mut touched = BTreeSet::new();
+        for reported in old.keys() {
+            let feed = history.feed(reported.0);
+            touched.extend(self.end_report(feed, &reported.1)?);
+        }
+        let now = self.now;
+        for place in 0..history.feeds.len() {
+            let Some(account) = account(place) else {
+                continue;
+            };
+            let said: Vec<&Statement> = history
+                .statements
+                .iter()
+                .filter(|statement| statement.reported.0 == place && moves(&statement.reported))
+                .collect();
+            for sync in said.chunk_by(|one, next| one.batch == next.batch) {
+                self.now = sync[0].time;
+                self.say_again(history.feed(place), account, sync, start, &mut touched)?;
+            }
+        }
+        self.now = now;
+        for purchase in &touched {
+            self.settle_copies(purchase)?;
+        }
+        self.move_categories(history, &old, &counted)?;
+        Ok(unsure.into_iter().collect())
+    }
+
+    /// Repeats what `feed` said in one sync, for its account `account`, in the order of [`Self::apply`].
+    fn say_again(
+        &mut self,
+        feed: Feed<'_>,
+        account: AccountId,
+        sync: &[&Statement],
+        start: i64,
+        touched: &mut BTreeSet<Purchase>,
+    ) -> Result<(), StorageError> {
+        let mut changed = BTreeSet::new();
+        let mut held = Vec::new();
+        let mut others = Vec::new();
+        for statement in sync {
+            let identifier = statement.reported.1.as_str();
+            match &statement.facts {
+                None => {
+                    // The feed may have been replaced since: what it ended when it was live ends again.
+                    let held = self.held(feed.connection, None, identifier)?;
+                    if let Some(held) = held.filter(|held| held.removed_at.is_none()) {
+                        let decided = statement.live.then_some(held.transaction);
+                        for link in self.reports_of(feed.connection, identifier, decided)? {
+                            self.end(link.link)?;
+                        }
+                        changed.insert(held.facts.purchase());
+                    }
+                }
+                Some(facts) if facts.state == "posted" => {
+                    let facts = Facts {
+                        account: account.0,
+                        ..facts.clone()
+                    };
+                    let known = self.held(feed.connection, None, identifier)?;
+                    if known.is_some_and(|known| known.removed_at.is_none()) {
+                        held.push((identifier, facts));
+                    } else {
+                        others.push((identifier, facts));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        for (identifier, facts) in held.into_iter().chain(others) {
+            // A link that ended before is no report of this replay, which has not come to it yet.
+            let held = self
+                .held(feed.connection, Some(feed.account), identifier)?
+                .filter(|held| held.removed_at.is_none() || held.link.0 > start);
+            let earlier = if held.is_none() {
+                self.earlier(feed, identifier, &facts)?
+            } else {
+                None
+            };
+            if let Some(earlier) = earlier {
+                changed.insert(facts.purchase());
+                self.link(feed, earlier.transaction, identifier)?;
+                self.update(&earlier, &facts)?;
+            } else {
+                self.place(
+                    feed,
+                    identifier,
+                    held,
+                    &facts,
+                    &mut changed,
+                    &mut Applied::default(),
+                )?;
+            }
+        }
+        for purchase in &changed {
+            self.settle_copies(purchase)?;
+        }
+        touched.append(&mut changed);
+        Ok(())
+    }
+
+    /// The transaction that `feed` had linked under `identifier` and that takes its report again, so a purchase keeps its transaction where it can: the newest with the same facts, or, when no copy that counts matches, one that nothing reports and that no file and no other connection ever linked (ADR-0006 decision 14), one of the same account first.
+    fn earlier(
+        &self,
+        feed: Feed<'_>,
+        identifier: &str,
+        facts: &Facts,
+    ) -> Result<Option<Held>, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT max(links.id), transaction_id, account_id, amount, posted_date, authorized_date, description, state,
+                 EXISTS (
+                     SELECT 1 FROM transaction_links AS other
+                     WHERE other.transaction_id = transactions.id AND other.removed_at IS NULL
+                         AND other.provider_connection_id = ?1 AND other.provider_account = ?2
+                 ),
+                 EXISTS (
+                     SELECT 1 FROM transaction_links AS other
+                     WHERE other.transaction_id = transactions.id
+                         AND (other.removed_at IS NULL OR other.provider_connection_id IS NOT ?1)
+                 )
+             FROM transaction_links AS links JOIN transactions ON transactions.id = links.transaction_id
+             WHERE links.provider_connection_id = ?1 AND links.provider_account = ?2 AND links.source_identifier = ?3
+                 AND state = 'posted'
+             GROUP BY transaction_id
+             ORDER BY max(links.id) DESC",
+        )?;
+        let rows = statement.query_map(
+            params![feed.connection.0, feed.account, identifier],
+            |row| {
+                let held = Held {
+                    link: LinkId(row.get(0)?),
+                    own: true,
+                    transaction: TransactionId(row.get(1)?),
+                    removed_at: None,
+                    facts: Facts {
+                        account: row.get(2)?,
+                        amount: row.get(3)?,
+                        posted_date: row.get(4)?,
+                        authorized_date: row.get(5)?,
+                        description: row.get(6)?,
+                        state: state(&row.get::<_, String>(7)?)?,
+                    },
+                };
+                Ok((held, row.get::<_, bool>(8)?, row.get::<_, bool>(9)?))
+            },
+        )?;
+        let mut rows: Vec<(Held, bool, bool)> = rows.collect::<Result<_, _>>()?;
+        if let Some(same) = rows
+            .iter()
+            .position(|(held, reported, _)| !reported && held.facts.purchase() == facts.purchase())
+        {
+            return Ok(Some(rows.swap_remove(same).0));
+        }
+        if let Some(copy) = self.matching(feed, &[], facts)?
+            && self.counted(copy)?
+        {
+            return Ok(None);
+        }
+        Ok(rows
+            .into_iter()
+            .filter(|(_, _, used)| !used)
+            .map(|(held, _, _)| held)
+            .min_by_key(|held| held.facts.account != facts.account))
+    }
+
+    /// Gives each category to the purchase it was set on. The replay moves none: what it carried is taken back first. Then a purchase that has another transaction now takes the category of the one it left, when that one counts no longer or got its category while this purchase was reported there. A category the transaction has of its own stays, and of two that a new transaction would take, the older feed's. `old` holds where each report was, and `counted` the transactions that counted. A category an earlier correction brought leaves a transaction that still counts together with the purchase that brought it.
+    fn move_categories(
+        &mut self,
+        history: &History,
+        old: &BTreeMap<&Reported, Place>,
+        counted: &BTreeSet<i64>,
+    ) -> Result<(), StorageError> {
+        let carried: Vec<TransactionId> = {
+            let mut statement = self.tx.prepare(
+                "SELECT DISTINCT transaction_id FROM journal_entries WHERE batch_id = ?1 AND field = 'category' ORDER BY transaction_id",
+            )?;
+            let rows =
+                statement.query_map(params![self.batch.0], |row| row.get(0).map(TransactionId))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for transaction in carried {
+            let category = self.category_of(transaction)?;
+            if category.is_some() {
+                self.put_category(transaction, category, None, None)?;
+            }
+        }
+        let mut categories: BTreeMap<i64, Category> = BTreeMap::new();
+        for (transaction, _) in old.values() {
+            categories.insert(*transaction, self.category_of(TransactionId(*transaction))?);
+        }
+        let mut given = BTreeSet::new();
+        for place in (0..history.feeds.len()).rev() {
+            for (reported, (left, since)) in old.iter().filter(|(reported, _)| reported.0 == place)
+            {
+                let Some(joined) = self.reported_on(history.feed(place), &reported.1)? else {
+                    continue;
+                };
+                let category = categories.get(left).copied().flatten();
+                if joined.0 == *left || category.is_none() {
+                    continue;
+                }
+                let held = self.category_of(joined)?;
+                let brought = given.contains(&joined.0) || history.brought.contains_key(&joined.0);
+                let free = held.is_none() || (brought && !counted.contains(&joined.0));
+                let came_along = history.categories.get(left).is_some_and(|set| set >= since);
+                if free && (came_along || !self.counted(TransactionId(*left))?) {
+                    self.put_category(joined, held, category, Some(TransactionId(*left)))?;
+                    given.insert(joined.0);
+                }
+            }
+        }
+        for (transaction, came) in &history.brought {
+            let transaction = TransactionId(*transaction);
+            let category = self.category_of(transaction)?;
+            if given.contains(&transaction.0) || category.is_none() || !self.counted(transaction)? {
+                continue;
+            }
+            let mut stays = false;
+            for (place, identifier) in came {
+                stays |= self.reported_on(history.feed(*place), identifier)? == Some(transaction);
+            }
+            if !stays {
+                self.put_category(transaction, category, None, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the pending purchases that `feed` alone, or as the newest of its connection, reports to the account `to`. A pending purchase matches no copy, so nothing else changes (ADR-0006 decision 10).
+    fn move_pending(&mut self, feed: Feed<'_>, to: AccountId) -> Result<(), StorageError> {
+        let identifiers: Vec<String> = {
+            let mut statement = self.tx.prepare(
+                "SELECT source_identifier
+                 FROM transaction_links AS links JOIN transactions ON transactions.id = links.transaction_id
+                 WHERE provider_connection_id = ?1 AND provider_account = ?2 AND removed_at IS NULL AND state = 'pending'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM transaction_links AS newer
+                         WHERE newer.transaction_id = links.transaction_id AND newer.removed_at IS NULL AND newer.id > links.id
+                     )
+                 ORDER BY links.id",
+            )?;
+            let rows =
+                statement.query_map(params![feed.connection.0, feed.account], |row| row.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for identifier in identifiers {
+            if let Some(held) = self.held(feed.connection, Some(feed.account), &identifier)? {
+                let facts = Facts {
+                    account: to.0,
+                    ..held.facts.clone()
+                };
+                self.update(&held, &facts)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the live link of `feed` under `identifier`, and returns the purchase it reported.
+    fn end_report(
+        &mut self,
+        feed: Feed<'_>,
+        identifier: &str,
+    ) -> Result<Option<Purchase>, StorageError> {
+        let held = self
+            .held(feed.connection, Some(feed.account), identifier)?
+            .filter(|held| held.own && held.removed_at.is_none());
+        if let Some(held) = &held {
+            self.end(held.link)?;
+        }
+        Ok(held.map(|held| held.facts.purchase()))
+    }
+
+    /// The transaction that `feed` reports under `identifier`.
+    fn reported_on(
+        &self,
+        feed: Feed<'_>,
+        identifier: &str,
+    ) -> Result<Option<TransactionId>, StorageError> {
+        Ok(self
+            .held(feed.connection, Some(feed.account), identifier)?
+            .filter(|held| held.own && held.removed_at.is_none())
+            .map(|held| held.transaction))
+    }
+
+    /// The identifier of the newest link.
+    fn newest_link(&self) -> Result<i64, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT coalesce(max(id), 0) FROM transaction_links",
+            [],
             |row| row.get(0),
         )?)
     }
