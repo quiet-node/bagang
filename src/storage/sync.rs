@@ -623,7 +623,7 @@ const LINKS_MOVED: &str = "
         WHERE batch_id = ?1 AND transaction_link_id IS NOT NULL
         GROUP BY transaction_link_id
     ),
-    moved AS (
+    moved AS MATERIALIZED (
         SELECT first.id AS first, first.transaction_id AS first_transaction, first.removed_at AS first_removed_at,
             last.id AS last, last.transaction_id AS last_transaction, last.removed_at AS last_removed_at,
             first.provider_connection_id AS connection, first.provider_account AS account
