@@ -1157,6 +1157,7 @@ fn step_19_stores_one_live_connection_per_institution_and_what_a_refused_sign_in
     conn.execute_batch(
         "INSERT INTO provider_connections (id, environment, provider_item, access_token, created_batch_id, provider_institution)
              VALUES (3, 'sandbox', 'item-3', 'token-3', 1, 'bank-1'), (4, 'production', 'item-4', 'token-4', 1, 'bank-1'), (5, 'sandbox', 'item-5', 'token-5', 1, 'bank-2');
+         UPDATE provider_connections SET provider_institution = 'bank-7' WHERE id = 1;
          UPDATE sign_in_sessions SET provider_institution = 'bank-3' WHERE id = 3;
          UPDATE sign_in_sessions SET refused_for = 3 WHERE id = 1;",
     )
@@ -1164,6 +1165,7 @@ fn step_19_stores_one_live_connection_per_institution_and_what_a_refused_sign_in
     for refused in [
         "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution) VALUES ('sandbox', 'item-6', 'token-6', 1, 'bank-1')",
         "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution) VALUES ('sandbox', 'item-6', 'token-6', 1, '')",
+        "UPDATE provider_connections SET provider_institution = 'bank-9' WHERE id = 1",
         "UPDATE provider_connections SET provider_institution = 'bank-9' WHERE id = 3",
         "UPDATE provider_connections SET provider_institution = NULL WHERE id = 3",
         "UPDATE provider_connections SET provider_item = 'item-9' WHERE id = 3",

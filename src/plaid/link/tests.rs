@@ -275,3 +275,26 @@ async fn the_exchange_gives_the_access_token_and_the_connection() {
         "public-token-placeholder-1"
     );
 }
+
+#[tokio::test]
+async fn the_bank_in_the_older_part_of_a_result_is_read_when_results_names_none() {
+    for (older, named) in [
+        ("public-token-placeholder-1", true),
+        ("public-token-placeholder-9", false),
+    ] {
+        let mut body: serde_json::Value =
+            serde_json::from_str(&fixture("link_token_get_connected.json")).unwrap();
+        let session = &mut body["link_sessions"][0];
+        session["results"]["item_add_results"][0]["institution"] = serde_json::Value::Null;
+        session["on_success"]["public_token"] = older.into();
+        let fake = serve(vec![Reply::ok(body.to_string())]).await;
+        let link_token = Secret::new("link-token-placeholder-1".to_owned());
+        let result = fake.client().session_result(&link_token).await.unwrap();
+        let printed = format!("{result:?}");
+        assert_eq!(
+            printed.contains("\"institution-placeholder-1\""),
+            named,
+            "{older}"
+        );
+    }
+}

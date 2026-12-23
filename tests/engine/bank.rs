@@ -156,6 +156,10 @@ fn connect_first_lists_the_connected_banks_and_what_a_second_sign_in_can_break()
     assert!(!list.contains("Removed Bank"), "{list}");
     assert!(!list.contains(&format!("connection {removed}:")), "{list}");
     assert!(list.contains("can break"), "{list}");
+    assert!(
+        list.contains("is refused when Plaid says it is the same bank"),
+        "{list}"
+    );
     assert!(list.contains("bagang bank repair <connection>"), "{list}");
     assert!(list.contains("share one more account"), "{list}");
     assert!(!error.contains("sentinel"), "{error}");

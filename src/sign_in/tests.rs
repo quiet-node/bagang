@@ -4,7 +4,7 @@ use crate::ops::{
     RestoreRequest, SignInRequest, connect_bank, remove_connection, repair_connection, restore,
     sign_in,
 };
-use crate::plaid::tests::{Fake, Reply, fixture, serve};
+use crate::plaid::tests::{Fake, Reply, fixture, serve, serve_by_path};
 use crate::plaid::{Bank, Environment};
 use crate::secret::Secret;
 use crate::storage::testing::{
@@ -2210,13 +2210,23 @@ async fn a_cancelled_connect_finished_at_a_connected_bank_is_never_exchanged() {
     setup.asks_nothing_after_a_start().await;
 }
 
+/// What Plaid answers about a cancelled connect finished at the first bank, however often it is asked.
+fn cancelled_replies() -> Vec<(&'static str, Reply)> {
+    vec![
+        ("/link/token/get", connected()),
+        ("/item/public_token/exchange", exchanged()),
+        ("/item/remove", removed()),
+        ("/item/get", Reply::ok(fixture("item_get_healthy.json"))),
+    ]
+}
+
 /// Two sign-ins at one bank that the owner finished together: the one cancelled first is still watched while the one started after it is open. With `exchanging`, the cancelled one is asked about only once the open one is being exchanged, and is stored nowhere yet. Returns how many exchanges each asked for.
 async fn finished_together(setup: &Setup, exchanging: bool) -> (usize, usize) {
     let first = setup.stored(LATER).await;
     setup.cancel(&first).await;
     let second = setup.stored_as(SECOND_LINK_TOKEN, LATER).await;
     // Each is asked about at its own stand-in, which answers one request at a time.
-    let first_fake = serve(vec![connected(), exchanged(), removed()]).await;
+    let first_fake = serve_by_path(cancelled_replies()).await;
     let second_fake = serve(vec![
         connected(),
         exchanged_second().after(EVERY * 20),
@@ -2260,4 +2270,129 @@ async fn a_cancelled_connect_is_not_exchanged_while_another_sign_in_at_its_bank_
     let setup = setup();
     assert_eq!(finished_together(&setup, true).await, (0, 1));
     assert_eq!(live_connections(&setup), 1);
+}
+
+#[tokio::test]
+async fn a_cancelled_connect_is_removed_at_plaid_when_the_open_one_at_its_bank_fails() {
+    let setup = setup();
+    let first = setup.stored(LATER).await;
+    setup.cancel(&first).await;
+    let second = setup.stored_as(SECOND_LINK_TOKEN, LATER).await;
+    let first_fake = serve_by_path(cancelled_replies()).await;
+    let second_fake = serve(vec![
+        connected(),
+        Reply::status(400, fixture("error_invalid_public_token.json")).after(EVERY * 20),
+    ])
+    .await;
+    let first_watcher = setup.watcher(&first_fake);
+    let second_watcher = setup.watcher(&second_fake);
+    second_watcher.watch(second);
+    calls(&second_fake, 2).await;
+    first_watcher.watch(first);
+    setup
+        .until(&[("cancelled", false), ("expired", false)])
+        .await;
+    for _ in 0..1000 {
+        if settled(&setup.path) == 1 && to_remove(&setup.path).is_empty() {
+            break;
+        }
+        tokio::time::sleep(EVERY).await;
+    }
+    first_watcher.stop().await;
+    second_watcher.stop().await;
+    assert_eq!(live_connections(&setup), 0);
+    let mut asked = paths(first_fake);
+    asked.dedup();
+    assert_eq!(
+        asked,
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/item/remove"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_second_sign_in_is_refused_when_only_plaids_accounts_named_the_bank_of_the_first() {
+    let setup = setup();
+    let fake = serve(vec![connected_at(None), exchanged(), accounts()]).await;
+    setup.stored(LATER).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    let (_, asked) = setup
+        .second_sign_in(
+            vec![connected(), Reply::ok(fixture("item_get_healthy.json"))],
+            &[("finished", false), ("expired", false)],
+        )
+        .await;
+    assert_eq!(asked, ["/link/token/get", "/item/get"]);
+    assert_eq!(live_connections(&setup), 1);
+    assert_eq!(account_rows(&setup.path).len(), 2);
+}
+
+#[tokio::test]
+async fn a_restore_during_the_check_after_a_refusal_leaves_the_other_bank_alone() {
+    for name in [
+        "error_item_not_found.json",
+        "error_item_login_required.json",
+    ] {
+        let other = tempfile::tempdir().unwrap();
+        let other_path = other.path().join(DATABASE_FILE);
+        let Opened::Ready(other_database) = storage::open(&other_path).unwrap() else {
+            panic!("a new database is never newer");
+        };
+        add_connection(&other_path, "item-other", "sentinel-other-token");
+        let backup = other_database
+            .backup(&other.path().join("backups"), jiff::Timestamp::now())
+            .await
+            .unwrap();
+
+        let setup = setup();
+        let first = setup.connected_bank().await;
+        setup.stored_as(SECOND_LINK_TOKEN, LATER).await;
+        let fake = serve(vec![
+            connected(),
+            Reply::status(400, fixture(name)).after(EVERY * 200),
+        ])
+        .await;
+        let watcher = setup.watcher(&fake);
+        watcher.resume().await;
+        calls(&fake, 2).await;
+        // The owner's own restore command, with the turn it holds.
+        restore(
+            &setup.database,
+            Caller::Owner,
+            RestoreRequest {
+                file: backup,
+                lose_connections: vec![first],
+            },
+            setup.path.parent().unwrap(),
+            &setup.path.parent().unwrap().join("backups"),
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
+        let item: String = rusqlite::Connection::open(&setup.path)
+            .unwrap()
+            .query_row(
+                "SELECT provider_item FROM provider_connections WHERE id = ?1",
+                [first.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(item, "item-other", "the restore finished during the check");
+        assert!(connection(&setup.path, first).removed_at.is_none());
+        tokio::time::sleep(EVERY * 300).await;
+        watcher.stop().await;
+        let removed = connection(&setup.path, first).removed_at.is_some();
+        let repair = repair_times(&setup.path, first).0.is_some();
+        assert!(
+            !removed,
+            "{name}: the other bank's healthy connection was marked removed"
+        );
+        assert!(!repair, "{name}: the other bank was marked for repair");
+    }
 }
