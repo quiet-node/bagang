@@ -2042,7 +2042,7 @@ async fn a_refused_sign_in_that_broke_the_first_connection_marks_it_for_repair()
 async fn a_refused_sign_in_whose_first_connection_is_gone_at_plaid_removes_it_here() {
     let setup = setup();
     let first = setup.connected_bank().await;
-    setup
+    let (session, _) = setup
         .second_sign_in(
             vec![
                 connected(),
@@ -2052,6 +2052,11 @@ async fn a_refused_sign_in_whose_first_connection_is_gone_at_plaid_removes_it_he
         )
         .await;
     assert!(connection(&setup.path, first).removed_at.is_some());
+    // A repair of a removed connection cannot work, so the owner is sent to a new connect.
+    let answered = setup.answered(&session).await;
+    assert_eq!(answered.code(), "connection_removed");
+    assert!(answered.hint().contains("bagang bank connect"));
+    assert!(!answered.hint().contains("bagang bank repair"));
 }
 
 #[tokio::test]
@@ -2101,17 +2106,34 @@ async fn a_sign_in_at_another_bank_is_not_refused() {
 
 #[tokio::test]
 async fn a_connection_of_the_other_plaid_environment_does_not_block_a_sign_in_at_its_bank() {
-    let setup = setup();
-    rusqlite::Connection::open(&setup.path)
-        .unwrap()
-        .execute_batch(
-            "INSERT INTO batches (id, created_at, actor, operation) VALUES (900, 1, 'owner', 'connect_bank');
-             INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution)
-                 VALUES ('production', 'item-production', 'token-production', 900, 'institution-placeholder-1');",
-        )
-        .unwrap();
-    setup.connected_bank().await;
-    assert_eq!(live_connections(&setup), 2);
+    // The bank is named by the sign-in's result, or only by the accounts of its connection.
+    for result in [connected(), connected_at(None)] {
+        let setup = setup();
+        // Plaid is asked about neither: these keys cannot read them.
+        rusqlite::Connection::open(&setup.path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO batches (id, created_at, actor, operation) VALUES (900, 1, 'owner', 'connect_bank');
+                 INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution)
+                     VALUES ('production', 'item-production', 'token-production', 900, 'institution-placeholder-1'),
+                         ('production', 'item-unnamed', 'token-unnamed', 900, NULL);",
+            )
+            .unwrap();
+        let fake = serve(vec![result, exchanged(), accounts()]).await;
+        setup.stored(LATER).await;
+        let watcher = setup.watcher(&fake);
+        watcher.resume().await;
+        setup.until(&[("finished", false)]).await;
+        watcher.stop().await;
+        assert_eq!(
+            institutions(&setup),
+            [
+                Some("institution-placeholder-1".to_owned()),
+                None,
+                Some("institution-placeholder-1".to_owned())
+            ]
+        );
+    }
 }
 
 #[tokio::test]
@@ -2353,4 +2375,281 @@ async fn a_restore_during_the_check_after_a_refusal_leaves_the_other_bank_alone(
         );
         assert!(!repair, "{name}: the other bank was marked for repair");
     }
+}
+
+/// Each stored connection's identifier for its bank, in the order made.
+fn institutions(setup: &Setup) -> Vec<Option<String>> {
+    rusqlite::Connection::open(&setup.path)
+        .unwrap()
+        .prepare("SELECT provider_institution FROM provider_connections ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The state of a healthy connection whose bank Plaid gives as `institution`.
+fn healthy_at(institution: serde_json::Value) -> Reply {
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
+    body["item"]["institution_id"] = institution;
+    Reply::ok(body.to_string())
+}
+
+impl Setup {
+    /// Stores a live connection at the bank of [`connected`] as a build before upgrade step 19 left it: with no identifier for its bank.
+    fn unnamed_connection(&self) -> ConnectionId {
+        add_connection(&self.path, "item-placeholder-1", "sentinel-first-token")
+    }
+
+    /// Runs the sync poll, which reads the bank of the connection of [`Setup::unnamed_connection`].
+    async fn poll(&self) {
+        let fake = serve(vec![
+            Reply::ok(fixture("sync/first_loading.json")),
+            healthy(),
+        ])
+        .await;
+        crate::sync::poll(&self.database, &fake.client(), jiff::Timestamp::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            institutions(self),
+            [Some("institution-placeholder-1".to_owned())]
+        );
+    }
+
+    /// Waits until no connection is left to remove at Plaid, for at most 10 seconds.
+    async fn until_all_removed(&self) {
+        for _ in 0..1000 {
+            if to_remove(&self.path).is_empty() {
+                return;
+            }
+            tokio::time::sleep(EVERY).await;
+        }
+        assert_eq!(to_remove(&self.path).len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_second_sign_in_is_refused_at_a_bank_whose_connection_was_stored_without_its_identifier()
+{
+    // A connection that waits for a repair is never polled, so no poll would name its bank.
+    for repair in [false, true] {
+        let setup = setup();
+        let first = setup.unnamed_connection();
+        if repair {
+            rusqlite::Connection::open(&setup.path)
+                .unwrap()
+                .execute(
+                    "UPDATE provider_connections SET repair_needed_at = 1, last_failed_at = 1, last_error = 'x'",
+                    [],
+                )
+                .unwrap();
+        }
+        let state = || {
+            Reply::ok(fixture(if repair {
+                "item_get_login_required.json"
+            } else {
+                "item_get_healthy.json"
+            }))
+        };
+        let (session, asked) = setup
+            .second_sign_in(vec![connected(), state(), state()], &[("expired", false)])
+            .await;
+        assert_eq!(asked, ["/link/token/get", "/item/get", "/item/get"]);
+        assert_eq!(live_connections(&setup), 1);
+        assert_eq!(repair_times(&setup.path, first).0.is_some(), repair);
+        let refused = setup.answered(&session).await;
+        assert_eq!(refused.code(), "bank_already_connected");
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_is_not_exchanged_while_the_bank_of_a_connection_cannot_be_read() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    setup.unnamed_connection();
+    let (_, asked) = setup
+        .second_sign_in(
+            vec![
+                connected(),
+                Reply::status(500, "{}"),
+                connected(),
+                Reply::status(400, fixture("error_item_login_required.json")),
+                connected(),
+                healthy(),
+                healthy(),
+            ],
+            &[("expired", false)],
+        )
+        .await;
+    assert!(!asked.contains(&"/item/public_token/exchange".to_owned()));
+    assert_eq!(live_connections(&setup), 1);
+    let logged = captured.text();
+    assert!(logged.contains("could not be read"), "{logged}");
+    assert!(!logged.contains("sentinel"), "{logged}");
+}
+
+#[tokio::test]
+async fn a_connection_plaid_does_not_know_or_names_no_bank_for_blocks_no_sign_in() {
+    for (state, live) in [
+        (Reply::status(400, fixture("error_item_not_found.json")), 1),
+        (healthy_at(serde_json::json!(null)), 2),
+        (healthy_at(serde_json::json!("")), 2),
+    ] {
+        let setup = setup();
+        let first = setup.unnamed_connection();
+        let (_, asked) = setup
+            .second_sign_in(
+                vec![connected(), state, exchanged_second(), accounts_second()],
+                &[("finished", false)],
+            )
+            .await;
+        assert_eq!(asked[2], "/item/public_token/exchange");
+        assert_eq!(live_connections(&setup), live);
+        assert_eq!(
+            connection(&setup.path, first).removed_at.is_some(),
+            live == 1
+        );
+        assert_eq!(
+            institutions(&setup),
+            [None, Some("institution-placeholder-1".to_owned())]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_whose_bank_turns_out_connected_while_it_is_stored_is_refused_and_removed() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    let first = setup.unnamed_connection();
+    let fake = serve(vec![
+        connected(),
+        healthy_at(serde_json::json!(null)),
+        exchanged_second(),
+        accounts_second().after(EVERY * 100),
+        Reply::ok(fixture("item_get_login_required.json")),
+        Reply::status(500, "{}"),
+        removed(),
+    ])
+    .await;
+    let session = setup.stored_as(SECOND_LINK_TOKEN, LATER).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    calls(&fake, 4).await;
+    setup.poll().await;
+    let journaled = (batches(&setup.path), entries(&setup.path));
+    setup.until(&[("expired", false)]).await;
+    calls(&fake, 7).await;
+    setup.until_all_removed().await;
+    watcher.stop().await;
+    let asked = fake.requests();
+    assert_eq!(asked[4].path, "/item/get");
+    assert_eq!(asked[4].body["access_token"], "sentinel-first-token");
+    for removal in &asked[5..] {
+        assert_eq!(removal.path, "/item/remove");
+        assert_eq!(removal.body["access_token"], "sentinel-second-access-token");
+    }
+    assert_eq!(live_connections(&setup), 1);
+    assert!(account_rows(&setup.path).is_empty());
+    assert_eq!((batches(&setup.path), entries(&setup.path)), journaled);
+    assert!(repair_times(&setup.path, first).0.is_some());
+    assert_eq!(
+        setup.answered(&session).await.code(),
+        "bank_already_connected"
+    );
+    let logged = captured.text();
+    assert!(logged.contains("already connected"), "{logged}");
+    assert!(!logged.contains("sentinel"), "{logged}");
+}
+
+#[tokio::test]
+async fn an_answer_for_a_bank_that_turned_out_connected_is_refused_and_the_connection_kept_to_remove()
+ {
+    let setup = setup();
+    let first = setup.unnamed_connection();
+    add_closed_account(&setup.path, "Old", "Placeholder Bank", "0000");
+    let (session, _) = setup
+        .second_sign_in(
+            vec![
+                connected(),
+                healthy_at(serde_json::json!(null)),
+                exchanged_second(),
+                accounts_second(),
+            ],
+            &[("answering", true)],
+        )
+        .await;
+    setup.poll().await;
+    let before = (
+        batches(&setup.path),
+        entries(&setup.path),
+        account_rows(&setup.path),
+    );
+    let fake = serve(vec![
+        accounts_second(),
+        Reply::ok(fixture("item_get_login_required.json")),
+    ])
+    .await;
+    let refused = crate::ops::answer_sign_in(
+        &setup.database,
+        Caller::Owner,
+        crate::ops::AnswerSignInRequest {
+            id: session.id,
+            answers: vec![crate::ops::SignInAnswer {
+                provider_account: "account-second-checking-1".to_owned(),
+                same_as: None,
+            }],
+        },
+        &Bank::new(Some(fake.client())),
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code(), "bank_already_connected");
+    assert_eq!(paths(fake), ["/accounts/get", "/item/get"]);
+    let after = (
+        batches(&setup.path),
+        entries(&setup.path),
+        account_rows(&setup.path),
+    );
+    assert_eq!(after, before, "nothing is added");
+    assert_eq!(live_connections(&setup), 1);
+    assert!(repair_times(&setup.path, first).0.is_some());
+    assert_eq!(sign_ins(&setup.path), [("expired".to_owned(), false)]);
+    assert_eq!(to_remove(&setup.path), ["sentinel-second-access-token"]);
+    assert_eq!(
+        setup.answered(&session).await.code(),
+        "bank_already_connected"
+    );
+
+    // A server that starts now removes it at Plaid, and the next sign-in can start.
+    let fake = serve(vec![removed()]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    setup.until_all_removed().await;
+    watcher.stop().await;
+    assert_eq!(paths(fake), ["/item/remove"]);
+    setup.stored_as("link-sandbox-sentinel-third", LATER).await;
+}
+
+#[tokio::test]
+async fn an_empty_bank_identifier_in_plaids_accounts_is_none() {
+    let setup = setup();
+    let mut unnamed: serde_json::Value =
+        serde_json::from_str(&fixture("accounts_get.json")).unwrap();
+    unnamed["item"]["institution_id"] = serde_json::json!("");
+    let fake = serve(vec![
+        connected_at(None),
+        exchanged(),
+        Reply::ok(unnamed.to_string()),
+    ])
+    .await;
+    setup.stored(LATER).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+    assert_eq!(institutions(&setup), [None]);
 }

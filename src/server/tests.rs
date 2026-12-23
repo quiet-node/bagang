@@ -919,3 +919,96 @@ async fn a_repair_whose_client_left_is_watched() {
     serving.abort();
     assert_eq!(testing::sign_ins(&path), [("finished".to_owned(), false)]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_refused_for_a_connected_bank_removes_the_second_connection_with_no_restart() {
+    use crate::plaid::Bank;
+    use crate::plaid::tests::{Reply, fixture, serve};
+    use crate::sign_in::SignIns;
+    use crate::storage::{self, Opened, testing};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    for disconnect in [false, true] {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join(DATABASE_FILE);
+        let Opened::Ready(database) = storage::open(&path).unwrap() else {
+            panic!("a new database is never newer");
+        };
+        let database = Arc::new(database);
+        testing::add_connection(&path, "item-1", "sentinel-first-token");
+        testing::add_closed_account(&path, "Old", "Placeholder Bank", "0000");
+        // The bank of the first connection was named while the second sign-in waited for the owner's answers.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE provider_connections SET provider_institution = 'institution-placeholder-1';
+                 INSERT INTO sign_in_sessions (id, kind, link_token, url, created_at, expires_at, state, access_token, provider_item, provider_institution)
+                     VALUES (5, 'connect', 'link-sandbox-sentinel', 'https://sentinel', 1, 2, 'answering', 'sentinel-second-token', 'item-placeholder-1', 'institution-placeholder-1');",
+            )
+            .unwrap();
+        let fake = serve(vec![
+            Reply::ok(fixture("accounts_get.json")).after(Duration::from_millis(500)),
+            Reply::ok(fixture("item_get_healthy.json")),
+            Reply::ok(fixture("item_remove.json")),
+        ])
+        .await;
+        let bank = Arc::new(Bank::new(Some(fake.client())));
+        let sign_ins = Arc::new(SignIns::new(
+            Arc::clone(&database),
+            Arc::clone(&bank),
+            Duration::from_secs(60),
+        ));
+        let (address, serving) = owner_server(&database, data.path(), &bank, &sign_ins).await;
+        let body = serde_json::json!({
+            "id": 5,
+            "answers": [{ "provider_account": "account-checking-1" }],
+        })
+        .to_string();
+        if disconnect {
+            let stream = sent(address, "/owner/answer_sign_in", &body).await;
+            for _ in 0..1000 {
+                if fake.received() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(stream);
+        } else {
+            let answered = reqwest::Client::new()
+                .post(format!("http://{address}/owner/answer_sign_in"))
+                .header(super::VERSION_HEADER, crate::ops::VERSION)
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answered.status(), StatusCode::CONFLICT);
+            let answered = answered.text().await.unwrap();
+            assert!(answered.contains("bank_already_connected"), "{answered}");
+            assert!(!answered.contains("sentinel"), "{answered}");
+        }
+        let kept = || -> i64 {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT count(*) FROM connections_to_remove", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        for _ in 0..1000 {
+            if fake.received() == 3 && kept() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sign_ins.stop().await;
+        serving.abort();
+        assert_eq!(kept(), 0);
+        assert_eq!(testing::sign_ins(&path), [("expired".to_owned(), false)]);
+        let asked = fake.requests();
+        assert_eq!(asked[1].path, "/item/get");
+        assert_eq!(asked[1].body["access_token"], "sentinel-first-token");
+        assert_eq!(asked[2].path, "/item/remove");
+        assert_eq!(asked[2].body["access_token"], "sentinel-second-token");
+    }
+}
