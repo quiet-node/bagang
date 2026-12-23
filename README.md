@@ -10,7 +10,7 @@ The name comes from the three-span bag in the Vietnamese folk tale of the starfr
 
 Bagang is in early development. The engine is partly built: it installs and runs, bank sync is being tested against Plaid's Sandbox, and it is not ready for a real bank yet. Early releases, below 1.0.0, are published as pre-releases to test installing and upgrading ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
 
-**Connect only Plaid's Sandbox for now.** Bank sync is built and tested against saved answers, its test against Plaid's live Sandbox is not finished, and it has not yet passed the owner's trial against a real bank. A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet. What must happen first: the test against Plaid's live Sandbox and the owner's trial of the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)), then the steps in [Production](#production-your-first-real-bank).
+**Connect only Plaid's Sandbox for now.** A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet. Two things must happen first, in this order: the owner's trial of connect, sync, repair and remove in Plaid's Sandbox ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)), then a release that holds the bank features ([#195](https://github.com/quiet-node/bagang/issues/195)). After that, follow [Production](#production-your-first-real-bank).
 
 The design is in the documents below, and progress is tracked in the repository's issues.
 
@@ -176,7 +176,7 @@ Write the full path of the backup, without `~`, and keep the quotes: the data fo
 
 ## Production: your first real bank
 
-Do this only after the Sandbox steps above work for you, and only once the warning in [Status](#status) is lifted. It is lifted when both are done: the test of bank sync against Plaid's live Sandbox is finished, and the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)) has passed the owner's trial against a real bank. These steps were checked on 2026-12-21 against [Plaid's Quickstart](https://plaid.com/docs/quickstart/), [billing page](https://plaid.com/docs/account/billing/) and [OAuth page](https://plaid.com/docs/link/oauth/); Plaid changes its pages, so read them again if a step does not match what you see.
+Do this only after the Sandbox steps above work for you, and only once the warning in [Status](#status) is lifted. It is lifted when the owner's trial in Plaid's Sandbox has passed ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)) and a release holds the bank features ([#195](https://github.com/quiet-node/bagang/issues/195)). These steps were checked on 2026-12-21 against [Plaid's Quickstart](https://plaid.com/docs/quickstart/), [billing page](https://plaid.com/docs/account/billing/) and [OAuth page](https://plaid.com/docs/link/oauth/); Plaid changes its pages, so read them again if a step does not match what you see.
 
 **Know this first:**
 

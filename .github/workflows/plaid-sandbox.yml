@@ -1,6 +1,6 @@
 name: Plaid Sandbox
 
-# Runs the live test of the bank client against Plaid's Sandbox, covering what runs with no person present: creating a sign-in session, storing a connection from a token the Sandbox issues, a first sync, a pending transaction that posts, the report that a connection needs repair, and creating the repair session (ADR-0013 decision 4). Only the owner starts it, by hand; it has no other trigger. It is not part of the required check: no job of ci.yml needs it.
+# Runs the live test of the bank client against Plaid's Sandbox, covering what runs with no person present: creating a sign-in session, storing a connection from a token the Sandbox issues, a first sync, a pending transaction that posts, the report that a connection needs repair, and creating the repair session (ADR-0013 decision 4). The owner or the agent that leads the work starts it by hand, on the default branch only, before every release and after a merge that changes the bank client, sign-in or sync; a failed run stops the release, and whoever starts the run reads the result. It has no other trigger. It is not part of the required check: no job of ci.yml needs it.
 # The Sandbox keys are the repository secrets PLAID_SANDBOX_CLIENT_ID and PLAID_SANDBOX_SECRET. Only the step that writes the key file sees them, and the test is built before that file exists. The test's output goes to a file that is never printed; the log shows only each leg's result and the test summary. Nothing is uploaded.
 on:
   workflow_dispatch:
