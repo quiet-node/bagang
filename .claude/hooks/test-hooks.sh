@@ -556,25 +556,16 @@ if command -v flock >/dev/null 2>&1; then
   wait "$holder"
   RELEASED=
 
-  # The lock file is $HOME/.cache/bagang/cargo.lock, in a folder the hook makes with mode 700 and never changes. A folder that is not the user's own with mode 700 is not used. With no HOME, no folder, or a lock file that cannot be opened, the checks run without the lock and one line says so.
+  # The lock file is $HOME/.cache/bagang/cargo.lock. When it cannot be made or opened, no check runs and the stop is blocked, never passed.
   echo "-- where the lock file is"
   # run_with <words for env, such as VARIABLE=value or -u VARIABLE>: the stop hook with that environment, and a toolchain found from the real home.
   toolchain="RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}"
   run_with() {
-    printf '%s' "$(stop false)" | env -u BAGANG_CARGO_LOCK "$@" $toolchain bash "$here/stop-checks.sh" >"$work/out" 2>"$work/err"
+    printf '%s' "$(stop "${retry:-false}")" | env -u BAGANG_CARGO_LOCK "$@" $toolchain bash "$here/stop-checks.sh" >"$work/out" 2>"$work/err"
     code=$?
     out=$(cat "$work/out")
     err=$(cat "$work/err")
   }
-  # expect_line <name> <line>: the hook printed exactly this one line on stderr.
-  expect_line() {
-    [ "$err" = "$2" ] && code=0 || code=1
-    out=
-    err="stderr was: $err"
-    check "$1" 0 stderr "stderr was"
-  }
-  # mode_of <path>: the mode string of ls, such as drwx------, the same on Linux and macOS.
-  mode_of() { ls -ld "$1" | cut -c1-10; }
   # n counts the test runs of the cargo stand-in so far.
   n=2
   rm -rf "$work/home"
@@ -586,61 +577,32 @@ if command -v flock >/dev/null 2>&1; then
   out=
   err="no lock file at \$HOME/.cache/bagang/cargo.lock"
   check "the lock is \$HOME/.cache/bagang/cargo.lock, made with its folder" 0 stderr "lock file"
-  [ "$(mode_of "$work/home/.cache/bagang")" = drwx------ ] && code=0 || code=1
-  out=
-  err="mode of the lock's folder is $(mode_of "$work/home/.cache/bagang")"
-  check "a lock folder the hook makes is private to the user" 0 stderr "mode"
   expect_runs "the lock in the user's home: the checks run" test $n
-  # A folder that exists and is open to others is not used and keeps its mode.
-  mkdir -p "$work/open/.cache/bagang"
-  chmod 755 "$work/open/.cache/bagang"
+  # With no way to take the lock no check runs, and the stop is blocked: it is not a pass.
   bump
-  n=$((n + 1))
-  run_with HOME="$work/open"
-  check "a lock folder open to others: the stop is allowed" 0 stdout ""
-  expect_line "a lock folder open to others: one line says it is not used" "Stop checks run without the build lock: $work/open/.cache/bagang is not a folder that only you own and can open."
-  [ "$(mode_of "$work/open/.cache/bagang")" = drwxr-xr-x ] && [ ! -e "$work/open/.cache/bagang/cargo.lock" ] && code=0 || code=1
-  out=
-  err="the folder was changed or a lock file was made in it"
-  check "a lock folder open to others: the hook leaves it as it is" 0 stderr "folder"
-  expect_runs "a lock folder open to others: the checks run" test $n
-  # A link at the folder is not followed, also to a folder that is private.
-  mkdir -m 700 "$work/target"
-  mkdir -p "$work/link/.cache"
-  ln -s "$work/target" "$work/link/.cache/bagang"
-  bump
-  n=$((n + 1))
-  run_with HOME="$work/link"
-  expect_line "a link at the lock folder: one line says it is not used" "Stop checks run without the build lock: $work/link/.cache/bagang is not a folder that only you own and can open."
-  [ ! -e "$work/target/cargo.lock" ] && code=0 || code=1
-  out=
-  err="a lock file was made behind the link"
-  check "a link at the lock folder: no lock file is made behind it" 0 stderr "lock file"
-  expect_runs "a link at the lock folder: the checks run" test $n
-  bump
-  n=$((n + 1))
   run_with -u HOME
-  check "no HOME: the stop is allowed" 0 stdout ""
-  expect_line "no HOME: one line says why the lock was not taken" "Stop checks run without the build lock: HOME is not set."
-  expect_runs "no HOME: the checks run" test $n
+  check "no HOME: the stop is blocked" 0 stdout '"decision": "block"'
+  check "no HOME: the reason says the checks did not run" 0 stdout "did not run"
+  expect_runs "no HOME: the checks do not run" test $n
+  retry=true
+  run_with -u HOME
+  retry=
+  check "no HOME, stop_hook_active true: the message says the checks did not run" 0 stdout "did not run"
+  check "no HOME, stop_hook_active true: the stop is allowed, not blocked again" 0 stdout '"systemMessage"'
+  case "$out" in *'"decision"'*) echo "FAIL  stop_hook_active true still blocks when the lock cannot be taken" && failures=$((failures + 1)) ;; esac
   : >"$work/not-a-folder"
-  bump
-  n=$((n + 1))
   run_with HOME="$work/not-a-folder"
-  check "the lock's folder cannot be made: the stop is allowed" 0 stdout ""
-  expect_line "the lock's folder cannot be made: one line says so" "Stop checks run without the build lock: $work/not-a-folder/.cache/bagang is not a folder that only you own and can open."
-  expect_runs "the lock's folder cannot be made: the checks run" test $n
+  check "the lock's folder cannot be made: the stop is blocked" 0 stdout '"decision": "block"'
+  check "the lock's folder cannot be made: the reason says the checks did not run" 0 stdout "did not run"
+  expect_runs "the lock's folder cannot be made: the checks do not run" test $n
   # Mode 000 stops every user but root, so root skips this case.
   if [ "$(id -u)" -ne 0 ]; then
     mkdir -m 700 "$work/closed"
     : >"$work/closed/cargo.lock"
     chmod 000 "$work/closed/cargo.lock"
-    bump
-    n=$((n + 1))
     run_with BAGANG_CARGO_LOCK="$work/closed/cargo.lock"
-    check "a lock file that cannot be opened: the stop is allowed" 0 stdout ""
-    expect_line "a lock file that cannot be opened: one line says so" "Stop checks run without the build lock: $work/closed/cargo.lock could not be opened."
-    expect_runs "a lock file that cannot be opened: the checks run" test $n
+    check "a lock file that cannot be opened: the stop is blocked" 0 stdout '"decision": "block"'
+    expect_runs "a lock file that cannot be opened: the checks do not run" test $n
   else
     echo "skip  a lock file that cannot be opened: root opens any file"
   fi
@@ -664,6 +626,16 @@ else
   echo "-- no flock command here: the cases for the lock are skipped"
   nolock_path=$PATH
 fi
+
+# The wait for the lock is 300 seconds and a build follows it, so the hook's timeout in settings.json must be longer than both, or the harness cancels the hook and the stop passes unchecked.
+echo "-- the hook timeout"
+for event in Stop SubagentStop; do
+  t=$(jq -r --arg e "$event" '[.hooks[$e][].hooks[] | select(.args[0] | endswith("stop-checks.sh")) | .timeout] | min // 0' "$here/../settings.json")
+  [ "$t" -ge 900 ] && code=0 || code=1
+  out=
+  err="$event timeout is $t seconds"
+  check "$event hook: the timeout covers the wait of 300 seconds and a build" 0 stderr "timeout is"
+done
 
 echo "-- no flock command"
 make_crate b-fails

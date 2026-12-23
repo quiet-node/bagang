@@ -47,7 +47,7 @@ EOF
 [ "$rust" -eq 1 ] || exit 0
 [ "$full" -eq 0 ] || set --
 
-# The lock file lives in a folder under the user's home that no other account can open, so no other account can plant a link there or hold the lock. The hook makes that folder with mode 700 and never changes one that exists: a folder that is not the user's own with mode 700 is not used. BAGANG_CARGO_LOCK and BAGANG_CARGO_LOCK_WAIT exist for the hook tests, which must not take the builders' lock.
+# The lock file is at a fixed path in the user's own home folder, where no other account can write: whoever could plant a link there already runs as this user and could change this hook, and the lock only orders builds, it protects no data. BAGANG_CARGO_LOCK and BAGANG_CARGO_LOCK_WAIT exist for the hook tests, which must not take the builders' lock.
 lock=${BAGANG_CARGO_LOCK:-${HOME:+$HOME/.cache/bagang/cargo.lock}}
 wait_seconds=${BAGANG_CARGO_LOCK_WAIT:-300}
 
@@ -63,9 +63,9 @@ A reviewer or the verifier never changes the branch and reports this failure as 
   exit 0
 }
 
-# The wait for the lock ran out: no check ran, so this is never a pass. The agent is sent back once; the next stop is allowed with a message.
+# The lock could not be taken: no check ran, so this is never a pass. The agent is sent back once; the next stop is allowed with a message.
 not_run() {
-  local m="Stop checks did not run in $root: another build held $lock for $wait_seconds seconds."
+  local m="Stop checks did not run in $root: $1."
   if [ "$active" = "true" ]; then
     jq -n --arg m "$m The code is unchecked." '{systemMessage: $m}'
   else
@@ -74,27 +74,18 @@ not_run() {
   exit 0
 }
 
-# Without `flock` (macOS) the checks run as they always did. So they do when the lock cannot be used: one line says why. The cargo commands close the lock's file descriptor, so a process they leave behind never keeps the lock.
+# Without `flock` (macOS) the checks run as they always did. The cargo commands close the lock's file descriptor, so a process they leave behind never keeps the lock.
 if command -v flock >/dev/null 2>&1; then
-  problem=
-  if [ -z "$lock" ]; then
-    problem="HOME is not set"
-  else
-    dir=${lock%/*}
-    mkdir -p -m 700 "$dir" 2>/dev/null
-    if [ "$(stat -c '%F %u %a' "$dir" 2>/dev/null)" != "directory $(id -u) 700" ]; then
-      problem="$dir is not a folder that only you own and can open"
-    elif ! { exec 9>>"$lock"; } 2>/dev/null; then
-      problem="$lock could not be opened"
-    fi
+  if [ -z "$lock" ] || ! mkdir -p "${lock%/*}" 2>/dev/null || ! { exec 9>>"$lock"; } 2>/dev/null; then
+    not_run "the lock file ${lock:-under HOME} cannot be made or opened"
   fi
-  if [ -z "$problem" ]; then
-    # Exit status 200 is the wait that ran out. Any other failure of `flock` leaves the checks to run as they always did.
-    flock -w "$wait_seconds" -E 200 9
-    [ "$?" -ne 200 ] || not_run
-  else
-    echo "Stop checks run without the build lock: $problem." >&2
-  fi
+  # Exit status 200 is the wait that ran out.
+  flock -w "$wait_seconds" -E 200 9
+  case $? in
+    0) ;;
+    200) not_run "another build held $lock for $wait_seconds seconds" ;;
+    *) not_run "flock failed on $lock" ;;
+  esac
 fi
 
 if ! out=$(cargo clippy --all-targets --locked -- -D warnings 2>&1 9>&-); then
