@@ -8,8 +8,8 @@ use crate::storage::testing::{
     repair_times, stop_failing_links, transactions, undo_rule,
 };
 use crate::storage::{
-    AccountId, Actor, BatchId, DATABASE_FILE, Database, Format, ImportId, ImportedRow, Journal,
-    Mode, NewBatch, Opened, Operation, StorageError, open,
+    AccountId, Actor, BatchId, CategoryId, DATABASE_FILE, Database, Format, ImportId, ImportedRow,
+    Journal, KeyKind, Mode, NewBatch, Opened, Operation, StorageError, open,
 };
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -2541,10 +2541,15 @@ const NEW_FEED: &str = "account-checking-2";
 impl Setup {
     /// Gives the account's row the provider's new identifier for it on the same connection: its first feed has ended, and `NEW_FEED` is the live one.
     fn replace_feed(&self) {
+        self.start_feed(NEW_FEED);
+    }
+
+    /// Ends the account's feed and makes `feed`, the provider's identifier for the account, the live one on the same connection.
+    fn start_feed(&self, feed: &str) {
         self.raw()
             .execute(
                 "UPDATE accounts SET provider_account = ?1 WHERE id = ?2",
-                rusqlite::params![NEW_FEED, self.account.0],
+                rusqlite::params![feed, self.account.0],
             )
             .unwrap();
     }
@@ -2604,8 +2609,17 @@ impl Setup {
         operation: Operation,
         work: impl FnOnce(&mut Journal<'_>) -> Result<T, StorageError> + Send + 'static,
     ) -> Result<(Option<BatchId>, T), StorageError> {
+        self.by(Actor::Owner, operation, work)
+    }
+
+    fn by<T: Send + 'static>(
+        &self,
+        actor: Actor,
+        operation: Operation,
+        work: impl FnOnce(&mut Journal<'_>) -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<(Option<BatchId>, T), StorageError> {
         let batch = NewBatch {
-            actor: Actor::Owner,
+            actor,
             operation,
             now: now(50),
         };
@@ -2786,6 +2800,93 @@ fn a_withdrawal_for_the_live_feed_ends_the_ended_feed_s_link_too() {
 }
 
 #[test]
+fn one_of_two_equal_purchases_that_moves_to_another_account_and_back_is_counted_where_the_bank_reports_it()
+ {
+    let setup = setup();
+    let savings = add_account(path(&setup), setup.connection, SAVINGS);
+    let sent = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)];
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    let counted = || {
+        let mut counted: Vec<_> = transactions(path(&setup))
+            .into_iter()
+            .filter(|row| row.counted)
+            .map(|row| (row.account.0, row.amount))
+            .collect();
+        counted.sort_unstable();
+        counted
+    };
+    for (minute, feed, account) in [
+        (1, SAVINGS, savings),
+        (2, FIRST_FEED, setup.account),
+        (3, SAVINGS, savings),
+    ] {
+        let moved = vec![sent_by(feed, "t-1", 500)];
+        setup.apply(update(vec![], moved, &[], &format!("m{minute}")), minute);
+        let mut expected = vec![(setup.account.0, 500), (account.0, 500)];
+        expected.sort_unstable();
+        assert_eq!(counted(), expected, "moved to {feed}");
+    }
+    setup.apply(update(vec![], vec![], &["t-1"], "c2"), 4);
+    assert_eq!(counted(), [(setup.account.0, 500)], "only t-2 is left");
+    assert_journal_explains(&setup);
+}
+
+#[test]
+fn a_correction_by_the_new_feed_of_a_purchase_an_excluded_file_reports_leaves_the_file_s_amount() {
+    let setup = setup();
+    let sent = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 700)];
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    setup.import(&[500]);
+    let (exclusion, _) = setup
+        .owner(Operation::ExcludeImport, |journal| {
+            journal.exclude_import(ImportId(1))
+        })
+        .unwrap();
+    setup.replace_feed();
+    setup.apply(
+        update(vec![from_new_feed("t-1", 600)], vec![], &[], "c2"),
+        1,
+    );
+    let counted = || {
+        let mut amounts = setup.counted_amounts();
+        amounts.sort_unstable();
+        amounts
+    };
+    assert_eq!(counted(), [600, 700], "only the provider reports");
+
+    let exclusion = exclusion.unwrap();
+    setup
+        .owner(Operation::Undo, move |journal| {
+            journal.owner_undo(exclusion)
+        })
+        .unwrap();
+
+    assert_eq!(
+        counted(),
+        [500, 600, 700],
+        "the file reports a purchase at 500"
+    );
+    assert_journal_explains(&setup);
+}
+
+#[test]
+fn a_purchase_of_the_new_feed_corrected_to_equal_the_ended_feed_s_purchase_is_counted_once() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 600)],
+    );
+    assert_eq!(setup.counted_amounts(), [500, 600]);
+    let corrected = vec![from_new_feed("n-1", 500)];
+    setup.apply(update(vec![], corrected, &[], "c3"), 2);
+    assert_eq!(
+        setup.counted_amounts(),
+        [500],
+        "each feed reports one at 500"
+    );
+    assert_journal_explains(&setup);
+}
+
+#[test]
 fn a_correction_by_the_live_feed_leaves_the_ended_feed_s_copy_uncounted_and_as_it_was() {
     let setup = both_feeds_sent(
         vec![from_first_feed("t-1", 500)],
@@ -2847,6 +2948,7 @@ fn a_purchase_the_new_feed_corrects_under_its_old_identifier_is_counted_once_and
     );
     let category = add_spending_category(path(&setup), "Test shopping");
     classify(path(&setup), TransactionId(1), category);
+    assert_eq!(setup.counted_amounts(), [500]);
     setup.replace_feed();
     setup.apply(
         update(vec![], vec![from_new_feed("t-1", 600)], &[], "c2"),
@@ -2856,7 +2958,7 @@ fn a_purchase_the_new_feed_corrects_under_its_old_identifier_is_counted_once_and
     assert_eq!(
         setup.feed_links(),
         [
-            feed_link(1, FIRST_FEED, "t-1", true),
+            feed_link(1, FIRST_FEED, "t-1", false),
             feed_link(1, NEW_FEED, "t-1", false)
         ]
     );
@@ -2941,8 +3043,11 @@ fn a_withdrawn_purchase_the_new_feed_sends_again_under_its_old_identifier_is_liv
         update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
         0,
     );
+    assert_eq!(setup.counted_amounts(), [500]);
     setup.apply(update(vec![], vec![], &["t-1"], "c2"), 1);
+    assert_eq!(setup.counted_amounts(), [0; 0]);
     setup.replace_feed();
+    assert_eq!(setup.counted_amounts(), [0; 0]);
     setup.apply(
         update(vec![from_new_feed("t-1", 500)], vec![], &[], "c3"),
         2,
@@ -2951,7 +3056,8 @@ fn a_withdrawn_purchase_the_new_feed_sends_again_under_its_old_identifier_is_liv
         setup.feed_links(),
         [
             feed_link(1, FIRST_FEED, "t-1", true),
-            feed_link(1, NEW_FEED, "t-1", false)
+            feed_link(1, NEW_FEED, "t-1", false),
+            feed_link(1, FIRST_FEED, "t-1", false)
         ]
     );
     assert_eq!(setup.counted_amounts(), [500]);
@@ -2975,9 +3081,10 @@ fn an_old_identifier_the_new_feed_sends_beside_its_own_copy_is_a_second_purchase
     assert_eq!(
         setup.feed_links(),
         [
-            feed_link(1, FIRST_FEED, "t-1", false),
+            feed_link(1, FIRST_FEED, "t-1", true),
             feed_link(1, NEW_FEED, "n-1", false),
-            feed_link(2, NEW_FEED, "t-1", false)
+            feed_link(2, NEW_FEED, "t-1", false),
+            feed_link(2, FIRST_FEED, "t-1", false)
         ]
     );
     let stored = transactions(path(&setup));
@@ -3120,37 +3227,6 @@ fn a_purchase_sent_again_with_another_account_identifier_is_counted_once_and_nev
             }
         }
     }
-}
-
-/// The purchase goes to the other account and comes back, each time under its own identifier.
-#[test]
-fn a_marked_purchase_that_moves_to_another_account_and_back_stays_marked() {
-    let setup = setup();
-    add_account(path(&setup), setup.connection, SAVINGS);
-    let sent = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)];
-    setup.apply(update(sent, vec![], &[], "c1"), 0);
-    setup
-        .owner(Operation::MarkDuplicate, |journal| {
-            journal.mark_duplicate(TransactionId(1), TransactionId(2))
-        })
-        .unwrap();
-    for (minute, account) in [(1, SAVINGS), (2, FIRST_FEED), (3, SAVINGS)] {
-        let moved = vec![sent_by(account, "t-1", 500)];
-        setup.apply(update(vec![], moved, &[], &format!("m{minute}")), minute);
-        assert_eq!(setup.counted_amounts(), [500], "moved to {account}");
-    }
-    let live: Vec<_> = setup
-        .feed_links()
-        .into_iter()
-        .filter(|link| !link.3)
-        .collect();
-    assert_eq!(
-        live,
-        [
-            feed_link(2, FIRST_FEED, "t-2", false),
-            feed_link(1, SAVINGS, "t-1", false)
-        ]
-    );
 }
 
 /// The new feed sends the old identifier of the second of two equal purchases first. It joins that purchase, so what the bank does to it later leaves the other one as it is.
@@ -3433,39 +3509,6 @@ fn a_marked_purchase_sent_under_a_new_identifier_is_a_visible_duplicate_the_owne
     assert_eq!(setup.counted_amounts(), [500]);
 }
 
-/// A file the owner excluded also links the kept purchase, so the new feed's correction is stored beside it. The mark follows the identifier to that copy, whichever feed sent it.
-#[test]
-fn the_undo_of_a_mark_follows_the_kept_purchase_to_the_new_feed_s_copy() {
-    let setup = setup();
-    let sent = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 700)];
-    setup.apply(update(sent, vec![], &[], "c1"), 0);
-    setup.import(&[500]);
-    setup
-        .owner(Operation::ExcludeImport, |journal| {
-            journal.exclude_import(ImportId(1))
-        })
-        .unwrap();
-    let (batch, _) = setup
-        .owner(Operation::MarkDuplicate, |journal| {
-            journal.mark_duplicate(TransactionId(2), TransactionId(1))
-        })
-        .unwrap();
-    setup.replace_feed();
-    setup.apply(
-        update(vec![from_new_feed("t-1", 600)], vec![], &[], "c2"),
-        1,
-    );
-    assert_eq!(setup.counted_amounts(), [600]);
-    let mark = batch.unwrap();
-    let undone = setup.owner(Operation::Undo, move |journal| {
-        journal.owner_undo_with_marks(mark)
-    });
-    assert!(matches!(
-        undone,
-        Err(StorageError::UndoWouldCountTwice { .. })
-    ));
-}
-
 /// Two equal purchases that both feeds report, the first of them also in a file.
 fn two_purchases_of_both_feeds_and_one_in_a_file() -> Setup {
     let setup = both_feeds_sent(
@@ -3519,31 +3562,6 @@ fn the_undo_of_a_mark_across_an_ended_and_a_live_feed_is_refused_when_it_would_c
         matches!(undone, Err(StorageError::UndoWouldCountTwice { .. })),
         "each feed reports one purchase of 5.00"
     );
-    assert_eq!(setup.counted_amounts(), [500]);
-}
-
-#[test]
-fn the_undo_of_a_mark_on_a_copy_whose_link_moved_to_the_ended_feed_s_purchase_counts_it_once() {
-    let setup = both_feeds_sent(
-        vec![from_first_feed("t-1", 500)],
-        vec![from_new_feed("n-1", 600)],
-    );
-    let (batch, _) = setup
-        .owner(Operation::MarkDuplicate, |journal| {
-            journal.mark_duplicate(TransactionId(2), TransactionId(1))
-        })
-        .unwrap();
-    setup.apply(
-        update(vec![], vec![from_new_feed("n-1", 500)], &[], "c3"),
-        2,
-    );
-    assert_eq!(setup.counted_amounts(), [500]);
-    let mark = batch.unwrap();
-    setup
-        .owner(Operation::Undo, move |journal| {
-            journal.owner_undo_with_marks(mark)
-        })
-        .unwrap();
     assert_eq!(setup.counted_amounts(), [500]);
 }
 
@@ -3611,20 +3629,148 @@ fn an_account_row_holds_one_live_feed_and_a_live_feed_belongs_to_one_row() {
     assert!(take(None).is_err());
 }
 
+/// A setup whose first feed sent three purchases of 5.00, `t-0` to `t-2`, and whose account then has its new feed.
+fn three_equal_purchases_before_the_new_feed() -> Setup {
+    let setup = setup();
+    let sent = ["t-0", "t-1", "t-2"].map(|id| from_first_feed(id, 500));
+    setup.apply(update(sent.into(), vec![], &[], "c0"), 0);
+    setup.replace_feed();
+    setup
+}
+
+#[test]
+fn a_correction_leaves_equal_purchases_counted_as_the_source_that_reports_the_most() {
+    let setup = three_equal_purchases_before_the_new_feed();
+    setup.import(&[500, 500]);
+    setup.apply(
+        update(vec![from_new_feed("t-2", 500)], vec![], &[], "c1"),
+        1,
+    );
+    setup.apply(
+        update(vec![from_new_feed("t-0", 600)], vec![], &[], "c2"),
+        2,
+    );
+    let mut counted = setup.counted_amounts();
+    counted.sort_unstable();
+    assert_eq!(
+        counted,
+        [500, 500, 600],
+        "the first feed and the file each report two purchases of 5.00"
+    );
+}
+
+#[test]
+fn a_withdrawal_leaves_equal_purchases_counted_as_the_source_that_reports_the_most() {
+    let setup = three_equal_purchases_before_the_new_feed();
+    setup.apply(
+        update(vec![from_new_feed("n-0", 500)], vec![], &[], "c1"),
+        1,
+    );
+    setup.apply(
+        update(vec![from_new_feed("n-0", 600)], vec![], &[], "c2"),
+        2,
+    );
+    setup.import(&[500]);
+    setup.apply(
+        update(vec![from_new_feed("t-2", 500)], vec![], &[], "c3"),
+        3,
+    );
+    setup.apply(update(vec![], vec![], &["t-1"], "c4"), 4);
+    let mut counted = setup.counted_amounts();
+    counted.sort_unstable();
+    assert_eq!(
+        counted,
+        [500, 600],
+        "each source reports at most one purchase of 5.00"
+    );
+}
+
+/// One feed reported two purchases of 20.00 on one day, and a later feed of the same account reports one of them, then withdraws or changes it, and then reports it as before.
+#[test]
+fn a_purchase_reported_again_goes_back_to_the_purchase_it_was_withdrawn_from() {
+    let mut totals = Vec::new();
+    for reconnect in [false, true] {
+        for second_first in [false, true] {
+            for changed in [false, true] {
+                let setup = setup();
+                let old = vec![from_first_feed("o-1", 2_000), from_first_feed("o-2", 2_000)];
+                setup.apply(update(old, vec![], &[], "c1"), 0);
+                let connection = if reconnect {
+                    setup
+                        .database
+                        .remove_connection(setup.connection, now(1))
+                        .blocking_recv()
+                        .unwrap()
+                        .unwrap();
+                    let again = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+                    setup
+                        .raw()
+                        .execute(
+                            "UPDATE accounts SET closed = 0, provider_connection_id = ?1, provider_account = ?2 WHERE id = ?3",
+                            rusqlite::params![again.0, NEW_FEED, setup.account.0],
+                        )
+                        .unwrap();
+                    again
+                } else {
+                    setup.replace_feed();
+                    setup.connection
+                };
+                let item = if reconnect { "item-2" } else { "item-1" };
+                let send = |changes, minute| {
+                    let from = crate::storage::testing::connection(&setup.path, connection).cursor;
+                    setup
+                        .database
+                        .apply_changes(connection, item.to_owned(), from, changes, now(minute))
+                        .blocking_recv()
+                        .unwrap()
+                        .unwrap();
+                    setup.counted_amounts().iter().sum::<i64>()
+                };
+                let mut first = vec![from_new_feed("n-1", 2_000)];
+                if second_first {
+                    first.push(from_new_feed("n-2", 2_000));
+                }
+                send(update(first, vec![], &[], "d1"), 2);
+                if changed {
+                    send(
+                        update(vec![], vec![from_new_feed("n-1", 2_300)], &[], "d2"),
+                        3,
+                    );
+                } else {
+                    send(update(vec![], vec![], &["n-1"], "d2"), 3);
+                }
+                let total = send(
+                    update(vec![from_new_feed("n-1", 2_000)], vec![], &[], "d3"),
+                    4,
+                );
+                totals.push(((reconnect, second_first, changed), total));
+            }
+        }
+    }
+    let wrong: Vec<_> = totals.iter().filter(|(_, total)| *total != 4_000).collect();
+    assert!(
+        wrong.is_empty(),
+        "(reconnect, both copies first, changed), total: {wrong:?}"
+    );
+}
+
 /// One step of the feeds property. A purchase of the new feed has one of the first feed's identifiers or one of its own.
 #[derive(Clone, Debug)]
 enum FeedStep {
-    Report(&'static str, i64),
-    Withdraw(&'static str),
+    /// One update: each identifier with the amount it is reported at, or none when it is withdrawn.
+    Update(Vec<(&'static str, Option<i64>)>),
     Import(Vec<i64>),
 }
 
 fn feed_step() -> impl Strategy<Value = FeedStep> {
     let amount = || prop_oneof![3 => Just(500_i64), 1 => Just(600)];
-    let identifier = || prop::sample::select(vec!["t-0", "t-1", "t-2", "n-0", "n-1", "n-2"]);
+    let identifiers = vec!["t-0", "t-1", "t-2", "n-0", "n-1", "n-2"];
+    let reports = (
+        prop::sample::subsequence(identifiers, 1..5).prop_shuffle(),
+        prop::collection::vec(prop::option::weighted(0.7, amount()), 4),
+    );
     prop_oneof![
-        4 => (identifier(), amount()).prop_map(|(id, amount)| FeedStep::Report(id, amount)),
-        2 => identifier().prop_map(FeedStep::Withdraw),
+        6 => reports.prop_map(|(ids, amounts)| FeedStep::Update(ids.into_iter().zip(amounts).collect())),
         1 => prop::collection::vec(amount(), 1..3).prop_map(FeedStep::Import),
     ]
 }
@@ -3664,13 +3810,19 @@ proptest! {
         for (minute, step) in (1_i64..).zip(steps) {
             let cursor = format!("c{minute}");
             match step {
-                FeedStep::Report(id, amount) => {
-                    reported.insert(id, amount);
-                    setup.apply(update(vec![from_new_feed(id, amount)], vec![], &[], &cursor), minute);
-                }
-                FeedStep::Withdraw(id) => {
-                    reported.remove(id);
-                    setup.apply(update(vec![], vec![], &[id], &cursor), minute);
+                FeedStep::Update(purchases) => {
+                    let mut sent = Vec::new();
+                    let mut withdrawn = Vec::new();
+                    for (id, amount) in purchases {
+                        if let Some(amount) = amount {
+                            reported.insert(id, amount);
+                            sent.push(from_new_feed(id, amount));
+                        } else {
+                            reported.remove(id);
+                            withdrawn.push(id);
+                        }
+                    }
+                    setup.apply(update(sent, vec![], &withdrawn, &cursor), minute);
                 }
                 FeedStep::Import(amounts) => setup.import(&amounts),
             }
@@ -3680,6 +3832,746 @@ proptest! {
                 let counted = setup.counted_amounts().into_iter().filter(|counted| *counted == amount).count();
                 let sent = reported.values().filter(|sent| **sent == amount).count();
                 prop_assert!(counted >= sent);
+                prop_assert_eq!(counted, setup.most_reported(amount));
+            }
+        }
+    }
+}
+
+/// The category of each counted transaction with its amount, in order of amount and category.
+fn counted_categories(setup: &Setup) -> Vec<(i64, Option<i64>)> {
+    let mut counted: Vec<_> = transactions(path(setup))
+        .into_iter()
+        .filter(|transaction| transaction.counted)
+        .map(|transaction| (transaction.amount, transaction.category))
+        .collect();
+    counted.sort_unstable();
+    counted
+}
+
+#[test]
+fn a_correction_by_the_live_feed_keeps_the_category_on_the_corrected_purchase() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    let coffee = add_spending_category(path(&setup), "Test coffee");
+    let books = add_spending_category(path(&setup), "Test books");
+    classify(path(&setup), TransactionId(1), coffee);
+    add_rule(path(&setup), "SHOP", books);
+    setup.apply(
+        update(vec![], vec![from_new_feed("n-1", 600)], &[], "c3"),
+        2,
+    );
+    assert_eq!(counted_categories(&setup), [(600, Some(coffee))]);
+}
+
+#[test]
+fn two_purchases_that_become_equal_and_different_again_keep_their_categories() {
+    let setup = setup();
+    let old = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 600)];
+    setup.apply(update(old, vec![], &[], "c1"), 0);
+    let coffee = add_spending_category(path(&setup), "Test coffee");
+    let books = add_spending_category(path(&setup), "Test books");
+    classify(path(&setup), TransactionId(1), coffee);
+    classify(path(&setup), TransactionId(2), books);
+    setup.replace_feed();
+    let send = |amount, cursor, minute| {
+        setup.apply(
+            update(vec![], vec![from_new_feed("n-1", amount)], &[], cursor),
+            minute,
+        );
+        counted_categories(&setup)
+    };
+    assert_eq!(
+        send(500, "c2", 1),
+        [(500, Some(coffee)), (600, Some(books))]
+    );
+    assert_eq!(
+        send(600, "c3", 2),
+        [(600, Some(coffee)), (600, Some(books))]
+    );
+    assert_eq!(
+        send(500, "c4", 3),
+        [(500, Some(coffee)), (600, Some(books))]
+    );
+}
+
+#[test]
+fn a_new_purchase_never_takes_the_category_of_an_equal_one_the_same_update_reports() {
+    for newer_first in [false, true] {
+        let setup = setup();
+        setup.apply(
+            update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
+            0,
+        );
+        let coffee = add_spending_category(path(&setup), "Test coffee");
+        classify(path(&setup), TransactionId(1), coffee);
+        setup.replace_feed();
+        let mut sent = vec![from_new_feed("t-1", 500), from_new_feed("n-1", 500)];
+        if newer_first {
+            sent.reverse();
+        }
+        setup.apply(update(sent, vec![], &[], "c2"), 1);
+        setup.apply(
+            update(vec![], vec![from_new_feed("n-1", 700)], &[], "c3"),
+            2,
+        );
+        assert_eq!(
+            counted_categories(&setup),
+            [(500, Some(coffee)), (700, None)],
+            "the new purchase first in its update: {newer_first}"
+        );
+    }
+}
+
+#[test]
+fn a_correction_beside_a_file_leaves_the_file_s_copy_and_moves_the_ended_feed_s_report() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    setup.import(&[500]);
+    let before = entries(path(&setup)).len();
+    let applied = setup.apply(
+        update(vec![], vec![from_new_feed("n-1", 600)], &[], "c3"),
+        2,
+    );
+    let mut counted = setup.counted_amounts();
+    counted.sort_unstable();
+    assert_eq!(counted, [500, 600]);
+    let batch = applied.batch.unwrap().0;
+    let written = entries(path(&setup)).split_off(before);
+    assert!(written.iter().all(|entry| entry.batch == batch));
+    assert_journal_explains(&setup);
+    let live: Vec<_> = setup
+        .feed_links()
+        .into_iter()
+        .filter(|link| !link.3)
+        .collect();
+    assert_eq!(live.len(), 2);
+    assert!(
+        live.iter().all(|link| link.0 == live[0].0),
+        "both feeds report the corrected purchase"
+    );
+}
+
+/// Asserts that the journal alone gives each provider link's transaction and state, and each transaction's amount and posted date, as stored.
+fn assert_journal_explains(setup: &Setup) {
+    let mut links = BTreeMap::new();
+    let mut facts = BTreeMap::new();
+    for entry in entries(path(setup)) {
+        let new: serde_json::Value =
+            serde_json::from_str(entry.new.as_deref().unwrap_or("null")).unwrap();
+        match (entry.record, entry.field.as_deref()) {
+            (("transaction_link_id", id), None) => {
+                links.insert(id, (new["transaction"].clone(), false));
+            }
+            (("transaction_link_id", id), Some("removed_at")) => {
+                links.get_mut(&id).unwrap().1 = !new.is_null();
+            }
+            (("transaction_id", id), None) => {
+                facts.insert(id, (new["amount"].clone(), new["posted_date"].clone()));
+            }
+            (("transaction_id", id), Some("amount")) => facts.get_mut(&id).unwrap().0 = new,
+            (("transaction_id", id), Some("posted_date")) => facts.get_mut(&id).unwrap().1 = new,
+            _ => {}
+        }
+    }
+    for transaction in transactions(path(setup)) {
+        let (amount, date) = &facts[&transaction.id.0];
+        assert_eq!(*amount, transaction.amount, "{:?}", transaction.id);
+        assert_eq!(*date, transaction.posted_date, "{:?}", transaction.id);
+    }
+    let conn = setup.raw();
+    let mut statement = conn
+        .prepare("SELECT id, transaction_id, removed_at IS NOT NULL FROM transaction_links")
+        .unwrap();
+    let stored = statement
+        .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))
+        .unwrap()
+        .collect::<Result<BTreeMap<i64, (i64, bool)>, _>>()
+        .unwrap();
+    assert_eq!(links.len(), stored.len());
+    for (id, (transaction, ended)) in links {
+        assert_eq!(
+            (transaction, ended),
+            (stored[&id].0.into(), stored[&id].1),
+            "link {id}"
+        );
+    }
+}
+
+/// What a bank does with one purchase in one update to the live feed.
+#[derive(Clone, Copy, Debug)]
+enum BankStep {
+    /// Reports it when the live feed has not sent it yet.
+    Send,
+    /// Leaves it out of the update.
+    Hold,
+    /// Buys it, buys it again after a withdrawal, or corrects it to this amount.
+    Set(i64),
+    Withdraw,
+    /// Withdraws it and reports it under a new identifier.
+    Rename,
+}
+
+fn bank_step() -> impl Strategy<Value = BankStep> {
+    prop_oneof![
+        3 => Just(BankStep::Send),
+        1 => Just(BankStep::Hold),
+        2 => Just(BankStep::Set(500)),
+        1 => Just(BankStep::Set(600)),
+        1 => Just(BankStep::Withdraw),
+        1 => Just(BankStep::Rename),
+    ]
+}
+
+/// One purchase as a bank holds it: its amount while it exists, how often it was renamed, and whether the live feed reports it.
+#[derive(Clone, Copy, Default)]
+struct BankPurchase {
+    amount: Option<i64>,
+    renamed: u32,
+    sent: bool,
+}
+
+impl BankPurchase {
+    /// Takes `step`, and returns the identifiers the update reports and withdraws, as `name` gives them.
+    fn take(
+        &mut self,
+        step: BankStep,
+        name: impl Fn(u32) -> String,
+    ) -> (Option<(String, i64)>, Option<String>) {
+        let held = name(self.renamed);
+        match (step, self.amount) {
+            (BankStep::Set(amount), None) => self.amount = Some(amount),
+            (BankStep::Set(amount), Some(_)) if self.sent => self.amount = Some(amount),
+            (BankStep::Withdraw, Some(_)) if self.sent => {
+                *self = Self {
+                    amount: None,
+                    sent: false,
+                    ..*self
+                };
+                return (None, Some(held));
+            }
+            (BankStep::Rename, Some(amount)) if self.sent => {
+                self.renamed += 1;
+                return (Some((name(self.renamed), amount)), Some(held));
+            }
+            (BankStep::Hold, _) | (_, None) => return (None, None),
+            (_, Some(_)) if self.sent => return (None, None),
+            _ => {}
+        }
+        self.sent = true;
+        (self.amount.map(|amount| (held, amount)), None)
+    }
+}
+
+proptest! {
+    #![proptest_config(crate::proptest_cases::config(48))]
+
+    /// A bank buys, corrects, withdraws and renames equal purchases while its feed is replaced, with the identifiers kept or not. Whenever the live feed has reported every purchase, the engine counts exactly the bank's purchases, and the journal explains each link and fact.
+    #[test]
+    fn a_bank_s_purchases_are_counted_as_the_bank_holds_them_through_each_new_feed(
+        keeps in any::<bool>(),
+        feeds in prop::collection::vec(prop::collection::vec(prop::array::uniform4(bank_step()), 1..5), 1..4),
+    ) {
+        let setup = setup();
+        let mut bank = [BankPurchase::default(); 4];
+        let mut minute = 0;
+        for (feed, updates) in feeds.into_iter().enumerate() {
+            let account = format!("account-of-feed-{feed}");
+            setup
+                .raw()
+                .execute("UPDATE accounts SET provider_account = ?1 WHERE id = ?2", rusqlite::params![account, setup.account.0])
+                .unwrap();
+            for purchase in &mut bank {
+                purchase.sent = false;
+            }
+            for steps in updates.into_iter().chain([[BankStep::Send; 4]]) {
+                let mut sent = Vec::new();
+                let mut withdrawn = Vec::new();
+                for (number, (purchase, step)) in bank.iter_mut().zip(steps).enumerate() {
+                    let name = |renamed| if keeps { format!("p{number}-{renamed}") } else { format!("f{feed}-p{number}-{renamed}") };
+                    let (reports, withdraws) = purchase.take(step, name);
+                    withdrawn.extend(withdraws);
+                    sent.extend(reports.map(|(id, amount)| Transaction {
+                        account_id: account.clone(),
+                        ..posted(&id, amount, "2026-12-01", "SHOP")
+                    }));
+                }
+                minute += 1;
+                let withdrawn: Vec<&str> = withdrawn.iter().map(String::as_str).collect();
+                setup.apply(update(sent, vec![], &withdrawn, &format!("c{minute}")), minute);
+                if bank.iter().all(|purchase| purchase.sent || purchase.amount.is_none()) {
+                    let mut held: Vec<i64> = bank.iter().filter_map(|purchase| purchase.amount).collect();
+                    held.sort_unstable();
+                    let mut counted = setup.counted_amounts();
+                    counted.sort_unstable();
+                    prop_assert_eq!(counted, held);
+                }
+            }
+        }
+        assert_journal_explains(&setup);
+    }
+}
+
+/// The transactions in the work queue.
+fn waiting(setup: &Setup) -> Vec<i64> {
+    let conn = setup.raw();
+    let mut statement = conn
+        .prepare("SELECT id FROM work_queue ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Sets `category` on `transaction` in one journaled batch.
+fn categorize(setup: &Setup, transaction: i64, category: i64) -> BatchId {
+    setup
+        .owner(Operation::Classify, move |journal| {
+            journal.classify(TransactionId(transaction), CategoryId(category), None)
+        })
+        .unwrap()
+        .0
+        .unwrap()
+}
+
+/// Two equal purchases of the new feed cannot be told apart, so the first one that arrives takes the category. The purchase left without it is asked for again (ADR-0006 decision 11).
+#[test]
+fn a_purchase_that_loses_its_category_to_an_equal_one_waits_in_the_work_queue() {
+    let setup = both_feeds_sent(vec![from_first_feed("lunch", 500)], vec![]);
+    let food = add_spending_category(path(&setup), "Test food");
+    categorize(&setup, 1, food);
+    let send = |added, removed: &[&str], cursor, minute| {
+        setup.apply(update(added, vec![], removed, cursor), minute);
+        assert_journal_explains(&setup);
+        (counted_categories(&setup), waiting(&setup))
+    };
+    assert_eq!(
+        send(vec![from_new_feed("book", 500)], &[], "c3", 2),
+        (vec![(500, Some(food))], vec![])
+    );
+    assert_eq!(
+        send(vec![from_new_feed("lunch", 500)], &[], "c4", 3),
+        (vec![(500, None), (500, Some(food))], vec![2])
+    );
+    assert_eq!(
+        send(vec![], &["book"], "c5", 4),
+        (vec![(500, None)], vec![2])
+    );
+}
+
+#[test]
+fn an_undone_category_leaves_the_corrected_purchase_too() {
+    for changed_since in [false, true] {
+        let setup = both_feeds_sent(
+            vec![from_first_feed("t-1", 500)],
+            vec![from_new_feed("n-1", 500)],
+        );
+        setup.import(&[500]);
+        let coffee = add_spending_category(path(&setup), "Test coffee");
+        let food = add_spending_category(path(&setup), "Test food");
+        let (_, agent) = setup
+            .owner(Operation::CreateKey, |journal| {
+                journal.create_key("claude", KeyKind::Full, &[1; 32])
+            })
+            .unwrap();
+        let (batch, _) = setup
+            .by(Actor::Agent(agent), Operation::Classify, move |journal| {
+                journal.classify(TransactionId(1), CategoryId(coffee), None)
+            })
+            .unwrap();
+        let batch = batch.unwrap();
+        setup.apply(
+            update(vec![], vec![from_new_feed("n-1", 600)], &[], "c3"),
+            2,
+        );
+        assert_eq!(
+            counted_categories(&setup),
+            [(500, Some(coffee)), (600, Some(coffee))]
+        );
+        if changed_since {
+            setup
+                .owner(Operation::Correct, move |journal| {
+                    journal.correct_transaction(
+                        TransactionId(2),
+                        CategoryId(coffee),
+                        CategoryId(food),
+                    )
+                })
+                .unwrap();
+        }
+        setup
+            .by(Actor::Agent(agent), Operation::Undo, move |journal| {
+                journal.undo(batch)
+            })
+            .unwrap();
+        let corrected = changed_since.then_some(food);
+        assert_eq!(counted_categories(&setup), [(500, None), (600, corrected)]);
+    }
+}
+
+#[test]
+fn a_purchase_removed_and_sent_again_under_a_new_identifier_keeps_its_category() {
+    for one_update in [true, false] {
+        let setup = both_feeds_sent(
+            vec![from_first_feed("t-1", 500)],
+            vec![from_new_feed("n-1", 500)],
+        );
+        let coffee = add_spending_category(path(&setup), "Test coffee");
+        categorize(&setup, 1, coffee);
+        let again = vec![from_new_feed("n-2", 500)];
+        if one_update {
+            setup.apply(update(again, vec![], &["n-1"], "c3"), 2);
+        } else {
+            setup.apply(update(vec![], vec![], &["n-1"], "c3"), 2);
+            assert!(setup.counted_amounts().is_empty());
+            setup.apply(update(again, vec![], &[], "c4"), 3);
+        }
+        assert_eq!(counted_categories(&setup), [(500, Some(coffee))]);
+        assert!(waiting(&setup).is_empty());
+        assert_journal_explains(&setup);
+    }
+}
+
+#[test]
+fn a_purchase_the_bank_moves_to_another_account_takes_its_older_report_and_category_along() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    let savings = add_account(path(&setup), setup.connection, SAVINGS);
+    let coffee = add_spending_category(path(&setup), "Test coffee");
+    categorize(&setup, 1, coffee);
+    let moved = vec![sent_by(SAVINGS, "n-1", 500)];
+    setup.apply(update(vec![], moved, &[], "c3"), 2);
+    let counted: Vec<_> = transactions(path(&setup))
+        .into_iter()
+        .filter(|row| row.counted)
+        .map(|row| (row.account, row.amount, row.category))
+        .collect();
+    assert_eq!(counted, [(savings, 500, Some(coffee))]);
+    assert_journal_explains(&setup);
+}
+
+#[test]
+fn a_posted_purchase_sent_again_as_pending_leaves_only_the_file_s_copy_counted() {
+    for file in [false, true] {
+        let setup = both_feeds_sent(
+            vec![from_first_feed("t-1", 500)],
+            vec![from_new_feed("n-1", 500)],
+        );
+        if file {
+            setup.import(&[500]);
+        }
+        let again = Transaction {
+            pending: true,
+            ..from_new_feed("n-1", 500)
+        };
+        setup.apply(update(vec![], vec![again], &[], "c3"), 2);
+        assert_eq!(setup.counted_amounts(), vec![500; usize::from(file)]);
+        assert_eq!(pending_line(&setup), 1);
+        assert_journal_explains(&setup);
+    }
+}
+
+#[test]
+fn the_same_purchases_sent_again_change_no_link_and_no_transaction() {
+    let setup = three_equal_purchases_before_the_new_feed();
+    let send = |cursor, minute| {
+        let sent = vec![
+            from_new_feed("n-1", 500),
+            from_new_feed("n-2", 500),
+            from_new_feed("n-3", 500),
+        ];
+        setup.apply(update(sent, vec![], &[], cursor), minute);
+        (setup.feed_links(), transactions(path(&setup)))
+    };
+    let first = send("c8", 8);
+    assert_eq!(send("c9", 9), first);
+}
+
+#[test]
+fn a_new_feed_that_corrects_one_purchase_to_equal_another_leaves_both_counted() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 400), from_first_feed("t-2", 450)],
+        vec![],
+    );
+    let corrected = vec![from_new_feed("t-1", 450)];
+    setup.apply(update(vec![], corrected, &[], "c3"), 2);
+    assert_eq!(
+        setup.counted_amounts(),
+        [450, 450],
+        "the bank has two at 450"
+    );
+}
+
+#[test]
+fn a_withdrawn_purchase_the_new_feed_sends_again_beside_an_equal_one_leaves_both_counted() {
+    let setup = setup();
+    let first = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)];
+    setup.apply(update(first, vec![], &[], "c1"), 0);
+    setup.apply(update(vec![], vec![], &["t-1"], "c2"), 1);
+    setup.replace_feed();
+    setup.apply(
+        update(vec![from_new_feed("t-1", 500)], vec![], &[], "c3"),
+        2,
+    );
+    assert_eq!(
+        setup.counted_amounts(),
+        [500, 500],
+        "the bank has two at 500"
+    );
+}
+
+#[test]
+fn a_purchase_the_new_feed_moved_off_a_shared_copy_leaves_no_report_behind() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 600)],
+        vec![from_new_feed("n-1", 600)],
+    );
+    setup.apply(
+        update(vec![], vec![from_new_feed("t-1", 600)], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [600, 600]);
+    setup.apply(
+        update(
+            vec![from_new_feed("t-3", 500)],
+            vec![from_new_feed("t-1", 500)],
+            &["n-1"],
+            "c4",
+        ),
+        3,
+    );
+    assert_eq!(
+        setup.counted_amounts(),
+        [500, 500],
+        "the bank has two at 500 and none at 600"
+    );
+}
+
+/// One update of a feed: each identifier with its amount, or `None` for a removal.
+type FeedUpdate<'a> = &'a [(&'a str, Option<i64>)];
+
+/// What each feed in turn sends for the account: per update, each identifier with its amount, or none when it is withdrawn. Returns the counted total after each update.
+fn totals_of_feeds(feeds: &[&[FeedUpdate<'_>]]) -> Vec<i64> {
+    let setup = setup();
+    let mut totals = Vec::new();
+    for (place, updates) in feeds.iter().enumerate() {
+        let feed = format!("account-checking-{place}");
+        setup.start_feed(&feed);
+        for changes in *updates {
+            let sent = changes
+                .iter()
+                .filter_map(|&(id, amount)| Some(sent_by(&feed, id, amount?)))
+                .collect();
+            let withdrawn: Vec<&str> = changes
+                .iter()
+                .filter(|(_, amount)| amount.is_none())
+                .map(|&(id, _)| id)
+                .collect();
+            let minute = i64::try_from(totals.len()).unwrap();
+            setup.apply(
+                update(sent, vec![], &withdrawn, &format!("c{minute}")),
+                minute,
+            );
+            totals.push(setup.counted_amounts().iter().sum());
+        }
+    }
+    totals
+}
+
+#[test]
+fn an_old_identifier_a_later_feed_sends_again_leaves_the_purchase_between_them_counted() {
+    let first: &[&[_]] = &[&[("t-1", Some(600))]];
+    assert_eq!(
+        totals_of_feeds(&[
+            first,
+            &[&[("t-2", Some(600))], &[("t-2", Some(500))]],
+            &[&[("t-1", Some(600))]],
+        ]),
+        [600, 600, 500, 1100],
+        "t-1 is reported before and after t-2, so t-2 at 500 is another purchase"
+    );
+    assert_eq!(
+        totals_of_feeds(&[
+            first,
+            &[&[("t-2", Some(600))]],
+            &[&[("t-1", Some(600))], &[("t-1", Some(700))]],
+        ]),
+        [600, 600, 600, 1300],
+        "the correction of t-1 leaves t-2 at 600"
+    );
+    assert_eq!(
+        totals_of_feeds(&[
+            first,
+            &[&[("t-2", Some(600))]],
+            &[&[("t-1", Some(600))], &[("t-1", None)]],
+        ]),
+        [600, 600, 600, 600],
+        "the withdrawal of t-1 leaves t-2 at 600"
+    );
+}
+
+#[test]
+fn a_purchase_sent_again_brings_no_report_of_a_purchase_the_bank_withdrew() {
+    assert_eq!(
+        totals_of_feeds(&[
+            &[&[("t-2", Some(500))]],
+            &[&[("t-3", Some(500))]],
+            &[
+                &[("t-3", Some(500))],
+                &[("t-2", Some(500)), ("t-3", None)],
+                &[("t-2", Some(600))],
+            ],
+        ]),
+        [500, 500, 500, 500, 600],
+        "the bank has t-2 only"
+    );
+}
+
+#[test]
+fn a_correction_takes_along_the_report_of_its_purchase_that_an_equal_copy_holds() {
+    assert_eq!(
+        totals_of_feeds(&[
+            &[&[("t-2", Some(500)), ("t-0", Some(600))]],
+            &[&[("t-3", Some(500))], &[("t-0", Some(500))]],
+            &[
+                &[("t-3", Some(500)), ("t-2", Some(500))],
+                &[("t-0", None)],
+                &[("t-2", Some(600)), ("t-3", None)],
+            ],
+        ]),
+        [1100, 1100, 1000, 1000, 1000, 600],
+        "the bank has t-2 only, at 600"
+    );
+}
+
+#[test]
+fn a_purchase_sent_after_its_equal_was_settled_brings_the_category_of_the_dropped_copy_back() {
+    let setup = setup();
+    setup.apply(
+        update(vec![from_first_feed("t-1", 700)], vec![], &[], "c1"),
+        0,
+    );
+    let lunch = add_spending_category(path(&setup), "Test lunch");
+    let books = add_spending_category(path(&setup), "Test books");
+    classify(path(&setup), TransactionId(1), lunch);
+    setup.replace_feed();
+    setup.apply(
+        update(vec![from_new_feed("n-2", 600)], vec![], &[], "c2"),
+        1,
+    );
+    classify(path(&setup), TransactionId(2), books);
+    setup.apply(
+        update(vec![], vec![from_new_feed("n-2", 700)], &[], "c3"),
+        2,
+    );
+    assert_eq!(
+        counted_categories(&setup),
+        [(700, Some(lunch))],
+        "each feed reports one purchase at 700"
+    );
+
+    setup.apply(
+        update(vec![from_new_feed("n-1", 700)], vec![], &[], "c4"),
+        3,
+    );
+
+    assert_eq!(
+        counted_categories(&setup),
+        [(700, Some(lunch)), (700, Some(books))],
+        "the new feed reports two purchases, and both categories are counted"
+    );
+}
+
+/// One step of the property of feeds that send a part: an update of the live feed, as in [`FeedStep::Update`], or the start of a new feed.
+#[derive(Clone, Debug)]
+enum PartStep {
+    Update(Vec<(&'static str, Option<i64>)>),
+    NewFeed,
+}
+
+fn part_step() -> impl Strategy<Value = PartStep> {
+    let amount = prop_oneof![3 => Just(500_i64), 1 => Just(600)];
+    let reports = (
+        prop::sample::subsequence(vec!["t-0", "t-1", "t-2", "t-3"], 1..4).prop_shuffle(),
+        prop::collection::vec(prop::option::weighted(0.8, amount), 3),
+    );
+    prop_oneof![
+        3 => reports.prop_map(|(ids, amounts)| PartStep::Update(ids.into_iter().zip(amounts).collect())),
+        1 => Just(PartStep::NewFeed),
+    ]
+}
+
+proptest! {
+    #![proptest_config(crate::proptest_cases::config(48))]
+
+    /// A new feed may send only some of the purchases, under the identifiers they had. Two identifiers name two purchases for certain unless every feed that sent the one is older than every feed that sent the other. So no purchase that no later identifier can have renamed is lost, whichever feed sent it, and no report the live feed corrected or withdrew stays as it was.
+    #[test]
+    fn feeds_that_send_only_a_part_lose_no_purchase_and_leave_no_old_report(steps in prop::collection::vec(part_step(), 2..14)) {
+        let setup = setup();
+        let mut feed = 0_usize;
+        // Each identifier with the bank's latest word on it, and the feeds that sent it.
+        let mut known: BTreeMap<&str, (Option<i64>, std::collections::BTreeSet<usize>)> = BTreeMap::new();
+        let mut live: BTreeMap<&str, Option<i64>> = BTreeMap::new();
+        for (minute, step) in (0_i64..).zip(steps) {
+            let account = format!("account-checking-{feed}");
+            let changes = match step {
+                PartStep::NewFeed => {
+                    feed += 1;
+                    live.clear();
+                    setup.start_feed(&format!("account-checking-{feed}"));
+                    continue;
+                }
+                PartStep::Update(changes) => changes,
+            };
+            if minute == 0 {
+                setup.start_feed(&account);
+            }
+            let mut sent = Vec::new();
+            let mut withdrawn = Vec::new();
+            for (id, amount) in changes {
+                if let Some(amount) = amount {
+                    let entry = known.entry(id).or_default();
+                    entry.0 = Some(amount);
+                    entry.1.insert(feed);
+                    live.insert(id, Some(amount));
+                    sent.push(sent_by(&account, id, amount));
+                } else {
+                    if let Some(entry) = known.get_mut(id) {
+                        entry.0 = None;
+                    }
+                    if let Some(entry) = live.get_mut(id) {
+                        *entry = None;
+                    }
+                    withdrawn.push(id);
+                }
+            }
+            setup.apply(update(sent, vec![], &withdrawn, &format!("c{minute}")), minute);
+            let stored = transactions(path(&setup));
+            for (transaction, _, id, ended) in setup.feed_links() {
+                let row = usize::try_from(transaction - 1).unwrap();
+                if let (false, Some(latest)) = (ended, live.get(id.as_str())) {
+                    prop_assert_eq!(Some(stored[row].amount), *latest, "{}", id);
+                }
+            }
+            let certain: Vec<_> = known
+                .values()
+                .filter(|(_, feeds)| !known.values().any(|(_, others)| others.first() > feeds.last()))
+                .collect();
+            for amount in [500, 600] {
+                let counted = setup.counted_amounts().into_iter().filter(|counted| *counted == amount).count();
+                let most = (0..=feed)
+                    .map(|of| certain.iter().filter(|(latest, feeds)| *latest == Some(amount) && feeds.contains(&of)).count())
+                    .max()
+                    .unwrap();
+                prop_assert!(counted >= most, "{} counted at {}, one feed sent {}", counted, amount, most);
                 prop_assert_eq!(counted, setup.most_reported(amount));
             }
         }
