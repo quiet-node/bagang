@@ -11,9 +11,12 @@ use crate::storage::{
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 fn at(minutes: i64) -> Timestamp {
     Timestamp::from_millisecond(1_765_000_000_000).unwrap() + SignedDuration::from_mins(minutes)
@@ -376,6 +379,88 @@ async fn a_file_that_is_not_a_backup_made_by_the_engine_is_refused() {
         );
     }
     assert_eq!(keys(&setup.database).await.len(), 1);
+}
+
+/// Makes a named pipe at `path` that no program opens for writing.
+fn make_pipe(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(made.success());
+}
+
+/// The answer of `work`, which is given `path`. When `work` still waits for a writer of the named pipe there after 10 seconds, the pipe gets one, so the waiting thread ends, and the test fails.
+async fn without_a_writer<T>(path: &Path, work: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(Duration::from_secs(10), work).await {
+        Ok(answer) => answer,
+        Err(_) => {
+            // Open for both, which never waits for another program.
+            let pipe = fs::OpenOptions::new().read(true).write(true).open(path);
+            panic!("{path:?} was opened and waited for a writer: {pipe:?}");
+        }
+    }
+}
+
+/// Asserts that the check before a restore of `file`, and the restore itself, are refused because it is not a regular file, without waiting for a writer.
+async fn assert_refused_as_not_a_regular_file(setup: &Setup, file: &Path) {
+    let refused = |error: &RestoreError| matches!(error, RestoreError::NotABackup { file: named, reason } if named == file && *reason == "it is not a regular file");
+    let error = without_a_writer(file, setup.lost_connections(file, None))
+        .await
+        .unwrap_err();
+    assert!(refused(&error), "the check of {file:?}: {error}");
+    let error = without_a_writer(file, setup.restore(file))
+        .await
+        .unwrap_err();
+    assert!(refused(&error), "the restore of {file:?}: {error}");
+}
+
+#[tokio::test]
+async fn a_pipe_a_folder_a_device_or_a_socket_is_refused_and_a_backup_and_a_restore_still_work() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    let kept = fs::read(&setup.backup).unwrap();
+    let pipe = setup.dir.path().join("pipe");
+    make_pipe(&pipe);
+    let socket = setup.dir.path().join("socket");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    for file in [
+        pipe,
+        setup.dir.path().join("saved"),
+        PathBuf::from("/dev/null"),
+        socket,
+    ] {
+        assert_refused_as_not_a_regular_file(&setup, &file).await;
+    }
+    assert_eq!(keys(&setup.database).await.len(), 2);
+    assert_eq!(fs::read(&setup.backup).unwrap(), kept);
+    assert!(
+        !setup.backups().exists(),
+        "no backup is made before a refusal"
+    );
+
+    let made = setup
+        .database
+        .backup(&setup.backups(), at(30))
+        .await
+        .unwrap();
+    assert!(made.exists());
+    setup.restore(&setup.backup).await.unwrap();
+    assert!(keys(&setup.database).await[1].removed_at.is_some());
+}
+
+#[tokio::test]
+async fn a_symbolic_link_is_judged_by_the_file_it_names() {
+    let setup = Setup::new().await;
+    create_key(&setup.database, "second", 2).await.unwrap();
+    let pipe = setup.dir.path().join("pipe");
+    make_pipe(&pipe);
+    let to_pipe = setup.dir.path().join("to-pipe");
+    symlink(&pipe, &to_pipe).unwrap();
+    assert_refused_as_not_a_regular_file(&setup, &to_pipe).await;
+
+    let to_backup = setup.dir.path().join("to-backup");
+    symlink(&setup.backup, &to_backup).unwrap();
+    assert_eq!(setup.lost_connections(&to_backup, None).await.unwrap(), []);
+    setup.restore(&to_backup).await.unwrap();
+    assert!(keys(&setup.database).await[1].removed_at.is_some());
 }
 
 /// Every object of the schema of the database on `conn`, as `sqlite_schema` records it: type, name, table, and SQL text.
