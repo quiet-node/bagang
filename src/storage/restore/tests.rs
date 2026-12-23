@@ -11,6 +11,8 @@ use crate::storage::{
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
@@ -796,22 +798,22 @@ fn a_check_waits_its_turn_without_a_thread_and_keeps_it_as_a_backup_does() {
     });
 }
 
-/// The locks this process holds on the file at `path`.
+/// The locks this process holds on the file at `path`. The kernel hands out its list in parts, and a lock is missing from one reading when another test releases locks between two parts, so many readings are put together. A lock that is lost is in none of them.
 #[cfg(target_os = "linux")]
-fn locks_on(path: &Path) -> Vec<String> {
+fn locks_on(path: &Path) -> BTreeSet<String> {
     let process = std::process::id().to_string();
     let inode = format!(":{}", fs::metadata(path).unwrap().ino());
-    let mut locks: Vec<String> = fs::read_to_string("/proc/locks")
-        .unwrap()
+    let readings: String = (0..50)
+        .map(|_| fs::read_to_string("/proc/locks").unwrap())
+        .collect();
+    readings
         .lines()
         .filter(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
             fields.contains(&process.as_str()) && fields.iter().any(|field| field.ends_with(&inode))
         })
         .map(|line| line.split_once(':').unwrap().1.to_owned())
-        .collect();
-    locks.sort();
-    locks
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
