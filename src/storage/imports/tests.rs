@@ -6624,6 +6624,39 @@ impl Setup {
     }
 }
 
+/// ADR-0006 decision 17's example: three files report one purchase, the second one two of it, and the third joined the copy that held a category while the other two were excluded. Without the second file, the first and the third would each count a copy of their own, though each reports one purchase.
+#[test]
+fn an_exclusion_that_would_count_a_purchase_twice_is_refused_until_another_import_that_reports_it_is_excluded()
+ {
+    let setup = setup();
+    let coffee = || row(None, 450, "2026-12-01", "COFFEE");
+    let import = |rows| {
+        setup
+            .import(setup.account, Format::Csv, rows)
+            .unwrap()
+            .import
+    };
+    let first = import(vec![coffee()]);
+    let (Some(first_excluded), true) = setup.exclude(first).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    let second = import(vec![coffee(), coffee()]);
+    let (Some(second_excluded), true) = setup.exclude(second).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    crate::storage::testing::classify(path(&setup), TransactionId(2), 1);
+    import(vec![coffee()]);
+    setup.undo_exclusion(second_excluded).unwrap();
+    setup.undo_exclusion(first_excluded).unwrap();
+    assert_eq!(setup.counted(), (2, 900), "the second file reports two");
+
+    setup.exclusion_refused_as_counting_twice(second, &[1, 2]);
+
+    setup.exclude(first).unwrap();
+    setup.exclude(second).unwrap();
+    assert_eq!(setup.counted(), (1, 450), "the third file reports one");
+}
+
 #[test]
 fn excluding_a_file_whose_marked_row_held_a_second_copy_of_the_provider_s_corrected_purchase_is_refused_and_changes_nothing()
  {

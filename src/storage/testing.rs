@@ -753,6 +753,42 @@ pub(crate) fn rules(path: &Path) -> Vec<StoredRule> {
         .unwrap()
 }
 
+/// The place in the upgrade steps of the one that ends every duplicate mark.
+fn marks_step() -> usize {
+    super::upgrade::STEPS
+        .iter()
+        .position(|step| step.sql.contains("'end_duplicate_marks'"))
+        .unwrap()
+}
+
+/// Makes a database at `path` as it was before the step that ends every duplicate mark (issue #371), and returns its connection. One account, one file import in force and one excluded. 1 is posted and live. 2 is marked onto 1 and 3 onto 2, both posted and live. 4 is pending, live and marked onto 1. 5 is marked onto 1 and only the excluded import reports it. 6 is marked onto 1, posted, and holds a category the owner's batch 2 set. Batch 3 made the mark of 2, batch 4 ended a mark of 1, and batch 5 undid batch 4.
+pub(super) fn marked_folder(path: &Path) -> Connection {
+    let mut conn = Connection::open(path).unwrap();
+    super::upgrade::run(&mut conn, &super::upgrade::STEPS[..marks_step()]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES
+             (1, 1, 'owner', 'import_file'), (2, 2, 'owner', 'classify'), (3, 3, 'owner', 'mark_duplicate'),
+             (4, 4, 'owner', 'separate_purchases'), (5, 5, 'owner', 'undo');
+         UPDATE batches SET undone_by_batch_id = 5 WHERE id = 4;
+         INSERT INTO accounts (id, name) VALUES (1, 'Checking');
+         INSERT INTO file_imports (id, account_id, file_name, format, imported_at, excluded) VALUES
+             (1, 1, 'a.ofx', 'ofx', 1, 0), (2, 1, 'b.ofx', 'ofx', 1, 1);
+         INSERT INTO transactions (id, account_id, amount, posted_date, description, state) VALUES
+             (1, 1, 450, '2026-12-01', 'A', 'posted'), (2, 1, 450, '2026-12-01', 'A', 'posted'),
+             (3, 1, 450, '2026-12-01', 'A', 'posted'), (4, 1, 450, '2026-12-01', 'A', 'pending'),
+             (5, 1, 450, '2026-12-01', 'A', 'posted'), (6, 1, 700, '2026-12-02', 'B', 'posted');
+         INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES
+             (1, 1, 'F-1'), (2, 1, 'F-2'), (3, 1, 'F-3'), (4, 1, 'F-4'), (5, 2, 'F-5'), (6, 1, 'F-6');
+         UPDATE transactions SET category_id = 1, category_set_by_batch_id = 2 WHERE id = 6;
+         UPDATE transactions SET duplicate_of_id = 1 WHERE id IN (2, 4, 5, 6);
+         UPDATE transactions SET duplicate_of_id = 2 WHERE id = 3;
+         INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value) VALUES
+             (3, 2, 'duplicate_of', NULL, '1'), (4, 1, 'duplicate_of', '6', NULL), (5, 1, 'duplicate_of', NULL, '6');",
+    )
+    .unwrap();
+    conn
+}
+
 /// Marks the transaction `transaction` as a duplicate of `of`, as the owner's mark-duplicate command will.
 pub(crate) fn mark_duplicate(
     path: &Path,

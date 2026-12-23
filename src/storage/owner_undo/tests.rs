@@ -370,11 +370,15 @@ fn every_batch_but_an_owner_s_exclusion_or_close_is_refused_and_nothing_is_writt
         "repair_connection",
         "remove_connection",
         "undo",
+        // Stored by an engine that had the duplicate mark.
+        "mark_duplicate",
+        "separate_purchases",
     ] {
         refused.push(setup.seed("owner", None, operation));
     }
     refused.push(setup.seed("engine", None, "provider_sync"));
     refused.push(setup.seed("engine", None, "restore"));
+    refused.push(setup.seed("engine", None, "end_duplicate_marks"));
     for operation in [
         "classify",
         "correct",
