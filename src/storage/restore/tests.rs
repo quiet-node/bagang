@@ -1,4 +1,4 @@
-use super::{LostConnection, RestoreError, replace};
+use super::{LostConnection, RestoreError, copy_backup, replace};
 use crate::plaid::Environment;
 use crate::storage::backup::{Kind, back_up, before_upgrade};
 use crate::storage::keys::Key;
@@ -10,12 +10,15 @@ use crate::storage::{
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
+use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with};
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::io::Read;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 fn at(minutes: i64) -> Timestamp {
@@ -429,7 +432,12 @@ async fn a_pipe_a_folder_a_device_or_a_socket_is_refused_and_a_backup_and_a_rest
     ] {
         assert_refused_as_not_a_regular_file(&setup, &file).await;
     }
-    assert_eq!(keys(&setup.database).await.len(), 2);
+    let held = keys(&setup.database).await;
+    assert_eq!(held.len(), 2);
+    assert_eq!(
+        held[1].removed_at, None,
+        "a key made after the backup stays active, as nothing was restored"
+    );
     assert_eq!(fs::read(&setup.backup).unwrap(), kept);
     assert!(
         !setup.backups().exists(),
@@ -444,6 +452,59 @@ async fn a_pipe_a_folder_a_device_or_a_socket_is_refused_and_a_backup_and_a_rest
     assert!(made.exists());
     setup.restore(&setup.backup).await.unwrap();
     assert!(keys(&setup.database).await[1].removed_at.is_some());
+}
+
+#[tokio::test]
+async fn a_path_swapped_while_it_is_copied_is_judged_by_the_file_that_was_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, other, copy, pipe) = (
+        dir.path().join("backup"),
+        dir.path().join("other"),
+        dir.path().join("copy"),
+        dir.path().join("pipe"),
+    );
+    fs::write(&path, "a backup").unwrap();
+    make_pipe(&pipe);
+    // A second name of the pipe, so `pipe` still names it while the swaps go on.
+    fs::hard_link(&pipe, &other).unwrap();
+    // The copies go into a pipe that is read here, as a sync to disk for each of them would take too long. A pipe cannot be synced, so a copy that is made ends with a storage error.
+    make_pipe(&copy);
+    let mut copied_bytes = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+        .open(&copy)
+        .unwrap();
+    let copies = tokio::task::spawn_blocking(move || {
+        // The swaps end once `running` is dropped, also when an assertion below fails.
+        let (running, ended) = mpsc::channel::<()>();
+        let swapped = path.clone();
+        let swaps = std::thread::spawn(move || {
+            while ended.try_recv() == Err(TryRecvError::Empty) {
+                renameat_with(CWD, &swapped, CWD, &other, RenameFlags::EXCHANGE).unwrap();
+            }
+        });
+        let (mut copied, mut refused) = (0, 0);
+        // A type read from the path and not from the open file is wrong only when a swap falls between the two, about once in a thousand copies.
+        while copied < 5000 || refused < 5000 {
+            match copy_backup(&path, &copy) {
+                Ok(()) | Err(RestoreError::Storage(_)) => {
+                    let mut bytes = [0; 16];
+                    let read = copied_bytes.read(&mut bytes).unwrap();
+                    assert_eq!(&bytes[..read], b"a backup");
+                    copied += 1;
+                }
+                Err(RestoreError::NotABackup { reason, .. }) => {
+                    assert_eq!(reason, "it is not a regular file");
+                    refused += 1;
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        drop(running);
+        swaps.join().unwrap();
+    });
+    without_a_writer(&pipe, copies).await.unwrap();
 }
 
 #[tokio::test]
