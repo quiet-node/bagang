@@ -1,14 +1,14 @@
 //! The live Sandbox runs (ADR-0013 decision 4): the engine's own Plaid client, sign-in steps, and sync against Plaid's Sandbox.
 //!
-//! Both tests are ignored by default. `sandbox_round_trip`, which the Sandbox workflow runs and so may the owner, covers what runs with no person present: connecting, a first sync, a pending transaction that posts, and a repair after the Sandbox resets the login. Finishing a session on Plaid's hosted page needs a person, so its connect takes the public token from the Sandbox, and its repair ends once the session is made. `sandbox_by_hand`, which only the owner runs, finishes one sign-in and one repair on the hosted page: it shows each page's address on the standard error as `OPEN <address>`, as the connect and repair commands do, and the server's own watch of sign-ins finishes each session once the owner signs in.
+//! Both tests are ignored by default. `sandbox_round_trip`, which the Sandbox workflow runs and so may the owner, covers what runs with no person present: connecting, a first sync, a pending transaction that posts, a sync after a and a repair after the Sandbox resets the login. Finishing a session on Plaid's hosted page needs a person, so its connect takes the public token from the Sandbox, and its repair ends once the session is made. `sandbox_by_hand`, which only the owner runs, finishes one sign-in and one repair on the hosted page: it shows each page's address on the standard error as `OPEN <address>`, as the connect and repair commands do, and the server's own watch of sign-ins finishes each session once the owner signs in.
 //!
 //! Each run reads the keys only through the key file of the data folder that `BAGANG_DATA_DIR` names, and refuses keys of any environment but the Sandbox. Its database lives in a temporary folder, so it writes nothing to the data folder. It prints one line per leg, `LEG <name> ok` or `LEG <name> fail <CODE>`, and nothing else of meaning, so no line prints a token, a key, an identifier, an amount, or bank text. The engine refuses an amount with more than two decimal places (ADR-0023 decision 24), so a first sync that refuses only amounts with a digit other than `0` past their cents passes and also prints how many, as `LEG refused_sub_cent ok N_<count>`. One that skips a transaction for any other cause fails, and prints how many it skipped and each cause with its count, found again in Plaid's answers and named by fixed words only. Plaid's answers are kept in memory for that, and written, scrubbed, into the folder `BAGANG_SANDBOX_RECORD_DIR` names, which must hold nothing: by the round trip only when it names one, and by the by-hand run always, which refuses to start without one or away from a terminal. Whatever failed, the Sandbox connection a run made is removed at its end.
 
 use super::{Claim, SignIns, Watch, store};
 use crate::key_file::PlaidKeys;
 use crate::ops::{
-    Agent, Caller, ConnectBankRequest, RepairConnectionRequest, SyncStatusRequest,
-    accounts_and_sync_status, connect_bank, repair_connection, settle,
+    Agent, BackupRequest, Caller, ConnectBankRequest, RepairConnectionRequest, SyncStatusRequest,
+    accounts_and_sync_status, backup, connect_bank, repair_connection, settle,
 };
 use crate::plaid::sandbox::{
     Fail, Held, Leg, Recorder, accounted, by_hand_setup, empty, first_sync_lines, line, open_line,
@@ -39,7 +39,7 @@ const RECORD_DIR: &str = "BAGANG_SANDBOX_RECORD_DIR";
 struct Pace {
     /// Between the watch's checks of a sign-in, and between the test's reads of where the sign-in stands.
     watch: Duration,
-    /// Between the tries of a first sync.
+    /// Between the tries of a first sync, and of the sync after a restore.
     first_sync: Duration,
     /// Between a refresh and the sync after it, inside Plaid's limit of 2 refreshes a minute for one connection.
     post: Duration,
@@ -58,7 +58,7 @@ const BY_HAND: Pace = Pace {
     ..ROUND_TRIP
 };
 
-/// The first sync is tried this many times: 3 minutes at most at the round trip's pace.
+/// The first sync, and the sync after a are tried this many times: 3 minutes at most at the round trip's pace.
 const FIRST_SYNC_TRIES: u32 = 18;
 
 /// A refresh and a sync are tried this many times.
@@ -93,11 +93,23 @@ async fn sandbox_round_trip() {
     };
     print(first_sync_lines(&synced));
     passed &= synced.is_ok();
+    // Made before anything posts, so its bookmark is older than what the next leg stores.
+    let backed_up = match &synced {
+        Ok(_) => live.back_up().await,
+        Err(_) => skipped(),
+    };
     let posted = match (&connected, &synced) {
         (Ok(connection), Ok(_)) => live.pending_posts(*connection).await,
         _ => skipped(),
     };
     passed &= report(Leg::PendingPosts, &posted);
+    // With nothing posted since the backup, a restore of it proves nothing.
+    let restored = match (&connected, &posted, backed_up) {
+        (Ok(connection), Ok(()), Ok(file)) => live.sync_after_restore(*connection, file).await,
+        (_, Ok(()), Err(fail)) => Err(fail),
+        _ => skipped(),
+    };
+    passed &= report(Leg::Restore, &restored);
     let repaired = match &connected {
         Ok(connection) => live.repair(*connection).await,
         Err(_) => skipped(),
@@ -177,7 +189,7 @@ struct Synced {
 
 /// One run's engine: a new database in a temporary folder, the Sandbox client, the answers it receives, and the server's watch of sign-ins.
 struct Live {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     path: PathBuf,
     database: Arc<Database>,
     bank: Arc<Bank>,
@@ -219,7 +231,7 @@ impl Live {
         let client = bank.client().ok_or_else(|| Fail::new("NO_CLIENT"))?;
         let sign_ins = SignIns::new(Arc::clone(&database), Arc::clone(&bank), pace.watch);
         Ok(Self {
-            _dir: dir,
+            dir,
             path,
             database,
             bank,
@@ -423,6 +435,33 @@ impl Live {
             return Err(Fail::new(code));
         }
         Err(ended)
+    }
+
+    /// The folder of the run's backups, inside its temporary folder.
+    fn backups(&self) -> PathBuf {
+        self.dir.path().join("backups")
+    }
+
+    /// The real `backup` of the database as it is now, for a later restore. Returns its file.
+    async fn back_up(&self) -> Result<PathBuf, Fail> {
+        let made = backup(
+            &self.database,
+            Caller::Owner,
+            BackupRequest {},
+            &self.backups(),
+            Timestamp::now(),
+        )
+        .await?;
+        Ok(made.file)
+    }
+
+    /// A sync after a restore of `_file`. It proves nothing yet, so it fails.
+    async fn sync_after_restore(
+        &self,
+        _connection: ConnectionId,
+        _file: PathBuf,
+    ) -> Result<(), Fail> {
+        Err(Fail::new("NOT_PROVED"))
     }
 
     /// Repair: the repair is forced, and the real `repair_connection` makes a hosted session from the stored token.
