@@ -783,6 +783,53 @@ pub(crate) fn duplicates(path: &Path) -> Vec<Option<super::TransactionId>> {
         .unwrap()
 }
 
+/// The place in the upgrade steps of the one that ends every duplicate mark.
+fn marks_step() -> usize {
+    super::upgrade::STEPS
+        .iter()
+        .position(|step| step.sql.contains("'end_duplicate_marks'"))
+        .unwrap()
+}
+
+/// Makes a database at `path` as it was before the step that ends every duplicate mark (issue #371), and returns its connection. The journal holds an entry for every mark, separation, exclusion and category its rows show. One account, one file import in force and one the owner's batch 9 excluded. 1 is posted and live. 2 is marked onto 1 and 3 onto 2, both posted and live. 4 is pending, live and marked onto 1. 5 is marked onto 1 and only the excluded import reports it. 6 is marked onto 1, posted, and holds a category the owner's batch 2 set. Batch 3 marked 3 onto 1, batch 4 separated the two, and batches 5 to 8 and 10 made the marks of 3, 2, 4, 5 and 6. Batch 11 separated 6 from 1, and batch 12 undid batch 11.
+pub(super) fn marked_folder(path: &Path) -> Connection {
+    let mut conn = Connection::open(path).unwrap();
+    super::upgrade::run(&mut conn, &super::upgrade::STEPS[..marks_step()]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES
+             (1, 1, 'owner', 'import_file'), (2, 2, 'owner', 'classify'), (3, 3, 'owner', 'mark_duplicate'),
+             (4, 4, 'owner', 'separate_purchases'), (5, 5, 'owner', 'mark_duplicate'),
+             (6, 6, 'owner', 'mark_duplicate'), (7, 7, 'owner', 'mark_duplicate'),
+             (8, 8, 'owner', 'mark_duplicate'), (9, 9, 'owner', 'exclude_import'),
+             (10, 10, 'owner', 'mark_duplicate'), (11, 11, 'owner', 'separate_purchases'),
+             (12, 12, 'owner', 'undo');
+         UPDATE batches SET undone_by_batch_id = 12 WHERE id = 11;
+         INSERT INTO accounts (id, name) VALUES (1, 'Checking');
+         INSERT INTO file_imports (id, account_id, file_name, format, imported_at, excluded) VALUES
+             (1, 1, 'a.ofx', 'ofx', 1, 0), (2, 1, 'b.ofx', 'ofx', 1, 1);
+         INSERT INTO transactions (id, account_id, amount, posted_date, description, state) VALUES
+             (1, 1, 450, '2026-12-01', 'A', 'posted'), (2, 1, 450, '2026-12-01', 'A', 'posted'),
+             (3, 1, 450, '2026-12-01', 'A', 'posted'), (4, 1, 450, '2026-12-01', 'A', 'pending'),
+             (5, 1, 450, '2026-12-01', 'A', 'posted'), (6, 1, 700, '2026-12-02', 'B', 'posted');
+         INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES
+             (1, 1, 'F-1'), (2, 1, 'F-2'), (3, 1, 'F-3'), (4, 1, 'F-4'), (5, 2, 'F-5'), (6, 1, 'F-6');
+         UPDATE transactions SET category_id = 1, category_set_by_batch_id = 2 WHERE id = 6;
+         UPDATE transactions SET duplicate_of_id = 1 WHERE id IN (2, 4, 5, 6);
+         UPDATE transactions SET duplicate_of_id = 2 WHERE id = 3;
+         INSERT INTO journal_entries (batch_id, transaction_id, field, old_value, new_value) VALUES
+             (2, 6, 'category', NULL, '{\"category\":1,\"set_by\":{\"batch\":2}}'),
+             (3, 3, 'duplicate_of', NULL, '1'), (4, 3, 'duplicate_of', '1', NULL),
+             (5, 3, 'duplicate_of', NULL, '2'), (6, 2, 'duplicate_of', NULL, '1'),
+             (7, 4, 'duplicate_of', NULL, '1'), (8, 5, 'duplicate_of', NULL, '1'),
+             (10, 6, 'duplicate_of', NULL, '1'), (11, 6, 'duplicate_of', '1', NULL),
+             (12, 6, 'duplicate_of', NULL, '1');
+         INSERT INTO journal_entries (batch_id, file_import_id, field, old_value, new_value) VALUES
+             (9, 2, 'excluded', 'false', 'true');",
+    )
+    .unwrap();
+    conn
+}
+
 /// A stored file import.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredImport {

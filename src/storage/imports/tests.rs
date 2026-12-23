@@ -3757,7 +3757,7 @@ impl Setup {
         let (_, undone) = self
             .database
             .write(owner(Operation::Undo), Mode::Save, move |journal| {
-                journal.owner_undo(target)
+                journal.owner_undo_with_marks(target)
             })
             .blocking_recv()
             .unwrap()?;
@@ -3873,15 +3873,9 @@ fn a_refused_undo_of_a_mark_whose_kept_transaction_s_link_moved_counts_the_purch
 
     assert_eq!(setup.counted(), (1, 400), "T1 counts the purchase once");
     let hint = crate::ops::OpError::from(refused).hint();
-    let skill = include_str!("../../../skills/bagang/SKILL.md")
-        .lines()
-        .find(|line| line.starts_with("- `undo_would_count_twice`"))
-        .unwrap();
-    for text in [hint, skill] {
-        assert!(!text.contains("file again"), "{text}");
-        assert!(!text.contains("new copy"), "{text}");
-        assert!(!text.contains("imports its file"), "{text}");
-    }
+    assert!(!hint.contains("file again"), "{hint}");
+    assert!(!hint.contains("new copy"), "{hint}");
+    assert!(!hint.contains("imports its file"), "{hint}");
 }
 
 #[test]
@@ -4246,31 +4240,24 @@ fn the_hint_of_a_refused_undo_of_a_mark_says_the_purchase_is_counted_through_the
     let refused = setup.undo_mark(mark).unwrap_err();
 
     let hint = crate::ops::OpError::from(refused).hint();
-    let skill = include_str!("../../../skills/bagang/SKILL.md")
-        .lines()
-        .find(|line| line.starts_with("- `undo_would_count_twice`"))
-        .unwrap();
-    for text in [hint, skill] {
-        assert!(
-            !text.contains(
-                "on the path the purchase is counted through the second transaction named"
-            ) && !text.contains(
+    assert!(
+        !hint.contains("on the path the purchase is counted through the second transaction named")
+            && !hint.contains(
                 "on the path, the purchase is counted through the second transaction named"
             ),
-            "no claim that holds only while that transaction is counted is made in every state: {text}"
-        );
-        assert!(
-            text.contains(
-                "while the second transaction named is counted, the purchase is counted through it"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("while it is not, nothing counts the purchase"),
-            "{text}"
-        );
-        assert!(text.contains("undo that exclusion"), "{text}");
-    }
+        "no claim that holds only while that transaction is counted is made in every state: {hint}"
+    );
+    assert!(
+        hint.contains(
+            "while the second transaction named is counted, the purchase is counted through it"
+        ),
+        "{hint}"
+    );
+    assert!(
+        hint.contains("while it is not, nothing counts the purchase"),
+        "{hint}"
+    );
+    assert!(hint.contains("undo that exclusion"), "{hint}");
 }
 
 // The owner's undo of a mark whose marked transaction an import reports again (ADR-0006 decisions 2, 9 and 13).
@@ -4340,7 +4327,7 @@ fn the_undo_of_a_mark_whose_marked_row_s_file_was_imported_again_is_refused_nami
     assert_eq!(setup.counted(), (1, 400), "the purchase counts once, on T1");
 }
 
-/// What the hint and the Skill line say of a refused undo of a mark whose marked transaction would count beside copies a source reported while the mark stood: the copies named count the marked transaction's row already, so the mark stays, and a copy named that is also a copy of the purchase the mark kept can be marked as a duplicate of the kept transaction too. They never say the count is right, and name no step that could stop another purchase from counting, such as an exclusion.
+/// What the hint says of a refused undo of a mark whose marked transaction would count beside copies a source reported while the mark stood: the copies named count the marked transaction's row already, so the mark stays, and a copy named that is also a copy of the purchase the mark kept can be marked as a duplicate of the kept transaction too. It never says the count is right, and names no step that could stop another purchase from counting, such as an exclusion.
 fn assert_counted_copies_hint(refused: StorageError) {
     const SAID: &str = "already count the marked transaction's row as often as any live source reports it, so the mark stays";
     const STEP: &str = "is also a copy of the purchase the mark kept";
@@ -4354,18 +4341,6 @@ fn assert_counted_copies_hint(refused: StorageError) {
     assert!(!hint.contains("nothing is left"), "{hint}");
     assert!(!hint.contains("exclude"), "{hint}");
     assert!(!hint.contains("later mark"), "{hint}");
-    let skill = skill_line();
-    let sentence = skill
-        .split(". ")
-        .find(|sentence| sentence.contains(SAID))
-        .unwrap_or_else(|| panic!("{skill}"));
-    assert!(sentence.contains(STEP), "{sentence}");
-    assert!(
-        sentence.contains("as a duplicate of the kept transaction too"),
-        "{sentence}"
-    );
-    assert!(!sentence.contains("nothing is left"), "{sentence}");
-    assert!(!sentence.contains("exclude"), "{sentence}");
 }
 
 /// The Skill line for `undo_would_count_twice`.
@@ -4376,38 +4351,33 @@ fn skill_line() -> &'static str {
         .unwrap()
 }
 
-/// The hint's step when no other import reports a copy named, and the Skill line's (ADR-0006 decision 13).
-const MARK_ONE_AND_REPEAT: &str = "mark one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undo again, and repeat only while the undo is refused";
-const MARKS_ONE_AND_REPEATS: &str = "marks one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undoes again, and repeats only while the undo is refused";
-
-/// What the hint and the Skill line say of a refused undo of an exclusion: exclude the other import that reports a copy named, never the one being included again, or, when no other import reports one, mark one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, undo again, and repeat only while the undo is refused (ADR-0006 decision 13).
+/// What the hint and the Skill line say of a refused undo of an exclusion: exclude the other import that reports a copy named, then undo again, and when no other import reports one, the import stays excluded (ADR-0006 decision 13).
 fn assert_inclusion_hint(refused: StorageError) {
     assert!(
-        matches!(
-            &refused,
-            StorageError::UndoWouldCountTwice {
-                cause: crate::storage::CountedTwice::Copies,
-                ..
-            }
-        ),
+        matches!(&refused, StorageError::UndoWouldCountTwice { .. }),
         "{refused:?}"
     );
     let hint = crate::ops::OpError::from(refused).hint();
     for said in [
-        "exclude the other import that reports one of them, then undo again",
-        &format!("when no other import reports one of them, {MARK_ONE_AND_REPEAT}"),
+        "exclude another import that reports one of them, then undo again",
+        "when no other import reports one of them, the import stays excluded",
     ] {
         assert!(hint.contains(said), "{hint}");
     }
     let skill = skill_line();
     for said in [
-        "the owner excludes the other import that reports one of them, then undoes again",
-        &format!("when no other import reports one of them, the owner {MARKS_ONE_AND_REPEATS}"),
+        "The owner excludes the other import that reports one of them, then undoes again.",
+        "When no other import reports one of them, the import stays excluded.",
     ] {
         assert!(skill.contains(said), "{skill}");
     }
     let record = include_str!("../../../docs/decisions/0006-duplicate-removal.md");
-    assert!(record.contains(MARKS_ONE_AND_REPEATS), "decision 13");
+    assert!(
+        record.contains(
+            "the import stays excluded until the provider corrects or removes its purchase"
+        ),
+        "decision 13"
+    );
 }
 
 #[test]
@@ -4868,21 +4838,20 @@ fn undoing_the_exclusion_of_a_file_s_two_equal_purchases_beside_a_corrected_prov
 }
 
 #[test]
-fn following_the_hint_of_a_refused_undo_of_an_exclusion_literally_ends_at_the_file_s_two_purchases()
-{
+fn marking_the_copies_a_refused_undo_of_an_exclusion_names_ends_at_the_file_s_two_purchases() {
     let setup = setup();
     let bank = setup.bank();
     let (file, exclusion) =
         two_file_purchases_excluded_then_the_provider_copy_corrected_onto_them(&setup, &bank);
 
-    let marks = follow_the_inclusion_hint(&setup, file, exclusion);
+    let marks = mark_named_pairs_until_the_undo_passes(&setup, file, exclusion);
 
     assert_eq!(marks, [(2, 1)], "one mark, as many as needed and no more");
     assert_eq!(setup.counted(), (2, 900));
 }
 
-/// Follows the hint of a refused undo of the exclusion `exclusion` of `file` literally, when no other import reports a copy named: marks one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undoes again, and repeats only while the undo is refused. Returns each mark made, as (marked, kept), in order.
-fn follow_the_inclusion_hint(
+/// Makes the undo of the exclusion `exclusion` of `file` pass, when no other import reports a copy named, with the marks a data folder could hold before the upgrade that ends them. The hint names no such step. Marks one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undoes again, and repeats only while the undo is refused. Returns each mark made, as (marked, kept), in order.
+fn mark_named_pairs_until_the_undo_passes(
     setup: &Setup,
     file: ImportId,
     exclusion: crate::storage::BatchId,
@@ -4935,7 +4904,7 @@ fn follow_the_inclusion_hint(
 }
 
 #[test]
-fn following_the_hint_of_a_refused_undo_of_an_exclusion_pairs_the_copies_of_each_amount_and_ends_at_the_purchases_each_source_reports()
+fn marking_the_copies_a_refused_undo_of_an_exclusion_names_pairs_those_of_each_amount_and_ends_at_the_purchases_each_source_reports()
  {
     let setup = setup();
     let bank = setup.bank();
@@ -4989,19 +4958,10 @@ fn following_the_hint_of_a_refused_undo_of_an_exclusion_pairs_the_copies_of_each
         "{refused:?}"
     );
     assert_eq!(setup.snapshot(), before, "nothing changes");
-    // The step names the amount and posted date, so T3 at 450 is never marked as a duplicate of T1 at 500, which would count T2 and T4 beside T1: (3, 1450).
-    let hint = crate::ops::OpError::from(refused).hint();
-    assert!(
-        hint.contains("of the same amount and posted date"),
-        "{hint}"
-    );
-    assert!(
-        skill_line().contains("of the same amount and posted date"),
-        "{}",
-        skill_line()
-    );
+    // Each mark pairs copies of the same amount and posted date, so T3 at 450 is never marked as a duplicate of T1 at 500, which would count T2 and T4 beside T1: (3, 1450).
+    assert_inclusion_hint(refused);
 
-    let marks = follow_the_inclusion_hint(&setup, file, exclusion);
+    let marks = mark_named_pairs_until_the_undo_passes(&setup, file, exclusion);
 
     assert_eq!(
         marks,
@@ -5483,32 +5443,17 @@ fn a_separation_of_a_mark_across_amounts_after_a_correction_onto_the_file_s_othe
     );
 }
 
-/// What the hint and the Skill line say of a refused undo of a mark whose copies named are of the purchase the mark kept, the marked transaction not among them: mark one copy named, never the kept transaction, as a duplicate of the kept transaction, undo again, and repeat only while the undo is refused. They never say the mark stays, that nothing is left to do, or to exclude an import.
+/// What the hint says of a refused undo of a mark whose copies named are of the purchase the mark kept, the marked transaction not among them: mark one copy named, never the kept transaction, as a duplicate of the kept transaction, undo again, and repeat only while the undo is refused. It never says the mark stays, that nothing is left to do, or to exclude an import.
 fn assert_kept_copies_hint(refused: StorageError) {
-    const SKILL_STEP: &str = "marks one copy named, never the kept transaction, as a duplicate of the kept transaction, then undoes again, and repeats only while the undo is refused";
     let hint = crate::ops::OpError::from(refused).hint();
     assert!(hint.contains(KEPT_STEP), "{hint}");
     assert!(
         hint.contains("the kept transaction is among them and the marked transaction is not"),
         "{hint}"
     );
-    for text in [hint, skill_line()] {
-        assert!(!text.contains("nothing is left"), "{text}");
-        assert!(!text.contains("exclude an import"), "{text}");
-    }
+    assert!(!hint.contains("nothing is left"), "{hint}");
     assert!(!hint.contains("the mark stays"), "{hint}");
     assert!(!hint.contains("exclude"), "{hint}");
-    let skill = skill_line();
-    let sentence = skill
-        .split(". ")
-        .find(|sentence| sentence.contains(SKILL_STEP))
-        .unwrap_or_else(|| panic!("{skill}"));
-    assert!(
-        sentence.contains("the kept transaction among them and the marked transaction not"),
-        "{sentence}"
-    );
-    assert!(!sentence.contains("the mark stays"), "{sentence}");
-    assert!(!sentence.contains("exclude"), "{sentence}");
 }
 
 #[test]
@@ -5705,7 +5650,7 @@ fn assert_the_accepted_undo_stays(setup: &Setup, mark: crate::storage::BatchId) 
     let undo = setup
         .database
         .write(owner(Operation::Undo), Mode::Save, move |journal| {
-            journal.owner_undo(mark)
+            journal.owner_undo_with_marks(mark)
         })
         .blocking_recv()
         .unwrap();
@@ -7195,7 +7140,7 @@ fn owner_repairs(
             let batch = marks[place].0;
             let answer = database
                 .write(owner(Operation::Undo), Mode::Save, move |journal| {
-                    journal.owner_undo(batch)
+                    journal.owner_undo_with_marks(batch)
                 })
                 .blocking_recv()
                 .unwrap();
@@ -7229,7 +7174,7 @@ fn owner_repairs(
                             let before = read();
                             let undone = database
                                 .write(owner(Operation::Undo), Mode::Save, move |journal| {
-                                    journal.owner_undo(separation)
+                                    journal.owner_undo_with_marks(separation)
                                 })
                                 .blocking_recv()
                                 .unwrap();
@@ -7395,7 +7340,7 @@ fn apply(database: &Database, model: &mut Model, step: OwnerStep) -> Result<(), 
         OwnerStep::Undo(target) => {
             let (_, undone) = database
                 .write(owner(Operation::Undo), Mode::Save, move |journal| {
-                    journal.owner_undo(target)
+                    journal.owner_undo_with_marks(target)
                 })
                 .blocking_recv()
                 .unwrap()?;

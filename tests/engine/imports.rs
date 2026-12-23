@@ -1,4 +1,4 @@
-//! Runs `bagang import` against `bagang serve`: the owner command that excludes a file import the data folder already holds (ADR-0024), and what the owner does with the transactions of one.
+//! Runs `bagang import` against `bagang serve`: the owner command that excludes a file import the data folder already holds (ADR-0024), and what the overview shows after an exclusion and after its undo.
 
 use crate::common::{Folders, Server, create_key, point_at, stdout};
 use crate::seed;
@@ -48,113 +48,6 @@ fn the_owner_excludes_an_import_the_folder_already_held_once_and_an_unknown_impo
     let unknown = folders.run(&["import", "exclude", "99"]);
     assert_eq!(unknown.status.code(), Some(1), "{unknown:?}");
     assert_eq!(printed(&unknown)["error"]["code"], "import_not_found");
-}
-
-#[test]
-fn the_owner_marks_a_copy_from_a_second_file_as_a_duplicate_and_undoes_the_mark() {
-    let folders = Folders::new();
-    let server = Server::start(&folders);
-    point_at(&folders, &server);
-    let account = seed::account(&folders, "Checking");
-    let run = |args: &[&str]| folders.run(args);
-    seed::import(&folders, &account, &TWO_ROWS, &[]);
-    // The same coffee, posted two days later by the second file: the engine does not match it.
-    seed::import(
-        &folders,
-        &account,
-        &[("2026-12-03", 1234, "COFFEE SHOP")],
-        &[],
-    );
-    let key = create_key(&folders, "reader", "read-only");
-    let uncategorized = || {
-        let output = folders
-            .command(&["overview", "--from", "2026-12-01", "--to", "2026-12-31"])
-            .env("BAGANG_API_KEY", &key)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        printed(&output)["data"]["uncategorized"]["count"].clone()
-    };
-    assert_eq!(uncategorized(), 3);
-
-    let marked = run(&["duplicate", "3", "--of", "1"]);
-    assert!(marked.status.success(), "{marked:?}");
-    assert_eq!(printed(&marked)["data"]["marked"], true);
-    assert_eq!(uncategorized(), 2);
-    let again = run(&["duplicate", "3", "--of", "1"]);
-    assert_eq!(printed(&again)["data"]["marked"], false);
-    let itself = run(&["duplicate", "1", "--of", "1"]);
-    assert_eq!(itself.status.code(), Some(1), "{itself:?}");
-    assert_eq!(printed(&itself)["error"]["code"], "duplicate_of_itself");
-    let unnamed = run(&["duplicate", "3"]);
-    assert_eq!(unnamed.status.code(), Some(2), "{unnamed:?}");
-
-    let history = folders
-        .command(&["history"])
-        .env("BAGANG_API_KEY", &key)
-        .output()
-        .unwrap();
-    let history = printed(&history);
-    let batch = history["data"]["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["operation"] == "mark_duplicate")
-        .unwrap()["batch"]
-        .to_string();
-    let undone = run(&["undo", &batch, "--owner"]);
-    assert!(undone.status.success(), "{undone:?}");
-    assert_eq!(printed(&undone)["data"]["restored"], 1);
-    assert_eq!(uncategorized(), 3);
-}
-
-#[test]
-fn the_owner_separates_a_marked_copy_from_the_transaction_its_mark_kept_and_undoes_the_separation()
-{
-    let folders = Folders::new();
-    let server = Server::start(&folders);
-    point_at(&folders, &server);
-    let account = seed::account(&folders, "Checking");
-    let run = |args: &[&str]| folders.run(args);
-    seed::import(&folders, &account, &TWO_ROWS, &[]);
-    // A second coffee of the same amount, posted two days later by the second file: the engine does not match it.
-    seed::import(
-        &folders,
-        &account,
-        &[("2026-12-03", 1234, "COFFEE SHOP")],
-        &[],
-    );
-    let key = create_key(&folders, "reader", "read-only");
-    let uncategorized = || {
-        let output = folders
-            .command(&["overview", "--from", "2026-12-01", "--to", "2026-12-31"])
-            .env("BAGANG_API_KEY", &key)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        printed(&output)["data"]["uncategorized"]["count"].clone()
-    };
-    let marked = run(&["duplicate", "3", "--of", "1"]);
-    assert!(marked.status.success(), "{marked:?}");
-    assert_eq!(uncategorized(), 2);
-
-    // No bank link moved after the mark, so the separation names the transaction the mark kept.
-    let separated = run(&["separate", "3", "--from", "1"]);
-    assert!(separated.status.success(), "{separated:?}");
-    let answer = printed(&separated);
-    assert_eq!(answer["data"]["separated"], true, "{answer}");
-    let batch = answer["data"]["batch"].to_string();
-    assert!(answer["data"]["batch"].is_u64(), "{answer}");
-    assert_eq!(uncategorized(), 3);
-    let again = printed(&run(&["separate", "3", "--from", "1"]));
-    assert_eq!(again["data"]["separated"], false, "{again}");
-    assert!(again["data"]["batch"].is_null(), "{again}");
-
-    // The transaction the mark kept is counted, so the undo marks the copy again.
-    let undone = run(&["undo", &batch, "--owner"]);
-    assert!(undone.status.success(), "{undone:?}");
-    assert_eq!(printed(&undone)["data"]["restored"], 1);
-    assert_eq!(uncategorized(), 2);
 }
 
 /// A month of a checking account: a coffee, a paycheck, a card payment, a grocery purchase, and a grocery refund.
