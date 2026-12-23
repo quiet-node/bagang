@@ -16,6 +16,8 @@ pub(crate) struct Report {
     pub(crate) connection: ConnectionId,
     /// When the owner last repaired the connection, as the sync read it.
     repaired_at: Option<i64>,
+    /// Whether Plaid reported the connection gone, whether or not recording its removal succeeded.
+    gone: bool,
     pub(crate) outcome: Outcome,
 }
 
@@ -97,6 +99,7 @@ pub(crate) async fn sync(
         needs_repair,
         now,
     };
+    let mut gone = false;
     let outcome = match client.fetch_changes(&access_token, &cursor).await {
         Ok(changes) => {
             let (skipped, history) = (changes.skipped, changes.history);
@@ -125,6 +128,7 @@ pub(crate) async fn sync(
             }
         }
         Err(PlaidError::ConnectionGone) => {
+            gone = true;
             let removed = database
                 .remove_gone_item(id, provider_item.clone(), now)
                 .await;
@@ -166,11 +170,12 @@ pub(crate) async fn sync(
     Report {
         connection: id,
         repaired_at,
+        gone,
         outcome,
     }
 }
 
-/// Syncs `connection`, then reads its state once unless it is removed by then.
+/// Syncs `connection`, then reads its state once unless Plaid reported it gone or it is removed by then.
 async fn sync_and_note_consent(
     database: &Database,
     client: &PlaidClient,
@@ -179,11 +184,13 @@ async fn sync_and_note_consent(
 ) -> Report {
     let (id, provider_item) = (connection.id, connection.provider_item.clone());
     let report = sync(database, client, connection, now).await;
-    note_consent(database, client, id, provider_item, now).await;
+    if !report.gone {
+        note_consent(database, client, id, provider_item, now).await;
+    }
     report
 }
 
-/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5). The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection removed by then is not read, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
+/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5). The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection is not read when Plaid reported it gone, even if its removal could not be saved, nor when it is removed by then, nor when the connection stored under this identifier no longer has the `provider_item` that was synced, as after a restore: each is judged on the stored connection, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
 async fn note_consent(
     database: &Database,
     client: &PlaidClient,
@@ -191,16 +198,26 @@ async fn note_consent(
     provider_item: String,
     now: Timestamp,
 ) {
-    let token = stored(
-        database
-            .read(move |reader| reader.connection_token(connection))
-            .await,
-    );
-    let Ok(Some(token)) = token else { return };
-    if token.removed {
+    let read = database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|read| read.map_err(|error| sources(&error)));
+    let live = match read {
+        Ok(live) => live,
+        Err(reason) => {
+            tracing::error!(%reason, op = "bank_sync", "a connection's token could not be read");
+            return;
+        }
+    };
+    let Some(token) = live
+        .into_iter()
+        .find(|read| read.id == connection && read.provider_item == provider_item)
+        .map(|read| read.access_token)
+    else {
         return;
-    }
-    let (ends, institution) = match client.connection_state(&token.access_token).await {
+    };
+    let (ends, institution) = match client.connection_state(&token).await {
         Ok(item) => (item.consent_expires_at, item.institution_id),
         Err(error) => {
             tracing::warn!(op = "bank_sync", reason = %error, "a connection's state could not be read");
