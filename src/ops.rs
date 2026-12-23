@@ -940,6 +940,9 @@ impl From<StorageError> for OpError {
             StorageError::SignInAnswersInvalid => Self::SignInAnswersInvalid,
             StorageError::ConnectionNotFound => Self::ConnectionNotFound,
             StorageError::ConnectionRemoved => Self::ConnectionRemoved,
+            StorageError::BankAlreadyConnected(connection) => {
+                Self::BankAlreadyConnected { connection }
+            }
             StorageError::BatchNotFound(batch) => Self::BatchNotFound { batch },
             StorageError::BatchNotUndoable { batch, reason } => {
                 Self::BatchNotUndoable { batch, reason }

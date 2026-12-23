@@ -2,7 +2,7 @@
 //!
 //! A finished connect's public token is exchanged once, and the connection it gives is held in the sign-in until the owner's answers finish it, or at once when no new account matches a closed one. A finished repair is recorded in one owner batch, with no exchange, and its connection keeps its stored token. The server resumes the open sign-in at its start, and waits for each task to end its step at a stop.
 //!
-//! A connect that finished at a bank with a live connection is refused before its exchange: its public token is never exchanged, nothing of it is stored but the refusal, and the state of that connection is read at Plaid, as the second sign-in can have ended it.
+//! A connect that finished at a bank with a live connection is refused before its exchange: its public token is never exchanged, nothing of it is stored but the refusal, and the state of that connection is read at Plaid, as the second sign-in can have ended it. Before that decision, Plaid is asked for the bank of each live connection stored without its identifier. When the bank turns out connected only as the connection is stored, the connect is refused the same way, and the connection it made is removed at Plaid.
 //!
 //! Plaid's result is read before the stored expiry is checked, so a sign-in the owner finished is carried on even when the check came late. A cancel does not close Plaid's page, which Plaid offers no way to do, so a cancelled connect is watched as long as an open one: until its address expires, or, while Plaid's result cannot be read, for the six hours Plaid keeps the result after that. The server resumes that watch at its start too, and after a restore. A connection the engine will not keep is removed at Plaid, with keys of the environment it was made in, and its access token is stored until then, so none is left there with its access token gone.
 
@@ -252,7 +252,7 @@ async fn step(
         Watch::Exchanged(held, environment) => {
             store(database, &client, session, claim, held, environment, now).await
         }
-        Watch::Answering => answering(database, &client, session, now).await,
+        Watch::Answering => answering(database, &client, session, claim, now).await,
         Watch::Removing(dropped) => remove(database, &client, session, claim, dropped).await,
         Watch::Done => Watch::Done,
     }
@@ -267,7 +267,7 @@ const INVALID_LINK_TOKEN: &str = "INVALID_LINK_TOKEN";
 /// Plaid's error code for an access token that is not valid.
 const INVALID_ACCESS_TOKEN: &str = "INVALID_ACCESS_TOKEN";
 
-/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, or whose link token Plaid refuses, ends as expired. A connect Plaid reports finished with no public token gives nothing to exchange: it goes on waiting, and ends as expired too, with a log line of its own. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed. A connect at a bank that is already connected ends with no exchange.
+/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, or whose link token Plaid refuses, ends as expired. A connect Plaid reports finished with no public token gives nothing to exchange: it goes on waiting, and ends as expired too, with a log line of its own. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed. A connect at a bank that is already connected ends with no exchange, and while the bank of a stored connection is not known because it could not be read, a connect waits.
 ///
 /// A connect that was cancelled, or whose row a restore replaced, is asked about for as long, and its connection is removed at Plaid instead of stored.
 async fn waiting(
@@ -319,6 +319,9 @@ async fn waiting(
     };
     let environment = client.environment();
     if let Some(institution) = institution_id {
+        if !crate::sync::name_banks(database, client, now).await {
+            return Watch::Waiting;
+        }
         match database
             .admit_connect(session, environment, institution, now)
             .await
@@ -512,7 +515,7 @@ async fn store(
     now: Timestamp,
 ) -> Watch {
     match database.hold_connection(session, held.clone()).await {
-        Ok(Ok(true)) => answering(database, client, session, now).await,
+        Ok(Ok(true)) => answering(database, client, session, claim, now).await,
         Ok(Ok(false)) => {
             let dropped = DroppedConnection {
                 access_token: held.access_token,
@@ -598,11 +601,12 @@ async fn removed(database: &Database, client: &PlaidClient, dropped: &DroppedCon
     true
 }
 
-/// Finishes an answering connect when no answer is needed.
+/// Finishes an answering connect when no answer is needed. One refused because its bank is connected by now has its connection removed at Plaid.
 async fn answering(
     database: &Database,
     client: &PlaidClient,
     session: &SignIn,
+    claim: &mut Claim,
     now: Timestamp,
 ) -> Watch {
     match settle(database, client, session.id, now).await {
@@ -613,6 +617,13 @@ async fn answering(
                 "a bank connection was stored"
             );
             Watch::Done
+        }
+        Ok(Settled::Refused(dropped)) => {
+            tracing::warn!(
+                op = "connect_bank",
+                "the bank of a sign-in turned out to be already connected, so the sign-in was refused and its connection is removed at Plaid; the state of the first connection was read"
+            );
+            remove(database, client, session, claim, dropped).await
         }
         Ok(Settled::Asking | Settled::Ended) => Watch::Done,
         Err(error) => failed(&error, Watch::Answering),

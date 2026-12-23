@@ -18,7 +18,7 @@ BEGIN
     SELECT RAISE(ABORT, 'a provider connection keeps its facts, and records its removal once');
 END;
 
--- `provider_institution` is the bank a connect finished at, kept from before its exchange until its connection is stored. `refused_for` is the live connection at that bank when the connect was refused: it ended as expired, and its public token was never exchanged.
+-- `provider_institution` is the bank a connect finished at, kept from before its exchange until its connection is stored. `refused_for` is the live connection at that bank when the connect was refused: it ended as expired, and no connection of it was stored. Its public token was not exchanged, or, when the bank turned out connected only after the exchange, the connection it made is in `connections_to_remove` until it is removed at Plaid.
 ALTER TABLE sign_in_sessions ADD COLUMN provider_institution TEXT CHECK (provider_institution <> '');
 ALTER TABLE sign_in_sessions ADD COLUMN refused_for INTEGER REFERENCES provider_connections (id)
     CHECK (refused_for IS NULL OR (kind = 'connect' AND state = 'expired'));

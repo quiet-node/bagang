@@ -227,6 +227,42 @@ async fn note_consent(
     }
 }
 
+/// Asks Plaid for the bank of each live connection that has no identifier for it, and stores it at `now`, so a sign-in that finished there is found to be a second one before its exchange (ADR-0013 decision 5). A connection Plaid no longer knows is recorded as removed, and one Plaid names no bank for stays as it is. Returns false when the bank of one could not be read or stored: whether a sign-in is a second one is then not known.
+pub(crate) async fn name_banks(database: &Database, client: &PlaidClient, now: Timestamp) -> bool {
+    let environment = client.environment();
+    let unnamed = stored(
+        database
+            .read(move |reader| reader.unnamed_connections(environment))
+            .await,
+    );
+    let Ok(unnamed) = unnamed else { return false };
+    for (connection, provider_item, access_token) in unnamed {
+        let reply = match client.connection_state(&access_token).await {
+            Ok(item) => {
+                let Some(institution) = item.institution_id else {
+                    continue;
+                };
+                database
+                    .name_institution(connection, provider_item, institution, now)
+                    .await
+            }
+            Err(PlaidError::ConnectionGone) => {
+                database
+                    .remove_gone_item(connection, provider_item, now)
+                    .await
+            }
+            Err(error) => {
+                tracing::warn!(op = "connect_bank", reason = %error, "the bank of a connection could not be read, so a finished bank sign-in is not exchanged yet; it is tried again");
+                return false;
+            }
+        };
+        if stored(reply).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Reads the state of `connection` at Plaid at `now`, as a second sign-in at its bank can have ended it, and records as [`sync`] does that it needs a repair or that Plaid no longer knows it. Any other answer changes nothing: the connection's next sync reads its state again.
 pub(crate) async fn check(
     database: &Database,

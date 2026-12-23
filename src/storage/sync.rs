@@ -149,6 +149,25 @@ impl Reader<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Each live connection of `environment` that has no identifier for its bank, oldest first: its identifier, Plaid's identifier for it, and its access token.
+    pub(crate) fn unnamed_connections(
+        &self,
+        environment: Environment,
+    ) -> Result<Vec<(ConnectionId, String, Secret)>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, provider_item, access_token FROM provider_connections
+             WHERE environment = ?1 AND provider_institution IS NULL AND removed_at IS NULL ORDER BY id",
+        )?;
+        let rows = statement.query_map([environment.as_str()], |row| {
+            Ok((
+                ConnectionId(row.get(0)?),
+                row.get(1)?,
+                Secret::new(row.get(2)?),
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// The access token of connection `id`, and whether it was removed, or `None` when no connection has this identifier.
     pub(crate) fn connection_token(
         &self,

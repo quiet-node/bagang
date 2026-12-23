@@ -107,7 +107,7 @@ pub(crate) struct HeldConnection {
 }
 
 /// A connection the engine will not keep and still has to remove at Plaid, which only keys of its environment can do.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DroppedConnection {
     pub(crate) access_token: Secret,
     pub(crate) environment: Environment,
@@ -150,7 +150,7 @@ pub(crate) enum RepairEnd {
 pub(crate) enum Ending {
     /// The owner cancelled a waiting session.
     Cancelled,
-    /// A waiting session's address expired, Plaid refused a waiting connect's public token, a waiting connect finished at a bank that is already connected, a waiting repair's connection was removed, or the connection an answering connect holds is gone at Plaid.
+    /// A waiting session's address expired, Plaid refused a waiting connect's public token, a connect finished at a bank that is already connected, a waiting repair's connection was removed, or the connection an answering connect holds is gone at Plaid.
     Expired,
 }
 
@@ -304,15 +304,20 @@ fn keep<T: Send + 'static>(
 ) -> Reply<Result<T, StorageError>> {
     let (reply, receiver) = tokio::sync::oneshot::channel();
     database.writer.submit(Box::new(move |conn| {
-        let kept = (|| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let value = work(&tx)?;
-            tx.commit()?;
-            Ok(value)
-        })();
-        let _ = reply.send(kept);
+        let _ = reply.send(keep_in(conn, work));
     }));
     receiver
+}
+
+/// Runs `work` in one immediate transaction on `conn`, as [`keep`] does.
+fn keep_in<T>(
+    conn: &mut rusqlite::Connection,
+    work: impl FnOnce(&Transaction<'_>) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let value = work(&tx)?;
+    tx.commit()?;
+    Ok(value)
 }
 
 /// Holds `held` in the waiting connect session `id` whose link token is `link_token`, and returns whether there was one. The link token is matched too, as a restore can put another session under the identifier.
@@ -342,6 +347,33 @@ fn mark_settled(tx: &Transaction<'_>, link_token: &Secret) -> Result<(), Storage
         [link_token.expose()],
     )?;
     Ok(())
+}
+
+/// Refuses the answering connect `id` at `now` when its bank has a live connection of `environment` by now, and returns that connection: the session ends as expired, and the connection it held is kept to remove at Plaid.
+fn refuse_held(
+    tx: &Transaction<'_>,
+    id: SignInId,
+    environment: Environment,
+    now: Timestamp,
+) -> Result<Option<ConnectionId>, StorageError> {
+    let found: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT live.id, held.access_token FROM sign_in_sessions AS held
+             JOIN provider_connections AS live ON live.provider_institution = held.provider_institution
+             WHERE held.id = ?1 AND held.state = 'answering' AND live.environment = ?2 AND live.removed_at IS NULL",
+            params![id.0, environment.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((connection, access_token)) = found else {
+        return Ok(None);
+    };
+    tx.execute(KEEP_DROPPED, params![access_token, environment.as_str()])?;
+    tx.execute(
+        "UPDATE sign_in_sessions SET state = 'expired', ended_at = ?1, refused_for = ?2, access_token = NULL, provider_item = NULL WHERE id = ?3",
+        params![now.as_millisecond(), connection, id.0],
+    )?;
+    Ok(Some(ConnectionId(connection)))
 }
 
 impl Database {
@@ -390,7 +422,7 @@ impl Database {
         })
     }
 
-    /// Decides whether the public token of the connect `session`, which finished at `institution` of `environment`, is exchanged. The search for a live connection and the decision are one transaction. A waiting session is refused, ended at `now` with the connection it is refused for, or keeps the institution for the connection it makes; a cancelled one that is not exchanged is settled.
+    /// Decides whether the public token of the connect `session`, which finished at `institution` of `environment`, is exchanged. The search for a live connection and the decision are one transaction. A waiting session is refused, ended at `now` with the connection it is refused for, or keeps the institution for the connection it makes; a cancelled one refused for a live connection is settled, and one that waits for the open sign-in at its bank is left as it is.
     pub(crate) fn admit_connect(
         &self,
         session: &SignIn,
@@ -581,6 +613,8 @@ impl Database {
     /// Finishes the answering connect session `id` in one owner batch that cannot be undone: stores the connection it holds, made in `environment`, and journals it without its access token; creates each of `accounts`, or reopens the closed account the owner named and joins it to the new connection; then marks the session finished and drops the token it held.
     ///
     /// A session that is not answering, or an account to reopen that is not closed, is not of the same institution and last four digits, or is named twice, is refused with [`StorageError::SignInAnswersInvalid`] and nothing is saved.
+    ///
+    /// The bank can have got a live connection since the exchange, as when a poll names the bank of a connection stored without its identifier. Then the connect is refused with [`StorageError::BankAlreadyConnected`], the session ends, and the connection it held is kept until [`Database::connection_removed`].
     pub(crate) fn finish_connect(
         &self,
         id: SignInId,
@@ -595,10 +629,15 @@ impl Database {
         };
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
-            let written = journal::write_batch(conn, &batch, Mode::Save, |journal| {
-                journal.finish_connect(id, environment, &accounts)
+            let refused = keep_in(conn, |tx| refuse_held(tx, id, environment, now));
+            let written = refused.and_then(|refused| match refused {
+                Some(connection) => Err(StorageError::BankAlreadyConnected(connection)),
+                None => journal::write_batch(conn, &batch, Mode::Save, |journal| {
+                    journal.finish_connect(id, environment, &accounts)
+                })
+                .map(|(_, connected)| connected),
             });
-            let _ = reply.send(written.map(|(_, connected)| connected));
+            let _ = reply.send(written);
         }));
         receiver
     }
