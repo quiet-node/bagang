@@ -20,6 +20,7 @@
 - **Amended:** 2026-12-22, accounts and sync status carries the time a bank consent ends and a warning 14 days before it (issue #271)
 - **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the owner commands about held accounts and replaced feeds are replaced by one command that answers or corrects which stored account a bank's account belongs to, no answer splits a total into held amounts or possible doubles, `bagang undo` does not undo a batch of that command, and accounts and sync status names each bank that waits for an answer (decisions 1, 3, 4, 20 and 27) ([#376](https://github.com/quiet-node/bagang/issues/376))
 - **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the bank, through Plaid, is the one source of truth, so the owner's duplicate mark and its separation are removed, with their refusals, and find no longer returns the transaction a transaction duplicates (decisions 1, 3, 4, 20 and 24) ([#371](https://github.com/quiet-node/bagang/issues/371))
+- **Amended:** 2026-12-23, the overview names each bank that is still loading its history and warns that the totals can still be too low (decision 1) ([#400](https://github.com/quiet-node/bagang/issues/400))
 
 ## Context
 
@@ -37,7 +38,7 @@ This record lists every operation once and sets the rules that hold for all of t
 
    | Operation | What it does | Read-only key | Sorter key | Full key |
    |---|---|---|---|---|
-   | Overview | For a period: spending per category, income, transfers (total and count), pending (total and count), and uncategorized (total and count). | Yes | No | Yes |
+   | Overview | For a period: spending per category, income, transfers (total and count), pending (total and count), and uncategorized (total and count). On every page, each connected bank whose history is not complete, by the identifier of its connection, with whether its last sync failed and a warning that the totals can still be too low ([ADR-0004](0004-rule-based-classification.md) decision 8). | Yes | No | Yes |
    | Find transactions | Search and list transactions. | Yes | No | Yes |
    | Work queue | Transactions that have no category and have at least one live link ([ADR-0023](0023-data-model-and-money-rules.md) decision 29). | Yes | Yes | Yes |
    | Categories and rules | Lists categories and rules, explains a transaction's category, and shows the state of category requests. | Yes | Lists only; cannot explain a transaction's category | Yes |
