@@ -57,8 +57,8 @@ pub(crate) use restore::{LostConnection, RestoreError, named_connections};
 pub(crate) use rules::SetBy;
 pub(crate) use rules::{Classified, Explanation, QueueItem, Rule, RuleId};
 pub(crate) use sign_in::{
-    Connected, DroppedConnection, Ending, HeldConnection, NewAccount, NewSignIn, RepairEnd, SignIn,
-    SignInId, SignInKind, SignInState,
+    Admission, Connected, DroppedConnection, Ending, HeldConnection, NewAccount, NewSignIn,
+    RepairEnd, SignIn, SignInId, SignInKind, SignInState,
 };
 pub(crate) use sync::{
     Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId, SyncFailure,
@@ -275,6 +275,9 @@ pub(crate) enum StorageError {
     /// The provider connection was removed (ADR-0013 decision 13).
     #[error("the bank connection was removed")]
     ConnectionRemoved,
+    /// The bank of an answering connect has this live connection by now, so the connect was refused and ended (ADR-0013 decision 5).
+    #[error("the bank is already connected")]
+    BankAlreadyConnected(ConnectionId),
 }
 
 impl From<rusqlite::Error> for StorageError {

@@ -137,6 +137,9 @@ fn every_error() -> Vec<OpError> {
             state: SignInState::Expired,
         },
         OpError::SignInAnswersInvalid,
+        OpError::BankAlreadyConnected {
+            connection: ConnectionId(3),
+        },
         OpError::ConnectionNotFound,
         OpError::ConnectionRemoved,
         OpError::BatchNotFound { batch: BatchId(9) },
@@ -300,7 +303,9 @@ fn every_error() -> Vec<OpError> {
             | OpError::SignInNotFound
             | OpError::SignInNotWaiting { .. }
             | OpError::SignInAnswersInvalid => {}
-            OpError::ConnectionNotFound | OpError::ConnectionRemoved => {}
+            OpError::BankAlreadyConnected { .. }
+            | OpError::ConnectionNotFound
+            | OpError::ConnectionRemoved => {}
             OpError::BatchNotFound { .. }
             | OpError::BatchNotUndoable { .. }
             | OpError::AlreadyUndone { .. }
@@ -362,6 +367,7 @@ fn codes_are_stable() {
             "backup_invalid",
             "backup_newer",
             "backups_unreachable",
+            "bank_already_connected",
             "batch_not_found",
             "batch_not_undoable",
             "category_changed",

@@ -185,7 +185,7 @@ async fn a_session_not_started_or_not_finished_is_waiting() {
 }
 
 #[tokio::test]
-async fn a_finished_connect_session_gives_its_public_token() {
+async fn a_finished_connect_session_gives_its_public_token_and_its_institution() {
     for (name, token) in [
         (
             "link_token_get_connected.json",
@@ -194,10 +194,13 @@ async fn a_finished_connect_session_gives_its_public_token() {
         ("link_token_get_legacy.json", "public-token-placeholder-2"),
     ] {
         let result = result_of(name).await;
-        assert!(!format!("{result:?}").contains("placeholder"), "{name}");
+        let printed = format!("{result:?}");
+        assert!(!printed.contains("public-token"), "{name}");
+        assert!(printed.contains("\"institution-placeholder-1\""), "{name}");
         match result {
             SessionResult::Finished {
                 public_token: Some(public_token),
+                ..
             } => assert_eq!(public_token.expose(), token, "{name}"),
             other => panic!("{name}: {other:?}"),
         }
@@ -208,7 +211,10 @@ async fn a_finished_connect_session_gives_its_public_token() {
 async fn a_finished_repair_session_has_no_public_token() {
     assert!(matches!(
         result_of("link_token_get_repaired.json").await,
-        SessionResult::Finished { public_token: None }
+        SessionResult::Finished {
+            public_token: None,
+            ..
+        }
     ));
 }
 
@@ -240,7 +246,8 @@ async fn a_success_in_any_session_wins_over_an_exit_in_another() {
         matches!(
             result,
             SessionResult::Finished {
-                public_token: Some(_)
+                public_token: Some(_),
+                ..
             }
         ),
         "{result:?}"
@@ -267,4 +274,27 @@ async fn the_exchange_gives_the_access_token_and_the_connection() {
         requests[0].body["public_token"],
         "public-token-placeholder-1"
     );
+}
+
+#[tokio::test]
+async fn the_bank_in_the_older_part_of_a_result_is_read_when_results_names_none() {
+    for (older, named) in [
+        ("public-token-placeholder-1", true),
+        ("public-token-placeholder-9", false),
+    ] {
+        let mut body: serde_json::Value =
+            serde_json::from_str(&fixture("link_token_get_connected.json")).unwrap();
+        let session = &mut body["link_sessions"][0];
+        session["results"]["item_add_results"][0]["institution"] = serde_json::Value::Null;
+        session["on_success"]["public_token"] = older.into();
+        let fake = serve(vec![Reply::ok(body.to_string())]).await;
+        let link_token = Secret::new("link-token-placeholder-1".to_owned());
+        let result = fake.client().session_result(&link_token).await.unwrap();
+        let printed = format!("{result:?}");
+        assert_eq!(
+            printed.contains("\"institution-placeholder-1\""),
+            named,
+            "{older}"
+        );
+    }
 }

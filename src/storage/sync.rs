@@ -149,6 +149,25 @@ impl Reader<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Each live connection of `environment` that has no identifier for its bank, oldest first: its identifier, Plaid's identifier for it, and its access token.
+    pub(crate) fn unnamed_connections(
+        &self,
+        environment: Environment,
+    ) -> Result<Vec<(ConnectionId, String, Secret)>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, provider_item, access_token FROM provider_connections
+             WHERE environment = ?1 AND provider_institution IS NULL AND removed_at IS NULL ORDER BY id",
+        )?;
+        let rows = statement.query_map([environment.as_str()], |row| {
+            Ok((
+                ConnectionId(row.get(0)?),
+                row.get(1)?,
+                Secret::new(row.get(2)?),
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// The access token of connection `id`, and whether it was removed, or `None` when no connection has this identifier.
     pub(crate) fn connection_token(
         &self,
@@ -217,17 +236,18 @@ impl Database {
         receiver
     }
 
-    /// Records `failure` on `connection`, unless the owner finished a repair after the sync read `repaired_at`: the failure then says nothing about the repaired connection, which stays due at once. It is the engine's own bookkeeping and writes no batch.
+    /// Records `failure` on `connection`, unless the owner finished a repair after the sync read `repaired_at`: the failure then says nothing about the repaired connection, which stays due at once. A connection that is no longer `provider_item`, because a restore put another in its place, keeps its state too. It is the engine's own bookkeeping and writes no batch.
     pub(crate) fn record_sync_failure(
         &self,
         connection: ConnectionId,
+        provider_item: String,
         repaired_at: Option<i64>,
         failure: SyncFailure,
     ) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
-            let _ = reply.send(save_failure(conn, connection, failure, |stored| {
-                stored == repaired_at
+            let _ = reply.send(save_failure(conn, connection, failure, |item, repaired| {
+                item == provider_item && repaired == repaired_at
             }));
         }));
         receiver
@@ -277,7 +297,7 @@ impl Database {
     ) -> Reply<Result<(), StorageError>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
-            let _ = reply.send(save_failure(conn, connection, failure, |_| true));
+            let _ = reply.send(save_failure(conn, connection, failure, |_, _| true));
         }));
         receiver
     }
@@ -337,10 +357,63 @@ impl Database {
         receiver
     }
 
-    /// Marks a connection the provider no longer knows as removed, ends its links to pending transactions, and closes its accounts, in one batch with the engine as actor. Its links to posted transactions stay live (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. A connection already removed changes nothing.
+    /// Marks a connection the provider no longer knows as removed, ends its links to pending transactions, and closes its accounts, in one batch with the engine as actor. Its links to posted transactions stay live (ADR-0013 decision 13). A waiting repair sign-in of the connection is cancelled, as bookkeeping in the same transaction. A connection already removed changes nothing. A connection that is no longer `provider_item`, because a restore put another in its place, is an error, and stays.
+    pub(crate) fn remove_gone_item(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        now: Timestamp,
+    ) -> Reply<Result<Option<BatchId>, StorageError>> {
+        self.remove_gone(connection, now, move |stored| stored == provider_item)
+    }
+
+    /// [`Database::remove_gone_item`] for a test that names the connection by its identifier.
+    #[cfg(test)]
     pub(crate) fn remove_gone_connection(
         &self,
         connection: ConnectionId,
+        now: Timestamp,
+    ) -> Reply<Result<Option<BatchId>, StorageError>> {
+        self.remove_gone(connection, now, |_| true)
+    }
+
+    fn remove_gone(
+        &self,
+        connection: ConnectionId,
+        now: Timestamp,
+        still: impl FnOnce(String) -> bool + Send + 'static,
+    ) -> Reply<Result<Option<BatchId>, StorageError>> {
+        let batch = NewBatch {
+            actor: Actor::Engine,
+            operation: Operation::ProviderSync,
+            now,
+        };
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let written = journal::write_batch(conn, &batch, Mode::Save, |journal| {
+                let stored = journal.tx.query_row(
+                    "SELECT provider_item FROM provider_connections WHERE id = ?1",
+                    [connection.0],
+                    |row| row.get(0),
+                )?;
+                if !still(stored) {
+                    return Err(StorageError::Internal(
+                        "the connection changed while its state was read".into(),
+                    ));
+                }
+                journal.remove_connection(connection)
+            });
+            let _ = reply.send(written.map(|(batch, ())| batch));
+        }));
+        receiver
+    }
+
+    /// Stores `institution`, Plaid's identifier for the bank of `connection`, when the connection has none, in one batch with the engine as actor, so a second sign-in at the bank is refused (ADR-0013 decision 5). Changes nothing when the connection is removed, is no longer `provider_item`, or when another live connection has the identifier: one bank has one live connection by it.
+    pub(crate) fn name_institution(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        institution: String,
         now: Timestamp,
     ) -> Reply<Result<Option<BatchId>, StorageError>> {
         let batch = NewBatch {
@@ -351,7 +424,23 @@ impl Database {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
             let written = journal::write_batch(conn, &batch, Mode::Save, |journal| {
-                journal.remove_connection(connection)
+                let named = journal.tx.execute(
+                    "UPDATE provider_connections SET provider_institution = ?1
+                     WHERE id = ?2 AND provider_item = ?3 AND provider_institution IS NULL AND removed_at IS NULL
+                         AND NOT EXISTS (SELECT 1 FROM provider_connections AS other
+                             WHERE other.environment = provider_connections.environment
+                                 AND other.provider_institution = ?1 AND other.removed_at IS NULL)",
+                    params![institution, connection.0, provider_item],
+                )?;
+                if named == 1 {
+                    journal.record(
+                        Record::ProviderConnection(connection),
+                        Some("provider_institution"),
+                        None,
+                        Some(&json!(institution)),
+                    )?;
+                }
+                Ok(())
             });
             let _ = reply.send(written.map(|(batch, ())| batch));
         }));
@@ -400,20 +489,20 @@ fn keep(
     }
 }
 
-/// Saves `failure` on `connection` in one immediate transaction, when `still` accepts the time of its last repair as stored. The time a needed repair was first learned is kept until a finished repair or a successful update clears it.
+/// Saves `failure` on `connection` in one immediate transaction, when `still` accepts its provider identifier and the time of its last repair as stored. The time a needed repair was first learned is kept until a finished repair or a successful update clears it.
 fn save_failure(
     conn: &mut Connection,
     connection: ConnectionId,
     failure: SyncFailure,
-    still: impl FnOnce(Option<i64>) -> bool,
+    still: impl FnOnce(String, Option<i64>) -> bool,
 ) -> Result<(), StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let repaired_at = tx.query_row(
-        "SELECT repaired_at FROM provider_connections WHERE id = ?1",
+    let (provider_item, repaired_at) = tx.query_row(
+        "SELECT provider_item, repaired_at FROM provider_connections WHERE id = ?1",
         [connection.0],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if still(repaired_at) {
+    if still(provider_item, repaired_at) {
         tx.execute(
             "UPDATE provider_connections SET last_error = ?1, last_failed_at = ?2,
                  repair_needed_at = CASE WHEN ?3 THEN coalesce(repair_needed_at, ?2) ELSE repair_needed_at END

@@ -84,35 +84,60 @@ pub(crate) struct Fake {
 }
 
 pub(crate) async fn serve(replies: Vec<Reply>) -> Fake {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let log = Arc::clone(&received);
-    let task = tokio::spawn(async move {
+    answering(move |listener, log| async move {
         for reply in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let request = read_request(&mut stream).await;
             log.lock().unwrap().push(request);
-            tokio::time::sleep(reply.delay).await;
-            let mut head = format!(
-                "HTTP/1.1 {} Reply\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
-                reply.status,
-                reply.body.len()
-            );
-            if let Some(location) = &reply.location {
-                head.push_str(&format!("location: {location}\r\n"));
-            }
-            head.push_str("\r\n");
-            stream.write_all(head.as_bytes()).await.unwrap();
-            stream.write_all(reply.body.as_bytes()).await.unwrap();
-            stream.shutdown().await.unwrap();
+            answer(&mut stream, &reply).await;
         }
-    });
+    })
+    .await
+}
+
+/// A stand-in that answers every request for a path with the reply `replies` names for it, for a test that cannot say how often a path is asked.
+pub(crate) async fn serve_by_path(replies: Vec<(&'static str, Reply)>) -> Fake {
+    answering(move |listener, log| async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            let reply = replies.iter().find(|(path, _)| *path == request.path);
+            let (_, reply) = reply.unwrap_or_else(|| panic!("no reply for {}", request.path));
+            log.lock().unwrap().push(request);
+            answer(&mut stream, reply).await;
+        }
+    })
+    .await
+}
+
+async fn answering<F: Future<Output = ()> + Send + 'static>(
+    run: impl FnOnce(TcpListener, Arc<Mutex<Vec<Request>>>) -> F,
+) -> Fake {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let task = tokio::spawn(run(listener, Arc::clone(&received)));
     Fake {
         base,
         received,
         task,
     }
+}
+
+async fn answer(stream: &mut tokio::net::TcpStream, reply: &Reply) {
+    tokio::time::sleep(reply.delay).await;
+    let mut head = format!(
+        "HTTP/1.1 {} Reply\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+        reply.status,
+        reply.body.len()
+    );
+    if let Some(location) = &reply.location {
+        head.push_str(&format!("location: {location}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(reply.body.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
 }
 
 async fn read_request(stream: &mut tokio::net::TcpStream) -> Request {
