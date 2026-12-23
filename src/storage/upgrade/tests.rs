@@ -1218,6 +1218,7 @@ fn the_feed_step_fills_a_link_of_a_purchase_that_moved_to_another_account() {
     .unwrap();
     moved(3, 1, 1, 3);
     moved(3, 2, 2, 1);
+    moved(3, 1, 3, 2);
     run(&mut conn, STEPS).unwrap();
     assert_eq!(
         link_feeds(&conn),
@@ -1225,7 +1226,7 @@ fn the_feed_step_fills_a_link_of_a_purchase_that_moved_to_another_account() {
             Some("acc-1".to_owned()),
             Some("savings-1".to_owned()),
             None,
-            Some("travel-2".to_owned()),
+            Some("savings-2".to_owned()),
             Some("acc-2".to_owned())
         ]
     );

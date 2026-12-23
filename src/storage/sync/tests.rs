@@ -3215,6 +3215,100 @@ fn a_purchase_under_a_replaced_identifier_that_another_account_sends_is_counted_
     assert_eq!(setup.counted_amounts(), [500, 500]);
 }
 
+/// An identifier the bank replaced is history of the same purchase, not another source of it. So the purchase stays one row, and keeps the owner's mark, when the bank then moves it to another account or a new feed sends it, and when the bank corrects it there.
+#[test]
+fn a_purchase_with_a_replaced_identifier_keeps_its_row_and_mark_when_its_account_changes() {
+    type Sent = (&'static str, &'static str, &'static [&'static str], i64);
+    let cases: [(&[Sent], &[Sent]); 3] = [
+        (
+            &[(FIRST_FEED, "n-1", &["t-1"], 500)],
+            &[(SAVINGS, "n-1", &[], 500), (SAVINGS, "n-1", &[], 650)],
+        ),
+        (
+            &[(SAVINGS, "t-1", &[], 500), (SAVINGS, "n-1", &["t-1"], 500)],
+            &[(SAVINGS, "n-1", &[], 650), (FIRST_FEED, "n-1", &[], 650)],
+        ),
+        (
+            &[(FIRST_FEED, "n-1", &["t-1"], 500)],
+            &[(NEW_FEED, "n-1", &[], 500), (NEW_FEED, "n-1", &[], 650)],
+        ),
+    ];
+    for (before, after) in cases {
+        for (marked, kept) in [(1, 2), (2, 1)] {
+            let setup = setup();
+            add_account(path(&setup), setup.connection, SAVINGS);
+            let sent = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)];
+            setup.apply(update(sent, vec![], &[], "c0"), 0);
+            let mut minute = 0;
+            let mut send = |&(account, id, removed, amount): &Sent| {
+                minute += 1;
+                let sent = vec![sent_by(account, id, amount)];
+                setup.apply(update(sent, vec![], removed, &format!("m{minute}")), minute);
+                assert_eq!(
+                    transactions(path(&setup)).len(),
+                    2,
+                    "{account} {id} {amount}, marked {marked}"
+                );
+            };
+            before.iter().for_each(&mut send);
+            setup
+                .owner(Operation::MarkDuplicate, move |journal| {
+                    journal.mark_duplicate(TransactionId(marked), TransactionId(kept))
+                })
+                .unwrap();
+            if after[0].0 == NEW_FEED {
+                setup.replace_feed();
+            }
+            for step in after {
+                send(step);
+                let counted = if marked == 1 { 500 } else { step.3 };
+                assert_eq!(
+                    setup.counted_amounts(),
+                    [counted],
+                    "{step:?}, marked {marked}"
+                );
+            }
+        }
+    }
+}
+
+/// Both feeds hold the identifier, and the ended feed's link is the later one: the new feed's report still goes to its own link.
+#[test]
+fn a_report_of_an_identifier_both_feeds_hold_goes_to_the_reporting_feed_s_own_link() {
+    let both = ["t-1", "t-2"];
+    let setup = both_feeds_sent(
+        Vec::from(both.map(|id| from_first_feed(id, 500))),
+        Vec::from(both.map(|id| from_new_feed(id, 500))),
+    );
+    setup.import(&[500]);
+    setup.apply(update(vec![], vec![], &["t-1"], "c3"), 2);
+    let again = Transaction {
+        description: BankText::new("NEW WORDS".to_owned()),
+        ..from_new_feed("t-2", 500)
+    };
+    setup.apply(update(vec![], vec![again], &[], "c4"), 3);
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+/// The ended feed's link is an earlier report of the purchase, so a new description from the new feed updates the row both feeds link.
+#[test]
+fn a_new_description_from_the_new_feed_updates_the_purchase_the_ended_feed_also_links() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    let links = setup.feed_links();
+    let again = Transaction {
+        description: BankText::new("NEW WORDS".to_owned()),
+        ..from_new_feed("n-1", 500)
+    };
+    setup.apply(update(vec![], vec![again], &[], "c3"), 2);
+    let stored = transactions(path(&setup));
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].description, "NEW WORDS");
+    assert_eq!(setup.feed_links(), links);
+}
+
 /// A live file still reports the purchase in the account it left, so that account's total keeps it (ADR-0006 decision 14).
 #[test]
 fn a_purchase_a_file_reports_stays_in_its_account_when_the_bank_moves_it_to_another() {
