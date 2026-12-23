@@ -1503,30 +1503,24 @@ fn the_marks_step_journals_each_mark_it_ends_in_one_engine_batch() {
             true
         )]
     );
-    let entries: Vec<(i64, i64, String, Option<String>, Option<String>)> = conn
-        .prepare("SELECT batch_id, transaction_id, field, old_value, new_value FROM journal_entries WHERE batch_id > 5 ORDER BY id")
+    let entries: Vec<String> = conn
+        .prepare(
+            "SELECT json_array(batch_id, transaction_id, field, old_value, new_value)
+             FROM journal_entries WHERE batch_id > 5 ORDER BY id",
+        )
         .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+        .query_map([], |row| row.get(0))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    let ended = |transaction: i64, of: &str| {
-        (
-            6,
-            transaction,
-            "duplicate_of".to_owned(),
-            Some(of.to_owned()),
-            None,
-        )
-    };
     assert_eq!(
         entries,
         [
-            ended(2, "1"),
-            ended(3, "2"),
-            ended(4, "1"),
-            ended(5, "1"),
-            ended(6, "1")
+            r#"[6,2,"duplicate_of","1",null]"#,
+            r#"[6,3,"duplicate_of","2",null]"#,
+            r#"[6,4,"duplicate_of","1",null]"#,
+            r#"[6,5,"duplicate_of","1",null]"#,
+            r#"[6,6,"duplicate_of","1",null]"#
         ]
     );
 }

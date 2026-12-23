@@ -8,7 +8,7 @@
 - **Amended:** 2026-12-11, a walk back to a category a rule out of force set returns the transaction to the work queue; two merges undone in either order give a rule the same category ([#164](https://github.com/quiet-node/bagang/issues/164))
 - **Amended:** 2026-12-11, the kind of a category that another category is merged into does not change while that merge stands (issue #159)
 - **Amended:** 2026-12-22, the reports of a held account are not in the work queue, and the overview gives no single total while anything is held ([ADR-0023](0023-data-model-and-money-rules.md) decision 1; decisions 2 and 8) ([#323](https://github.com/quiet-node/bagang/issues/323))
-- **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the bank, through Plaid, is the one source of truth, so the owner's duplicate mark and its separation are removed, so the work queue no longer leaves out a marked transaction (decision 2) ([#371](https://github.com/quiet-node/bagang/issues/371))
+- **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the bank, through Plaid, is the one source of truth, so the owner's duplicate mark and its separation are removed, and the work queue no longer leaves out a marked transaction (decision 2) ([#371](https://github.com/quiet-node/bagang/issues/371))
 
 ## Context
 

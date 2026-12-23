@@ -1,9 +1,7 @@
 use super::{CategorySpending, Line, Totals};
 use crate::money::Cents;
 use crate::storage::testing::{add_account, add_connection};
-use crate::storage::{
-    CategoryId, DATABASE_FILE, Database, Opened, StorageError, TransactionId, open,
-};
+use crate::storage::{CategoryId, DATABASE_FILE, Database, Opened, StorageError, open};
 use jiff::civil::Date;
 use proptest::prelude::*;
 use rusqlite::{Connection, params};
@@ -57,15 +55,8 @@ fn setup() -> Setup {
 }
 
 impl Setup {
-    /// Stores a transaction of `amount` cents posted on `date`, in `state`, with `category`, supplied by `sources`, and returns its identifier.
-    fn add(
-        &self,
-        amount: i64,
-        date: &str,
-        state: &str,
-        category: Option<i64>,
-        sources: Sources,
-    ) -> i64 {
+    /// Stores a transaction of `amount` cents posted on `date`, in `state`, with `category`, supplied by `sources`.
+    fn add(&self, amount: i64, date: &str, state: &str, category: Option<i64>, sources: Sources) {
         self.conn
             .execute(
                 "INSERT INTO transactions (account_id, amount, posted_date, description, state, category_id, category_set_by_batch_id)
@@ -100,18 +91,6 @@ impl Setup {
                 file(1);
             }
         }
-        id
-    }
-
-    /// Stores a live transaction of `amount` cents and marks it a duplicate of `of`.
-    fn duplicate(&self, of: i64, amount: i64, date: &str, state: &str, category: Option<i64>) {
-        let id = self.add(amount, date, state, category, Sources::Live);
-        self.conn
-            .execute(
-                "UPDATE transactions SET duplicate_of_id = ?1 WHERE id = ?2",
-                params![of, id],
-            )
-            .unwrap();
     }
 
     fn overview(&self, from: &str, to: &str) -> Result<Totals, StorageError> {
@@ -140,15 +119,13 @@ fn line(total: i64, count: u64) -> Line {
     }
 }
 
-/// Stores, for `category` (none for uncategorized), one transaction that each line must count and one of each kind it must leave out, all posted on `date`: a live one of `counted`, one whose provider removed it while a live import still reports it of `also`, and, of 90000 each, a duplicate of the first, one whose only source removed it, and one whose only source is an excluded import. It also stores the same category's pending transaction of 70000, which only the pending line counts. Returns the first transaction.
-fn each_case(setup: &Setup, category: Option<i64>, counted: i64, also: i64, date: &str) -> i64 {
-    let first = setup.add(counted, date, "posted", category, Sources::Live);
+/// Stores, for `category` (none for uncategorized), one transaction that each line must count and one of each kind it must leave out, all posted on `date`: a live one of `counted`, one whose provider removed it while a live import still reports it of `also`, and, of 90000 each, one whose only source removed it and one whose only source is an excluded import. It also stores the same category's pending transaction of 70000, which only the pending line counts.
+fn each_case(setup: &Setup, category: Option<i64>, counted: i64, also: i64, date: &str) {
+    setup.add(counted, date, "posted", category, Sources::Live);
     setup.add(also, date, "posted", category, Sources::RemovedAndLive);
-    setup.duplicate(first, 90000, date, "posted", category);
     setup.add(90000, date, "posted", category, Sources::Removed);
     setup.add(90000, date, "posted", category, Sources::Excluded);
     setup.add(70000, date, "pending", category, Sources::Live);
-    first
 }
 
 #[test]
@@ -183,9 +160,8 @@ fn each_line_counts_only_the_counted_set_and_the_pending_line_its_pending_part()
         Some(DINING),
         Sources::Excluded,
     );
-    // The pending line leaves out a pending transaction that is a duplicate or has no live link, and counts one that another live source still reports.
-    let pending = setup.add(5, "2026-03-15", "pending", None, Sources::Live);
-    setup.duplicate(pending, 90000, "2026-03-15", "pending", None);
+    // The pending line leaves out a pending transaction that has no live link, and counts one that another live source still reports.
+    setup.add(5, "2026-03-15", "pending", None, Sources::Live);
     setup.add(90000, "2026-03-15", "pending", None, Sources::Removed);
     setup.add(90000, "2026-03-15", "pending", None, Sources::Excluded);
     setup.add(6, "2026-03-15", "pending", None, Sources::RemovedAndLive);
@@ -235,42 +211,6 @@ fn a_period_with_no_transaction_has_every_line_at_zero() {
 }
 
 #[test]
-fn a_copy_the_owner_marks_as_a_duplicate_leaves_its_line() {
-    let setup = setup();
-    let kept = setup.add(1234, "2026-03-01", "posted", Some(DINING), Sources::Live);
-    let copy = setup.add(1234, "2026-03-03", "posted", Some(DINING), Sources::Live);
-    setup.add(500, "2026-03-04", "pending", None, Sources::Live);
-    let before = setup.overview("2026-03-01", "2026-03-31").unwrap();
-    assert_eq!(before.spending[0].total, Cents::new(2468));
-    let batch = crate::storage::NewBatch {
-        actor: crate::storage::Actor::Owner,
-        operation: crate::storage::Operation::MarkDuplicate,
-        now: jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap(),
-    };
-    let (_, marked) = setup
-        .database
-        .write(batch, crate::storage::Mode::Save, move |journal| {
-            journal.mark_duplicate(TransactionId(copy), TransactionId(kept))
-        })
-        .blocking_recv()
-        .unwrap()
-        .unwrap();
-    assert!(marked);
-    let after = setup.overview("2026-03-01", "2026-03-31").unwrap();
-    assert_eq!(
-        after,
-        Totals {
-            spending: vec![CategorySpending {
-                category: CategoryId(DINING),
-                name: "Dining out".to_owned(),
-                total: Cents::new(1234),
-            }],
-            ..before
-        }
-    );
-}
-
-#[test]
 fn a_category_whose_refunds_cancel_its_purchases_keeps_its_line_at_zero() {
     let setup = setup();
     setup.add(1234, "2026-03-01", "posted", Some(DINING), Sources::Live);
@@ -303,8 +243,8 @@ fn a_total_beyond_the_range_of_cents_is_an_error_and_never_wraps() {
     ));
 }
 
-/// One generated transaction: amount, day of March, pending, a duplicate of the anchor, its sources, and its category.
-type Generated = (i64, i8, bool, bool, u8, Option<i64>);
+/// One generated transaction: amount, day of March, pending, its sources, and its category.
+type Generated = (i64, i8, bool, u8, Option<i64>);
 
 fn sources(index: u8) -> Sources {
     match index % 4 {
@@ -326,7 +266,6 @@ proptest! {
                 -1_000_000i64..1_000_000,
                 1i8..=31,
                 any::<bool>(),
-                any::<bool>(),
                 any::<u8>(),
                 prop::option::of(prop::sample::select(vec![GROCERIES, DINING, PAYCHECK, CARD_PAYMENT])),
             ),
@@ -336,23 +275,17 @@ proptest! {
         length in 0i8..31,
     ) {
         let setup = setup();
-        // The anchor every duplicate is marked against: counted, and outside every period.
-        let anchor = setup.add(1, "2026-02-01", "posted", None, Sources::Live);
         let last = first.saturating_add(length).min(31);
         let mut spending: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
         let mut income = 0i64;
         let (mut transfers, mut pending, mut uncategorized) = ((0i64, 0u64), (0i64, 0u64), (0i64, 0u64));
         let generated: Vec<Generated> = generated;
-        for (amount, day, is_pending, is_duplicate, source, category) in generated {
+        for (amount, day, is_pending, source, category) in generated {
             let date = format!("2026-03-{day:02}");
             let state = if is_pending { "pending" } else { "posted" };
             let sources = sources(source);
-            if is_duplicate {
-                setup.duplicate(anchor, amount, &date, state, category);
-            } else {
-                setup.add(amount, &date, state, category, sources);
-            }
-            let live = !is_duplicate && !matches!(sources, Sources::Removed | Sources::Excluded);
+            setup.add(amount, &date, state, category, sources);
+            let live = !matches!(sources, Sources::Removed | Sources::Excluded);
             if !live || day < first || day > last {
                 continue;
             }

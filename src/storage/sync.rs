@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
-/// The transaction held that a posted transaction of account `?1`, with amount `?2` on posted date `?3`, matches for provider connection `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and with no live link to the account's live feed on the connection, whatever its other links, so a purchase only an ended feed of the account links is matched (ADR-0023 decision 18). The one the most live sources report is taken first; among those no live source reports, one that holds a category is taken before one that holds none, so a purchase sent again is counted on the copy that holds its category; then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
+/// The transaction held that a posted transaction of account `?1`, with amount `?2` on posted date `?3`, matches for provider connection `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, whose unused `duplicate_of_id` is empty, with no live link to the account's live feed on the connection, whatever its other links, so a purchase only an ended feed of the account links is matched (ADR-0023 decision 18). The one the most live sources report is taken first; among those no live source reports, one that holds a category is taken before one that holds none, so a purchase sent again is counted on the copy that holds its category; then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
 pub(super) const MATCH: &str = "SELECT id FROM transactions
      WHERE account_id = ?1 AND amount = ?2 AND posted_date = ?3
          AND state = 'posted' AND duplicate_of_id IS NULL
@@ -1166,7 +1166,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// The transaction `feed` reports under `identifier`, whose facts this update applied before its removals. When `rematch`, because the update changed its amount or posted date or posted a pending one (decision 10), it is matched again as a newly reported one would be (ADR-0006 decision 6): when another transaction of the new facts, which the feed does not report, has more live sources than the held one has besides this feed, the feed's link moves to it, unless the held one is counted and, with the link left on it, no purchase of the new facts is counted more often than the live source that reports the most of its copies, as [`Journal::counted_beyond_reported`] counts them, a source's rows marked as a duplicate of a copy included: then the move would count one of the purchases a source reports no more. The move is added to `moved` as (copy, transaction kept) for its category to carry.
+    /// The transaction `feed` reports under `identifier`, whose facts this update applied before its removals. When `rematch`, because the update changed its amount or posted date or posted a pending one (decision 10), it is matched again as a newly reported one would be (ADR-0006 decision 6): when another transaction of the new facts, which the feed does not report, has more live sources than the held one has besides this feed, the feed's link moves to it. The move is added to `moved` as (copy, transaction kept) for its category to carry.
     fn match_again(
         &mut self,
         feed: Feed<'_>,
@@ -1185,19 +1185,13 @@ impl Journal<'_> {
         let Some(matched) = self.matching(feed.connection, reported)? else {
             return Ok(held.transaction);
         };
-        let (more, counted): (bool, bool) = self.tx.query_row(
+        let more: bool = self.tx.query_row(
             "SELECT (SELECT count(*) FROM live_transaction_links WHERE transaction_id = ?1)
-                     > (SELECT count(*) FROM live_transaction_links WHERE transaction_id = ?2) - 1,
-                 EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?2)",
+                 > (SELECT count(*) FROM live_transaction_links WHERE transaction_id = ?2) - 1",
             params![matched.0, held.transaction.0],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )?;
-        if !more
-            || (counted
-                && self
-                    .counted_beyond_reported(&[held.transaction])?
-                    .is_empty())
-        {
+        if !more {
             return Ok(held.transaction);
         }
         self.end(held.link)?;
@@ -1332,22 +1326,13 @@ impl Journal<'_> {
         for (copy, kept) in moved {
             self.carry_category(copy, kept)?;
         }
-        let reported: Vec<TransactionId> = {
-            let mut statement = self.tx.prepare(
-                "SELECT transaction_id FROM transaction_links WHERE file_import_id = ?1",
-            )?;
-            let rows =
-                statement.query_map(params![import.0], |row| row.get(0).map(TransactionId))?;
-            rows.collect::<Result<_, _>>()?
-        };
-        let twice = self.counted_beyond_reported(&reported)?;
+        let twice = self.counted_beyond_reported(&self.linked_by(import)?)?;
         if twice.is_empty() {
             Ok(())
         } else {
             Err(StorageError::UndoWouldCountTwice {
                 batch: exclusion,
                 transactions: twice,
-                cause: super::CountedTwice::Copies,
             })
         }
     }
@@ -1366,7 +1351,7 @@ impl Journal<'_> {
         )
     }
 
-    /// The live link of `feed` to the copy of the same purchase as `removed` that the fewest live sources report, when `removed` is posted and not marked as a duplicate, and fewer of the live sources that still report `removed` report that copy too. A copy is a posted transaction of the same account, amount and posted date, not marked as a duplicate.
+    /// The live link of `feed` to the copy of the same purchase as `removed` that the fewest live sources report, when `removed` is posted and fewer of the live sources that still report `removed` report that copy too. A copy is a posted transaction of the same account, amount and posted date. Neither has a value in the unused `duplicate_of_id`.
     fn fewer_reported_copy(
         &self,
         feed: Feed<'_>,

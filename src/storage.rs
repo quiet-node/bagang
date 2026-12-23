@@ -8,7 +8,6 @@ mod categories;
 mod category_requests;
 mod connection;
 mod correct;
-mod duplicates;
 mod find;
 mod history;
 mod imports;
@@ -81,21 +80,6 @@ pub(crate) const READ_CONNECTIONS: usize = 4;
 
 /// The reply to one job. A synchronous caller waits with `blocking_recv`, an asynchronous one awaits it. Dropping it never cancels the job.
 pub(crate) type Reply<T> = tokio::sync::oneshot::Receiver<T>;
-
-/// Why an owner's undo would count a purchase twice, which decides what the owner does about it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CountedTwice {
-    /// The undo of an exclusion would leave the transactions named, the counted copies of one purchase, more of them than the live source that reports the most of them (ADR-0006 decision 13).
-    Copies,
-    /// The undo of a duplicate mark would count the marked transaction beside the other transactions named, copies of its purchase a source reported while the mark stood, which already count it as often as the live source that reports the most of them (ADR-0006 decision 9).
-    Reported,
-    /// The undo of a duplicate mark would leave the transactions named, the counted copies of the purchase the kept transaction holds, the kept transaction among them and the marked transaction not, more of them than the live source that reports the most of them, because the marked transaction's source no longer reaches that purchase through the mark (ADR-0006 decision 9).
-    KeptCopies,
-    /// The undo of a duplicate mark would count the first transaction named beside the second, which the kept transaction's later marks, and moved links, lead to (ADR-0006 decision 9).
-    Kept,
-    /// The undo of a duplicate mark would count the first transaction named beside the second, which bank link moves made after the mark, and no later mark, lead to (ADR-0006 decision 9). Whether the two are one purchase is the owner's call, which the owner's separation of the two answers.
-    Moved,
-}
 
 /// Why a storage call failed.
 #[derive(Debug, thiserror::Error)]
@@ -199,61 +183,15 @@ pub(crate) enum StorageError {
     /// The batch was undone already, by the batch `by` (ADR-0025 decision 15).
     #[error("the batch was undone already")]
     AlreadyUndone { batch: BatchId, by: BatchId },
-    /// The owner's undo of `batch` would count a purchase twice on `transactions`, for the reason `cause` gives.
+    /// The owner's undo of `batch` would count a purchase twice on `transactions` (ADR-0006 decision 13).
     #[error("undoing the batch would count a purchase twice")]
     UndoWouldCountTwice {
         batch: BatchId,
         transactions: Vec<TransactionId>,
-        cause: CountedTwice,
     },
     /// No transaction has this identifier.
     #[error("no transaction has this identifier")]
     TransactionNotFound(TransactionId),
-    /// A transaction is named as a duplicate of itself.
-    #[error("a transaction is not a duplicate of itself")]
-    DuplicateOfItself(TransactionId),
-    /// The transaction to mark as a duplicate is pending (ADR-0006 decision 9).
-    #[error("a pending transaction is not marked as a duplicate")]
-    TransactionPending(TransactionId),
-    /// The transaction a duplicate mark keeps is not counted (ADR-0006 decision 9).
-    #[error("the transaction kept is not counted")]
-    KeptNotCounted(TransactionId),
-    /// The transaction is marked as a duplicate of `of` already.
-    #[error("the transaction is marked as a duplicate already")]
-    AlreadyMarked {
-        transaction: TransactionId,
-        of: TransactionId,
-    },
-    /// The owner's separation of `transaction` from `from` is refused: the duplicate mark of `transaction` does not lead to `from` through bank link moves alone (ADR-0006 decision 9).
-    #[error(
-        "the duplicate mark does not lead to the transaction named through bank link moves alone"
-    )]
-    NotSeparable {
-        transaction: TransactionId,
-        from: TransactionId,
-    },
-    /// The owner's separation of `transaction` from `from` would count a purchase on `transactions` more often than the live source that reports the most of its copies, for the reason `cause` gives (ADR-0006 decision 9).
-    #[error("separating the purchases would count a purchase more often than a source reports it")]
-    SeparationWouldCountTwice {
-        transaction: TransactionId,
-        from: TransactionId,
-        transactions: Vec<TransactionId>,
-        cause: CountedTwice,
-    },
-    /// The owner's undo of `batch`, a separation, would mark `transaction` again as a duplicate of `of`, which is not counted (ADR-0006 decision 9).
-    #[error("undoing the separation would keep a transaction that is not counted")]
-    UndoKeptNotCounted {
-        batch: BatchId,
-        transaction: TransactionId,
-        of: TransactionId,
-    },
-    /// The owner's exclusion of `import` would leave `transaction`, which a live source reports, counted nowhere: it is marked as a duplicate of `of`, and the transaction its marks lead to would no longer be counted (ADR-0006 decision 15).
-    #[error("excluding the import would leave a purchase a live source reports counted nowhere")]
-    ExclusionLeavesUncounted {
-        import: ImportId,
-        transaction: TransactionId,
-        of: TransactionId,
-    },
     /// The owner's exclusion of `import` would leave a purchase counted, on `transactions`, more often than the live source that reports the most of its copies (ADR-0006 decision 17).
     #[error("excluding the import would count a purchase more often than a live source reports it")]
     ExclusionWouldCountTwice {

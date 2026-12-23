@@ -8,7 +8,7 @@ use crate::money::Cents;
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 
-/// The transaction held that a posted row of `?1`, with amount `?2` on posted date `?3`, matches for import `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, not marked as a duplicate and not yet linked to the import, whatever its other links. The one the most live sources report is taken first; among those no live source reports, one that holds a category is taken before one that holds none, so a purchase sent again is counted on the copy that holds its category; then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
+/// The transaction held that a posted row of `?1`, with amount `?2` on posted date `?3`, matches for import `?4` (ADR-0006 decisions 2, 6 and 10): a posted transaction of the account with that amount and posted date, whose unused `duplicate_of_id` is empty, not yet linked to the import, whatever its other links. The one the most live sources report is taken first; among those no live source reports, one that holds a category is taken before one that holds none, so a purchase sent again is counted on the copy that holds its category; then the oldest, so the copies each source reports stay nested: each source links to the same transactions, two real purchases of one amount stay two, and as many are counted as the source that reports the most.
 pub(super) const MATCH: &str = "SELECT id FROM transactions
      WHERE account_id = ?1 AND amount = ?2 AND posted_date = ?3
          AND state = 'posted' AND duplicate_of_id IS NULL
@@ -139,7 +139,7 @@ impl Journal<'_> {
         })
     }
 
-    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false. The exclusion is refused, and nothing changes, when it would leave a purchase a live source reports counted nowhere: a marked transaction with a live link from another source whose marks lead to a transaction only this import keeps counted (ADR-0006 decision 15). It is refused too, with [`StorageError::ExclusionWouldCountTwice`], when it would leave a purchase of a transaction the import links, or of one its marks lead to, counted more often than the live source that reports the most of its copies (ADR-0006 decision 17).
+    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false. The exclusion is refused with [`StorageError::ExclusionWouldCountTwice`], and nothing changes, when it would leave a purchase of a transaction the import links counted more often than the live source that reports the most of its copies (ADR-0006 decision 17).
     pub(crate) fn exclude_import(&mut self, import: ImportId) -> Result<bool, StorageError> {
         let excluded: bool = self
             .tx
@@ -153,47 +153,12 @@ impl Journal<'_> {
         if excluded {
             return Ok(false);
         }
-        let uncounted: Option<(i64, i64)> = self
-            .tx
-            .query_row(
-                "WITH RECURSIVE chain(marked, at) AS (
-                     SELECT id, duplicate_of_id FROM transactions
-                     WHERE duplicate_of_id IS NOT NULL
-                     UNION
-                     SELECT chain.marked, transactions.duplicate_of_id
-                     FROM chain JOIN transactions ON transactions.id = chain.at
-                     WHERE transactions.duplicate_of_id IS NOT NULL
-                 )
-                 SELECT chain.marked, marked.duplicate_of_id
-                 FROM chain JOIN transactions AS marked ON marked.id = chain.marked
-                 WHERE chain.at IN (SELECT id FROM counted_transactions)
-                     AND NOT EXISTS (
-                         SELECT 1 FROM live_transaction_links
-                         WHERE transaction_id = chain.at AND file_import_id IS NOT ?1
-                     )
-                     AND EXISTS (
-                         SELECT 1 FROM live_transaction_links
-                         WHERE transaction_id = chain.marked AND file_import_id IS NOT ?1
-                     )
-                 ORDER BY chain.marked
-                 LIMIT 1",
-                params![import.0],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((transaction, of)) = uncounted {
-            return Err(StorageError::ExclusionLeavesUncounted {
-                import,
-                transaction: TransactionId(transaction),
-                of: TransactionId(of),
-            });
-        }
-        let reached = self.reached_by(import)?;
+        let linked = self.linked_by(import)?;
         self.tx.execute(
             "UPDATE file_imports SET excluded = 1 WHERE id = ?1",
             params![import.0],
         )?;
-        let transactions = self.counted_beyond_reported(&reached)?;
+        let transactions = self.counted_beyond_reported(&linked)?;
         if !transactions.is_empty() {
             return Err(StorageError::ExclusionWouldCountTwice {
                 import,
@@ -209,18 +174,11 @@ impl Journal<'_> {
         Ok(true)
     }
 
-    /// The transactions `import` links, live or not, and each transaction their marks lead to: those whose purchases its exclusion can leave counted past a live source (ADR-0006 decision 17).
-    fn reached_by(&self, import: ImportId) -> Result<Vec<TransactionId>, StorageError> {
-        let mut statement = self.tx.prepare(
-            "WITH RECURSIVE reached(id) AS (
-                 SELECT transaction_id FROM transaction_links WHERE file_import_id = ?1
-                 UNION
-                 SELECT transactions.duplicate_of_id
-                 FROM reached JOIN transactions ON transactions.id = reached.id
-                 WHERE transactions.duplicate_of_id IS NOT NULL
-             )
-             SELECT id FROM reached",
-        )?;
+    /// The transactions `import` links, live or not.
+    pub(super) fn linked_by(&self, import: ImportId) -> Result<Vec<TransactionId>, StorageError> {
+        let mut statement = self
+            .tx
+            .prepare("SELECT transaction_id FROM transaction_links WHERE file_import_id = ?1")?;
         let rows = statement.query_map(params![import.0], |row| row.get(0).map(TransactionId))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }

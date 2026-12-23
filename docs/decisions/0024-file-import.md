@@ -10,7 +10,7 @@
 - **Amended:** 2026-12-11, a removed connection's links to posted transactions stay live, and its links to pending transactions end ([#155](https://github.com/quiet-node/bagang/issues/155))
 - **Amended:** 2026-12-21, the owner's exclusion of an import is refused when it would leave a purchase a live source reports counted nowhere through a duplicate mark (decision 14, [ADR-0006](0006-duplicate-removal.md) decision 15, [#250](https://github.com/quiet-node/bagang/issues/250))
 - **Amended:** 2026-12-22, by the owner's decision in chat on 2026-12-22 version one takes accounts and transactions only from Plaid: importing a file and creating an account by hand are to be switched off, and their code is kept ("Version one" below; decisions 13 and 16) ([#323](https://github.com/quiet-node/bagang/issues/323))
-- **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the bank, through Plaid, is the one source of truth, so the owner's duplicate mark and its separation are removed, so an exclusion is no longer refused with `exclusion_leaves_uncounted` (decision 14) ([#371](https://github.com/quiet-node/bagang/issues/371))
+- **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the bank, through Plaid, is the one source of truth, so the owner's duplicate mark and its separation are removed, and an exclusion is no longer refused with `exclusion_leaves_uncounted` (decision 14) ([#371](https://github.com/quiet-node/bagang/issues/371))
 
 ## Version one
 

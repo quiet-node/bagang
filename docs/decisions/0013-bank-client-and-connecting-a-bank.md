@@ -12,7 +12,7 @@
 - **Amended:** 2026-12-21, the engine reads a connection's state after each sync, only for the time the bank's consent ends, and the status warns 14 days before it; the read flags no repair (decisions 6 and 8) ([#271](https://github.com/quiet-node/bagang/issues/271))
 - **Amended:** 2026-12-22, a sign-in finished on Plaid's page is carried on when its address expired meanwhile, and a connection the engine will not store, as after a cancel, is removed at Plaid, with its access token stored until then (decision 5) ([#285](https://github.com/quiet-node/bagang/issues/285))
 - **Amended:** 2026-12-22, the refusal of a second sign-in at a connected bank is built, so the message for `INSUFFICIENT_CREDENTIALS` names the repair command first (Context) ([#326](https://github.com/quiet-node/bagang/issues/326))
-- **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the bank, through Plaid, is the one source of truth, so the owner's duplicate mark and its separation are removed, so taking an answer back is no longer refused for a marked purchase (decision 5) ([#371](https://github.com/quiet-node/bagang/issues/371))
+- **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the bank, through Plaid, is the one source of truth, so the owner's duplicate mark and its separation are removed, and taking an answer back is no longer refused for a marked purchase (decision 5) ([#371](https://github.com/quiet-node/bagang/issues/371))
 
 ## Context
 
