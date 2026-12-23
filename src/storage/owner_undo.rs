@@ -138,16 +138,8 @@ impl Journal<'_> {
         &mut self,
         target: BatchId,
     ) -> Result<Undone, StorageError> {
-        self.undo_accepted(
-            target,
-            &[
-                Operation::ExcludeImport,
-                Operation::CloseAccount,
-                Operation::MarkDuplicate,
-                Operation::SeparatePurchases,
-                Operation::ApproveCategoryRequest,
-            ],
-        )
+        let marks = [Operation::MarkDuplicate, Operation::SeparatePurchases];
+        self.undo_accepted(target, &[&OWNER_UNDOABLE[..], &marks[..]].concat())
     }
 
     /// Undoes `target`, an owner batch of one of the operations `accepted`, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction since, or whose marked transaction, counted again, would count its purchase more often than the live source that reports the most of its copies. A separation undone marks its transaction again, which counts no purchase more often, and is refused while the transaction that mark keeps is not counted, as a new mark is (ADR-0006 decision 9). An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.

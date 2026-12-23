@@ -3621,7 +3621,7 @@ impl Setup {
         let (batch, undone) = self
             .database
             .write(owner(Operation::Undo), Mode::Save, move |journal| {
-                journal.owner_undo_with_marks(target)
+                journal.owner_undo(target)
             })
             .blocking_recv()
             .unwrap()?;

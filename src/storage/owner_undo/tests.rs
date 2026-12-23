@@ -149,6 +149,13 @@ impl Setup {
 
     fn undo(&self, target: BatchId) -> Result<(Option<BatchId>, Undone), StorageError> {
         self.write(Actor::Owner, Operation::Undo, move |journal| {
+            journal.owner_undo(target)
+        })
+    }
+
+    /// Undoes `target`, a duplicate mark or a separation, which the owner's undo itself refuses.
+    fn undo_with_marks(&self, target: BatchId) -> Result<(Option<BatchId>, Undone), StorageError> {
+        self.write(Actor::Owner, Operation::Undo, move |journal| {
             journal.owner_undo_with_marks(target)
         })
     }
@@ -285,7 +292,7 @@ fn undoing_a_duplicate_mark_counts_the_transaction_again_and_journals_it_in_a_ne
     let marked = setup.mark(copy, kept).unwrap().unwrap();
     assert!(!transactions(&setup.path)[1].counted);
 
-    let (batch, undone) = setup.undo(marked).unwrap();
+    let (batch, undone) = setup.undo_with_marks(marked).unwrap();
     assert_eq!(
         undone,
         Undone {
@@ -305,7 +312,7 @@ fn undoing_a_duplicate_mark_counts_the_transaction_again_and_journals_it_in_a_ne
             new: None,
         }
     );
-    let again = setup.undo(marked).unwrap_err();
+    let again = setup.undo_with_marks(marked).unwrap_err();
     assert!(
         matches!(again, StorageError::AlreadyUndone { batch, by } if batch == marked && Some(by) == undone_batch(&setup, marked)),
         "{again:?}"
@@ -375,11 +382,14 @@ fn every_batch_but_an_owner_s_exclusion_or_close_is_refused_and_nothing_is_writt
         "repair_connection",
         "remove_connection",
         "undo",
+        "mark_duplicate",
+        "separate_purchases",
     ] {
         refused.push(setup.seed("owner", None, operation));
     }
     refused.push(setup.seed("engine", None, "provider_sync"));
     refused.push(setup.seed("engine", None, "restore"));
+    refused.push(setup.seed("engine", None, "end_duplicate_marks"));
     for operation in [
         "classify",
         "correct",
@@ -591,7 +601,11 @@ proptest! {
         if let Some(batch) = setup.apply(tested, &imports) {
             let applied = state(&setup.path, &setup.accounts);
             prop_assert_ne!(&applied, &before);
-            match setup.undo(batch) {
+            let undo = match tested {
+                Step::Exclude(_) | Step::Close(_) => setup.undo(batch),
+                Step::Mark(..) | Step::Separate(..) => setup.undo_with_marks(batch),
+            };
+            match undo {
                 Ok((_, undone)) => prop_assert!(undone.left.is_empty()),
                 // The undo of a separation whose kept transaction is not counted, as when its import is excluded, is refused and changes nothing (ADR-0006 decision 9).
                 Err(StorageError::UndoKeptNotCounted { of, .. }) => {
@@ -634,7 +648,7 @@ proptest! {
         }
         let before = snapshot(&setup);
 
-        match setup.undo(separation) {
+        match setup.undo_with_marks(separation) {
             Ok((_, undone)) if undone.left.is_empty() => {
                 prop_assert_eq!(duplicates(&setup.path)[index(marked)], Some(kept));
                 prop_assert!(transactions(&setup.path)[index(kept)].counted, "the kept transaction is counted");
@@ -677,7 +691,7 @@ fn the_undo_of_a_mark_whose_kept_transaction_was_marked_since_is_refused_naming_
         batches(&setup.path).len(),
     );
 
-    let error = setup.undo(first).unwrap_err();
+    let error = setup.undo_with_marks(first).unwrap_err();
 
     assert!(
         matches!(&error, StorageError::UndoWouldCountTwice { batch, transactions, .. } if *batch == first && *transactions == vec![a, c]),
@@ -691,8 +705,8 @@ fn the_undo_of_a_mark_whose_kept_transaction_was_marked_since_is_refused_naming_
         ),
         before
     );
-    setup.undo(second).unwrap();
-    let (_, undone) = setup.undo(first).unwrap();
+    setup.undo_with_marks(second).unwrap();
+    let (_, undone) = setup.undo_with_marks(first).unwrap();
     assert_eq!(undone.restored, 1);
     assert_eq!(
         transactions(&setup.path)
@@ -716,7 +730,7 @@ fn the_undo_of_a_mark_whose_kept_transaction_was_marked_of_one_no_longer_counted
     let before = state(&setup.path, &setup.accounts);
 
     // The undo would count A beside C once the owner undid the exclusion.
-    let error = setup.undo(first).unwrap_err();
+    let error = setup.undo_with_marks(first).unwrap_err();
 
     assert!(
         matches!(&error, StorageError::UndoWouldCountTwice { batch, transactions, .. } if *batch == first && *transactions == vec![a, c]),
@@ -857,7 +871,7 @@ fn undoing_a_mark_between_two_purchases_the_provider_reports_counts_both_after_i
     let (_, mark) =
         a_provider_copy_marked_onto_its_other_copy_the_provider_corrects_onto_a_file_s_copy(&setup);
 
-    let (batch, undone) = setup.undo(mark).unwrap();
+    let (batch, undone) = setup.undo_with_marks(mark).unwrap();
 
     assert_eq!(
         undone,
@@ -907,7 +921,7 @@ fn the_undo_of_a_mark_between_two_purchases_the_provider_reports_stays_refused_o
         batches(&setup.path).len(),
     );
 
-    let error = setup.undo(mark).unwrap_err();
+    let error = setup.undo_with_marks(mark).unwrap_err();
 
     assert!(
         matches!(
@@ -950,7 +964,7 @@ fn the_undo_of_a_mark_between_two_purchases_the_provider_reports_is_refused_when
         batches(&setup.path).len(),
     );
 
-    let error = setup.undo(mark).unwrap_err();
+    let error = setup.undo_with_marks(mark).unwrap_err();
 
     assert!(
         matches!(
@@ -998,7 +1012,7 @@ fn undoing_a_mark_of_one_of_a_file_s_two_purchases_counts_both_after_the_provide
         "the file's 4.70 is counted nowhere"
     );
 
-    let (_, undone) = setup.undo(mark).unwrap();
+    let (_, undone) = setup.undo_with_marks(mark).unwrap();
 
     assert_eq!(undone.restored, 1);
     assert_eq!(
@@ -1045,7 +1059,7 @@ fn assert_refused_naming_the_separation(
 ) {
     let before = snapshot(setup);
 
-    let refused = setup.undo(mark).unwrap_err();
+    let refused = setup.undo_with_marks(mark).unwrap_err();
 
     assert!(
         matches!(
@@ -1269,7 +1283,7 @@ fn assert_undo_of_separation_refused(
         "the kept transaction is not counted"
     );
 
-    let refused = setup.undo(separation).unwrap_err();
+    let refused = setup.undo_with_marks(separation).unwrap_err();
 
     assert!(
         matches!(
@@ -1303,7 +1317,7 @@ fn the_owner_s_undo_of_a_separation_marks_the_row_again_and_the_owner_can_separa
     let separation = assert_separated(&setup, TransactionId(2), TransactionId(1), TransactionId(1));
     assert_eq!(setup.counted(), (2, 2468));
 
-    let (batch, undone) = setup.undo(separation).unwrap();
+    let (batch, undone) = setup.undo_with_marks(separation).unwrap();
 
     assert_eq!(
         undone,
@@ -1330,7 +1344,7 @@ fn the_owner_s_undo_of_a_separation_marks_the_row_again_and_the_owner_can_separa
     );
     assert_eq!(setup.counted(), (1, 1234), "no purchase is counted twice");
     assert_eq!(
-        setup.undo(mark).unwrap().1.left,
+        setup.undo_with_marks(mark).unwrap().1.left,
         [Record::Transaction(TransactionId(2))],
         "the separation and its undo changed the mark since the mark's batch"
     );
@@ -1393,7 +1407,7 @@ fn after_the_refused_undo_of_a_separation_the_owner_s_step_back_is_a_new_mark_on
         [(1, "p-1".to_owned(), false), (3, "p-1".to_owned(), true)],
         "the mark moves no link"
     );
-    let (_, undone) = setup.undo(back).unwrap();
+    let (_, undone) = setup.undo_with_marks(back).unwrap();
     assert_eq!(
         undone,
         Undone {
@@ -1486,7 +1500,7 @@ fn the_undo_of_a_separation_is_refused_while_the_kept_transaction_s_import_is_ex
     assert!(hint(refused).contains("undo that exclusion first"));
 
     setup.undo(excluded).unwrap();
-    let (_, undone) = setup.undo(separation).unwrap();
+    let (_, undone) = setup.undo_with_marks(separation).unwrap();
 
     assert_eq!(
         undone,
@@ -1529,7 +1543,7 @@ fn the_undo_of_the_mark_after_the_separation_leaves_the_transaction_as_it_is() {
     assert_separated(&setup, TransactionId(2), TransactionId(3), TransactionId(1));
     let before = state(&setup.path, &setup.accounts);
 
-    let (_, undone) = setup.undo(mark).unwrap();
+    let (_, undone) = setup.undo_with_marks(mark).unwrap();
 
     assert_eq!(
         undone,
@@ -1556,7 +1570,7 @@ fn a_separation_follows_only_the_link_moves_made_after_the_newest_mark_not_those
         .mark(TransactionId(2), TransactionId(1))
         .unwrap()
         .unwrap();
-    setup.undo(earlier).unwrap();
+    setup.undo_with_marks(earlier).unwrap();
     setup.provider_update(connection, vec![], vec![purchase("p-1", 500)], &[]);
     assert_eq!(
         setup.provider_links(),
