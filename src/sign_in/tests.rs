@@ -2909,6 +2909,8 @@ async fn a_failure_at_plaid_ends_a_sign_in_whatever_other_sessions_came_before_i
         vec![("failed", 11), ("waiting", 6), ("failed", 1)],
         vec![("exited", 1), ("failed", 6)],
         vec![("failed", 6), ("exited", 1)],
+        vec![("failed", 1), ("exited", 6)],
+        vec![("exited", 6), ("failed", 1)],
     ] {
         let setup = setup();
         let fake = serve(vec![sessions(&order), waiting(), waiting(), waiting()]).await;

@@ -45,7 +45,7 @@ pub(crate) enum SessionResult {
     Waiting,
     /// The owner left a session with no success and no error. The address may still be open until it expires.
     Exited,
-    /// A session ended with an error at Plaid, and none is open or finished with success. The code is kept only when it is shaped like one.
+    /// A session ended with an error at Plaid, no session that started after it is open, and none finished with success. The code is kept only when it is shaped like one.
     Failed { code: Option<PlaidCode> },
     /// A session finished with success.
     Finished {
@@ -265,7 +265,7 @@ impl PlaidClient {
         })
     }
 
-    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in another, and an error in one over an exit without. An error is not the result yet while a session that started after it is open: the owner is trying again. A session opened before the error and left open does not hold it back.
+    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in another, and an error in one over an exit without, whichever came first. An error is not the result yet while a session that started after it is open: the owner is trying again. A session opened before the error and left open does not hold it back.
     pub(crate) async fn session_result(
         &self,
         link_token: &Secret,
