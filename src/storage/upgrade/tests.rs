@@ -1189,3 +1189,45 @@ fn step_19_stores_one_live_connection_per_institution_and_what_a_refused_sign_in
             .is_err()
     );
 }
+
+/// Step 20 stores the error code of a sign-in that failed at Plaid (issue #286). Every sign-in already stored keeps its facts and has no code, and only a cancelled one may hold a code.
+#[test]
+fn step_20_lets_only_a_cancelled_sign_in_hold_an_error_code_and_keeps_every_sign_in() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(20)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sign_in_sessions (id, kind, link_token, url, created_at, expires_at, state, ended_at) VALUES
+             (1, 'connect', 'sentinel-link-token-1', 'https://hosted.plaid.example/1', 1, 9, 'expired', 5),
+             (2, 'connect', 'sentinel-link-token-2', 'https://hosted.plaid.example/2', 2, 9, 'cancelled', 6),
+             (3, 'connect', 'sentinel-link-token-3', 'https://hosted.plaid.example/3', 3, 9, 'waiting', NULL);",
+    )
+    .unwrap();
+    run(&mut conn, STEPS).unwrap();
+    let kept: Vec<String> = conn
+        .prepare("SELECT json_array(id, link_token, created_at, state, ended_at, error_code) FROM sign_in_sessions ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        kept,
+        [
+            r#"[1,"sentinel-link-token-1",1,"expired",5,null]"#,
+            r#"[2,"sentinel-link-token-2",2,"cancelled",6,null]"#,
+            r#"[3,"sentinel-link-token-3",3,"waiting",null,null]"#,
+        ]
+    );
+    conn.execute_batch("UPDATE sign_in_sessions SET error_code = 'INSTITUTION_DOWN' WHERE id = 2")
+        .unwrap();
+    for id in [1, 3] {
+        assert!(
+            conn.execute(
+                "UPDATE sign_in_sessions SET error_code = 'INSTITUTION_DOWN' WHERE id = ?1",
+                [id]
+            )
+            .is_err(),
+            "{id}"
+        );
+    }
+}

@@ -631,8 +631,15 @@ async fn a_restore_whose_only_lost_connection_was_already_removed_asks_nothing_w
     }
 }
 
-/// Stores a sign-in of `kind` in the served database and ends it as expired; returns the answer of the command that started it.
-async fn expired(served: &Served, kind: crate::storage::SignInKind) -> super::Answered {
+/// Stores a waiting sign-in of `kind` in the served database; returns the database, the sign-in, and the answer of the command that started it.
+async fn started(
+    served: &Served,
+    kind: crate::storage::SignInKind,
+) -> (
+    crate::storage::Database,
+    crate::storage::SignIn,
+    super::Answered,
+) {
     let crate::storage::Opened::Ready(database) = crate::storage::open(&served.database()).unwrap()
     else {
         panic!("the served database is never newer");
@@ -647,6 +654,20 @@ async fn expired(served: &Served, kind: crate::storage::SignInKind) -> super::An
         now: jiff::Timestamp::now(),
     };
     let stored = database.start_sign_in(new).await.unwrap().unwrap().0;
+    let answered = super::Answered {
+        ok: true,
+        body: serde_json::json!({"data": {
+            "id": stored.id,
+            "url": "https://hosted.plaid.example/link/placeholder-1",
+            "expires_at": "2099-01-01T00:00:00Z",
+        }}),
+    };
+    (database, stored, answered)
+}
+
+/// Stores a sign-in of `kind` in the served database and ends it as expired; returns the answer of the command that started it.
+async fn expired(served: &Served, kind: crate::storage::SignInKind) -> super::Answered {
+    let (database, stored, answered) = started(served, kind).await;
     database
         .end_sign_in(
             stored.id,
@@ -656,14 +677,7 @@ async fn expired(served: &Served, kind: crate::storage::SignInKind) -> super::An
         .await
         .unwrap()
         .unwrap();
-    super::Answered {
-        ok: true,
-        body: serde_json::json!({"data": {
-            "id": stored.id,
-            "url": "https://hosted.plaid.example/link/placeholder-1",
-            "expires_at": "2099-01-01T00:00:00Z",
-        }}),
-    }
+    answered
 }
 
 #[tokio::test]
@@ -720,6 +734,84 @@ fn following_an_expired_connect_or_repair_prints_its_expired_notice() {
     ] {
         assert_eq!(printed.matches(&notice).count(), 1, "{printed}");
     }
+}
+
+#[tokio::test]
+async fn following_a_sign_in_that_fails_at_plaid_ends_as_an_engine_error() {
+    let served = Served::start().await;
+    let connection =
+        crate::storage::testing::add_connection(&served.database(), "item-r", "sentinel-token-r");
+    for (kind, resume, connects) in [
+        (
+            crate::storage::SignInKind::Connect,
+            "bagang bank connect",
+            true,
+        ),
+        (
+            crate::storage::SignInKind::Repair(connection),
+            "bagang bank repair 1",
+            false,
+        ),
+    ] {
+        let (database, _, started) = started(&served, kind).await;
+        let fake = crate::plaid::tests::serve(vec![crate::plaid::tests::Reply::ok(
+            crate::plaid::tests::fixture("link_token_get_failed.json"),
+        )])
+        .await;
+        let watcher = crate::sign_in::SignIns::new(
+            std::sync::Arc::new(database),
+            std::sync::Arc::new(crate::plaid::Bank::new(Some(fake.client()))),
+            std::time::Duration::from_millis(10),
+        );
+        watcher.resume().await;
+        // The command asks every 5 seconds, so the sign-in ends before the command first asks.
+        for _ in 0..1000 {
+            let states = crate::storage::testing::sign_ins(&served.database());
+            if states.iter().all(|(state, _)| state != "waiting") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            super::follow(&served.settings, &started, resume, connects),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            code,
+            std::process::ExitCode::from(super::ENGINE_ERROR),
+            "{resume}"
+        );
+        watcher.stop().await;
+    }
+    served.stop().await;
+}
+
+#[test]
+fn following_a_sign_in_that_fails_at_plaid_prints_the_error_code_and_the_command_to_run_again() {
+    // The command writes to its own standard error, so this runs the test above in a child process and reads what it wrote.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "client::tests::following_a_sign_in_that_fails_at_plaid_ends_as_an_engine_error",
+            "--exact",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stderr).unwrap();
+    for resume in ["bagang bank connect", "bagang bank repair 1"] {
+        let notice = printed
+            .lines()
+            .find(|line| line.contains("ended") && line.contains(&format!("run {resume} again")))
+            .unwrap();
+        assert!(notice.contains("INSTITUTION_DOWN"), "{notice}");
+        assert!(notice.contains("Do not use the old address"), "{notice}");
+    }
+    assert!(!printed.contains("-message"), "{printed}");
+    assert!(!printed.contains("sentinel"), "{printed}");
 }
 
 /// The arguments of `bagang import csv` with the whole layout of a file, its amount in a debit and a credit column.
