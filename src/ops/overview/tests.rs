@@ -283,6 +283,7 @@ async fn spending_is_listed_50_categories_a_page_with_a_cursor_and_the_same_line
             transfers: line(0, 0),
             pending: line(0, 0),
             uncategorized: line(1234, 1),
+            still_loading: first.still_loading.clone(),
         }
     );
     assert_eq!(
