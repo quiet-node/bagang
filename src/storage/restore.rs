@@ -20,8 +20,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use rustix::fs::OFlags;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
@@ -116,7 +116,7 @@ impl Database {
         *self.newer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Checks the backup at `backup` as a restore of it would, with `keys` the environment of the stored Plaid keys, and names every provider connection the restore would lose. It is given no time, so it leaves a cancelled bank sign-in of another environment to the restore. It reads both databases on connections of its own, so it runs while the database waits for a restore too, and it changes nothing.
+    /// Checks the backup at `backup` as a restore of it would, with `keys` the environment of the stored Plaid keys, and names every provider connection the restore would lose. It is given no time, so it leaves a cancelled bank sign-in of another environment to the restore. It reads a copy of the backup and the current database on connections of its own, so it runs while the database waits for a restore too, and it changes nothing.
     pub(crate) async fn lost_connections(
         self: &Arc<Self>,
         backup: &Path,
@@ -161,12 +161,29 @@ impl Database {
         .map_err(|error| StorageError::Internal(Box::new(error)))?
     }
 
-    /// Checks the backup at `backup` as `check_copy` does, reading the backup itself and comparing no cancelled bank sign-in.
+    /// Checks the backup at `backup` as `check_copy` does, on a copy that is removed again, comparing no cancelled bank sign-in. SQLite opens a file by its path, so it could open a file that replaced the backup after its type was read, or a named pipe beside the backup that has the name of its journal.
     fn check(&self, backup: &Path, keys: Option<Environment>) -> Result<Connection, RestoreError> {
-        self.check_copy(backup, backup, keys, None)
+        let copy = self.copy_of(backup)?;
+        // The connection keeps the copy open after its name is removed.
+        self.check_copy(backup, &copy.0, keys, None)
     }
 
-    /// Checks the backup at `backup` by reading `read`, the backup itself or a copy of it, and refuses one holding a provider connection, one still to be removed at Plaid, or a cancelled bank sign-in that may still make one, of another environment than `keys`, that of the stored Plaid keys. With no keys stored, it compares with what the restore carries over instead, so one database never holds both environments. A cancelled bank sign-in may still make a connection when its address expires after `since`; with none given, no cancelled one is compared. Returns a read-only connection to `read`.
+    /// Copies the backup at `backup` to a temporary file beside the database. The live database and its shared memory file are refused before they are opened: SQLite drops its locks on a file when this process closes another handle to it.
+    fn copy_of(&self, backup: &Path) -> Result<Temporary, RestoreError> {
+        let mut shared = self.path.clone().into_os_string();
+        shared.push("-shm");
+        if is_same_file(backup, &self.path) || is_same_file(backup, Path::new(&shared)) {
+            return Err(RestoreError::NotABackup {
+                file: backup.to_path_buf(),
+                reason: LIVE_DATABASE,
+            });
+        }
+        let copy = Temporary::create(&self.path).map_err(internal)?;
+        copy_backup(backup, &copy.0)?;
+        Ok(copy)
+    }
+
+    /// Checks the backup at `backup` by reading `read`, a copy of it, and refuses one holding a provider connection, one still to be removed at Plaid, or a cancelled bank sign-in that may still make one, of another environment than `keys`, that of the stored Plaid keys. With no keys stored, it compares with what the restore carries over instead, so one database never holds both environments. A cancelled bank sign-in may still make a connection when its address expires after `since`; with none given, no cancelled one is compared. Returns a read-only connection to `read`.
     fn check_copy(
         &self,
         backup: &Path,
@@ -198,8 +215,7 @@ impl Database {
         accepted: &[ConnectionId],
         now: Timestamp,
     ) -> Result<Restored, RestoreError> {
-        let prepared = Temporary::create(&self.path).map_err(internal)?;
-        copy_backup(backup, &prepared.0)?;
+        let prepared = self.copy_of(backup)?;
         let checked = self.check_copy(backup, &prepared.0, keys, Some(now - RESULT_KEPT))?;
         let was_ready = self.newer().is_none();
         if was_ready {
@@ -276,12 +292,21 @@ impl Database {
 /// Why a path that names no regular file is refused.
 const NOT_REGULAR: &str = "it is not a regular file";
 
-/// Whether `path`, or the file a symbolic link there names, exists and is not a regular file. It does not open the file: SQLite drops its locks on a database when this process closes another handle to it, and `path` can name the live database.
+/// Why the live database is refused.
+const LIVE_DATABASE: &str = "it is a live database, not a backup";
+
+/// Whether both paths, or the files symbolic links there name, exist and are one file.
+fn is_same_file(one: &Path, other: &Path) -> bool {
+    let id = |path| fs::metadata(path).map(|file| (file.dev(), file.ino()));
+    matches!((id(one), id(other)), (Ok(one), Ok(other)) if one == other)
+}
+
+/// Whether `path`, or the file a symbolic link there names, exists and is not a regular file.
 fn not_regular(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| !metadata.is_file())
 }
 
-/// Copies the backup at `file` into the empty file `into` and syncs the copy. A file named by a relative path, one that cannot be opened, or one that is not a regular file is refused as `check_backup` refuses it. The file is opened without waiting, as a named pipe would otherwise wait for a writer, and its type is read from the open file, so a path replaced meanwhile is judged by what is copied.
+/// Copies the backup at `file` into the empty file `into` and syncs the copy. A file named by a relative path, one that cannot be opened, or one that is not a regular file is refused. The file is opened without waiting, as a named pipe would otherwise wait for a writer, and its type is read from the open file, so a path replaced meanwhile is judged by what is copied.
 fn copy_backup(file: &Path, into: &Path) -> Result<(), RestoreError> {
     let refuse = |reason| RestoreError::NotABackup {
         file: file.to_path_buf(),
@@ -313,7 +338,14 @@ fn copy_backup(file: &Path, into: &Path) -> Result<(), RestoreError> {
     copy.sync_all().map_err(internal)
 }
 
-/// Refuses the file named `file`, read at `read`, which is `file` itself or a copy of it, when it is not a backup this engine made: one named by a relative path, one that is not a regular file, one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, and one that fails its check. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked `read` on.
+/// Whether the header of the file at `path` is one of a SQLite database in write-ahead mode: its byte 19, the read version, is 2. SQLite is not asked, as it makes two more files beside such a database when it reads it, and leaves them there.
+fn in_write_ahead_mode(path: &Path) -> std::io::Result<bool> {
+    let mut header = Vec::new();
+    fs::File::open(path)?.take(20).read_to_end(&mut header)?;
+    Ok(header.starts_with(b"SQLite format 3\0") && header.get(19) == Some(&2))
+}
+
+/// Refuses the file named `file`, read at `read`, a copy of it, when it is not a backup this engine made: one that cannot be read as a database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, and one that fails its check. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked `read` on.
 fn check_backup(
     file: &Path,
     read: &Path,
@@ -323,11 +355,8 @@ fn check_backup(
         file: file.to_path_buf(),
         reason,
     };
-    if !file.is_absolute() {
-        return Err(refuse("name it by its full path"));
-    }
-    if not_regular(read) {
-        return Err(refuse(NOT_REGULAR));
+    if in_write_ahead_mode(read).map_err(internal)? {
+        return Err(refuse(LIVE_DATABASE));
     }
     let conn = Connection::open_with_flags(
         read,
@@ -336,12 +365,6 @@ fn check_backup(
     .map_err(|_| refuse("it cannot be read"))?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(|_| refuse("it cannot be read"))?;
-    let mode: String = conn
-        .pragma_query_value(None, "journal_mode", |row| row.get(0))
-        .map_err(|_| refuse("it is not a database"))?;
-    if mode == "wal" {
-        return Err(refuse("it is a live database, not a backup"));
-    }
     let found = upgrade::user_version(&conn).map_err(|_| refuse("it is not a database"))?;
     if found == 0 {
         return Err(refuse("it holds no schema of this engine"));
