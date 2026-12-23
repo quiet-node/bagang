@@ -2900,7 +2900,7 @@ async fn a_repair_that_succeeds_after_a_failure_at_plaid_is_finished() {
 }
 
 #[tokio::test]
-async fn a_failure_at_plaid_ends_a_sign_in_whatever_other_sessions_came_before_it() {
+async fn a_failure_at_plaid_ends_a_sign_in_beside_sessions_that_are_not_a_new_try() {
     let abandoned = ("waiting", 1);
     for order in [
         vec![abandoned, ("failed", 6)],
