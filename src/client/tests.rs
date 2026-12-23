@@ -754,8 +754,12 @@ async fn following_a_sign_in_that_fails_at_plaid_ends_as_an_engine_error() {
         ),
     ] {
         let (database, _, started) = started(&served, kind).await;
-        let fake = crate::plaid::tests::serve(vec![crate::plaid::tests::Reply::ok(
-            crate::plaid::tests::fixture("link_token_get_failed.json"),
+        // The connect that failed first is still asked about while the repair is followed.
+        let fake = crate::plaid::tests::serve_by_path(vec![(
+            "/link/token/get",
+            crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture(
+                "link_token_get_failed.json",
+            )),
         )])
         .await;
         let watcher = crate::sign_in::SignIns::new(
