@@ -148,6 +148,19 @@ struct ExchangeResponse {
     item_id: String,
 }
 
+/// Whether `address` starts with `https://` and holds only the characters RFC 3986 allows in an address. The command-line tool prints it as it is, so a control character in it would reach the owner's terminal.
+fn plain_https_address(address: &Secret) -> bool {
+    address
+        .expose()
+        .strip_prefix("https://")
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c))
+        })
+}
+
 impl PlaidClient {
     /// Creates a sign-in session on Plaid's hosted page at `now`. It expires when its address or its link token stops working, whichever is first.
     pub(crate) async fn create_session(
@@ -191,7 +204,10 @@ impl PlaidClient {
             .map_err(|_| PlaidError::Unreadable)?;
         Ok(Session {
             link_token: response.link_token,
-            url: response.hosted_link_url.ok_or(PlaidError::Unreadable)?,
+            url: response
+                .hosted_link_url
+                .filter(plain_https_address)
+                .ok_or(PlaidError::Unreadable)?,
             expires_at: token_ends.min(address_ends),
         })
     }

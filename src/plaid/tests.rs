@@ -1,6 +1,6 @@
 //! A local stand-in for Plaid that answers with the responses in `tests/fixtures/plaid/`, and the tests of the client's plumbing: hosts, headers, errors, and secrets.
 
-use super::{Environment, PlaidClient, PlaidCode, PlaidError};
+use super::{Environment, PlaidClient, PlaidCode, PlaidError, StandIn};
 use crate::secret::Secret;
 use std::error::Error as _;
 use std::sync::{Arc, Mutex};
@@ -163,10 +163,15 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Request {
 }
 
 impl Fake {
+    /// The stand-in's address, as the settings hold it.
+    fn stand_in(&self) -> StandIn {
+        StandIn::parse(self.base.strip_prefix("http://").unwrap()).unwrap()
+    }
+
     pub(crate) fn client(&self) -> PlaidClient {
-        PlaidClient::at(
+        PlaidClient::new(
             Environment::Sandbox,
-            self.base.clone(),
+            Some(self.stand_in()),
             Secret::new(CLIENT_ID.to_owned()),
             Secret::new(SECRET.to_owned()),
         )
@@ -175,9 +180,9 @@ impl Fake {
 
     /// A client of `keys` that calls this stand-in.
     pub(crate) fn client_for(&self, keys: &crate::key_file::PlaidKeys) -> PlaidClient {
-        PlaidClient::at(
+        PlaidClient::new(
             keys.environment,
-            self.base.clone(),
+            Some(self.stand_in()),
             keys.client_id.clone(),
             keys.secret.clone(),
         )
@@ -249,6 +254,7 @@ fn the_bank_holds_the_client_stored_last() {
     bank.replace(
         PlaidClient::new(
             Environment::Production,
+            None,
             Secret::new(CLIENT_ID.to_owned()),
             Secret::new(SECRET.to_owned()),
         )
@@ -271,21 +277,44 @@ fn each_environment_calls_its_own_host() {
 }
 
 #[tokio::test]
-async fn a_client_for_an_environment_is_built_without_a_call() {
-    let client = PlaidClient::new(
-        Environment::Sandbox,
-        Secret::new(CLIENT_ID.to_owned()),
-        Secret::new(SECRET.to_owned()),
-    )
-    .unwrap();
-    assert_eq!(client.base, "https://sandbox.plaid.com");
-    assert_no_secret(&format!("{client:?}"));
+async fn a_client_with_no_stand_in_calls_the_host_of_its_environment() {
+    for (environment, host) in [
+        (Environment::Sandbox, "https://sandbox.plaid.com"),
+        (Environment::Production, "https://production.plaid.com"),
+    ] {
+        let client = PlaidClient::new(
+            environment,
+            None,
+            Secret::new(CLIENT_ID.to_owned()),
+            Secret::new(SECRET.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(client.base, host);
+        assert_no_secret(&format!("{client:?}"));
+    }
+}
+
+#[tokio::test]
+async fn a_client_with_a_stand_in_calls_it_in_place_of_either_environment() {
+    for environment in [Environment::Sandbox, Environment::Production] {
+        let client = PlaidClient::new(
+            environment,
+            StandIn::parse("[::1]:9000"),
+            Secret::new(CLIENT_ID.to_owned()),
+            Secret::new(SECRET.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(client.base, "http://[::1]:9000");
+        assert_eq!(client.environment(), environment);
+        assert_no_secret(&format!("{client:?}"));
+    }
 }
 
 #[test]
 fn keys_that_a_header_cannot_carry_are_refused_without_printing_them() {
     let error = PlaidClient::new(
         Environment::Production,
+        None,
         Secret::new("sentinel\nid".to_owned()),
         Secret::new(SECRET.to_owned()),
     )
@@ -409,16 +438,7 @@ async fn a_success_that_cannot_be_read_prints_none_of_it() {
 
 #[tokio::test]
 async fn a_host_that_cannot_be_reached_is_a_transport_error() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let client = PlaidClient::at(
-        Environment::Sandbox,
-        base,
-        Secret::new(CLIENT_ID.to_owned()),
-        Secret::new(SECRET.to_owned()),
-    )
-    .unwrap();
+    let client = Fake::unreachable().await.client();
     let error = client.remove(&access_token()).await.unwrap_err();
     assert!(matches!(error, PlaidError::Transport(_)), "{error:?}");
     assert_no_secret(&everything_printed(&error));

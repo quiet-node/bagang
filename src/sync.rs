@@ -7,6 +7,9 @@ use crate::storage::{
 };
 use jiff::{SignedDuration, Timestamp};
 
+/// How long after its last success a connection whose history is still loading is synced again (ADR-0013 decision 8). Plaid imports the history in about a minute and says it may take 2 minutes or more.
+const LOADING: SignedDuration = SignedDuration::from_mins(2);
+
 /// What one connection's sync did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Report {
@@ -138,6 +141,54 @@ pub(crate) async fn sync(
     }
 }
 
+/// Syncs `connection`, then reads its state once unless it is removed by then.
+async fn sync_and_note_consent(
+    database: &Database,
+    client: &PlaidClient,
+    connection: PolledConnection,
+    now: Timestamp,
+) -> Report {
+    let (id, provider_item) = (connection.id, connection.provider_item.clone());
+    let report = sync(database, client, connection, now).await;
+    note_consent(database, client, id, provider_item).await;
+    report
+}
+
+/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection removed by then is not read, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
+async fn note_consent(
+    database: &Database,
+    client: &PlaidClient,
+    connection: ConnectionId,
+    provider_item: String,
+) {
+    let token = stored(
+        database
+            .read(move |reader| reader.connection_token(connection))
+            .await,
+    );
+    let Ok(Some(token)) = token else { return };
+    if token.removed {
+        return;
+    }
+    let ends = match client.connection_state(&token.access_token).await {
+        Ok(item) => item.consent_expires_at,
+        Err(error) => {
+            tracing::warn!(op = "bank_sync", reason = %error, "a connection's state could not be read");
+            return;
+        }
+    };
+    let Ok(ends) = ends else {
+        tracing::warn!(op = "bank_sync", "a consent time could not be read");
+        return;
+    };
+    let reply = database
+        .record_consent_expiry(connection, provider_item, ends)
+        .await;
+    if let Err(reason) = stored(reply) {
+        tracing::warn!(op = "bank_sync", reason = %reason, "a consent time could not be recorded");
+    }
+}
+
 /// The words the owner reads as a connection's error. Two Plaid codes name a step at the bank that update mode does not do, so they get an instruction and set no repair. Any other failure keeps its own text, which names no bank text.
 fn owner_reason(error: &PlaidError) -> String {
     match error {
@@ -190,7 +241,7 @@ fn millis(duration: SignedDuration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// When `connection` is next synced, in milliseconds (ADR-0013 decision 8), or `None` while it waits for the owner's repair. A connection whose last sync failed is due 15 minutes after that failure, or at once when that failure lies in the future because the clock was set back or was stored before its time was kept. Otherwise it is due at once when it never synced, when the owner repaired it after its last sync, or when its last success lies in the future because the clock was set back; and else when its last success is as old as the poll's period. A repair later than `now` was finished while the poll ran, or before the clock was set back: it makes the connection due when its time comes, if that is before the poll's period ends.
+/// When `connection` is next synced, in milliseconds (ADR-0013 decision 8), or `None` while it waits for the owner's repair. A connection whose last sync failed is due 15 minutes after that failure, or at once when that failure lies in the future because the clock was set back or was stored before its time was kept. Otherwise it is due at once when it never synced, when the owner repaired it after its last sync, or when its last success lies in the future because the clock was set back; and else 2 minutes after its last success while its history is still loading, or the poll's period after it once the history is complete. A repair later than `now` was finished while the poll ran, or before the clock was set back: it makes the connection due when its time comes, if that is before the wait after its last success ends.
 fn due_at(connection: &PolledConnection, now: i64) -> Option<i64> {
     if connection.repair_needed {
         return None;
@@ -207,10 +258,15 @@ fn due_at(connection: &PolledConnection, now: i64) -> Option<i64> {
     if ok > now {
         return Some(i64::MIN);
     }
-    let period_ends = ok.saturating_add(millis(Job::BankPoll.every()));
+    let wait = if connection.history_complete {
+        Job::BankPoll.every()
+    } else {
+        LOADING
+    };
+    let wait_ends = ok.saturating_add(millis(wait));
     Some(match connection.repaired_at {
-        Some(repaired) if repaired > ok => repaired.min(period_ends),
-        _ => period_ends,
+        Some(repaired) if repaired > ok => repaired.min(wait_ends),
+        _ => wait_ends,
     })
 }
 
@@ -258,7 +314,7 @@ pub(crate) async fn poll(
     let connections = stored(database.read(|reader| reader.connections_to_poll()).await)?;
     let mut reports = Vec::with_capacity(connections.len());
     for connection in connections.into_iter().filter(|c| due(c, now)) {
-        let report = sync(database, client, connection, now).await;
+        let report = sync_and_note_consent(database, client, connection, now).await;
         match &report.outcome {
             Outcome::Synced { applied, .. } => {
                 let count = applied.added + applied.linked + applied.updated + applied.removed;

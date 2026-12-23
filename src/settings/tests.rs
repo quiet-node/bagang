@@ -1,4 +1,5 @@
 use super::{DEFAULT_PORT, Settings, SettingsError, default_data_dir, load};
+use crate::plaid::StandIn;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -104,6 +105,7 @@ fn a_development_build_runs_with_its_own_folder_and_port() {
             data_dir: data.path().to_path_buf(),
             port: 12508,
             backups_dir: data.path().join("backups"),
+            plaid_stand_in: None,
         }
     );
 }
@@ -170,6 +172,7 @@ fn a_release_build_uses_the_default_folder_and_port() {
             data_dir: default.clone(),
             port: DEFAULT_PORT,
             backups_dir: default.join("backups"),
+            plaid_stand_in: None,
         }
     );
     assert!(!default.exists());
@@ -200,5 +203,97 @@ fn the_default_data_folder_is_the_system_folder_for_application_data() {
         );
     } else {
         assert_eq!(folder, Path::new("/home/owner/.local/share/bagang"));
+    }
+}
+
+#[test]
+fn a_development_build_reads_the_local_stand_in_for_plaid() {
+    let data = folder();
+    for address in ["127.0.0.1:9000", "[::1]:9000"] {
+        write_settings(
+            data.path(),
+            &format!(r#"{{"port": 12508, "plaid_stand_in": "{address}"}}"#),
+        );
+        let settings = load(Some(data.path()), None, DEVELOPMENT).unwrap();
+        assert!(settings.plaid_stand_in.is_some(), "{address}");
+        assert_eq!(settings.plaid_stand_in, StandIn::parse(address));
+    }
+}
+
+/// Arrays nested deeper than the limit of the JSON reader.
+fn nested() -> String {
+    format!("{}{}", "[".repeat(1000), "]".repeat(1000))
+}
+
+#[test]
+fn a_stand_in_that_is_not_a_loopback_address_with_a_port_is_refused_and_never_printed() {
+    let data = folder();
+    for value in [
+        r#""localhost:9000""#,
+        r#""sentinel.example.com:9000""#,
+        r#""192.168.1.10:9000""#,
+        r#""0.0.0.0:9000""#,
+        r#""127.0.0.1""#,
+        r#""127.0.0.1:0""#,
+        r#""127.0.0.1:12507""#,
+        r#""http://127.0.0.1:9000""#,
+        r#""sentinel-client-id:sentinel-plaid-secret@127.0.0.1:9000""#,
+        r#""""#,
+        "null",
+        "9000",
+        "true",
+        r#"["sentinel-plaid-secret"]"#,
+        r#"{"sentinel-plaid-secret": 1}"#,
+        "1e999",
+        r#""\ud800""#,
+        &nested(),
+    ] {
+        let path = write_settings(
+            data.path(),
+            &format!(r#"{{"port": 12508, "plaid_stand_in": {value}}}"#),
+        );
+        let error = load(Some(data.path()), None, DEVELOPMENT).unwrap_err();
+        assert!(
+            matches!(&error, SettingsError::StandInInvalid { path: p } if *p == path),
+            "{value}: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("plaid_stand_in"), "{message}");
+        assert!(
+            message.contains("a port other than 0 and 12507"),
+            "{message}"
+        );
+        for printed in [message, format!("{error:?}")] {
+            assert!(!printed.contains("sentinel"), "{printed}");
+            assert!(!printed.contains("192.168.1.10"), "{printed}");
+        }
+    }
+}
+
+#[test]
+fn a_release_build_refuses_the_stand_in_whatever_its_value() {
+    let data = folder();
+    for value in [
+        r#""127.0.0.1:9000""#,
+        r#""[::1]:9000""#,
+        r#""sentinel-client-id:sentinel-plaid-secret@127.0.0.1:9000""#,
+        r#""""#,
+        "null",
+        "9000",
+        "1e999",
+        r#""\ud800""#,
+        &nested(),
+    ] {
+        let path = write_settings(data.path(), &format!(r#"{{"plaid_stand_in": {value}}}"#));
+        let error = load(Some(data.path()), None, RELEASE).unwrap_err();
+        assert!(
+            matches!(&error, SettingsError::StandInRefused { path: p } if *p == path),
+            "{value}: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("plaid_stand_in"), "{message}");
+        assert!(!message.contains("sentinel"), "{message}");
     }
 }

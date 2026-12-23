@@ -1275,11 +1275,14 @@ async fn run(
             };
             overview(database, caller, request).await.map(drop)
         }
-        "accounts_and_sync_status" => {
-            accounts_and_sync_status(database, caller, SyncStatusRequest::default())
-                .await
-                .map(drop)
-        }
+        "accounts_and_sync_status" => accounts_and_sync_status(
+            database,
+            caller,
+            SyncStatusRequest::default(),
+            jiff::Timestamp::now(),
+        )
+        .await
+        .map(drop),
         "import_ofx" => {
             let request = CreateAccountRequest {
                 name: format!("Imported by {}", caller_name(&caller)),

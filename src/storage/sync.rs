@@ -102,6 +102,8 @@ pub(crate) struct PolledConnection {
     pub(crate) repaired_at: Option<i64>,
     /// When the connection's last sync failed, in milliseconds, or `None` when it is not failing or failed before this time was kept.
     pub(crate) poll_failed_at: Option<i64>,
+    /// Whether the provider reported the connection's whole history imported.
+    pub(crate) history_complete: bool,
 }
 
 /// A connection's access token, read for an owner command, and whether the connection was removed. Its `Debug` prints the token as `[redacted]`.
@@ -136,7 +138,7 @@ impl Reader<'_> {
     /// Every connection that is not removed, oldest first, with the state that tells whether its sync is due.
     pub(crate) fn connections_to_poll(&self) -> Result<Vec<PolledConnection>, StorageError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, provider_item, access_token, cursor, last_ok_at, last_error IS NOT NULL, repair_needed_at IS NOT NULL, repaired_at, last_failed_at
+            "SELECT id, provider_item, access_token, cursor, last_ok_at, last_error IS NOT NULL, repair_needed_at IS NOT NULL, repaired_at, last_failed_at, history_complete
              FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -150,6 +152,7 @@ impl Reader<'_> {
                 repair_needed: row.get(6)?,
                 repaired_at: row.get(7)?,
                 poll_failed_at: row.get(8)?,
+                history_complete: row.get(9)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -284,6 +287,29 @@ impl Database {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.writer.submit(Box::new(move |conn| {
             let _ = reply.send(save_failure(conn, connection, failure, |_| true));
+        }));
+        receiver
+    }
+
+    /// Stores when the consent of a connection ends, as Plaid reports it, or clears it when Plaid reports none (ADR-0013 decision 6). It is the engine's own bookkeeping and writes no batch. A connection removed meanwhile keeps what it held, and so does one that a restore put under the same identifier, which `provider_item` tells apart.
+    pub(crate) fn record_consent_expiry(
+        &self,
+        connection: ConnectionId,
+        provider_item: String,
+        ends: Option<Timestamp>,
+    ) -> Reply<Result<(), StorageError>> {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.writer.submit(Box::new(move |conn| {
+            let recorded = (|| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "UPDATE provider_connections SET consent_expires_at = ?1 WHERE id = ?2 AND provider_item = ?3 AND removed_at IS NULL",
+                    params![ends.map(Timestamp::as_millisecond), connection.0, provider_item],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })();
+            let _ = reply.send(recorded);
         }));
         receiver
     }
