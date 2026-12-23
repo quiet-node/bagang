@@ -332,13 +332,7 @@ async fn waiting(
                 crate::sync::check(database, client, connection, Timestamp::now()).await;
                 return Watch::Done;
             }
-            Ok(Ok(Admission::OtherSignIn)) => {
-                tracing::warn!(
-                    op = "connect_bank",
-                    "a cancelled bank sign-in finished at the bank of the open one, so it was never exchanged"
-                );
-                return Watch::Done;
-            }
+            Ok(Ok(Admission::OtherSignIn)) => return Watch::Waiting,
             Ok(Err(error)) => return failed(&error, Watch::Waiting),
             Err(error) => return failed(&error, Watch::Waiting),
         }

@@ -427,6 +427,12 @@ async fn questions(
             "Plaid reported the accounts of another connection".into(),
         ));
     }
+    if let Some(institution) = reported.institution_id {
+        database
+            .name_held_institution(id, client.environment(), reported.item_id, institution)
+            .await
+            .map_err(gone)??;
+    }
     let institution = reported.institution_name;
     let asked: Vec<Question> = reported
         .accounts

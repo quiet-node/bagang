@@ -1,5 +1,6 @@
 //! Sign-in sessions on Plaid's hosted page: create one, read its result, and exchange the result for an access token (ADR-0013 decisions 5 and 6).
 
+use super::item::named;
 use super::{PlaidClient, PlaidError, read_optional_secret, read_secret};
 use crate::secret::Secret;
 use serde::Serialize;
@@ -149,25 +150,29 @@ struct WireInstitution {
     institution_id: Option<String>,
 }
 
+/// Plaid's identifier for `institution`, when it names one.
+fn identifier(institution: Option<WireInstitution>) -> Option<String> {
+    named(institution?.institution_id)
+}
+
 impl WireSession {
-    /// The public token of the session's first added connection, and the bank it is at. `results` is read before the older `on_success`.
+    /// The public token of the session's first added connection, and the bank it is at. `results` is read before the older `on_success`, whose bank counts when it is about the same connection and `results` names none.
     fn success(self) -> Option<(Secret, Option<String>)> {
-        let (public_token, institution) = match self
+        let added = self
             .results
             .and_then(|results| results.item_add_results)
             .and_then(|added| added.into_iter().next())
-        {
-            Some(added) => (added.public_token, added.institution),
-            None => {
-                let success = self.on_success?;
-                let institution = success.metadata.and_then(|metadata| metadata.institution);
-                (success.public_token, institution)
+            .map(|added| (added.public_token, identifier(added.institution)));
+        let older = self.on_success.map(|success| {
+            let institution = success.metadata.and_then(|metadata| metadata.institution);
+            (success.public_token, identifier(institution))
+        });
+        match (added, older) {
+            (Some((token, None)), Some((older, institution))) if token == older => {
+                Some((token, institution))
             }
-        };
-        let institution_id = institution
-            .and_then(|institution| institution.institution_id)
-            .filter(|id| !id.is_empty());
-        Some((public_token, institution_id))
+            (added, older) => added.or(older),
+        }
     }
 }
 

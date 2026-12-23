@@ -101,7 +101,7 @@ pub(crate) async fn sync(
         Ok(changes) => {
             let (skipped, history) = (changes.skipped, changes.history);
             let applied = database
-                .apply_changes(id, provider_item, cursor, changes, now)
+                .apply_changes(id, provider_item.clone(), cursor, changes, now)
                 .await;
             match applied {
                 Ok(Err(StorageError::ConnectionRemoved)) => Outcome::RemovedMeanwhile,
@@ -111,23 +111,52 @@ pub(crate) async fn sync(
                         skipped,
                         history,
                     },
-                    Err(reason) => failed(database, id, repaired_at, failure(reason, false)).await,
+                    Err(reason) => {
+                        failed(
+                            database,
+                            id,
+                            provider_item,
+                            repaired_at,
+                            failure(reason, false),
+                        )
+                        .await
+                    }
                 },
             }
         }
         Err(PlaidError::ConnectionGone) => {
-            match stored(database.remove_gone_connection(id, now).await) {
+            let removed = database
+                .remove_gone_item(id, provider_item.clone(), now)
+                .await;
+            match stored(removed) {
                 Ok(_) => Outcome::Removed,
-                Err(reason) => failed(database, id, repaired_at, failure(reason, false)).await,
+                Err(reason) => {
+                    failed(
+                        database,
+                        id,
+                        provider_item,
+                        repaired_at,
+                        failure(reason, false),
+                    )
+                    .await
+                }
             }
         }
         Err(error @ PlaidError::LoginRequired) => {
-            failed(database, id, repaired_at, failure(error.to_string(), true)).await
+            failed(
+                database,
+                id,
+                provider_item,
+                repaired_at,
+                failure(error.to_string(), true),
+            )
+            .await
         }
         Err(error) => {
             failed(
                 database,
                 id,
+                provider_item,
                 repaired_at,
                 failure(owner_reason(&error), false),
             )
@@ -150,16 +179,17 @@ async fn sync_and_note_consent(
 ) -> Report {
     let (id, provider_item) = (connection.id, connection.provider_item.clone());
     let report = sync(database, client, connection, now).await;
-    note_consent(database, client, id, provider_item).await;
+    note_consent(database, client, id, provider_item, now).await;
     report
 }
 
-/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection removed by then is not read, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
+/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5). The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection removed by then is not read, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
 async fn note_consent(
     database: &Database,
     client: &PlaidClient,
     connection: ConnectionId,
     provider_item: String,
+    now: Timestamp,
 ) {
     let token = stored(
         database
@@ -170,13 +200,21 @@ async fn note_consent(
     if token.removed {
         return;
     }
-    let ends = match client.connection_state(&token.access_token).await {
-        Ok(item) => item.consent_expires_at,
+    let (ends, institution) = match client.connection_state(&token.access_token).await {
+        Ok(item) => (item.consent_expires_at, item.institution_id),
         Err(error) => {
             tracing::warn!(op = "bank_sync", reason = %error, "a connection's state could not be read");
             return;
         }
     };
+    if let Some(institution) = institution {
+        let reply = database
+            .name_institution(connection, provider_item.clone(), institution, now)
+            .await;
+        if let Err(reason) = stored(reply) {
+            tracing::warn!(op = "bank_sync", reason = %reason, "the bank of a connection could not be recorded");
+        }
+    }
     let Ok(ends) = ends else {
         tracing::warn!(op = "bank_sync", "a consent time could not be read");
         return;
@@ -220,12 +258,22 @@ pub(crate) async fn check(
                 needs_repair: true,
                 now,
             };
-            failed(database, connection, first.repaired_at, failure).await;
+            failed(
+                database,
+                connection,
+                first.provider_item,
+                first.repaired_at,
+                failure,
+            )
+            .await;
             return;
         }
         Err(PlaidError::ConnectionGone) => {
             // A failure is logged there, and the next sync finds the connection gone again.
-            let _ = stored(database.remove_gone_connection(connection, now).await);
+            let removed = database
+                .remove_gone_item(connection, first.provider_item, now)
+                .await;
+            let _ = stored(removed);
             return;
         }
         Ok(ConnectionState::Failing { code }) => {
@@ -269,13 +317,14 @@ fn stored<T>(
 async fn failed(
     database: &Database,
     connection: ConnectionId,
+    provider_item: String,
     repaired_at: Option<i64>,
     failure: SyncFailure,
 ) -> Outcome {
     let reason = failure.reason.clone();
     if let Err(error) = stored(
         database
-            .record_sync_failure(connection, repaired_at, failure)
+            .record_sync_failure(connection, provider_item, repaired_at, failure)
             .await,
     ) {
         tracing::error!(reason = %error, op = "bank_sync", "a sync error could not be recorded");

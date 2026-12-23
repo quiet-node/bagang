@@ -85,7 +85,7 @@ pub(crate) enum Admission {
     Exchange,
     /// The bank already has this live connection: the token is never exchanged.
     AlreadyConnected(ConnectionId),
-    /// The open sign-in finished at the same bank and is being exchanged. This one was cancelled, so its token is never exchanged.
+    /// The open sign-in finished at the same bank, and its connection is not stored yet. This one was cancelled, so it waits until the open one ends: then it is refused when that made a connection, and exchanged to be removed at Plaid when it did not.
     OtherSignIn,
 }
 
@@ -424,7 +424,6 @@ impl Database {
                 |row| row.get(0),
             )?;
             if other {
-                mark_settled(tx, &link_token)?;
                 return Ok(Admission::OtherSignIn);
             }
             tx.execute(
@@ -444,6 +443,26 @@ impl Database {
     ) -> Reply<Result<bool, StorageError>> {
         let (id, link_token) = (session.id, session.link_token.clone());
         keep(self, move |tx| hold(tx, id, &link_token, &held))
+    }
+
+    /// Stores `institution`, Plaid's identifier for the bank of the connection `provider_item` that the answering connect `id` holds, when the sign-in's result named none. Changes nothing when a live connection of `environment` has the identifier: the sign-in was let through, and one bank has one live connection by it.
+    pub(crate) fn name_held_institution(
+        &self,
+        id: SignInId,
+        environment: Environment,
+        provider_item: String,
+        institution: String,
+    ) -> Reply<Result<(), StorageError>> {
+        keep(self, move |tx| {
+            tx.execute(
+                "UPDATE sign_in_sessions SET provider_institution = ?1
+                 WHERE id = ?2 AND provider_item = ?3 AND state = 'answering' AND provider_institution IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM provider_connections
+                         WHERE environment = ?4 AND provider_institution = ?1 AND removed_at IS NULL)",
+                params![institution, id.0, provider_item, environment.as_str()],
+            )?;
+            Ok(())
+        })
     }
 
     /// [`Database::hold_connection`] for a test that names the session by its identifier.
