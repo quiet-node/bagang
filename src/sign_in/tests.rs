@@ -1,4 +1,5 @@
 use super::SignIns;
+use crate::captured_log::capture;
 use crate::ops::{
     Caller, ConnectBankRequest, OpError, RepairConnectionRequest, RestoreRequest, connect_bank,
     repair_connection, restore,
@@ -11,9 +12,8 @@ use crate::storage::testing::{
     repair_times, sign_ins, stop_failing_sign_in_answers, stored_token,
 };
 use crate::storage::{self, DATABASE_FILE, Database, NewSignIn, Opened, SignIn, SignInKind};
-use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A link token of the Sandbox, as its prefix says.
@@ -177,38 +177,6 @@ impl Setup {
     }
 }
 
-/// A log writer that keeps every line in memory.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Keeps every log line of this test's thread until the guard is dropped.
-fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    (captured, tracing::subscriber::set_default(subscriber))
-}
-
-impl Captured {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
 /// Waits until the stand-in received `count` requests, for at most 10 seconds.
 async fn calls(fake: &Fake, count: usize) {
     for _ in 0..1000 {
@@ -230,13 +198,7 @@ fn paths(fake: Fake) -> Vec<String> {
 
 #[tokio::test]
 async fn a_sign_in_finishes_on_the_server_with_no_command_attached() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (captured, _guard) = capture();
 
     let setup = setup();
     let fake = serve(vec![
@@ -293,7 +255,8 @@ async fn a_sign_in_finishes_on_the_server_with_no_command_attached() {
     assert_eq!(requests[1].body["link_token"], LINK_TOKEN);
     assert_eq!(requests[3].body["public_token"], PUBLIC_TOKEN);
     assert_eq!(requests[4].body["access_token"], ACCESS_TOKEN);
-    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logged = captured.text();
+    assert!(logged.contains("a bank connection was stored"), "{logged}");
     let journal = format!("{:?}", entries(&setup.path));
     for printed in [shown, logged, journal] {
         assert!(!printed.contains("sentinel"), "{printed}");
@@ -574,13 +537,7 @@ async fn a_cancelled_connect_whose_public_token_plaid_refuses_ends_after_one_exc
 #[tokio::test]
 async fn a_connection_dropped_after_its_exchange_is_removed_at_plaid_and_a_failed_removal_is_tried_again()
  {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (captured, _guard) = capture();
 
     let setup = setup();
     fail_sign_in_answers(&setup.path);
@@ -626,7 +583,11 @@ async fn a_connection_dropped_after_its_exchange_is_removed_at_plaid_and_a_faile
         ]
     );
     assert_eq!(requests[3].body["access_token"], ACCESS_TOKEN);
-    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logged = captured.text();
+    assert!(
+        logged.contains("the connection was removed at Plaid"),
+        "{logged}"
+    );
     assert!(!logged.contains("sentinel"), "{logged}");
 }
 
@@ -665,13 +626,7 @@ async fn a_sign_in_the_owner_left_or_that_plaid_cannot_answer_keeps_waiting() {
 
 #[tokio::test]
 async fn a_finished_connect_whose_public_token_plaid_refuses_ends_after_one_exchange() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (captured, _guard) = capture();
 
     let setup = setup();
     let fake = serve(vec![
@@ -694,7 +649,7 @@ async fn a_finished_connect_whose_public_token_plaid_refuses_ends_after_one_exch
         paths(fake),
         ["/link/token/get", "/item/public_token/exchange"]
     );
-    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logged = captured.text();
     assert!(!logged.contains("sentinel"), "{logged}");
     assert!(!logged.contains("hosted.plaid.example"), "{logged}");
     assert!(logged.contains("bagang bank connect"), "{logged}");
@@ -951,13 +906,7 @@ async fn a_repair_of_a_connection_removed_meanwhile_ends_with_no_batch() {
 
 #[tokio::test]
 async fn no_token_or_key_appears_in_a_log_line_answer_or_error_of_a_repair_or_a_removal() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (captured, _guard) = capture();
 
     let setup = setup();
     let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
@@ -1022,7 +971,12 @@ async fn no_token_or_key_appears_in_a_log_line_answer_or_error_of_a_repair_or_a_
     .await
     .unwrap();
     printed.push(format!("{removed:?}"));
-    printed.push(String::from_utf8(captured.0.lock().unwrap().clone()).unwrap());
+    let logged = captured.text();
+    assert!(
+        logged.contains("a bank connection was repaired"),
+        "{logged}"
+    );
+    printed.push(logged);
     printed.push(format!("{:?}", entries(&setup.path)));
     for printed in printed {
         assert!(!printed.contains("sentinel"), "{printed}");
@@ -1122,6 +1076,10 @@ async fn a_removal_that_failed_before_a_stop_is_tried_again_when_the_server_star
     assert_eq!(requests[0].body["access_token"], ACCESS_TOKEN);
     assert!(to_remove(&setup.path).is_empty());
     let logged = captured.text();
+    assert!(
+        logged.contains("the connection was removed at Plaid"),
+        "{logged}"
+    );
     assert!(!logged.contains("sentinel"), "{logged}");
 }
 
