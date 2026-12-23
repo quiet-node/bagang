@@ -383,11 +383,11 @@ async fn a_retry_syncs_and_reads_the_state_of_only_the_connection_that_failed() 
     let second = add_connection(setup.path(), "item-2", "sentinel-second-token");
     add_account(setup.path(), second, "account-checking-1");
     let fake = serve(vec![
-        page("first_loading.json"),
+        page("history_complete.json"),
         item_get_with_consent(None),
         Reply::status(500, "{}"),
         item_get_with_consent(None),
-        page("first_loading.json"),
+        page("history_complete.json"),
         item_get_with_consent(None),
     ])
     .await;
@@ -464,7 +464,36 @@ fn polled() -> PolledConnection {
         repair_needed: false,
         repaired_at: None,
         poll_failed_at: None,
+        history_complete: true,
     }
+}
+
+#[test]
+fn a_connection_whose_history_is_loading_is_due_2_minutes_after_its_last_success() {
+    let loading = PolledConnection {
+        history_complete: false,
+        ..polled()
+    };
+    assert!(!due(&loading, at(1)));
+    assert!(due(&loading, at(2)), "2 minutes after its last success");
+    assert!(!due(&polled(), at(2)), "a complete history waits 4 hours");
+    let failing = PolledConnection {
+        failing: true,
+        poll_failed_at: Some(at(2).as_millisecond()),
+        history_complete: false,
+        ..polled()
+    };
+    assert!(
+        !due(&failing, at(16)),
+        "a failure waits 15 minutes while the history is loading too"
+    );
+    assert!(due(&failing, at(17)));
+    let waiting = PolledConnection {
+        repair_needed: true,
+        history_complete: false,
+        ..polled()
+    };
+    assert!(!due(&waiting, at(60)), "it waits for the owner's repair");
 }
 
 #[test]

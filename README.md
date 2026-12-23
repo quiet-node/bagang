@@ -131,7 +131,7 @@ If you close the terminal, run `bagang account list` first, because the server c
 bagang account list
 ```
 
-This lists your accounts, closed ones included. It needs no key. While the engine runs, it reads a newly connected bank at its next check, within about a minute, and then about every 4 hours. The bank may still be preparing your history at the first read, and transactions it adds later appear at a later one. To see each account's connection state and the last backup, run:
+This lists your accounts, closed ones included. It needs no key. While the engine runs, it reads a newly connected bank at its next check, within about a minute. While the bank is still importing your history, the engine reads it again every 2 minutes. After that it reads the bank about every 4 hours. To see each account's connection state and the last backup, run:
 
 ```bash
 bagang sync-status --owner
