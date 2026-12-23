@@ -10,6 +10,7 @@
 - **Amended:** 2026-12-11, a removed connection's links to posted transactions stay live, and its links to pending transactions end ([#155](https://github.com/quiet-node/bagang/issues/155))
 - **Amended:** 2026-12-21, the owner's exclusion of an import is refused when it would leave a purchase a live source reports counted nowhere through a duplicate mark (decision 14, [ADR-0006](0006-duplicate-removal.md) decision 15, [#250](https://github.com/quiet-node/bagang/issues/250))
 - **Amended:** 2026-12-22, by the owner's decision in chat on 2026-12-22 version one takes accounts and transactions only from Plaid: importing a file and creating an account by hand are to be switched off, and their code is kept ("Version one" below; decisions 13 and 16) ([#323](https://github.com/quiet-node/bagang/issues/323))
+- **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 a closed account is reopened when a bank's account continues it, by the engine's rule or the owner's answer ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5; decision 13) ([#376](https://github.com/quiet-node/bagang/issues/376))
 
 ## Version one
 
@@ -44,7 +45,7 @@ Imported bank facts are frozen and never erased ([ADR-0003](0003-change-journal-
 ### Accounts for file import
 
 12. **The owner can create an account with no provider.** The command names the account. Such an account receives transactions only from file import.
-13. **The owner can list accounts and close an account.** An account that belongs to a provider connection cannot be closed while the connection exists. Removing the connection closes its accounts. The removed connection is kept, and its links to posted transactions stay live until a live provider connection removes or corrects the transaction a link joins ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 13). A closed account keeps its history, and its transactions stay counted. It accepts no import. A closed account is also reopened when the owner answers that a held account is the same as it; the row then takes its purchases from the new connection ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5). Closing an account is journaled, and the owner can undo it. Creating an account is journaled and is not undone; an account created by mistake is closed.
+13. **The owner can list accounts and close an account.** An account that belongs to a provider connection cannot be closed while the connection exists. Removing the connection closes its accounts. The removed connection is kept, and its links to posted transactions stay live until a live provider connection removes or corrects the transaction a link joins ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 13). A closed account keeps its history, and its transactions stay counted. It accepts no import. A closed account is also reopened when a bank's account continues it, by the engine's rule or the owner's answer; the row then takes its purchases from the new feed ([ADR-0013](0013-bank-client-and-connecting-a-bank.md) decision 5). Closing an account is journaled, and the owner can undo it. Creating an account is journaled and is not undone; an account created by mistake is closed.
 
 ### Excluding an import
 
