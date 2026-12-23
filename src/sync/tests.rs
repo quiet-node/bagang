@@ -13,10 +13,10 @@ use crate::storage::{
     AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
     PolledConnection, RepairEnd, SignInKind, open,
 };
+use crate::testing::capture;
 use jiff::Timestamp;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const TOKEN: &str = "sentinel-access-token";
 
@@ -564,51 +564,9 @@ async fn a_failure_of_a_sync_that_began_before_a_repair_does_not_undo_the_repair
     }
 }
 
-/// A log writer that keeps every line in memory.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Captured {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
-/// Captures every log line of this thread until the guards are dropped.
-fn capture_logs() -> (
-    Captured,
-    (tracing::subscriber::DefaultGuard, tracing::Dispatch),
-) {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    // With one live dispatcher, tracing decides a new call site's interest from the registering thread's own default alone, so a call site first reached by another test thread is cached as never wanted. A second live dispatcher makes it ask every dispatcher.
-    let second = tracing::Dispatch::new(
-        tracing_subscriber::fmt()
-            .with_writer(std::io::sink)
-            .finish(),
-    );
-    let guard = tracing::subscriber::set_default(subscriber);
-    (captured, (guard, second))
-}
-
 #[tokio::test]
 async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_line() {
-    let (captured, _guard) = capture_logs();
+    let (captured, _guard) = capture();
 
     let setup = setup();
     let fake = serve(vec![
@@ -957,7 +915,7 @@ async fn a_state_that_cannot_be_read_is_logged_and_leaves_the_sync_result_and_th
                 0,
             )
             .await;
-        let (captured, _guard) = capture_logs();
+        let (captured, _guard) = capture();
         let (report, _) = setup
             .poll_once(vec![page("history_complete.json"), state], 1)
             .await;

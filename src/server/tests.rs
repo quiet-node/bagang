@@ -390,21 +390,6 @@ async fn temporary_backup_files_are_removed_from_both_folders_at_start() {
     }
 }
 
-/// A log writer that keeps every line in memory.
-#[derive(Clone, Default)]
-struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn no_refusal_on_the_rule_path_carries_the_merchant_text_in_its_answer_or_its_log_line() {
     use crate::bank_text::BankText;
@@ -413,13 +398,7 @@ async fn no_refusal_on_the_rule_path_carries_the_merchant_text_in_its_answer_or_
     };
     use crate::storage::{KeyKind, Opened, testing};
 
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (captured, _guard) = crate::testing::capture();
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DATABASE_FILE);
@@ -489,7 +468,30 @@ async fn no_refusal_on_the_rule_path_carries_the_merchant_text_in_its_answer_or_
     codes.push(error.code());
     seen.push_str(&format!("{error:?} {error} {}\n", error.hint()));
     seen.push_str(&body(answer::<()>(Err(error))).await.1);
-    seen.push_str(&String::from_utf8(captured.0.lock().unwrap().clone()).unwrap());
+
+    // The router writes the log line of a refusal, so the last one is sent through it too.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::agent::router(address, std::sync::Arc::new(database), super::TIME_LIMIT);
+    let serving = tokio::spawn(async move { axum::serve(listener, router).await });
+    let answered = reqwest::Client::new()
+        .post(format!("http://{address}/op/classify"))
+        .header(super::VERSION_HEADER, crate::ops::VERSION)
+        .bearer_auth(key.key.expose())
+        .json(&serde_json::json!({ "transactions": [{
+            "scope": "merchant",
+            "transaction": second,
+            "category": 1,
+            "merchant_text": "Sentinel  Merchant",
+        }] }))
+        .send()
+        .await
+        .unwrap();
+    seen.push_str(&answered.text().await.unwrap());
+    serving.abort();
+    let logged = captured.text();
+    assert!(logged.contains("rule_exists"), "{logged}");
+    seen.push_str(&logged);
 
     assert_eq!(
         codes,
