@@ -105,7 +105,7 @@ impl Database {
             readers: worker::Worker::closed("bagang-reader"),
             writer: worker::Worker::closed("bagang-writer"),
             path: path.to_path_buf(),
-            maintenance: tokio::sync::Mutex::new(()),
+            maintenance: Arc::new(tokio::sync::Mutex::new(())),
             environment: tokio::sync::Mutex::new(()),
             newer: std::sync::Mutex::new(Some(newer)),
             steps,
@@ -123,11 +123,12 @@ impl Database {
         backup: &Path,
         keys: Option<Environment>,
     ) -> Result<Vec<LostConnection>, RestoreError> {
+        // A check that waits holds no thread, as a running backup or restore needs one. The guard goes to the thread, so it is not released early when the caller goes away.
+        let one_at_a_time = Arc::clone(&self.maintenance).lock_owned().await;
         let database = Arc::clone(self);
         let backup = backup.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            // Held by this thread, so it is not released early when the caller goes away.
-            let _one_at_a_time = database.maintenance.blocking_lock();
+            let _one_at_a_time = one_at_a_time;
             let checked = database.check(&backup, keys)?;
             if database.newer().is_none()
                 && let Some(id) = carried(&database.path)?.open_sign_in
@@ -150,7 +151,7 @@ impl Database {
         accepted: &[ConnectionId],
         now: Timestamp,
     ) -> Result<Restored, RestoreError> {
-        let _one_at_a_time = self.maintenance.lock().await;
+        let one_at_a_time = Arc::clone(&self.maintenance).lock_owned().await;
         let database = Arc::clone(self);
         let (backup, backups, accepted) = (
             backup.to_path_buf(),
@@ -158,6 +159,7 @@ impl Database {
             accepted.to_vec(),
         );
         tokio::task::spawn_blocking(move || {
+            let _one_at_a_time = one_at_a_time;
             database.restore_now(&backup, &backups, keys, &accepted, now)
         })
         .await
@@ -171,7 +173,7 @@ impl Database {
         self.check_copy(backup, &copy.0, keys, None)
     }
 
-    /// Copies the backup at `backup` to a temporary file beside the database, once `open_backup` and `stated_length` accept it, and syncs the copy. It is not copied when that would leave less free than the current database takes, so a large file cannot fill the disk the engine writes to.
+    /// Copies the backup at `backup` to a temporary file beside the database, once `open_backup` and `stated_length` accept it. The copy is judged by its own header again, as a program can write to the backup meanwhile. It is not copied when that would leave less free than the current database takes, so a large file cannot fill the disk the engine writes to.
     fn copy_of(&self, backup: &Path) -> Result<Temporary, RestoreError> {
         let mut shared = self.path.clone().into_os_string();
         shared.push("-shm");
@@ -180,6 +182,7 @@ impl Database {
         let current = fs::metadata(&self.path).map_err(internal)?.len();
         let copy = Temporary::create(&self.path).map_err(internal)?;
         let mut into = fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .open(&copy.0)
             .map_err(internal)?;
@@ -191,7 +194,7 @@ impl Database {
             .into());
         }
         std::io::copy(&mut from.take(length), &mut into).map_err(internal)?;
-        into.sync_all().map_err(internal)?;
+        stated_length(backup, &into)?;
         Ok(copy)
     }
 
@@ -310,12 +313,7 @@ const LIVE_DATABASE: &str = "it is a live database, not a backup";
 /// Why a file that SQLite cannot read is refused.
 const NOT_A_DATABASE: &str = "it is not a database";
 
-/// Whether `path`, or the file a symbolic link there names, exists and is not a regular file.
-fn not_regular(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|metadata| !metadata.is_file())
-}
-
-/// Opens the backup at `file` for reading. A file named by a relative path, one that cannot be opened, one that is not a regular file, and one of `live`, the live database and its shared memory file, are refused. The file is opened without waiting, as a named pipe would otherwise wait for a writer, and it is judged by the open file, so a path replaced meanwhile is judged by what is read.
+/// Opens the backup at `file` for reading. A file named by a relative path, one that cannot be opened, one that is not a regular file, and one of `live`, the live database and its shared memory file, are refused. It is judged by its path first and then again by the open file, so a path replaced meanwhile is judged by what is read. It is opened without waiting, as a named pipe that replaced it would otherwise wait for a writer.
 ///
 /// SQLite drops its locks on a file when this process closes any handle to it. So a live file is refused by its path before it is opened, and one that replaced the path just after that is refused with its handle left open for good.
 fn open_backup(file: &Path, live: &[&Path]) -> Result<fs::File, RestoreError> {
@@ -332,21 +330,20 @@ fn open_backup(file: &Path, live: &[&Path]) -> Result<fs::File, RestoreError> {
     if !file.is_absolute() {
         return Err(refuse("name it by its full path"));
     }
-    if fs::metadata(file).is_ok_and(|named| is_live(&named)) {
+    let unreadable = |_| refuse("it cannot be read");
+    let named = fs::metadata(file).map_err(unreadable)?;
+    if is_live(&named) {
         return Err(refuse(LIVE_DATABASE));
+    }
+    // Opening a device can act on it.
+    if !named.is_file() {
+        return Err(refuse(NOT_REGULAR));
     }
     let from = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits().cast_signed())
         .open(file)
-        .map_err(|_| {
-            // A socket cannot be opened at all.
-            refuse(if not_regular(file) {
-                NOT_REGULAR
-            } else {
-                "it cannot be read"
-            })
-        })?;
+        .map_err(unreadable)?;
     let opened = from.metadata().map_err(internal)?;
     if is_live(&opened) {
         // The raw handle closes nothing when it is dropped.
@@ -359,7 +356,7 @@ fn open_backup(file: &Path, live: &[&Path]) -> Result<fs::File, RestoreError> {
     Ok(from)
 }
 
-/// The length of the database in `from`, the open backup at `file`, as its header states it: the page size times the number of pages. Refused by the header alone, before anything is copied, are a file that is not a SQLite database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), and one of another length than it states. SQLite is not asked for the mode, as it makes two more files beside such a database when it reads it, and leaves them there.
+/// The length of the database in `from`, the open backup at `file` or a copy of it, as its header states it: the page size times the number of pages. Refused by the header alone are a file that is not a SQLite database, one in write-ahead mode, which is a live database and not a backup (ADR-0017 decision 5), and one of another length than it states. SQLite is not asked for the mode, as it makes two more files beside such a database when it reads it, and leaves them there.
 fn stated_length(file: &Path, from: &fs::File) -> Result<u64, RestoreError> {
     let refuse = |reason| RestoreError::NotABackup {
         file: file.to_path_buf(),
