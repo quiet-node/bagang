@@ -446,7 +446,7 @@ impl Live {
         Err(ended)
     }
 
-    /// The two legs after a first sync, in their order, and the result of each. The backup is made before anything posts, so its bookmark is older than what the first of them stores. When nothing posted since the backup, a restore of it proves nothing, so the second is skipped.
+    /// The pending post and the restore, the two legs this method runs after a first sync, in their order, and the result of each; the repair leg runs after them, from the round trip itself. The backup is made before anything posts, so its bookmark is older than what the first of them stores. When nothing posted since the backup, a restore of it proves nothing, so the second is skipped.
     async fn post_then_restore(
         &self,
         connection: ConnectionId,
@@ -512,7 +512,7 @@ impl Live {
             .collect()
     }
 
-    /// A sync after a restore: the real `restore` puts back `file`, the backup made before the last leg, and its older bookmark. The poll's own sync then runs until one changes nothing, 18 times at most, and what is counted must be what was counted just before the restore: the same identifiers with the same amounts, so the same total. Plaid can add purchases meanwhile, so an identifier the engine had not linked before the restore is left out, and so is one that was still pending. A purchase Plaid sends under a new identifier is a new one here, since two real purchases can be equal in everything else; the old identifier it replaces must then no longer count. So a purchase counted a second time under an identifier never seen before is not detected. Each transaction a sync skips as unreadable must be refused for a sub-cent amount, as in the first sync. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
+    /// A sync after a restore: the real `restore` puts back `file`, the backup made before the last leg, and its older bookmark. The poll's own sync then runs until one changes nothing, 18 times at most, and what is counted must be what was counted just before the restore: the same identifiers with the same amounts, so the same total. Plaid can add purchases meanwhile, so an identifier the engine had not linked before the restore is left out, and so is one that was still pending. A purchase Plaid sends under a new identifier is a new one here, since two real purchases can be equal in everything else. Every identifier counted just before the restore must still count after it with the same amount, even when Plaid sends that purchase again under a new identifier; one that no longer counts fails the leg. So a purchase counted a second time under an identifier never seen before is not detected. Each transaction a sync skips as unreadable must be refused for a sub-cent amount, as in the first sync. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
     async fn sync_after_restore(
         &self,
         connection: ConnectionId,
