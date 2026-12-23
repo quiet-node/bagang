@@ -248,13 +248,6 @@ pub(crate) enum StorageError {
         transaction: TransactionId,
         of: TransactionId,
     },
-    /// The owner's exclusion of `import` would leave `transaction`, which a live source reports, counted nowhere: it is marked as a duplicate of `of`, and the transaction its marks lead to would no longer be counted (ADR-0006 decision 15).
-    #[error("excluding the import would leave a purchase a live source reports counted nowhere")]
-    ExclusionLeavesUncounted {
-        import: ImportId,
-        transaction: TransactionId,
-        of: TransactionId,
-    },
     /// The owner's exclusion of `import` would leave a purchase counted, on `transactions`, more often than the live source that reports the most of its copies (ADR-0006 decision 17).
     #[error("excluding the import would count a purchase more often than a live source reports it")]
     ExclusionWouldCountTwice {
