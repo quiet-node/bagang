@@ -4956,7 +4956,7 @@ fn apply(database: &Database, model: &mut Model, step: OwnerStep) -> Result<(), 
     Ok(())
 }
 
-/// The owner's steps that the hint of `error`, the refusal of `refused`, names in the state `conn` reads (the hints in `crate::ops`, ADR-0006 decisions 13 and 17), and whether the hint then sends the refused step again. No steps and no retry where no other import reports a copy named: the import stays as it is, and the count already holds what the sources report. Fails when the refusal is one no hint answers.
+/// The owner's steps that the hint of `error`, the refusal of `refused`, names in the state `conn` reads (the hints in `crate::ops`, ADR-0006 decision 13), and whether the hint then sends the refused step again. No steps and no retry where no other import reports a copy named: the import stays as it is, and the count already holds what the sources report. Fails when the refusal is one no hint answers.
 fn hinted(
     conn: &rusqlite::Connection,
     model: &Model,
@@ -4981,10 +4981,6 @@ fn hinted(
                 .ok_or_else(|| format!("{batch:?} is no exclusion the model holds"))?;
             (*import, transactions)
         }
-        (
-            OwnerStep::Exclude(import),
-            StorageError::ExclusionWouldCountTwice { transactions, .. },
-        ) => (import, transactions),
         _ => return Err(none()),
     };
     // Exclude another import that reports one of them, then take the refused step again.

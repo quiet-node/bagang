@@ -546,12 +546,12 @@ fn a_storage_error_maps_to_its_code() {
         transactions: vec![TransactionId(1), TransactionId(3)],
     }
     .hint();
-    for said in [
-        "exclude another import that reports one of them first, then exclude this import again",
-        "each of those exclusions is refused too, the import stays live until the provider corrects or removes its purchase",
-    ] {
-        assert!(hint.contains(said), "{hint}");
-    }
+    assert!(
+        hint.ends_with(
+            "exclude another import that reports one of them first, then exclude this import again"
+        ),
+        "{hint}"
+    );
     let separation = OpError::from(StorageError::SeparationWouldCountTwice {
         transaction: TransactionId(1),
         from: TransactionId(3),

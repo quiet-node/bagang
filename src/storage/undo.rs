@@ -256,6 +256,37 @@ impl Journal<'_> {
         Ok(undone)
     }
 
+    /// Takes back each category that `target`, the exclusion of an import, carried over from a transaction that is counted again, so the category stands on that one alone, as before `target`. A category carried from a transaction that is still not counted stays, and one changed since is left as it is.
+    pub(super) fn take_back_carried(
+        &mut self,
+        target: BatchId,
+        undone: &mut Undone,
+    ) -> Result<(), StorageError> {
+        let carried = {
+            let mut statement = self.tx.prepare(
+                "SELECT transaction_id, old_value, new_value FROM journal_entries
+                 WHERE batch_id = ?1 AND field = 'category'
+                     AND EXISTS (SELECT 1 FROM counted_transactions
+                                 WHERE id = json_extract(new_value, '$.carried_from'))
+                 ORDER BY id",
+            )?;
+            let rows = statement.query_map(params![target.0], |row| {
+                Ok((
+                    TransactionId(row.get(0)?),
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (transaction, old, new) in carried {
+            let old = parse_category(old.as_deref())?;
+            let new = parse_category(new.as_deref())?;
+            self.restore(target, transaction, old, new, None, undone)?;
+        }
+        Ok(())
+    }
+
     /// Every journal entry of `batch`, in the order written.
     fn changes(&self, batch: BatchId) -> Result<Vec<Change>, StorageError> {
         let mut statement = self.tx.prepare(

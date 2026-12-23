@@ -615,6 +615,43 @@ struct Held {
     facts: Facts,
 }
 
+/// Every provider link that the batch ?1 moved to another transaction: the link the identifier had before the batch, when that one ended, the link it had after the batch, and whether the bank changed either since. A link the batch both made and ended lies between the two and is left out.
+const LINKS_MOVED: &str = "
+    WITH own AS (
+        SELECT transaction_link_id AS link, MAX(field IS NULL) AS made, MAX(field IS NOT NULL) AS ended
+        FROM journal_entries
+        WHERE batch_id = ?1 AND transaction_link_id IS NOT NULL
+        GROUP BY transaction_link_id
+    ),
+    moved AS (
+        SELECT first.id AS first, first.transaction_id AS first_transaction, first.removed_at AS first_removed_at,
+            last.id AS last, last.transaction_id AS last_transaction, last.removed_at AS last_removed_at,
+            first.provider_connection_id AS connection, first.provider_account AS account
+        FROM own AS before
+        JOIN transaction_links AS first ON first.id = before.link
+        JOIN own AS after ON after.made AND NOT after.ended
+        JOIN transaction_links AS last ON last.id = after.link
+            AND last.provider_connection_id = first.provider_connection_id
+            AND last.provider_account = first.provider_account
+            AND last.source_identifier = first.source_identifier
+        WHERE before.ended AND NOT before.made
+    )
+    SELECT first, first_removed_at, last,
+        first_removed_at IS NULL
+        OR last_removed_at IS NOT NULL
+        OR EXISTS (
+            SELECT 1 FROM journal_entries
+            WHERE batch_id > ?1 AND transaction_id IN (first_transaction, last_transaction)
+                AND field IN ('account', 'amount', 'posted_date', 'authorized_date', 'description', 'state')
+        )
+        OR EXISTS (
+            SELECT 1 FROM transaction_links AS other
+            WHERE other.transaction_id = first_transaction AND other.provider_connection_id = connection
+                AND other.provider_account = account AND other.removed_at IS NULL
+                AND other.id NOT IN (SELECT last FROM moved)
+        )
+    FROM moved ORDER BY first";
+
 /// A provider link: the feed it names and the identifier it holds.
 struct ProviderLink {
     link: LinkId,
@@ -1353,16 +1390,7 @@ impl Journal<'_> {
         }
         let revived = held.removed_at.is_some();
         if let Some(removed_at) = held.removed_at {
-            self.tx.execute(
-                "UPDATE transaction_links SET removed_at = NULL WHERE id = ?1",
-                params![held.link.0],
-            )?;
-            self.record(
-                Record::TransactionLink(held.link),
-                Some("removed_at"),
-                Some(&json!(removed_at)),
-                None,
-            )?;
+            self.reopen(held.link, removed_at)?;
         }
         Ok(changed || revived)
     }
@@ -1514,6 +1542,50 @@ impl Journal<'_> {
             None,
             Some(&json!(self.now)),
         )
+    }
+
+    /// Makes `link`, marked removed at `removed_at`, live again, and journals it.
+    fn reopen(&mut self, link: LinkId, removed_at: i64) -> Result<(), StorageError> {
+        self.tx.execute(
+            "UPDATE transaction_links SET removed_at = NULL WHERE id = ?1",
+            params![link.0],
+        )?;
+        self.record(
+            Record::TransactionLink(link),
+            Some("removed_at"),
+            Some(&json!(removed_at)),
+            None,
+        )
+    }
+
+    /// Moves every link that `target`, the exclusion of an import, moved back to the transaction it came from (ADR-0006 decision 17). When the bank changed any of them since, none moves back: a link that ended since, a bank fact that changed on either transaction, or a feed that reports the first transaction again. The first link would then bring back a purchase or an amount the bank no longer reports, or a second link of one feed.
+    pub(super) fn move_links_back(&mut self, target: super::BatchId) -> Result<(), StorageError> {
+        let moved = {
+            let mut statement = self.tx.prepare(LINKS_MOVED)?;
+            let rows = statement.query_map(params![target.0], |row| {
+                Ok((
+                    LinkId(row.get(0)?),
+                    row.get::<_, Option<i64>>(1)?,
+                    LinkId(row.get(2)?),
+                    row.get::<_, bool>(3)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if moved.iter().any(|(_, _, _, changed)| *changed) {
+            return Ok(());
+        }
+        // Every link ends before one reopens, because a feed links a transaction, and an identifier a feed gives, only once at a time.
+        for (_, _, last, _) in &moved {
+            self.end(*last)?;
+        }
+        for (first, removed_at, _, _) in &moved {
+            let removed_at = removed_at.ok_or_else(|| {
+                StorageError::Internal("a link that has to move back never ended".into())
+            })?;
+            self.reopen(*first, removed_at)?;
+        }
+        Ok(())
     }
 
     /// Gives `to`, when it has no category, `category`, which `from` held, with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to` (ADR-0023 decision 28).
