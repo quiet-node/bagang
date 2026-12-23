@@ -1091,7 +1091,7 @@ impl Journal<'_> {
         Ok(matched)
     }
 
-    /// Whether `reported`, sent by `feed` under `identifier`, would change a transaction that another source also reports. A new account, amount or posted date, or a return to pending, never rewrites a transaction that a file import, excluded or not, another connection, or another feed of this connection under another identifier links, whatever the state of that link (ADR-0006 decision 14). And a transaction that a live feed of this connection reports under another identifier is that purchase, not this one. A link under `identifier` from another feed of this connection is an earlier report of the same purchase, not another source.
+    /// Whether `reported`, sent by `feed` under `identifier`, would change a transaction that another source also reports. A new account, amount or posted date, or a return to pending, never rewrites a transaction that a file import, excluded or not, or another connection links, whatever the state of that link, or that another feed of this connection still links under another identifier (ADR-0006 decision 14). And a transaction that a live feed of this connection reports under another identifier is that purchase, not this one. A link of this connection under `identifier`, or one that ended, is an earlier report of the same purchase, not another source.
     fn corrects_shared(
         &self,
         feed: Feed<'_>,
@@ -1106,7 +1106,7 @@ impl Journal<'_> {
                  SELECT 1 FROM transaction_links AS links
                  WHERE links.transaction_id = ?1 AND (
                      (?5 AND (links.provider_connection_id IS NOT ?2
-                         OR (links.provider_account <> ?3 AND links.source_identifier <> ?4)))
+                         OR (links.provider_account <> ?3 AND links.source_identifier <> ?4 AND links.removed_at IS NULL)))
                      OR (links.provider_connection_id = ?2 AND links.source_identifier <> ?4 AND links.removed_at IS NULL
                          AND EXISTS (
                              SELECT 1 FROM accounts
