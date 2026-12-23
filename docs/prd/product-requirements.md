@@ -16,6 +16,7 @@
 - **Amended:** 2026-12-22, a key removed in the database a restore replaces stays removed (Restore; [ADR-0017](../decisions/0017-data-folder-backups-and-upgrades.md) decision 15, #314)
 - **Amended:** 2026-12-22, by the owner's decision in chat on 2026-12-22 version one serves one person with one login per bank and takes accounts and transactions only from Plaid; file import, kept on 2026-12-08, and accounts made by hand are to be switched off with their code kept, and an account learned after the first sign-in is held until the owner answers ([ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md) decision 5, [ADR-0023](../decisions/0023-data-model-and-money-rules.md) decision 1; sections 3 to 8) ([#323](https://github.com/quiet-node/bagang/issues/323))
 - **Amended:** 2026-12-22, the pull request review item points to Keel's README for the rules of a round instead of repeating them ([ADR-0027](../decisions/0027-pull-request-review.md))
+- **Amended:** 2026-12-23, by the owner's decision in chat on that date, the live Plaid Sandbox workflow is started by hand by the owner or the agent that leads the work, before every release and after a merge that changes the bank client, sign-in or sync (bank client, #386)
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
@@ -359,7 +360,7 @@ Decided so far:
 
 - **MCP library:** rmcp, the official Rust library, pinned to one exact version. The engine's own key check, a size limit, and a time limit run before it, and its checks against requests from web pages are switched on. See [ADR-0012](../decisions/0012-mcp-library.md).
 
-- **Bank client:** a small client written in the project for the seven Plaid calls the engine needs. It is tested on every pull request against recorded responses, and against Plaid's live Sandbox in a separate workflow that the owner starts. See [ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md).
+- **Bank client:** a small client written in the project for the seven Plaid calls the engine needs. It is tested on every pull request against recorded responses, and against Plaid's live Sandbox in a separate workflow that the owner or the agent that leads the work starts by hand, before every release and after a merge that changes the bank client, sign-in or sync. See [ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md).
 
 - **Building blocks:** the established standard Rust packages for the runtime, the HTTP server and client, JSON, the command line, errors, logging, and dates. Money is a whole number of cents with checked arithmetic only. The server builds two routers, and the owner router is mounted on the Unix socket only. Certificates are checked by the operating system, and none is pinned. See [ADR-0014](../decisions/0014-standard-building-blocks.md).
 
