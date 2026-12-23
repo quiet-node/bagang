@@ -193,7 +193,7 @@ impl Journal<'_> {
             }
             self.clear(&flag)?;
             match flag {
-                Flag::Excluded(import) => self.nest_again(target, import)?,
+                Flag::Excluded(import) => self.counts_again(target, import)?,
                 Flag::Duplicate { transaction, of } => {
                     self.counted_once(target, transaction, of)?;
                     if let Some((transactions, cause)) = self.counted_too_often(transaction, of)? {
@@ -218,6 +218,20 @@ impl Journal<'_> {
             one_more(&mut undone.restored)?;
         }
         Ok(undone)
+    }
+
+    /// Settles each purchase `import` reports, once the undo of `target`, its exclusion, made it live again (ADR-0006 decision 13). When one is still counted more often than the live source that reports the most of its copies, as [`Self::counted_beyond_reported`] counts them, the undo is refused with its counted copies, and the caller's error rolls the whole batch back.
+    fn counts_again(&mut self, target: BatchId, import: ImportId) -> Result<(), StorageError> {
+        self.settle_import(import)?;
+        let transactions = self.counted_beyond_reported(&self.reached_by(import)?)?;
+        if transactions.is_empty() {
+            return Ok(());
+        }
+        Err(StorageError::UndoWouldCountTwice {
+            batch: target,
+            transactions,
+            cause: CountedTwice::Copies,
+        })
     }
 
     /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction since: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a link move cannot be undone, so it refuses the undo while the kept transaction is not counted, even while the transaction it leads to is not counted either: a source that counts the purchase again there would count it beside `transaction`. A path of link moves alone that leads to a counted copy of `transaction`'s own purchase refuses nothing here: the count decides, as [`Self::counted_beside`] says. Nor does a path of link moves alone that leads to a counted transaction one live source links beside `transaction`: that source reports two purchases, which stay two, so [`Self::counted_too_often`] decides, as [`Self::reported_beside`] says.

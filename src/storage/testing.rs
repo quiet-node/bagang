@@ -564,6 +564,22 @@ pub(crate) fn entries(path: &Path) -> Vec<StoredEntry> {
         .unwrap()
 }
 
+/// An agent key made directly, for the agent's classify and undo.
+pub(crate) fn agent_key(path: &Path) -> super::KeyId {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (1, 'owner', 'create_key')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO keys (name, kind, hash, created_batch_id) VALUES ('claude', 'full', zeroblob(32), last_insert_rowid())",
+        [],
+    )
+    .unwrap();
+    super::KeyId(conn.last_insert_rowid())
+}
+
 /// Makes every later attempt to link a transaction whose provider identifier is `identifier` fail, as a write that fails partway through an update would.
 pub(crate) fn fail_links_to(path: &Path, identifier: &str) {
     let conn = Connection::open(path).unwrap();
