@@ -7,12 +7,13 @@ use crate::app::{
 use crate::import::csv::{AmountColumns, DateFormat, Layout, SignRule};
 use crate::money::Cents;
 use crate::ops::{
-    AnswerSignInRequest, BackupRequest, CategoriesRequest, Change, CloseAccountRequest,
-    ConnectBankRequest, CreateAccountRequest, CreateKeyRequest, EditCategoriesRequest,
-    ExcludeImportRequest, FindRequest, HistoryRequest, ImportCsvRequest, ImportOfxRequest,
-    ListAccountsRequest, ListKeysRequest, OpError, OverviewRequest, RemoveConnectionRequest,
-    RemoveKeyRequest, RepairConnectionRequest, RestoreRequest, SetPlaidKeysRequest, SignInAnswer,
-    SignInRequest, StatusRequest, SyncStatusRequest, VERSION, WorkQueueRequest,
+    AnswerSignInRequest, BackupRequest, BankAccountsRequest, CategoriesRequest, Change,
+    CloseAccountRequest, ConnectBankRequest, CorrectAccountRequest, CreateAccountRequest,
+    CreateKeyRequest, EditCategoriesRequest, ExcludeImportRequest, FindRequest, HistoryRequest,
+    ImportCsvRequest, ImportOfxRequest, ListAccountsRequest, ListKeysRequest, OpError,
+    OverviewRequest, RemoveConnectionRequest, RemoveKeyRequest, RepairConnectionRequest,
+    RestoreRequest, SetPlaidKeysRequest, SignInAnswer, SignInRequest, StatusRequest,
+    SyncStatusRequest, VERSION, WorkQueueRequest,
 };
 use crate::plaid::Environment;
 use crate::secret::Secret;
@@ -22,6 +23,7 @@ use crate::storage::{
     AccountId, CategoryId, CategoryKind, CategoryRequestId, ConnectionId, ImportId, KeyId, KeyKind,
     Place, RuleId, SignInId, TransactionId, TransactionState,
 };
+use anyhow::Context;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -188,15 +190,41 @@ struct Checked {
 #[derive(serde::Deserialize)]
 struct Lost {
     id: ConnectionId,
-    accounts: Vec<LostAccount>,
+    accounts: Vec<StoredAccount>,
 }
 
+/// An account the engine holds, as the command reads it.
 #[derive(serde::Deserialize)]
-struct LostAccount {
+struct StoredAccount {
     id: AccountId,
     name: String,
     institution: Option<String>,
     last_four: Option<String>,
+}
+
+impl StoredAccount {
+    /// The account as the owner reads it, with its identifier.
+    fn text(&self) -> String {
+        let (last_four, institution) = (self.last_four.as_deref(), self.institution.as_deref());
+        format!(
+            "account {}, {}",
+            self.id.0,
+            account_text(&self.name, last_four, institution)
+        )
+    }
+}
+
+/// An account's name, its last digits, and its bank, as the owner reads them. What is missing or blank is left out, and an account with no name is said to have none.
+fn account_text(name: &str, last_four: Option<&str>, institution: Option<&str>) -> String {
+    let known = |text: &str| Some(shown(text).trim().to_owned()).filter(|text| !text.is_empty());
+    let mut text = known(name).unwrap_or_else(|| "an account with no name".to_owned());
+    if let Some(last_four) = last_four.and_then(known) {
+        text.push_str(&format!(" ending in {last_four}"));
+    }
+    if let Some(institution) = institution.and_then(known) {
+        text.push_str(&format!(" at {institution}"));
+    }
+    text
 }
 
 /// What the command says before a restore that loses provider connections: each one with its accounts, then the server's notice. `None` when the restore loses none.
@@ -206,20 +234,7 @@ fn lost_notice(checked: &Checked) -> Option<String> {
     }
     let mut notice = String::from("This restore loses these provider connections:\n");
     for lost in &checked.lost_connections {
-        let accounts: Vec<String> = lost
-            .accounts
-            .iter()
-            .map(|account| {
-                let mut named = format!("account {}, {}", account.id.0, shown(&account.name));
-                if let Some(last_four) = &account.last_four {
-                    named.push_str(&format!(" ending in {}", shown(last_four)));
-                }
-                if let Some(institution) = &account.institution {
-                    named.push_str(&format!(" at {}", shown(institution)));
-                }
-                named
-            })
-            .collect();
+        let accounts: Vec<String> = lost.accounts.iter().map(StoredAccount::text).collect();
         let accounts = if accounts.is_empty() {
             "no account".to_owned()
         } else {
@@ -276,9 +291,9 @@ pub(crate) async fn account(
     }
 }
 
-/// Runs `bagang bank keys`, `connect`, `cancel`, `repair`, or `remove`, owner commands, as [`status`] does.
+/// Runs `bagang bank keys`, `connect`, `cancel`, `repair`, `remove`, or `accounts`, owner commands, as [`status`] does.
 ///
-/// `keys` asks for the environment and the two keys on the terminal, without showing the keys as they are typed, and sends them to the server, which checks them with Plaid and stores them only when they work (ADR-0007 decisions 1 and 3). `connect` runs as [`connect`] says, and `repair` as [`repair`] says.
+/// `keys` asks for the environment and the two keys on the terminal, without showing the keys as they are typed, and sends them to the server, which checks them with Plaid and stores them only when they work (ADR-0007 decisions 1 and 3). `connect` runs as [`connect`] says, `repair` as [`repair`] says, and `accounts` as [`bank_accounts`] says.
 pub(crate) async fn bank(settings: &Settings, command: BankCommand) -> anyhow::Result<ExitCode> {
     match command {
         BankCommand::Keys => {
@@ -297,7 +312,144 @@ pub(crate) async fn bank(settings: &Settings, command: BankCommand) -> anyhow::R
             };
             owner_command(settings, "remove_connection", &request).await
         }
+        BankCommand::Accounts { connection } => {
+            bank_accounts(
+                settings,
+                ConnectionId(connection),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stderr(),
+            )
+            .await
+        }
     }
+}
+
+/// Runs `bagang bank accounts`: writes the accounts of the bank on `prompts`, asks which one to correct as [`ask_correction`] says, and sends that one correction. An answer that names other accounts to look at is also written on `prompts` in words. When the owner corrects none, it prints the list as the answer.
+async fn bank_accounts(
+    settings: &Settings,
+    connection: ConnectionId,
+    input: &mut impl BufRead,
+    prompts: &mut impl Write,
+) -> anyhow::Result<ExitCode> {
+    let request = BankAccountsRequest { connection };
+    let Some(answered) = ask_owner(settings, "bank_accounts", &request).await? else {
+        return Ok(ExitCode::from(UNREACHABLE));
+    };
+    if !answered.ok {
+        return Ok(answered.print());
+    }
+    let listed: Vec<ListedAccount> =
+        serde_json::from_value(answered.body["data"]["accounts"].clone())?;
+    let Some(request) = ask_correction(&listed, input, prompts)? else {
+        return Ok(answered.print());
+    };
+    let Some(answered) = ask_owner(settings, "correct_account", &request).await? else {
+        return Ok(ExitCode::from(UNREACHABLE));
+    };
+    if answered.ok {
+        let unsure = serde_json::from_value(answered.body["data"]["unsure"].clone())?;
+        write_unsure(unsure, prompts)?;
+    }
+    Ok(answered.print())
+}
+
+/// Writes the accounts of `unsure` on `prompts` after [`UNSURE`], or nothing when there is none.
+fn write_unsure(unsure: Vec<StoredAccount>, prompts: &mut impl Write) -> std::io::Result<()> {
+    if unsure.is_empty() {
+        return Ok(());
+    }
+    let unsure: Vec<String> = unsure.iter().map(StoredAccount::text).collect();
+    writeln!(prompts, "{UNSURE}: {}", unsure.join("; "))
+}
+
+/// What `bagang bank accounts` says before the other accounts that shared a purchase with the corrected one.
+const UNSURE: &str = "These accounts reported some of the same purchases. If the bank's account of one of them is wrong too, the total can be too high until you correct it with this command";
+
+/// One account of a bank, as `bagang bank accounts` reads it.
+#[derive(serde::Deserialize)]
+struct ListedAccount {
+    connection: ConnectionId,
+    provider_account: String,
+    ended: bool,
+    name: String,
+    last_four: Option<String>,
+    account: StoredAccount,
+    choices: Vec<StoredAccount>,
+}
+
+/// What `bagang bank accounts` says when the list is empty.
+const NO_ACCOUNT: &str = "The engine holds no account of this bank.";
+
+/// The error of an answer that is not one of the numbers a question lists.
+const NOT_LISTED: &str = "the answer is not one of the listed numbers; nothing was corrected";
+
+/// Writes the accounts of `listed` on `prompts` with the stored account each belongs to, asks which one to correct, then which account it belongs to instead, and reads both answers from `input`, a line each. `None` when the list is empty, or when the first answer is empty or the input ends there. Any other answer that is not a listed number is an error, and so is the end of the input at the second question.
+fn ask_correction(
+    listed: &[ListedAccount],
+    input: &mut impl BufRead,
+    prompts: &mut impl Write,
+) -> anyhow::Result<Option<CorrectAccountRequest>> {
+    if listed.is_empty() {
+        writeln!(prompts, "{NO_ACCOUNT}")?;
+        return Ok(None);
+    }
+    writeln!(
+        prompts,
+        "The bank's accounts, and the stored account each belongs to:"
+    )?;
+    for (index, bank) in listed.iter().enumerate() {
+        writeln!(
+            prompts,
+            "{}. {}{}: belongs to {}",
+            index + 1,
+            account_text(&bank.name, bank.last_four.as_deref(), None),
+            if bank.ended {
+                " (no longer reported)"
+            } else {
+                ""
+            },
+            bank.account.text()
+        )?;
+    }
+    write!(
+        prompts,
+        "Answer the number of the account to correct, or press Enter to change nothing: "
+    )?;
+    prompts.flush()?;
+    let mut answer = String::new();
+    if input.read_line(&mut answer)? == 0 {
+        writeln!(prompts)?;
+    }
+    if answer.trim().is_empty() {
+        return Ok(None);
+    }
+    let bank = listed_index(&answer)
+        .and_then(|index| listed.get(index))
+        .context(NOT_LISTED)?;
+    writeln!(prompts, "It can belong to one of these instead:")?;
+    for (index, choice) in bank.choices.iter().enumerate() {
+        writeln!(prompts, "{}. {}", index + 1, choice.text())?;
+    }
+    writeln!(prompts, "{}. a new account", bank.choices.len() + 1)?;
+    write!(prompts, "Answer the number of the right one: ")?;
+    prompts.flush()?;
+    let index = listed_index(&read_line(input)?).context(NOT_LISTED)?;
+    let to = if index == bank.choices.len() {
+        None
+    } else {
+        Some(bank.choices.get(index).context(NOT_LISTED)?.id)
+    };
+    Ok(Some(CorrectAccountRequest {
+        connection: bank.connection,
+        provider_account: bank.provider_account.clone(),
+        from: bank.account.id,
+        to,
+    }))
+}
+
+/// The position in a list numbered from 1 that `answer` names.
+fn listed_index(answer: &str) -> Option<usize> {
+    answer.trim().parse::<usize>().ok()?.checked_sub(1)
 }
 
 /// Reads the Plaid keys through the guided prompt on the terminal.

@@ -1,8 +1,8 @@
 //! Accounts as stored (ADR-0023 decision 1, ADR-0024 decisions 12 and 13): created and closed through the journal, never deleted.
 
 use super::journal::Record;
-use super::{Journal, Reader, StorageError};
-use rusqlite::{OptionalExtension, params};
+use super::{ConnectionId, Journal, Reader, StorageError};
+use rusqlite::{OptionalExtension, Row, params};
 use serde_json::json;
 
 /// An account's identifier.
@@ -33,7 +33,56 @@ pub(crate) struct Account {
     pub(crate) closed: bool,
 }
 
+impl Account {
+    /// The account of a row whose first columns are the identifier, name, institution, last four digits, and whether it is closed.
+    pub(super) fn stored(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: AccountId(row.get(0)?),
+            name: row.get(1)?,
+            institution: row.get(2)?,
+            last_four: row.get(3)?,
+            closed: row.get(4)?,
+        })
+    }
+}
+
 impl Journal<'_> {
+    /// Opens or closes `account`, and gives it the feed `feed`, a connection and the provider's identifier for the account, or none. Journals each field that changes.
+    pub(super) fn set_feed(
+        &mut self,
+        account: AccountId,
+        feed: Option<(ConnectionId, &str)>,
+        closed: bool,
+    ) -> Result<(), StorageError> {
+        let old: (bool, Option<i64>, Option<String>) = self.tx.query_row(
+            "SELECT closed, provider_connection_id, provider_account FROM accounts WHERE id = ?1",
+            params![account.0],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let (connection, provider_account) = feed
+            .map(|(connection, account)| (connection.0, account))
+            .unzip();
+        self.tx.execute(
+            "UPDATE accounts SET closed = ?1, provider_connection_id = ?2, provider_account = ?3 WHERE id = ?4",
+            params![closed, connection, provider_account, account.0],
+        )?;
+        for (field, old, new) in [
+            ("closed", json!(old.0), json!(closed)),
+            ("provider_connection", json!(old.1), json!(connection)),
+            ("provider_account", json!(old.2), json!(provider_account)),
+        ] {
+            if old != new {
+                self.record(
+                    Record::Account(account),
+                    Some(field),
+                    Some(&old),
+                    Some(&new),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Stores a new open account with no provider, and journals the new row under its column names.
     pub(crate) fn create_account(&mut self, name: &str) -> Result<AccountId, StorageError> {
         self.tx
@@ -96,15 +145,7 @@ impl Reader<'_> {
         let from = from.map_or(i64::MIN, |account| account.0);
         let limit =
             i64::try_from(limit).map_err(|error| StorageError::Internal(Box::new(error)))?;
-        let rows = statement.query_map(params![from, limit], |row| {
-            Ok(Account {
-                id: AccountId(row.get(0)?),
-                name: row.get(1)?,
-                institution: row.get(2)?,
-                last_four: row.get(3)?,
-                closed: row.get(4)?,
-            })
-        })?;
+        let rows = statement.query_map(params![from, limit], Account::stored)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

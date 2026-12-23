@@ -804,7 +804,7 @@ impl super::Journal<'_> {
     }
 
     /// Creates an open account of `connection`, and journals the new row.
-    fn connected_account(
+    pub(super) fn connected_account(
         &mut self,
         connection: ConnectionId,
         account: &NewAccount,
@@ -840,42 +840,19 @@ impl super::Journal<'_> {
         connection: ConnectionId,
         account: &NewAccount,
     ) -> Result<AccountId, StorageError> {
-        let found = self
-            .tx
-            .query_row(
-                "SELECT accounts.provider_connection_id, accounts.provider_account
-                 FROM accounts LEFT JOIN provider_connections ON provider_connections.id = accounts.provider_connection_id
+        let fits: bool = self.tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM accounts LEFT JOIN provider_connections ON provider_connections.id = accounts.provider_connection_id
                  WHERE accounts.id = ?1 AND accounts.closed = 1 AND accounts.institution = ?2 AND accounts.last_four = ?3
-                   AND (accounts.provider_connection_id IS NULL OR provider_connections.removed_at IS NOT NULL)",
-                params![closed.0, account.institution, account.last_four],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
-            .optional()?
-            .ok_or(StorageError::SignInAnswersInvalid)?;
-        let (old_connection, old_account) = found;
-        self.tx.execute(
-            "UPDATE accounts SET closed = 0, provider_connection_id = ?1, provider_account = ?2 WHERE id = ?3",
-            params![connection.0, account.provider_account, closed.0],
+                     AND (accounts.provider_connection_id IS NULL OR provider_connections.removed_at IS NOT NULL)
+             )",
+            params![closed.0, account.institution, account.last_four],
+            |row| row.get(0),
         )?;
-        let record = Record::Account(closed);
-        self.record(
-            record,
-            Some("closed"),
-            Some(&json!(true)),
-            Some(&json!(false)),
-        )?;
-        self.record(
-            record,
-            Some("provider_connection"),
-            Some(&json!(old_connection)),
-            Some(&json!(connection.0)),
-        )?;
-        self.record(
-            record,
-            Some("provider_account"),
-            Some(&json!(old_account)),
-            Some(&json!(account.provider_account)),
-        )?;
+        if !fits {
+            return Err(StorageError::SignInAnswersInvalid);
+        }
+        self.set_feed(closed, Some((connection, &account.provider_account)), false)?;
         Ok(closed)
     }
 }

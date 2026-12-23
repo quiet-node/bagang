@@ -61,8 +61,8 @@ pub(crate) use sign_in::{
     RepairEnd, SignIn, SignInId, SignInKind, SignInState,
 };
 pub(crate) use sync::{
-    Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId, SyncFailure,
-    TransactionId,
+    Applied, BankAccount, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId,
+    SyncFailure, TransactionId,
 };
 pub(crate) use sync_status::{AccountStatus, LoadingConnection};
 #[cfg(test)]
@@ -279,6 +279,15 @@ pub(crate) enum StorageError {
     /// The bank of an answering connect has this live connection by now, so the connect was refused and ended (ADR-0013 decision 5).
     #[error("the bank is already connected")]
     BankAlreadyConnected(ConnectionId),
+    /// The account chosen for a bank's account is of another bank (issue #329).
+    #[error("the chosen account is of another bank")]
+    AccountOfAnotherBank,
+    /// The account chosen for a bank's account is one that a connected bank reports (issue #329).
+    #[error("a connected bank reports the chosen account")]
+    AccountReportedAlready,
+    /// The bank's account does not belong to the account that the owner's list showed (issue #329).
+    #[error("the bank account changed since it was listed")]
+    BankAccountChanged,
 }
 
 impl From<rusqlite::Error> for StorageError {

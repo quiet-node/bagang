@@ -74,6 +74,8 @@ pub(crate) enum Operation {
         )
     )]
     SeparatePurchases,
+    /// The owner's batch that says which stored account a bank's account belongs to (issue #329). The same command with the earlier account changes it back; no undo does.
+    CorrectAccount,
 }
 
 impl Operation {
@@ -99,6 +101,7 @@ impl Operation {
             Self::Correct => "correct",
             Self::MarkDuplicate => "mark_duplicate",
             Self::SeparatePurchases => "separate_purchases",
+            Self::CorrectAccount => "correct_account",
         }
     }
 }

@@ -20,6 +20,9 @@ const OWNER_UNDOABLE: [Operation; 3] = [
 /// Why the owner's undo refuses a batch that no record lets the owner undo.
 pub(crate) const NOT_AN_OWNER_UNDO: &str = "the owner undoes only a batch that excluded an import, closed an account, or applied an approved category change";
 
+/// Why the owner's undo refuses a correction of the stored account a bank's account belongs to: the same command gives the earlier account back (issue #329).
+pub(crate) const ACCOUNT_CORRECTED: &str = "a correction of a bank account is changed back with the command that made it: run bagang bank accounts again and choose the earlier account";
+
 /// Why the owner's undo refuses the batch that applied an approved creation of a category: a category is never removed, and one made by mistake is merged into another (ADR-0003 decision 5, ADR-0009 decision 5).
 pub(crate) const CATEGORY_CREATED: &str =
     "a category the owner approved is never removed; merge a category made by mistake into another";
@@ -162,7 +165,11 @@ impl Journal<'_> {
         if actor != "owner" || !accepted.iter().any(|made| made.name() == operation) {
             return Err(StorageError::BatchNotUndoable {
                 batch: target,
-                reason: NOT_AN_OWNER_UNDO,
+                reason: if operation == Operation::CorrectAccount.name() {
+                    ACCOUNT_CORRECTED
+                } else {
+                    NOT_AN_OWNER_UNDO
+                },
             });
         }
         if let Some(by) = undone_by {

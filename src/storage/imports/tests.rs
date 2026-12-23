@@ -6232,6 +6232,7 @@ every_operation!(
     Correct,
     MarkDuplicate,
     SeparatePurchases,
+    CorrectAccount,
 );
 
 /// The steps that stand for the batches of `operation`, each with its weight. The match has no wildcard arm, so a new operation with no steps here does not compile (#212). Syncs, imports, removals and classifications weigh more, so that runs often reach a link that moves from a copy with a category to one without.
@@ -6304,6 +6305,8 @@ fn steps_of(operation: Operation) -> Vec<(u32, BoxedStrategy<Step>)> {
         Operation::RemoveConnection => vec![(1, Just(Step::Reconnect).boxed())],
         // The first connection is made before the steps; a new one is Reconnect's, under RemoveConnection.
         Operation::ConnectBank => vec![],
+        // The property of corrections in `src/storage/sync/tests/correct.rs` orders it among syncs and imports.
+        Operation::CorrectAccount => vec![],
         // These change no count: keys, categories and their requests, an account made or closed with its transactions still counted, and a repaired connection. A restore replaces the whole database, which the backup and restore tests cover.
         Operation::CreateKey
         | Operation::RemoveKey

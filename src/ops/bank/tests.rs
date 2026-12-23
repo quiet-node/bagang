@@ -1,11 +1,14 @@
 use super::{
-    AnswerSignInRequest, ConnectBankRequest, RemoveConnectionRequest, RepairConnectionRequest,
-    SignInAnswer, SignInRequest, account_name, answer_sign_in, cancel_sign_in, connect_bank,
-    remove_connection, repair_connection, sign_in,
+    AnswerSignInRequest, BankAccounts, BankAccountsRequest, ConnectBankRequest,
+    CorrectAccountRequest, CorrectedAccount, RemoveConnectionRequest, RepairConnectionRequest,
+    SignInAnswer, SignInRequest, account_name, answer_sign_in, bank_accounts, cancel_sign_in,
+    connect_bank, correct_account, remove_connection, repair_connection, sign_in,
 };
+use crate::bank_text::BankText;
+use crate::money::Cents;
 use crate::ops::{Caller, OpError};
-use crate::plaid::Bank;
 use crate::plaid::tests::{Fake, Reply, fixture, serve};
+use crate::plaid::{Bank, Changes, History, Skipped, Transaction};
 use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::testing::{
@@ -709,10 +712,26 @@ fn the_requests_refuse_unknown_fields() {
     let request = r#"{"connection": 1}"#;
     assert!(serde_json::from_str::<RepairConnectionRequest>(request).is_ok());
     assert!(serde_json::from_str::<RemoveConnectionRequest>(request).is_ok());
+    assert!(serde_json::from_str::<BankAccountsRequest>(request).is_ok());
     for request in [r#"{}"#, r#"{"connection": 1, "x": 1}"#] {
         assert!(serde_json::from_str::<RepairConnectionRequest>(request).is_err());
         assert!(serde_json::from_str::<RemoveConnectionRequest>(request).is_err());
+        assert!(serde_json::from_str::<BankAccountsRequest>(request).is_err());
     }
+    let correction = r#"{"connection": 1, "provider_account": "a", "from": 2"#;
+    for (rest, to) in [
+        ("}", None),
+        (r#", "to": null}"#, None),
+        (r#", "to": 3}"#, Some(AccountId(3))),
+    ] {
+        let request: CorrectAccountRequest =
+            serde_json::from_str(&format!("{correction}{rest}")).unwrap();
+        assert_eq!(request.to, to, "{rest}");
+    }
+    assert!(
+        serde_json::from_str::<CorrectAccountRequest>(&format!(r#"{correction}, "x": 1}}"#))
+            .is_err()
+    );
 }
 
 impl Setup {
@@ -1308,4 +1327,238 @@ async fn a_removed_connection_s_pending_purchase_leaves_the_pending_line_and_a_r
         (posted.category, posted.category_set_by, posted.counted),
         (Some(food), Some(carried), true)
     );
+}
+
+impl Setup {
+    /// A connected bank that reports a checking account and a card, each stored as a new account.
+    async fn connected(&self) -> storage::Connected {
+        let session = self.answering().await;
+        let fake = serve(vec![accounts_with_masks("item-placeholder-1")]).await;
+        self.answer(
+            &bank_of(&fake),
+            session,
+            vec![
+                answer("account-checking-1", None),
+                answer("account-card-1", None),
+            ],
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn bank_accounts(&self, connection: ConnectionId) -> Result<BankAccounts, OpError> {
+        let request = BankAccountsRequest { connection };
+        bank_accounts(&self.database, Caller::Owner, request).await
+    }
+
+    /// Corrects the checking account of `connection` from `from` to `to`.
+    async fn correct(
+        &self,
+        connection: ConnectionId,
+        from: AccountId,
+        to: Option<AccountId>,
+    ) -> Result<CorrectedAccount, OpError> {
+        let request = checking(connection, from, to);
+        correct_account(&self.database, Caller::Owner, request, now()).await
+    }
+}
+
+fn checking(
+    connection: ConnectionId,
+    from: AccountId,
+    to: Option<AccountId>,
+) -> CorrectAccountRequest {
+    CorrectAccountRequest {
+        connection,
+        provider_account: "account-checking-1".to_owned(),
+        from,
+        to,
+    }
+}
+
+#[tokio::test]
+async fn the_owner_corrects_an_account_in_one_owner_batch_and_a_repeat_changes_nothing() {
+    let setup = setup();
+    let connected = setup.connected().await;
+    let new = connected.accounts[0];
+    let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
+    let listed = setup.bank_accounts(connected.connection).await.unwrap();
+    assert_eq!(listed.accounts.len(), 2);
+    let listed = listed
+        .accounts
+        .iter()
+        .find(|bank| bank.provider_account == "account-checking-1")
+        .unwrap();
+    assert_eq!(listed.connection, connected.connection);
+    assert!(!listed.ended);
+    assert_eq!(listed.name, "Checking");
+    assert_eq!(listed.last_four.as_deref(), Some("0000"));
+    assert_eq!(listed.account.id, new);
+    let choices: Vec<AccountId> = listed.choices.iter().map(|choice| choice.id).collect();
+    assert_eq!(choices, [old], "the bank reports the card already");
+
+    let before = batches(&setup.path).len();
+    let corrected = setup
+        .correct(connected.connection, new, Some(old))
+        .await
+        .unwrap();
+    assert_eq!(corrected.account, old);
+    assert!(corrected.batch.is_some());
+    let stored = batches(&setup.path);
+    assert_eq!(stored.len(), before + 1);
+    assert_eq!(
+        stored[before],
+        StoredBatch {
+            actor: "owner".to_owned(),
+            operation: "correct_account".to_owned(),
+        }
+    );
+    let listed = setup.bank_accounts(connected.connection).await.unwrap();
+    assert!(listed.accounts.iter().any(|bank| {
+        bank.provider_account == "account-checking-1"
+            && bank.account.id == old
+            && !bank.account.closed
+    }));
+
+    let rows = account_rows(&setup.path);
+    let repeated = setup
+        .correct(connected.connection, new, Some(old))
+        .await
+        .unwrap();
+    assert_eq!(
+        repeated,
+        CorrectedAccount {
+            account: old,
+            unsure: Vec::new(),
+            batch: None,
+        }
+    );
+    assert_eq!(batches(&setup.path), stored);
+    assert_eq!(account_rows(&setup.path), rows);
+
+    let back = setup
+        .correct(connected.connection, old, Some(new))
+        .await
+        .unwrap();
+    assert_eq!(back.account, new);
+    assert!(back.batch.is_some());
+}
+
+#[tokio::test]
+async fn the_answer_of_a_correction_names_another_account_that_reported_the_same_purchase() {
+    let setup = setup();
+    let connected = setup.connected().await;
+    let [new, card] = [connected.accounts[0], connected.accounts[1]];
+    let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
+    for provider_account in ["account-checking-1", "account-card-1"] {
+        let stored = stored_connection(&setup.path, connected.connection);
+        let purchase = Transaction {
+            transaction_id: "transaction-1".to_owned(),
+            account_id: provider_account.to_owned(),
+            amount: Cents::new(450),
+            date: "2026-12-01".parse().unwrap(),
+            authorized_date: None,
+            description: BankText::new("COFFEE".to_owned()),
+            pending: false,
+            pending_transaction_id: None,
+        };
+        let changes = Changes {
+            added: vec![purchase],
+            modified: Vec::new(),
+            removed: Vec::new(),
+            skipped: Skipped::default(),
+            refused: Vec::new(),
+            cursor: format!("{}+", stored.cursor),
+            history: History::Complete,
+        };
+        let item = "item-placeholder-1".to_owned();
+        setup
+            .database
+            .apply_changes(connected.connection, item, stored.cursor, changes, now())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    let corrected = setup
+        .correct(connected.connection, new, Some(old))
+        .await
+        .unwrap();
+
+    let unsure: Vec<AccountId> = corrected.unsure.iter().map(|account| account.id).collect();
+    assert_eq!(unsure, [card]);
+}
+
+#[tokio::test]
+async fn a_refused_correction_carries_its_code_and_no_bank_text_and_changes_nothing() {
+    let setup = setup();
+    let connected = setup.connected().await;
+    let connection = connected.connection;
+    let [new, card] = [connected.accounts[0], connected.accounts[1]];
+    let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
+    let other = add_closed_account(&setup.path, "Checking", "Second Bank", "0000");
+    let (stored, rows) = (batches(&setup.path), account_rows(&setup.path));
+    for (connection, from, to, code) in [
+        (connection, new, other, "account_of_another_bank"),
+        (connection, new, card, "account_reported_already"),
+        (connection, card, old, "bank_account_changed"),
+        (connection, new, AccountId(99), "account_not_found"),
+        (ConnectionId(99), new, old, "connection_not_found"),
+    ] {
+        let error = setup.correct(connection, from, Some(to)).await.unwrap_err();
+        assert_eq!(error.code(), code);
+        let text = format!("{error} {}", error.hint());
+        for bank_text in ["Checking", "Placeholder", "Second", "0000", "9999"] {
+            assert!(!text.contains(bank_text), "{text}");
+        }
+        assert_eq!(batches(&setup.path), stored, "{code}");
+        assert_eq!(account_rows(&setup.path), rows, "{code}");
+    }
+    let error = setup.bank_accounts(ConnectionId(99)).await.unwrap_err();
+    assert_eq!(error.code(), "connection_not_found");
+}
+
+#[tokio::test]
+async fn the_undo_of_a_correction_is_refused_and_names_the_command_that_takes_it_back() {
+    let setup = setup();
+    let connected = setup.connected().await;
+    let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
+    let batch = setup
+        .correct(connected.connection, connected.accounts[0], Some(old))
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    let (stored, rows) = (batches(&setup.path), account_rows(&setup.path));
+    let request = crate::ops::OwnerUndoRequest { batch };
+    let error = crate::ops::owner_undo(&setup.database, Caller::Owner, request, now())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "batch_not_undoable");
+    assert!(
+        error.to_string().contains("bagang bank accounts"),
+        "{error}"
+    );
+    assert_eq!(batches(&setup.path), stored);
+    assert_eq!(account_rows(&setup.path), rows);
+}
+
+#[tokio::test]
+async fn an_agent_may_neither_list_nor_correct_a_bank_s_accounts() {
+    let setup = setup();
+    let connected = setup.connected().await;
+    let connection = connected.connection;
+    let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
+    let (stored, rows) = (batches(&setup.path), account_rows(&setup.path));
+    let request = BankAccountsRequest { connection };
+    let listed = bank_accounts(&setup.database, agent(), request).await;
+    assert!(matches!(listed, Err(OpError::NotAllowed)), "{listed:?}");
+    let request = checking(connection, connected.accounts[0], Some(old));
+    let corrected = correct_account(&setup.database, agent(), request, now()).await;
+    assert!(
+        matches!(corrected, Err(OpError::NotAllowed)),
+        "{corrected:?}"
+    );
+    assert_eq!(batches(&setup.path), stored);
+    assert_eq!(account_rows(&setup.path), rows);
 }

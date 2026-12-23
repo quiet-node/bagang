@@ -1,5 +1,8 @@
 //! Provider connections, transactions, and their links as stored, and one provider update applied whole (ADR-0013 decisions 3, 10, 11 and 13, ADR-0023 decisions 2, 4, 5 and 28).
 
+mod correct;
+pub(crate) use correct::BankAccount;
+
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
 use super::refusals::{self, NewRefusal, Resolution};
 use super::rules::Setter;
@@ -530,7 +533,7 @@ struct Purchase {
 }
 
 /// A transaction's bank facts, as stored and as journaled.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Facts {
     account: i64,
     amount: i64,
