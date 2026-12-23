@@ -4,12 +4,12 @@ use crate::money::Cents;
 use crate::plaid::{Changes, History, List, Refusal, Refused, Removed, Skipped, Transaction};
 use crate::storage::testing::{
     StoredLink, StoredRefusal, account_closed, add_account, add_connection, add_rule,
-    add_spending_category, agent_key, batches, classify, connection, entries, fail_links_to, links,
-    refusals, repair_times, stop_failing_links, transactions, undo_rule,
+    add_spending_category, batches, classify, connection, entries, fail_links_to, links, refusals,
+    repair_times, stop_failing_links, transactions, undo_rule,
 };
 use crate::storage::{
     AccountId, Actor, BatchId, CategoryId, DATABASE_FILE, Database, Format, ImportId, ImportedRow,
-    Journal, Mode, NewBatch, Opened, Operation, StorageError, open,
+    Journal, KeyKind, Mode, NewBatch, Opened, Operation, StorageError, open,
 };
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -4175,7 +4175,11 @@ fn an_undone_category_leaves_the_corrected_purchase_too() {
         setup.import(&[500]);
         let coffee = add_spending_category(path(&setup), "Test coffee");
         let food = add_spending_category(path(&setup), "Test food");
-        let agent = agent_key(path(&setup));
+        let (_, agent) = setup
+            .owner(Operation::CreateKey, |journal| {
+                journal.create_key("claude", KeyKind::Full, &[1; 32])
+            })
+            .unwrap();
         let (batch, _) = setup
             .by(Actor::Agent(agent), Operation::Classify, move |journal| {
                 journal.classify(TransactionId(1), CategoryId(coffee), None)

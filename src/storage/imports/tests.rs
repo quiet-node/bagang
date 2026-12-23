@@ -2,7 +2,7 @@ use super::{Format, ImportId, Imported, ImportedRow};
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::storage::testing::{
-    StoredFileLink, agent_key, batches, entries, file_imports, file_links, transactions,
+    StoredFileLink, batches, entries, file_imports, file_links, transactions,
 };
 use crate::storage::{
     AccountId, Actor, Applied, DATABASE_FILE, Database, Mode, NewBatch, Opened, Operation,
@@ -6322,6 +6322,22 @@ fn step() -> impl Strategy<Value = Step> {
     proptest::strategy::Union::new_weighted(OPERATIONS.into_iter().flat_map(steps_of).collect())
 }
 
+/// An agent key made directly, for the agent's classify and undo.
+fn agent_key(path: &Path) -> crate::storage::KeyId {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (1, 'owner', 'create_key')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO keys (name, kind, hash, created_batch_id) VALUES ('claude', 'full', zeroblob(32), last_insert_rowid())",
+        [],
+    )
+    .unwrap();
+    crate::storage::KeyId(conn.last_insert_rowid())
+}
+
 /// A transaction's category, with the batch and the rule that set it.
 type Held = (
     Option<i64>,
@@ -8184,7 +8200,7 @@ fn each_match_query_reads_the_index_of_matching_across_sources() {
     let setup = setup();
     let conn = rusqlite::Connection::open(&setup.path).unwrap();
     let values: [&dyn rusqlite::ToSql; 4] = [&1, &645, &"2026-12-01", &1];
-    for (query, bound) in [(super::MATCH, 4), (crate::storage::sync::COPIES, 3)] {
+    for (query, bound) in [(super::MATCH, 4), (crate::storage::sync::MATCH, 3)] {
         let plan: Vec<String> = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
             .unwrap()

@@ -14,7 +14,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 /// Each posted transaction of account `?1`, with amount `?2` on posted date `?3`, that is not marked as a duplicate, with its category and each live link to it, or one row without a link when no source links it live.
-pub(super) const COPIES: &str = "SELECT links.id, links.provider_connection_id, links.provider_account, links.source_identifier,
+pub(super) const MATCH: &str = "SELECT links.id, links.provider_connection_id, links.provider_account, links.source_identifier,
          transactions.id, transactions.category_id
      FROM transactions LEFT JOIN transaction_links AS links
          ON links.transaction_id = transactions.id
@@ -1208,9 +1208,9 @@ impl Journal<'_> {
         Ok(links)
     }
 
-    /// The stored copies of `purchase`, oldest first: [`COPIES`].
+    /// The stored copies of `purchase`, oldest first: [`MATCH`].
     fn copies(&self, purchase: &Purchase) -> Result<Vec<StoredCopy>, StorageError> {
-        let mut statement = self.tx.prepare(COPIES)?;
+        let mut statement = self.tx.prepare(MATCH)?;
         let mut rows = statement.query(params![
             purchase.account,
             purchase.amount,
