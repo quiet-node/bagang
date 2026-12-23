@@ -7,7 +7,10 @@ use crate::storage::testing::{
     add_spending_category, batches, classify, connection, entries, fail_links_to, links, refusals,
     repair_times, stop_failing_links, transactions, undo_rule,
 };
-use crate::storage::{AccountId, BatchId, DATABASE_FILE, Database, Opened, open};
+use crate::storage::{
+    AccountId, Actor, BatchId, DATABASE_FILE, Database, Format, ImportId, ImportedRow, Journal,
+    Mode, NewBatch, Opened, Operation, StorageError, open,
+};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use proptest::prelude::*;
@@ -948,7 +951,7 @@ fn a_transaction_another_live_source_reports_stays_counted_after_a_removal() {
     setup
         .raw()
         .execute(
-            "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (?1, ?2, 'other-1')",
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (?1, ?2, 'account-other', 'other-1')",
             [id.0, other.0],
         )
         .unwrap();
@@ -1612,19 +1615,19 @@ fn a_link_keeps_what_it_joins_and_its_identifier_is_unique_within_its_source() {
     );
     refused(
         &conn,
-        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (2, 1, 't-1')",
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (2, 1, 'account-checking-1', 't-1')",
     );
     refused(
         &conn,
-        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-3')",
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (1, 1, 'account-checking-1', 't-3')",
     );
     refused(
         &conn,
-        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, NULL, 't-4')",
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (1, NULL, 'account-checking-1', 't-4')",
     );
     refused(
         &conn,
-        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, NULL)",
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (1, 1, 'account-checking-1', NULL)",
     );
 }
 
@@ -1644,12 +1647,12 @@ fn an_ended_link_leaves_its_identifier_and_its_transaction_free_for_a_live_link_
     let conn = setup.raw();
     conn.execute_batch(
         "UPDATE transaction_links SET removed_at = 1 WHERE id = 1;
-         INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-1');",
+         INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (1, 1, 'account-checking-1', 't-1');",
     )
     .unwrap();
     refused(
         &conn,
-        "INSERT INTO transaction_links (transaction_id, provider_connection_id, source_identifier) VALUES (1, 1, 't-2')",
+        "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier) VALUES (1, 1, 'account-checking-1', 't-2')",
     );
     refused(
         &conn,
@@ -2528,4 +2531,1149 @@ fn a_transaction_for_an_account_that_starts_with_a_nul_character_is_kept_with_it
             resolution: None,
         },
     );
+}
+
+// Links name their feed (issue #325): one connection and the provider's identifier for one account.
+
+const FIRST_FEED: &str = "account-checking-1";
+const NEW_FEED: &str = "account-checking-2";
+
+impl Setup {
+    /// Gives the account's row the provider's new identifier for it on the same connection: its first feed has ended, and `NEW_FEED` is the live one.
+    fn replace_feed(&self) {
+        self.raw()
+            .execute(
+                "UPDATE accounts SET provider_account = ?1 WHERE id = ?2",
+                rusqlite::params![NEW_FEED, self.account.0],
+            )
+            .unwrap();
+    }
+
+    /// Every provider link as its transaction, the provider's identifier for the account of its feed, its identifier, and whether it ended, in the order stored.
+    fn feed_links(&self) -> Vec<(i64, String, String, bool)> {
+        let conn = self.raw();
+        let mut statement = conn
+            .prepare(
+                "SELECT transaction_id, provider_account, source_identifier, removed_at IS NOT NULL
+                 FROM transaction_links WHERE provider_connection_id IS NOT NULL ORDER BY id",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The amounts of the counted transactions, in the order stored.
+    fn counted_amounts(&self) -> Vec<i64> {
+        transactions(&self.path)
+            .into_iter()
+            .filter(|transaction| transaction.counted)
+            .map(|transaction| transaction.amount)
+            .collect()
+    }
+
+    /// Imports a file with one purchase on 2026-12-01 of each amount.
+    fn import(&self, amounts: &[i64]) {
+        self.import_into(self.account, amounts);
+    }
+
+    /// Imports a file into `account` with one purchase of each amount on 2026-12-01.
+    fn import_into(&self, account: AccountId, amounts: &[i64]) {
+        let rows: Vec<ImportedRow> = amounts
+            .iter()
+            .map(|amount| ImportedRow {
+                identifier: None,
+                posted: day("2026-12-01"),
+                amount: Cents::new(*amount),
+                description: BankText::new("SHOP".to_owned()),
+            })
+            .collect();
+        self.owner(Operation::ImportFile, move |journal| {
+            journal.import_file(account, "december.csv", Format::Csv, &rows)
+        })
+        .unwrap();
+    }
+
+    /// Runs one saved owner batch of `operation`.
+    fn owner<T: Send + 'static>(
+        &self,
+        operation: Operation,
+        work: impl FnOnce(&mut Journal<'_>) -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<(Option<BatchId>, T), StorageError> {
+        let batch = NewBatch {
+            actor: Actor::Owner,
+            operation,
+            now: now(50),
+        };
+        self.database
+            .write(batch, Mode::Save, work)
+            .blocking_recv()
+            .unwrap()
+    }
+}
+
+/// A posted purchase of `amount` on 2026-12-01 from the account's new feed.
+fn from_new_feed(id: &str, amount: i64) -> Transaction {
+    Transaction {
+        account_id: NEW_FEED.to_owned(),
+        ..posted(id, amount, "2026-12-01", "SHOP")
+    }
+}
+
+/// A posted purchase of `amount` on 2026-12-01 from the account's first feed.
+fn from_first_feed(id: &str, amount: i64) -> Transaction {
+    posted(id, amount, "2026-12-01", "SHOP")
+}
+
+/// A setup whose first feed sent `first`, and whose new feed then sent `second`.
+fn both_feeds_sent(first: Vec<Transaction>, second: Vec<Transaction>) -> Setup {
+    let setup = setup();
+    setup.apply(update(first, vec![], &[], "c1"), 0);
+    setup.replace_feed();
+    setup.apply(update(second, vec![], &[], "c2"), 1);
+    setup
+}
+
+fn feed_link(transaction: i64, feed: &str, id: &str, ended: bool) -> (i64, String, String, bool) {
+    (transaction, feed.to_owned(), id.to_owned(), ended)
+}
+
+#[test]
+fn a_purchase_sent_again_under_the_account_s_new_identifier_is_counted_once() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+    assert_eq!(transactions(path(&setup)).len(), 1);
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", false),
+            feed_link(1, NEW_FEED, "n-1", false)
+        ]
+    );
+}
+
+#[test]
+fn a_pending_purchase_the_live_feed_posts_under_the_same_identifier_joins_the_ended_feed_s_copy() {
+    let pending = Transaction {
+        pending: true,
+        ..from_new_feed("n-1", 500)
+    };
+    let setup = both_feeds_sent(vec![from_first_feed("t-1", 500)], vec![pending]);
+    assert_eq!(setup.counted_amounts(), [500]);
+    setup.apply(
+        update(vec![], vec![from_new_feed("n-1", 500)], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", false),
+            feed_link(2, NEW_FEED, "n-1", true),
+            feed_link(1, NEW_FEED, "n-1", false)
+        ]
+    );
+}
+
+#[test]
+fn a_link_s_journal_entry_names_its_feed() {
+    let setup = setup();
+    setup.apply(
+        update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
+        0,
+    );
+    let entry = entries(path(&setup)).pop().unwrap();
+    assert_eq!(entry.record, ("transaction_link_id", 1));
+    let row: serde_json::Value = serde_json::from_str(&entry.new.unwrap()).unwrap();
+    assert_eq!(
+        row,
+        serde_json::json!({
+            "transaction": 1,
+            "provider_connection": setup.connection.0,
+            "provider_account": FIRST_FEED,
+            "source_identifier": "t-1",
+        })
+    );
+}
+
+#[test]
+fn two_equal_purchases_stay_two_within_one_feed_and_across_an_ended_and_a_live_feed() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+    setup.apply(
+        update(vec![from_new_feed("n-2", 500)], vec![], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+    setup.apply(
+        update(vec![from_new_feed("n-3", 500)], vec![], &[], "c4"),
+        3,
+    );
+    assert_eq!(
+        setup.counted_amounts(),
+        [500, 500, 500],
+        "the live feed reports three"
+    );
+}
+
+#[test]
+fn a_withdrawal_for_an_ended_feed_ends_only_that_feed_s_link() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    let applied = setup.apply(update(vec![], vec![], &["t-1"], "c3"), 2);
+    assert_eq!(applied.removed, 1);
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", true),
+            feed_link(1, NEW_FEED, "n-1", false)
+        ]
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+#[test]
+fn a_withdrawal_for_an_ended_feed_leaves_a_removed_connection_s_link() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    let earlier = add_connection(path(&setup), "item-0", "sentinel-earlier-token");
+    setup
+        .raw()
+        .execute_batch(&format!(
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier)
+                 VALUES (1, {0}, 'account-earlier', 'e-1');
+             UPDATE provider_connections SET removed_at = 1 WHERE id = {0};",
+            earlier.0
+        ))
+        .unwrap();
+    setup.apply(update(vec![], vec![], &["t-1"], "c3"), 2);
+    let ended: Vec<bool> = setup.feed_links().into_iter().map(|link| link.3).collect();
+    assert_eq!(ended, [true, false, false]);
+    setup.apply(update(vec![], vec![], &["n-1"], "c4"), 3);
+    let ended: Vec<bool> = setup.feed_links().into_iter().map(|link| link.3).collect();
+    assert_eq!(ended, [true, true, true]);
+}
+
+#[test]
+fn a_withdrawal_for_the_live_feed_ends_the_ended_feed_s_link_too() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    setup.apply(update(vec![], vec![], &["n-1"], "c3"), 2);
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", true),
+            feed_link(1, NEW_FEED, "n-1", true)
+        ]
+    );
+    assert_eq!(setup.counted_amounts(), Vec::<i64>::new());
+}
+
+#[test]
+fn a_correction_by_the_live_feed_leaves_the_ended_feed_s_copy_uncounted_and_as_it_was() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    setup.apply(
+        update(vec![], vec![from_new_feed("n-1", 600)], &[], "c3"),
+        2,
+    );
+    let amounts: Vec<(i64, bool)> = transactions(path(&setup))
+        .into_iter()
+        .map(|transaction| (transaction.amount, transaction.counted))
+        .collect();
+    assert_eq!(amounts, [(500, false), (600, true)]);
+}
+
+#[test]
+fn a_purchase_the_new_feed_sends_under_its_old_identifier_is_linked_by_both_feeds() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("t-1", 500)],
+    );
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", false),
+            feed_link(1, NEW_FEED, "t-1", false)
+        ]
+    );
+    setup.apply(
+        update(vec![from_new_feed("n-2", 500)], vec![], &[], "c3"),
+        2,
+    );
+    assert_eq!(
+        setup.counted_amounts(),
+        [500, 500],
+        "a second purchase of the new feed is not matched to the first"
+    );
+}
+
+#[test]
+fn a_withdrawal_of_an_identifier_both_feeds_hold_ends_both_links() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("t-1", 500)],
+    );
+    let applied = setup.apply(update(vec![], vec![], &["t-1"], "c3"), 2);
+    assert_eq!(applied.removed, 1);
+    assert_eq!(setup.counted_amounts(), Vec::<i64>::new());
+}
+
+#[test]
+fn a_purchase_the_new_feed_corrects_under_its_old_identifier_is_counted_once_and_keeps_its_category()
+ {
+    let setup = setup();
+    setup.apply(
+        update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
+        0,
+    );
+    let category = add_spending_category(path(&setup), "Test shopping");
+    classify(path(&setup), TransactionId(1), category);
+    setup.replace_feed();
+    setup.apply(
+        update(vec![], vec![from_new_feed("t-1", 600)], &[], "c2"),
+        1,
+    );
+    assert_eq!(setup.counted_amounts(), [600]);
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", true),
+            feed_link(1, NEW_FEED, "t-1", false)
+        ]
+    );
+    assert_eq!(transactions(path(&setup))[0].category, Some(category));
+}
+
+#[test]
+fn a_pending_purchase_the_new_feed_posts_under_its_old_identifier_is_no_longer_pending() {
+    let pending = Transaction {
+        pending: true,
+        ..from_first_feed("t-1", 500)
+    };
+    let setup = both_feeds_sent(vec![pending], vec![from_new_feed("t-1", 500)]);
+    assert_eq!(setup.counted_amounts(), [500]);
+    assert_eq!(pending_line(&setup), 0);
+}
+
+#[test]
+fn a_purchase_marked_as_a_duplicate_stays_marked_when_the_new_feed_sends_its_old_identifier() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![from_first_feed("t-1", 500), from_first_feed("t-2", 600)],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    setup
+        .owner(Operation::MarkDuplicate, |journal| {
+            journal.mark_duplicate(TransactionId(1), TransactionId(2))
+        })
+        .unwrap();
+    setup.replace_feed();
+    setup.apply(
+        update(vec![from_new_feed("t-1", 500)], vec![], &[], "c2"),
+        1,
+    );
+    assert_eq!(setup.counted_amounts(), [600]);
+}
+
+/// The report of the marked purchase can take a copy that is still counted; the last report then takes the marked copy, in any order.
+#[test]
+fn a_mark_between_equal_purchases_holds_when_the_new_feed_sends_their_old_identifiers() {
+    let marked = |sent: &[&str]| {
+        let setup = setup();
+        let first = ["t-1", "t-2", "t-3"].map(|id| from_first_feed(id, 500));
+        setup.apply(update(Vec::from(first), vec![], &[], "c1"), 0);
+        setup
+            .owner(Operation::MarkDuplicate, |journal| {
+                journal.mark_duplicate(TransactionId(1), TransactionId(2))
+            })
+            .unwrap();
+        setup.replace_feed();
+        let again = sent.iter().map(|id| from_new_feed(id, 500)).collect();
+        setup.apply(update(again, vec![], &[], "c2"), 1);
+        setup.counted_amounts()
+    };
+    for sent in [
+        ["t-1", "t-2", "t-3"],
+        ["t-2", "t-1", "t-3"],
+        ["t-3", "t-2", "t-1"],
+    ] {
+        assert_eq!(marked(&sent), [500, 500], "sent as {sent:?}");
+    }
+    // A purchase the ended feed never sent is outside the mark, so it is counted too.
+    for sent in [
+        ["t-1", "t-2", "t-3", "n-1"],
+        ["t-1", "n-1", "t-2", "t-3"],
+        ["n-1", "t-1", "t-2", "t-3"],
+    ] {
+        assert_eq!(marked(&sent), [500, 500, 500], "sent as {sent:?}");
+    }
+    assert_eq!(marked(&["n-1", "t-2", "t-3"]), [500, 500, 500]);
+}
+
+#[test]
+fn a_withdrawn_purchase_the_new_feed_sends_again_under_its_old_identifier_is_live_from_that_feed() {
+    let setup = setup();
+    setup.apply(
+        update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
+        0,
+    );
+    setup.apply(update(vec![], vec![], &["t-1"], "c2"), 1);
+    setup.replace_feed();
+    setup.apply(
+        update(vec![from_new_feed("t-1", 500)], vec![], &[], "c3"),
+        2,
+    );
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", true),
+            feed_link(1, NEW_FEED, "t-1", false)
+        ]
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+#[test]
+fn an_old_identifier_the_new_feed_sends_beside_its_own_copy_is_a_second_purchase() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    let owned = add_spending_category(path(&setup), "Test gifts");
+    classify(path(&setup), TransactionId(1), owned);
+    let ruled = add_spending_category(path(&setup), "Test shopping");
+    add_rule(path(&setup), "shop", ruled);
+    setup.apply(
+        update(vec![], vec![from_new_feed("t-1", 500)], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+    assert_eq!(
+        setup.feed_links(),
+        [
+            feed_link(1, FIRST_FEED, "t-1", false),
+            feed_link(1, NEW_FEED, "n-1", false),
+            feed_link(2, NEW_FEED, "t-1", false)
+        ]
+    );
+    let stored = transactions(path(&setup));
+    assert_eq!(
+        (stored[0].category, stored[1].category),
+        (Some(owned), Some(ruled)),
+        "a second purchase takes the rule's category, never the first one's"
+    );
+}
+
+#[test]
+fn a_mark_between_two_purchases_is_undone_after_the_new_feed_sends_one_old_identifier() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)],
+        vec![from_new_feed("t-1", 500)],
+    );
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+    let (batch, _) = setup
+        .owner(Operation::MarkDuplicate, |journal| {
+            journal.mark_duplicate(TransactionId(2), TransactionId(1))
+        })
+        .unwrap();
+    assert_eq!(setup.counted_amounts(), [500]);
+    let mark = batch.unwrap();
+    setup
+        .owner(Operation::Undo, move |journal| journal.owner_undo(mark))
+        .unwrap();
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+}
+
+/// The provider's identifier for a second account of the connection.
+const SAVINGS: &str = "account-savings-1";
+
+/// A posted purchase of `amount` on 2026-12-01 from the provider's `account`.
+fn sent_by(account: &str, id: &str, amount: i64) -> Transaction {
+    Transaction {
+        account_id: account.to_owned(),
+        ..from_first_feed(id, amount)
+    }
+}
+
+/// How the engine holds the purchase that the provider reports again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HeldAs {
+    Posted,
+    MarkedAsADuplicate,
+    Pending,
+}
+
+/// Every way a purchase of 5.00 comes back with another account identifier: the account's row has a new feed, the purchase moved to another account of the connection, or both; under its own identifier or a new one; at its own amount or another; still reported or withdrawn before. Its own identifier makes it the same purchase: the same row, mark and category, counted once. Under a new identifier it joins the unmarked row of its account, amount and date, and is otherwise a purchase of its own, so the total is never below what the bank reported. A later correction and a withdrawal follow the same rule.
+#[test]
+fn a_purchase_sent_again_with_another_account_identifier_is_counted_once_and_never_lost() {
+    for (replaced, account) in [(true, NEW_FEED), (false, SAVINGS), (true, SAVINGS)] {
+        for held in [HeldAs::Posted, HeldAs::MarkedAsADuplicate, HeldAs::Pending] {
+            for (id, amount, withdrawn) in [
+                ("t-1", 500, false),
+                ("t-1", 500, true),
+                ("t-1", 600, false),
+                ("t-1", 600, true),
+                ("n-1", 500, false),
+                ("n-1", 500, true),
+                ("n-1", 600, false),
+                ("n-1", 600, true),
+            ] {
+                let case = format!(
+                    "{held:?}, sent by {account} as {id} at {amount}, row's feed replaced: {replaced}, withdrawn before: {withdrawn}"
+                );
+                let setup = setup();
+                let first = Transaction {
+                    pending: held == HeldAs::Pending,
+                    ..from_first_feed("t-1", 500)
+                };
+                setup.apply(
+                    update(vec![first, from_first_feed("t-0", 700)], vec![], &[], "c1"),
+                    0,
+                );
+                let category = add_spending_category(path(&setup), "Test shopping");
+                classify(path(&setup), TransactionId(1), category);
+                if held == HeldAs::MarkedAsADuplicate {
+                    setup
+                        .owner(Operation::MarkDuplicate, |journal| {
+                            journal.mark_duplicate(TransactionId(1), TransactionId(2))
+                        })
+                        .unwrap();
+                }
+                if withdrawn {
+                    setup.apply(update(vec![], vec![], &["t-1"], "c2"), 1);
+                }
+                if replaced {
+                    setup.replace_feed();
+                }
+                if account == SAVINGS {
+                    add_account(path(&setup), setup.connection, SAVINGS);
+                }
+
+                let known = id == "t-1";
+                let joined =
+                    known || (held == HeldAs::Posted && amount == 500 && account == NEW_FEED);
+                let earlier = !joined && held == HeldAs::Posted && !withdrawn;
+                let counted = |amount: Option<i64>| {
+                    let again = amount.filter(|_| !known || held != HeldAs::MarkedAsADuplicate);
+                    let mut amounts = vec![700];
+                    amounts.extend(earlier.then_some(500));
+                    amounts.extend(again);
+                    amounts.sort_unstable();
+                    amounts
+                };
+                let check = |step: &str, amount: Option<i64>| {
+                    let mut amounts = setup.counted_amounts();
+                    amounts.sort_unstable();
+                    assert_eq!(amounts, counted(amount), "{step}: {case}");
+                    let stored = transactions(path(&setup));
+                    if known {
+                        assert_eq!(stored.len(), 2, "{step}, stored again: {case}");
+                        assert_eq!(stored[0].category, Some(category), "{step}: {case}");
+                        assert_eq!(pending_line(&setup), 0, "{step}: {case}");
+                    }
+                    if let (true, Some(amount)) = (joined, amount) {
+                        let kept = stored
+                            .iter()
+                            .filter(|row| row.amount == amount)
+                            .all(|row| row.category == Some(category));
+                        assert!(kept, "{step}, category lost: {case}");
+                    }
+                };
+                setup.apply(
+                    update(vec![sent_by(account, id, amount)], vec![], &[], "c3"),
+                    2,
+                );
+                check("sent again", Some(amount));
+                setup.apply(
+                    update(vec![], vec![sent_by(account, id, 650)], &[], "c4"),
+                    3,
+                );
+                check("corrected", Some(650));
+                setup.apply(update(vec![], vec![], &[id], "c5"), 4);
+                check("withdrawn", None);
+            }
+        }
+    }
+}
+
+/// The purchase goes to the other account and comes back, each time under its own identifier.
+#[test]
+fn a_marked_purchase_that_moves_to_another_account_and_back_stays_marked() {
+    let setup = setup();
+    add_account(path(&setup), setup.connection, SAVINGS);
+    let sent = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)];
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    setup
+        .owner(Operation::MarkDuplicate, |journal| {
+            journal.mark_duplicate(TransactionId(1), TransactionId(2))
+        })
+        .unwrap();
+    for (minute, account) in [(1, SAVINGS), (2, FIRST_FEED), (3, SAVINGS)] {
+        let moved = vec![sent_by(account, "t-1", 500)];
+        setup.apply(update(vec![], moved, &[], &format!("m{minute}")), minute);
+        assert_eq!(setup.counted_amounts(), [500], "moved to {account}");
+    }
+    let live: Vec<_> = setup
+        .feed_links()
+        .into_iter()
+        .filter(|link| !link.3)
+        .collect();
+    assert_eq!(
+        live,
+        [
+            feed_link(2, FIRST_FEED, "t-2", false),
+            feed_link(1, SAVINGS, "t-1", false)
+        ]
+    );
+}
+
+/// The new feed sends the old identifier of the second of two equal purchases first. It joins that purchase, so what the bank does to it later leaves the other one as it is.
+#[test]
+fn an_old_identifier_the_new_feed_sends_joins_its_own_purchase_and_not_an_equal_one() {
+    for corrected in [None, Some(600)] {
+        let setup = both_feeds_sent(
+            vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)],
+            vec![from_new_feed("t-2", 500)],
+        );
+        let category = add_spending_category(path(&setup), "Test shopping");
+        classify(path(&setup), TransactionId(1), category);
+        let modified = corrected.map(|amount| from_new_feed("t-2", amount));
+        let removed: &[&str] = if corrected.is_some() { &[] } else { &["t-2"] };
+        let modified = modified.into_iter().collect();
+        setup.apply(update(vec![], modified, removed, "c3"), 2);
+        let mut expected = vec![500];
+        expected.extend(corrected);
+        assert_eq!(setup.counted_amounts(), expected);
+        let stored = transactions(path(&setup));
+        assert_eq!(
+            (stored[0].amount, stored[0].category),
+            (500, Some(category))
+        );
+        assert_eq!(stored[1].category, None);
+    }
+}
+
+#[test]
+fn a_marked_purchase_the_new_feed_sends_and_withdraws_leaves_an_equal_one_counted() {
+    let setup = setup();
+    let sent = [("t-0", 700), ("t-1", 500), ("t-2", 500)];
+    let sent = sent.map(|(id, amount)| from_first_feed(id, amount));
+    setup.apply(update(Vec::from(sent), vec![], &[], "c1"), 0);
+    setup
+        .owner(Operation::MarkDuplicate, |journal| {
+            journal.mark_duplicate(TransactionId(2), TransactionId(1))
+        })
+        .unwrap();
+    setup.replace_feed();
+    setup.apply(
+        update(vec![from_new_feed("t-1", 500)], vec![], &[], "c2"),
+        1,
+    );
+    setup.apply(update(vec![], vec![], &["t-1"], "c3"), 2);
+    let mut amounts = setup.counted_amounts();
+    amounts.sort_unstable();
+    assert_eq!(amounts, [500, 700]);
+}
+
+/// The bank gave the purchase a new identifier, so the old one that another account sends later is a second purchase.
+#[test]
+fn a_purchase_under_a_replaced_identifier_that_another_account_sends_is_counted_besides_it() {
+    let setup = setup();
+    add_account(path(&setup), setup.connection, SAVINGS);
+    setup.apply(
+        update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
+        0,
+    );
+    let renamed = vec![from_first_feed("n-1", 500)];
+    setup.apply(update(renamed, vec![], &["t-1"], "c2"), 1);
+    let moved = vec![sent_by(SAVINGS, "t-1", 500)];
+    setup.apply(update(vec![], moved, &[], "c3"), 2);
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+}
+
+/// An identifier the bank replaced is history of the same purchase, not another source of it. So the purchase stays one row, and keeps the owner's mark, when the bank then moves it to another account or a new feed sends it, and when the bank corrects it there.
+#[test]
+fn a_purchase_with_a_replaced_identifier_keeps_its_row_and_mark_when_its_account_changes() {
+    type Sent = (&'static str, &'static str, &'static [&'static str], i64);
+    let cases: [(&[Sent], &[Sent]); 3] = [
+        (
+            &[(FIRST_FEED, "n-1", &["t-1"], 500)],
+            &[(SAVINGS, "n-1", &[], 500), (SAVINGS, "n-1", &[], 650)],
+        ),
+        (
+            &[(SAVINGS, "t-1", &[], 500), (SAVINGS, "n-1", &["t-1"], 500)],
+            &[(SAVINGS, "n-1", &[], 650), (FIRST_FEED, "n-1", &[], 650)],
+        ),
+        (
+            &[(FIRST_FEED, "n-1", &["t-1"], 500)],
+            &[(NEW_FEED, "n-1", &[], 500), (NEW_FEED, "n-1", &[], 650)],
+        ),
+    ];
+    for (before, after) in cases {
+        for (marked, kept) in [(1, 2), (2, 1)] {
+            let setup = setup();
+            add_account(path(&setup), setup.connection, SAVINGS);
+            let sent = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)];
+            setup.apply(update(sent, vec![], &[], "c0"), 0);
+            let mut minute = 0;
+            let mut send = |&(account, id, removed, amount): &Sent| {
+                minute += 1;
+                let sent = vec![sent_by(account, id, amount)];
+                setup.apply(update(sent, vec![], removed, &format!("m{minute}")), minute);
+                assert_eq!(
+                    transactions(path(&setup)).len(),
+                    2,
+                    "{account} {id} {amount}, marked {marked}"
+                );
+            };
+            before.iter().for_each(&mut send);
+            setup
+                .owner(Operation::MarkDuplicate, move |journal| {
+                    journal.mark_duplicate(TransactionId(marked), TransactionId(kept))
+                })
+                .unwrap();
+            if after[0].0 == NEW_FEED {
+                setup.replace_feed();
+            }
+            for step in after {
+                send(step);
+                let counted = if marked == 1 { 500 } else { step.3 };
+                assert_eq!(
+                    setup.counted_amounts(),
+                    [counted],
+                    "{step:?}, marked {marked}"
+                );
+            }
+        }
+    }
+}
+
+/// Both feeds hold the identifier, and the ended feed's link is the later one: the new feed's report still goes to its own link.
+#[test]
+fn a_report_of_an_identifier_both_feeds_hold_goes_to_the_reporting_feed_s_own_link() {
+    let both = ["t-1", "t-2"];
+    let setup = both_feeds_sent(
+        Vec::from(both.map(|id| from_first_feed(id, 500))),
+        Vec::from(both.map(|id| from_new_feed(id, 500))),
+    );
+    setup.import(&[500]);
+    setup.apply(update(vec![], vec![], &["t-1"], "c3"), 2);
+    let again = Transaction {
+        description: BankText::new("NEW WORDS".to_owned()),
+        ..from_new_feed("t-2", 500)
+    };
+    setup.apply(update(vec![], vec![again], &[], "c4"), 3);
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+/// The ended feed's link is an earlier report of the purchase, so a new description from the new feed updates the row both feeds link.
+#[test]
+fn a_new_description_from_the_new_feed_updates_the_purchase_the_ended_feed_also_links() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    let links = setup.feed_links();
+    let again = Transaction {
+        description: BankText::new("NEW WORDS".to_owned()),
+        ..from_new_feed("n-1", 500)
+    };
+    setup.apply(update(vec![], vec![again], &[], "c3"), 2);
+    let stored = transactions(path(&setup));
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].description, "NEW WORDS");
+    assert_eq!(setup.feed_links(), links);
+}
+
+/// A live file still reports the purchase in the account it left, so that account's total keeps it (ADR-0006 decision 14).
+#[test]
+fn a_purchase_a_file_reports_stays_in_its_account_when_the_bank_moves_it_to_another() {
+    let setup = setup();
+    let savings = add_account(path(&setup), setup.connection, SAVINGS);
+    setup.import(&[500]);
+    setup.apply(
+        update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
+        0,
+    );
+    let moved = vec![sent_by(SAVINGS, "t-1", 500)];
+    setup.apply(update(vec![], moved, &[], "c2"), 1);
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+    let accounts: Vec<_> = transactions(path(&setup))
+        .iter()
+        .map(|row| row.account)
+        .collect();
+    assert_eq!(accounts, [setup.account, savings]);
+}
+
+#[test]
+fn a_purchase_a_file_reports_stays_counted_when_the_new_feed_sends_it_as_pending() {
+    let setup = setup();
+    setup.import(&[500]);
+    setup.apply(
+        update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
+        0,
+    );
+    setup.replace_feed();
+    let pending = Transaction {
+        pending: true,
+        ..from_new_feed("t-1", 500)
+    };
+    setup.apply(update(vec![pending], vec![], &[], "c2"), 1);
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+/// The new feed reports the kept row under an identifier of its own, so the old identifier that another account sends is a second purchase.
+#[test]
+fn a_purchase_that_leaves_a_row_the_new_feed_reports_under_another_identifier_is_counted_besides_it()
+ {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    add_account(path(&setup), setup.connection, SAVINGS);
+    let moved = vec![sent_by(SAVINGS, "t-1", 500)];
+    setup.apply(update(vec![], moved, &[], "c3"), 2);
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+}
+
+/// The marked row keeps an ended link of an identifier whose purchase a correction moved to a row of its own, so that identifier no longer speaks for the marked row.
+#[test]
+fn a_purchase_never_joins_a_marked_one_through_a_link_that_a_later_one_replaced() {
+    let setup = setup();
+    setup.import(&[500]);
+    let first = vec![from_first_feed("t-0", 700), from_first_feed("t-1", 500)];
+    setup.apply(update(first, vec![], &[], "c1"), 0);
+    setup
+        .owner(Operation::MarkDuplicate, |journal| {
+            journal.mark_duplicate(TransactionId(1), TransactionId(2))
+        })
+        .unwrap();
+    for (minute, amount) in [(1, 600), (2, 500)] {
+        let corrected = vec![from_first_feed("t-1", amount)];
+        setup.apply(
+            update(vec![], corrected, &[], &format!("m{minute}")),
+            minute,
+        );
+    }
+    setup.apply(
+        update(vec![from_first_feed("t-2", 500)], vec![], &[], "c2"),
+        3,
+    );
+    setup.replace_feed();
+    let again = ["n-1", "t-1", "t-2"].map(|id| from_new_feed(id, 500));
+    setup.apply(update(Vec::from(again), vec![], &[], "c3"), 4);
+    let mut amounts = setup.counted_amounts();
+    amounts.sort_unstable();
+    assert_eq!(amounts, [500, 500, 500, 700]);
+}
+
+/// The moved purchase is matched in the account it moved to, as a corrected one is, so it joins the copy a file reports there.
+#[test]
+fn a_purchase_that_moves_to_an_account_where_a_file_reports_it_is_counted_once() {
+    let setup = setup();
+    let savings = add_account(path(&setup), setup.connection, SAVINGS);
+    setup.import_into(savings, &[500]);
+    setup.apply(
+        update(vec![from_first_feed("t-1", 500)], vec![], &[], "c1"),
+        0,
+    );
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+    setup.apply(
+        update(vec![], vec![sent_by(SAVINGS, "t-1", 500)], &[], "c2"),
+        1,
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+/// A new identifier says nothing of the purchase it names, so the mark does not carry to it (ADR-0006 decisions 2 and 4): both reports of the new feed are counted, never fewer than the bank reports, and the owner marks the visible duplicate again.
+#[test]
+fn a_marked_purchase_sent_under_a_new_identifier_is_a_visible_duplicate_the_owner_marks_again() {
+    let setup = setup();
+    let sent = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)];
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    let mark = |marked, kept| {
+        setup
+            .owner(Operation::MarkDuplicate, move |journal| {
+                journal.mark_duplicate(TransactionId(marked), TransactionId(kept))
+            })
+            .unwrap();
+    };
+    mark(2, 1);
+    setup.replace_feed();
+    let again = vec![from_new_feed("n-1", 500), from_new_feed("n-2", 500)];
+    setup.apply(update(again, vec![], &[], "c2"), 1);
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+    mark(3, 1);
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+/// A file the owner excluded also links the kept purchase, so the new feed's correction is stored beside it. The mark follows the identifier to that copy, whichever feed sent it.
+#[test]
+fn the_undo_of_a_mark_follows_the_kept_purchase_to_the_new_feed_s_copy() {
+    let setup = setup();
+    let sent = vec![from_first_feed("t-1", 500), from_first_feed("t-2", 700)];
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    setup.import(&[500]);
+    setup
+        .owner(Operation::ExcludeImport, |journal| {
+            journal.exclude_import(ImportId(1))
+        })
+        .unwrap();
+    let (batch, _) = setup
+        .owner(Operation::MarkDuplicate, |journal| {
+            journal.mark_duplicate(TransactionId(2), TransactionId(1))
+        })
+        .unwrap();
+    setup.replace_feed();
+    setup.apply(
+        update(vec![from_new_feed("t-1", 600)], vec![], &[], "c2"),
+        1,
+    );
+    assert_eq!(setup.counted_amounts(), [600]);
+    let mark = batch.unwrap();
+    let undone = setup.owner(Operation::Undo, move |journal| journal.owner_undo(mark));
+    assert!(matches!(
+        undone,
+        Err(StorageError::UndoWouldCountTwice { .. })
+    ));
+}
+
+/// Two equal purchases that both feeds report, the first of them also in a file.
+fn two_purchases_of_both_feeds_and_one_in_a_file() -> Setup {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500), from_first_feed("t-2", 500)],
+        vec![from_new_feed("n-1", 500), from_new_feed("n-2", 500)],
+    );
+    setup.import(&[500]);
+    assert_eq!(setup.counted_amounts(), [500, 500]);
+    setup
+}
+
+#[test]
+fn a_withdrawal_of_one_of_two_purchases_a_file_also_holds_leaves_one_counted() {
+    let setup = two_purchases_of_both_feeds_and_one_in_a_file();
+    setup.apply(update(vec![], vec![], &["n-1"], "c3"), 2);
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+#[test]
+fn a_correction_of_one_of_two_purchases_a_file_also_holds_leaves_the_other_counted_once() {
+    let setup = two_purchases_of_both_feeds_and_one_in_a_file();
+    setup.apply(
+        update(vec![], vec![from_new_feed("n-1", 600)], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [500, 600]);
+}
+
+#[test]
+fn the_undo_of_a_mark_across_an_ended_and_a_live_feed_is_refused_when_it_would_count_one_purchase_twice()
+ {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 600)],
+    );
+    let (batch, _) = setup
+        .owner(Operation::MarkDuplicate, |journal| {
+            journal.mark_duplicate(TransactionId(1), TransactionId(2))
+        })
+        .unwrap();
+    setup.apply(
+        update(vec![], vec![from_new_feed("n-1", 500)], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+    let mark = batch.unwrap();
+    let undone = setup.owner(Operation::Undo, move |journal| journal.owner_undo(mark));
+    assert!(
+        matches!(undone, Err(StorageError::UndoWouldCountTwice { .. })),
+        "each feed reports one purchase of 5.00"
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+#[test]
+fn the_undo_of_a_mark_on_a_copy_whose_link_moved_to_the_ended_feed_s_purchase_counts_it_once() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 600)],
+    );
+    let (batch, _) = setup
+        .owner(Operation::MarkDuplicate, |journal| {
+            journal.mark_duplicate(TransactionId(2), TransactionId(1))
+        })
+        .unwrap();
+    setup.apply(
+        update(vec![], vec![from_new_feed("n-1", 500)], &[], "c3"),
+        2,
+    );
+    assert_eq!(setup.counted_amounts(), [500]);
+    let mark = batch.unwrap();
+    setup
+        .owner(Operation::Undo, move |journal| journal.owner_undo(mark))
+        .unwrap();
+    assert_eq!(setup.counted_amounts(), [500]);
+}
+
+#[test]
+fn the_database_refuses_a_provider_link_without_a_feed_and_a_second_live_link_of_one_feed() {
+    let setup = both_feeds_sent(
+        vec![from_first_feed("t-1", 500)],
+        vec![from_new_feed("n-1", 500)],
+    );
+    let conn = setup.raw();
+    let insert = |feed: Option<&str>, identifier: &str| {
+        conn.execute(
+            "INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier)
+             VALUES (1, 1, ?1, ?2)",
+            rusqlite::params![feed, identifier],
+        )
+    };
+    assert!(insert(None, "x-1").is_err());
+    assert!(insert(Some(FIRST_FEED), "x-2").is_err());
+    assert!(insert(Some(NEW_FEED), "x-3").is_err());
+    insert(Some("account-checking-3"), "x-4").unwrap();
+    refused(
+        &conn,
+        "UPDATE transaction_links SET provider_account = NULL WHERE id = 1",
+    );
+    refused(
+        &conn,
+        "UPDATE transaction_links SET provider_account = 'account-checking-4' WHERE id = 1",
+    );
+    conn.execute_batch(
+        "INSERT INTO file_imports (id, account_id, file_name, format, imported_at) VALUES (1, 1, 'a.ofx', 'ofx', 2)",
+    )
+    .unwrap();
+    refused(
+        &conn,
+        "INSERT INTO transaction_links (transaction_id, file_import_id, provider_account, source_identifier) VALUES (1, 1, 'account-checking-1', 'F-1')",
+    );
+    conn.execute_batch(
+        "INSERT INTO transaction_links (transaction_id, file_import_id, source_identifier) VALUES (1, 1, 'F-1')",
+    )
+    .unwrap();
+    refused(
+        &conn,
+        "UPDATE transaction_links SET provider_account = 'account-checking-1' WHERE file_import_id = 1",
+    );
+}
+
+/// The row names its live feed, so it holds one at most: half a feed, and a feed another row holds, are refused.
+#[test]
+fn an_account_row_holds_one_live_feed_and_a_live_feed_belongs_to_one_row() {
+    let setup = setup();
+    let second = add_account(path(&setup), setup.connection, NEW_FEED);
+    let conn = setup.raw();
+    refused(
+        &conn,
+        "INSERT INTO accounts (name, provider_connection_id, provider_account) VALUES ('Copy', 1, 'account-checking-1')",
+    );
+    let take = |feed: Option<&str>| {
+        conn.execute(
+            "UPDATE accounts SET provider_account = ?1 WHERE id = ?2",
+            rusqlite::params![feed, second.0],
+        )
+    };
+    assert!(take(Some(FIRST_FEED)).is_err());
+    assert!(take(None).is_err());
+}
+
+/// One step of the feeds property. A purchase of the new feed has one of the first feed's identifiers or one of its own.
+#[derive(Clone, Debug)]
+enum FeedStep {
+    Report(&'static str, i64),
+    Withdraw(&'static str),
+    Import(Vec<i64>),
+}
+
+fn feed_step() -> impl Strategy<Value = FeedStep> {
+    let amount = || prop_oneof![3 => Just(500_i64), 1 => Just(600)];
+    let identifier = || prop::sample::select(vec!["t-0", "t-1", "t-2", "n-0", "n-1", "n-2"]);
+    prop_oneof![
+        4 => (identifier(), amount()).prop_map(|(id, amount)| FeedStep::Report(id, amount)),
+        2 => identifier().prop_map(FeedStep::Withdraw),
+        1 => prop::collection::vec(amount(), 1..3).prop_map(FeedStep::Import),
+    ]
+}
+
+impl Setup {
+    /// The most purchases of `amount` that any one live source reports.
+    fn most_reported(&self, amount: i64) -> usize {
+        let most: i64 = self
+            .raw()
+            .query_row(
+                "SELECT coalesce(max(copies), 0) FROM (
+                     SELECT count(*) AS copies FROM live_transaction_links AS live
+                     JOIN transaction_links AS links ON links.id = live.id
+                     JOIN transactions ON transactions.id = links.transaction_id
+                     WHERE transactions.amount = ?1
+                     GROUP BY links.provider_connection_id, links.provider_account, links.file_import_id
+                 )",
+                [amount],
+                |row| row.get(0),
+            )
+            .unwrap();
+        usize::try_from(most).unwrap()
+    }
+}
+
+proptest! {
+    #![proptest_config(crate::proptest_cases::config(48))]
+
+    /// Equal purchases from an ended feed, a live feed and files of one row, reported, corrected and withdrawn in any order, are counted as often as the live source that reports the most of them, and the live feed links each purchase it reports once.
+    #[test]
+    fn equal_purchases_of_two_feeds_and_files_are_counted_as_the_source_that_reports_the_most(first in 0_usize..4, steps in prop::collection::vec(feed_step(), 1..12)) {
+        let setup = setup();
+        let sent = (0..first).map(|id| from_first_feed(&format!("t-{id}"), 500)).collect();
+        setup.apply(update(sent, vec![], &[], "c"), 0);
+        setup.replace_feed();
+        let mut reported = BTreeMap::new();
+        for (minute, step) in (1_i64..).zip(steps) {
+            let cursor = format!("c{minute}");
+            match step {
+                FeedStep::Report(id, amount) => {
+                    reported.insert(id, amount);
+                    setup.apply(update(vec![from_new_feed(id, amount)], vec![], &[], &cursor), minute);
+                }
+                FeedStep::Withdraw(id) => {
+                    reported.remove(id);
+                    setup.apply(update(vec![], vec![], &[id], &cursor), minute);
+                }
+                FeedStep::Import(amounts) => setup.import(&amounts),
+            }
+            let live = setup.feed_links().into_iter().filter(|link| link.1 == NEW_FEED && !link.3).count();
+            prop_assert_eq!(live, reported.len());
+            for amount in [500, 600] {
+                let counted = setup.counted_amounts().into_iter().filter(|counted| *counted == amount).count();
+                let sent = reported.values().filter(|sent| **sent == amount).count();
+                prop_assert!(counted >= sent);
+                prop_assert_eq!(counted, setup.most_reported(amount));
+            }
+        }
+    }
 }

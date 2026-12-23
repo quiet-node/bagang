@@ -2,11 +2,14 @@
 
 use super::{ForConnection, PlaidClient, PlaidCode, PlaidError, WireError};
 use crate::secret::Secret;
+use jiff::Timestamp;
 
 /// The accounts of one connection, with its institution as Plaid reports it (ADR-0023 decision 1).
 #[derive(Debug)]
 pub(crate) struct Accounts {
     pub(crate) item_id: String,
+    /// Plaid's identifier for the bank, when it names one.
+    pub(crate) institution_id: Option<String>,
     pub(crate) institution_name: Option<String>,
     pub(crate) accounts: Vec<Account>,
 }
@@ -18,6 +21,20 @@ pub(crate) struct Account {
     pub(crate) name: String,
     pub(crate) mask: Option<String>,
 }
+
+/// What `/item/get` reports for a connection: its state, its bank, and when its consent ends for a bank whose consent expires.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ItemState {
+    /// Plaid's identifier for the bank, when it names one.
+    pub(crate) institution_id: Option<String>,
+    pub(crate) state: ConnectionState,
+    /// `None` when Plaid reports no end.
+    pub(crate) consent_expires_at: Result<Option<Timestamp>, UnreadableTime>,
+}
+
+/// Plaid sent a time that cannot be read. It is not the same as no time.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UnreadableTime;
 
 /// The state Plaid reports for a connection.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +64,7 @@ struct WireAccount {
 #[derive(serde::Deserialize)]
 struct WireItem {
     item_id: String,
+    institution_id: Option<String>,
     institution_name: Option<String>,
 }
 
@@ -57,7 +75,14 @@ struct ItemResponse {
 
 #[derive(serde::Deserialize)]
 struct WireItemState {
+    institution_id: Option<String>,
     error: Option<WireError>,
+    consent_expiration_time: Option<String>,
+}
+
+/// Plaid's identifier for a bank, or `None` when Plaid names none or an empty one.
+pub(super) fn named(institution_id: Option<String>) -> Option<String> {
+    institution_id.filter(|id| !id.is_empty())
 }
 
 impl PlaidClient {
@@ -69,6 +94,7 @@ impl PlaidClient {
         let response: AccountsResponse = self.call("/accounts/get", &request).await?;
         Ok(Accounts {
             item_id: response.item.item_id,
+            institution_id: named(response.item.institution_id),
             institution_name: response.item.institution_name,
             accounts: response
                 .accounts
@@ -82,17 +108,21 @@ impl PlaidClient {
         })
     }
 
-    /// Reads the state of a connection.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #32"))]
+    /// Reads the state of a connection, its bank, and when its consent ends. A time that cannot be read does not fail the read, because a field the client does not understand never causes a failure (ADR-0013 decision 2), and it is kept apart from no time, so it never clears a stored one.
     pub(crate) async fn connection_state(
         &self,
         access_token: &Secret,
-    ) -> Result<ConnectionState, PlaidError> {
+    ) -> Result<ItemState, PlaidError> {
         let request = ForConnection {
             access_token: access_token.expose(),
         };
         let response: ItemResponse = self.call("/item/get", &request).await?;
-        Ok(match response.item.error.map(WireError::code) {
+        let consent_expires_at = response
+            .item
+            .consent_expiration_time
+            .map(|time| time.parse().map_err(|_| UnreadableTime))
+            .transpose();
+        let state = match response.item.error.map(WireError::code) {
             None => ConnectionState::Healthy,
             Some(Some(code))
                 if matches!(code.as_str(), "ITEM_LOGIN_REQUIRED" | "ACCESS_NOT_GRANTED") =>
@@ -100,6 +130,11 @@ impl PlaidClient {
                 ConnectionState::NeedsRepair
             }
             Some(code) => ConnectionState::Failing { code },
+        };
+        Ok(ItemState {
+            institution_id: named(response.item.institution_id),
+            state,
+            consent_expires_at,
         })
     }
 

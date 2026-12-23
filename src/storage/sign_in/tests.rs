@@ -377,7 +377,7 @@ fn a_finished_connect_is_one_owner_batch_that_stores_the_connection_and_its_new_
             (
                 "provider_connection_id",
                 None,
-                serde_json::json!({"environment": "sandbox", "provider_item": "item-new"})
+                serde_json::json!({"environment": "sandbox", "provider_item": "item-new", "provider_institution": null})
             ),
             (
                 "account_id",

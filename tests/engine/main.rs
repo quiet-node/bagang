@@ -13,5 +13,6 @@ mod restore;
 mod seed;
 mod server;
 mod skill;
+mod stand_in;
 mod startup;
 mod upgrades;

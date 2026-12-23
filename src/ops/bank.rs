@@ -1,6 +1,6 @@
 //! Connecting a bank (ADR-0013 decisions 5, 6 and 13, ADR-0023 decisions 1 to 3): the owner commands that start a sign-in on Plaid's hosted page, show where it stands, answer its questions, and cancel it; repair a connection in Plaid's update mode; and remove a connection.
 //!
-//! The server holds the sign-in and asks Plaid for its result (`crate::sign_in`), so a command that is closed does not strand it. A connect whose new accounts match no closed account finishes there; otherwise the owner says, for each match, whether it is the same account. A repair finishes once Plaid reports its session finished. Finishing a connect or a repair, and removing a connection, are each one owner batch that cannot be undone (ADR-0013 decision 13).
+//! The server holds the sign-in and asks Plaid for its result (`crate::sign_in`), so a command that is closed does not strand it. A connect whose new accounts match no closed account finishes there; otherwise the owner says, for each match, whether it is the same account. A repair finishes once Plaid reports its session finished. A connect at a bank that is already connected is refused, and the first connection is read at Plaid. Finishing a connect or a repair, and removing a connection, are each one owner batch that cannot be undone (ADR-0013 decision 13).
 
 use super::{Caller, OpError, gone, owner_only};
 use crate::bank_text::invisible;
@@ -8,8 +8,8 @@ use crate::plaid::{Bank, PlaidClient, PlaidError, SessionKind};
 use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::{
-    Account, AccountId, Connected, ConnectionId, ConnectionToken, Database, Ending, NewAccount,
-    NewSignIn, SignIn, SignInId, SignInKind, SignInState, StorageError,
+    Account, AccountId, Connected, ConnectionId, ConnectionToken, Database, DroppedConnection,
+    Ending, NewAccount, NewSignIn, SignIn, SignInId, SignInKind, SignInState, StorageError,
 };
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
@@ -264,7 +264,7 @@ async fn token(database: &Database, connection: ConnectionId) -> Result<Connecti
         .ok_or(OpError::ConnectionNotFound)
 }
 
-/// Shows where a sign-in stands. While it is answering, its questions are read again from Plaid with the connection it holds. An owner command.
+/// Shows where a sign-in stands. While it is answering, its questions are read again from Plaid with the connection it holds. A connect that was refused, as its bank is already connected, is answered with that error, or with the removal of that connection when it was removed since. An owner command.
 pub(crate) async fn sign_in(
     database: &Database,
     caller: Caller,
@@ -274,6 +274,9 @@ pub(crate) async fn sign_in(
 ) -> Result<SignInView, OpError> {
     owner_only(&caller)?;
     let mut session = read(database, request.id).await?;
+    if let Some(connection) = session.refused_for {
+        return Err(refused_for(database, connection).await);
+    }
     let mut asked = Vec::new();
     if session.state == SignInState::Answering {
         let client = bank.client().ok_or(OpError::PlaidKeysMissing)?;
@@ -295,7 +298,7 @@ pub(crate) async fn sign_in(
     })
 }
 
-/// Finishes an answering connect with the owner's answers: one owner batch that stores the connection and creates or reopens each of its accounts. Every account with a closed match needs an answer, and each closed account is named once at most. An owner command; it cannot be undone.
+/// Finishes an answering connect with the owner's answers: one owner batch that stores the connection and creates or reopens each of its accounts. Every account with a closed match needs an answer, and each closed account is named once at most. When the bank got a live connection since the exchange, the connect is refused as in [`sign_in`], and its connection is left for the server to remove at Plaid. An owner command; it cannot be undone.
 pub(crate) async fn answer_sign_in(
     database: &Database,
     caller: Caller,
@@ -320,10 +323,48 @@ pub(crate) async fn answer_sign_in(
         });
     };
     let accounts = fit(asked, &request.answers)?;
-    Ok(database
-        .finish_connect(request.id, client.environment(), accounts, now)
+    match finish(database, &client, request.id, accounts, now).await? {
+        Finish::Connected(connected) => Ok(connected),
+        Finish::Refused(connection) => Err(refused_for(database, connection).await),
+    }
+}
+
+/// The error of a connect refused for `connection`: that its bank is already connected, or, once `connection` is removed, that it was, as there is nothing left to repair and the bank can be connected again.
+async fn refused_for(database: &Database, connection: ConnectionId) -> OpError {
+    match token(database, connection).await {
+        Ok(ConnectionToken { removed: true, .. }) => OpError::ConnectionRemoved,
+        Ok(_) => OpError::BankAlreadyConnected { connection },
+        Err(error) => error,
+    }
+}
+
+/// What finishing an answering connect did.
+enum Finish {
+    Connected(Connected),
+    /// Its bank has this live connection by now.
+    Refused(ConnectionId),
+}
+
+/// Finishes the answering connect `id` with `accounts`. When it is refused, the state of the first connection is read at Plaid, as the second sign-in can have ended it.
+async fn finish(
+    database: &Database,
+    client: &PlaidClient,
+    id: SignInId,
+    accounts: Vec<NewAccount>,
+    now: Timestamp,
+) -> Result<Finish, OpError> {
+    match database
+        .finish_connect(id, client.environment(), accounts, now)
         .await
-        .map_err(gone)??)
+        .map_err(gone)?
+    {
+        Ok(connected) => Ok(Finish::Connected(connected)),
+        Err(StorageError::BankAlreadyConnected(connection)) => {
+            crate::sync::check(database, client, connection, now).await;
+            Ok(Finish::Refused(connection))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Cancels a waiting sign-in. An answering connect holds a connection made at Plaid, so it is answered, not cancelled. Cancelling a cancelled sign-in changes nothing. An owner command.
@@ -356,6 +397,8 @@ pub(crate) enum Settled {
     Finished(Connected),
     /// Some new account matches a closed one: the owner answers.
     Asking,
+    /// The bank has a live connection by now, so the connect was refused: the connection it made is still to be removed at Plaid.
+    Refused(DroppedConnection),
     /// The sign-in is no longer answering.
     Ended,
 }
@@ -374,15 +417,22 @@ pub(crate) async fn settle(
         return Ok(Settled::Asking);
     }
     let accounts = fit(asked, &[])?;
-    match database
-        .finish_connect(id, client.environment(), accounts, now)
+    let held = database
+        .read(move |reader| reader.held_connection(id))
         .await
-        .map_err(gone)?
-    {
-        Ok(connected) => Ok(Settled::Finished(connected)),
+        .map_err(gone)??;
+    let Some(held) = held else {
+        return Ok(Settled::Ended);
+    };
+    match finish(database, client, id, accounts, now).await {
+        Ok(Finish::Connected(connected)) => Ok(Settled::Finished(connected)),
+        Ok(Finish::Refused(_)) => Ok(Settled::Refused(DroppedConnection {
+            access_token: held.access_token,
+            environment: client.environment(),
+        })),
         // The owner's answer finished it first.
-        Err(StorageError::SignInAnswersInvalid) => Ok(Settled::Ended),
-        Err(error) => Err(error.into()),
+        Err(OpError::SignInAnswersInvalid) => Ok(Settled::Ended),
+        Err(error) => Err(error),
     }
 }
 
@@ -423,6 +473,12 @@ async fn questions(
         return Err(OpError::Internal(
             "Plaid reported the accounts of another connection".into(),
         ));
+    }
+    if let Some(institution) = reported.institution_id {
+        database
+            .name_held_institution(id, client.environment(), reported.item_id, institution)
+            .await
+            .map_err(gone)??;
     }
     let institution = reported.institution_name;
     let asked: Vec<Question> = reported

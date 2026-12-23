@@ -2,7 +2,7 @@
 
 use super::{answer, refuse_while_newer, request, same_version};
 use crate::ops::{self, Caller, OpError};
-use crate::plaid::{Bank, PlaidClient};
+use crate::plaid::{Bank, PlaidClient, StandIn};
 use crate::sign_in::SignIns;
 use crate::storage::{Database, SafetyBackup};
 use axum::body::Bytes;
@@ -14,12 +14,13 @@ use axum::{Extension, Router};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// What the owner commands read besides the database: the data folder, the backups folder, the backup this server made before it upgraded the database, the client of the stored Plaid keys, and the tasks that watch bank sign-ins.
+/// What the owner commands read besides the database: the data folder, the backups folder, the backup this server made before it upgraded the database, the local stand-in for Plaid if the settings name one, the client of the stored Plaid keys, and the tasks that watch bank sign-ins.
 #[derive(Clone)]
 pub(super) struct Facts {
     pub(super) data_dir: PathBuf,
     pub(super) backups: PathBuf,
     pub(super) upgrade: Option<SafetyBackup>,
+    pub(super) plaid_stand_in: Option<StandIn>,
     pub(super) bank: Arc<Bank>,
     pub(super) sign_ins: Arc<SignIns>,
 }
@@ -112,7 +113,10 @@ async fn backup(
 
 async fn accounts_and_sync_status(State(database): State<Arc<Database>>, body: Bytes) -> Response {
     let result = match request(&body) {
-        Ok(request) => ops::accounts_and_sync_status(&database, Caller::Owner, request).await,
+        Ok(request) => {
+            ops::accounts_and_sync_status(&database, Caller::Owner, request, jiff::Timestamp::now())
+                .await
+        }
         Err(error) => Err(error),
     };
     answer(result)
@@ -236,6 +240,7 @@ async fn set_plaid_keys(
                 |keys| {
                     PlaidClient::new(
                         keys.environment,
+                        facts.plaid_stand_in,
                         keys.client_id.clone(),
                         keys.secret.clone(),
                     )
@@ -318,6 +323,7 @@ async fn sign_in(
     answer(result)
 }
 
+/// Answers a sign-in in a task of its own, so when it is refused, as its bank got a live connection meanwhile, the connection it made is removed at Plaid even after the client left.
 async fn answer_sign_in(
     State(database): State<Arc<Database>>,
     Extension(facts): Extension<Arc<Facts>>,
@@ -325,14 +331,25 @@ async fn answer_sign_in(
 ) -> Response {
     let result = match request(&body) {
         Ok(request) => {
-            ops::answer_sign_in(
-                &database,
-                Caller::Owner,
-                request,
-                &facts.bank,
-                jiff::Timestamp::now(),
-            )
-            .await
+            let answering = tokio::spawn(async move {
+                let result = ops::answer_sign_in(
+                    &database,
+                    Caller::Owner,
+                    request,
+                    &facts.bank,
+                    jiff::Timestamp::now(),
+                )
+                .await;
+                if let Err(OpError::BankAlreadyConnected { .. } | OpError::ConnectionRemoved) =
+                    result
+                {
+                    facts.sign_ins.resume().await;
+                }
+                result
+            });
+            answering
+                .await
+                .unwrap_or_else(|error| Err(OpError::Internal(Box::new(error))))
         }
         Err(error) => Err(error),
     };

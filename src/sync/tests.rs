@@ -1,22 +1,22 @@
 //! Syncs on the hand-written responses in `tests/fixtures/plaid/sync/`, through a local stand-in for Plaid: a first sync, a pending transaction that posts, a correction, a removal, a failure partway, and a connection the provider no longer knows (#32).
 
-use super::{Outcome, due, poll, sync};
+use super::{Outcome, due, poll, sync, sync_and_note_consent};
+use crate::captured_log::capture;
 use crate::ops::{Agent, Caller, SyncStatusRequest, accounts_and_sync_status};
 use crate::plaid::tests::{Fake, Reply, fixture, serve};
 use crate::plaid::{History, Skipped};
 use crate::secret::Secret;
 use crate::storage::testing::{
     account_closed, add_account, add_connection, add_spending_category, batches, classify,
-    connection, entries, links, repair_times, transactions,
+    connection, entries, item_and_consent, links, repair_times, transactions,
 };
 use crate::storage::{
     AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
     PolledConnection, RepairEnd, SignInKind, open,
 };
 use jiff::Timestamp;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const TOKEN: &str = "sentinel-access-token";
 
@@ -70,6 +70,21 @@ impl Setup {
         let connection = polled.remove(0);
         assert_eq!(connection.id, self.connection);
         let report = sync(&self.database, &fake.client(), connection, at(minute)).await;
+        (report, fake)
+    }
+
+    /// Syncs the setup's connection and reads its state, as a poll does for it, against a stand-in that answers with `replies`.
+    async fn poll_once(&self, replies: Vec<Reply>, minute: i64) -> (super::Report, Fake) {
+        let fake = serve(replies).await;
+        let mut polled = self
+            .database
+            .read(|reader| reader.connections_to_poll())
+            .await
+            .unwrap()
+            .unwrap();
+        let report =
+            sync_and_note_consent(&self.database, &fake.client(), polled.remove(0), at(minute))
+                .await;
         (report, fake)
     }
 }
@@ -324,7 +339,9 @@ async fn a_poll_syncs_every_connection_and_one_failure_never_stops_the_others() 
     add_account(setup.path(), second, "account-checking-1");
     let fake = serve(vec![
         Reply::status(400, fixture("error_item_login_required.json")),
+        item_get_with_consent(None),
         page("first_loading.json"),
+        item_get_with_consent(None),
     ])
     .await;
     let reports = poll(&setup.database, &fake.client(), at(0)).await.unwrap();
@@ -340,12 +357,16 @@ async fn a_poll_syncs_every_connection_and_one_failure_never_stops_the_others() 
         Some("the bank connection needs the owner to sign in again")
     );
     assert_eq!(transactions(setup.path()).len(), 1);
-    let tokens: Vec<_> = fake
-        .requests()
-        .into_iter()
-        .map(|request| request.body["access_token"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(tokens, [TOKEN, "sentinel-second-token"]);
+    assert_eq!(
+        tokens(fake),
+        [
+            TOKEN,
+            TOKEN,
+            "sentinel-second-token",
+            "sentinel-second-token"
+        ],
+        "each connection's sync is followed by its state read"
+    );
 }
 
 /// The requests the stand-in received, as the access token each one carried.
@@ -357,14 +378,17 @@ fn tokens(fake: Fake) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_retry_syncs_only_the_connection_that_failed() {
+async fn a_retry_syncs_and_reads_the_state_of_only_the_connection_that_failed() {
     let setup = setup();
     let second = add_connection(setup.path(), "item-2", "sentinel-second-token");
     add_account(setup.path(), second, "account-checking-1");
     let fake = serve(vec![
-        page("first_loading.json"),
+        page("history_complete.json"),
+        item_get_with_consent(None),
         Reply::status(500, "{}"),
-        page("first_loading.json"),
+        item_get_with_consent(None),
+        page("history_complete.json"),
+        item_get_with_consent(None),
     ])
     .await;
     let client = fake.client();
@@ -382,19 +406,36 @@ async fn a_retry_syncs_only_the_connection_that_failed() {
             .is_empty(),
         "both synced, so neither is due 15 minutes later"
     );
+    let sent: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .map(|request| {
+            let token = request.body["access_token"].as_str().unwrap().to_owned();
+            (request.path, token)
+        })
+        .collect();
+    let sync_and_state = |token: &str| {
+        ["/transactions/sync", "/item/get"].map(|path| (path.to_owned(), token.to_owned()))
+    };
     assert_eq!(
-        tokens(fake),
-        [TOKEN, "sentinel-second-token", "sentinel-second-token"]
+        sent,
+        [
+            sync_and_state(TOKEN),
+            sync_and_state("sentinel-second-token"),
+            sync_and_state("sentinel-second-token"),
+        ]
+        .concat(),
+        "the healthy connection is neither synced nor read again"
     );
 }
 
 #[tokio::test]
 async fn a_connection_waiting_for_a_repair_is_not_synced_again() {
     let setup = setup();
-    let fake = serve(vec![Reply::status(
-        400,
-        fixture("error_item_login_required.json"),
-    )])
+    let fake = serve(vec![
+        Reply::status(400, fixture("error_item_login_required.json")),
+        item_get_with_consent(None),
+    ])
     .await;
     let client = fake.client();
     assert_eq!(
@@ -409,7 +450,7 @@ async fn a_connection_waiting_for_a_repair_is_not_synced_again() {
                 .is_empty()
         );
     }
-    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(fake.requests().len(), 2, "one sync and one state read");
 }
 
 fn polled() -> PolledConnection {
@@ -423,7 +464,36 @@ fn polled() -> PolledConnection {
         repair_needed: false,
         repaired_at: None,
         poll_failed_at: None,
+        history_complete: true,
     }
+}
+
+#[test]
+fn a_connection_whose_history_is_loading_is_due_2_minutes_after_its_last_success() {
+    let loading = PolledConnection {
+        history_complete: false,
+        ..polled()
+    };
+    assert!(!due(&loading, at(1)));
+    assert!(due(&loading, at(2)), "2 minutes after its last success");
+    assert!(!due(&polled(), at(2)), "a complete history waits 4 hours");
+    let failing = PolledConnection {
+        failing: true,
+        poll_failed_at: Some(at(2).as_millisecond()),
+        history_complete: false,
+        ..polled()
+    };
+    assert!(
+        !due(&failing, at(16)),
+        "a failure waits 15 minutes while the history is loading too"
+    );
+    assert!(due(&failing, at(17)));
+    let waiting = PolledConnection {
+        repair_needed: true,
+        history_complete: false,
+        ..polled()
+    };
+    assert!(!due(&waiting, at(60)), "it waits for the owner's repair");
 }
 
 #[test]
@@ -523,43 +593,19 @@ async fn a_failure_of_a_sync_that_began_before_a_repair_does_not_undo_the_repair
     }
 }
 
-/// A log writer that keeps every line in memory.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_line() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    // With one live dispatcher, tracing decides a new call site's interest from the registering thread's own default alone, so a call site first reached by another test thread is cached as never wanted. A second live dispatcher makes it ask every dispatcher.
-    let _second = tracing::Dispatch::new(
-        tracing_subscriber::fmt()
-            .with_writer(std::io::sink)
-            .finish(),
-    );
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (captured, _guard) = capture();
 
     let setup = setup();
     let fake = serve(vec![
         page("first_loading.json"),
+        item_get_with_consent(None),
         page("two_pages_1.json"),
         Reply::status(500, "{}"),
+        item_get_with_consent(None),
         Reply::status(400, fixture("error_item_login_required.json")),
+        item_get_with_consent(None),
         Reply::status(400, fixture("error_item_not_found.json")),
     ])
     .await;
@@ -585,7 +631,7 @@ async fn no_key_or_token_appears_in_a_report_an_error_a_journal_entry_or_a_log_l
         "{:?}\n",
         connection(setup.path(), setup.connection)
     ));
-    outside.push_str(&String::from_utf8(captured.0.lock().unwrap().clone()).unwrap());
+    outside.push_str(&captured.text());
     assert!(
         outside.contains("bank_sync"),
         "the poll logs each sync: {outside}"
@@ -683,7 +729,7 @@ async fn a_locked_or_unfinished_login_tells_the_owner_what_to_do_and_asks_for_no
         ("error_item_locked.json", "unlock"),
         (
             "error_insufficient_credentials.json",
-            "connect the bank again",
+            "run bagang bank repair",
         ),
     ] {
         let setup = setup();
@@ -698,6 +744,12 @@ async fn a_locked_or_unfinished_login_tells_the_owner_what_to_do_and_asks_for_no
                 !reason.contains("connect the bank"),
                 "unlocking is the only step: {reason}"
             );
+        } else {
+            // A second sign-in at a connected bank is refused, so connecting comes only after a removal.
+            let repair = reason.find("bagang bank repair").unwrap();
+            let remove = reason.find("bagang bank remove").unwrap();
+            assert!(repair < remove, "{reason}");
+            assert!(!reason.contains("connect the bank again"), "{reason}");
         }
         assert_eq!(
             connection(setup.path(), setup.connection)
@@ -708,7 +760,7 @@ async fn a_locked_or_unfinished_login_tells_the_owner_what_to_do_and_asks_for_no
         assert_eq!(
             repair_times(setup.path(), setup.connection),
             (None, None),
-            "{file}: update mode does not fix it"
+            "{file}: Plaid does not say that update mode fixes it"
         );
     }
 }
@@ -723,10 +775,14 @@ async fn a_connection_that_needs_repair_is_shown_in_accounts_and_sync_status_unt
             name: "agent".to_owned(),
             kind: KeyKind::ReadOnly,
         });
-        let status =
-            accounts_and_sync_status(&setup.database, caller, SyncStatusRequest::default())
-                .await
-                .unwrap();
+        let status = accounts_and_sync_status(
+            &setup.database,
+            caller,
+            SyncStatusRequest::default(),
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
         let answer = serde_json::to_value(&status).unwrap();
         assert_eq!(answer["accounts"][0]["id"], setup.account.0);
         answer["accounts"][0]["connection"]["needs_repair"].clone()
@@ -765,10 +821,14 @@ fn a_failing_connection_whose_poll_failure_lies_in_the_future_is_due_at_once() {
 async fn the_owner_reads_each_connection_s_last_sync_and_the_reason_of_a_failure_with_no_token() {
     let setup = setup();
     let connection = async || {
-        let status =
-            accounts_and_sync_status(&setup.database, Caller::Owner, SyncStatusRequest::default())
-                .await
-                .unwrap();
+        let status = accounts_and_sync_status(
+            &setup.database,
+            Caller::Owner,
+            SyncStatusRequest::default(),
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
         let answer = serde_json::to_value(&status).unwrap();
         assert!(!answer.to_string().contains(TOKEN), "{answer}");
         assert_eq!(answer["accounts"][0]["id"], setup.account.0);
@@ -795,4 +855,417 @@ async fn the_owner_reads_each_connection_s_last_sync_and_the_reason_of_a_failure
         "the bank connection needs the owner to sign in again"
     );
     assert_eq!(failed["needs_repair"], true);
+}
+
+/// The `/item/get` answer of the healthy fixture, with `consent_expiration_time` set to `time`.
+fn item_get_with_consent(time: Option<&str>) -> Reply {
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
+    body["item"]["consent_expiration_time"] = time.map_or(serde_json::Value::Null, Into::into);
+    Reply::ok(body.to_string())
+}
+
+/// The consent time and warning the status shows for the setup's account, read at `at(minute)`.
+async fn consent_in_status(setup: &Setup, minute: i64) -> (serde_json::Value, serde_json::Value) {
+    let caller = Caller::Agent(Agent {
+        id: KeyId(1),
+        name: "reader".to_owned(),
+        kind: KeyKind::ReadOnly,
+    });
+    let status = accounts_and_sync_status(
+        &setup.database,
+        caller,
+        SyncStatusRequest::default(),
+        at(minute),
+    )
+    .await
+    .unwrap();
+    let answer = serde_json::to_value(&status).unwrap();
+    let connection = &answer["accounts"][0]["connection"];
+    (
+        connection["consent_expires_at"].clone(),
+        connection["consent_warning"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn a_sync_stores_when_the_consent_ends_and_the_next_one_clears_it_when_plaid_reports_none() {
+    let setup = setup();
+    let (report, fake) = setup
+        .poll_once(
+            vec![
+                page("first_loading.json"),
+                item_get_with_consent(Some("2025-12-15T00:00:00Z")),
+            ],
+            0,
+        )
+        .await;
+    assert!(!report.failed());
+    let paths: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(
+        paths,
+        ["/transactions/sync", "/item/get"],
+        "one state read per sync"
+    );
+    let (ends, warning) = consent_in_status(&setup, 0).await;
+    assert_eq!(ends, "2025-12-15T00:00:00Z");
+    assert!(warning.is_string(), "{warning}");
+    setup
+        .poll_once(
+            vec![page("history_complete.json"), item_get_with_consent(None)],
+            1,
+        )
+        .await;
+    let (ends, warning) = consent_in_status(&setup, 1).await;
+    assert_eq!(
+        (ends, warning),
+        (serde_json::Value::Null, serde_json::Value::Null)
+    );
+}
+
+#[tokio::test]
+async fn a_state_that_cannot_be_read_is_logged_and_leaves_the_sync_result_and_the_stored_time_alone()
+ {
+    for (state, line) in [
+        (
+            Reply::status(500, "{\"error_code\":\"INTERNAL_SERVER_ERROR\"}"),
+            "a connection's state could not be read",
+        ),
+        (
+            item_get_with_consent(Some("2025-12-16T00:00:00")),
+            "a consent time could not be read",
+        ),
+    ] {
+        let setup = setup();
+        setup
+            .poll_once(
+                vec![
+                    page("first_loading.json"),
+                    item_get_with_consent(Some("2025-12-15T00:00:00Z")),
+                ],
+                0,
+            )
+            .await;
+        let (captured, _guard) = capture();
+        let (report, _) = setup
+            .poll_once(vec![page("history_complete.json"), state], 1)
+            .await;
+        assert!(!report.failed(), "{}", report.summary());
+        assert_eq!(consent_in_status(&setup, 1).await.0, "2025-12-15T00:00:00Z");
+        let log = captured.text();
+        assert!(log.contains(line), "{line} missing in: {log}");
+        assert!(!log.contains("2025-12-16"), "the value is logged: {log}");
+    }
+}
+
+#[tokio::test]
+async fn no_state_is_read_for_a_connection_the_provider_no_longer_knows() {
+    let setup = setup();
+    setup
+        .poll_once(
+            vec![page("first_loading.json"), item_get_with_consent(None)],
+            0,
+        )
+        .await;
+    let (report, fake) = setup
+        .poll_once(
+            vec![
+                Reply::status(400, fixture("error_item_not_found.json")),
+                item_get_with_consent(None),
+            ],
+            1,
+        )
+        .await;
+    assert_eq!(report.outcome, Outcome::Removed);
+    assert_eq!(fake.requests().len(), 1, "only the failed fetch was sent");
+}
+
+#[tokio::test]
+async fn no_state_is_read_for_a_connection_the_owner_removed_while_its_update_was_fetched() {
+    for (fetch, failed) in [
+        (page("first_loading.json"), false),
+        (Reply::status(500, "{}"), true),
+    ] {
+        let setup = setup();
+        let fake = serve(vec![fetch, item_get_with_consent(None)]).await;
+        let polled = setup
+            .database
+            .read(|reader| reader.connections_to_poll())
+            .await
+            .unwrap()
+            .unwrap()
+            .remove(0);
+        assert!(
+            setup
+                .database
+                .remove_connection(setup.connection, at(0))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        let report = sync_and_note_consent(&setup.database, &fake.client(), polled, at(1)).await;
+        assert_eq!(report.failed(), failed, "{}", report.summary());
+        assert_eq!(fake.requests().len(), 1, "only the fetch was sent");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_during_a_sync_never_puts_one_items_consent_end_on_another() {
+    let other = tempfile::tempdir().unwrap();
+    let other_path = other.path().join(DATABASE_FILE);
+    let backups = other.path().join("backups");
+    let Opened::Ready(other_database) = open(&other_path).unwrap() else {
+        panic!("a new database is never newer");
+    };
+    add_connection(&other_path, "item-2", "sentinel-other-token");
+    let backup = other_database.backup(&backups, at(0)).await.unwrap();
+
+    let Setup {
+        _dir,
+        path,
+        database,
+        connection,
+        ..
+    } = setup();
+    let database = Arc::new(database);
+    let fake = serve(vec![
+        page("first_loading.json"),
+        item_get_with_consent(Some("2025-12-15T00:00:00Z")),
+    ])
+    .await;
+    let polled = database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap()
+        .remove(0);
+    database
+        .restore(&backup, &backups, None, &[connection], at(0))
+        .await
+        .unwrap();
+    let report = sync_and_note_consent(&database, &fake.client(), polled, at(1)).await;
+    assert!(report.failed(), "{}", report.summary());
+    assert_eq!(
+        item_and_consent(&path, connection),
+        ("item-2".to_owned(), None)
+    );
+}
+
+#[tokio::test]
+async fn a_consent_end_that_arrives_after_the_removal_changes_nothing() {
+    let setup = setup();
+    setup
+        .poll_once(
+            vec![
+                page("first_loading.json"),
+                item_get_with_consent(Some("2025-12-15T00:00:00Z")),
+            ],
+            0,
+        )
+        .await;
+    let stored = item_and_consent(setup.path(), setup.connection);
+    assert!(stored.1.is_some());
+    setup
+        .database
+        .remove_connection(setup.connection, at(1))
+        .await
+        .unwrap()
+        .unwrap();
+    setup
+        .database
+        .record_consent_expiry(setup.connection, "item-1".to_owned(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item_and_consent(setup.path(), setup.connection), stored);
+}
+
+/// Each stored connection's identifier for its bank, in the order made.
+fn institutions(path: &Path) -> Vec<Option<String>> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .prepare("SELECT provider_institution FROM provider_connections ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_poll_stores_the_bank_of_a_connection_that_has_none_once_and_in_the_journal() {
+    let setup = setup();
+    let named = [Some("institution-placeholder-1".to_owned())];
+    for minute in [0, 400] {
+        setup
+            .poll_once(
+                vec![page("first_loading.json"), item_get_with_consent(None)],
+                minute,
+            )
+            .await;
+        assert_eq!(institutions(setup.path()), named);
+        let journaled: i64 = rusqlite::Connection::open(setup.path())
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM journal_entries JOIN batches ON batches.id = batch_id
+                 WHERE provider_connection_id = ?1 AND field = 'provider_institution' AND old_value IS NULL
+                     AND new_value = '\"institution-placeholder-1\"' AND actor = 'engine'",
+                [setup.connection.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(journaled, 1);
+    }
+    // A second live connection at the same bank, let through before the first was named, stays without the identifier.
+    add_connection(setup.path(), "item-2", "sentinel-second-token");
+    let mut polled = setup
+        .database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap();
+    let fake = serve(vec![
+        page("first_loading.json"),
+        item_get_with_consent(None),
+    ])
+    .await;
+    sync_and_note_consent(&setup.database, &fake.client(), polled.remove(1), at(800)).await;
+    assert_eq!(institutions(setup.path()), [named[0].clone(), None]);
+}
+
+#[tokio::test]
+async fn a_restore_during_a_sync_leaves_the_state_of_another_bank_alone() {
+    for name in [
+        "error_item_not_found.json",
+        "error_item_login_required.json",
+    ] {
+        let other = tempfile::tempdir().unwrap();
+        let other_path = other.path().join(DATABASE_FILE);
+        let backups = other.path().join("backups");
+        let Opened::Ready(other_database) = open(&other_path).unwrap() else {
+            panic!("a new database is never newer");
+        };
+        add_connection(&other_path, "item-2", "sentinel-other-token");
+        let backup = other_database.backup(&backups, at(0)).await.unwrap();
+        let Setup {
+            _dir,
+            path,
+            database,
+            connection: id,
+            ..
+        } = setup();
+        let database = Arc::new(database);
+        let polled = database
+            .read(|reader| reader.connections_to_poll())
+            .await
+            .unwrap()
+            .unwrap()
+            .remove(0);
+        database
+            .restore(&backup, &backups, None, &[id], at(0))
+            .await
+            .unwrap();
+        let fake = serve(vec![Reply::status(400, fixture(name))]).await;
+        let report = sync(&database, &fake.client(), polled, at(1)).await;
+        assert!(report.failed(), "{name}: {}", report.summary());
+        let stored = connection(&path, id);
+        assert_eq!(stored.removed_at, None, "{name}");
+        assert_eq!(stored.last_error, None, "{name}");
+        assert_eq!(repair_times(&path, id), (None, None));
+    }
+}
+
+#[tokio::test]
+async fn an_empty_bank_identifier_in_the_state_of_a_connection_is_none() {
+    let setup = setup();
+    let mut state: serde_json::Value =
+        serde_json::from_str(&fixture("item_get_healthy.json")).unwrap();
+    state["item"]["institution_id"] = "".into();
+    setup
+        .poll_once(
+            vec![page("first_loading.json"), Reply::ok(state.to_string())],
+            0,
+        )
+        .await;
+    assert_eq!(institutions(setup.path()), [None]);
+}
+
+#[tokio::test]
+async fn a_poll_names_the_bank_of_a_connection_when_the_other_environment_has_one_there() {
+    let setup = setup();
+    rusqlite::Connection::open(setup.path())
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO batches (id, created_at, actor, operation) VALUES (900, 1, 'owner', 'connect_bank');
+             INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution)
+                 VALUES ('production', 'item-production', 'token-production', 900, 'institution-placeholder-1');",
+        )
+        .unwrap();
+    setup
+        .poll_once(
+            vec![page("first_loading.json"), item_get_with_consent(None)],
+            0,
+        )
+        .await;
+    let named = Some("institution-placeholder-1".to_owned());
+    assert_eq!(institutions(setup.path()), [named.clone(), named]);
+}
+
+#[tokio::test]
+async fn a_restore_or_a_removal_while_the_state_is_read_stores_no_bank() {
+    for restored in [false, true] {
+        let other = tempfile::tempdir().unwrap();
+        let other_path = other.path().join(DATABASE_FILE);
+        let backups = other.path().join("backups");
+        let Opened::Ready(other_database) = open(&other_path).unwrap() else {
+            panic!("a new database is never newer");
+        };
+        add_connection(&other_path, "item-2", "sentinel-other-token");
+        let backup = other_database.backup(&backups, at(0)).await.unwrap();
+
+        let Setup {
+            _dir,
+            path,
+            database,
+            connection,
+            ..
+        } = setup();
+        let database = Arc::new(database);
+        let fake = serve(vec![
+            page("first_loading.json"),
+            item_get_with_consent(None).after(std::time::Duration::from_secs(2)),
+        ])
+        .await;
+        let polled = database
+            .read(|reader| reader.connections_to_poll())
+            .await
+            .unwrap()
+            .unwrap()
+            .remove(0);
+        let client = fake.client();
+        let changed = async {
+            while fake.received() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            if restored {
+                database
+                    .restore(&backup, &backups, None, &[connection], at(0))
+                    .await
+                    .unwrap();
+            } else {
+                let removed = database.remove_connection(connection, at(0)).await;
+                assert!(removed.unwrap().unwrap());
+            }
+        };
+        let (report, ()) = tokio::join!(
+            sync_and_note_consent(&database, &client, polled, at(1)),
+            changed
+        );
+        assert!(!report.failed(), "{}", report.summary());
+        assert_eq!(institutions(&path), [None], "restored: {restored}");
+    }
 }

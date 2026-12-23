@@ -1,5 +1,6 @@
 //! Sign-in sessions on Plaid's hosted page: create one, read its result, and exchange the result for an access token (ADR-0013 decisions 5 and 6).
 
+use super::item::named;
 use super::{PlaidClient, PlaidError, read_optional_secret, read_secret};
 use crate::secret::Secret;
 use serde::Serialize;
@@ -45,8 +46,13 @@ pub(crate) enum SessionResult {
     Waiting,
     /// A session finished with no success: the owner left it, or it failed. The address may still be open until it expires.
     Exited,
-    /// A session finished with success. A connect session gives a public token to exchange; a repair session gives none.
-    Finished { public_token: Option<Secret> },
+    /// A session finished with success.
+    Finished {
+        /// The token to exchange, which a connect session gives and a repair session does not.
+        public_token: Option<Secret>,
+        /// Plaid's identifier for the bank signed in to, when it names one.
+        institution_id: Option<String>,
+    },
 }
 
 /// A new connection: its access token and Plaid's identifier for it.
@@ -110,7 +116,7 @@ struct GetResponse {
 struct WireSession {
     finished_at: Option<String>,
     results: Option<WireResults>,
-    on_success: Option<WireSuccess>,
+    on_success: Option<WireOnSuccess>,
     exit: Option<IgnoredAny>,
 }
 
@@ -123,16 +129,50 @@ struct WireResults {
 struct WireSuccess {
     #[serde(deserialize_with = "read_secret")]
     public_token: Secret,
+    institution: Option<WireInstitution>,
+}
+
+/// The older shape of a success, which names the bank in its metadata.
+#[derive(serde::Deserialize)]
+struct WireOnSuccess {
+    #[serde(deserialize_with = "read_secret")]
+    public_token: Secret,
+    metadata: Option<WireMetadata>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireMetadata {
+    institution: Option<WireInstitution>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireInstitution {
+    institution_id: Option<String>,
+}
+
+/// Plaid's identifier for `institution`, when it names one.
+fn identifier(institution: Option<WireInstitution>) -> Option<String> {
+    named(institution?.institution_id)
 }
 
 impl WireSession {
-    /// The public token of the session's first added connection. `results` is read before the older `on_success`.
-    fn public_token(self) -> Option<Secret> {
-        self.results
+    /// The public token of the session's first added connection, and the bank it is at. `results` is read before the older `on_success`, whose bank counts when it is about the same connection and `results` names none.
+    fn success(self) -> Option<(Secret, Option<String>)> {
+        let added = self
+            .results
             .and_then(|results| results.item_add_results)
             .and_then(|added| added.into_iter().next())
-            .or(self.on_success)
-            .map(|success| success.public_token)
+            .map(|added| (added.public_token, identifier(added.institution)));
+        let older = self.on_success.map(|success| {
+            let institution = success.metadata.and_then(|metadata| metadata.institution);
+            (success.public_token, identifier(institution))
+        });
+        match (added, older) {
+            (Some((token, None)), Some((older, institution))) if token == older => {
+                Some((token, institution))
+            }
+            (added, older) => added.or(older),
+        }
     }
 }
 
@@ -146,6 +186,19 @@ struct ExchangeResponse {
     #[serde(deserialize_with = "read_secret")]
     access_token: Secret,
     item_id: String,
+}
+
+/// Whether `address` starts with `https://` and holds only the characters RFC 3986 allows in an address. The command-line tool prints it as it is, so a control character in it would reach the owner's terminal.
+fn plain_https_address(address: &Secret) -> bool {
+    address
+        .expose()
+        .strip_prefix("https://")
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c))
+        })
 }
 
 impl PlaidClient {
@@ -191,7 +244,10 @@ impl PlaidClient {
             .map_err(|_| PlaidError::Unreadable)?;
         Ok(Session {
             link_token: response.link_token,
-            url: response.hosted_link_url.ok_or(PlaidError::Unreadable)?,
+            url: response
+                .hosted_link_url
+                .filter(plain_https_address)
+                .ok_or(PlaidError::Unreadable)?,
             expires_at: token_ends.min(address_ends),
         })
     }
@@ -216,13 +272,19 @@ impl PlaidClient {
                 }
                 continue;
             }
-            match session.public_token() {
-                Some(public_token) => {
+            match session.success() {
+                Some((public_token, institution_id)) => {
                     return Ok(SessionResult::Finished {
                         public_token: Some(public_token),
+                        institution_id,
                     });
                 }
-                None => result = SessionResult::Finished { public_token: None },
+                None => {
+                    result = SessionResult::Finished {
+                        public_token: None,
+                        institution_id: None,
+                    };
+                }
             }
         }
         Ok(result)

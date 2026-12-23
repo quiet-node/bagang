@@ -131,7 +131,7 @@ If you close the terminal, run `bagang account list` first, because the server c
 bagang account list
 ```
 
-This lists your accounts, closed ones included. It needs no key. While the engine runs, it reads a newly connected bank at its next check, within about a minute, and then about every 4 hours. The bank may still be preparing your history at the first read, and transactions it adds later appear at a later one. To see each account's connection state and the last backup, run:
+This lists your accounts, closed ones included. It needs no key. While the engine runs, it reads a newly connected bank at its next check, within about a minute. While the bank is still importing your history, the engine reads it again every 2 minutes. After that it reads the bank about every 4 hours. To see each account's connection state and the last backup, run:
 
 ```bash
 bagang sync-status --owner
@@ -220,7 +220,7 @@ Answer `production`, then type your Production `client_id` and `secret` from the
 
 ### P5. Connect your first bank
 
-An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid states that these sign-ins "will function properly on web even if you don't set up a redirect URI" ([OAuth](https://plaid.com/docs/link/oauth/)), and the hosted page that `bagang bank connect` uses is a web sign-in ([ADR-0013](docs/decisions/0013-bank-client-and-connecting-a-bank.md)), so you do not register one. Bagang has not yet been tried against an OAuth bank, so that first sign-in is also the test.
+An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid states that these sign-ins "will function properly on web even if you don't set up a redirect URI" ([OAuth](https://plaid.com/docs/link/oauth/)), and the hosted page that `bagang bank connect` uses is a web sign-in ([ADR-0013](docs/decisions/0013-bank-client-and-connecting-a-bank.md)), so you do not register one. Connect each bank once: a second sign-in at a connected bank can break the first connection, and Bagang refuses it when Plaid says it is the same bank. To sign in again or to share one more account, run `bagang bank repair <connection>`. Bagang has not yet been tried against an OAuth bank, so that first sign-in is also the test.
 
 ```bash
 bagang bank connect

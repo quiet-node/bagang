@@ -144,7 +144,7 @@ async fn accounts_and_sync_status(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     run(engine, body, move |database, request| async move {
-        ops::accounts_and_sync_status(&database, caller, request).await
+        ops::accounts_and_sync_status(&database, caller, request, jiff::Timestamp::now()).await
     })
     .await
 }

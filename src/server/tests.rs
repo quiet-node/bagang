@@ -13,6 +13,7 @@ fn settings(data_dir: &Path, port: u16) -> Settings {
         data_dir: data_dir.to_path_buf(),
         port,
         backups_dir: data_dir.join("backups"),
+        plaid_stand_in: None,
     }
 }
 
@@ -389,21 +390,6 @@ async fn temporary_backup_files_are_removed_from_both_folders_at_start() {
     }
 }
 
-/// A log writer that keeps every line in memory.
-#[derive(Clone, Default)]
-struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn no_refusal_on_the_rule_path_carries_the_merchant_text_in_its_answer_or_its_log_line() {
     use crate::bank_text::BankText;
@@ -412,13 +398,7 @@ async fn no_refusal_on_the_rule_path_carries_the_merchant_text_in_its_answer_or_
     };
     use crate::storage::{KeyKind, Opened, testing};
 
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (captured, _guard) = crate::captured_log::capture();
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DATABASE_FILE);
@@ -488,7 +468,30 @@ async fn no_refusal_on_the_rule_path_carries_the_merchant_text_in_its_answer_or_
     codes.push(error.code());
     seen.push_str(&format!("{error:?} {error} {}\n", error.hint()));
     seen.push_str(&body(answer::<()>(Err(error))).await.1);
-    seen.push_str(&String::from_utf8(captured.0.lock().unwrap().clone()).unwrap());
+
+    // The router writes the log line of a refusal, so the last one is sent through it too.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::agent::router(address, std::sync::Arc::new(database), super::TIME_LIMIT);
+    let serving = tokio::spawn(async move { axum::serve(listener, router).await });
+    let answered = reqwest::Client::new()
+        .post(format!("http://{address}/op/classify"))
+        .header(super::VERSION_HEADER, crate::ops::VERSION)
+        .bearer_auth(key.key.expose())
+        .json(&serde_json::json!({ "transactions": [{
+            "scope": "merchant",
+            "transaction": second,
+            "category": 1,
+            "merchant_text": "Sentinel  Merchant",
+        }] }))
+        .send()
+        .await
+        .unwrap();
+    seen.push_str(&answered.text().await.unwrap());
+    serving.abort();
+    let logged = captured.text();
+    assert!(logged.contains("rule_exists"), "{logged}");
+    seen.push_str(&logged);
 
     assert_eq!(
         codes,
@@ -582,6 +585,7 @@ async fn a_restore_on_a_running_server_removes_the_connections_it_brings_in_with
         backups: data.path().join("backups"),
         upgrade: None,
         bank,
+        plaid_stand_in: None,
         sign_ins: Arc::clone(&sign_ins),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -640,6 +644,7 @@ async fn owner_server(
         backups: data.join("backups"),
         upgrade: None,
         bank: std::sync::Arc::clone(bank),
+        plaid_stand_in: None,
         sign_ins: std::sync::Arc::clone(sign_ins),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -699,6 +704,7 @@ async fn restored_on_a_running_server(
         backups: elsewhere.path().join("backups"),
         upgrade: None,
         bank,
+        plaid_stand_in: None,
         sign_ins: Arc::clone(&sign_ins),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -912,4 +918,97 @@ async fn a_repair_whose_client_left_is_watched() {
     sign_ins.stop().await;
     serving.abort();
     assert_eq!(testing::sign_ins(&path), [("finished".to_owned(), false)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_refused_for_a_connected_bank_removes_the_second_connection_with_no_restart() {
+    use crate::plaid::Bank;
+    use crate::plaid::tests::{Reply, fixture, serve};
+    use crate::sign_in::SignIns;
+    use crate::storage::{self, Opened, testing};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    for disconnect in [false, true] {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join(DATABASE_FILE);
+        let Opened::Ready(database) = storage::open(&path).unwrap() else {
+            panic!("a new database is never newer");
+        };
+        let database = Arc::new(database);
+        testing::add_connection(&path, "item-1", "sentinel-first-token");
+        testing::add_closed_account(&path, "Old", "Placeholder Bank", "0000");
+        // The bank of the first connection was named while the second sign-in waited for the owner's answers.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE provider_connections SET provider_institution = 'institution-placeholder-1';
+                 INSERT INTO sign_in_sessions (id, kind, link_token, url, created_at, expires_at, state, access_token, provider_item, provider_institution)
+                     VALUES (5, 'connect', 'link-sandbox-sentinel', 'https://sentinel', 1, 2, 'answering', 'sentinel-second-token', 'item-placeholder-1', 'institution-placeholder-1');",
+            )
+            .unwrap();
+        let fake = serve(vec![
+            Reply::ok(fixture("accounts_get.json")).after(Duration::from_millis(500)),
+            Reply::ok(fixture("item_get_healthy.json")),
+            Reply::ok(fixture("item_remove.json")),
+        ])
+        .await;
+        let bank = Arc::new(Bank::new(Some(fake.client())));
+        let sign_ins = Arc::new(SignIns::new(
+            Arc::clone(&database),
+            Arc::clone(&bank),
+            Duration::from_secs(60),
+        ));
+        let (address, serving) = owner_server(&database, data.path(), &bank, &sign_ins).await;
+        let body = serde_json::json!({
+            "id": 5,
+            "answers": [{ "provider_account": "account-checking-1" }],
+        })
+        .to_string();
+        if disconnect {
+            let stream = sent(address, "/owner/answer_sign_in", &body).await;
+            for _ in 0..1000 {
+                if fake.received() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(stream);
+        } else {
+            let answered = reqwest::Client::new()
+                .post(format!("http://{address}/owner/answer_sign_in"))
+                .header(super::VERSION_HEADER, crate::ops::VERSION)
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answered.status(), StatusCode::CONFLICT);
+            let answered = answered.text().await.unwrap();
+            assert!(answered.contains("bank_already_connected"), "{answered}");
+            assert!(!answered.contains("sentinel"), "{answered}");
+        }
+        let kept = || -> i64 {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT count(*) FROM connections_to_remove", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        for _ in 0..1000 {
+            if fake.received() == 3 && kept() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sign_ins.stop().await;
+        serving.abort();
+        assert_eq!(kept(), 0);
+        assert_eq!(testing::sign_ins(&path), [("expired".to_owned(), false)]);
+        let asked = fake.requests();
+        assert_eq!(asked[1].path, "/item/get");
+        assert_eq!(asked[1].body["access_token"], "sentinel-first-token");
+        assert_eq!(asked[2].path, "/item/remove");
+        assert_eq!(asked[2].body["access_token"], "sentinel-second-token");
+    }
 }

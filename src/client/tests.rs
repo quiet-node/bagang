@@ -397,6 +397,7 @@ impl Served {
             data_dir: data.path().to_path_buf(),
             port: 0,
             backups_dir: data.path().join("backups"),
+            plaid_stand_in: None,
         };
         let server = crate::server::Server::bind(&settings).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

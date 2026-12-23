@@ -44,7 +44,7 @@ enum Flag {
     },
 }
 
-/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13). A source reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group. Since `duplicate_of_id` has no index, the rows marked as a duplicate of a copy are found in one pass over the links; every other step reads an index, and the copies are found once.
+/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13). A source is one feed or one file import, and reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group. Since `duplicate_of_id` has no index, the rows marked as a duplicate of a copy are found in one pass over the links; every other step reads an index, and the copies are found once.
 pub(super) const COUNTED_BEYOND_REPORTED: &str = "WITH purchases AS (
          SELECT DISTINCT account_id, amount, posted_date FROM transactions
          WHERE id IN (SELECT value FROM json_each(?1))
@@ -56,18 +56,18 @@ pub(super) const COUNTED_BEYOND_REPORTED: &str = "WITH purchases AS (
                  AND copies.posted_date = purchases.posted_date
      ),
      reached AS (
-         SELECT links.provider_connection_id AS connection_id, links.file_import_id AS import_id,
+         SELECT links.provider_connection_id AS connection_id, links.provider_account, links.file_import_id AS import_id,
              copies.id, copies.account_id, copies.amount, copies.posted_date
          FROM copies JOIN live_transaction_links AS links ON links.transaction_id = copies.id
          UNION
-         SELECT links.provider_connection_id, links.file_import_id,
+         SELECT links.provider_connection_id, links.provider_account, links.file_import_id,
              copies.id, copies.account_id, copies.amount, copies.posted_date
          FROM copies JOIN transactions AS marked ON marked.duplicate_of_id = copies.id
          JOIN live_transaction_links AS links ON links.transaction_id = marked.id
      ),
      reported AS (
          SELECT account_id, amount, posted_date, count(*) AS copies FROM reached
-         GROUP BY account_id, amount, posted_date, connection_id, import_id
+         GROUP BY account_id, amount, posted_date, connection_id, provider_account, import_id
      ),
      most AS (
          SELECT account_id, amount, posted_date, max(copies) AS copies FROM reported
@@ -269,7 +269,7 @@ impl Journal<'_> {
         Ok(copy && self.counted_beyond_reported(&[transaction])?.is_empty())
     }
 
-    /// Whether `kept`, which bank link moves made after the mark of `transaction` lead to, is counted, and one live source, the same provider connection or the same file import, links both it and `transaction`. That source reports them as two purchases, which stay two, so undoing a mark made by mistake on one of them is accepted (ADR-0006 decisions 6 and 9): for example, the provider's two purchases at 1.00, the first marked as a duplicate of the second, whose link the provider's correction to 1.01 moved onto a file's copy at 1.01. The undo is still refused when `transaction`, counted again, would count its purchase more often than the live source that reports the most of its copies, as [`Self::counted_too_often`] checks after.
+    /// Whether `kept`, which bank link moves made after the mark of `transaction` lead to, is counted, and one live source, the same feed or the same file import, links both it and `transaction`. That source reports them as two purchases, which stay two, so undoing a mark made by mistake on one of them is accepted (ADR-0006 decisions 6 and 9): for example, the provider's two purchases at 1.00, the first marked as a duplicate of the second, whose link the provider's correction to 1.01 moved onto a file's copy at 1.01. The undo is still refused when `transaction`, counted again, would count its purchase more often than the live source that reports the most of its copies, as [`Self::counted_too_often`] checks after.
     fn reported_beside(
         &self,
         transaction: TransactionId,
@@ -279,7 +279,8 @@ impl Journal<'_> {
             "SELECT EXISTS (
                  SELECT 1 FROM live_transaction_links AS marked
                  JOIN live_transaction_links AS beside
-                     ON beside.provider_connection_id = marked.provider_connection_id
+                     ON (beside.provider_connection_id = marked.provider_connection_id
+                             AND beside.provider_account = marked.provider_account)
                          OR beside.file_import_id = marked.file_import_id
                  WHERE marked.transaction_id = ?1 AND beside.transaction_id = ?2
                      AND EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?2)
@@ -329,7 +330,7 @@ impl Journal<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The transaction that holds the purchase `kept` held: the one it is marked as a duplicate of, or, when it is not counted, the one that holds the newest link of an identifier whose provider link to `kept` ended after `target`, as a link move leaves it (ADR-0006 decision 11), whether or not that newest link has ended since. A move made before `target`, the mark, is not followed: the mark was made with it in place. None when `kept` holds it still.
+    /// The transaction that holds the purchase `kept` held: the one it is marked as a duplicate of, or, when it is not counted, the one that holds the newest link of a connection's identifier, whichever of its feeds made it, whose link to `kept` ended after `target`, as a link move leaves it (ADR-0006 decision 11), whether or not that newest link has ended since. A move made before `target`, the mark, is not followed: the mark was made with it in place. None when `kept` holds it still.
     fn leads_to(
         &self,
         target: BatchId,

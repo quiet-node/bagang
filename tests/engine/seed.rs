@@ -23,6 +23,27 @@ pub fn account(folders: &Folders, name: &str) -> String {
     })
 }
 
+/// Stores a provider connection in the Sandbox, removed when `removed`, and two accounts of `institution` that it supplies, and returns the connection's identifier as a command takes it.
+pub fn bank(folders: &Folders, institution: Option<&str>, removed: bool) -> String {
+    in_batch(folders, "connect_bank", |tx, batch, now| {
+        let item = format!("item-{batch}");
+        tx.execute(
+            "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, removed_at) VALUES ('sandbox', ?1, ?2, ?3, ?4)",
+            params![item, format!("sentinel-token-{batch}"), batch, removed.then_some(now)],
+        )
+        .unwrap();
+        let connection = tx.last_insert_rowid();
+        for name in ["Checking", "Savings"] {
+            tx.execute(
+                "INSERT INTO accounts (name, institution, closed, provider_connection_id, provider_account) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, institution, removed, connection, format!("{name}-{batch}")],
+            )
+            .unwrap();
+        }
+        connection.to_string()
+    })
+}
+
 /// Stores a file import into `account` that added a transaction for each of `added` and reported again each transaction of `linked`, and returns its identifier as a command takes it.
 pub fn import(folders: &Folders, account: &str, added: &[Row], linked: &[i64]) -> String {
     let account: i64 = account.parse().unwrap();

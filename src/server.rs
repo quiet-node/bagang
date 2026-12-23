@@ -6,7 +6,7 @@ mod owner;
 use crate::data_folder::KEY_FILE;
 use crate::key_file::{self, KeyFileError};
 use crate::ops::{OpError, VERSION};
-use crate::plaid::{Bank, PlaidClient};
+use crate::plaid::{Bank, PlaidClient, StandIn};
 use crate::scheduler;
 use crate::settings::Settings;
 use crate::sign_in::{self, SignIns};
@@ -76,6 +76,8 @@ pub(crate) struct Server {
     data_dir: PathBuf,
     backups: PathBuf,
     upgrade: Option<SafetyBackup>,
+    /// The local stand-in for Plaid that every Plaid client calls, if the settings name one.
+    plaid_stand_in: Option<StandIn>,
     /// The client of the stored Plaid keys, if any.
     bank: Arc<Bank>,
     /// The tasks that watch the open bank sign-ins.
@@ -115,10 +117,14 @@ impl Server {
         let (owner, socket) = bind_owner_socket(socket_path)?;
         let bank = Bank::new(match key_file::read(&settings.data_dir)? {
             Some(keys) => Some(
-                PlaidClient::new(keys.environment, keys.client_id, keys.secret).map_err(|_| {
-                    KeyFileError::Unreadable {
-                        path: settings.data_dir.join(KEY_FILE),
-                    }
+                PlaidClient::new(
+                    keys.environment,
+                    settings.plaid_stand_in,
+                    keys.client_id,
+                    keys.secret,
+                )
+                .map_err(|_| KeyFileError::Unreadable {
+                    path: settings.data_dir.join(KEY_FILE),
                 })?,
             ),
             None => None,
@@ -164,6 +170,7 @@ impl Server {
             data_dir: settings.data_dir.clone(),
             backups: settings.backups_dir.clone(),
             upgrade,
+            plaid_stand_in: settings.plaid_stand_in,
             bank,
             sign_ins,
             database,
@@ -210,6 +217,7 @@ impl Server {
             data_dir: self.data_dir.clone(),
             backups: self.backups.clone(),
             upgrade: self.upgrade.clone(),
+            plaid_stand_in: self.plaid_stand_in,
             bank: Arc::clone(&self.bank),
             sign_ins: Arc::clone(&self.sign_ins),
         };
@@ -357,7 +365,8 @@ fn http_status(error: &OpError) -> StatusCode {
         | OpError::PlaidEnvironmentMismatch { .. }
         | OpError::PlaidKeysMissing
         | OpError::SignInWaiting { .. }
-        | OpError::SignInNotWaiting { .. } => StatusCode::CONFLICT,
+        | OpError::SignInNotWaiting { .. }
+        | OpError::BankAlreadyConnected { .. } => StatusCode::CONFLICT,
         OpError::SignInNotFound
         | OpError::ConnectionNotFound
         | OpError::CategoryRequestNotFound { .. } => StatusCode::NOT_FOUND,
