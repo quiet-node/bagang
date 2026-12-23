@@ -515,8 +515,11 @@ async fn follow(
                 println!("{}", answered.body);
                 return Ok(ExitCode::from(ENGINE_ERROR));
             }
-            // Cancelled: the sign-in ended with no connection.
             _ => {
+                eprintln!(
+                    "{}",
+                    cancelled_notice(view.error_code.as_deref(), resume, connects)
+                );
                 println!("{}", answered.body);
                 return Ok(ExitCode::from(ENGINE_ERROR));
             }
@@ -537,6 +540,7 @@ struct Started {
 struct View {
     state: String,
     questions: Vec<AskedAccount>,
+    error_code: Option<String>,
 }
 
 /// One question of a sign-in, as the command reads it.
@@ -577,6 +581,27 @@ fn expired_notice(resume: &str, connects: bool) -> String {
         notice.push_str(" If you finished signing in to your bank, Plaid may have made a connection that the engine does not hold, so the engine cannot remove it, and Plaid may still count it as one of your connections.");
     }
     notice
+}
+
+/// What the command says when the sign-in it follows was cancelled: because it failed at Plaid, with Plaid's error `code` when the engine kept one, or by the owner, a restore, or, for a repair, the removal of its connection. A repair of a removed connection is refused, so the notice then names a new connect. Plaid offers no way to close its page, so the notice warns against the old address.
+fn cancelled_notice(code: Option<&str>, resume: &str, connects: bool) -> String {
+    let ended = match code {
+        Some(code) => {
+            let code = shown(code);
+            format!(
+                "The sign-in ended because it failed at Plaid with the error code {code}. To try again, run {resume} again"
+            )
+        }
+        None if connects => format!(
+            "The sign-in ended: it was cancelled, or it failed at Plaid. To try again, run {resume} again"
+        ),
+        None => format!(
+            "The sign-in ended: it was cancelled, it failed at Plaid, or its connection was removed. If the connection was removed, run bagang bank connect to connect the bank again. Otherwise run {resume} again"
+        ),
+    };
+    format!(
+        "{ended} and open the new address. Do not use the old address: the engine does not keep a sign-in finished there."
+    )
 }
 
 /// Text from the engine shown on the terminal, with control characters removed, so a name cannot move the cursor or change the terminal.

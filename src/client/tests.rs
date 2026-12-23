@@ -631,15 +631,24 @@ async fn a_restore_whose_only_lost_connection_was_already_removed_asks_nothing_w
     }
 }
 
-/// Stores a sign-in of `kind` in the served database and ends it as expired; returns the answer of the command that started it.
-async fn expired(served: &Served, kind: crate::storage::SignInKind) -> super::Answered {
+/// Stores a waiting sign-in of `kind` in the served database; returns the database, the sign-in, and the answer of the command that started it.
+async fn started(
+    served: &Served,
+    kind: crate::storage::SignInKind,
+) -> (
+    crate::storage::Database,
+    crate::storage::SignIn,
+    super::Answered,
+) {
     let crate::storage::Opened::Ready(database) = crate::storage::open(&served.database()).unwrap()
     else {
         panic!("the served database is never newer");
     };
+    // Plaid gives every sign-in its own link token.
+    let earlier = crate::storage::testing::sign_ins(&served.database()).len();
     let new = crate::storage::NewSignIn {
         kind,
-        link_token: crate::secret::Secret::new("sentinel-link-token".to_owned()),
+        link_token: crate::secret::Secret::new(format!("sentinel-link-token-{earlier}")),
         url: crate::secret::Secret::new(
             "https://hosted.plaid.example/link/placeholder-1".to_owned(),
         ),
@@ -647,6 +656,20 @@ async fn expired(served: &Served, kind: crate::storage::SignInKind) -> super::An
         now: jiff::Timestamp::now(),
     };
     let stored = database.start_sign_in(new).await.unwrap().unwrap().0;
+    let answered = super::Answered {
+        ok: true,
+        body: serde_json::json!({"data": {
+            "id": stored.id,
+            "url": "https://hosted.plaid.example/link/placeholder-1",
+            "expires_at": "2099-01-01T00:00:00Z",
+        }}),
+    };
+    (database, stored, answered)
+}
+
+/// Stores a sign-in of `kind` in the served database and ends it as expired; returns the answer of the command that started it.
+async fn expired(served: &Served, kind: crate::storage::SignInKind) -> super::Answered {
+    let (database, stored, answered) = started(served, kind).await;
     database
         .end_sign_in(
             stored.id,
@@ -656,14 +679,7 @@ async fn expired(served: &Served, kind: crate::storage::SignInKind) -> super::An
         .await
         .unwrap()
         .unwrap();
-    super::Answered {
-        ok: true,
-        body: serde_json::json!({"data": {
-            "id": stored.id,
-            "url": "https://hosted.plaid.example/link/placeholder-1",
-            "expires_at": "2099-01-01T00:00:00Z",
-        }}),
-    }
+    answered
 }
 
 #[tokio::test]
@@ -720,6 +736,175 @@ fn following_an_expired_connect_or_repair_prints_its_expired_notice() {
     ] {
         assert_eq!(printed.matches(&notice).count(), 1, "{printed}");
     }
+}
+
+#[tokio::test]
+async fn following_a_sign_in_that_fails_at_plaid_ends_as_an_engine_error() {
+    let served = Served::start().await;
+    let connection =
+        crate::storage::testing::add_connection(&served.database(), "item-r", "sentinel-token-r");
+    for (kind, resume, connects) in [
+        (
+            crate::storage::SignInKind::Connect,
+            "bagang bank connect",
+            true,
+        ),
+        (
+            crate::storage::SignInKind::Repair(connection),
+            "bagang bank repair 1",
+            false,
+        ),
+    ] {
+        let (database, _, started) = started(&served, kind).await;
+        // The connect that failed first is still asked about while the repair is followed.
+        let fake = crate::plaid::tests::serve_by_path(vec![(
+            "/link/token/get",
+            crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture(
+                "link_token_get_failed.json",
+            )),
+        )])
+        .await;
+        let watcher = crate::sign_in::SignIns::new(
+            std::sync::Arc::new(database),
+            std::sync::Arc::new(crate::plaid::Bank::new(Some(fake.client()))),
+            std::time::Duration::from_millis(10),
+        );
+        watcher.resume().await;
+        // The command asks at once and then every 5 seconds, so the sign-in must have ended before its first question.
+        for _ in 0..1000 {
+            let states = crate::storage::testing::sign_ins(&served.database());
+            if states.iter().all(|(state, _)| state != "waiting") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            super::follow(&served.settings, &started, resume, connects),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            code,
+            std::process::ExitCode::from(super::ENGINE_ERROR),
+            "{resume}"
+        );
+        watcher.stop().await;
+    }
+    served.stop().await;
+}
+
+#[test]
+fn following_a_sign_in_that_fails_at_plaid_prints_the_error_code_and_the_command_to_run_again() {
+    // The command writes to its own standard error, so this runs the test above in a child process and reads what it wrote.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "client::tests::following_a_sign_in_that_fails_at_plaid_ends_as_an_engine_error",
+            "--exact",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stderr).unwrap();
+    for resume in ["bagang bank connect", "bagang bank repair 1"] {
+        let notice = printed
+            .lines()
+            .find(|line| line.contains("ended") && line.contains(&format!("run {resume} again")))
+            .unwrap();
+        assert!(notice.contains("INSTITUTION_DOWN"), "{notice}");
+        assert!(notice.contains("Do not use the old address"), "{notice}");
+    }
+    let answered = String::from_utf8(output.stdout).unwrap();
+    assert!(answered.contains("INSTITUTION_DOWN"), "{answered}");
+    assert!(!answered.contains("hosted.plaid.example"), "{answered}");
+    assert!(!printed.contains("-message"), "{printed}");
+    assert!(!printed.contains("sentinel"), "{printed}");
+}
+
+#[tokio::test]
+async fn following_a_cancelled_sign_in_ends_as_an_engine_error() {
+    let served = Served::start().await;
+    let connection =
+        crate::storage::testing::add_connection(&served.database(), "item-r", "sentinel-token-r");
+    for (kind, resume, connects) in [
+        (
+            crate::storage::SignInKind::Connect,
+            "bagang bank connect",
+            true,
+        ),
+        (
+            crate::storage::SignInKind::Repair(connection),
+            "bagang bank repair 1",
+            false,
+        ),
+    ] {
+        let (database, stored, started) = started(&served, kind).await;
+        let now = jiff::Timestamp::now();
+        if connects {
+            let cancelled = crate::storage::Ending::Cancelled;
+            let ended = database.end_sign_in(stored.id, cancelled, now).await;
+            ended.unwrap().unwrap();
+        } else {
+            let removed = database.remove_connection(connection, now).await;
+            assert!(removed.unwrap().unwrap());
+        }
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            super::follow(&served.settings, &started, resume, connects),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            code,
+            std::process::ExitCode::from(super::ENGINE_ERROR),
+            "{resume}"
+        );
+    }
+    served.stop().await;
+}
+
+#[test]
+fn following_a_cancelled_sign_in_prints_why_it_may_have_ended_and_what_to_run() {
+    // The command writes to its own standard error, so this runs the test above in a child process and reads what it wrote.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "client::tests::following_a_cancelled_sign_in_ends_as_an_engine_error",
+            "--exact",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stderr).unwrap();
+    let notices: Vec<&str> = printed
+        .lines()
+        .filter(|line| line.contains("The sign-in ended"))
+        .collect();
+    let [connect, repair] = notices[..] else {
+        panic!("each sign-in has one notice: {printed}");
+    };
+    for notice in [connect, repair] {
+        assert!(notice.contains("it was cancelled"), "{notice}");
+        assert!(notice.contains("failed at Plaid"), "{notice}");
+        assert!(notice.contains("Do not use the old address"), "{notice}");
+    }
+    assert!(
+        connect.contains("run bagang bank connect again"),
+        "{connect}"
+    );
+    assert!(!connect.contains("removed"), "{connect}");
+    // The connection of this repair was removed, and a repair of it is refused.
+    assert!(
+        repair.contains("If the connection was removed, run bagang bank connect"),
+        "{repair}"
+    );
+    assert!(
+        repair.contains("Otherwise run bagang bank repair 1 again"),
+        "{repair}"
+    );
 }
 
 /// The arguments of `bagang import csv` with the whole layout of a file, its amount in a debit and a credit column.
