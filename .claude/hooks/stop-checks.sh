@@ -47,9 +47,8 @@ EOF
 [ "$rust" -eq 1 ] || exit 0
 [ "$full" -eq 0 ] || set --
 
-# The lock file lives in the user's own cache folder. BAGANG_CARGO_LOCK and BAGANG_CARGO_LOCK_WAIT exist for the hook tests, which must not take the builders' lock.
-cache=${XDG_CACHE_HOME:-${HOME:+$HOME/.cache}}
-lock=${BAGANG_CARGO_LOCK:-${cache:+$cache/bagang/cargo.lock}}
+# The lock file lives in a folder under the user's home that no other account can open, so no other account can plant a link there or hold the lock. The hook makes that folder with mode 700 and never changes one that exists: a folder that is not the user's own with mode 700 is not used. BAGANG_CARGO_LOCK and BAGANG_CARGO_LOCK_WAIT exist for the hook tests, which must not take the builders' lock.
+lock=${BAGANG_CARGO_LOCK:-${HOME:+$HOME/.cache/bagang/cargo.lock}}
 wait_seconds=${BAGANG_CARGO_LOCK_WAIT:-300}
 
 fail() {
@@ -75,22 +74,20 @@ not_run() {
   exit 0
 }
 
-# Without `flock` (macOS) the checks run as they always did. So they do when the lock file cannot be used: one line says why. The cargo commands close the lock's file descriptor, so a process they leave behind never keeps the lock.
+# Without `flock` (macOS) the checks run as they always did. So they do when the lock cannot be used: one line says why. The cargo commands close the lock's file descriptor, so a process they leave behind never keeps the lock.
 if command -v flock >/dev/null 2>&1; then
   problem=
-  case $lock in
-    '') problem="neither XDG_CACHE_HOME nor HOME is set" ;;
-    /*)
-      # The lock keeps the builds of one user from running together; it is not a security boundary. The folder of the lock is made private to the user, which keeps other accounts out from then on. A process that held the file open earlier, or a link put there while the folder was open to others, can still hold the lock: the stop then waits at most the bounded time and reports the checks as not run. The folder named by the test knob is not the hook's to change.
-      dir=${lock%/*}
-      if [ -e "$lock" ] && [ ! -f "$lock" ]; then
-        problem="$lock is not a plain file"
-      elif ! mkdir -p -m 700 "$dir" 2>/dev/null || { [ -z "${BAGANG_CARGO_LOCK:-}" ] && ! chmod 700 "$dir" 2>/dev/null; } || ! { exec 9>>"$lock"; } 2>/dev/null; then
-        problem="$lock could not be set up as a private lock file"
-      fi
-      ;;
-    *) problem="$lock is not an absolute path" ;;
-  esac
+  if [ -z "$lock" ]; then
+    problem="HOME is not set"
+  else
+    dir=${lock%/*}
+    mkdir -p -m 700 "$dir" 2>/dev/null
+    if [ "$(stat -c '%F %u %a' "$dir" 2>/dev/null)" != "directory $(id -u) 700" ]; then
+      problem="$dir is not a folder that only you own and can open"
+    elif ! { exec 9>>"$lock"; } 2>/dev/null; then
+      problem="$lock could not be opened"
+    fi
+  fi
   if [ -z "$problem" ]; then
     # Exit status 200 is the wait that ran out. Any other failure of `flock` leaves the checks to run as they always did.
     flock -w "$wait_seconds" -E 200 9
