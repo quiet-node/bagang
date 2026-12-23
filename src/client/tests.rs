@@ -644,9 +644,11 @@ async fn started(
     else {
         panic!("the served database is never newer");
     };
+    // Plaid gives every sign-in its own link token.
+    let earlier = crate::storage::testing::sign_ins(&served.database()).len();
     let new = crate::storage::NewSignIn {
         kind,
-        link_token: crate::secret::Secret::new("sentinel-link-token".to_owned()),
+        link_token: crate::secret::Secret::new(format!("sentinel-link-token-{earlier}")),
         url: crate::secret::Secret::new(
             "https://hosted.plaid.example/link/placeholder-1".to_owned(),
         ),
