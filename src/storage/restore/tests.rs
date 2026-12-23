@@ -14,7 +14,7 @@ use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{FileExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -430,20 +430,54 @@ fn header(pages: u32, read_version: u8) -> [u8; 100] {
     header[..16].copy_from_slice(b"SQLite format 3\0");
     header[16..18].copy_from_slice(&4096_u16.to_be_bytes());
     header[18..20].fill(read_version);
+    // SQLite reads no database without these three values.
+    header[21..24].copy_from_slice(&[64, 32, 32]);
     header[28..32].copy_from_slice(&pages.to_be_bytes());
     header
 }
 
-/// Swaps the files at `one` and `other` over and over, until the answer is dropped.
-fn keep_swapping(one: &Path, other: &Path) -> mpsc::Sender<()> {
-    let (running, ended) = mpsc::channel();
+/// A database of one empty page that states its true length, so it is copied and then refused, as it holds no schema of the engine.
+fn empty_page(read_version: u8) -> Vec<u8> {
+    let mut page = header(1, read_version).to_vec();
+    page.resize(4096, 0);
+    page
+}
+
+/// Work that a thread of its own repeats until this is stopped or dropped, or until the work answers false.
+struct Repeated {
+    running: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl Repeated {
+    fn start(mut work: impl FnMut() -> bool + Send + 'static) -> Self {
+        let (running, ended) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            while ended.try_recv() == Err(TryRecvError::Empty) {
+                if !work() {
+                    return false;
+                }
+            }
+            true
+        });
+        Self {
+            running: Some(running),
+            thread: Some(thread),
+        }
+    }
+
+    /// Ends the thread and asserts that the work never failed.
+    fn stop(mut self) {
+        drop(self.running.take());
+        let thread = self.thread.take().unwrap();
+        assert!(thread.join().unwrap(), "the repeated work failed");
+    }
+}
+
+/// Swaps the files at `one` and `other` over and over.
+fn keep_swapping(one: &Path, other: &Path) -> Repeated {
     let (one, other) = (one.to_path_buf(), other.to_path_buf());
-    std::thread::spawn(move || {
-        while ended.try_recv() == Err(TryRecvError::Empty)
-            && renameat_with(CWD, &one, CWD, &other, RenameFlags::EXCHANGE).is_ok()
-        {}
-    });
-    running
+    Repeated::start(move || renameat_with(CWD, &one, CWD, &other, RenameFlags::EXCHANGE).is_ok())
 }
 
 #[tokio::test]
@@ -494,32 +528,74 @@ async fn a_path_swapped_during_the_check_is_judged_by_the_file_that_was_opened()
         elsewhere.path().join("other"),
         elsewhere.path().join("pipe"),
     );
-    // A header in write-ahead mode has a refusal of its own, which shows that the header was read from this file and not from the pipe.
-    fs::write(&path, header(1, 2)).unwrap();
     make_pipe(&pipe);
-    // A second name of the pipe, so `pipe` still names it while the swaps go on.
-    fs::hard_link(&pipe, &other).unwrap();
+    // Each file has a refusal of its own, which shows that this file was read and not the pipe. The first is refused by its header, and the second only once it is copied.
+    for (content, expected, times) in [
+        (empty_page(2), "it is a live database, not a backup", 5000),
+        (empty_page(1), "it holds no schema of this engine", 500),
+    ] {
+        fs::write(&path, content).unwrap();
+        // A second name of the pipe, so `pipe` still names it while the swaps go on.
+        fs::hard_link(&pipe, &other).unwrap();
+        let started = Instant::now();
+        let swaps = keep_swapping(&path, &other);
+        let (mut read, mut refused) = (0, 0);
+        // A type read from the path and not from the open file is wrong only when a swap falls between the two, about once in a thousand checks.
+        while read < times || refused < times {
+            assert!(started.elapsed() < SWAPS_LIMIT, "the checks took too long");
+            let error = without_a_writer(&pipe, setup.lost_connections(&path, None))
+                .await
+                .unwrap_err();
+            match error {
+                RestoreError::NotABackup { reason, .. } if reason == expected => read += 1,
+                RestoreError::NotABackup {
+                    reason: "it is not a regular file",
+                    ..
+                } => refused += 1,
+                error => panic!("{error}"),
+            }
+        }
+        swaps.stop();
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&other).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_backup_changed_while_it_is_copied_is_judged_by_the_copy() {
+    let setup = Setup::new().await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = elsewhere.path().join("backup");
+    fs::write(&path, empty_page(1)).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let changes = Repeated::start(move || {
+        [1, 2].into_iter().all(|version| {
+            // Without the pause this thread would hold the file most of the time.
+            std::thread::sleep(Duration::from_micros(50));
+            file.write_all_at(&[version; 2], 18).is_ok()
+        })
+    });
+    let before = (names(setup.dir.path()), names(elsewhere.path()));
     let started = Instant::now();
-    let _swaps = keep_swapping(&path, &other);
-    let (mut read, mut refused) = (0, 0);
-    // A type read from the path and not from the open file is wrong only when a swap falls between the two, about once in a thousand checks.
-    while read < 5000 || refused < 5000 {
+    let (mut live, mut copied) = (0, 0);
+    while live < 300 || copied < 300 {
         assert!(started.elapsed() < SWAPS_LIMIT, "the checks took too long");
-        let error = without_a_writer(&pipe, setup.lost_connections(&path, None))
-            .await
-            .unwrap_err();
-        match error {
+        match setup.lost_connections(&path, None).await.unwrap_err() {
             RestoreError::NotABackup {
                 reason: "it is a live database, not a backup",
                 ..
-            } => read += 1,
+            } => live += 1,
             RestoreError::NotABackup {
-                reason: "it is not a regular file",
+                reason: "it holds no schema of this engine",
                 ..
-            } => refused += 1,
+            } => copied += 1,
             error => panic!("{error}"),
         }
+        // SQLite leaves two more files beside a copy in write-ahead mode.
+        let after = (names(setup.dir.path()), names(elsewhere.path()));
+        assert_eq!(after, before);
     }
+    changes.stop();
 }
 
 #[tokio::test]
@@ -546,7 +622,8 @@ async fn a_refused_file_leaves_nothing_beside_the_database() {
     let setup = Setup::new().await;
     let elsewhere = tempfile::tempdir().unwrap();
     let text = elsewhere.path().join("notes.txt");
-    fs::write(&text, "not a database").unwrap();
+    // Longer than the header of a database.
+    fs::write(&text, "not a database".repeat(10)).unwrap();
     // SQLite makes two more files beside a database in write-ahead mode when it reads it.
     let live = elsewhere.path().join("live.db");
     let conn = Connection::open(&live).unwrap();
@@ -653,14 +730,70 @@ async fn a_file_that_is_not_as_long_as_its_header_states_is_refused() {
 }
 
 #[tokio::test]
-async fn the_check_before_a_restore_waits_for_a_running_backup_or_restore() {
+async fn a_page_size_of_65536_is_read_from_the_header() {
     let setup = Setup::new().await;
-    let running = setup.database.maintenance.lock().await;
-    let mut check = std::pin::pin!(setup.lost_connections(&setup.backup, None));
-    let early = tokio::time::timeout(Duration::from_millis(500), &mut check).await;
-    assert!(early.is_err(), "two copies at once: {early:?}");
-    drop(running);
-    assert_eq!(check.await.unwrap(), []);
+    let path = setup.dir.path().join("large-pages.db");
+    let mut page = empty_page(1);
+    page[16..18].copy_from_slice(&[0, 1]);
+    page.resize(65536, 0);
+    fs::write(&path, page).unwrap();
+    let error = setup.lost_connections(&path, None).await.unwrap_err();
+    assert!(
+        matches!(&error, RestoreError::NotABackup { reason, .. } if *reason == "it holds no schema of this engine"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_check_waits_its_turn_without_a_thread_and_keeps_it_as_a_backup_does() {
+    // One thread for work that blocks, so a check that held it while it waits would stop everything.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let setup = Setup::new().await;
+        let maintenance = &setup.database.maintenance;
+        let running = maintenance.lock().await;
+        let mut check = Box::pin(setup.lost_connections(&setup.backup, None));
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut check).await;
+        assert!(early.is_err(), "two copies at once: {early:?}");
+        let other = tokio::task::spawn_blocking(|| ());
+        let ended = tokio::time::timeout(Duration::from_secs(10), other).await;
+        assert!(ended.is_ok(), "the waiting check holds the thread");
+
+        // With the thread busy, the check gets its turn and its work cannot start yet.
+        let (busy, freed) = mpsc::channel::<()>();
+        let blocked = tokio::task::spawn_blocking(move || freed.recv());
+        drop(running);
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut check).await;
+        assert!(early.is_err(), "{early:?}");
+        drop(check);
+        assert!(
+            maintenance.try_lock().is_err(),
+            "the work of a caller that went away still has its turn"
+        );
+        drop(busy);
+        assert!(blocked.await.unwrap().is_err());
+        drop(maintenance.lock().await);
+
+        // A backup keeps its turn in the same way.
+        let (busy, freed) = mpsc::channel::<()>();
+        let blocked = tokio::task::spawn_blocking(move || freed.recv());
+        let folder = setup.backups();
+        let mut backup = Box::pin(setup.database.backup(&folder, at(1)));
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut backup).await;
+        assert!(early.is_err(), "{early:?}");
+        drop(backup);
+        assert!(
+            maintenance.try_lock().is_err(),
+            "the backup of a caller that went away still has its turn"
+        );
+        drop(busy);
+        assert!(blocked.await.unwrap().is_err());
+        drop(maintenance.lock().await);
+    });
 }
 
 /// The locks this process holds on the file at `path`.
@@ -724,7 +857,8 @@ async fn a_path_swapped_for_the_live_database_leaves_its_locks() {
         );
         fs::write(&path, "not a database").unwrap();
         symlink(live, &link).unwrap();
-        let _swaps = keep_swapping(&path, &link);
+        let swaps = keep_swapping(&path, &link);
+        let (mut read, mut live_refused) = (0, 0);
         // A swap falls between the look at the path and the opening of the file about once in thirty calls.
         for _ in 0..500 {
             assert!(started.elapsed() < SWAPS_LIMIT, "the calls took too long");
@@ -732,18 +866,21 @@ async fn a_path_swapped_for_the_live_database_leaves_its_locks() {
                 setup.lost_connections(&path, None).await.map(|_| ()),
                 setup.restore(&path).await.map(|_| ()),
             ] {
-                assert!(
-                    matches!(
-                        refused,
-                        Err(RestoreError::NotABackup {
-                            reason: "it is not a database" | "it is a live database, not a backup",
-                            ..
-                        })
-                    ),
-                    "{refused:?}"
-                );
+                match refused {
+                    Err(RestoreError::NotABackup {
+                        reason: "it is not a database",
+                        ..
+                    }) => read += 1,
+                    Err(RestoreError::NotABackup {
+                        reason: "it is a live database, not a backup",
+                        ..
+                    }) => live_refused += 1,
+                    other => panic!("{other:?}"),
+                }
             }
         }
+        swaps.stop();
+        assert!(read > 0 && live_refused > 0, "{read} and {live_refused}");
         assert_eq!(held(), before, "after the swaps with {live:?}");
     }
 }
