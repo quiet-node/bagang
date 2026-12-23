@@ -418,7 +418,7 @@ async fn connect(settings: &Settings) -> anyhow::Result<ExitCode> {
         if !answered.ok {
             return Ok(answered.print());
         }
-        let page: SyncStatusPage = serde_json::from_value(answered.body)?;
+        let page: SyncStatusPage = serde_json::from_value(answered.body["data"].clone())?;
         accounts.extend(page.accounts);
         if page.cursor.is_none() {
             break;
