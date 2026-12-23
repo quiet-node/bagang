@@ -360,8 +360,74 @@ async fn ask_owner(
     Ok(Some(Answered { ok, body }))
 }
 
-/// Runs `bagang bank connect` (ADR-0013 decision 5). It asks the server to start a sign-in, or to resume the open one, running the guided prompt for the Plaid keys first when none are stored. It prints the address on standard error, then asks the server every 5 seconds where the sign-in stands. Once it is answering, it asks on the terminal whether each new account with a closed match is that account, and sends the answers. The final answer is printed on standard output. The server holds the sign-in, so a command that is closed is resumed by running it again.
+/// One page of `accounts_and_sync_status`, as the list of connected banks reads it.
+#[derive(serde::Deserialize)]
+struct SyncStatusPage {
+    accounts: Vec<SuppliedAccount>,
+    cursor: Option<AccountId>,
+}
+
+#[derive(serde::Deserialize)]
+struct SuppliedAccount {
+    institution: Option<String>,
+    connection: Option<SupplyingConnection>,
+}
+
+#[derive(serde::Deserialize)]
+struct SupplyingConnection {
+    id: ConnectionId,
+    removed_at: Option<String>,
+}
+
+/// What `bagang bank connect` says before it opens a sign-in: each live connection of `accounts` with its bank, and what a second sign-in there can do. `None` when no bank is connected.
+fn connected_notice(accounts: &[SuppliedAccount]) -> Option<String> {
+    let banks: std::collections::BTreeMap<ConnectionId, &str> = accounts
+        .iter()
+        .filter_map(|account| {
+            let connection = account.connection.as_ref()?;
+            let bank = account
+                .institution
+                .as_deref()
+                .unwrap_or("a bank with no name");
+            connection
+                .removed_at
+                .is_none()
+                .then_some((connection.id, bank))
+        })
+        .collect();
+    if banks.is_empty() {
+        return None;
+    }
+    let mut notice = String::from("These banks are already connected:\n");
+    for (connection, bank) in banks {
+        notice.push_str(&format!("connection {}: {}\n", connection.0, shown(bank)));
+    }
+    notice.push_str("A second sign-in at one of them can break its connection, and is refused when Plaid says it is the same bank. To sign in again there, or to share one more account of that bank, run bagang bank repair <connection> instead.");
+    Some(notice)
+}
+
+/// Runs `bagang bank connect` (ADR-0013 decision 5). It first lists the banks already connected. It then asks the server to start a sign-in, or to resume the open one, running the guided prompt for the Plaid keys first when none are stored. It prints the address on standard error, then asks the server every 5 seconds where the sign-in stands. Once it is answering, it asks on the terminal whether each new account with a closed match is that account, and sends the answers. The final answer is printed on standard output. The server holds the sign-in, so a command that is closed is resumed by running it again.
 async fn connect(settings: &Settings) -> anyhow::Result<ExitCode> {
+    let mut accounts = Vec::new();
+    let mut request = SyncStatusRequest { cursor: None };
+    loop {
+        let Some(answered) = ask_owner(settings, "accounts_and_sync_status", &request).await?
+        else {
+            return Ok(ExitCode::from(UNREACHABLE));
+        };
+        if !answered.ok {
+            return Ok(answered.print());
+        }
+        let page: SyncStatusPage = serde_json::from_value(answered.body["data"].clone())?;
+        accounts.extend(page.accounts);
+        if page.cursor.is_none() {
+            break;
+        }
+        request.cursor = page.cursor;
+    }
+    if let Some(notice) = connected_notice(&accounts) {
+        eprintln!("{notice}");
+    }
     let Some(mut started) = ask_owner(settings, "connect_bank", &ConnectBankRequest {}).await?
     else {
         return Ok(ExitCode::from(UNREACHABLE));

@@ -1,6 +1,6 @@
 //! The bank poll: fetches each connection's update from Plaid and applies it whole (ADR-0013 decisions 3, 8 to 11, and 13).
 
-use crate::plaid::{History, PlaidClient, PlaidError, Skipped};
+use crate::plaid::{ConnectionState, History, PlaidClient, PlaidError, Skipped};
 use crate::scheduler::sources;
 use crate::storage::{
     Applied, ConnectionId, Database, Job, PolledConnection, RETRY, StorageError, SyncFailure,
@@ -101,7 +101,7 @@ pub(crate) async fn sync(
         Ok(changes) => {
             let (skipped, history) = (changes.skipped, changes.history);
             let applied = database
-                .apply_changes(id, provider_item, cursor, changes, now)
+                .apply_changes(id, provider_item.clone(), cursor, changes, now)
                 .await;
             match applied {
                 Ok(Err(StorageError::ConnectionRemoved)) => Outcome::RemovedMeanwhile,
@@ -111,23 +111,52 @@ pub(crate) async fn sync(
                         skipped,
                         history,
                     },
-                    Err(reason) => failed(database, id, repaired_at, failure(reason, false)).await,
+                    Err(reason) => {
+                        failed(
+                            database,
+                            id,
+                            provider_item,
+                            repaired_at,
+                            failure(reason, false),
+                        )
+                        .await
+                    }
                 },
             }
         }
         Err(PlaidError::ConnectionGone) => {
-            match stored(database.remove_gone_connection(id, now).await) {
+            let removed = database
+                .remove_gone_item(id, provider_item.clone(), now)
+                .await;
+            match stored(removed) {
                 Ok(_) => Outcome::Removed,
-                Err(reason) => failed(database, id, repaired_at, failure(reason, false)).await,
+                Err(reason) => {
+                    failed(
+                        database,
+                        id,
+                        provider_item,
+                        repaired_at,
+                        failure(reason, false),
+                    )
+                    .await
+                }
             }
         }
         Err(error @ PlaidError::LoginRequired) => {
-            failed(database, id, repaired_at, failure(error.to_string(), true)).await
+            failed(
+                database,
+                id,
+                provider_item,
+                repaired_at,
+                failure(error.to_string(), true),
+            )
+            .await
         }
         Err(error) => {
             failed(
                 database,
                 id,
+                provider_item,
                 repaired_at,
                 failure(owner_reason(&error), false),
             )
@@ -150,16 +179,17 @@ async fn sync_and_note_consent(
 ) -> Report {
     let (id, provider_item) = (connection.id, connection.provider_item.clone());
     let report = sync(database, client, connection, now).await;
-    note_consent(database, client, id, provider_item).await;
+    note_consent(database, client, id, provider_item, now).await;
     report
 }
 
-/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection removed by then is not read, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
+/// Reads the connection's state once and stores when its consent ends, or clears it when Plaid reports none, so the status can warn the owner before the connection stops (ADR-0013 decision 6). Stores Plaid's identifier for its bank too, when the connection has none, so a second sign-in there is refused (ADR-0013 decision 5). The poll makes this one call after each sync of the connection, so a connection that is not due is not read; a sync run on its own reads nothing. A connection removed by then is not read, whatever its sync returned. A failed read or write, or a time that cannot be read, is logged and changes nothing else: the sync's own result stands.
 async fn note_consent(
     database: &Database,
     client: &PlaidClient,
     connection: ConnectionId,
     provider_item: String,
+    now: Timestamp,
 ) {
     let token = stored(
         database
@@ -170,13 +200,21 @@ async fn note_consent(
     if token.removed {
         return;
     }
-    let ends = match client.connection_state(&token.access_token).await {
-        Ok(item) => item.consent_expires_at,
+    let (ends, institution) = match client.connection_state(&token.access_token).await {
+        Ok(item) => (item.consent_expires_at, item.institution_id),
         Err(error) => {
             tracing::warn!(op = "bank_sync", reason = %error, "a connection's state could not be read");
             return;
         }
     };
+    if let Some(institution) = institution {
+        let reply = database
+            .name_institution(connection, provider_item.clone(), institution, now)
+            .await;
+        if let Err(reason) = stored(reply) {
+            tracing::warn!(op = "bank_sync", reason = %reason, "the bank of a connection could not be recorded");
+        }
+    }
     let Ok(ends) = ends else {
         tracing::warn!(op = "bank_sync", "a consent time could not be read");
         return;
@@ -189,7 +227,100 @@ async fn note_consent(
     }
 }
 
-/// The words the owner reads as a connection's error. Two Plaid codes name a step at the bank that update mode does not do, so they get an instruction and set no repair. Any other failure keeps its own text, which names no bank text.
+/// Asks Plaid for the bank of each live connection that has no identifier for it, and stores it at `now`, so a sign-in that finished there is found to be a second one before its exchange (ADR-0013 decision 5). A connection Plaid no longer knows is recorded as removed, and one Plaid names no bank for stays as it is. Returns false when the bank of one could not be read or stored: whether a sign-in is a second one is then not known.
+pub(crate) async fn name_banks(database: &Database, client: &PlaidClient, now: Timestamp) -> bool {
+    let environment = client.environment();
+    let unnamed = stored(
+        database
+            .read(move |reader| reader.unnamed_connections(environment))
+            .await,
+    );
+    let Ok(unnamed) = unnamed else { return false };
+    for (connection, provider_item, access_token) in unnamed {
+        let reply = match client.connection_state(&access_token).await {
+            Ok(item) => {
+                let Some(institution) = item.institution_id else {
+                    continue;
+                };
+                database
+                    .name_institution(connection, provider_item, institution, now)
+                    .await
+            }
+            Err(PlaidError::ConnectionGone) => {
+                database
+                    .remove_gone_item(connection, provider_item, now)
+                    .await
+            }
+            Err(error) => {
+                tracing::warn!(op = "connect_bank", reason = %error, "the bank of a connection could not be read, so a finished bank sign-in is not exchanged yet; it is tried again");
+                return false;
+            }
+        };
+        if stored(reply).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads the state of `connection` at Plaid at `now`, as a second sign-in at its bank can have ended it, and records as [`sync`] does that it needs a repair or that Plaid no longer knows it. Any other answer changes nothing: the connection's next sync reads its state again.
+pub(crate) async fn check(
+    database: &Database,
+    client: &PlaidClient,
+    connection: ConnectionId,
+    now: Timestamp,
+) {
+    let read = database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|read| read.map_err(|error| sources(&error)));
+    let connections = match read {
+        Ok(connections) => connections,
+        Err(reason) => {
+            tracing::error!(%reason, op = "connect_bank", "the first connection of a bank could not be read");
+            return;
+        }
+    };
+    let Some(first) = connections.into_iter().find(|read| read.id == connection) else {
+        return;
+    };
+    let state = client.connection_state(&first.access_token).await;
+    let unread = match state.map(|item| item.state) {
+        Ok(ConnectionState::Healthy) => return,
+        Ok(ConnectionState::NeedsRepair) | Err(PlaidError::LoginRequired) => {
+            let failure = SyncFailure {
+                reason: PlaidError::LoginRequired.to_string(),
+                needs_repair: true,
+                now,
+            };
+            failed(
+                database,
+                connection,
+                first.provider_item,
+                first.repaired_at,
+                failure,
+            )
+            .await;
+            return;
+        }
+        Err(PlaidError::ConnectionGone) => {
+            // A failure is logged there, and the next sync finds the connection gone again.
+            let removed = database
+                .remove_gone_item(connection, first.provider_item, now)
+                .await;
+            let _ = stored(removed);
+            return;
+        }
+        Ok(ConnectionState::Failing { code }) => {
+            code.map_or_else(|| "no code".to_owned(), |code| code.as_str().to_owned())
+        }
+        Err(error) => sources(&error),
+    };
+    tracing::warn!(reason = %unread, op = "connect_bank", "the first connection of a bank was not found healthy; its next sync reads its state again");
+}
+
+/// The words the owner reads as a connection's error. Two Plaid codes name a step at the bank that update mode is not documented to do, so they get an instruction and set no repair. Any other failure keeps its own text, which names no bank text.
 fn owner_reason(error: &PlaidError) -> String {
     match error {
         PlaidError::Refused {
@@ -197,7 +328,7 @@ fn owner_reason(error: &PlaidError) -> String {
         } => match code.as_str() {
             "ITEM_LOCKED" => "the bank locked the connection: unlock it at your bank".to_owned(),
             "INSUFFICIENT_CREDENTIALS" => {
-                "the bank asks for more sign-in details: connect the bank again".to_owned()
+                "the bank asks for more sign-in details: run bagang bank repair <connection>, and only if that does not help, run bagang bank remove <connection> and then bagang bank connect".to_owned()
             }
             _ => error.to_string(),
         },
@@ -222,13 +353,14 @@ fn stored<T>(
 async fn failed(
     database: &Database,
     connection: ConnectionId,
+    provider_item: String,
     repaired_at: Option<i64>,
     failure: SyncFailure,
 ) -> Outcome {
     let reason = failure.reason.clone();
     if let Err(error) = stored(
         database
-            .record_sync_failure(connection, repaired_at, failure)
+            .record_sync_failure(connection, provider_item, repaired_at, failure)
             .await,
     ) {
         tracing::error!(reason = %error, op = "bank_sync", "a sync error could not be recorded");

@@ -3,6 +3,7 @@
 use crate::common::{
     Folders, Server, VERSION, create_key, http, logs, owner, post, stderr, stdout,
 };
+use crate::seed;
 use std::io::Write;
 use std::process::{Output, Stdio};
 
@@ -111,7 +112,57 @@ fn connect_with_no_plaid_keys_asks_for_them_first() {
     let error = stderr(&output);
     assert!(error.contains("Enter the two Plaid keys"), "{error}");
     assert!(error.contains("nothing was stored"), "{error}");
+    assert!(!error.contains("already connected"), "{error}");
     assert!(!folders.data.join("plaid-keys.json").exists());
+}
+
+#[test]
+fn connect_first_lists_the_connected_banks_and_what_a_second_sign_in_can_break() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    let removed = seed::bank(&folders, Some("Removed Bank"), true);
+    seed::account(&folders, "Cash");
+    let mut banks = vec![
+        (
+            seed::bank(&folders, Some("Tartan\u{1b}[2J Bank"), false),
+            "Tartan[2J Bank".to_owned(),
+        ),
+        (
+            seed::bank(&folders, None, false),
+            "a bank with no name".to_owned(),
+        ),
+    ];
+    // More accounts than one page of sync status holds.
+    for number in 1..=60 {
+        banks.push((
+            seed::bank(&folders, Some(&format!("Bank {number}")), false),
+            format!("Bank {number}"),
+        ));
+    }
+    // With no Plaid keys the command stops at their question, which comes after the list.
+    let output = folders
+        .command(&["bank", "connect"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let error = stderr(&output);
+    let list = &error[..error.find("Enter the two Plaid keys").unwrap()];
+    for (connection, bank) in &banks {
+        let line = format!("connection {connection}: {bank}\n");
+        assert_eq!(list.matches(&line).count(), 1, "{line}{list}");
+    }
+    assert_eq!(list.matches("\nconnection ").count(), banks.len(), "{list}");
+    assert!(!list.contains("Removed Bank"), "{list}");
+    assert!(!list.contains(&format!("connection {removed}:")), "{list}");
+    assert!(list.contains("can break"), "{list}");
+    assert!(
+        list.contains("is refused when Plaid says it is the same bank"),
+        "{list}"
+    );
+    assert!(list.contains("bagang bank repair <connection>"), "{list}");
+    assert!(list.contains("share one more account"), "{list}");
+    assert!(!error.contains("sentinel"), "{error}");
 }
 
 #[test]

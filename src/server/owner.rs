@@ -323,6 +323,7 @@ async fn sign_in(
     answer(result)
 }
 
+/// Answers a sign-in in a task of its own, so when it is refused, as its bank got a live connection meanwhile, the connection it made is removed at Plaid even after the client left.
 async fn answer_sign_in(
     State(database): State<Arc<Database>>,
     Extension(facts): Extension<Arc<Facts>>,
@@ -330,14 +331,25 @@ async fn answer_sign_in(
 ) -> Response {
     let result = match request(&body) {
         Ok(request) => {
-            ops::answer_sign_in(
-                &database,
-                Caller::Owner,
-                request,
-                &facts.bank,
-                jiff::Timestamp::now(),
-            )
-            .await
+            let answering = tokio::spawn(async move {
+                let result = ops::answer_sign_in(
+                    &database,
+                    Caller::Owner,
+                    request,
+                    &facts.bank,
+                    jiff::Timestamp::now(),
+                )
+                .await;
+                if let Err(OpError::BankAlreadyConnected { .. } | OpError::ConnectionRemoved) =
+                    result
+                {
+                    facts.sign_ins.resume().await;
+                }
+                result
+            });
+            answering
+                .await
+                .unwrap_or_else(|error| Err(OpError::Internal(Box::new(error))))
         }
         Err(error) => Err(error),
     };
