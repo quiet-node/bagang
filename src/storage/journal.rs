@@ -63,9 +63,9 @@ pub(crate) enum Operation {
     DeclineCategoryRequest,
     /// An agent's correction of a category already set (ADR-0004 decisions 4 and 11).
     Correct,
-    /// The owner's batch that marks one transaction as a duplicate of another (ADR-0006 decision 9). The owner undo command undoes it.
+    /// The owner's batch that marks one transaction as a duplicate of another. No command makes one since the upgrade step that ends every mark, and the owner undo command refuses it (ADR-0006 decision 9).
     MarkDuplicate,
-    /// The owner's batch that ends a duplicate mark on the owner's word that the marked transaction and the transaction the mark leads to through bank link moves are two purchases (ADR-0006 decision 9). The owner undo command undoes it.
+    /// The owner's batch that ends a duplicate mark on the owner's word that the marked transaction and the transaction the mark leads to through bank link moves are two purchases. No command makes one since the upgrade step that ends every mark, and the owner undo command refuses it (ADR-0006 decision 9).
     #[cfg_attr(
         not(test),
         expect(

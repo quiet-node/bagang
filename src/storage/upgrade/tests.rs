@@ -1470,8 +1470,8 @@ fn the_marks_step_keeps_every_purchase_category_link_and_history_entry() {
     let kept = [
         "SELECT id, account_id, amount, posted_date, authorized_date, description, state, replaced_pending_id, category_id, category_set_by_rule_id, category_set_by_batch_id FROM transactions ORDER BY id",
         "SELECT * FROM transaction_links ORDER BY id",
-        "SELECT * FROM batches WHERE id <= 5 ORDER BY id",
-        "SELECT * FROM journal_entries WHERE batch_id <= 5 ORDER BY id",
+        "SELECT * FROM batches WHERE id <= 12 ORDER BY id",
+        "SELECT * FROM journal_entries WHERE batch_id <= 12 ORDER BY id",
     ];
     let (_dir, mut conn) = marked();
     let before = kept.map(|sql| rows(&conn, sql));
@@ -1485,7 +1485,7 @@ fn the_marks_step_journals_each_mark_it_ends_in_one_engine_batch() {
     run(&mut conn, STEPS).unwrap();
     let batches: Vec<(i64, String, String, bool)> = conn
         .prepare(
-            "SELECT id, actor, operation, created_at > 1700000000000 FROM batches WHERE id > 5",
+            "SELECT id, actor, operation, created_at > 1700000000000 FROM batches WHERE id > 12",
         )
         .unwrap()
         .query_map([], |row| {
@@ -1497,7 +1497,7 @@ fn the_marks_step_journals_each_mark_it_ends_in_one_engine_batch() {
     assert_eq!(
         batches,
         [(
-            6,
+            13,
             "engine".to_owned(),
             "end_duplicate_marks".to_owned(),
             true
@@ -1506,7 +1506,7 @@ fn the_marks_step_journals_each_mark_it_ends_in_one_engine_batch() {
     let entries: Vec<String> = conn
         .prepare(
             "SELECT json_array(batch_id, transaction_id, field, old_value, new_value)
-             FROM journal_entries WHERE batch_id > 5 ORDER BY id",
+             FROM journal_entries WHERE batch_id > 12 ORDER BY id",
         )
         .unwrap()
         .query_map([], |row| row.get(0))
@@ -1516,11 +1516,11 @@ fn the_marks_step_journals_each_mark_it_ends_in_one_engine_batch() {
     assert_eq!(
         entries,
         [
-            r#"[6,2,"duplicate_of","1",null]"#,
-            r#"[6,3,"duplicate_of","2",null]"#,
-            r#"[6,4,"duplicate_of","1",null]"#,
-            r#"[6,5,"duplicate_of","1",null]"#,
-            r#"[6,6,"duplicate_of","1",null]"#
+            r#"[13,2,"duplicate_of","1",null]"#,
+            r#"[13,3,"duplicate_of","2",null]"#,
+            r#"[13,4,"duplicate_of","1",null]"#,
+            r#"[13,5,"duplicate_of","1",null]"#,
+            r#"[13,6,"duplicate_of","1",null]"#
         ]
     );
 }
@@ -1532,11 +1532,11 @@ fn the_marks_step_writes_no_batch_when_no_mark_stands() {
         .unwrap();
     run(&mut conn, STEPS).unwrap();
     assert_eq!(
-        ids(&conn, "SELECT id FROM batches WHERE id > 5"),
+        ids(&conn, "SELECT id FROM batches WHERE id > 12"),
         Vec::<i64>::new()
     );
     assert_eq!(
-        ids(&conn, "SELECT id FROM journal_entries WHERE batch_id > 5"),
+        ids(&conn, "SELECT id FROM journal_entries WHERE batch_id > 12"),
         Vec::<i64>::new()
     );
 }

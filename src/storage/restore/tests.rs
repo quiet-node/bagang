@@ -621,12 +621,14 @@ async fn a_backup_that_holds_duplicate_marks_restores_with_its_marks_ended_and_i
         .collect::<Vec<_>>();
     let ended = |of: i64| {
         (
-            6,
+            13,
             "end_duplicate_marks".to_owned(),
             Some(of.into()),
             None::<serde_json::Value>,
         )
     };
+    let marked = |batch: i64, of: i64| (batch, "mark_duplicate".to_owned(), None, Some(of.into()));
+    let separated = |batch: i64| (batch, "separate_purchases".to_owned(), Some(1.into()), None);
     assert_eq!(
         marks,
         [
@@ -635,9 +637,15 @@ async fn a_backup_that_holds_duplicate_marks_restores_with_its_marks_ended_and_i
             ended(1),
             ended(2),
             ended(1),
-            (5, "undo".to_owned(), None, Some(6.into())),
-            (4, "separate_purchases".to_owned(), Some(6.into()), None),
-            (3, "mark_duplicate".to_owned(), None, Some(1.into())),
+            (12, "undo".to_owned(), None, Some(1.into())),
+            separated(11),
+            marked(10, 1),
+            marked(8, 1),
+            marked(7, 1),
+            marked(6, 1),
+            marked(5, 2),
+            separated(4),
+            marked(3, 1),
         ]
     );
 }

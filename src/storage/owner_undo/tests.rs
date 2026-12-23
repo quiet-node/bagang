@@ -25,19 +25,24 @@ fn now() -> jiff::Timestamp {
     jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap()
 }
 
-/// A database with `count` open accounts that no provider supplies, each made by the owner.
-fn setup(count: usize) -> Setup {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(DATABASE_FILE);
+/// The database at `path` in `dir`, made or upgraded as it opens.
+fn opened(dir: tempfile::TempDir, path: PathBuf) -> Setup {
     let Opened::Ready(database) = open(&path).unwrap() else {
-        panic!("a new database is never newer");
+        panic!("the database is never newer than the engine");
     };
-    let mut setup = Setup {
+    Setup {
         _dir: dir,
         path,
         database,
         accounts: Vec::new(),
-    };
+    }
+}
+
+/// A database with `count` open accounts that no provider supplies, each made by the owner.
+fn setup(count: usize) -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let mut setup = opened(dir, path);
     for index in 0..count {
         let name = format!("Account {index}");
         let (_, account) = setup
@@ -398,6 +403,53 @@ fn every_batch_but_an_owner_s_exclusion_or_close_is_refused_and_nothing_is_writt
         (entries(&setup.path).len(), batches(&setup.path).len()),
         before
     );
+}
+
+/// The upgrade that ends every mark leaves the owner's old batches in the journal: none of them, nor the batch that ended the marks, can be undone, so no mark comes back and no count changes (ADR-0006 decision 9).
+#[test]
+fn an_old_mark_separation_or_their_undo_is_refused_after_the_upgrade_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    drop(testing::marked_folder(&path));
+    let setup = opened(dir, path);
+    let state = || {
+        (
+            entries(&setup.path),
+            batches(&setup.path).len(),
+            duplicates(&setup.path),
+            transactions(&setup.path),
+        )
+    };
+    let before = state();
+    let old: Vec<(i64, String)> = setup
+        .raw()
+        .prepare(
+            "SELECT id, operation FROM batches
+             WHERE operation IN ('mark_duplicate', 'separate_purchases', 'undo', 'end_duplicate_marks')
+             ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        old.iter().map(|(batch, _)| *batch).collect::<Vec<_>>(),
+        [3, 4, 5, 6, 7, 8, 10, 11, 12, 13]
+    );
+    for (batch, operation) in old {
+        let target = BatchId(batch);
+        let error = setup
+            .write(Actor::Owner, Operation::Undo, move |journal| {
+                journal.owner_undo(target)
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, StorageError::BatchNotUndoable { batch, reason } if batch == target && reason == NOT_AN_OWNER_UNDO),
+            "{operation} {batch}: {error:?}"
+        );
+    }
+    assert_eq!(state(), before);
 }
 
 #[test]

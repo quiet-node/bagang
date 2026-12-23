@@ -4327,7 +4327,7 @@ fn the_undo_of_a_mark_whose_marked_row_s_file_was_imported_again_is_refused_nami
     assert_eq!(setup.counted(), (1, 400), "the purchase counts once, on T1");
 }
 
-/// What the hint says of a refused undo of a mark whose marked transaction would count beside copies a source reported while the mark stood: the copies named count the marked transaction's row already, so the mark stays, and a copy named that is also a copy of the purchase the mark kept can be marked as a duplicate of the kept transaction too. They never say the count is right, and name no step that could stop another purchase from counting, such as an exclusion.
+/// What the hint says of a refused undo of a mark whose marked transaction would count beside copies a source reported while the mark stood: the copies named count the marked transaction's row already, so the mark stays, and a copy named that is also a copy of the purchase the mark kept can be marked as a duplicate of the kept transaction too. It never says the count is right, and names no step that could stop another purchase from counting, such as an exclusion.
 fn assert_counted_copies_hint(refused: StorageError) {
     const SAID: &str = "already count the marked transaction's row as often as any live source reports it, so the mark stays";
     const STEP: &str = "is also a copy of the purchase the mark kept";
@@ -4838,21 +4838,20 @@ fn undoing_the_exclusion_of_a_file_s_two_equal_purchases_beside_a_corrected_prov
 }
 
 #[test]
-fn following_the_hint_of_a_refused_undo_of_an_exclusion_literally_ends_at_the_file_s_two_purchases()
-{
+fn marking_the_copies_a_refused_undo_of_an_exclusion_names_ends_at_the_file_s_two_purchases() {
     let setup = setup();
     let bank = setup.bank();
     let (file, exclusion) =
         two_file_purchases_excluded_then_the_provider_copy_corrected_onto_them(&setup, &bank);
 
-    let marks = follow_the_inclusion_hint(&setup, file, exclusion);
+    let marks = mark_named_pairs_until_the_undo_passes(&setup, file, exclusion);
 
     assert_eq!(marks, [(2, 1)], "one mark, as many as needed and no more");
     assert_eq!(setup.counted(), (2, 900));
 }
 
-/// Follows the hint of a refused undo of the exclusion `exclusion` of `file` literally, when no other import reports a copy named: marks one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undoes again, and repeats only while the undo is refused. Returns each mark made, as (marked, kept), in order.
-fn follow_the_inclusion_hint(
+/// Makes the undo of the exclusion `exclusion` of `file` pass, when no other import reports a copy named, with the marks a data folder could hold before the upgrade that ends them. The hint names no such step. Marks one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undoes again, and repeats only while the undo is refused. Returns each mark made, as (marked, kept), in order.
+fn mark_named_pairs_until_the_undo_passes(
     setup: &Setup,
     file: ImportId,
     exclusion: crate::storage::BatchId,
@@ -4905,7 +4904,7 @@ fn follow_the_inclusion_hint(
 }
 
 #[test]
-fn following_the_hint_of_a_refused_undo_of_an_exclusion_pairs_the_copies_of_each_amount_and_ends_at_the_purchases_each_source_reports()
+fn marking_the_copies_a_refused_undo_of_an_exclusion_names_pairs_those_of_each_amount_and_ends_at_the_purchases_each_source_reports()
  {
     let setup = setup();
     let bank = setup.bank();
@@ -4959,10 +4958,10 @@ fn following_the_hint_of_a_refused_undo_of_an_exclusion_pairs_the_copies_of_each
         "{refused:?}"
     );
     assert_eq!(setup.snapshot(), before, "nothing changes");
-    // The step names the amount and posted date, so T3 at 450 is never marked as a duplicate of T1 at 500, which would count T2 and T4 beside T1: (3, 1450).
+    // Each mark pairs copies of the same amount and posted date, so T3 at 450 is never marked as a duplicate of T1 at 500, which would count T2 and T4 beside T1: (3, 1450).
     assert_inclusion_hint(refused);
 
-    let marks = follow_the_inclusion_hint(&setup, file, exclusion);
+    let marks = mark_named_pairs_until_the_undo_passes(&setup, file, exclusion);
 
     assert_eq!(
         marks,
@@ -5444,7 +5443,7 @@ fn a_separation_of_a_mark_across_amounts_after_a_correction_onto_the_file_s_othe
     );
 }
 
-/// What the hint says of a refused undo of a mark whose copies named are of the purchase the mark kept, the marked transaction not among them: mark one copy named, never the kept transaction, as a duplicate of the kept transaction, undo again, and repeat only while the undo is refused. They never say the mark stays, that nothing is left to do, or to exclude an import.
+/// What the hint says of a refused undo of a mark whose copies named are of the purchase the mark kept, the marked transaction not among them: mark one copy named, never the kept transaction, as a duplicate of the kept transaction, undo again, and repeat only while the undo is refused. It never says the mark stays, that nothing is left to do, or to exclude an import.
 fn assert_kept_copies_hint(refused: StorageError) {
     let hint = crate::ops::OpError::from(refused).hint();
     assert!(hint.contains(KEPT_STEP), "{hint}");
