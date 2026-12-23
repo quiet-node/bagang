@@ -2658,17 +2658,21 @@ fn failed_at_plaid() -> Reply {
     Reply::ok(fixture("link_token_get_failed.json"))
 }
 
-/// Plaid's answer with the sessions of each of `fixtures`, in order.
-fn sessions(fixtures: &[&str]) -> Reply {
-    let mut answers = fixtures
-        .iter()
-        .map(|name| serde_json::from_str::<serde_json::Value>(&fixture(name)).unwrap());
-    let mut all = answers.next().unwrap();
-    for answer in answers {
-        let added = answer["link_sessions"].as_array().unwrap().clone();
-        all["link_sessions"].as_array_mut().unwrap().extend(added);
+/// Plaid's answer with the sessions of each fixture `link_token_get_<name>.json`, in order. Each session starts at its minute after ten o'clock, and one that ended did so 4 minutes later.
+fn sessions(named: &[(&str, u32)]) -> Reply {
+    let mut all = Vec::new();
+    for (name, minute) in named {
+        let answer: serde_json::Value =
+            serde_json::from_str(&fixture(&format!("link_token_get_{name}.json"))).unwrap();
+        for mut session in answer["link_sessions"].as_array().unwrap().clone() {
+            session["started_at"] = format!("2026-12-08T10:{minute:02}:00Z").into();
+            if !session["finished_at"].is_null() {
+                session["finished_at"] = format!("2026-12-08T10:{:02}:00Z", minute + 4).into();
+            }
+            all.push(session);
+        }
     }
-    Reply::ok(all.to_string())
+    Reply::ok(serde_json::json!({ "link_sessions": all }).to_string())
 }
 
 /// The answer of the `sign_in` operation about `session`, as a client receives it.
@@ -2864,28 +2868,65 @@ async fn an_exit_whose_error_names_no_code_keeps_waiting() {
 
 #[tokio::test]
 async fn a_success_after_a_failure_at_plaid_is_stored() {
-    let setup = setup();
-    let fake = serve(vec![
-        sessions(&[
-            "link_token_get_failed.json",
-            "link_token_get_connected.json",
-        ]),
-        exchanged(),
-        accounts(),
-    ])
-    .await;
-    let watcher = setup.watcher(&fake);
-    setup.stored(LATER).await;
-    watcher.resume().await;
-    setup.until(&[("finished", false)]).await;
-    watcher.stop().await;
+    for order in [
+        [("failed", 1), ("connected", 6)],
+        [("connected", 6), ("failed", 1)],
+    ] {
+        let setup = setup();
+        let fake = serve(vec![sessions(&order), exchanged(), accounts()]).await;
+        let watcher = setup.watcher(&fake);
+        setup.stored(LATER).await;
+        watcher.resume().await;
+        setup.until(&[("finished", false)]).await;
+        watcher.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_repair_that_succeeds_after_a_failure_at_plaid_is_finished() {
+    for order in [
+        [("failed", 1), ("repaired", 6)],
+        [("repaired", 6), ("failed", 1)],
+    ] {
+        let setup = setup();
+        let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+        let fake = serve(vec![sessions(&order)]).await;
+        let watcher = setup.watcher(&fake);
+        setup.repairing(connection, LATER).await;
+        watcher.resume().await;
+        setup.until(&[("finished", false)]).await;
+        watcher.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failure_at_plaid_ends_a_sign_in_whatever_other_sessions_came_before_it() {
+    let abandoned = ("waiting", 1);
+    for order in [
+        vec![abandoned, ("failed", 6)],
+        vec![("failed", 6), abandoned],
+        vec![("failed", 1), ("waiting", 6), ("failed", 11)],
+        vec![("failed", 11), ("waiting", 6), ("failed", 1)],
+        vec![("exited", 1), ("failed", 6)],
+        vec![("failed", 6), ("exited", 1)],
+    ] {
+        let setup = setup();
+        let fake = serve(vec![sessions(&order), waiting(), waiting(), waiting()]).await;
+        let watcher = setup.watcher(&fake);
+        let session = setup.stored(LATER).await;
+        watcher.resume().await;
+        setup.until(&[("cancelled", false)]).await;
+        watcher.stop().await;
+        let answer = answer(&setup, &session).await;
+        assert_eq!(answer["error_code"], "INSTITUTION_DOWN", "{order:?}");
+    }
 }
 
 #[tokio::test]
 async fn a_failure_at_plaid_does_not_end_a_sign_in_the_owner_is_trying_again() {
     for order in [
-        ["link_token_get_failed.json", "link_token_get_waiting.json"],
-        ["link_token_get_waiting.json", "link_token_get_failed.json"],
+        [("failed", 1), ("waiting", 6)],
+        [("waiting", 6), ("failed", 1)],
     ] {
         let setup = setup();
         let fake = serve(vec![sessions(&order), connected(), exchanged(), accounts()]).await;
@@ -2909,4 +2950,43 @@ async fn a_cancelled_connect_that_failed_at_plaid_is_still_asked_about() {
     watcher.stop().await;
     assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
     assert_eq!(paths(fake)[3], "/item/remove");
+}
+
+#[tokio::test]
+async fn a_cancelled_connect_that_failed_at_plaid_is_settled_once_its_address_expired() {
+    let setup = setup();
+    // The replies after the first are served only if the sign-in were still watched.
+    let fake = serve(vec![failed_at_plaid(), waiting(), waiting()]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(&from_now(-1000)).await;
+    setup.cancel(&session).await;
+    watcher.watch(session);
+    until_settled(&setup).await;
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake), ["/link/token/get"]);
+}
+
+#[tokio::test]
+async fn a_failure_at_plaid_read_too_late_changes_no_sign_in() {
+    for replaced in [false, true] {
+        let setup = setup();
+        let slow = failed_at_plaid().after(Duration::from_millis(500));
+        let fake = serve(vec![slow]).await;
+        let watcher = setup.watcher(&fake);
+        let session = setup.stored(LATER).await;
+        watcher.resume().await;
+        calls(&fake, 1).await;
+        let state = if replaced {
+            setup.replace_sign_in();
+            "waiting"
+        } else {
+            setup.cancel(&session).await;
+            "cancelled"
+        };
+        watcher.stop().await;
+        assert_eq!(sign_ins(&setup.path), [(state.to_owned(), false)]);
+        let answer = answer(&setup, &session).await;
+        assert!(answer["error_code"].is_null(), "{answer}");
+    }
 }
