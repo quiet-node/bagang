@@ -3603,6 +3603,131 @@ fn an_account_row_holds_one_live_feed_and_a_live_feed_belongs_to_one_row() {
     assert!(take(None).is_err());
 }
 
+/// A setup whose first feed sent three purchases of 5.00, `t-0` to `t-2`, and whose account then has its new feed.
+fn three_equal_purchases_before_the_new_feed() -> Setup {
+    let setup = setup();
+    let sent = ["t-0", "t-1", "t-2"].map(|id| from_first_feed(id, 500));
+    setup.apply(update(sent.into(), vec![], &[], "c0"), 0);
+    setup.replace_feed();
+    setup
+}
+
+#[test]
+fn a_correction_leaves_equal_purchases_counted_as_the_source_that_reports_the_most() {
+    let setup = three_equal_purchases_before_the_new_feed();
+    setup.import(&[500, 500]);
+    setup.apply(
+        update(vec![from_new_feed("t-2", 500)], vec![], &[], "c1"),
+        1,
+    );
+    setup.apply(
+        update(vec![from_new_feed("t-0", 600)], vec![], &[], "c2"),
+        2,
+    );
+    let mut counted = setup.counted_amounts();
+    counted.sort_unstable();
+    assert_eq!(
+        counted,
+        [500, 500, 600],
+        "the first feed and the file each report two purchases of 5.00"
+    );
+}
+
+#[test]
+fn a_withdrawal_leaves_equal_purchases_counted_as_the_source_that_reports_the_most() {
+    let setup = three_equal_purchases_before_the_new_feed();
+    setup.apply(
+        update(vec![from_new_feed("n-0", 500)], vec![], &[], "c1"),
+        1,
+    );
+    setup.apply(
+        update(vec![from_new_feed("n-0", 600)], vec![], &[], "c2"),
+        2,
+    );
+    setup.import(&[500]);
+    setup.apply(
+        update(vec![from_new_feed("t-2", 500)], vec![], &[], "c3"),
+        3,
+    );
+    setup.apply(update(vec![], vec![], &["t-1"], "c4"), 4);
+    let mut counted = setup.counted_amounts();
+    counted.sort_unstable();
+    assert_eq!(
+        counted,
+        [500, 600],
+        "each source reports at most one purchase of 5.00"
+    );
+}
+
+/// One feed reported two purchases of 20.00 on one day, and a later feed of the same account reports one of them, then withdraws or changes it, and then reports it as before.
+#[test]
+fn a_purchase_reported_again_goes_back_to_the_purchase_it_was_withdrawn_from() {
+    let mut totals = Vec::new();
+    for reconnect in [false, true] {
+        for second_first in [false, true] {
+            for changed in [false, true] {
+                let setup = setup();
+                let old = vec![from_first_feed("o-1", 2_000), from_first_feed("o-2", 2_000)];
+                setup.apply(update(old, vec![], &[], "c1"), 0);
+                let connection = if reconnect {
+                    setup
+                        .database
+                        .remove_connection(setup.connection, now(1))
+                        .blocking_recv()
+                        .unwrap()
+                        .unwrap();
+                    let again = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+                    setup
+                        .raw()
+                        .execute(
+                            "UPDATE accounts SET closed = 0, provider_connection_id = ?1, provider_account = ?2 WHERE id = ?3",
+                            rusqlite::params![again.0, NEW_FEED, setup.account.0],
+                        )
+                        .unwrap();
+                    again
+                } else {
+                    setup.replace_feed();
+                    setup.connection
+                };
+                let item = if reconnect { "item-2" } else { "item-1" };
+                let send = |changes, minute| {
+                    let from = crate::storage::testing::connection(&setup.path, connection).cursor;
+                    setup
+                        .database
+                        .apply_changes(connection, item.to_owned(), from, changes, now(minute))
+                        .blocking_recv()
+                        .unwrap()
+                        .unwrap();
+                    setup.counted_amounts().iter().sum::<i64>()
+                };
+                let mut first = vec![from_new_feed("n-1", 2_000)];
+                if second_first {
+                    first.push(from_new_feed("n-2", 2_000));
+                }
+                send(update(first, vec![], &[], "d1"), 2);
+                if changed {
+                    send(
+                        update(vec![], vec![from_new_feed("n-1", 2_300)], &[], "d2"),
+                        3,
+                    );
+                } else {
+                    send(update(vec![], vec![], &["n-1"], "d2"), 3);
+                }
+                let total = send(
+                    update(vec![from_new_feed("n-1", 2_000)], vec![], &[], "d3"),
+                    4,
+                );
+                totals.push(((reconnect, second_first, changed), total));
+            }
+        }
+    }
+    let wrong: Vec<_> = totals.iter().filter(|(_, total)| *total != 4_000).collect();
+    assert!(
+        wrong.is_empty(),
+        "(reconnect, both copies first, changed), total: {wrong:?}"
+    );
+}
+
 /// One step of the feeds property. A purchase of the new feed has one of the first feed's identifiers or one of its own.
 #[derive(Clone, Debug)]
 enum FeedStep {
