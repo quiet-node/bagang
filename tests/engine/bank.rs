@@ -161,8 +161,35 @@ fn connect_first_lists_the_connected_banks_and_what_a_second_sign_in_can_break()
         "{list}"
     );
     assert!(list.contains("bagang bank repair <connection>"), "{list}");
-    assert!(list.contains("share one more account"), "{list}");
     assert!(!error.contains("sentinel"), "{error}");
+}
+
+#[test]
+fn connect_first_names_remove_then_connect_to_share_one_more_account() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    seed::bank(&folders, Some("Tartan Bank"), false);
+    let output = folders
+        .command(&["bank", "connect"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let error = stderr(&output);
+    let list = &error[..error.find("Enter the two Plaid keys").unwrap()];
+    assert!(
+        list.contains("To sign in again there, run bagang bank repair <connection> instead."),
+        "{list}"
+    );
+    assert!(
+        list.contains(
+            "To share one more account of that bank, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay."
+        ),
+        "{list}"
+    );
+    assert!(
+        !list.contains("share one more account of that bank, run bagang bank repair"),
+        "{list}"
+    );
 }
 
 #[test]
