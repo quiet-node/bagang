@@ -4,7 +4,7 @@
 
 use super::{Caller, OpError, gone, owner_only};
 use crate::bank_text::invisible;
-use crate::plaid::{Bank, PlaidClient, PlaidError, SessionKind};
+use crate::plaid::{Bank, PlaidClient, PlaidCode, PlaidError, SessionKind};
 use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::{
@@ -100,6 +100,8 @@ pub(crate) struct SignInView {
     pub(crate) expires_at: Timestamp,
     pub(crate) questions: Vec<Question>,
     pub(crate) connection: Option<ConnectionId>,
+    /// Plaid's error code, when the sign-in ended because it failed at Plaid.
+    pub(crate) error_code: Option<PlaidCode>,
 }
 
 /// One account the new connection supplies, and the closed accounts of the same institution with the same last four digits. Each one with matches needs an answer.
@@ -295,6 +297,7 @@ pub(crate) async fn sign_in(
             SignInKind::Connect => session.connection,
             SignInKind::Repair(_) => None,
         },
+        error_code: session.error_code,
     })
 }
 

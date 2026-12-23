@@ -7,7 +7,7 @@
 //! Plaid's result is read before the stored expiry is checked, so a sign-in the owner finished is carried on even when the check came late. A cancel does not close Plaid's page, which Plaid offers no way to do, so a cancelled connect is watched as long as an open one: until its address expires, or, while Plaid's result cannot be read, for the six hours Plaid keeps the result after that. The server resumes that watch at its start too, and after a restore. A connection the engine will not keep is removed at Plaid, with keys of the environment it was made in, and its access token is stored until then, so none is left there with its access token gone.
 
 use crate::ops::{Settled, settle};
-use crate::plaid::{Bank, Environment, PlaidClient, PlaidError, SessionResult};
+use crate::plaid::{Bank, Environment, PlaidClient, PlaidCode, PlaidError, SessionResult};
 use crate::scheduler::sources;
 use crate::secret::Secret;
 use crate::storage::{
@@ -267,9 +267,9 @@ const INVALID_LINK_TOKEN: &str = "INVALID_LINK_TOKEN";
 /// Plaid's error code for an access token that is not valid.
 const INVALID_ACCESS_TOKEN: &str = "INVALID_ACCESS_TOKEN";
 
-/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, or whose link token Plaid refuses, ends as expired. A connect Plaid reports finished with no public token gives nothing to exchange: it goes on waiting, and ends as expired too, with a log line of its own. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed. A connect at a bank that is already connected ends with no exchange, and while the bank of a stored connection is not known because it could not be read, a connect waits.
+/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, or whose link token Plaid refuses, ends as expired. A connect Plaid reports finished with no public token gives nothing to exchange: it goes on waiting, and ends as expired too, with a log line of its own. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed. A connect at a bank that is already connected ends with no exchange, and while the bank of a stored connection is not known because it could not be read, a connect whose result names its bank waits. A sign-in that failed at Plaid ends at once as cancelled.
 ///
-/// A connect that was cancelled, or whose row a restore replaced, is asked about for as long, and its connection is removed at Plaid instead of stored.
+/// A connect that was cancelled, by the owner or by a failure at Plaid, or whose row a restore replaced, is asked about for as long, and its connection is removed at Plaid instead of stored.
 async fn waiting(
     database: &Database,
     client: &PlaidClient,
@@ -314,7 +314,11 @@ async fn waiting(
             // The clock is read again after Plaid's answer: by the time this step began, a sync made while Plaid answered would seem to come after the repair.
             return repaired(database, session, Timestamp::now()).await;
         }
-        // Finished with no public token, still open on Plaid's page, or not read.
+        // A connect is asked about again, as a cancelled one: the owner may still finish it on Plaid's page.
+        (Ok(SessionResult::Failed { code }), _) if !dropped => {
+            return failed_at_plaid(database, session, code, now).await;
+        }
+        // Finished with no public token, still open on Plaid's page, failed after it was cancelled, or not read.
         (result, _) => return unfinished(database, session, result, dropped, now).await,
     };
     let environment = client.environment();
@@ -458,6 +462,29 @@ async fn expire(database: &Database, session: &SignIn, now: Timestamp) -> Watch 
         Ok(Ok(())) => {
             tracing::info!(op = "sign_in", "a bank sign-in expired");
             Watch::Done
+        }
+        Ok(Err(error)) => failed(&error, Watch::Waiting),
+        Err(error) => failed(&error, Watch::Waiting),
+    }
+}
+
+/// Ends a waiting sign-in that failed at Plaid as cancelled, with Plaid's error `code`. The next step reads what is left to do: a repair is done, and a connect is asked about as any cancelled one.
+async fn failed_at_plaid(
+    database: &Database,
+    session: &SignIn,
+    code: Option<PlaidCode>,
+    now: Timestamp,
+) -> Watch {
+    let reason = code
+        .as_ref()
+        .map_or("no readable error code", PlaidCode::as_str)
+        .to_owned();
+    match database.fail_sign_in(session, code, now).await {
+        Ok(Ok(ended)) => {
+            if ended {
+                tracing::warn!(op = "sign_in", reason, "a bank sign-in failed at Plaid");
+            }
+            Watch::Waiting
         }
         Ok(Err(error)) => failed(&error, Watch::Waiting),
         Err(error) => failed(&error, Watch::Waiting),

@@ -1,10 +1,9 @@
 //! Sign-in sessions on Plaid's hosted page: create one, read its result, and exchange the result for an access token (ADR-0013 decisions 5 and 6).
 
 use super::item::named;
-use super::{PlaidClient, PlaidError, read_optional_secret, read_secret};
+use super::{PlaidClient, PlaidCode, PlaidError, WireError, read_optional_secret, read_secret};
 use crate::secret::Secret;
 use serde::Serialize;
-use serde::de::IgnoredAny;
 
 /// The days of transaction history every connect session asks for (ADR-0013 decision 5).
 pub(super) const HISTORY_DAYS: u32 = 730;
@@ -44,8 +43,10 @@ pub(crate) struct Session {
 pub(crate) enum SessionResult {
     /// No session has finished yet.
     Waiting,
-    /// A session finished with no success: the owner left it, or it failed. The address may still be open until it expires.
+    /// The owner left a session with no success and no error. The address may still be open until it expires.
     Exited,
+    /// A session ended with an error at Plaid, and none is open or finished with success. The code is kept only when it is shaped like one.
+    Failed { code: Option<PlaidCode> },
     /// A session finished with success.
     Finished {
         /// The token to exchange, which a connect session gives and a repair session does not.
@@ -117,7 +118,13 @@ struct WireSession {
     finished_at: Option<String>,
     results: Option<WireResults>,
     on_success: Option<WireOnSuccess>,
-    exit: Option<IgnoredAny>,
+    exit: Option<WireExit>,
+}
+
+/// How a session ended with no success. Plaid leaves the error, or its fields, null when there was none.
+#[derive(serde::Deserialize)]
+struct WireExit {
+    error: Option<WireError>,
 }
 
 #[derive(serde::Deserialize)]
@@ -252,7 +259,7 @@ impl PlaidClient {
         })
     }
 
-    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in another.
+    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in another, and an error in one over an exit without. While another session is open, an error is not the result yet: the owner is trying again.
     pub(crate) async fn session_result(
         &self,
         link_token: &Secret,
@@ -262,14 +269,20 @@ impl PlaidClient {
         };
         let response: GetResponse = self.call("/link/token/get", &request).await?;
         let mut result = SessionResult::Waiting;
+        let mut open = false;
         for session in response.link_sessions.unwrap_or_default() {
             if session.finished_at.is_none() {
+                open = true;
                 continue;
             }
-            if session.exit.is_some() {
-                if matches!(result, SessionResult::Waiting) {
-                    result = SessionResult::Exited;
-                }
+            if let Some(exit) = session.exit {
+                let error = exit.error.filter(|error| error.error_code.is_some());
+                result = match (result, error) {
+                    (finished @ SessionResult::Finished { .. }, _) => finished,
+                    (_, Some(error)) => SessionResult::Failed { code: error.code() },
+                    (SessionResult::Waiting, None) => SessionResult::Exited,
+                    (other, None) => other,
+                };
                 continue;
             }
             match session.success() {
@@ -286,6 +299,9 @@ impl PlaidClient {
                     };
                 }
             }
+        }
+        if open && matches!(result, SessionResult::Failed { .. }) {
+            return Ok(SessionResult::Waiting);
         }
         Ok(result)
     }
