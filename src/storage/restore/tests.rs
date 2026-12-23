@@ -1,4 +1,4 @@
-use super::{LostConnection, RestoreError, copy_backup, replace};
+use super::{LostConnection, RestoreError, Temporary, copy_backup, replace};
 use crate::plaid::Environment;
 use crate::storage::backup::{Kind, back_up, before_upgrade};
 use crate::storage::keys::Key;
@@ -13,13 +13,15 @@ use rusqlite::Connection;
 use rustix::fs::{CWD, OFlags, RenameFlags, renameat_with};
 use std::fs;
 use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn at(minutes: i64) -> Timestamp {
     Timestamp::from_millisecond(1_765_000_000_000).unwrap() + SignedDuration::from_mins(minutes)
@@ -390,9 +392,12 @@ fn make_pipe(path: &Path) {
     assert!(made.success());
 }
 
-/// The answer of `work`, which is given `path`. When `work` still waits for a writer of the named pipe there after 10 seconds, the pipe gets one, so the waiting thread ends, and the test fails.
+/// How long an operation on a named pipe may run before it counts as waiting for a writer.
+const WRITER_LIMIT: Duration = Duration::from_secs(10);
+
+/// The answer of `work`, which is given `path`. When `work` still waits for a writer of the named pipe there after `WRITER_LIMIT`, the pipe gets one, so the waiting thread ends, and the test fails.
 async fn without_a_writer<T>(path: &Path, work: impl Future<Output = T>) -> T {
-    match tokio::time::timeout(Duration::from_secs(10), work).await {
+    match tokio::time::timeout(WRITER_LIMIT, work).await {
         Ok(answer) => answer,
         Err(_) => {
             // Open for both, which never waits for another program.
@@ -475,6 +480,7 @@ async fn a_path_swapped_while_it_is_copied_is_judged_by_the_file_that_was_opened
         .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
         .open(&copy)
         .unwrap();
+    let started = Instant::now();
     let copies = tokio::task::spawn_blocking(move || {
         // The swaps end once `running` is dropped, also when an assertion below fails.
         let (running, ended) = mpsc::channel::<()>();
@@ -487,7 +493,10 @@ async fn a_path_swapped_while_it_is_copied_is_judged_by_the_file_that_was_opened
         let (mut copied, mut refused) = (0, 0);
         // A type read from the path and not from the open file is wrong only when a swap falls between the two, about once in a thousand copies.
         while copied < 5000 || refused < 5000 {
-            match copy_backup(&path, &copy) {
+            let outcome = copy_backup(&path, &copy);
+            // `without_a_writer` frees a copy that waits only once, and the next one would wait for good.
+            assert!(started.elapsed() < WRITER_LIMIT, "the copies took too long");
+            match outcome {
                 Ok(()) | Err(RestoreError::Storage(_)) => {
                     let mut bytes = [0; 16];
                     let read = copied_bytes.read(&mut bytes).unwrap();
@@ -505,6 +514,117 @@ async fn a_path_swapped_while_it_is_copied_is_judged_by_the_file_that_was_opened
         swaps.join().unwrap();
     });
     without_a_writer(&pipe, copies).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_check_before_a_restore_reads_its_own_copy_and_never_a_file_beside_the_backup() {
+    let setup = Setup::new().await;
+    let mut beside = setup.backup.clone().into_os_string();
+    beside.push("-journal");
+    let beside = PathBuf::from(beside);
+    // SQLite opens the file of this name when it reads the backup where it is.
+    make_pipe(&beside);
+    let before = names(setup.dir.path());
+    let lost = without_a_writer(&beside, setup.lost_connections(&setup.backup, None))
+        .await
+        .unwrap();
+    assert_eq!(lost, []);
+    assert_eq!(names(setup.dir.path()), before, "the copy is removed");
+    without_a_writer(&beside, setup.restore(&setup.backup))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_file_leaves_nothing_beside_the_database() {
+    let setup = Setup::new().await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let text = elsewhere.path().join("notes.txt");
+    fs::write(&text, "not a database").unwrap();
+    // SQLite makes two more files beside a database in write-ahead mode when it reads it.
+    let live = elsewhere.path().join("live.db");
+    let conn = Connection::open(&live).unwrap();
+    conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x INTEGER);")
+        .unwrap();
+    let before = names(setup.dir.path());
+    for (file, expected) in [
+        (&text, "it is not a database"),
+        (&live, "it is a live database, not a backup"),
+    ] {
+        for refused in [
+            setup.lost_connections(file, None).await.map(|_| ()),
+            setup.restore(file).await.map(|_| ()),
+        ] {
+            assert!(
+                matches!(refused, Err(RestoreError::NotABackup { reason, .. }) if reason == expected),
+                "{file:?}"
+            );
+            assert_eq!(names(setup.dir.path()), before, "{file:?}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_disk_too_full_for_the_copy_is_a_failure_that_changes_nothing() {
+    let setup = Setup::new().await;
+    let (file, stored) = (setup.file(), keys(&setup.database).await);
+    let (before, content) = (names(setup.dir.path()), fs::read(&file).unwrap());
+    let copy = Temporary::create(&file).unwrap();
+    // Every write to this device fails as on a full disk.
+    fs::remove_file(&copy.0).unwrap();
+    symlink("/dev/full", &copy.0).unwrap();
+    let copied = copy_backup(&setup.backup, &copy.0);
+    drop(copy);
+    assert!(
+        matches!(copied, Err(RestoreError::Storage(_))),
+        "a full disk says nothing about the backup: {copied:?}"
+    );
+    assert_eq!(names(setup.dir.path()), before, "the copy is removed");
+    assert_eq!(fs::read(&file).unwrap(), content);
+    assert_eq!(keys(&setup.database).await, stored);
+}
+
+/// The locks this process holds on the file at `path`.
+#[cfg(target_os = "linux")]
+fn locks_on(path: &Path) -> Vec<String> {
+    let process = std::process::id().to_string();
+    let inode = format!(":{}", fs::metadata(path).unwrap().ino());
+    let mut locks: Vec<String> = fs::read_to_string("/proc/locks")
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields.contains(&process.as_str()) && fields.iter().any(|field| field.ends_with(&inode))
+        })
+        .map(|line| line.split_once(':').unwrap().1.to_owned())
+        .collect();
+    locks.sort();
+    locks
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_live_database_is_refused_as_a_backup_and_keeps_its_locks() {
+    let setup = Setup::new().await;
+    let file = setup.file();
+    let link = setup.dir.path().join("link");
+    symlink(&file, &link).unwrap();
+    let mut shared = file.clone().into_os_string();
+    shared.push("-shm");
+    let shared = PathBuf::from(shared);
+    let held = || (locks_on(&file), locks_on(&shared));
+    let before = held();
+    assert!(!before.0.is_empty() && !before.1.is_empty(), "{before:?}");
+    let refused = |error: &RestoreError| matches!(error, RestoreError::NotABackup { reason, .. } if *reason == "it is a live database, not a backup");
+    for named in [&file, &link, &shared] {
+        let error = setup.lost_connections(named, None).await.unwrap_err();
+        assert!(refused(&error), "the check of {named:?}: {error}");
+        assert_eq!(held(), before, "after the check of {named:?}");
+        let error = setup.restore(named).await.unwrap_err();
+        assert!(refused(&error), "the restore of {named:?}: {error}");
+        assert_eq!(held(), before, "after the restore of {named:?}");
+    }
 }
 
 #[tokio::test]
