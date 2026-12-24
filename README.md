@@ -227,7 +227,7 @@ bagang overview --from 2026-12-01 --to 2026-12-31
 
 These totals can be too low while `still_loading` or `not_updating` names a bank. The `warning` there says why.
 
-To set up your agent, see [For agents](#for-agents). `bagang key list` lists the keys without showing them, and `bagang key remove 1` stops the key with the `id` 1 for good.
+To set up your agent, see [For agents](#for-agents). `bagang key list` lists the keys without showing them, and `bagang key remove 1` stops the key with the `id` 1. A restore on a new machine can make a removed key work again: see [Restore a backup](docs/owner-guide.md#restore-a-backup).
 
 ### 7. Set up backups
 
@@ -251,13 +251,13 @@ bagang restore "/full/path/of/the/backup.db"
 
 ### 8. Repair or remove a connection
 
-**When `sync-status --owner` shows `"needs_repair":true`,** sign in again. Use the `id` under `connection`, here 1:
+**When `sync-status --owner` shows `"needs_repair":true`, or its `error` or `consent_warning` tells you to,** sign in again. Use the `id` under `connection`, here 1:
 
 ```bash
 bagang bank repair 1
 ```
 
-You see an address, as in step 4. Open it and sign in. When it worked, you see `"state":"finished"`. The connection is kept, so no new one is used.
+You see an address, as in step 4. Open it and sign in. When it worked, you see `"state":"finished"`. The connection is kept, so no new one is used. If it did not finish, see [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish).
 
 **To stop reading a bank for good.** This acts at once, asks nothing, and cannot be undone. Skip it if you only try the steps:
 
@@ -271,7 +271,7 @@ You see `"removed":true`. Its accounts close. Posted purchases and their categor
 
 - **Start.** The installed server starts when you log in, not when the machine starts. On Linux, the `loginctl` command in [Install](#install) makes it start with the machine. After a failure it starts again by itself. On Linux it stops at your last logout, unless you ran that command.
 - **Sleep.** Bagang never wakes the machine and never keeps it awake. A backup or a bank read that was due while the machine slept runs once, within about a minute after it wakes.
-- **Logs.** The `logs` folder in the data folder has one file a day, for the last 14 days. If the server does not start at all, read `~/Library/Logs/bagang.log` on macOS, or run `journalctl --user -u bagang.service` on Linux.
+- **Logs.** The `logs` folder in the data folder has one file for each day the server wrote something, and keeps the newest 14 files. If the server does not start at all, read `~/Library/Logs/bagang.log` on macOS, or run `journalctl --user -u bagang.service` on Linux.
 
 More is in the owner's guide: [Folders and files](docs/owner-guide.md#folders-and-files), and [Start, stop and restart the server](docs/owner-guide.md#start-stop-and-restart-the-server).
 
@@ -309,7 +309,7 @@ Put them on another disk ([how](docs/owner-guide.md#backups-on-another-disk)), t
 
 ### P4. Store the Production keys
 
-Run `bagang bank keys` as in step 3, and answer `production`. Give the same `client_id` and the **Production** secret.
+Run `bagang bank keys` as in step 3, and answer `production`. Give the same `client_id` and the **Production** secret. If it answers `plaid_environment_mismatch`, a practice bank was once connected in this data folder, and one data folder holds the banks of one environment only.
 
 ### P5. Connect the bank
 
@@ -325,11 +325,11 @@ Then create the agent key for real data in this window, as in step 6. A key of t
 
 ### Upgrade
 
-Run the [install](#install) command again. For a given version, end it with `| sh -s -- v0.0.2` instead of `| sh`. Do not go back to an older version: once a newer one has upgraded the database, an older one only shows the status and restores a backup. It replaces the program, but a server that is running keeps the old one, so the script prints the command that restarts it. Run that command: until then, the other `bagang` commands answer `version_mismatch`. Stop a practice server with Ctrl+C and start it again too.
+In a new window, where you did not run the `export` line for the practice server, run the [install](#install) command again. For a given version, end it with `| sh -s -- v0.0.2` instead of `| sh`. Do not go back to an older version: once a newer one has upgraded the database, an older one only shows the status and restores a backup. It replaces the program, but a server that is running keeps the old one, so the script prints the command that restarts it. Run that command: until then, the other `bagang` commands answer `version_mismatch`. Stop a practice server with Ctrl+C and start it again too.
 
 ### Remove
 
-This uninstalls the program and its server. On macOS:
+This uninstalls the program and its server. Stop a practice server with Ctrl+C first. Your banks stay connected at Plaid: to end a connection for good, [remove it](#8-repair-or-remove-a-connection) before you uninstall, but not when you only move to a new machine. On macOS:
 
 ```bash
 launchctl bootout "gui/$(id -u)/com.github.quiet-node.bagang"
@@ -344,7 +344,7 @@ rm ~/.config/systemd/user/bagang.service ~/.local/bin/bagang
 systemctl --user daemon-reload
 ```
 
-This keeps your data folder, with the database, its backups, your Plaid keys and your bank tokens ([ADR-0017](docs/decisions/0017-data-folder-backups-and-upgrades.md)). Where it is: [Folders and files](docs/owner-guide.md#folders-and-files).
+This keeps your data folder and the practice folder `~/bagang-sandbox`, with the database, its backups, your Plaid keys and your bank tokens ([ADR-0017](docs/decisions/0017-data-folder-backups-and-upgrades.md)). Where it is: [Folders and files](docs/owner-guide.md#folders-and-files).
 
 ## For agents
 

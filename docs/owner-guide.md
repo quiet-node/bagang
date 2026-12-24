@@ -16,7 +16,7 @@ The practice server's data folder is `~/bagang-sandbox`. In a data folder you fi
 - `plaid-keys.json`: your Plaid keys. Only your account can read it.
 - `settings.json`: optional, with the two settings below.
 - `backups`: the backups, unless you chose another folder.
-- `logs`: one file a day, for the last 14 days. The date in the name is in UTC.
+- `logs`: one file for each day the server wrote something. The newest 14 files are kept. The date in the name is in UTC.
 
 `settings.json` knows two settings. Any other name in it stops the server from starting.
 
@@ -121,10 +121,10 @@ What a restore does:
 
 - Every change made after the backup is lost. The server needs no restart.
 - An agent key made after the backup stops working. Create a new one, with a name that no key has had.
-- An agent key you had removed stays removed.
+- An agent key you had removed stays removed, but only when you restore over the database in which you removed it. **On a new machine, after a lost disk, or in an empty data folder, a key you removed after the backup works again.** Anyone who still has that key can use it. Look for it in `active_keys` and remove it again.
 - Your stored Plaid keys stay as they are.
 
-A restore is refused while a bank sign-in is open. Finish it, or cancel it with `bagang bank cancel <id>`.
+A restore is refused while a bank sign-in is open. Finish it, or [cancel it](#when-a-sign-in-does-not-finish).
 
 ## Move to a new machine
 
@@ -132,27 +132,30 @@ A restore is refused while a bank sign-in is open. Finish it, or cancel it with 
 2. On the new machine, [install](../README.md#install) the same version or a newer one, and [restore the backup](#restore-a-backup).
 3. **Read `active_keys` in the answer.** The new machine does not know which agent keys you removed after the backup, so those work again. Remove them.
 4. Run `bagang bank keys`: a backup holds no Plaid keys, and no bank is read without them. The answer of the restore says so in `bank_keys_warning`. Use the same environment as before.
-5. Set the [backups folder](#backups-on-another-disk) again: a backup holds no settings.
+5. Set the [backups folder](#backups-on-another-disk) again, and your own `port` if you had changed it: a backup holds no settings.
 6. Run `bagang sync-status --owner`, and [repair](../README.md#8-repair-or-remove-a-connection) a connection that needs it.
 
 ## When a sign-in does not finish
 
-**First look whether it worked.** The server can finish a sign-in without the command. Run `bagang account list`. If the accounts of that bank are there with `"closed":false`, the bank is connected: do not connect it again.
+**First look whether it worked.** The server can finish a sign-in without the command.
 
-If they are not there:
+- **A new bank:** run `bagang account list`. If the accounts of that bank are there with `"closed":false`, the bank is connected: do not connect it again.
+- **A repair:** the accounts were there before, so they say nothing. Run `bagang sync-status --owner`. While `needs_repair` is `true` for that connection, the repair has not worked and the bank is not read. If you repaired because of the text in `error`, a repair that worked clears it: look again after the next read. If you repaired because of a `consent_warning`, look again after the next read: the engine then asks Plaid when the consent ends.
+
+If it did not work, find your case below. **"The same command"** is `bagang bank connect` for a new bank, and `bagang bank repair <connection>` for a repair. Never use `connect` to repair a bank: it starts a second connection.
 
 | What happened | What to do |
 |---|---|
-| You closed the window, or the command stopped. | Run `bagang bank connect` again. While the sign-in is open, it shows the same address. |
+| You closed the window, or the command stopped. | Run the same command again. While the sign-in is open, it shows the same address. |
 | You closed Plaid's page. | The command still waits. Open the same address again, or cancel. |
-| `The sign-in ended because it failed at Plaid`, or `The sign-in ended: it was cancelled, or it failed at Plaid` | That sign-in is over. Read the error code if there is one, then run `bagang bank connect` again and open the new address. |
-| `The sign-in ended with no connection` | Its address ran out, or Plaid gave no usable result. If you had finished at the bank, Plaid may still count a connection that Bagang does not hold. |
-| `bank_already_connected` | That bank is connected already. Use `bagang bank repair <connection>` if it stopped working. |
-| `sign_in_waiting` | Another sign-in, for a new bank or a repair, is still open. Finish it, or cancel it with `bagang bank cancel <id>`. If its time has passed and Plaid cannot be asked for the result, the server ends it by itself, after up to six hours. |
+| `The sign-in ended because it failed at Plaid`, or `The sign-in ended: it was cancelled` with more words | That sign-in is over. Read the error code if there is one, then run the same command again and open the new address. After a repair, the message names a removed connection as one possible cause. Run `bagang bank connect` only when `bagang bank repair` answers `connection_removed`. |
+| `The sign-in ended with no connection` | Its address ran out, or Plaid gave no usable result. For a repair, run the same command again: your connection is kept, unless it answers `connection_removed`. For a new bank, read the last point below first: if you had finished at the bank, Plaid may still count a connection that Bagang does not hold. |
+| `bank_already_connected` | That bank is connected already. Use `bagang bank repair <connection>` if it stopped working. If the repair keeps failing, the last way is to remove it and connect it again: read [Add an account of a connected bank](#add-an-account-of-a-connected-bank) first. |
+| `sign_in_waiting` | Another sign-in, for a new bank or a repair, is still open. Finish it, or cancel it as below. If its time has passed and Plaid cannot be asked for the result, the server ends it by itself, after up to six hours, but never while no Plaid keys are stored. |
 
 - **Always open the newest address,** and only until the time shown with it. Plaid's page may still open at an old one, but the engine does not keep a sign-in finished there.
-- **To give up,** run `bagang bank cancel <id>` with the number the connect command printed.
-- **With a real bank, look at Plaid before you try again:** each sign-in that Plaid finishes can use one of the ten connections. Plaid's [Dashboard homepage](https://dashboard.plaid.com/overview) shows how many you have used. If the sign-in has ended, the number went up, and `bagang account list` does not show the bank, that connection is lost. What Bagang did with it is in the `logs` folder, in the files from the day of that try on, in the lines with `sign_in` or `connect_bank`.
+- **To give up,** run `bagang bank cancel <id>` with the number the command printed. When you have finished at the bank and only a question about a closed account is left, that is refused with `sign_in_not_waiting`. Then run `bagang bank connect` again and answer the question. If you do not want the bank, [remove](../README.md#8-repair-or-remove-a-connection) it afterwards.
+- **For a new real bank, look at Plaid before you try again:** each new sign-in that Plaid finishes can use one of the ten connections. Plaid's [Dashboard homepage](https://dashboard.plaid.com/overview) shows how many you have used. If the sign-in has ended, the number went up, and `bagang account list` does not show the bank, that connection is lost. What Bagang did with it is in the `logs` folder, in the files from the day of that try on, in the lines with `sign_in` or `connect_bank`.
 
 ## What sync-status shows
 
