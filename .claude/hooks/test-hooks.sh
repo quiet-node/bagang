@@ -513,6 +513,25 @@ check "a failure with a line of 200000 characters: the stop is blocked" 0 stdout
 PATH="$fake:$PATH" run stop-checks.sh "$(stop true)"
 check "same failure with stop_hook_active true: the message says the checks fail" 0 stdout "Stop checks fail, and the agent was already sent back once"
 
+# path_without <command>: sets $path to the directories of PATH, with a copy of each one that holds the command that has no such command in it.
+copies=0
+path_without() {
+  local d dirs
+  path=
+  IFS=: read -r -a dirs <<<"$PATH"
+  for d in "${dirs[@]}"; do
+    if [ -x "$d/$1" ]; then
+      copies=$((copies + 1))
+      mkdir -p "$work/without$copies"
+      ln -s "$d"/* "$work/without$copies/"
+      rm "$work/without$copies/$1"
+      d="$work/without$copies"
+    fi
+    path="$path:$d"
+  done
+  path=${path#:}
+}
+
 # bump: a change to module a that was not made before.
 changes=0
 bump() {
@@ -557,7 +576,7 @@ if command -v flock >/dev/null 2>&1; then
     # A cancelled hook: the build it leaves behind keeps the lock until it ends.
     FAKE='printf "%s\n" "$$" >"$work/fake.pid"; exec sleep 60'
     rm -f "$work/fake.pid"
-    stop false | PATH="$fake:$PATH" bash "$here/stop-checks.sh" >/dev/null 2>&1 &
+    stop false | TMPDIR="$work" PATH="$fake:$PATH" bash "$here/stop-checks.sh" >/dev/null 2>&1 &
     hook=$!
     for _ in $(seq 100); do [ ! -s "$work/fake.pid" ] || break; sleep 0.1; done
     kill -KILL "$hook"
@@ -618,6 +637,13 @@ if command -v flock >/dev/null 2>&1; then
   wait "$holder"
   RELEASED=
 
+  bump
+  hold 7
+  FAKE=:
+  BAGANG_STOP_BUILD_LIMIT=5 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "a wait longer than the build limit: the build still gets its whole limit" 0 stdout ""
+  wait "$holder"
+
   echo "-- the lock cannot be taken"
   # not_run_cases <name> <cause>: the stop hook runs no check, says so, names the cause, and does not promise that another stop runs them; the retry is allowed.
   not_run_cases() {
@@ -641,7 +667,7 @@ if command -v flock >/dev/null 2>&1; then
   chmod +x "$work/badflock/flock"
   PATH="$work/badflock:$PATH" not_run_cases "flock fails" "flock failed on $lock"
   XDG_RUNTIME_DIR="$work/no-such-folder" not_run_cases "the runtime folder does not exist" "no-such-folder/bagang-cargo.lock cannot be opened"
-  hooktmp="$work/no-such-folder" not_run_cases "no temporary file" "no temporary file can be made"
+  hooktmp="$work/no-such-folder" not_run_cases "no temporary file" "no temporary file can be made in $work/no-such-folder"
   BAGANG_STOP_BUILD_LIMIT=20m not_run_cases "a build limit that is no number" "must be whole numbers of seconds"
   BAGANG_CARGO_LOCK_WAIT=5m not_run_cases "a wait that is no number" "must be whole numbers of seconds"
 
@@ -669,24 +695,8 @@ if command -v flock >/dev/null 2>&1; then
   case "$out" in *'"decision"'*) echo "FAIL  no XDG_RUNTIME_DIR: the stop is blocked" && failures=$((failures + 1)) ;; esac
   expect_runs "no XDG_RUNTIME_DIR: the checks run without a lock" test 1
 
-  # The same directories, with a copy of the one that holds flock that has no flock in it.
-  nolock_path=
-  IFS=: read -r -a path_dirs <<<"$PATH"
-  i=0
-  for d in "${path_dirs[@]}"; do
-    if [ -x "$d/flock" ]; then
-      i=$((i + 1))
-      mkdir -p "$work/noflock$i"
-      ln -s "$d"/* "$work/noflock$i/"
-      rm "$work/noflock$i/flock"
-      d="$work/noflock$i"
-    fi
-    nolock_path="$nolock_path:$d"
-  done
-  nolock_path=${nolock_path#:}
 else
   echo "-- no flock command here: the cases for the lock are skipped"
-  nolock_path=$PATH
 fi
 
 if command -v timeout >/dev/null 2>&1; then
@@ -702,6 +712,7 @@ if command -v timeout >/dev/null 2>&1; then
   check "a build past its limit: the stop is blocked" 0 stdout '"decision": "block"'
   check "same stop: the reason says the checks did not run" 0 stdout "did not run"
   check "same stop: the reason names the limit" 0 stdout "did not end within the limit of 1 seconds"
+  check "same stop: the reason says that the tests did not run either" 0 stdout "no check after it ran"
   [ "$secs" -le 20 ] && code=0 || code=1
   out=
   err="ended after $secs seconds"
@@ -746,8 +757,108 @@ if command -v timeout >/dev/null 2>&1; then
   out=
   err="ended after $secs seconds"
   check "same build: it is killed soon after the limit" 0 stderr "ended after"
+
+  # This stand-in for timeout lets clippy end well after the limit, so no time is left for the tests.
+  mkdir -p "$work/slowtimeout"
+  printf '#!/usr/bin/env bash\nshift 3\nexec "$@"\n' >"$work/slowtimeout/timeout"
+  chmod +x "$work/slowtimeout/timeout"
+  FAKE='echo output of clippy; sleep 2.5'
+  PATH="$work/slowtimeout:$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "clippy uses up the limit and passes: the stop is blocked because of the tests" 0 stdout "cargo test --locked -- a::\` did not end within the limit"
+  case "$out" in *"output of clippy"*) echo "FAIL  same stop: the reason shows the output of clippy as that of the tests" && failures=$((failures + 1)) ;; esac
   BAGANG_STOP_BUILD_LIMIT=1200
 fi
+
+echo "-- limits with a leading zero"
+make_crate b-passes
+bump
+FAKE='echo "$1" >>"$work/fake.log"'
+: >"$work/fake.log"
+BAGANG_CARGO_LOCK_WAIT=08 BAGANG_STOP_BUILD_LIMIT=08 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "limits of 08 seconds: the stop is allowed" 0 stdout "$passed"
+[ "$(paste -sd' ' "$work/fake.log")" = "clippy test" ] && code=0 || code=1
+out=
+err="ran: $(paste -sd' ' "$work/fake.log")"
+check "limits of 08 seconds: both checks run" 0 stderr "ran"
+
+echo "-- no timeout command"
+path_without timeout
+FAKE='echo "$1" >>"$work/fake.log"; [ ! -e /proc/self/fd/9 ] || echo leak >>"$work/fake.log"; [ "$CARGO_INCREMENTAL" = 0 ] || echo incremental >>"$work/fake.log"; [ "$1" != "$FAILS" ] || { echo output of "$1"; exit 101; }'
+export FAILS
+for FAILS in clippy test none; do
+  : >"$work/fake.log"
+  PATH="$fake:$path" run stop-checks.sh "$(stop false)"
+  case $FAILS in
+    none) check "no timeout command, both checks pass: the stop is allowed" 0 stdout "$passed" ;;
+    *)
+      check "no timeout command, $FAILS fails: the stop is blocked" 0 stdout '"decision": "block"'
+      check "no timeout command, $FAILS fails: the reason shows its output" 0 stdout "output of $FAILS"
+      ;;
+  esac
+done
+[ "$(paste -sd' ' "$work/fake.log")" = "clippy test" ] && code=0 || code=1
+out=
+err="ran: $(paste -sd' ' "$work/fake.log")"
+check "no timeout command: both checks run, without the lock's file descriptor and without incremental files" 0 stderr "ran"
+
+echo "-- changes that are hard to see"
+make_crate b-passes
+printf '// new\n' >src/é.rs
+FAKE='exit 101'
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a changed file whose name git would quote: its checks run, and the failure blocks the stop" 0 stdout '"decision": "block"'
+make_crate b-passes
+bump
+printf 'broken' >.git/index
+FAKE='[ "$1" != test ] || { echo "ran: $*"; exit 101; }'
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "git cannot list the changes: every test runs, and the failure blocks the stop" 0 stdout "ran: test --locked\n"
+
+# A failed check must never end in a stop that passes because the decision could not be written. Exit status 2 blocks a stop, but Claude Code takes it for a missing script, and lets the stop pass, when standard output is empty and standard error holds "No such file", which this jq prints.
+echo "-- the decision cannot be written"
+mkdir -p "$work/badjq"
+printf '#!/bin/sh\necho "jq: libjq.so.1: cannot open shared object file: No such file or directory" >&2\nexit 127\n' >"$work/badjq/jq"
+chmod +x "$work/badjq/jq"
+path_without jq
+not_written="could not write its decision"
+for broken in "jq always fails=$work/badjq:$PATH" "no jq command=$path"; do
+  name=${broken%%=*}
+  make_crate b-fails
+  PATH="${broken#*=}" run stop-checks.sh "$(stop false)"
+  check "$name, no change: the stop is allowed" 0 stdout ""
+  printf '// changed\n' >>src/a.rs
+  printf '// changed\n' >>src/b.rs
+  PATH="${broken#*=}" run stop-checks.sh "$(stop false)"
+  check "$name, a test fails: the stop is blocked" 2 stderr "$not_written"
+  check "$name, a test fails: standard output is not empty" 2 stdout "$not_written"
+  PATH="${broken#*=}" run stop-checks.sh "$(subagent_stop)"
+  check "$name, a test fails on SubagentStop: the subagent's stop is blocked" 2 stderr "$not_written"
+  PATH="${broken#*=}" run stop-checks.sh "$(stop true)"
+  check "$name, a test fails and stop_hook_active true: the stop is allowed with a message" 1 stderr "$not_written"
+  make_crate b-passes
+  bump
+  PATH="${broken#*=}" run stop-checks.sh "$(stop false)"
+  # Without flock a stop that passes has a note to write, and the note cannot be written.
+  [ -z "$passed" ] && want=0 || want=1
+  check "$name, every check passes: the stop is allowed" "$want" stdout ""
+done
+bump
+FAKE='exit 101'
+input='{"last_assistant_message": "\"stop_hook_active\": true", "stop_hook_active": false}'
+PATH="$work/badjq:$fake:$PATH" run stop-checks.sh "$input"
+check "jq always fails, the agent's message names the flag: the stop is blocked" 2 stderr "$not_written"
+# In POSIX mode bash ends the script when the lock file cannot be opened.
+if command -v flock >/dev/null 2>&1; then
+  POSIXLY_CORRECT=1 XDG_RUNTIME_DIR="$work/no-such-folder" PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "the hook ends before its decision: the stop is blocked" 2 stderr "$not_written"
+fi
+long=$(printf 'n%.0s' $(seq 200))
+for i in $(seq 700); do : >"src/$long$i.rs"; done
+FAKE='[ "$1" != test ]'
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a failure with 140000 characters of module names: the stop is blocked with its reason" 0 stdout '"decision": "block"'
+PATH="$fake:$PATH" run stop-checks.sh "$(stop true)"
+check "same failure with stop_hook_active true: the message says the checks fail" 0 stdout "Stop checks fail, and the agent was already sent back once"
 
 # At its timeout Claude Code cancels a Stop hook, discards its output and lets the stop pass, so the timeout must be longer than the hook's own two limits.
 echo "-- the hook timeout"
@@ -770,7 +881,8 @@ bump
 printf '// changed\n' >>src/b.rs
 rm -f "$lock"
 : >"$CARGO_LOG"
-PATH="$nolock_path" run stop-checks.sh "$(stop false)"
+path_without flock
+PATH="$path" run stop-checks.sh "$(stop false)"
 check "no flock command: the checks run and the failing test blocks the stop" 0 stdout '"decision": "block"'
 check "no flock command: the message says there was no lock" 0 stdout "work without the build lock: this system has no flock command"
 [ ! -e "$lock" ] && code=0 || code=1
