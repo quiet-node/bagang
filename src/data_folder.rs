@@ -15,8 +15,8 @@ const OTHER_ACCOUNTS: u32 = 0o077;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DataFolderError {
     #[error(
-        "{} can be opened by another account (mode {mode:o}); only the owner's account may open it: run chmod {fix:o} {}",
-        path.display(), shell_word(path)
+        "{} can be opened by another account (mode {mode:o}); only the owner's account may open it: {}",
+        path.display(), step(path, *fix)
     )]
     Exposed { path: PathBuf, mode: u32, fix: u32 },
     #[error("{} cannot be used", path.display())]
@@ -27,11 +27,17 @@ pub(crate) enum DataFolderError {
     },
 }
 
-/// `path` as one word of a POSIX shell command, never read as an option: in single quotes, where only a single quote is special, and with `./` before a leading dash.
-fn shell_word(path: &Path) -> String {
-    let path = path.display().to_string();
+/// What gives `path` the mode `fix`: a `chmod` command, or only the mode when the path is not valid UTF-8, because a printed command would then name another path.
+///
+/// The command holds the path as one word of a POSIX shell, never read as an option: in single quotes, where only a single quote is special, and with `./` before a leading dash.
+fn step(path: &Path, fix: u32) -> String {
+    let Some(path) = path.to_str() else {
+        return format!(
+            "set its mode to {fix:o}; its path is not valid UTF-8, so no command for it can be shown here"
+        );
+    };
     let here = if path.starts_with('-') { "./" } else { "" };
-    format!("'{here}{}'", path.replace('\'', r"'\''"))
+    format!("run chmod {fix:o} '{here}{}'", path.replace('\'', r"'\''"))
 }
 
 /// Creates the data folder for the owner's account only when it does not exist, then refuses to go on if the folder, the database, or the key file can be opened by another account.

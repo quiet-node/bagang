@@ -772,7 +772,7 @@ impl OpError {
                 stands: Some(OpenSignIn::Expired),
                 ..
             } => {
-                "its address no longer works; if you finished at the bank, do not cancel it: while the Plaid keys are stored (bagang bank keys), the server ends the sign-in by itself, at most about 6 hours after the address expired, and bagang sync-status --owner then shows whether the bank is connected; if you did not finish at the bank, run bagang bank cancel <id>"
+                "its address no longer works; if you did not finish at the bank, run bagang bank cancel <id>; if you finished at the bank, do not cancel it: the server asks Plaid for the result until about 6 hours after the address expired, but only while the Plaid keys are stored (bagang bank keys); look with bagang sync-status --owner: a new bank is listed once it is connected, and while needs_repair is true a repair has not worked; if it is still not there or not repaired after that time, run the same command again"
             }
             Self::SignInWaiting {
                 stands: Some(OpenSignIn::Answering),
@@ -782,7 +782,7 @@ impl OpError {
                 state: SignInState::Answering,
                 ..
             } => {
-                "Plaid has made its connection, so it cannot be cancelled, and only questions about closed accounts are left: run bagang bank connect and answer them"
+                "Plaid has made its connection, so it cannot be cancelled: run bagang bank connect to finish it, and answer any question it asks about a closed account"
             }
             Self::SignInWaiting { stands: None, .. } => {
                 "look first with bagang sync-status --owner, which shows the banks that are connected; then run the same command again"
@@ -800,7 +800,7 @@ impl OpError {
                 state: SignInState::Finished,
                 ..
             } => {
-                "this sign-in worked, so do not connect the bank again; bagang sync-status --owner shows it"
+                "this sign-in worked: look with bagang sync-status --owner, and do not connect the bank again unless removed_at holds a time there"
             }
             Self::SignInNotWaiting {
                 state: SignInState::Cancelled | SignInState::Expired,
