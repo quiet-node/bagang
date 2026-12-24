@@ -26,9 +26,9 @@ pub(crate) use accounts::{
 };
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use bank::{
-    AnswerSignInRequest, ConnectBankRequest, RemoveConnectionRequest, RepairConnectionRequest,
-    Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in, connect_bank,
-    remove_connection, repair_connection, settle, sign_in,
+    AnswerSignInRequest, ConnectBankRequest, OpenSignIn, RemoveConnectionRequest,
+    RepairConnectionRequest, Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in,
+    connect_bank, remove_connection, repair_connection, settle, sign_in,
 };
 pub(crate) use categories::{Change, EditCategoriesRequest, HeldRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
@@ -412,7 +412,11 @@ pub(crate) enum OpError {
     PlaidKeysMissing,
     /// A bank sign-in is open: one runs at a time, and a restore waits for it (ADR-0017 decision 15).
     #[error("bank sign-in {} is open and waits for its result or the owner's answers", id.0)]
-    SignInWaiting { id: SignInId },
+    SignInWaiting {
+        id: SignInId,
+        /// Where it stands, which decides the hint. `None` when it is no longer open or could not be read.
+        stands: Option<OpenSignIn>,
+    },
     /// No bank sign-in has this identifier.
     #[error("no bank sign-in has this identifier")]
     SignInNotFound,
@@ -1005,7 +1009,7 @@ impl From<RestoreError> for OpError {
             RestoreError::NotABackup { file, reason } => Self::BackupInvalid { file, reason },
             RestoreError::Newer { found, known } => Self::BackupNewer { found, known },
             RestoreError::Backup(error) => error.into(),
-            RestoreError::SignInWaiting { id } => Self::SignInWaiting { id },
+            RestoreError::SignInWaiting { id } => Self::SignInWaiting { id, stands: None },
             RestoreError::EnvironmentMismatch { backup, keys } => {
                 Self::BackupEnvironmentMismatch { backup, keys }
             }

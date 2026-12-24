@@ -71,6 +71,7 @@ impl Fixture {
             caller,
             self.request(Vec::new()),
             self.dir.path(),
+            at(60),
         )
         .await
     }
@@ -262,4 +263,65 @@ async fn a_restore_that_loses_a_connection_the_request_does_not_accept_is_refuse
             .len(),
         1
     );
+}
+
+/// Stores a waiting connect sign-in whose address stops working at `expires_at`.
+async fn open_sign_in(fixture: &Fixture, expires_at: jiff::Timestamp) -> storage::SignInId {
+    let new = storage::NewSignIn {
+        kind: storage::SignInKind::Connect,
+        link_token: Secret::new("sentinel-link-token".to_owned()),
+        url: Secret::new("https://hosted.plaid.example/link/1".to_owned()),
+        expires_at,
+        now: at(0),
+    };
+    let (session, _) = fixture.database.start_sign_in(new).await.unwrap().unwrap();
+    session.id
+}
+
+/// The hint of the check and of the restore, both refused by the open sign-in.
+async fn refused_hints(fixture: &Fixture) -> [&'static str; 2] {
+    let errors = [
+        fixture.check(Caller::Owner).await.unwrap_err(),
+        fixture.restore().await.unwrap_err(),
+    ];
+    errors.map(|error| {
+        assert_eq!(error.code(), "sign_in_waiting");
+        error.hint()
+    })
+}
+
+#[tokio::test]
+async fn a_restore_refused_by_an_open_sign_in_says_what_can_be_done_in_its_state() {
+    let fixture = setup().await;
+    let id = open_sign_in(&fixture, at(61)).await;
+    for hint in refused_hints(&fixture).await {
+        assert!(hint.contains("open the address it shows"), "{hint}");
+    }
+    let held = storage::HeldConnection {
+        access_token: Secret::new("sentinel-access-token".to_owned()),
+        provider_item: "item-c".to_owned(),
+    };
+    let answering = fixture.database.sign_in_answered(id, held).await;
+    assert!(answering.unwrap().unwrap());
+    for hint in refused_hints(&fixture).await {
+        assert!(
+            hint.contains("run bagang bank connect and answer them"),
+            "{hint}"
+        );
+        assert!(!hint.contains("bagang bank cancel"), "{hint}");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_refused_by_a_sign_in_whose_address_expired_says_not_to_cancel_a_finished_one() {
+    let fixture = setup().await;
+    open_sign_in(&fixture, at(60)).await;
+    for hint in refused_hints(&fixture).await {
+        assert!(hint.contains("its address no longer works"), "{hint}");
+        assert!(
+            hint.contains("if you finished at the bank, do not cancel it"),
+            "{hint}"
+        );
+        assert!(!hint.contains("open the address"), "{hint}");
+    }
 }

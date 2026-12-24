@@ -127,7 +127,10 @@ fn every_error() -> Vec<OpError> {
             held: Environment::Sandbox,
         },
         OpError::PlaidKeysMissing,
-        OpError::SignInWaiting { id: SignInId(1) },
+        OpError::SignInWaiting {
+            id: SignInId(1),
+            stands: None,
+        },
         OpError::SignInNotFound,
         OpError::SignInNotWaiting {
             id: SignInId(1),
@@ -877,6 +880,11 @@ fn a_restore_error_maps_to_its_code() {
         code(RestoreError::SignInWaiting { id: SignInId(4) }),
         "sign_in_waiting"
     );
+    let unread = OpError::from(RestoreError::SignInWaiting { id: SignInId(4) }).hint();
+    assert!(
+        unread.starts_with("look first with bagang sync-status --owner"),
+        "{unread}"
+    );
     assert_eq!(
         code(RestoreError::LosesConnections {
             connections: vec![ConnectionId(4)],
@@ -1100,6 +1108,7 @@ async fn run(
                     lose_connections: Vec::new(),
                 },
                 data_dir(backups),
+                now,
             )
             .await
             .map(drop)
