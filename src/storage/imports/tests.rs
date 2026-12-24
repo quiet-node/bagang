@@ -4970,6 +4970,153 @@ fn the_undo_of_two_exclusions_in_either_order_leaves_what_the_bank_changed_in_be
     }
 }
 
+/// The links, the category of each copy, and the count and the total, as the tests of two exclusions beside one feed list them after each step.
+type BothCopies = (Vec<(i64, String)>, Vec<Option<i64>>, (i64, i64));
+
+/// [`BothCopies`] of a database whose only transactions are the two copies.
+fn both_copies(setup: &Setup) -> BothCopies {
+    let categories = transactions(&setup.path)
+        .iter()
+        .map(|copy| copy.category)
+        .collect();
+    (sorted_live_links(setup), categories, setup.counted())
+}
+
+/// A file reports two purchases of 4.50 and a second file one of them. The bank reports both, then withdraws the one on the first copy. The copy that is left at the bank gets category 1 from an agent. Returns the files, the agent's key and its batch.
+fn two_files_and_a_feed_left_on_the_second_copy(
+    setup: &Setup,
+    bank: &Bank,
+) -> (
+    [ImportId; 2],
+    crate::storage::KeyId,
+    crate::storage::BatchId,
+) {
+    let two = equal_rows(setup, bank, 2);
+    let one = equal_rows(setup, bank, 1);
+    setup.sync(bank, equal_purchases("acct-1", &["p-1", "p-2"]));
+    setup.provider_update(bank, vec![], &["p-1"]);
+    let key = agent_key(&setup.path);
+    let classified = agent_classify(setup, key, TransactionId(2), 1);
+    assert_eq!(
+        both_copies(setup),
+        (named(&[(2, "p-2")]), vec![None, Some(1)], (2, 900))
+    );
+    ([two, one], key, classified)
+}
+
+/// Neither exclusion moves the link of `p-2`, but the undo of the older one does while the newer one stands: the second file reports one purchase, on the first copy, and the bank reports one, so they settle there and the category goes along. The undo of the newer one gives both back, and the agent's undo of its category then leaves no copy with one.
+#[test]
+fn the_undo_of_two_exclusions_in_either_order_gives_back_what_the_other_undo_moved() {
+    let first = (named(&[(2, "p-2")]), vec![None, Some(1)], (2, 900));
+    let alone = (named(&[(2, "p-2")]), vec![None, Some(1)], (1, 450));
+    let settled = (named(&[(1, "p-2")]), vec![Some(1), Some(1)], (1, 450));
+    for (newest_first, between) in [(true, &first), (false, &settled)] {
+        let setup = setup();
+        let bank = setup.bank();
+        let ([two, one], key, classified) =
+            two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
+        let older = accepted_exclusion(&setup, one);
+        assert_eq!(both_copies(&setup), first);
+        let newer = accepted_exclusion(&setup, two);
+        assert_eq!(both_copies(&setup), alone);
+        let undone = if newest_first {
+            [newer, older]
+        } else {
+            [older, newer]
+        };
+        setup.undo_exclusion(undone[0]).unwrap();
+        assert_eq!(
+            both_copies(&setup),
+            *between,
+            "newest first: {newest_first}"
+        );
+        setup.undo_exclusion(undone[1]).unwrap();
+        assert_eq!(both_copies(&setup), first, "newest first: {newest_first}");
+        agent_undo(&setup, key, classified);
+        assert_eq!(
+            both_copies(&setup),
+            (named(&[(2, "p-2")]), vec![None, None], (2, 900)),
+            "newest first: {newest_first}"
+        );
+    }
+}
+
+/// A category set by hand on the copy that the undo of the older exclusion carried one to is the owner's: the undo of the newer one leaves it and names its transaction.
+#[test]
+fn the_undo_of_a_second_exclusion_leaves_a_category_set_by_hand_since_the_first_undo() {
+    let setup = setup();
+    let bank = setup.bank();
+    let ([two, one], key, _) = two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
+    let older = accepted_exclusion(&setup, one);
+    let newer = accepted_exclusion(&setup, two);
+    setup.undo_exclusion(older).unwrap();
+    agent_classify(&setup, key, TransactionId(1), 2);
+    assert_eq!(
+        both_copies(&setup),
+        (named(&[(1, "p-2")]), vec![Some(2), Some(1)], (1, 450))
+    );
+
+    let (_, left) = setup.undo_exclusion_leaving(newer).unwrap();
+
+    assert_eq!(left, [1]);
+    assert_eq!(
+        both_copies(&setup),
+        (named(&[(2, "p-2")]), vec![Some(2), Some(1)], (2, 900))
+    );
+}
+
+/// The bank corrects the description of the purchase on the copy that the undo of the older exclusion moved its link to. The corrected facts are on that copy, so the undo of the newer one leaves the link there.
+#[test]
+fn the_undo_of_a_second_exclusion_leaves_a_link_the_bank_corrected_since_the_first_undo() {
+    let setup = setup();
+    let bank = setup.bank();
+    let ([two, one], ..) = two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
+    let older = accepted_exclusion(&setup, one);
+    let newer = accepted_exclusion(&setup, two);
+    setup.undo_exclusion(older).unwrap();
+    let corrected = provider("p-2", 450, "2026-12-01", "BUS LINE 2", false);
+    setup.provider_changes(&bank, vec![], vec![corrected], &[]);
+    assert_eq!(setup.counted(), (1, 450));
+
+    setup.undo_exclusion(newer).unwrap();
+
+    assert_eq!(
+        both_copies(&setup),
+        (named(&[(1, "p-2")]), vec![None, Some(1)], (2, 900))
+    );
+    assert_eq!(transactions(&setup.path)[0].description, "BUS LINE 2");
+}
+
+/// With both files excluded, a new file reports one purchase, on the first copy, and moves the link of `p-2` there with its category. No undo of the exclusions takes back what that import settled.
+#[test]
+fn the_undo_of_two_exclusions_leaves_a_link_and_a_category_a_new_import_moved_since() {
+    for newest_first in [true, false] {
+        let setup = setup();
+        let bank = setup.bank();
+        let ([two, one], ..) = two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
+        let older = accepted_exclusion(&setup, one);
+        let newer = accepted_exclusion(&setup, two);
+        equal_rows(&setup, &bank, 1);
+        let moved = (named(&[(1, "p-2")]), vec![Some(1), Some(1)], (1, 450));
+        assert_eq!(both_copies(&setup), moved);
+        let (undone, between) = if newest_first {
+            ([newer, older], (2, 900))
+        } else {
+            ([older, newer], (1, 450))
+        };
+
+        setup.undo_exclusion(undone[0]).unwrap();
+        assert_eq!(setup.counted(), between, "newest first: {newest_first}");
+        setup.undo_exclusion(undone[1]).unwrap();
+
+        assert_eq!(
+            both_copies(&setup),
+            (moved.0, moved.1, (2, 900)),
+            "newest first: {newest_first}"
+        );
+    }
+}
+
 /// The exclusion moves the link of `q-2` from the second copy to the first, and that of `q-3`, of the same feed, from the third copy to the second. The feed reports the second copy only because of the exclusion, so the undo gives both links back.
 #[test]
 fn the_undo_of_an_exclusion_gives_back_a_link_whose_copy_took_another_link_of_the_feed() {
@@ -5578,15 +5725,15 @@ fn step() -> impl Strategy<Value = Step> {
     proptest::strategy::Union::new_weighted(OPERATIONS.into_iter().flat_map(steps_of).collect())
 }
 
-/// The first steps of a case in which links move: a file reports two to four equal purchases, a second file fewer of them, and a feed two or three.
-fn two_files_beside_a_feed() -> impl Strategy<Value = Vec<Step>> {
-    let equal = |count| vec![(0, 1); count];
-    (2_usize..5, any::<usize>(), 2_usize..4).prop_map(move |(rows, fewer, sent)| {
-        vec![
-            Step::Import(equal(rows)),
-            Step::Import(equal(1 + fewer % (rows - 1))),
-            Step::Sync(vec![(0, 1, false); sent]),
-        ]
+/// The first steps of a case in which links move: a file reports two to four equal purchases, a second file fewer of them, in half of the cases a third file up to three, and a feed two or three.
+fn files_beside_a_feed() -> impl Strategy<Value = Vec<Step>> {
+    let equal = |count| Step::Import(vec![(0, 1); count]);
+    let third = prop::option::of(1_usize..4);
+    (2_usize..5, any::<usize>(), third, 2_usize..4).prop_map(move |(rows, fewer, third, sent)| {
+        let mut steps = vec![equal(rows), equal(1 + fewer % (rows - 1))];
+        steps.extend(third.map(equal));
+        steps.push(Step::Sync(vec![(0, 1, false); sent]));
+        steps
     })
 }
 
@@ -6288,7 +6435,7 @@ fn counted_state(path: &Path) -> CountedState {
     (transactions(path), links)
 }
 
-/// Undoes `exclusions`, the last batches, each with the state before it, on copies of the database at `path`. Undone newest first, each gives back the state before it. Undone from any of them on to the newest, and then from the oldest on, they give back the state before all of them.
+/// Undoes `exclusions`, the last batches, each with the state before it, on copies of the database at `path`. Undone newest first, each gives back the state before it. Undone in any order that [`undo_orders`] lists, they give back the state before all of them.
 fn undo_gives_back(
     path: &Path,
     exclusions: &[(crate::storage::BatchId, CountedState)],
@@ -6296,15 +6443,35 @@ fn undo_gives_back(
     let newest_first: Vec<_> = exclusions.iter().rev().collect();
     undone_in_order(path, &newest_first, |undone| Some(&newest_first[undone].1))?;
     if exclusions.len() > 1 {
-        for start in 0..exclusions.len() {
-            let (earlier, on) = exclusions.split_at(start);
-            let order: Vec<_> = on.iter().chain(earlier).collect();
+        for order in undo_orders(exclusions.len()) {
+            let order: Vec<_> = order.into_iter().map(|place| &exclusions[place]).collect();
             undone_in_order(path, &order, |undone| {
                 (undone + 1 == exclusions.len()).then_some(&exclusions[0].1)
             })?;
         }
     }
     Ok(())
+}
+
+/// The orders in which [`undo_gives_back`] undoes `count` exclusions: every order of up to three, and of more those that start at any of them, go on to the newest, and then take the others from the oldest on.
+fn undo_orders(count: usize) -> Vec<Vec<usize>> {
+    if count > 3 {
+        return (0..count)
+            .map(|start| (start..count).chain(0..start).collect())
+            .collect();
+    }
+    (0..count).fold(vec![vec![]], |orders, next| {
+        orders
+            .iter()
+            .flat_map(|order| {
+                (0..=order.len()).map(move |place| {
+                    let mut longer = order.clone();
+                    longer.insert(place, next);
+                    longer
+                })
+            })
+            .collect()
+    })
 }
 
 /// Undoes the exclusions of `order` one after another on a copy of the database at `path`, and checks after each, given its place, that the copy holds the state `expected` names, if any.
@@ -6355,7 +6522,7 @@ proptest! {
     }
 }
 
-/// The checks of [`every_order`] where links move: feeds that follow each other withdraw some of the equal purchases two files report too, while the files are excluded and included again. Steps drawn from every operation seldom meet in this order, so the test also counts the cases in which the undo of an exclusion moved a link back, and fails when there are too few to prove anything.
+/// The checks of [`every_order`] where links move: feeds that follow each other withdraw some of the equal purchases two or three files report too, while the files are excluded and included again. Steps drawn from every operation seldom meet in this order, so the test also counts the cases in which the undo of an exclusion moved a link back, and fails when there are too few to prove anything.
 #[test]
 fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once() {
     let config = proptest::test_runner::Config {
@@ -6365,7 +6532,7 @@ fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_
     let cases = config.cases;
     let moved_back = std::cell::Cell::new(0);
     let steps = (
-        two_files_beside_a_feed(),
+        files_beside_a_feed(),
         prop::collection::vec(step_over_equal_purchases(), 2..9),
     )
         .prop_map(|(first, steps)| [first, steps].concat());
