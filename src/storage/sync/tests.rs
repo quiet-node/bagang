@@ -4656,3 +4656,67 @@ proptest! {
         }
     }
 }
+
+/// After the bank was removed and connected again, a purchase joins its stored copy only with the same account, amount and posted date, so one the bank now sends a day later is counted as a second purchase. #377 checks whether a real bank shifts dates that way: if it leads to another rule, this test changes with it.
+#[test]
+fn a_purchase_sent_a_day_later_after_the_bank_is_connected_again_is_counted_as_a_second_one() {
+    let setup = setup();
+    setup.apply(
+        update(
+            vec![posted("t-1", 500, "2026-12-01", "SHOP")],
+            vec![],
+            &[],
+            "c1",
+        ),
+        0,
+    );
+    setup
+        .database
+        .remove_connection(setup.connection, now(1))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let again = add_connection(path(&setup), "item-2", "sentinel-access-token-2");
+    setup
+        .raw()
+        .execute(
+            "UPDATE accounts SET closed = 0, provider_connection_id = ?1, provider_account = ?2 WHERE id = ?3",
+            rusqlite::params![again.0, NEW_FEED, setup.account.0],
+        )
+        .unwrap();
+    let shifted = Transaction {
+        account_id: NEW_FEED.to_owned(),
+        ..posted("n-1", 500, "2026-12-02", "SHOP")
+    };
+    setup
+        .database
+        .apply_changes(
+            again,
+            "item-2".to_owned(),
+            String::new(),
+            update(vec![shifted], vec![], &[], "d1"),
+            now(2),
+        )
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let counted: Vec<(AccountId, String, i64)> = transactions(path(&setup))
+        .into_iter()
+        .filter(|transaction| transaction.counted)
+        .map(|transaction| {
+            (
+                transaction.account,
+                transaction.posted_date,
+                transaction.amount,
+            )
+        })
+        .collect();
+    assert_eq!(
+        counted,
+        [
+            (setup.account, "2026-12-01".to_owned(), 500),
+            (setup.account, "2026-12-02".to_owned(), 500),
+        ]
+    );
+    assert_eq!(setup.counted_amounts().iter().sum::<i64>(), 1_000);
+}
