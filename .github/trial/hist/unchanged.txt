@@ -1,0 +1,53 @@
+# The three histories with a second "new" answer
+
+# 9462 1416 buy p 100 in X; move p to Y; file with 1 x 100 into account 1; cancel p; buy q 100 in X; correct P2 to new; change q to 9; correct P2 to new; file with 2 x 100 into account 1; change q to 100; buy r 100 in Y; cancel r then q in one sync
+connection 1
+new 1 P1
+new 1 P2
+name 1
+sync 1 P1/P1.p/100
+sync 1 P2/P1.p/100
+import 1 100
+sync 1 -P1.p
+sync 1 P1/P1.q/100
+correct 1 P2 1 new
+sync 1 P1/P1.q/9
+correct 1 P2 2 new
+import 1 100 100
+sync 1 P1/P1.q/100
+sync 1 P2/P2.r/100
+sync 1 -P2.r -P1.q
+
+# 9461 859 buy p 100 in X; move p to Y; file with 1 x 100 into account 0; buy q 100 in X; buy r 100 in Y; cancel r then p in one sync; move q to Y; move q to X; correct P2 to new; correct P1 to 1; correct P1 to 0
+connection 1
+new 1 P1
+new 1 P2
+name 1
+sync 1 P1/P1.p/100
+sync 1 P2/P1.p/100
+import 0 100
+sync 1 P1/P1.q/100
+sync 1 P2/P2.r/100
+sync 1 -P2.r -P1.p
+sync 1 P2/P1.q/100
+sync 1 P1/P1.q/100
+correct 1 P2 1 new
+correct 1 P1 0 1
+correct 1 P1 1 0
+
+# 9464 1345 buy p 100 in Y; file with 1 x 100 into account 0; move p to X; file with 2 x 100 into account 0; cancel p; buy q 100 in Y; remove 1; correct P1 to new; correct P1 to new; correct P2 to 2; correct P1 to 0
+connection 1
+new 1 P1
+new 1 P2
+name 1
+sync 1 P2/P2.p/100
+import 0 100
+sync 1 P1/P2.p/100
+import 0 100 100
+sync 1 -P2.p
+sync 1 P2/P2.q/100
+remove 1
+correct 1 P1 0 new
+correct 1 P1 2 new
+correct 1 P2 1 2
+correct 1 P1 3 0

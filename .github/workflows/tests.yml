@@ -46,6 +46,14 @@ jobs:
               MODEL_PART=$part MODEL_HISTORIES="$RUNNER_TEMP/hist/$file.txt" cargo test --locked --lib -- the_engine_counts_what_the_model_counts --nocapture 2>&1 | grep -E "total L|engine|histories|# L|rror" || true
             done
           done
+      - name: Every row after every step
+        run: |
+          set -o pipefail
+          for file in unchanged limits; do
+            for part in 0 1; do
+              MODEL_STEPS=1 MODEL_PART=$part MODEL_HISTORIES="$RUNNER_TEMP/hist/$file.txt" cargo test --locked --lib -- the_engine_counts_what_the_model_counts --nocapture 2>&1 | grep -E "STEP|DIFF|engine|histories|unknown" || true
+            done
+          done
       - name: The odd histories as short as they can be
         run: |
           set -o pipefail

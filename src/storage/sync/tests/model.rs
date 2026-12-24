@@ -253,6 +253,29 @@ fn replay_of_the_model(history: &str) -> Result<usize, String> {
             }
             other => return Err(format!("line {step}: unknown step {other}")),
         }
+        if std::env::var("MODEL_STEPS").is_ok() {
+            let conn = Connection::open(&path).unwrap();
+            let mut statement = conn
+                .prepare(
+                    "SELECT format('purchase %d in account %d: %d %s%s, links %s', id, account_id, amount, state,
+                         iif(id IN (SELECT id FROM counted_transactions), ' COUNTED', ''),
+                         (SELECT group_concat(format('%s %s%s', coalesce(provider_account, 'file'), coalesce(source_identifier, '-'),
+                                 iif(removed_at IS NULL, '', ' ended')), ' + ')
+                          FROM transaction_links WHERE transaction_id = transactions.id))
+                     FROM transactions ORDER BY id",
+                )
+                .unwrap();
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let numbers: Vec<i64> = accounts.iter().map(|account| account.0).collect();
+            println!("STEP {line} | accounts by place {numbers:?}");
+            for row in rows {
+                println!("STEP     {row}");
+            }
+        }
     }
     Ok(compared)
 }

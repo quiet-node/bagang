@@ -1448,6 +1448,45 @@ fn a_new_answer_that_moves_no_purchase_makes_one_account() {
 }
 
 #[test]
+fn a_second_new_answer_leaves_the_bank_account_alone_and_no_other_one_of_the_bank_may_join_it() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    let bank = setup.connection;
+    let card = add_account(&setup.path, bank, "account-card");
+    setup.import_into(setup.account, &[10_000]);
+    setup.apply(
+        update(bought(FIRST_FEED, "p", &[10_000]), vec![], &[], "c1"),
+        0,
+    );
+    let (_, new) = setup
+        .correct(bank, FIRST_FEED, setup.account, None)
+        .unwrap();
+    let state = || (setup.holdings(), account_rows(&setup.path));
+    let before = state();
+    assert_eq!(
+        [setup.account, card, new].map(|account| setup.total_of(account)),
+        [10_000, 0, 10_000]
+    );
+
+    let again = setup.correct(bank, FIRST_FEED, new, None).unwrap();
+    assert_eq!(again, (None, new));
+    let error = setup
+        .correct(bank, "account-card", card, Some(new))
+        .unwrap_err();
+    assert!(matches!(error, StorageError::AccountReportedAlready));
+    assert_eq!(state(), before);
+
+    setup.apply(
+        update(bought(FIRST_FEED, "r", &[10_000]), vec![], &[], "c2"),
+        1,
+    );
+    assert_eq!(
+        [setup.account, card, new].map(|account| setup.total_of(account)),
+        [10_000, 0, 20_000]
+    );
+}
+
+#[test]
 fn a_correction_is_kept_in_a_database_of_the_last_release() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DATABASE_FILE);
