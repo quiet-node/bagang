@@ -56,33 +56,48 @@ pub(super) const COUNTED_BEYOND_REPORTED: &str = "WITH purchases AS (
              ON copies.account_id = purchases.account_id AND copies.amount = purchases.amount
                  AND copies.posted_date = purchases.posted_date
      ),
-     reached AS (
-         SELECT links.provider_connection_id AS connection_id, links.provider_account, links.file_import_id AS import_id,
-             copies.id, copies.account_id, copies.amount, copies.posted_date
-         FROM copies JOIN live_transaction_links AS links ON links.transaction_id = copies.id
-         UNION
-         SELECT links.provider_connection_id, links.provider_account, links.file_import_id,
-             copies.id, copies.account_id, copies.amount, copies.posted_date
-         FROM copies JOIN transactions AS marked ON marked.duplicate_of_id = copies.id
-         JOIN live_transaction_links AS links ON links.transaction_id = marked.id
-     ),
-     reported AS (
-         SELECT account_id, amount, posted_date, count(*) AS copies FROM reached
-         GROUP BY account_id, amount, posted_date, connection_id, provider_account, import_id
-     ),
-     most AS (
-         SELECT account_id, amount, posted_date, max(copies) AS copies FROM reported
-         GROUP BY account_id, amount, posted_date
-     ),
      counted AS (
          SELECT account_id, amount, posted_date, count(*) AS copies FROM copies
          GROUP BY account_id, amount, posted_date
+     ),
+     linked AS MATERIALIZED (
+         SELECT DISTINCT links.provider_connection_id AS connection_id, links.provider_account, links.file_import_id AS import_id,
+             copies.id, copies.account_id, copies.amount, copies.posted_date
+         FROM copies CROSS JOIN live_transaction_links AS links ON links.transaction_id = copies.id
+     ),
+     linked_most AS (
+         SELECT account_id, amount, posted_date, max(copies) AS copies FROM (
+             SELECT account_id, amount, posted_date, count(*) AS copies FROM linked
+             GROUP BY account_id, amount, posted_date, connection_id, provider_account, import_id
+         )
+         GROUP BY account_id, amount, posted_date
+     ),
+     short AS MATERIALIZED (
+         SELECT copies.* FROM copies
+         JOIN counted USING (account_id, amount, posted_date)
+         JOIN linked_most USING (account_id, amount, posted_date)
+         WHERE counted.copies > linked_most.copies
+     ),
+     reached AS (
+         SELECT linked.* FROM linked JOIN short USING (id)
+         UNION
+         SELECT links.provider_connection_id, links.provider_account, links.file_import_id,
+             short.id, short.account_id, short.amount, short.posted_date
+         FROM short CROSS JOIN transactions AS marked ON marked.duplicate_of_id = short.id
+         CROSS JOIN live_transaction_links AS links ON links.transaction_id = marked.id
+     ),
+     most AS (
+         SELECT account_id, amount, posted_date, max(copies) AS copies FROM (
+             SELECT account_id, amount, posted_date, count(*) AS copies FROM reached
+             GROUP BY account_id, amount, posted_date, connection_id, provider_account, import_id
+         )
+         GROUP BY account_id, amount, posted_date
      )
-     SELECT copies.id FROM copies
+     SELECT short.id FROM short
      JOIN counted USING (account_id, amount, posted_date)
      JOIN most USING (account_id, amount, posted_date)
      WHERE counted.copies > most.copies
-     ORDER BY copies.id";
+     ORDER BY short.id";
 
 /// One change to a category that the batch applying an approved request made.
 enum Applied {
