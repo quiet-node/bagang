@@ -1236,8 +1236,9 @@ async fn bank_accounts_sends_the_one_correction_the_owner_chose_and_nothing_on_a
         .unwrap()
         .execute_batch("UPDATE provider_connections SET provider_institution = 'bank-1'")
         .unwrap();
-    crate::storage::testing::earlier_connection(&database, old, connection, "account-old");
+    let earlier = crate::storage::testing::earlier_connection(&database, old, "account-old");
     crate::storage::testing::remove_connection(&database, "item-of-account-old");
+    crate::storage::testing::name_as(&database, earlier, connection);
     rusqlite::Connection::open(&database)
         .unwrap()
         .execute_batch(

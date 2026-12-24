@@ -13,8 +13,8 @@ use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::testing::{
     StoredBatch, account_rows, add_account, add_closed_account, add_connection, batches,
-    connection as stored_connection, earlier_connection, entries, links, sign_ins, stored_token,
-    transactions,
+    connection as stored_connection, earlier_connection, entries, links, name_as, sign_ins,
+    stored_token, transactions,
 };
 use crate::storage::{
     self, AccountId, ConnectionId, DATABASE_FILE, Database, HeldConnection, NewSignIn, Opened,
@@ -1383,13 +1383,14 @@ async fn the_owner_corrects_an_account_in_one_owner_batch_and_a_repeat_changes_n
     let connected = setup.connected().await;
     let new = connected.accounts[0];
     let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
-    let earlier = earlier_connection(&setup.path, old, connected.connection, "account-old");
+    let earlier = earlier_connection(&setup.path, old, "account-old");
     setup
         .database
         .remove_connection(earlier, now())
         .await
         .unwrap()
         .unwrap();
+    name_as(&setup.path, earlier, connected.connection);
     let listed = setup.bank_accounts(connected.connection).await.unwrap();
     assert_eq!(listed.accounts.len(), 3);
     let listed = listed
@@ -1458,13 +1459,14 @@ async fn the_answer_of_a_correction_names_another_account_that_reported_the_same
     let connected = setup.connected().await;
     let [new, card] = [connected.accounts[0], connected.accounts[1]];
     let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
-    let earlier = earlier_connection(&setup.path, old, connected.connection, "account-old");
+    let earlier = earlier_connection(&setup.path, old, "account-old");
     setup
         .database
         .remove_connection(earlier, now())
         .await
         .unwrap()
         .unwrap();
+    name_as(&setup.path, earlier, connected.connection);
     for provider_account in ["account-checking-1", "account-card-1"] {
         let stored = stored_connection(&setup.path, connected.connection);
         let purchase = Transaction {
@@ -1511,13 +1513,14 @@ async fn a_refused_correction_carries_its_code_and_no_bank_text_and_changes_noth
     let connection = connected.connection;
     let [new, card] = [connected.accounts[0], connected.accounts[1]];
     let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
-    let earlier = earlier_connection(&setup.path, old, connected.connection, "account-old");
+    let earlier = earlier_connection(&setup.path, old, "account-old");
     setup
         .database
         .remove_connection(earlier, now())
         .await
         .unwrap()
         .unwrap();
+    name_as(&setup.path, earlier, connected.connection);
     let other = add_closed_account(&setup.path, "Checking", "Second Bank", "0000");
     let (stored, rows) = (batches(&setup.path), account_rows(&setup.path));
     for (connection, from, to, code) in [
@@ -1545,13 +1548,14 @@ async fn the_undo_of_a_correction_is_refused_and_names_the_command_that_takes_it
     let setup = setup();
     let connected = setup.connected().await;
     let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
-    let earlier = earlier_connection(&setup.path, old, connected.connection, "account-old");
+    let earlier = earlier_connection(&setup.path, old, "account-old");
     setup
         .database
         .remove_connection(earlier, now())
         .await
         .unwrap()
         .unwrap();
+    name_as(&setup.path, earlier, connected.connection);
     let batch = setup
         .correct(connected.connection, connected.accounts[0], Some(old))
         .await
@@ -1578,13 +1582,14 @@ async fn an_agent_may_neither_list_nor_correct_a_bank_s_accounts() {
     let connected = setup.connected().await;
     let connection = connected.connection;
     let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
-    let earlier = earlier_connection(&setup.path, old, connected.connection, "account-old");
+    let earlier = earlier_connection(&setup.path, old, "account-old");
     setup
         .database
         .remove_connection(earlier, now())
         .await
         .unwrap()
         .unwrap();
+    name_as(&setup.path, earlier, connected.connection);
     let (stored, rows) = (batches(&setup.path), account_rows(&setup.path));
     let request = BankAccountsRequest { connection };
     let listed = bank_accounts(&setup.database, agent(), request).await;

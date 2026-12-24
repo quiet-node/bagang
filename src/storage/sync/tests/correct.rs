@@ -3,7 +3,9 @@
 use super::*;
 use crate::storage::rules::Setter;
 use crate::storage::sync::correct::{BankAccount, Corrected};
-use crate::storage::testing::{account_rows, add_closed_account, earlier_connection, journal_feed};
+use crate::storage::testing::{
+    account_rows, add_closed_account, earlier_connection, journal_feed, name_as,
+};
 use crate::storage::{Account, CategoryId, NewAccount};
 use std::collections::BTreeSet;
 
@@ -135,8 +137,9 @@ impl Setup {
         like: ConnectionId,
         provider_account: &str,
     ) {
-        let earlier = earlier_connection(&self.path, account, like, provider_account);
+        let earlier = earlier_connection(&self.path, account, provider_account);
         self.remove(earlier, 0);
+        name_as(&self.path, earlier, like);
     }
 
     /// Adds the account of a removed connection to another bank, which is called `institution`.

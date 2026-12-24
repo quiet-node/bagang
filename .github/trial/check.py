@@ -25,6 +25,9 @@ PENDING = {
 # The history in which a new connection changes the amount of a purchase that the removed one also had.
 SEED = 1008830
 RED_TWICE = ('Some((5, "account 1 counts 2 of 510, the messages allow 1 to 1", false))', "None")
+RETURNED = "storage::sync::tests::reachable::a_purchase_a_new_connection_withdrew_and_sent_again_in_the_other_account_counts_once"
+RED_STAYS = ('Some((6, "account 2 counts 2 of 500, the messages allow 1 to 1", false))', "None")
+RED_MORE = ('Some((6, "account 2 counts 3 of 500, the messages allow 1 to 2", false))', "None")
 bad = []
 
 
@@ -284,6 +287,8 @@ JOBS = {
     **{f"reach-main-{at}": lambda at=at: reach(at * 100000, 2400, "no-main=main:REACH_UNCORRECTED", "no-fin=fin:REACH_UNCORRECTED") for at in (30, 31)},
     "seed": lambda: (reach(SEED, 300, "fin=fin", "long=long", seeds=1), reach(SEED, 300, "no-main=main:REACH_UNCORRECTED", "no-fin=fin:REACH_UNCORRECTED", seeds=1)),
     "red-twice": twice,
+    "red-stays": lambda: red("stays", {RETURNED: RED_STAYS}),
+    "red-more": lambda: red("more", {RETURNED: RED_MORE}),
     "missing-program": missing_program,
 }
 JOBS[sys.argv[1]]()

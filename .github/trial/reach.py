@@ -31,10 +31,11 @@ for name, (out, process) in runs.items():
         print(open(out + ".log").read()[-1200:])
     for one in sorted(wrong, key=lambda one: one.count(" [("))[:3]:
         print("  ", one[:2500])
-    beside = [one for one in lines[name].values() if one.endswith(" BESIDE")]
-    print(f"   {len(beside)} histories where a changed purchase counts beside a removed connection's: {10000 * len(beside) / max(1, len(lines[name])):.1f} in 10,000")
-    for one in sorted(beside, key=len)[:3]:
-        print("  ", one[:2500])
+    for what in ("changed", "returned"):
+        beside = [one for one in lines[name].values() if f" BESIDE-{what}" in one[-40:]]
+        print(f"   {len(beside)} histories where a {what} purchase counts beside a removed connection's: {10000 * len(beside) / max(1, len(lines[name])):.1f} in 10,000")
+        for one in sorted(beside, key=len)[:3]:
+            print("  ", one[:2500])
     if os.path.exists(out + ".counts") and name == next(iter(runs)):
         print(open(out + ".counts").read())
 names = list(runs)

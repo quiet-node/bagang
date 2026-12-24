@@ -5,6 +5,7 @@
 use super::journal::write_batch;
 use super::testing::{
     add_account, add_closed_account, add_connection, add_rule, earlier_connection, journal_feed,
+    name_as,
 };
 use super::upgrade;
 use super::{
@@ -379,12 +380,13 @@ fn correction_along_a_chain(size: usize, budget: u64) -> Outcome {
         )
         .unwrap();
     let new = add_closed_account(&bench.path, "New", "First Bank", "2222");
-    let earlier = earlier_connection(&bench.path, new, bank, "account-new");
+    let earlier = earlier_connection(&bench.path, new, "account-new");
     database
         .remove_connection(earlier, now())
         .blocking_recv()
         .unwrap()
         .unwrap();
+    name_as(&bench.path, earlier, bank);
     for moves in [false, true] {
         let sent = import_rows(size)
             .into_iter()
