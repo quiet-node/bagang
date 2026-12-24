@@ -44,6 +44,18 @@ pub fn bank(folders: &Folders, institution: Option<&str>, removed: bool) -> Stri
     })
 }
 
+/// Records that the connection `bank` sent its whole history and that its last successful sync is of this moment.
+pub fn synced(folders: &Folders, bank: &str) {
+    let conn = Connection::open(folders.data.join("bagang.db")).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE provider_connections SET history_complete = 1, last_ok_at = (SELECT created_at FROM batches WHERE batches.id = created_batch_id) WHERE id = ?1",
+            params![bank],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
 /// Stores a file import into `account` that added a transaction for each of `added` and reported again each transaction of `linked`, and returns its identifier as a command takes it.
 pub fn import(folders: &Folders, account: &str, added: &[Row], linked: &[i64]) -> String {
     let account: i64 = account.parse().unwrap();
