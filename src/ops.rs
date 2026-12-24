@@ -762,14 +762,51 @@ impl OpError {
                 "enter keys of that environment, or keep the other environment's data in a data folder of its own, named by BAGANG_DATA_DIR"
             }
             Self::PlaidKeysMissing => "enter the Plaid keys first: bagang bank keys",
-            Self::SignInWaiting { .. } => {
-                "finish the sign-in, answer its questions with bagang bank connect, or cancel it with bagang bank cancel <id>"
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Waiting),
+                ..
+            } => {
+                "run the command that started it again (bagang bank connect, or bagang bank repair <connection>) and open the address it shows; to give up before you finish at the bank, run bagang bank cancel <id>"
+            }
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Expired),
+                ..
+            } => {
+                "its address no longer works; if you finished at the bank, do not cancel it: while the Plaid keys are stored (bagang bank keys), the server ends the sign-in by itself, at most about 6 hours after the address expired, and bagang sync-status --owner then shows whether the bank is connected; if you did not finish at the bank, run bagang bank cancel <id>"
+            }
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Answering),
+                ..
+            }
+            | Self::SignInNotWaiting {
+                state: SignInState::Answering,
+                ..
+            } => {
+                "Plaid has made its connection, so it cannot be cancelled, and only questions about closed accounts are left: run bagang bank connect and answer them"
+            }
+            Self::SignInWaiting { stands: None, .. } => {
+                "look first with bagang sync-status --owner, which shows the banks that are connected; then run the same command again"
             }
             Self::SignInNotFound => {
-                "run bagang bank connect to start a sign-in or see the open one"
+                "check the number, and look with bagang sync-status --owner, which shows the banks that are connected, before you run bagang bank connect"
             }
-            Self::SignInNotWaiting { .. } => {
-                "run bagang bank connect to see the open sign-in, or start a new one"
+            Self::SignInNotWaiting {
+                state: SignInState::Waiting,
+                ..
+            } => {
+                "it has no questions yet: run the command that started it again (bagang bank connect, or bagang bank repair <connection>) to see where it stands"
+            }
+            Self::SignInNotWaiting {
+                state: SignInState::Finished,
+                ..
+            } => {
+                "this sign-in worked, so do not connect the bank again; bagang sync-status --owner shows it"
+            }
+            Self::SignInNotWaiting {
+                state: SignInState::Cancelled | SignInState::Expired,
+                ..
+            } => {
+                "it is over, with nothing left to answer or cancel; look with bagang sync-status --owner: if the bank is there and needs a new sign-in, run bagang bank repair <connection>, and only if it is not there, run bagang bank connect"
             }
             Self::SignInAnswersInvalid => {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"

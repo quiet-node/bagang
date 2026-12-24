@@ -16,7 +16,7 @@ const OTHER_ACCOUNTS: u32 = 0o077;
 pub(crate) enum DataFolderError {
     #[error(
         "{} can be opened by another account (mode {mode:o}); only the owner's account may open it: run chmod {fix:o} {}",
-        path.display(), path.display()
+        path.display(), shell_word(path)
     )]
     Exposed { path: PathBuf, mode: u32, fix: u32 },
     #[error("{} cannot be used", path.display())]
@@ -25,6 +25,13 @@ pub(crate) enum DataFolderError {
         #[source]
         source: std::io::Error,
     },
+}
+
+/// `path` as one word of a POSIX shell command, never read as an option: in single quotes, where only a single quote is special, and with `./` before a leading dash.
+fn shell_word(path: &Path) -> String {
+    let path = path.display().to_string();
+    let here = if path.starts_with('-') { "./" } else { "" };
+    format!("'{here}{}'", path.replace('\'', r"'\''"))
 }
 
 /// Creates the data folder for the owner's account only when it does not exist, then refuses to go on if the folder, the database, or the key file can be opened by another account.
