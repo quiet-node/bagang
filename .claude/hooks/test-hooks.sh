@@ -758,6 +758,11 @@ if command -v timeout >/dev/null 2>&1; then
   err="ended after $secs seconds"
   check "same build: it is killed soon after the limit" 0 stderr "ended after"
 
+  # The first two bytes of a character of four, and then the limit.
+  FAKE='printf "cut here \360\237"; exec sleep 60'
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "the limit cuts the output inside a character: the stop is blocked with the output" 0 stdout "cut here"
+
   # This stand-in for timeout lets clippy end well after the limit, so no time is left for the tests.
   mkdir -p "$work/slowtimeout"
   printf '#!/usr/bin/env bash\nshift 3\nexec "$@"\n' >"$work/slowtimeout/timeout"
@@ -808,11 +813,54 @@ FAKE='exit 101'
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "a changed file whose name git would quote: its checks run, and the failure blocks the stop" 0 stdout '"decision": "block"'
 make_crate b-passes
-bump
-printf 'broken' >.git/index
-FAKE='[ "$1" != test ] || { echo "ran: $*"; exit 101; }'
+printf '// new\n' >'src/a"b.rs'
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "git cannot list the changes: every test runs, and the failure blocks the stop" 0 stdout "ran: test --locked\n"
+check "a changed file with a quote in its name: its checks run, and the failure blocks the stop" 0 stdout '"decision": "block"'
+make_crate b-passes
+printf '// new\n' >src/é.rs
+git add src/é.rs
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a changed tracked file whose name git would quote: its checks run, and the failure blocks the stop" 0 stdout '"decision": "block"'
+make_crate b-passes
+mkdir docs
+git mv src/b.rs docs/b.txt
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a module moved out of src: its checks run, and the failure blocks the stop" 0 stdout '"decision": "block"'
+FAKE='[ "$1" != test ] || { echo "ran: $*"; exit 101; }'
+all="ran: test --locked\n"
+for broken in .git/index .git/HEAD .git/refs/remotes/origin/main; do
+  make_crate b-passes
+  bump
+  printf 'broken' >"$broken"
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "git cannot read $broken: every test runs, and the failure blocks the stop" 0 stdout "$all"
+done
+make_crate b-passes
+bump
+rm .git/refs/remotes/origin/main
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "no origin/main to compare with: every test runs, and the failure blocks the stop" 0 stdout "$all"
+make_crate b-passes
+bump
+printf '// new\n' >src/--skip=b.rs
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a file name that reads as an option of the test program: every test runs, and the failure blocks the stop" 0 stdout "$all"
+real_git=$(command -v git)
+export real_git
+mkdir -p "$work/nolist"
+printf '#!/usr/bin/env bash\n[ "$1" != ls-files ] || exit 1\nexec "$real_git" "$@"\n' >"$work/nolist/git"
+chmod +x "$work/nolist/git"
+make_crate b-passes
+bump
+PATH="$work/nolist:$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "git lists only a part of the changes: every test runs, and the failure blocks the stop" 0 stdout "$all"
+make_crate b-passes
+bump
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false "$PWD/src/gone")"
+check "the folder of the session is gone: every check runs, and the failure blocks the stop" 0 stdout '"decision": "block"'
+mkdir -p "$work/no-repository"
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false "$work/no-repository")"
+check "a session outside every repository: the stop is allowed" 0 stdout ""
 
 # A failed check must never end in a stop that passes because the decision could not be written. Exit status 2 blocks a stop, but Claude Code takes it for a missing script, and lets the stop pass, when standard output is empty and standard error holds "No such file", which this jq prints.
 echo "-- the decision cannot be written"
@@ -852,6 +900,58 @@ if command -v flock >/dev/null 2>&1; then
   POSIXLY_CORRECT=1 XDG_RUNTIME_DIR="$work/no-such-folder" PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "the hook ends before its decision: the stop is blocked" 2 stderr "$not_written"
 fi
+# jq writes a valid but empty decision when its input is lost, so the hook must notice an input that did not arrive whole.
+real_jq=$(command -v jq)
+export real_jq
+mkdir -p "$work/cutjq"
+cat >"$work/cutjq/jq" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = -Rs ] || exec "$real_jq" "$@"
+text=$(cat)
+printf '%s' "${text:0:$((${#text} * KEEP / 100))}" | "$real_jq" "$@"
+EOF
+chmod +x "$work/cutjq/jq"
+export KEEP
+for KEEP in 0 50 99; do
+  PATH="$work/cutjq:$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "jq gets $KEEP% of its input, a check fails: the stop is blocked" 2 stderr "$not_written"
+  PATH="$work/cutjq:$fake:$PATH" run stop-checks.sh "$(stop true)"
+  check "jq gets $KEEP% of its input, a check fails and stop_hook_active true: the stop is allowed with a message" 1 stderr "$not_written"
+  BAGANG_STOP_BUILD_LIMIT=no PATH="$work/cutjq:$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "jq gets $KEEP% of its input, the checks did not run: the stop is blocked" 2 stderr "$not_written"
+done
+FAKE='printf "a\036b"; exit 101'
+PATH="$work/cutjq:$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "jq gets 99% of its input and the output holds the control character 036: the stop is blocked" 2 stderr "$not_written"
+KEEP=100
+PATH="$work/cutjq:$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "same output and the whole input: the stop is blocked with the output, without that character" 0 stdout 'output:\nab\nA reviewer'
+mkdir -p "$work/emptyjq"
+printf '#!/usr/bin/env bash\n[ "$1" = -Rs ] || exec "$real_jq" "$@"\n' >"$work/emptyjq/jq"
+chmod +x "$work/emptyjq/jq"
+PATH="$work/emptyjq:$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "jq succeeds and writes nothing: the stop is blocked" 2 stderr "$not_written"
+crate=$PWD
+odd="$work/odd"$'\036'"name"
+mv "$crate" "$odd"
+PATH="$fake:$PATH" run stop-checks.sh "$(jq -nc --arg d "$odd" '{cwd: $d, stop_hook_active: false}')"
+check "the control character 036 in the folder name: the stop is blocked with its reason" 0 stdout '"reason": "`cargo clippy'
+PATH="$fake:$PATH" run stop-checks.sh "$(jq -nc --arg d "$odd" '{cwd: $d, stop_hook_active: true}')"
+check "same folder and stop_hook_active true: the stop is allowed with a message" 0 stdout '"systemMessage": "Stop checks fail'
+case "$out" in *'"decision"'*) code=1 ;; *) code=0 ;; esac
+err="no decision"
+check "same stop: nothing sends the agent back again" 0 stderr "no decision"
+mv "$odd" "$crate"
+cd "$crate"
+# The output is cut to its last 100000 bytes. These 5 bytes after the two-byte characters put the cut inside a character.
+FAKE='printf "\303\251%.0s" $(seq 60000); echo " end"; exit 101'
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "long output cut inside a character: the stop is blocked with the end of the output" 0 stdout 'éé end\nA reviewer'
+[ "$(printf '%s' "$out" | jq -r .reason | wc -c)" -le 101000 ] && code=0 || code=1
+out=
+err="the reason is short enough"
+check "same stop: the reason holds at most 100000 bytes of output" 0 stderr "short enough"
+FAKE='exit 101'
 long=$(printf 'n%.0s' $(seq 200))
 for i in $(seq 700); do : >"src/$long$i.rs"; done
 FAKE='[ "$1" != test ]'
@@ -859,6 +959,13 @@ PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "a failure with 140000 characters of module names: the stop is blocked with its reason" 0 stdout '"decision": "block"'
 PATH="$fake:$PATH" run stop-checks.sh "$(stop true)"
 check "same failure with stop_hook_active true: the message says the checks fail" 0 stdout "Stop checks fail, and the agent was already sent back once"
+
+check_tmp_empty "the stops so far leave no temporary file behind"
+echo "-- the output file is lost between the checks"
+FAKE='[ "$1" != clippy ] || mv "$TMPDIR" "$TMPDIR.moved"' PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "clippy passes and the output file is gone: the stop is blocked, and the reason names the file" 0 stdout "cannot be written"
+rm -r "$work/hooktmp.moved"
+mkdir "$work/hooktmp"
 
 # At its timeout Claude Code cancels a Stop hook, discards its output and lets the stop pass, so the timeout must be longer than the hook's own two limits.
 echo "-- the hook timeout"

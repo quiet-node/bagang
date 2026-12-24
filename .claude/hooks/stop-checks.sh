@@ -13,36 +13,15 @@ guard='"stop_hook_active"[[:space:]]*:[[:space:]]*true'
 [[ $input =~ $guard ]] && active=true
 # Claude Code starts the hook in the session's folder, which is used when jq does not work.
 cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)
-root=$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null) || exit 0
+root=$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null)
+if [ -z "$root" ]; then
+  # Either there is no repository here, and nothing to check, or git cannot read the one that is here, or the session's folder is gone. So the first parent folder with a .git counts.
+  root=$PWD
+  case "$cwd" in /*) root=$cwd ;; esac
+  while [ -n "$root" ] && [ ! -e "$root/.git" ]; do root=${root%/*}; done
+  [ -n "$root" ] || exit 0
+fi
 [ -f "$root/Cargo.toml" ] || exit 0
-cd "$root" || exit 1
-
-base=$(git merge-base HEAD origin/main 2>/dev/null) || base=HEAD
-rust=0
-full=0
-# When git cannot list the changes, every check runs.
-changed=$(git -c core.quotePath=false diff --name-only "$base" -- 2>/dev/null && git -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null) || { rust=1 && full=1; }
-
-# A change to a module file scopes the tests to that module. Any other Rust or build change runs every test.
-set --
-while IFS= read -r f; do
-  case "$f" in
-    src/lib.rs | src/main.rs | src/bin/* | build.rs | tests/* | benches/* | examples/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | rust-toolchain | clippy.toml | .clippy.toml | .cargo/*)
-      rust=1
-      full=1
-      ;;
-    src/*.rs)
-      rust=1
-      m=${f#src/}
-      m=${m%.rs}
-      m=${m%/mod}
-      set -- "$@" "${m//\//::}::"
-      ;;
-  esac
-done < <(printf '%s\n' "$changed")
-
-[ "$rust" -eq 1 ] || exit 0
-[ "$full" -eq 0 ] || set --
 
 # finish: runs whenever the hook ends from here on. While $open is 1, no decision was written and the checks did not pass: the stop is blocked once, with exit status 2, and the next one is allowed with a message.
 # The text must go to both outputs. Standard error is the reason the agent gets. Without text on standard output, Claude Code takes an error such as "No such file" on standard error, which a broken jq or mktemp prints, for a missing hook script and lets the stop pass in spite of exit status 2 (hooks documentation, and tried with Claude Code 2.1.358).
@@ -59,17 +38,55 @@ finish() {
 }
 trap finish EXIT
 
+cd "$root" || exit
+
+rust=0
+full=0
+# When git cannot list the changes, every check runs. With --no-renames a moved file is listed under its old name too.
+changed=$({ base=$(git merge-base HEAD origin/main) && git diff --name-only --no-renames "$base" -- && git ls-files --others --exclude-standard; } 2>/dev/null) || { rust=1 && full=1; }
+
+# A change to a module file scopes the tests to that module. Any other Rust or build change runs every test, and so does a name that git had to quote or that is no module name: it could match no test, or be an option of the test program.
+set --
+set -f
+IFS=$'\n'
+for f in $changed; do
+  case "$f" in
+    '"'* | src/lib.rs | src/main.rs | src/bin/* | build.rs | tests/* | benches/* | examples/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | rust-toolchain | clippy.toml | .clippy.toml | .cargo/*)
+      rust=1
+      full=1
+      ;;
+    src/*.rs)
+      rust=1
+      m=${f#src/}
+      m=${m%.rs}
+      m=${m%/mod}
+      case "$m" in *[!A-Za-z0-9_/]*) full=1 ;; esac
+      set -- "$@" "${m//\//::}::"
+      ;;
+  esac
+done
+unset IFS
+set +f
+
+[ "$rust" -eq 1 ] || { open=0 && exit 0; }
+[ "$full" -eq 0 ] || set --
+
 # Both limits are in seconds. The variables exist for the hook tests.
 wait_limit=${BAGANG_CARGO_LOCK_WAIT:-300}
 build_limit=${BAGANG_STOP_BUILD_LIMIT:-1200}
 note=
 
 # answer <message for the owner> [reason that sends the agent back]: prints the hook's decision, with the note in front of the message, and ends the hook.
-# jq reads both texts from its input, separated by the control character 036, because the length of an argument is limited.
+# jq reads both texts from its input, because the length of an argument is limited. The control character 036 is removed from both and then ends each of them. Without exactly these two ends, the input was lost or cut, and jq gives no decision.
 answer() {
-  local decision
-  decision=$(printf '%s\036%s' "$note$1" "${2:-}" | jq -Rs 'split("\u001e") | .[0] as $m | (.[1:] | join("\u001e")) as $r | (if $m == "" then {} else {systemMessage: $m} end) + (if $r == "" then {} else {decision: "block", reason: $r} end)') && [ -n "$decision" ] && printf '%s\n' "$decision" && open=0 && exit 0
+  local end=$'\036' message="$note$1" reason="${2:-}" decision
+  decision=$(printf '%s\036%s\036' "${message//$end/}" "${reason//$end/}" | jq -Rs 'split("\u001e") | if length != 3 then error("the input of jq is not whole") else . end | .[0] as $m | .[1] as $r | (if $m == "" then {} else {systemMessage: $m} end) + (if $r == "" then {} else {decision: "block", reason: $r} end)') && [ -n "$decision" ] && printf '%s\n' "$decision" && open=0 && exit 0
   exit 1
+}
+
+# last_lines: the end of the output of the last check, short enough for the memory of the shell. A sentence must follow it: the output can end inside a character, and jq would read an end mark right after it as a part of that character.
+last_lines() {
+  tail -n 30 "$log" | tail -c 100000
 }
 
 fail() {
@@ -77,7 +94,7 @@ fail() {
     answer "Stop checks fail, and the agent was already sent back once: \`$1\` failed in $root."
   fi
   answer "" "\`$1\` failed in $root. Fix it, run it again until it passes, then stop. Last lines of its output:
-$(tail -n 30 "$log")
+$(last_lines)
 A reviewer or the verifier never changes the branch and reports this failure as a finding instead (ADR-0027 decision 1)."
 }
 
@@ -119,6 +136,7 @@ SECONDS=0
 check() {
   local left=$((10#$build_limit - SECONDS)) status=124
   set -- cargo "$@"
+  : >"$log" || not_run "the file for the output of the checks, $log, cannot be written" "Stopping again does not run them until it can."
   {
     if ! command -v timeout >/dev/null 2>&1; then
       CARGO_INCREMENTAL=0 "$@" 9>&-
@@ -131,8 +149,9 @@ check() {
   case $status in
     0) ;;
     # timeout ends with 124, or with 137 when the command had to be killed.
-    124 | 137) not_run "\`$*\` did not end within the limit of $build_limit seconds for the build, or the system killed it, and no check after it ran" "Run it and every check after it (clippy first, then the tests) yourself, under the build lock, before you stop: the next stop is allowed even when they fail. What is already built is kept. Last lines of its output:
-$(tail -n 30 "$log")" ;;
+    124 | 137) not_run "\`$*\` did not end within the limit of $build_limit seconds for the build, or the system killed it, and no check after it ran" "Run clippy and then the tests yourself, under the build lock, before you stop: the next stop is allowed even when they fail. What is already built is kept. Last lines of its output:
+$(last_lines)
+End of its output." ;;
     *) fail "$*" ;;
   esac
 }
