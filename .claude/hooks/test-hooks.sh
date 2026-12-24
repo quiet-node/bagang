@@ -807,57 +807,109 @@ err="ran: $(paste -sd' ' "$work/fake.log")"
 check "no timeout command: both checks run, without the lock's file descriptor and without incremental files" 0 stderr "ran"
 
 echo "-- changes that are hard to see"
-make_crate b-passes
-printf '// new\n' >src/é.rs
-FAKE='exit 101'
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a changed file whose name git would quote: its checks run, and the failure blocks the stop" 0 stdout '"decision": "block"'
-make_crate b-passes
-printf '// new\n' >'src/a"b.rs'
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a changed file with a quote in its name: its checks run, and the failure blocks the stop" 0 stdout '"decision": "block"'
-make_crate b-passes
-printf '// new\n' >src/é.rs
-git add src/é.rs
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a changed tracked file whose name git would quote: its checks run, and the failure blocks the stop" 0 stdout '"decision": "block"'
+# Every name git would quote, that holds a line end, or that is a pattern matching a module.
+FAKE='echo "ran: $*"; [ "$1" != test ] || exit 101'
+all="ran: test --locked\n"
+for name in é 'a"b' 'a\b' $'a\tb' $'a\nb' '*' '?' '[ab]' --skip=b; do
+  make_crate b-passes
+  mkdir docs
+  printf 'notes\n' >"docs/$name.md"
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "a new document named $(printf '%q' "$name"): nothing runs" 0 stdout ""
+  git add docs
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "a tracked document named $(printf '%q' "$name"): nothing runs" 0 stdout ""
+  printf '// new\n' >"src/$name.rs"
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "a new Rust file named $(printf '%q' "$name"): every test runs, and the failure blocks the stop" 0 stdout "$all"
+  git add src
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "a tracked Rust file named $(printf '%q' "$name"): every test runs, and the failure blocks the stop" 0 stdout "$all"
+done
 make_crate b-passes
 mkdir docs
 git mv src/b.rs docs/b.txt
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a module moved out of src: its checks run, and the failure blocks the stop" 0 stdout '"decision": "block"'
-FAKE='[ "$1" != test ] || { echo "ran: $*"; exit 101; }'
-all="ran: test --locked\n"
+check "a module moved out of src: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- b::\n"
+make_crate b-passes
+bump
+real_git=$(command -v git)
+export real_git
+mkdir -p "$work/losesfile"
+printf '#!/usr/bin/env bash\n"$real_git" "$@" || exit\n[ "$1" != ls-files ] || mv "$TMPDIR" "$TMPDIR.moved"\n' >"$work/losesfile/git"
+chmod +x "$work/losesfile/git"
+for active in false true; do
+  PATH="$work/losesfile:$fake:$PATH" run stop-checks.sh "$(stop "$active")"
+  check "the list of the changed files is lost, stop_hook_active $active: the message names the file" 0 stdout "cannot be read"
+  case "$active$out" in
+    false*'"decision": "block"'* | true*"The code is unchecked."*) ;;
+    *) echo "FAIL  the list of the changed files is lost, stop_hook_active $active: wrong decision" && failures=$((failures + 1)) ;;
+  esac
+  rm -r "$work/hooktmp.moved"
+  mkdir "$work/hooktmp"
+done
+
+echo "-- git refuses the repository or cannot list the changes"
+FAKE='touch "$built"'
+built="$work/built"
+export built
+# expect_no_build <name> <text of git>: the stop is blocked once with git's own message, the next one is allowed as unchecked, and no cargo starts.
+expect_no_build() {
+  PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "$1: the stop is blocked" 0 stdout '"decision": "block"'
+  check "$1: the reason holds the message of git" 0 stdout "$2"
+  PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop true)"
+  check "$1, stop_hook_active true: the stop is allowed, and the message says that the code is unchecked" 0 stdout "The code is unchecked."
+  case "$out" in *'"decision"'*) echo "FAIL  $1: stop_hook_active true still blocks" && failures=$((failures + 1)) ;; esac
+  [ ! -e "$built" ] && code=0 || code=1
+  out=
+  err="cargo log"
+  check "$1: no cargo starts" 0 stderr "cargo log"
+  rm -f "$built"
+}
+nogit=
 for broken in .git/index .git/HEAD .git/refs/remotes/origin/main; do
   make_crate b-passes
   bump
   printf 'broken' >"$broken"
-  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-  check "git cannot read $broken: every test runs, and the failure blocks the stop" 0 stdout "$all"
+  expect_no_build "git cannot read $broken" "git cannot list the changes against origin/main: "
 done
 make_crate b-passes
 bump
 rm .git/refs/remotes/origin/main
+expect_no_build "no origin/main to compare with" "Not a valid object name origin/main"
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "no origin/main to compare with: every test runs, and the failure blocks the stop" 0 stdout "$all"
+check "no origin/main to compare with: the reason says how to get it" 0 stdout "git fetch origin"
+mkdir -p "$work/badgit"
+cat >"$work/badgit/git" <<'EOF2'
+#!/usr/bin/env bash
+case " $* " in
+  *" $refused "*)
+    echo "fatal: detected dubious ownership in repository" >&2
+    exit 128
+    ;;
+esac
+exec "$real_git" "$@"
+EOF2
+chmod +x "$work/badgit/git"
+export refused
+nogit="$work/badgit:"
+for refused in merge-base diff ls-files; do
+  make_crate b-passes
+  bump
+  expect_no_build "git $refused fails" "fatal: detected dubious ownership in repository"
+done
+nogit=
 make_crate b-passes
 bump
-printf '// new\n' >src/--skip=b.rs
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a file name that reads as an option of the test program: every test runs, and the failure blocks the stop" 0 stdout "$all"
-real_git=$(command -v git)
-export real_git
-mkdir -p "$work/nolist"
-printf '#!/usr/bin/env bash\n[ "$1" != ls-files ] || exit 1\nexec "$real_git" "$@"\n' >"$work/nolist/git"
-chmod +x "$work/nolist/git"
-make_crate b-passes
-bump
-PATH="$work/nolist:$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "git lists only a part of the changes: every test runs, and the failure blocks the stop" 0 stdout "$all"
+export GIT_TEST_ASSUME_DIFFERENT_OWNER=1
+expect_no_build "git refuses the repository of another account" "dubious ownership"
+unset GIT_TEST_ASSUME_DIFFERENT_OWNER
+FAKE='echo "ran: $*"; [ "$1" != test ] || exit 101'
 make_crate b-passes
 bump
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false "$PWD/src/gone")"
-check "the folder of the session is gone: every check runs, and the failure blocks the stop" 0 stdout '"decision": "block"'
+check "the folder of the session is gone: the checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
 mkdir -p "$work/no-repository"
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false "$work/no-repository")"
 check "a session outside every repository: the stop is allowed" 0 stdout ""

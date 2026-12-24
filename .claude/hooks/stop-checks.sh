@@ -15,7 +15,7 @@ guard='"stop_hook_active"[[:space:]]*:[[:space:]]*true'
 cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)
 root=$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null)
 if [ -z "$root" ]; then
-  # Either there is no repository here, and nothing to check, or git cannot read the one that is here, or the session's folder is gone. So the first parent folder with a .git counts.
+  # Either there is no repository here, and nothing to check, or git cannot read or refuses the one that is here, or the session's folder is gone. So the first parent folder with a .git counts, and git must still list its changes below before anything is built.
   root=$PWD
   case "$cwd" in /*) root=$cwd ;; esac
   while [ -n "$root" ] && [ ! -e "$root/.git" ]; do root=${root%/*}; done
@@ -30,7 +30,7 @@ log=
 finish() {
   [ -z "$log" ] || rm -f "$log"
   [ "$open" -eq 1 ] || return
-  local text="The stop checks failed or did not run, and the stop hook could not write its decision: check that jq works. Run \`cargo clippy --all-targets --locked -- -D warnings\` and \`cargo test --locked\` yourself, under the build lock, and fix what fails. A reviewer or the verifier never changes the branch and reports this failure as a finding instead (ADR-0027 decision 1)."
+  local text="The stop checks failed or did not run, and the stop hook could not write its decision: check that jq works. Unless git refuses this repository, run \`cargo clippy --all-targets --locked -- -D warnings\` and \`cargo test --locked\` yourself, under the build lock, and fix what fails. A reviewer or the verifier never changes the branch and reports this failure as a finding instead (ADR-0027 decision 1)."
   echo "$text"
   echo "$text" >&2
   [ "$active" = "true" ] && exit 1
@@ -39,37 +39,6 @@ finish() {
 trap finish EXIT
 
 cd "$root" || exit
-
-rust=0
-full=0
-# When git cannot list the changes, every check runs. With --no-renames a moved file is listed under its old name too.
-changed=$({ base=$(git merge-base HEAD origin/main) && git diff --name-only --no-renames "$base" -- && git ls-files --others --exclude-standard; } 2>/dev/null) || { rust=1 && full=1; }
-
-# A change to a module file scopes the tests to that module. Any other Rust or build change runs every test, and so does a name that git had to quote or that is no module name: it could match no test, or be an option of the test program.
-set --
-set -f
-IFS=$'\n'
-for f in $changed; do
-  case "$f" in
-    '"'* | src/lib.rs | src/main.rs | src/bin/* | build.rs | tests/* | benches/* | examples/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | rust-toolchain | clippy.toml | .clippy.toml | .cargo/*)
-      rust=1
-      full=1
-      ;;
-    src/*.rs)
-      rust=1
-      m=${f#src/}
-      m=${m%.rs}
-      m=${m%/mod}
-      case "$m" in *[!A-Za-z0-9_/]*) full=1 ;; esac
-      set -- "$@" "${m//\//::}::"
-      ;;
-  esac
-done
-unset IFS
-set +f
-
-[ "$rust" -eq 1 ] || { open=0 && exit 0; }
-[ "$full" -eq 0 ] || set --
 
 # Both limits are in seconds. The variables exist for the hook tests.
 wait_limit=${BAGANG_CARGO_LOCK_WAIT:-300}
@@ -106,12 +75,41 @@ not_run() {
   answer "" "Stop checks did not run in $root: $1. $2"
 }
 
+# This file holds the names of the changed files, and then the output of the checks. Read through a pipe, that output would keep the hook waiting for every process that a check leaves behind.
+log=$(mktemp) || not_run "no temporary file can be made in ${TMPDIR:-/tmp}" "Stopping again does not run them until one can."
+
+# Nothing is built unless all three git commands succeed. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
+# With -z a name is never quoted and ends with a NUL, so it can hold any character. With --no-renames a moved file is listed under its old name too.
+git_error=$({ base=$(git merge-base HEAD origin/main) && git diff --name-only --no-renames -z "$base" -- && git ls-files --others --exclude-standard -z; } 2>&1 >"$log") ||
+  not_run "git cannot list the changes against origin/main: ${git_error:-it gives no reason}" "No build was started. Repair what git reports, then stop again: when origin/main is missing, run \`git fetch origin\`. When git refuses the repository because another account owns it, do not mark it as safe yourself: ask the owner."
+
+# A change to a module file scopes the tests to that module. Any other Rust or build change runs every test, and so does a name that is no module name: it could match no test, or be an option of the test program.
+rust=0
+full=0
+set --
+while IFS= read -r -d '' f; do
+  case "$f" in
+    src/lib.rs | src/main.rs | src/bin/* | build.rs | tests/* | benches/* | examples/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | rust-toolchain | clippy.toml | .clippy.toml | .cargo/*)
+      rust=1
+      full=1
+      ;;
+    src/*.rs)
+      rust=1
+      m=${f#src/}
+      m=${m%.rs}
+      m=${m%/mod}
+      case "$m" in *[!A-Za-z0-9_/]*) full=1 ;; esac
+      set -- "$@" "${m//\//::}::"
+      ;;
+  esac
+done <"$log" || not_run "the list of the changed files, $log, cannot be read" "Stopping again does not run them until it can."
+
+[ "$rust" -eq 1 ] || { open=0 && exit 0; }
+[ "$full" -eq 0 ] || set --
+
 case "$wait_limit$build_limit" in
   *[!0-9]*) not_run "BAGANG_CARGO_LOCK_WAIT and BAGANG_STOP_BUILD_LIMIT must be whole numbers of seconds" "Stopping again does not run them until they are." ;;
 esac
-
-# The checks write their output to this file. Read through a pipe, it would keep the hook waiting for every process that a check leaves behind.
-log=$(mktemp) || not_run "no temporary file can be made in ${TMPDIR:-/tmp}" "Stopping again does not run them until one can."
 
 # The system makes the runtime folder for this user alone (mode 700), so no other account can reach the lock file and the hook checks nothing about it. Opening it for reading and writing never waits, not even when it is a named pipe.
 if ! command -v flock >/dev/null 2>&1; then
