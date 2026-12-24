@@ -53,3 +53,140 @@ correct 2 B 1 0
 sync 2 B/r/610
 ? L2c
 = 1220 0
+
+# L6a L6, the wrong answer for one account corrected before the bank says anything
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/500 A/q/500
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+name 2
+open 1 2 C
+new 2 B
+correct 2 B 2 0
+sync 2 B/r/500
+sync 2 -r
+sync 2 C/r/500
+? L6a
+= 0 1000 0
+
+# L6b L6, the wrong answer for one account corrected after the first report
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/500 A/q/500
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+name 2
+open 1 2 C
+new 2 B
+sync 2 B/r/500
+correct 2 B 2 0
+sync 2 -r
+sync 2 C/r/500
+? L6b
+= 0 1000 0
+
+# L6c L6, the wrong answer for one account corrected after the withdrawal
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/500 A/q/500
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+name 2
+open 1 2 C
+new 2 B
+sync 2 B/r/500
+sync 2 -r
+correct 2 B 2 0
+sync 2 C/r/500
+? L6c
+= 0 1000 0
+
+# L6d L6, the wrong answer for one account corrected at the end
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/500 A/q/500
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+name 2
+open 1 2 C
+new 2 B
+sync 2 B/r/500
+sync 2 -r
+sync 2 C/r/500
+correct 2 B 2 0
+? L6d
+= 0 1000 0
+
+# L7a L7, the wrong answer for one account corrected before the bank says anything
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/500 A/q/500
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+name 2
+open 1 2 C
+new 2 B
+correct 2 B 2 0
+sync 2 B/r/500
+sync 2 C/r/500
+? L7a
+= 0 1000 0
+
+# L7b L7, the wrong answer for one account corrected after the first report
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/500 A/q/500
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+name 2
+open 1 2 C
+new 2 B
+sync 2 B/r/500
+correct 2 B 2 0
+sync 2 C/r/500
+? L7b
+= 0 1000 0
+
+# L7c L7, the wrong answer for one account corrected at the end
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/500 A/q/500
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+name 2
+open 1 2 C
+new 2 B
+sync 2 B/r/500
+sync 2 C/r/500
+correct 2 B 2 0
+? L7c
+= 0 1000 0

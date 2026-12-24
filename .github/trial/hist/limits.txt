@@ -106,6 +106,7 @@ sync 2 -r
 = 0 500
 sync 2 C/r/500
 ? L6
+= 0 1000
 
 # L7 L6, moved in one update
 connection 1
@@ -125,6 +126,7 @@ sync 2 B/r/500
 = 500 500
 sync 2 C/r/500
 ? L7
+= 0 1000
 
 # L8 L4, where another equal purchase comes with the withdrawal
 connection 1
@@ -144,6 +146,7 @@ sync 2 -r B/t/500
 = 1000 500
 sync 2 C/r/500
 ? L8
+= 1000 500
 
 # L9 L8, where the removed connection had moved its second purchase itself
 connection 1
@@ -164,3 +167,61 @@ sync 2 -r B/t/500
 = 1000 500
 sync 2 C/r/500
 ? L9
+= 1000 1000
+
+# L10 seed 3006358: the new connection changes the amount of a purchase the removed one also had, beside another one with that amount
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A2/p/600
+sync 1 A2/q/500
+= 0 1100
+remove 1
+connection 2
+name 2
+open 0 2 B
+open 1 2 C
+sync 2 C/r/600
+= 0 1100
+sync 2 C/r/500
+? L10
+= 0 1000
+
+# L11 L4 with two different amounts
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/500 A2/q/600
+= 500 600
+remove 1
+connection 2
+name 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 600
+sync 2 -r
+= 0 600
+sync 2 C/r/500
+? L11
+= 0 1100
+
+# L12 L11, moved in one update
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/500 A2/q/600
+= 500 600
+remove 1
+connection 2
+name 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 600
+sync 2 C/r/500
+? L12
+= 0 1100

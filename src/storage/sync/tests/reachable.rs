@@ -150,7 +150,7 @@ struct Bank {
     changed: Vec<Left>,
     /// Each posted purchase it withdrew, as in `changed`.
     withdrawn: BTreeMap<String, Left>,
-    /// Each withdrawn purchase that came back under its identifier in the other account with the same amount, as in `changed`.
+    /// Each posted purchase that moved to the other account under its identifier with the same amount, in one update or by a withdrawal and a new report, as in `changed`.
     returned: Vec<Left>,
     /// How often each purchase got a new identifier.
     renamed: [usize; PURCHASES.len()],
@@ -445,7 +445,8 @@ impl World {
                     {
                         bank.changed.push((known.clone(), old, removed.clone()));
                     }
-                    if let Some(gone) = bank.withdrawn.remove(&known)
+                    let gone = before.map(|old| (known.clone(), old, removed.clone()));
+                    if let Some(gone) = gone.or(bank.withdrawn.remove(&known))
                         && let Some(new) = posted
                         && gone.1.0 != new.0
                         && gone.1.1 == new.1
@@ -834,6 +835,7 @@ impl World {
         let mut beside = [0; 2];
         // The purchases of a removed connection that already count as something else.
         let mut used = BTreeMap::<(usize, i64, i64), usize>::new();
+        let mut anew = BTreeMap::<(i64, i64), usize>::new();
         for account in &self.accounts {
             for amount in AMOUNTS {
                 let now = (*account, amount);
@@ -861,9 +863,14 @@ impl World {
                                     |bank| &bank.returned
                                 };
                                 let free = self.told_anew(at, told, [*before, now], count(*before));
+                                let pairs = if *shape == 0 {
+                                    free
+                                } else {
+                                    Self::reported_by(&self.banks[at], now.0, now.1)
+                                };
                                 let from = (at, before.0.0, before.1);
                                 let taken = used.get(&from).copied().unwrap_or(0);
-                                (*shape, from, free.saturating_sub(taken))
+                                (*shape, from, free.min(pairs).saturating_sub(taken))
                             };
                             sources.iter().map(room).collect::<Vec<_>>()
                         })
@@ -873,6 +880,9 @@ impl World {
                         let taken = free.min(over);
                         *used.entry(from).or_default() += taken;
                         beside[shape] += taken;
+                        if shape == 0 {
+                            *anew.entry((account.0, amount)).or_default() += taken;
+                        }
                         over -= taken;
                     }
                 }
@@ -885,7 +895,68 @@ impl World {
                 }
             }
         }
+        wrong.extend(self.sums(rows, &anew));
         (wrong, beside)
+    }
+
+    /// Where a purchase moved from one account to the other and a removed connection had an equal one in each: what the two accounts count together beyond the purchases there. `anew` is how many count in each account because their amount changed.
+    fn sums(&self, rows: &[(i64, i64)], anew: &BTreeMap<(i64, i64), usize>) -> Vec<String> {
+        let mut wrong = BTreeSet::new();
+        for (at, removed) in self.banks.iter().enumerate().filter(|(_, bank)| !bank.live) {
+            let others = || {
+                let banks = self.banks.iter().enumerate();
+                banks.filter(move |(other, _)| *other != at)
+            };
+            for (_, other) in others() {
+                for (name, old, gone) in &other.returned {
+                    let Some(Some(new)) = other.words.get(name) else {
+                        continue;
+                    };
+                    let sides = [other.holders[old.0], other.holders[new.0]];
+                    let amount = new.1;
+                    let had = sides.map(|side| Self::reported_by(removed, side, amount));
+                    if sides[0] == sides[1]
+                        || old.1 != amount
+                        || !gone.contains(&at)
+                        || had.contains(&0)
+                    {
+                        continue;
+                    }
+                    let there = |side: AccountId| {
+                        let files = self
+                            .files
+                            .iter()
+                            .filter(|file| file.excluded.is_none() && file.account == side);
+                        files
+                            .map(|file| file.amounts.iter().filter(|one| **one == amount).count())
+                            .chain(others().map(|(_, bank)| {
+                                let moved = std::ptr::eq(bank, other) && side == sides[1];
+                                Self::reported_by(bank, side, amount) - usize::from(moved)
+                            }))
+                            .max()
+                            .unwrap_or(0)
+                    };
+                    let most: usize = had.iter().sum::<usize>()
+                        + sides.map(there).iter().sum::<usize>()
+                        + sides
+                            .iter()
+                            .filter_map(|side| anew.get(&(side.0, amount)))
+                            .sum::<usize>();
+                    let counted = rows
+                        .iter()
+                        .filter(|row| row.1 == amount && sides.iter().any(|side| side.0 == row.0))
+                        .count();
+                    if counted > most {
+                        wrong.insert(format!(
+                            "accounts {} and {} count {counted} of {amount} together, the messages allow {most}",
+                            sides[0].0.min(sides[1].0),
+                            sides[0].0.max(sides[1].0)
+                        ));
+                    }
+                }
+            }
+        }
+        wrong.into_iter().collect()
     }
 
     /// Checks every account against the messages, and that every bank account of a live connection is the one its stored account names: this branch replaces none.
@@ -1030,39 +1101,87 @@ fn a_purchase_whose_amount_a_new_connection_changed_counts_once() {
     );
 }
 
-/// The other case: the new connection withdraws a purchase the removed one also had and reports it again in the other account, where the removed one had an equal purchase. The check still refuses the withdrawn purchase where it was, and one more where it came back.
+/// The other case: the removed connection itself had moved one of two equal purchases to the other account, and the new connection reports the one that stayed there too, by a withdrawal and a new report or in one update. The removed connection had both under one identifier each, so both count, in the account they are in now.
 #[test]
-fn a_purchase_a_new_connection_withdrew_and_sent_again_in_the_other_account_counts_once() {
+fn an_equal_purchase_that_a_new_connection_moves_after_the_other_one_counts_beside_it() {
     let connect = |answers| Act::Connect {
         named: true,
         answers,
         again: false,
     };
-    let (world, wrong) = run(vec![
+    let report = |purchase, side| Word::Report(purchase, side, 0, false);
+    let before = vec![
         connect([5, 5]),
-        Act::Sync(
-            0,
-            vec![Word::Report(0, 0, 0, false), Word::Report(2, 1, 0, false)],
-        ),
+        Act::Sync(0, vec![report(0, 0), report(2, 0)]),
+        Act::Sync(0, vec![report(2, 1)]),
         Act::Remove(0),
         connect([0, 0]),
-        Act::Sync(0, vec![Word::Report(0, 0, 0, false)]),
+        Act::Sync(0, vec![report(0, 0)]),
+    ];
+    let withdrawn = [
         Act::Sync(0, vec![Word::Withdraw(0)]),
-        Act::Sync(0, vec![Word::Report(0, 1, 0, false)]),
-    ]);
+        Act::Sync(0, vec![report(0, 1)]),
+    ];
+    let moved = [Act::Sync(0, vec![report(0, 1)])];
+    for then in [&withdrawn[..], &moved[..]] {
+        let (world, wrong) = run([&before[..], then].concat());
 
-    assert_eq!(wrong, None);
-    let [first, second] = [world.accounts[0].0, world.accounts[1].0];
-    assert_eq!(world.rows(), [(second, 500), (second, 500)]);
-    let stays = [(first, 500), (second, 500), (second, 500)];
-    assert_eq!(
-        world.judge(&stays).0,
-        ["account 2 counts 2 of 500, the messages allow 1 to 1"]
-    );
-    assert_eq!(
-        world.judge(&[(second, 500); 3]).0,
-        ["account 2 counts 3 of 500, the messages allow 1 to 2"]
-    );
+        assert_eq!(wrong, None);
+        assert_eq!(world.beside, [false, true]);
+        let [first, second] = [world.accounts[0].0, world.accounts[1].0];
+        assert_eq!(world.rows(), [(second, 500), (second, 500)]);
+        // The purchase that moved also stays where it was.
+        let stays = [(first, 500), (second, 500), (second, 500)];
+        assert_eq!(
+            world.judge(&stays).0,
+            [
+                "account 2 counts 2 of 500, the messages allow 1 to 1",
+                "accounts 1 and 2 count 3 of 500 together, the messages allow 2",
+            ]
+        );
+        assert_eq!(
+            world.judge(&[(second, 500); 3]).0,
+            [
+                "account 2 counts 3 of 500, the messages allow 1 to 2",
+                "accounts 1 and 2 count 3 of 500 together, the messages allow 2",
+            ]
+        );
+    }
+}
+
+/// A purchase the bank moved between two accounts it lists side by side, one of which then becomes a new account: the purchase goes with the account that reports it now, and one it withdrew stays withdrawn.
+#[test]
+fn a_purchase_that_moved_between_two_accounts_goes_with_the_one_that_reports_it() {
+    let report = |side| Act::Sync(0, vec![Word::Report(1, side, 1, false)]);
+    let withdraw = Act::Sync(0, vec![Word::Withdraw(1)]);
+    let start = |sides: [usize; 2]| {
+        let connect = Act::Connect {
+            named: true,
+            answers: [5, 5],
+            again: false,
+        };
+        vec![connect, report(sides[0]), report(sides[1])]
+    };
+    // Each time the first or the second of the two accounts becomes a new one, the third.
+    for (sides, feed, holder) in [
+        ([0, 1], 1, 2),
+        ([0, 1], 0, 1),
+        ([1, 0], 0, 2),
+        ([1, 0], 1, 0),
+    ] {
+        let correct = Act::Correct {
+            feed,
+            to: 2,
+            back: false,
+        };
+        let (world, wrong) = run([start(sides), vec![correct.clone()]].concat());
+        assert_eq!(wrong, None);
+        assert_eq!(world.rows(), [(world.accounts[holder].0, 600)]);
+
+        let (world, wrong) = run([start(sides), vec![withdraw.clone(), correct]].concat());
+        assert_eq!(wrong, None);
+        assert_eq!(world.rows(), []);
+    }
 }
 
 /// Temporary: writes what each history of a range of seeds counted after each act, for a comparison of two versions or two switches.
