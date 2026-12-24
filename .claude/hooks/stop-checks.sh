@@ -75,37 +75,35 @@ not_run() {
   answer "" "Stop checks did not run in $root: $1. $2"
 }
 
-# This file holds the names of the changed files, and then the output of the checks. Read through a pipe, that output would keep the hook waiting for every process that a check leaves behind.
-log=$(mktemp) || not_run "no temporary file can be made in ${TMPDIR:-/tmp}" "Stopping again does not run them until one can."
-
-# Nothing is built unless all three git commands succeed. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
-# With -z a name is never quoted and ends with a NUL, so it can hold any character. With --no-renames a moved file is listed under its old name too.
-git_error=$({ base=$(git merge-base HEAD origin/main) && git diff --name-only --no-renames -z "$base" -- && git ls-files --others --exclude-standard -z; } 2>&1 >"$log") ||
-  not_run "git cannot list the changes against origin/main: ${git_error:-it gives no reason}" "No build was started. Repair what git reports, then stop again: when origin/main is missing, run \`git fetch origin\`. When git refuses the repository because another account owns it, do not mark it as safe yourself: ask the owner."
-
-# A change to a module file scopes the tests to that module. Any other Rust or build change runs every test, and so does a name that is no module name: it could match no test, or be an option of the test program.
-rust=0
+# git decides whether a Rust or build file changed. Without a common commit with origin/main nobody knows what changed since, so every check runs, but only if git can still read the repository.
 full=0
-set --
-while IFS= read -r -d '' f; do
-  case "$f" in
-    src/lib.rs | src/main.rs | src/bin/* | build.rs | tests/* | benches/* | examples/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | rust-toolchain | clippy.toml | .clippy.toml | .cargo/*)
-      rust=1
-      full=1
-      ;;
-    src/*.rs)
-      rust=1
-      m=${f#src/}
-      m=${m%.rs}
-      m=${m%/mod}
-      case "$m" in *[!A-Za-z0-9_/]*) full=1 ;; esac
-      set -- "$@" "${m//\//::}::"
-      ;;
-  esac
-done <"$log" || not_run "the list of the changed files, $log, cannot be read" "Stopping again does not run them until it can."
+base=$(git merge-base HEAD origin/main 2>/dev/null) || { base=HEAD && full=1; }
+set -- 'src/*.rs' src/bin build.rs tests benches examples Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo
+# Nothing is built unless both git commands succeed. ls-files comes first, because diff does not say why git refuses a repository. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
+# With --no-renames a moved file is listed under its old name too. A warning of git, for example about a folder it cannot read, counts as a change.
+changed=$({ git -c core.quotePath=true ls-files --others --exclude-standard -- "$@" && git -c core.quotePath=true diff --name-only --no-renames "$base" -- "$@"; } 2>&1) ||
+  not_run "git cannot list the changes: ${changed:-it gives no reason}" "No build was started. Repair what git reports, then stop again. When git refuses the repository because another account owns it, do not mark it as safe yourself: ask the owner."
+[ -n "$changed" ] || [ "$full" -eq 1 ] || { open=0 && exit 0; }
 
-[ "$rust" -eq 1 ] || { open=0 && exit 0; }
+# A change to a module file scopes the tests to that module. Anything else runs every test, and so does a name that is no module name, which git puts in quotes when it holds an unusual character: it could match no test, or be an option of the test program.
+set --
+while IFS= read -r f; do
+  m=${f#src/}
+  m=${m%.rs}
+  m=${m%/mod}
+  case "$f" in
+    src/lib.rs | src/main.rs | src/bin/*) full=1 ;;
+    src/*[![:alnum:]_/]*.rs) full=1 ;;
+    src/*.rs) set -- "$@" "${m//\//::}::" ;;
+    *) full=1 ;;
+  esac
+done <<EOF
+$changed
+EOF
 [ "$full" -eq 0 ] || set --
+
+# This file holds the output of the checks. Read through a pipe, that output would keep the hook waiting for every process that a check leaves behind. The path is given in full, because mktemp on macOS does not use TMPDIR by itself.
+log=$(mktemp "${TMPDIR:-/tmp}/bagang-stop.XXXXXX") || not_run "no temporary file can be made in ${TMPDIR:-/tmp}" "Stopping again does not run them until one can."
 
 case "$wait_limit$build_limit" in
   *[!0-9]*) not_run "BAGANG_CARGO_LOCK_WAIT and BAGANG_STOP_BUILD_LIMIT must be whole numbers of seconds" "Stopping again does not run them until they are." ;;

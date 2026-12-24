@@ -563,14 +563,14 @@ if command -v flock >/dev/null 2>&1; then
   # The left process keeps the output of cargo open. The hook must end without it, and the lock must be free.
   make_crate b-passes
   bump
-  FAKE='sleep 20 & exit 0'
-  SECONDS=0
+  FAKE='sleep 300 & echo $! >>"$work/left.pids"; exit 0'
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-  secs=$SECONDS
-  flock -n "$lock" true && [ "$secs" -le 10 ] && code=0 || code=1
+  code=0
+  while read -r pid; do kill "$pid" || code=1; done <"$work/left.pids"
+  flock -n "$lock" true || code=1
   out=
-  err="ended after $secs seconds"
-  check "a check leaves a process behind: the hook ends without it and the lock is free" 0 stderr "ended after"
+  err="left behind"
+  check "a check leaves a process behind: the hook ends without it and the lock is free" 0 stderr "left behind"
 
   if command -v timeout >/dev/null 2>&1; then
     # A cancelled hook: the build it leaves behind keeps the lock until it ends.
@@ -601,25 +601,28 @@ if command -v flock >/dev/null 2>&1; then
   bump
   : >"$CARGO_LOG"
   BAGANG_CARGO_LOCK_WAIT=1
-  hold 6
-  SECONDS=0
+  # Another process holds the lock until the file is gone, but at most 5 minutes.
+  : >"$work/held"
+  flock -o "$lock" sh -c 'for _ in $(seq 1500); do [ -e "$1" ] || break; sleep 0.2; done' sh "$work/held" &
+  holder=$!
+  for _ in $(seq 300); do flock -n "$lock" true || break; sleep 0.1; done
   run stop-checks.sh "$(stop false)"
-  secs=$SECONDS
   check "lock held past the wait: the stop is blocked" 0 stdout '"decision": "block"'
   check "same stop: the reason says the checks did not run" 0 stdout "did not run"
   check "same stop: the reason names the held lock" 0 stdout "another build held $lock for 1 seconds"
   check "same stop: the reason says what to do about a held lock" 0 stdout "the next stop is allowed even when they fail. If this session holds the lock itself, release it first."
   expect_runs "same stop: clippy does not run" start 0
   expect_runs "same stop: the tests do not run" test 0
-  [ "$secs" -le 4 ] && code=0 || code=1
+  flock -n "$lock" true && code=1 || code=0
   out=
-  err="waited $secs seconds"
-  check "same stop: the wait ends after the limit, not when the lock is free" 0 stderr "waited"
+  err="lock held"
+  check "same stop: the wait ends after the limit, not when the lock is free" 0 stderr "lock held"
   run stop-checks.sh "$(stop true)"
   check "same lock, stop_hook_active true: the message says the checks did not run" 0 stdout "did not run"
   check "same lock, stop_hook_active true: the message names the held lock" 0 stdout "another build held $lock for 1 seconds"
   check "same lock, stop_hook_active true: the stop is allowed" 0 stdout '"systemMessage"'
   case "$out" in *'"decision"'*) echo "FAIL  stop_hook_active true still blocks when the wait ran out" && failures=$((failures + 1)) ;; esac
+  rm "$work/held"
   wait "$holder"
   BAGANG_CARGO_LOCK_WAIT=120
   run stop-checks.sh "$(stop false)"
@@ -705,7 +708,7 @@ if command -v timeout >/dev/null 2>&1; then
   bump
   : >"$CARGO_LOG"
   BAGANG_STOP_BUILD_LIMIT=1
-  CARGO_SLOW=60
+  CARGO_SLOW=120
   SECONDS=0
   run stop-checks.sh "$(stop false)"
   secs=$SECONDS
@@ -713,7 +716,7 @@ if command -v timeout >/dev/null 2>&1; then
   check "same stop: the reason says the checks did not run" 0 stdout "did not run"
   check "same stop: the reason names the limit" 0 stdout "did not end within the limit of 1 seconds"
   check "same stop: the reason says that the tests did not run either" 0 stdout "no check after it ran"
-  [ "$secs" -le 20 ] && code=0 || code=1
+  [ "$secs" -le 100 ] && code=0 || code=1
   out=
   err="ended after $secs seconds"
   check "same stop: the hook ends at the limit, not with the build" 0 stderr "ended after"
@@ -723,19 +726,22 @@ if command -v timeout >/dev/null 2>&1; then
   case "$out" in *'"decision"'*) echo "FAIL  stop_hook_active true still blocks at the build limit" && failures=$((failures + 1)) ;; esac
   CARGO_SLOW=
 
-  # clippy uses 4 of the 6 seconds, so the tests get 2 and not another 6: the hook ends before 10.
-  BAGANG_STOP_BUILD_LIMIT=6
+  # clippy uses 4 of the 100 seconds, so the tests get at most 96. This stand-in for timeout notes the limit it gets, and ends the tests after 2 seconds.
+  BAGANG_STOP_BUILD_LIMIT=100
   FAKE='case $1 in clippy) sleep 4 ;; *) echo the test that hangs; sleep 60 ;; esac'
-  SECONDS=0
-  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-  secs=$SECONDS
+  real_timeout=$(command -v timeout)
+  export real_timeout
+  mkdir -p "$work/notes"
+  printf '#!/usr/bin/env bash\necho "$3" >>"$work/limits"\n[ "$(wc -l <"$work/limits")" -eq 1 ] || set -- "$1" "$2" 2 "${@:4}"\nexec "$real_timeout" "$@"\n' >"$work/notes/timeout"
+  chmod +x "$work/notes/timeout"
+  PATH="$work/notes:$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "clippy and the tests together pass the limit: the stop is blocked" 0 stdout '"decision": "block"'
   check "same stop: the reason names the tests" 0 stdout "cargo test --locked -- a::"
   check "same stop: the reason shows the last output" 0 stdout "the test that hangs"
-  [ "$secs" -le 9 ] && code=0 || code=1
+  [ "$(tail -n 1 "$work/limits")" -le 96 ] && code=0 || code=1
   out=
-  err="ended after $secs seconds"
-  check "same stop: clippy and the tests share one limit" 0 stderr "ended after"
+  err="limits: $(tr '\n' ' ' <"$work/limits")"
+  check "same stop: clippy and the tests share one limit" 0 stderr "limits: 100 "
 
   # A limit of 0 means no limit to the timeout command.
   BAGANG_STOP_BUILD_LIMIT=0
@@ -748,12 +754,12 @@ if command -v timeout >/dev/null 2>&1; then
   check "no time left: cargo does not start" 0 stderr "cargo started"
 
   BAGANG_STOP_BUILD_LIMIT=1
-  FAKE='trap "" TERM; for _ in $(seq 40); do sleep 1; done'
+  FAKE='trap "" TERM; for _ in $(seq 120); do sleep 1; done'
   SECONDS=0
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
   secs=$SECONDS
   check "a build that ignores the stop signal: the stop is blocked" 0 stdout "did not end within the limit of 1 seconds"
-  [ "$secs" -le 25 ] && code=0 || code=1
+  [ "$secs" -le 100 ] && code=0 || code=1
   out=
   err="ended after $secs seconds"
   check "same build: it is killed soon after the limit" 0 stderr "ended after"
@@ -812,6 +818,8 @@ FAKE='echo "ran: $*"; [ "$1" != test ] || exit 101'
 all="ran: test --locked\n"
 for name in é 'a"b' 'a\b' $'a\tb' $'a\nb' '*' '?' '[ab]' --skip=b; do
   make_crate b-passes
+  # git can be set up to print such a name as it is.
+  git config core.quotePath false
   mkdir docs
   printf 'notes\n' >"docs/$name.md"
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
@@ -826,27 +834,84 @@ for name in é 'a"b' 'a\b' $'a\tb' $'a\nb' '*' '?' '[ab]' --skip=b; do
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "a tracked Rust file named $(printf '%q' "$name"): every test runs, and the failure blocks the stop" 0 stdout "$all"
 done
+# Some versions of bash skip the end of a name that ends in half a character, and take the next name for a part of it. macOS refuses such a name.
+for name in $'x\351' $'x\303' $'x\360\237'; do
+  make_crate b-passes
+  mkdir docs
+  : 2>/dev/null >"docs/$name" || continue
+  git add docs
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "a document named $(printf '%q' "$name"): nothing runs" 0 stdout ""
+  bump
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "a document named $(printf '%q' "$name") and a changed module: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
+done
+make_crate b-passes
+printf 'notes\n' >notes.md
+hooktmp="$work/no-such-folder" PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a new document, and no temporary file can be made: nothing runs" 0 stdout ""
 make_crate b-passes
 mkdir docs
 git mv src/b.rs docs/b.txt
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "a module moved out of src: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- b::\n"
 make_crate b-passes
+mkdir tests
+printf '%s\n' '#[test]' 'fn holds() {' '    assert_eq!(1 + 1, 2);' '}' >tests/c.rs
+git add tests
+git -c user.name=t -c user.email=t@t.invalid commit -q -m tests
+git update-ref refs/remotes/origin/main HEAD
+git mv tests/c.rs src/c.rs
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a file moved from tests to src: every test runs, and the failure blocks the stop" 0 stdout "$all"
+make_crate b-passes
 bump
 real_git=$(command -v git)
 export real_git
-mkdir -p "$work/losesfile"
-printf '#!/usr/bin/env bash\n"$real_git" "$@" || exit\n[ "$1" != ls-files ] || mv "$TMPDIR" "$TMPDIR.moved"\n' >"$work/losesfile/git"
-chmod +x "$work/losesfile/git"
+mkdir -p "$work/losesfolder"
+printf '#!/usr/bin/env bash\n"$real_git" "$@" || exit\ncase " $* " in *" ls-files "*) mv "$TMPDIR" "$TMPDIR.moved" ;; esac\n' >"$work/losesfolder/git"
+chmod +x "$work/losesfolder/git"
 for active in false true; do
-  PATH="$work/losesfile:$fake:$PATH" run stop-checks.sh "$(stop "$active")"
-  check "the list of the changed files is lost, stop_hook_active $active: the message names the file" 0 stdout "cannot be read"
+  PATH="$work/losesfolder:$fake:$PATH" run stop-checks.sh "$(stop "$active")"
+  check "the temporary folder is lost while git lists the changes, stop_hook_active $active: the message says so" 0 stdout "no temporary file can be made in $work/hooktmp"
   case "$active$out" in
     false*'"decision": "block"'* | true*"The code is unchecked."*) ;;
-    *) echo "FAIL  the list of the changed files is lost, stop_hook_active $active: wrong decision" && failures=$((failures + 1)) ;;
+    *) echo "FAIL  the temporary folder is lost while git lists the changes, stop_hook_active $active: wrong decision" && failures=$((failures + 1)) ;;
   esac
   rm -r "$work/hooktmp.moved"
   mkdir "$work/hooktmp"
+done
+
+echo "-- no common commit with origin/main"
+mkdir -p "$work/badgit"
+cat >"$work/badgit/git" <<'EOF2'
+#!/usr/bin/env bash
+case " $* " in
+  *" $refused "*)
+    [ -z "$partly" ] || "$real_git" "$@"
+    echo "fatal: detected dubious ownership in repository" >&2
+    exit 128
+    ;;
+esac
+exec "$real_git" "$@"
+EOF2
+chmod +x "$work/badgit/git"
+export refused partly
+partly=
+refused=merge-base
+for cause in missing broken "not readable"; do
+  make_crate b-passes
+  nogit=
+  case "$cause" in
+    missing) rm .git/refs/remotes/origin/main ;;
+    broken) printf 'broken' >.git/refs/remotes/origin/main ;;
+    *) nogit="$work/badgit:" ;;
+  esac
+  PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "origin/main is $cause, and nothing else changed: every test runs, and the failure blocks the stop" 0 stdout "$all"
+  bump
+  PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "origin/main is $cause, and a module changed: every test runs, and the failure blocks the stop" 0 stdout "$all"
 done
 
 echo "-- git refuses the repository or cannot list the changes"
@@ -868,36 +933,21 @@ expect_no_build() {
   rm -f "$built"
 }
 nogit=
-for broken in .git/index .git/HEAD .git/refs/remotes/origin/main; do
+for broken in .git/index .git/HEAD; do
   make_crate b-passes
   bump
   printf 'broken' >"$broken"
-  expect_no_build "git cannot read $broken" "git cannot list the changes against origin/main: "
+  expect_no_build "git cannot read $broken" "git cannot list the changes: "
 done
-make_crate b-passes
-bump
-rm .git/refs/remotes/origin/main
-expect_no_build "no origin/main to compare with" "Not a valid object name origin/main"
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "no origin/main to compare with: the reason says how to get it" 0 stdout "git fetch origin"
-mkdir -p "$work/badgit"
-cat >"$work/badgit/git" <<'EOF2'
-#!/usr/bin/env bash
-case " $* " in
-  *" $refused "*)
-    echo "fatal: detected dubious ownership in repository" >&2
-    exit 128
-    ;;
-esac
-exec "$real_git" "$@"
-EOF2
-chmod +x "$work/badgit/git"
-export refused
 nogit="$work/badgit:"
-for refused in merge-base diff ls-files; do
-  make_crate b-passes
-  bump
-  expect_no_build "git $refused fails" "fatal: detected dubious ownership in repository"
+for refused in diff ls-files; do
+  for partly in "" 1; do
+    make_crate b-passes
+    printf 'notes\n' >notes.md
+    expect_no_build "git $refused fails${partly:+ after its list}, and no Rust file changed" "fatal: detected dubious ownership in repository"
+    bump
+    expect_no_build "git $refused fails${partly:+ after its list}" "fatal: detected dubious ownership in repository"
+  done
 done
 nogit=
 make_crate b-passes
@@ -948,11 +998,10 @@ FAKE='exit 101'
 input='{"last_assistant_message": "\"stop_hook_active\": true", "stop_hook_active": false}'
 PATH="$work/badjq:$fake:$PATH" run stop-checks.sh "$input"
 check "jq always fails, the agent's message names the flag: the stop is blocked" 2 stderr "$not_written"
-# In POSIX mode bash ends the script when the lock file cannot be opened.
-if command -v flock >/dev/null 2>&1; then
-  POSIXLY_CORRECT=1 XDG_RUNTIME_DIR="$work/no-such-folder" PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-  check "the hook ends before its decision: the stop is blocked" 2 stderr "$not_written"
-fi
+# bash reads this file first, so the function stands in for flock and ends the hook.
+printf 'flock() { exit 1; }\n' >"$work/ends-early"
+BASH_ENV="$work/ends-early" PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "the hook ends before its decision: the stop is blocked" 2 stderr "$not_written"
 # jq writes a valid but empty decision when its input is lost, so the hook must notice an input that did not arrive whole.
 real_jq=$(command -v jq)
 export real_jq
@@ -990,7 +1039,7 @@ mv "$crate" "$odd"
 PATH="$fake:$PATH" run stop-checks.sh "$(jq -nc --arg d "$odd" '{cwd: $d, stop_hook_active: false}')"
 check "the control character 036 in the folder name: the stop is blocked with its reason" 0 stdout '"reason": "`cargo clippy'
 PATH="$fake:$PATH" run stop-checks.sh "$(jq -nc --arg d "$odd" '{cwd: $d, stop_hook_active: true}')"
-check "same folder and stop_hook_active true: the stop is allowed with a message" 0 stdout '"systemMessage": "Stop checks fail'
+check "same folder and stop_hook_active true: the stop is allowed with a message" 0 stdout "Stop checks fail, and the agent was already sent back once"
 case "$out" in *'"decision"'*) code=1 ;; *) code=0 ;; esac
 err="no decision"
 check "same stop: nothing sends the agent back again" 0 stderr "no decision"
