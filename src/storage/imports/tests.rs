@@ -5578,6 +5578,23 @@ fn step() -> impl Strategy<Value = Step> {
     proptest::strategy::Union::new_weighted(OPERATIONS.into_iter().flat_map(steps_of).collect())
 }
 
+/// One step over purchases of one day that are nearly all equal, chosen from the steps that move a provider's links: the feeds of one account, files, exclusions and their undos, and a category to carry along.
+fn step_over_equal_purchases() -> impl Strategy<Value = Step> {
+    let any = any::<usize>;
+    prop_oneof![
+        3 => (1_usize..3).prop_map(|count| Step::Sync(vec![(0, 1, false); count])),
+        2 => any().prop_map(Step::Remove),
+        1 => any().prop_map(Step::Resend),
+        1 => (any(), 0_i64..2).prop_map(|(modified, amount)| Step::Modify(modified, (amount, 1), None)),
+        2 => Just(Step::Reconnect),
+        1 => Just(Step::ReplaceFeed),
+        1 => (1_usize..3).prop_map(|count| Step::Import(vec![(0, 1); count])),
+        1 => any().prop_map(|chosen| Step::Classify(chosen, false)),
+        3 => any().prop_map(Step::Exclude),
+        2 => any().prop_map(Step::Include),
+    ]
+}
+
 /// Classifies `transaction` as the agent of `key` does, and returns the batch.
 fn agent_classify(
     setup: &Setup,
@@ -6319,6 +6336,17 @@ proptest! {
         steps in prop::collection::vec(step(), 1..12),
     ) {
         every_order(steps)?;
+    }
+
+    /// The same checks where links move: a file reports two or three equal purchases, then feeds that follow each other report some of them while files are excluded and included again. Steps drawn from every operation seldom meet in this order.
+    #[test]
+    fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once(
+        rows in 2_usize..4,
+        steps in prop::collection::vec(step_over_equal_purchases(), 4..12),
+    ) {
+        let mut all = vec![Step::Import(vec![(0, 1); rows])];
+        all.extend(steps);
+        every_order(all)?;
     }
 }
 
