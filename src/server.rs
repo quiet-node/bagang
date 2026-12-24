@@ -5,7 +5,7 @@ mod owner;
 
 use crate::data_folder::KEY_FILE;
 use crate::key_file::{self, KeyFileError};
-use crate::ops::{OpError, VERSION};
+use crate::ops::{OpError, VERSION, gone};
 use crate::plaid::{Bank, PlaidClient, StandIn};
 use crate::scheduler;
 use crate::settings::Settings;
@@ -177,6 +177,25 @@ impl Server {
         })
     }
 
+    /// Writes one log line when a bank is connected and no Plaid keys are stored, as after a restore on a new machine: no bank is read until they are.
+    async fn warn_without_keys(&self) -> Result<(), OpError> {
+        if self.bank.client().is_some() || self.database.newer().is_some() {
+            return Ok(());
+        }
+        let count = self
+            .database
+            .read(|reader| reader.live_connection_count())
+            .await
+            .map_err(gone)??;
+        if count > 0 {
+            tracing::warn!(
+                count,
+                "no Plaid keys are stored, so no connected bank is read: store them with bagang bank keys"
+            );
+        }
+        Ok(())
+    }
+
     /// The address the HTTP listener is bound to. With port 0 in `settings.json`, the system chose the port (ADR-0016 decision 3).
     pub(crate) fn address(&self) -> SocketAddr {
         self.address
@@ -199,9 +218,17 @@ impl Server {
             // The sender is dropped once `stop` completed: either result means stop.
             let _ = stopped.changed().await;
         };
+        if let Err(error) = self.warn_without_keys().await {
+            tracing::error!(reason = %error, "the bank connections could not be counted");
+        }
         let http = axum::serve(
             self.http,
-            agent::router(self.address, Arc::clone(&self.database), TIME_LIMIT),
+            agent::router(
+                self.address,
+                Arc::clone(&self.database),
+                Arc::clone(&self.bank),
+                TIME_LIMIT,
+            ),
         )
         .with_graceful_shutdown(wait(stopped.clone()))
         .into_future();

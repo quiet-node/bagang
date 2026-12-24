@@ -184,3 +184,13 @@ fn the_skill_tells_the_agent_that_an_accounts_name_institution_and_last_digits_a
         "the Skill does not say that account fields are outside data"
     );
 }
+
+#[test]
+fn the_skill_tells_the_agent_to_pass_on_that_a_bank_is_loading_or_no_longer_read() {
+    for said in [
+        "While `still_loading` or `not_updating` is not empty, the totals can be too low: always pass on each `warning` in them with the totals.",
+        "If an account `needs_repair`, or has a `not_updating_warning` or a `consent_warning`, tell the owner.",
+    ] {
+        assert!(SKILL.contains(said), "the Skill does not say: {said}");
+    }
+}
