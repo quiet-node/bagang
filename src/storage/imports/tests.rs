@@ -5150,6 +5150,37 @@ fn the_undo_that_counts_one_purchase_as_two_carries_its_category_to_one_of_them(
     assert_eq!(each_copy(&setup), on_the_third((3, 1350)));
 }
 
+/// An exclusion carries the category to the first copy and its undo takes it back, while an older exclusion stands. Then the bank withdraws its last purchase, and the same file is excluded again, which carries nothing. The undo of the older exclusion counts the second copy again: its category was given back long before, so nothing changes on the copies and no transaction is named.
+#[test]
+fn the_undo_of_an_older_exclusion_does_not_name_a_category_that_was_taken_back() {
+    let setup = setup();
+    let bank = setup.bank();
+    let ([two, _], _, _) = two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
+    let also_two = equal_rows(&setup, &bank, 2);
+    let state = |links: &[(i64, &str)], first, counted| {
+        assert_eq!(
+            each_copy(&setup),
+            (named(links), vec![first, Some(1)], counted)
+        );
+    };
+    state(&[(2, "p-2")], None, (2, 900));
+    let older = accepted_exclusion(&setup, also_two);
+    state(&[(2, "p-2")], None, (2, 900));
+    let carrying = accepted_exclusion(&setup, two);
+    state(&[(1, "p-2")], Some(1), (1, 450));
+    setup.undo_exclusion(carrying).unwrap();
+    state(&[(2, "p-2")], None, (2, 900));
+    setup.provider_update(&bank, vec![], &["p-2"]);
+    state(&[], None, (2, 900));
+    accepted_exclusion(&setup, two);
+    state(&[], None, (1, 450));
+
+    let (_, left) = setup.undo_exclusion_leaving(older).unwrap();
+
+    assert_eq!(left, Vec::<i64>::new(), "no category was carried any more");
+    state(&[], None, (2, 900));
+}
+
 /// Two purchases count on the third and the fourth copy, each with the same category. The undo brings back the file that reports two, on the first two copies: each takes the category of one that no longer counts, so neither purchase loses its own. The undo of the other exclusion gives back the state before both.
 #[test]
 fn the_undo_that_moves_two_purchases_carries_the_category_of_each() {
