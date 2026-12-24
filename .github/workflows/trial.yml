@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        program: [main, fin, pr]
+        program: [main, fin, pr, long, holder, removed, refusal, closed, chain, live]
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
@@ -33,17 +33,21 @@ jobs:
           here=$(git rev-parse HEAD)
           case "$PROGRAM" in
             fin) ;;
-            # The code of main or of the pull request as pushed, with only the two temporary tests of this branch.
-            main | pr)
-              if [ "$PROGRAM" = main ]; then git checkout --detach 31d82be; else git checkout --detach origin/feat/329-correct-bank-account; fi
-              git checkout "$here" -- src/storage/sync/tests/model.rs src/storage/sync/tests/trace.rs
-              if [ "$PROGRAM" = main ]; then sed -i '/ONLY NEW/,/END NEW/d' src/storage/sync/tests/model.rs; fi
-              echo 'mod model;' >> src/storage/sync/tests.rs
-              echo 'mod trace;' >> src/storage/sync/tests.rs
-              git diff --stat HEAD
-              ;;
-            *) exit 2 ;;
+            # The code of main, of the pull request as pushed, or the long form, with only the temporary tests of this branch.
+            main) git checkout --detach 31d82be ;;
+            pr) git checkout --detach origin/feat/329-correct-bank-account ;;
+            long) git checkout --detach a06e5bf ;;
+            # The final code without one of its rules.
+            *) python3 "$RUNNER_TEMP/kit/breaks.py" "$PROGRAM" ;;
           esac
+          case "$PROGRAM" in
+            main | pr | long) git checkout "$here" -- src/storage/sync/tests/model.rs src/storage/sync/tests/trace.rs src/storage/sync/tests/reachable.rs ;;
+          esac
+          if [ "$PROGRAM" = main ]; then sed -i '/ONLY NEW/,/END NEW/d' src/storage/sync/tests/model.rs src/storage/sync/tests/reachable.rs; fi
+          case "$PROGRAM" in
+            main | pr) printf 'mod model;\nmod trace;\nmod reachable;\n' >> src/storage/sync/tests.rs ;;
+          esac
+          git diff --stat HEAD
           git log -1 --oneline
         env:
           PROGRAM: ${{ matrix.program }}
@@ -73,7 +77,7 @@ jobs:
       fail-fast: false
       max-parallel: 14
       matrix:
-        job: [red-once, against-main, probe, look9-fin, look9-main, red-ended, red-closed, judge-fin, judge-main, judge-read, look-reading, hist-part9, red-word, red-below, red-late, live-fin, live-main, fixed, random-listed, random-among, random-three, hist-all3, hist-v2, hist-part3, hist-part4, hist-part5, hist-part6, hist-part6-main, hist-part8, hist-part8-main, look-old-part8, pr-part8, hist-part7, hist-part7-main, red-old-part7, pr-part7, cost-1000, cost-10000, same-0, same-1, red-old-fixed, red-old-listed, red-old-among, red-old-part4, red-old-part5, look-switch-fixed, look-switch-random, missing-program, pr-all3, pr-v2, pr-part3, pr-part4, pr-part5, pr-part6, pr-same]
+        job: [fixed, random-listed, random-among, random-three, hist-old, hist-new, hist-judge, main-pairs, against-main, cost-1000, cost-10000, same-0, same-1, red-old-fixed, red-old-listed, red-old-among, red-old-hist, red-pr, reach-20, reach-21, reach-22, reach-23, reach-24, reach-25, reach-26, reach-27, reach-main-30, reach-main-31, missing-program]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

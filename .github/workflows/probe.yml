@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        program: [main, fin]
+        program: [main, long, short]
     env:
       PROGRAM: ${{ matrix.program }}
     steps:
@@ -26,14 +26,16 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Take the source of main, with only the temporary test of this branch
-        if: ${{ matrix.program == 'main' }}
+      - name: Take the source of main or of the long form, with only the temporary test of this commit
+        if: ${{ matrix.program != 'short' }}
         run: |
           here=$(git rev-parse HEAD)
-          git checkout --detach 31d82be
+          if [ "$PROGRAM" = main ]; then git checkout --detach 31d82be; else git checkout --detach a06e5bf; fi
           git checkout "$here" -- src/storage/sync/tests/reachable.rs
-          sed -i '/ONLY NEW/,/END NEW/d' src/storage/sync/tests/reachable.rs
-          echo 'mod reachable;' >> src/storage/sync/tests.rs
+          if [ "$PROGRAM" = main ]; then
+            sed -i '/ONLY NEW/,/END NEW/d' src/storage/sync/tests/reachable.rs
+            echo 'mod reachable;' >> src/storage/sync/tests.rs
+          fi
       - run: rustup toolchain install
       - name: Compile the library's tests
         run: |
@@ -51,15 +53,19 @@ jobs:
     needs: build
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        runs:
-          - all=fin no-main=main:REACH_UNCORRECTED no-new=fin:REACH_UNCORRECTED
-          - all=fin live=fin:LIVEWORD ended=fin:ENDWORD both=fin:LIVEWORD:ENDWORD
-          - all=fin replaced=fin:REPL holder=fin:MOVED once=fin:ONCE rank=fin:ONCE:RANK
-          - all=fin word=fin:WORD late=fin:LATE simplest=fin:LIVEWORD:ENDWORD:ONCE:REPL
+        first: [1000000, 1100000, 1200000, 1300000, 1400000, 1500000, 1600000, 1700000]
+        runs: [short=short long=long]
+        include:
+          - first: 2000000
+            runs: no-main=main:REACH_UNCORRECTED no-short=short:REACH_UNCORRECTED
+          - first: 2100000
+            runs: no-main=main:REACH_UNCORRECTED no-short=short:REACH_UNCORRECTED
+          - first: 3000000
+            runs: long=long holder=long:MOVED removed=long:BELOW
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,6 +75,93 @@ jobs:
           path: bin
           pattern: tb_*
           merge-multiple: true
-      - run: chmod +x bin/tb_* && python3 .github/trial/reach.py 480 100000 $RUNS
+      - run: chmod +x bin/tb_* && python3 .github/trial/reach.py 1200 100000 $RUNS
         env:
+          FIRST: ${{ matrix.first }}
           RUNS: ${{ matrix.runs }}
+  tests:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: bin
+          pattern: tb_short
+          merge-multiple: true
+      - name: Every test of the library, with the short form
+        run: |
+          chmod +x bin/tb_short
+          bin/tb_short > all.txt 2>&1 || true
+          grep -E "^test .*FAILED|^test result" all.txt
+          sed -n '/^failures:/,$p' all.txt | cut -c1-600 | head -400
+  real:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [9461, 9462, 9463, 9464]
+    steps:
+      # Only the scripts of the other session's model; no product code comes from there.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 214607873fb274f707611dee1adda57eab7eb842
+          fetch-depth: 0
+          path: mine
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: bin
+          pattern: tb_short
+          merge-multiple: true
+      - name: The other model's random histories without a replaced account
+        working-directory: mine/model
+        run: |
+          chmod +x "$GITHUB_WORKSPACE/bin/tb_short"
+          python3 real.py "$GITHUB_WORKSPACE/bin/tb_short" "$SEED" 1500 12
+        env:
+          SEED: ${{ matrix.seed }}
+          FOLLOW: 1
+          SWAP: 3
+          ALL: 1
+          PENDING: 0
+          CHANGE: 1
+          REFUSE: 2
+          RETURN: 1
+          MAXREP: 0
+          ONCE: 0
+          WORD1: 0
+          OWNEND: 0
+          COUNT: 1
+          PYTHONDONTWRITEBYTECODE: 1
+  breaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        rule: [holder, removed, refusal, closed, chain, live]
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 .github/trial/breaks.py "$RULE"
+        env:
+          RULE: ${{ matrix.rule }}
+      - run: rustup toolchain install
+      - name: The tests that notice it
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib --no-run
+          cargo test --locked --lib -- storage::sync::tests > all.txt 2>&1 || true
+          grep -E "^test .*FAILED|^test result" all.txt
+          sed -n '/^failures:/,$p' all.txt | cut -c1-500 | head -300

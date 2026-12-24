@@ -94,11 +94,38 @@ fn act() -> impl Strategy<Value = Act> {
     ]
 }
 
-/// A history starts with a connection and its first sync.
+/// What a sync says of one of two purchases, mostly of the same amount, that the bank often moves, withdraws and gives a new identifier.
+fn word_of_two() -> impl Strategy<Value = Word> {
+    let purchase = || prop::sample::select(vec![0_usize, 2]);
+    let amount = || prop::bool::weighted(0.15).prop_map(usize::from);
+    prop_oneof![
+        5 => (purchase(), 0..2_usize, amount(), prop::bool::weighted(0.15))
+            .prop_map(|(purchase, side, amount, pending)| Word::Report(purchase, side, amount, pending)),
+        3 => purchase().prop_map(Word::Withdraw),
+        3 => (purchase(), 0..2_usize, amount())
+            .prop_map(|(purchase, side, amount)| Word::Post(purchase, side, amount)),
+    ]
+}
+
+/// Only what decides which reports a correction says again: connections, removals, syncs and corrections.
+fn act_on_two() -> impl Strategy<Value = Act> {
+    let pick = 0..8_usize;
+    prop_oneof![
+        3 => connect(),
+        2 => pick.clone().prop_map(Act::Remove),
+        9 => (pick.clone(), prop::collection::vec(word_of_two(), 1..3)).prop_map(|(one, words)| Act::Sync(one, words)),
+        7 => (pick.clone(), pick, prop::bool::weighted(0.3))
+            .prop_map(|(feed, to, back)| Act::Correct { feed, to, back }),
+    ]
+}
+
+/// A history starts with a connection and its first sync. Half of them do everything the product can do, half only what [`act_on_two`] does.
 fn acts() -> impl Strategy<Value = Vec<Act>> {
     let first = prop::collection::vec(word(), 2..5).prop_map(|words| Act::Sync(0, words));
-    (connect(), first, prop::collection::vec(act(), 4..18))
-        .prop_map(|(connect, first, acts)| [vec![connect, first], acts].concat())
+    let every = (connect(), first, prop::collection::vec(act(), 4..18));
+    let first = prop::collection::vec(word_of_two(), 1..3).prop_map(|words| Act::Sync(0, words));
+    let two = (connect(), first, prop::collection::vec(act_on_two(), 4..18));
+    prop_oneof![every, two].prop_map(|(connect, first, acts)| [vec![connect, first], acts].concat())
 }
 
 /// A posted purchase the bank reports or reported: the bank's account and the amount.
@@ -356,6 +383,7 @@ impl World {
         let bank = &mut self.banks[at];
         let (mut sent, mut withdrawn) = (Vec::new(), Vec::new());
         let mut spoken = BTreeSet::new();
+        let mut said = BTreeSet::new();
         for word in words {
             let (Word::Report(purchase, ..) | Word::Withdraw(purchase) | Word::Post(purchase, ..)) =
                 word;
@@ -365,6 +393,10 @@ impl World {
             }
             let name = |renamed: usize| format!("{at}-{purchase}-{renamed}");
             let known = name(bank.renamed[purchase]);
+            let (before, was) = (
+                bank.words.get(&known).copied().flatten(),
+                bank.words.contains_key(&known),
+            );
             let mut leave = |now: Option<Posted>| {
                 let before = bank.words.remove(&known).flatten();
                 bank.left
@@ -375,6 +407,16 @@ impl World {
                     let amount = PURCHASES[purchase][amount];
                     let posted = (!pending).then_some((side, amount));
                     leave(posted);
+                    said.insert(match (before, posted) {
+                        _ if !was => "a purchase is reported",
+                        (Some(_), None) => "a posted purchase is pending again",
+                        (None, _) => "a pending purchase is reported again",
+                        (Some(old), Some(new)) if old.0 != new.0 => {
+                            "a purchase moves to the other account"
+                        }
+                        (Some(old), Some(new)) if old != new => "a purchase gets another amount",
+                        _ => "a purchase is reported again unchanged",
+                    });
                     sent.push(Transaction {
                         pending,
                         ..sent_by(&feed(at, side), &known, amount)
@@ -384,12 +426,23 @@ impl World {
                 }
                 Word::Withdraw(_) => {
                     leave(None);
+                    said.insert(if was {
+                        "a purchase is withdrawn"
+                    } else {
+                        "an unknown purchase is withdrawn"
+                    });
                     withdrawn.push(known);
                     self.holds[purchase] = None;
                 }
                 Word::Post(_, side, amount) => {
                     let amount = PURCHASES[purchase][amount];
                     leave(None);
+                    said.insert(match before {
+                        Some(old) if old.0 != side => "a purchase moves under a new identifier",
+                        Some(_) => "a posted purchase gets a new identifier",
+                        None if was => "a pending purchase is posted under a new identifier",
+                        None => "a purchase is reported under a new identifier",
+                    });
                     bank.renamed[purchase] += 1;
                     let next = name(bank.renamed[purchase]);
                     sent.push(Transaction {
@@ -413,6 +466,9 @@ impl World {
             .unwrap()
             .unwrap();
         self.did("sync");
+        for what in said {
+            self.did(what);
+        }
     }
 
     fn import(&mut self, pick: usize, amounts: Vec<i64>) {
@@ -817,9 +873,13 @@ fn reachable_trace() {
             format!(" WRONG act {step} corrected {corrected}: {why}")
         });
         writeln!(file, "{seed}:{}{wrong}\t{text}", world.trace).unwrap();
-    }
-    let mut table = std::fs::File::create(format!("{out}.counts")).unwrap();
-    for (what, times) in counts {
-        writeln!(table, "{times}\t{what}").unwrap();
+        // The time limit ends the program, so the table is written again and again.
+        if seed % 50 == 0 {
+            let table: String = counts
+                .iter()
+                .map(|(what, times)| format!("{times}\t{what}\n"))
+                .collect();
+            std::fs::write(format!("{out}.counts"), table).unwrap();
+        }
     }
 }

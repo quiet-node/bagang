@@ -16,7 +16,7 @@ pub(crate) struct BankAccount {
     pub(crate) connection: ConnectionId,
     /// The provider's identifier for the account.
     pub(crate) provider_account: String,
-    /// Whether the bank reports nothing more for this account, because its connection was removed or a repair gave the account another identifier.
+    /// Whether the bank reports nothing more for this account, because its connection was removed.
     pub(crate) ended: bool,
     /// The name and last digits the bank reports, also when the account it belongs to has others. For an account continued before the journal kept them, those of the first stored account it belonged to.
     pub(crate) name: String,
@@ -55,8 +55,6 @@ struct Statement {
     /// The time of the sync, which tells the reports that ended together.
     time: i64,
     batch: i64,
-    /// The newest link that was made before the sync.
-    newest: i64,
     reported: Reported,
     facts: Option<Facts>,
 }
@@ -66,52 +64,6 @@ type Said<'a> = (Feed<'a>, AccountId, &'a Statement);
 
 /// A feed by its connection and the provider's identifier for the account.
 type FeedKey = (ConnectionId, String);
-
-/// The feeds that nobody spoke for at one moment.
-#[derive(Clone, Default)]
-struct Silent {
-    /// The connections that were removed.
-    removed: BTreeSet<ConnectionId>,
-    /// The feeds that an account had named and none named any more.
-    replaced: BTreeSet<FeedKey>,
-}
-
-/// The moment of a sync that a correction says again.
-pub(in crate::storage) struct Moment {
-    silent: Silent,
-    /// The account each feed belongs to after the correction, as far as the journal tells.
-    accounts: BTreeMap<FeedKey, AccountId>,
-    /// The newest link that was made before the sync.
-    newest: i64,
-    /// The newest link that was made before the correction.
-    start: i64,
-}
-
-impl Moment {
-    /// Whether the feed spoke and belongs to `account`. One whose account the journal does not tell may belong to it.
-    pub(super) fn belongs(&self, feed: Feed<'_>, account: AccountId) -> bool {
-        let key = (feed.connection, feed.account.to_owned());
-        !self.silent.replaced.contains(&key)
-            && self.accounts.get(&key).is_none_or(|held| *held == account)
-    }
-
-    /// Whether the connection was removed.
-    pub(super) fn removed(&self, connection: ConnectionId) -> bool {
-        self.silent.removed.contains(&connection)
-    }
-
-    /// Whether the feed was replaced by another one of its connection.
-    pub(super) fn replaced(&self, feed: Feed<'_>) -> bool {
-        self.silent
-            .replaced
-            .contains(&(feed.connection, feed.account.to_owned()))
-    }
-
-    /// The links that were made by then: those up to the first one, and those after the second one, which the correction made again.
-    pub(super) fn links(&self) -> (i64, i64) {
-        (self.newest, self.start)
-    }
-}
 
 /// A connection's bank, and whether the connection was removed.
 struct Bank {
@@ -148,10 +100,8 @@ struct History {
     described: BTreeMap<FeedKey, (String, Option<String>)>,
     /// The feed each account row names, a connection and the provider's identifier for the account: a live one.
     named: BTreeMap<i64, (Value, Value)>,
-    /// The connections removed so far.
-    removed: BTreeSet<ConnectionId>,
-    /// The feeds nobody spoke for after each batch that changed what an account names or removed a connection.
-    silent: BTreeMap<i64, Silent>,
+    /// The batch that removed each removed connection.
+    removed: BTreeMap<ConnectionId, i64>,
     /// Each transaction's bank facts, under their journal names.
     transactions: BTreeMap<i64, Value>,
     /// Each live report.
@@ -166,8 +116,6 @@ struct History {
     said: BTreeMap<(ConnectionId, String), (usize, Option<Facts>)>,
     /// Everything the feeds said, in the order of the syncs.
     statements: Vec<Statement>,
-    /// The newest link read so far.
-    newest: i64,
 }
 
 /// What the entries of one batch did.
@@ -176,12 +124,10 @@ struct Step {
     batch: i64,
     operation: String,
     time: i64,
-    /// The newest link that was made before the batch.
-    newest: i64,
     /// Each report whose link was made or ended, with its place before the batch.
     before: BTreeMap<Reported, Option<Place>>,
-    /// The transaction each ended report left last, with the journal entry that ended it and the account that held the transaction then.
-    left: BTreeMap<Reported, (Place, Option<i64>)>,
+    /// Each ended report, with the account that held its transaction then.
+    left: BTreeMap<Reported, Option<i64>>,
     /// The transactions that got other facts.
     changed: BTreeSet<i64>,
     /// Each transaction that got its category from another one, with that one.
@@ -226,18 +172,11 @@ impl History {
         }
     }
 
-    /// Whether another account of the same bank connection belongs to `account`, and the bank listed it beside the one of `feed`: at the last moment the connection was there, neither had been replaced. Two such accounts are two at the bank, and one stored account would count an equal purchase of both only once (ADR-0006 decision 14).
+    /// Whether another account of the same bank connection belongs to `account`. Two such accounts are two at the bank, and one stored account would count an equal purchase of both only once (ADR-0006 decision 14).
     fn beside(&self, feed: &FeedKey, account: AccountId) -> bool {
-        let mut moments = self.silent.values().rev();
-        let last = moments.find(|silent| !silent.removed.contains(&feed.0));
-        let replaced = |feed: &FeedKey| last.is_some_and(|last| last.replaced.contains(feed));
-        !replaced(feed)
-            && self.holders.keys().any(|other| {
-                other.0 == feed.0
-                    && other != feed
-                    && self.holder(other) == Some(account)
-                    && !replaced(other)
-            })
+        self.holders
+            .keys()
+            .any(|other| other.0 == feed.0 && other != feed && self.holder(other) == Some(account))
     }
 
     /// Reads the entry of a new account, of the feed it names, or of the bank's account it was given.
@@ -267,21 +206,10 @@ impl History {
         step.named.insert(account);
     }
 
-    /// Whether an account names the feed.
-    fn is_named(&self, feed: &FeedKey) -> bool {
-        self.named
-            .values()
-            .any(|(connection, account)| *connection == feed.0.0 && *account == feed.1)
-    }
-
-    /// The feeds nobody spoke for just before `batch`, by the order of the journal.
-    fn silent_before(&self, batch: i64) -> Silent {
-        let last = self.silent.range(..batch).next_back();
-        let mut silent = last.map(|(_, silent)| silent.clone()).unwrap_or_default();
-        if std::env::var("REPL").is_ok() {
-            silent.replaced.clear();
-        }
-        silent
+    /// The connections that were removed before `batch`.
+    fn removed_before(&self, batch: i64) -> BTreeSet<ConnectionId> {
+        let removed = self.removed.iter().filter(|(_, at)| **at < batch);
+        removed.map(|(connection, _)| *connection).collect()
     }
 
     /// The account that holds `transaction` now.
@@ -302,8 +230,7 @@ impl History {
         let before = if ended {
             reports.remove(&reported);
             let account = self.held(transaction);
-            step.left
-                .insert(reported.clone(), ((transaction, entry), account));
+            step.left.insert(reported.clone(), account);
             self.live.remove(&reported)
         } else {
             reports.insert(reported.clone());
@@ -342,21 +269,25 @@ impl History {
         }
     }
 
-    /// Whether a report of the feed at `place` on a transaction of `account` is what the bank says: somebody spoke for the feed, and it belongs to that account.
-    fn is_word(&self, silent: &Silent, place: usize, account: Option<i64>) -> bool {
+    /// Whether a report of the feed at `place` on a transaction of `account` is the word of its bank: the connection is not one of `removed`, and the feed belongs to that account.
+    fn is_word(
+        &self,
+        removed: &BTreeSet<ConnectionId>,
+        place: usize,
+        account: Option<i64>,
+    ) -> bool {
         let feed = &self.feeds[place];
-        !silent.removed.contains(&feed.0)
-            && !silent.replaced.contains(feed)
-            && (std::env::var("MOVED").is_ok()
-                || self
-                    .holder(feed)
-                    .is_none_or(|holder| Some(holder.0) == account))
+        !removed.contains(&feed.0)
+            && self
+                .holder(feed)
+                .is_none_or(|holder| Some(holder.0) == account)
     }
 
-    /// Ends the batch `step`. In a sync, a feed that somebody spoke for at the time says its own reports; a report of a silent feed only follows such a report of the same transaction (ADR-0006 decision 14). A silent feed's report that ended follows only one that ended before it: a withdrawal ends its own report first, then those that go along. Any other end is a withdrawal of the report itself. Of two feeds that report one purchase under one identifier, the one whose account holds it said so: the bank moved the purchase there (ADR-0006 decision 1).
+    /// Ends the batch `step`. What a sync did to a report is a statement of its feed when the report is the bank's word; every other report only went along with one that is (ADR-0006 decision 14).
     fn close(&mut self, mut step: Step) -> Result<(), StorageError> {
-        let feeds_changed = !step.named.is_empty() || step.removed.is_some();
-        self.removed.extend(step.removed);
+        if let Some(connection) = step.removed {
+            self.removed.insert(connection, step.batch);
+        }
         for account in std::mem::take(&mut step.named) {
             let feed = self
                 .named
@@ -365,16 +296,6 @@ impl History {
             if let Some(feed) = feed {
                 self.hold(feed, AccountId(account));
             }
-        }
-        if feeds_changed {
-            let replaced = self
-                .holders
-                .keys()
-                .filter(|feed| !self.is_named(feed))
-                .cloned()
-                .collect();
-            let removed = self.removed.clone();
-            self.silent.insert(step.batch, Silent { removed, replaced });
         }
         if step.operation == Operation::CorrectAccount.name() {
             self.close_correction(step);
@@ -387,158 +308,20 @@ impl History {
         for transaction in &step.changed {
             touched.extend(self.reports.get(transaction).into_iter().flatten().cloned());
         }
-        let silent = self.silent_before(step.batch);
-        let spoke = |place: usize| {
-            let feed = &self.feeds[place];
-            !silent.removed.contains(&feed.0) && !silent.replaced.contains(feed)
-        };
-        // The transactions that a report of a feed that spoke left, with the first entry that ended one.
-        let mut left: BTreeMap<i64, i64> = BTreeMap::new();
-        for ((feed, _), ((transaction, entry), _)) in &step.left {
-            if spoke(*feed) {
-                let first = left.entry(*transaction).or_insert(*entry);
-                *first = (*first).min(*entry);
-            }
-        }
-        // The transactions that the word of the bank left, with the first entry that ended one.
-        let mut new_left: BTreeMap<i64, i64> = BTreeMap::new();
-        for ((feed, _), ((transaction, entry), account)) in &step.left {
-            if self.is_word(&silent, *feed, *account) {
-                let first = new_left.entry(*transaction).or_insert(*entry);
-                *first = (*first).min(*entry);
-            }
-        }
-        let mut spoken = Vec::new();
+        let removed = self.removed_before(step.batch);
         for reported in touched {
-            let live = self.live.get(&reported).map(|(transaction, _)| transaction);
-            let ended = step.left.get(&reported).map(|(place, _)| place);
-            let Some(transaction) = live.or(ended.map(|(transaction, _)| transaction)) else {
-                continue;
-            };
-            let ended = ended.filter(|_| live.is_none()).map(|(_, entry)| *entry);
-            let feed = &self.feeds[reported.0];
-            let follows = if std::env::var("PUSHED").is_ok() {
-                step.left.iter().any(|((feed, _), ((from, entry), _))| {
-                    from == transaction
-                        && *feed > reported.0
-                        && ended.is_none_or(|ended| *entry < ended)
-                }) || (ended.is_none()
-                    && self
-                        .reports
-                        .get(transaction)
-                        .into_iter()
-                        .flatten()
-                        .any(|(feed, _)| *feed > reported.0))
-            } else if silent.removed.contains(&feed.0) && std::env::var("BELOW").is_err() {
-                // The bank said nothing more for a removed connection: its report went along.
-                true
-            } else if spoke(reported.0) {
-                let holds = self.transactions.get(transaction);
-                std::env::var("MOVED").is_err()
-                    && live.is_some()
-                    && holds.is_some_and(|facts| {
-                        self.holder(feed)
-                            .is_some_and(|held| facts["account"].as_i64() != Some(held.0))
-                    })
-            } else if std::env::var("PLACE").is_ok() {
-                step.left.iter().any(|((feed, _), ((from, entry), _))| {
-                    from == transaction
-                        && (spoke(*feed), *feed) > (false, reported.0)
-                        && ended.is_none_or(|ended| *entry < ended)
-                }) || (ended.is_none()
-                    && self
-                        .reports
-                        .get(transaction)
-                        .into_iter()
-                        .flatten()
-                        .any(|(feed, _)| (spoke(*feed), *feed) > (false, reported.0)))
-            } else {
-                left.get(transaction)
-                    .is_some_and(|left| ended.is_none_or(|ended| *left < ended))
-                    || (ended.is_none()
-                        && self
-                            .reports
-                            .get(transaction)
-                            .into_iter()
-                            .flatten()
-                            .any(|(feed, _)| spoke(*feed)))
-            };
-            let connection = self.feeds[reported.0].0;
-            let follows = if ["READ", "PUSHED", "PLACE"]
-                .iter()
-                .any(|one| std::env::var(one).is_ok())
-            {
-                follows
-            } else {
-                match (live, step.left.get(&reported)) {
-                    (None, None) => continue,
-                    // The bank said nothing more for a removed connection: its report went along.
-                    _ if silent.removed.contains(&connection)
-                        && std::env::var("BELOW").is_err() =>
-                    {
-                        true
-                    }
-                    (Some(transaction), _) => {
-                        let account = self.held(*transaction);
-                        !self.is_word(&silent, reported.0, account)
-                            && (std::env::var("LIVEWORD").is_ok()
-                                || new_left.contains_key(transaction)
-                                || self
-                                    .reports
-                                    .get(transaction)
-                                    .into_iter()
-                                    .flatten()
-                                    .any(|(feed, _)| self.is_word(&silent, *feed, account)))
-                    }
-                    (None, Some(((transaction, entry), account))) => {
-                        !self.is_word(&silent, reported.0, *account)
-                            && (std::env::var("ENDWORD").is_ok()
-                                || new_left.get(transaction).is_some_and(|left| left < entry)
-                                || (0..self.feeds.len()).any(|feed| {
-                                    self.feeds[feed].0 == connection
-                                        && self.live.contains_key(&(feed, reported.1.clone()))
-                                }))
-                    }
+            let (account, stored) = match (self.live.get(&reported), step.left.get(&reported)) {
+                (Some((transaction, _)), _) => {
+                    (self.held(*transaction), self.transactions.get(transaction))
                 }
+                (None, Some(account)) => (*account, None),
+                (None, None) => continue,
             };
-            if follows {
+            if !self.is_word(&removed, reported.0, account) {
                 continue;
             }
-            let facts = live
-                .and_then(|transaction| self.transactions.get(transaction))
-                .map(facts)
-                .transpose()?;
-            spoken.push((reported, facts));
-        }
-        // In one update an identifier is withdrawn once: when one of its reports has a feed that an account still names, only that one is said again.
-        let name = |reported: &Reported| (self.feeds[reported.0].0, reported.1.clone());
-        let withdrawn: BTreeSet<_> = spoken
-            .iter()
-            .filter(|(reported, facts)| facts.is_none() && spoke(reported.0))
-            .map(|(reported, _)| name(reported))
-            .collect();
-        if std::env::var("ONCE").is_err() {
-            spoken.retain(|(reported, facts)| {
-                facts.is_some() || spoke(reported.0) || !withdrawn.contains(&name(reported))
-            });
-        }
-        if std::env::var("RANK").is_ok() {
-            // The withdrawal of the feed whose account held the transaction, else of one that an account still names.
-            let rank = |reported: &Reported| match step.left.get(reported) {
-                Some((_, account)) if self.is_word(&silent, reported.0, *account) => 2,
-                _ => u8::from(spoke(reported.0)),
-            };
-            let mut best: BTreeMap<_, u8> = BTreeMap::new();
-            for (reported, _) in spoken.iter().filter(|(_, facts)| facts.is_none()) {
-                let best = best.entry(name(reported)).or_default();
-                *best = rank(reported).max(*best);
-            }
-            spoken.retain(|(reported, facts)| {
-                facts.is_some() || best.get(&name(reported)) == Some(&rank(reported))
-            });
-        }
-        for (reported, facts) in spoken {
-            let name = name(&reported);
+            let facts = stored.map(facts).transpose()?;
+            let name = (self.feeds[reported.0].0, reported.1.clone());
             let said = (reported.0, facts.clone());
             let known = self.said.get(&name);
             if known.map_or(facts.is_some(), |known| *known != said) {
@@ -546,7 +329,6 @@ impl History {
                 self.statements.push(Statement {
                     time: step.time,
                     batch: step.batch,
-                    newest: step.newest,
                     reported,
                     facts,
                 });
@@ -703,7 +485,7 @@ fn described(
 }
 
 impl Reader<'_> {
-    /// Each account `connection` reports, with the ones whose identifier a repair replaced, then each one that a removed connection of the same bank reported, with the stored account it belongs to and the others the owner can choose with [`Journal::correct_account`].
+    /// Each account `connection` reports, then each one that a removed connection of the same bank reported, with the stored account it belongs to and the others the owner can choose with [`Journal::correct_account`].
     pub(crate) fn bank_accounts(
         &self,
         connection: ConnectionId,
@@ -725,14 +507,13 @@ impl Reader<'_> {
             let Some(holder) = history.holder(feed) else {
                 continue;
             };
-            let ended = removed || (std::env::var("ENDED").is_err() && !history.is_named(feed));
             let choices = accounts
                 .iter()
                 .filter(|(choice, reported)| {
                     choice.id != holder
                         && (of_bank.contains(&choice.id) || holders.contains(&choice.id))
-                        && (ended || !reported)
-                        && (std::env::var("SHARE").is_ok() || !history.beside(feed, choice.id))
+                        && (removed || !reported)
+                        && !history.beside(feed, choice.id)
                 })
                 .map(|(choice, _)| choice.clone())
                 .collect();
@@ -740,7 +521,7 @@ impl Reader<'_> {
             listed.push(BankAccount {
                 connection: feed.0,
                 provider_account: feed.1.clone(),
-                ended,
+                ended: removed,
                 name,
                 last_four,
                 account: find(&accounts, holder)?.0.clone(),
@@ -752,7 +533,7 @@ impl Reader<'_> {
 }
 
 impl Journal<'_> {
-    /// Makes the provider's `provider_account` of `connection` belong to the stored account `to`, or to a new one, instead of `from`, the account the list showed: `from` loses the feed and is closed, `to` gets it and is open, and the purchases the feed reports follow it. The feed of a removed connection moves the same way: its account stays closed, and an account that a live connection reports keeps that feed. A feed that another one replaced on its account, as a repair or a reconnect does, has no account to open or close: only its purchases move, also to an account that a live connection reports. The answer is journaled also when no purchase moves, and the answer that already holds changes nothing. Answers with the account it belongs to now. While Plaid has not named the bank, `to` can only be an account that this bank's account belonged to before. An account that another one of the same connection belongs to is refused, as [`History::beside`] says, also after the connection was removed.
+    /// Makes the provider's `provider_account` of `connection` belong to the stored account `to`, or to a new one, instead of `from`, the account the list showed: `from` loses the feed and is closed, `to` gets it and is open, and the purchases the feed reports follow it. The feed of a removed connection moves the same way: its account stays closed, and an account that a live connection reports keeps that feed. When a new connection has reopened its account, only its purchases move. The answer is journaled also when no purchase moves, and the answer that already holds changes nothing. Answers with the account it belongs to now. While Plaid has not named the bank, `to` can only be an account that this bank's account belonged to before. An account that another one of the same connection belongs to is refused, as [`History::beside`] says, also after the connection was removed.
     pub(crate) fn correct_account(
         &mut self,
         connection: ConnectionId,
@@ -778,7 +559,6 @@ impl Journal<'_> {
         }
         let accounts = stored_accounts(self.tx)?;
         let named = self.account_of(connection, provider_account)? == Some(from);
-        let live = named && !removed;
         let (name, last_four) = described(&history, &key, &accounts)?;
         let joined = if let Some(to) = to {
             let (chosen, reported) = find(&accounts, to)?;
@@ -787,15 +567,13 @@ impl Journal<'_> {
             {
                 return Err(StorageError::AccountOfAnotherBank);
             }
-            if (*reported && live) || (std::env::var("SHARE").is_err() && history.beside(&key, to))
-            {
+            if (*reported && !removed) || history.beside(&key, to) {
                 return Err(StorageError::AccountReportedAlready);
             }
             if named {
                 self.set_feed(from, None, true)?;
                 if !reported {
-                    let closed = removed && std::env::var("CLOSED").is_err();
-                    self.set_feed(to, Some((connection, provider_account)), closed)?;
+                    self.set_feed(to, Some((connection, provider_account)), removed)?;
                 }
             }
             to
@@ -820,7 +598,7 @@ impl Journal<'_> {
                     reopen: None,
                 },
             )?;
-            if !live {
+            if removed {
                 self.set_feed(new, named.then_some((connection, provider_account)), true)?;
             }
             new
@@ -856,7 +634,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Says again what the feeds of the accounts `from` and `to` said, with `feed` as one of `to`, and what those of each account said that the bank moved a purchase of these to or from: every report of theirs ends, and what they said is repeated in the order of the syncs, by the rules of a sync, each statement judged by the feeds that were silent at that moment (ADR-0006 decisions 6 and 14). Returns the other accounts that may have reported a purchase of these, as [`History::unsure`] says.
+    /// Says again what the feeds of the accounts `from` and `to` said, with `feed` as one of `to`, and what those of each account said that the bank moved a purchase of these to or from: every report of theirs ends, and what they said is repeated in the order of the syncs, by the rules of a sync, each statement judged by the connections that were removed by then (ADR-0006 decisions 6 and 14). Returns the other accounts that may have reported a purchase of these, as [`History::unsure`] says.
     fn replay(
         &mut self,
         feed: Feed<'_>,
@@ -864,9 +642,6 @@ impl Journal<'_> {
         to: AccountId,
         history: &History,
     ) -> Result<BTreeSet<AccountId>, StorageError> {
-        if std::env::var("PENDING").is_ok_and(|value| value == "old") {
-            return self.replay_before(feed, from, to, history);
-        }
         let holder = |place: usize| {
             if history.feed(place) == feed {
                 Some(to)
@@ -882,20 +657,6 @@ impl Journal<'_> {
             holders.extend(held);
         }
         let mut accounts = BTreeSet::from([from, to]);
-        if std::env::var("HOP").is_ok() {
-            let start = accounts.clone();
-            for held in holders.values() {
-                if !held.is_disjoint(&start) {
-                    accounts.extend(held);
-                }
-            }
-            holders.clear();
-        }
-        if std::env::var("ALL").is_ok() {
-            for held in holders.values() {
-                accounts.extend(held);
-            }
-        }
         loop {
             let known = accounts.len();
             for holders in holders.values() {
@@ -907,24 +668,8 @@ impl Journal<'_> {
                 break;
             }
         }
-        let mut last = BTreeMap::new();
-        for statement in &history.statements {
-            last.insert(name(&statement.reported), statement.reported.0);
-        }
-        if std::env::var("TWO").is_ok() {
-            accounts = BTreeSet::from([from, to]);
-        }
         let account = |place: usize| holder(place).filter(|held| accounts.contains(held));
-        let moves = |reported: &Reported| {
-            if std::env::var("TWO").is_ok()
-                && !last
-                    .get(&name(reported))
-                    .is_some_and(|last| account(*last).is_some())
-            {
-                return false;
-            }
-            account(reported.0).is_some()
-        };
+        let moves = |reported: &Reported| account(reported.0).is_some();
 
         let old: BTreeMap<&Reported, Place> = history
             .live
@@ -951,12 +696,9 @@ impl Journal<'_> {
             let feed = history.feed(reported.0);
             touched.extend(self.end_report(feed, &reported.1)?);
         }
-        let belongs: BTreeMap<FeedKey, AccountId> = (0..history.feeds.len())
-            .filter_map(|place| Some((history.feeds[place].clone(), holder(place)?)))
-            .collect();
         let now = self.now;
         let mut gone = BTreeSet::new();
-        let mut said: Vec<Said> = history
+        let said: Vec<Said> = history
             .statements
             .iter()
             .filter(|statement| moves(&statement.reported))
@@ -965,25 +707,17 @@ impl Journal<'_> {
                 Some((history.feed(place), account(place)?, statement))
             })
             .collect();
-        if std::env::var("OLD").is_ok() {
-            said.sort_by_key(|(.., statement)| statement.reported.0);
-        }
         for sync in said.chunk_by(|(.., one), (.., next)| one.batch == next.batch) {
             let (.., first) = sync[0];
-            let silent = history.silent_before(first.batch);
-            self.end_with_removals(&silent, &mut gone, start)?;
+            let removed = history.removed_before(first.batch);
+            self.end_with_removals(&removed, &mut gone, start)?;
             self.now = first.time;
-            self.moment = Some(Moment {
-                silent,
-                accounts: belongs.clone(),
-                newest: first.newest,
-                start,
-            });
+            self.removed_then = Some(removed);
             self.say_again(sync, start, &mut touched)?;
             self.now = now;
         }
-        self.moment = None;
-        self.end_with_removals(&history.silent_before(i64::MAX), &mut gone, start)?;
+        self.removed_then = None;
+        self.end_with_removals(&history.removed_before(i64::MAX), &mut gone, start)?;
         for purchase in &touched {
             self.settle_copies(purchase)?;
         }
@@ -991,227 +725,14 @@ impl Journal<'_> {
         history.unsure(from, to, holder)
     }
 
-    /// The code before the fix of the pending statements, for the red proofs of this throwaway branch.
-    fn replay_before(
-        &mut self,
-        feed: Feed<'_>,
-        from: AccountId,
-        to: AccountId,
-        history: &History,
-    ) -> Result<BTreeSet<AccountId>, StorageError> {
-        let holder = |place: usize| {
-            if history.feed(place) == feed {
-                Some(to)
-            } else {
-                history.holder(&history.feeds[place])
-            }
-        };
-        let name = |(place, identifier): &Reported| (history.feeds[*place].0, identifier.clone());
-        let mut holders: BTreeMap<_, BTreeSet<AccountId>> = BTreeMap::new();
-        for statement in &history.statements {
-            let held = holder(statement.reported.0);
-            let holders = holders.entry(name(&statement.reported)).or_default();
-            holders.extend(held);
-        }
-        let mut accounts = BTreeSet::from([from, to]);
-        loop {
-            let known = accounts.len();
-            for holders in holders.values() {
-                if !holders.is_disjoint(&accounts) {
-                    accounts.extend(holders);
-                }
-            }
-            if accounts.len() == known {
-                break;
-            }
-        }
-        let account = |place: usize| holder(place).filter(|held| accounts.contains(held));
-        let pending = |transaction: &i64| {
-            history
-                .transactions
-                .get(transaction)
-                .is_some_and(|facts| facts["state"] == "pending")
-        };
-        let still: BTreeSet<_> = history
-            .live
-            .iter()
-            .filter(|(_, (transaction, _))| pending(transaction))
-            .map(|(reported, _)| name(reported))
-            .collect();
-        let moves =
-            |reported: &Reported| account(reported.0).is_some() && !still.contains(&name(reported));
-        self.move_pending_before(feed, to)?;
-
-        let old: BTreeMap<&Reported, Place> = history
-            .live
-            .iter()
-            .filter(|(reported, _)| moves(reported))
-            .map(|(reported, place)| (reported, *place))
-            .collect();
-        let counted: BTreeSet<i64> = {
-            let mut statement = self
-                .tx
-                .prepare("SELECT id FROM counted_transactions WHERE account_id = ?1")?;
-            let mut counted = BTreeSet::new();
-            for account in &accounts {
-                let rows = statement.query_map([account.0], |row| row.get(0))?;
-                for transaction in rows {
-                    counted.insert(transaction?);
-                }
-            }
-            counted
-        };
-        let start = self.newest_link()?;
-        let mut touched = BTreeSet::new();
-        for reported in old.keys() {
-            let feed = history.feed(reported.0);
-            touched.extend(self.end_report(feed, &reported.1)?);
-        }
-        let now = self.now;
-        let said: Vec<&Statement> = history
-            .statements
-            .iter()
-            .filter(|statement| moves(&statement.reported))
-            .collect();
-        for sync in
-            said.chunk_by(|one, next| (one.batch, one.reported.0) == (next.batch, next.reported.0))
-        {
-            let place = sync[0].reported.0;
-            let Some(account) = account(place) else {
-                continue;
-            };
-            self.now = sync[0].time;
-            self.moment = Some(Moment {
-                silent: history.silent_before(sync[0].batch),
-                accounts: BTreeMap::new(),
-                newest: i64::MAX,
-                start,
-            });
-            self.say_again_before(history.feed(place), account, sync, start, &mut touched)?;
-        }
-        self.now = now;
-        self.moment = None;
-        for purchase in &touched {
-            self.settle_copies(purchase)?;
-        }
-        self.move_categories(history, &old, &counted)?;
-        history.unsure(from, to, holder)
-    }
-
-    /// The code before the fix of the pending statements, for the red proofs of this throwaway branch.
-    fn say_again_before(
-        &mut self,
-        feed: Feed<'_>,
-        account: AccountId,
-        sync: &[&Statement],
-        start: i64,
-        touched: &mut BTreeSet<Purchase>,
-    ) -> Result<(), StorageError> {
-        let live = !self
-            .moment
-            .as_ref()
-            .is_some_and(|moment| moment.replaced(feed));
-        let mut changed = BTreeSet::new();
-        let mut held = Vec::new();
-        let mut others = Vec::new();
-        for statement in sync {
-            let identifier = statement.reported.1.as_str();
-            match &statement.facts {
-                None => {
-                    // The feed may have been replaced since: what it ended when it was live ends again.
-                    let held = self.held(feed.connection, None, identifier)?;
-                    if let Some(held) = held.filter(|held| held.removed_at.is_none()) {
-                        let decided = live.then_some(held.transaction);
-                        for link in self.reports_of(feed.connection, identifier, decided)? {
-                            self.end(link.link)?;
-                        }
-                        changed.insert(held.facts.purchase());
-                    }
-                }
-                Some(facts) if facts.state == "posted" => {
-                    let facts = Facts {
-                        account: account.0,
-                        ..facts.clone()
-                    };
-                    let known = self.held(feed.connection, None, identifier)?;
-                    if known.is_some_and(|known| known.removed_at.is_none()) {
-                        held.push((identifier, facts));
-                    } else {
-                        others.push((identifier, facts));
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-        for (identifier, facts) in held.into_iter().chain(others) {
-            // A link that ended before is no report of this replay, which has not come to it yet.
-            let held = self
-                .held(feed.connection, Some(feed.account), identifier)?
-                .filter(|held| held.removed_at.is_none() || held.link.0 > start);
-            let earlier = if held.is_none() {
-                self.earlier(feed, identifier, &facts)?
-            } else {
-                None
-            };
-            if let Some(earlier) = earlier {
-                changed.insert(facts.purchase());
-                self.link(feed, earlier.transaction, identifier)?;
-                self.update(&earlier, &facts)?;
-            } else {
-                self.place(
-                    feed,
-                    identifier,
-                    held,
-                    &facts,
-                    &mut changed,
-                    &mut Applied::default(),
-                )?;
-            }
-        }
-        for purchase in &changed {
-            self.settle_copies(purchase)?;
-        }
-        touched.append(&mut changed);
-        Ok(())
-    }
-
-    /// The code before the fix of the pending statements, for the red proofs of this throwaway branch.
-    fn move_pending_before(&mut self, feed: Feed<'_>, to: AccountId) -> Result<(), StorageError> {
-        let identifiers: Vec<String> = {
-            let mut statement = self.tx.prepare(
-                "SELECT source_identifier
-                 FROM transaction_links AS links JOIN transactions ON transactions.id = links.transaction_id
-                 WHERE provider_connection_id = ?1 AND provider_account = ?2 AND removed_at IS NULL AND state = 'pending'
-                     AND NOT EXISTS (
-                         SELECT 1 FROM transaction_links AS newer
-                         WHERE newer.transaction_id = links.transaction_id AND newer.removed_at IS NULL AND newer.id > links.id
-                     )
-                 ORDER BY links.id",
-            )?;
-            let rows =
-                statement.query_map(params![feed.connection.0, feed.account], |row| row.get(0))?;
-            rows.collect::<Result<_, _>>()?
-        };
-        for identifier in identifiers {
-            if let Some(held) = self.held(feed.connection, Some(feed.account), &identifier)? {
-                let facts = Facts {
-                    account: to.0,
-                    ..held.facts.clone()
-                };
-                self.update(&held, &facts)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Ends what the replay, which began after the link `start`, holds as pending for each connection of `silent` that was removed, as its removal did: no sync said so. `gone` holds the connections this was done for.
+    /// Ends what the replay, which began after the link `start`, holds as pending for each connection of `removed`, as its removal did: no sync said so. `gone` holds the connections this was done for.
     fn end_with_removals(
         &mut self,
-        silent: &Silent,
+        removed: &BTreeSet<ConnectionId>,
         gone: &mut BTreeSet<ConnectionId>,
         start: i64,
     ) -> Result<(), StorageError> {
-        for connection in &silent.removed {
+        for connection in removed {
             if gone.insert(*connection) {
                 self.end_pending(*connection, start)?;
             }
@@ -1234,14 +755,9 @@ impl Journal<'_> {
             if statement.facts.is_some() {
                 continue;
             }
-            // The feed may have been replaced since: what it ended when it was live ends again.
-            let live = !self
-                .moment
-                .as_ref()
-                .is_some_and(|moment| moment.replaced(*feed));
             let held = self.held(feed.connection, None, identifier)?;
             if let Some(held) = held.filter(|held| held.removed_at.is_none()) {
-                let decided = live.then_some(held.transaction);
+                let decided = Some(held.transaction);
                 for link in self.reports_of(feed.connection, identifier, decided)? {
                     self.end(link.link)?;
                 }
@@ -1500,7 +1016,7 @@ fn history(conn: &Connection) -> Result<History, StorageError> {
         "SELECT entries.batch_id, batches.operation, batches.created_at, entries.id,
              coalesce(links.transaction_id, entries.transaction_id), entries.field, entries.new_value,
              links.provider_connection_id, links.provider_account, links.source_identifier, entries.account_id,
-             entries.provider_connection_id, links.id
+             entries.provider_connection_id
          FROM journal_entries AS entries
          JOIN batches ON batches.id = entries.batch_id
          LEFT JOIN transaction_links AS links ON links.id = entries.transaction_link_id
@@ -1522,7 +1038,6 @@ fn history(conn: &Connection) -> Result<History, StorageError> {
             step.batch = batch;
             step.operation = row.get(1)?;
             step.time = row.get(2)?;
-            step.newest = history.newest;
         }
         let entry = row.get(3)?;
         let field: Option<String> = row.get(5)?;
@@ -1531,7 +1046,6 @@ fn history(conn: &Connection) -> Result<History, StorageError> {
             .map_or(Ok(Value::Null), |new| serde_json::from_str(&new))
             .map_err(|error| StorageError::Internal(Box::new(error)))?;
         if let Some(connection) = row.get(7)? {
-            history.newest = history.newest.max(row.get(12)?);
             let feed = (ConnectionId(connection), row.get(8)?);
             if let Some(place) = places.get(&feed) {
                 let ended = field.is_some() && !new.is_null();

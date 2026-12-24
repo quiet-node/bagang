@@ -13,7 +13,7 @@ for spec in sys.argv[3:]:
     env = {**os.environ, "REACH_OUT": out, "REACH_FROM": str(first), "REACH_TO": str(first + seeds), **{one: "1" for one in switches}}
     runs[name] = (out, subprocess.Popen([os.path.abspath(f"bin/tb_{program}"), "reachable_trace"], env=env, stdout=open(out + ".log", "w"), stderr=subprocess.STDOUT))
 end = time.time() + seconds
-lines = {}
+lines, bad = {}, []
 for name, (out, process) in runs.items():
     try:
         code = process.wait(max(1, end - time.time()))
@@ -25,6 +25,8 @@ for name, (out, process) in runs.items():
     wrong = [one for one in lines[name].values() if " WRONG " in one]
     kinds = collections.Counter(re.search(r"corrected (true|false)", one)[1] for one in wrong)
     print(f"== {name}: end {code}, {len(lines[name])} histories, {len(wrong)} wrong {dict(kinds)}")
+    if wrong or not lines[name] or code not in (0, "stopped at the time limit"):
+        bad.append(name)
     if code != 0:
         print(open(out + ".log").read()[-1200:])
     for one in sorted(wrong, key=lambda one: one.count(" [("))[:3]:
@@ -37,6 +39,10 @@ for name in names[1:]:
     both = sorted(set(one) & set(other), key=int)
     different = [key for key in both if one[key].split(" WRONG ")[0].split("\t")[0] != other[key].split(" WRONG ")[0].split("\t")[0]]
     print(f"== {names[0]} against {name}: {len(both)} histories in both, {len(different)} different")
+    if different or not both:
+        bad.append(f"{names[0]} against {name}")
     for key in sorted(different, key=lambda key: len(one[key]))[:2]:
         print("  ", one[key][:1800])
         print("  ", other[key][:1800])
+print("wrong, different or without a result:", bad)
+sys.exit(bool(bad))

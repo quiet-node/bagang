@@ -32,10 +32,9 @@ def fail(why):
 
 def run(variant, args, env):
     """The output of the variant's tests. A missing program ends the job."""
-    # `old` is the same program with the replay from before the fix, and `sw` is it with single rules switched off.
-    program = f"bin/tb_{'fin' if variant in ('old', 'sw', 'read') else variant}"
+    # `old` is the code before the correction said a pending statement again; `long` has the rules for replaced accounts still in it.
+    program = f"bin/tb_{'long' if variant == 'old' else variant}"
     env = {**env, "PENDING": "old"} if variant == "old" else env
-    env = {**env, "READ": "1"} if variant == "read" else env
     if not os.path.isfile(program):
         sys.exit(f"NOT PROVEN: the program {program} is missing")
     os.chmod(program, 0o755)
@@ -83,9 +82,9 @@ def red(variant, expected, env=None):
             fail(f"{variant}: {name} should fail with {wanted}")
 
 
-def red_assert(name, assertion, env):
-    """The test must fail at this plain assertion once the switch takes the fix away."""
-    _, done, said = results("sw", [name], env=env, more=["--exact"])
+def red_assert(variant, name, assertion):
+    """The test must fail at this plain assertion once the rule is taken out."""
+    _, done, said = results(variant, [name], more=["--exact"])
     print(said.get(name, "")[:600])
     if done.get(name) != "FAILED" or f"assertion failed: {assertion}" not in said.get(name, ""):
         fail(f"{name} should fail at {assertion}")
@@ -101,10 +100,47 @@ def red_random(variant, name, env, word):
         fail(f"{variant}: {name} should find a wrong total in a history with {word}")
 
 
+def cut(history):
+    """The history up to the first thing the product cannot do before #375: another bank account for a stored account whose own one belongs to a connection that is not removed. And whether something was cut off."""
+    gone, row, accounts, kept = set(), {}, 0, []
+    for line in history.strip("\n").split("\n"):
+        word = line.split()
+        if word and word[0] == "remove":
+            gone.add(word[1])
+        elif word and word[0] == "new":
+            row[str(accounts)] = (word[1], word[2])
+            accounts += 1
+        elif word and word[0] == "open":
+            now = row.get(word[1])
+            if now and now[0] not in gone and now != (word[2], word[3]):
+                return kept, True
+            row[word[1]] = (word[2], word[3])
+        elif word and word[0] == "correct":
+            feed, to = (word[1], word[2]), word[4]
+            if to == "new":
+                to = str(accounts)
+                accounts += 1
+            if row.get(word[3]) == feed:
+                row[word[3]] = None
+            now = row.get(to)
+            if now is None or now[0] in gone:
+                row[to] = feed
+        kept.append(line)
+    return kept, False
+
+
+def possible(file):
+    """The histories of the file, each up to the first thing the product cannot do yet, and how many were cut."""
+    read = [cut(one) for one in open(f"kit/hist/{file}.txt").read().split("\n\n") if one.strip()]
+    print(f"{file}: {len(read)} histories, {sum(short for _, short in read)} cut before a live bank account is replaced, {sum(any(line.startswith('correct ') for line in kept) for kept, _ in read)} with a correction")
+    return [kept for kept, _ in read]
+
+
 def histories(variant, file, faulty=False):
     """Every history of the file must run. The new code may give no other total, and the `faulty` old code must give one, or exactly the number that `faulty` is; None only counts."""
-    path = f"kit/hist/{file}.txt"
-    count = len([one for one in open(path).read().split("\n\n") if one.strip()])
+    played = possible(file)
+    path, count = f"{file}.cut.txt", len(played)
+    open(path, "w").write("\n\n".join("\n".join(kept) for kept in played) + "\n")
     total = wrong = 0
     for part in ("0", "1"):
         _, text = run(variant, ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": part, "MODEL_HISTORIES": path})
@@ -126,18 +162,11 @@ def histories(variant, file, faulty=False):
     print(f"{file}: {total} of {count} histories ran")
 
 
-# Histories without a correction in which the new code counts differently from main, each decided: file, history, totals of main, totals of the new code.
-WANTED = {
-    ("look9", "0", "[110]", "[210]"),  # The account is back at its first feed, which reports both purchases.
-    ("live", "2", "[600]", "[0]"),  # The bank withdrew the purchase under every name.
-}
-
-
 def against_main(halves):
-    """Every history up to its first correction gives the same totals on main and on the new code after each step, or is listed."""
+    """Every history up to its first correction gives the same totals on main and on the new code after each step."""
     differences = set()
     for file in sorted(os.listdir("kit/hist")):
-        histories = [one.split("\n") for one in open(f"kit/hist/{file}").read().split("\n\n") if one.strip()]
+        histories = possible(file.removesuffix(".txt"))
         asked = []
         for at, lines in enumerate(histories):
             kept = []
@@ -165,10 +194,17 @@ def against_main(halves):
         for key in sorted(different, key=lambda key: [int(part) for part in key.split(":")]):
             at, step = key.split(":")
             found = (file.removesuffix(".txt"), at, said["main"].get(key), said["fin"].get(key))
-            print(" ", found, "after", histories[int(at)][int(step)], "" if found in WANTED else "NOT LISTED")
+            print(" ", found, "after", histories[int(at)][int(step)])
             differences.add(found)
-    if differences != WANTED:
-        fail(f"not listed: {sorted(map(str, differences - WANTED))}; listed but gone: {sorted(map(str, WANTED - differences))}")
+    if differences:
+        fail(f"{len(differences)} totals differ from main")
+
+
+def reach(first, seconds, *runs):
+    """Random histories the product can make: no wrong total, and the same totals in every program."""
+    done = subprocess.run([sys.executable, "kit/reach.py", str(seconds), "100000", *runs], env={**os.environ, "FIRST": str(first)})
+    if done.returncode:
+        fail("a total is wrong or different, or a program gave no result")
 
 
 def missing_program():
@@ -200,13 +236,6 @@ def same(first, new_code="fin"):
         fail("the totals differ, or fewer than 1,000 histories were compared")
 
 
-def look(variant, filters, env, skip=()):
-    """Shows which tests fail with a switch. It proves nothing: `red` does, with the numbers."""
-    _, _, said = results(variant, filters, skip, env)
-    for name, text in said.items():
-        print("  ", name.removeprefix(C), numbers(text), text.split("minimal failing input", 1)[-1][:1500] if "minimal" in text else "")
-
-
 def cost(size):
     _, text = run("fin", ["measure_corrections", "--ignored", "--nocapture"], {"SIZE": size})
     lines = re.findall(rf"^.* {size}: .*", text, re.M)
@@ -215,7 +244,6 @@ def cost(size):
         fail(f"3 measurements expected: {text[-2000:]}")
 
 
-SWITCHES = [{"SHARE": "1"}, {"HOP": "1"}, {"MOVED": "1"}, {"PLACE": "1"}, {"TWO": "1"}, {"PUSHED": "1", "OLD": "1", "MOVED": "1", "TWO": "1", "SHARE": "1"}]
 JOBS = {
     "fixed": lambda: (
         green(["storage::sync::tests"], [*LOOK, *RANDOM]),
@@ -224,38 +252,11 @@ JOBS = {
     "random-listed": lambda: green([LISTED], env={"PROPTEST_CASES": "600"}),
     "random-among": lambda: green([AMONG], env={"PROPTEST_CASES": "600"}),
     "random-three": lambda: green([THREE, ORDER], env={"PROPTEST_CASES": "600"}),
-    "hist-all3": lambda: histories("fin", "all3"),
-    "hist-v2": lambda: (histories("fin", "v2p1ok"), histories("fin", "v2p2ok")),
-    "hist-part3": lambda: histories("fin", "part3"),
-    "hist-part4": lambda: histories("fin", "part4"),
-    "hist-part5": lambda: histories("fin", "part5"),
-    "hist-part6": lambda: histories("fin", "part6"),
-    "hist-part7": lambda: (histories("fin", "part7"), histories("fin", "part7m")),
-    "hist-part7-main": lambda: histories("main", "part7m"),
-    "red-old-part7": lambda: histories("old", "part7", faulty=True),
-    "pr-part7": lambda: (histories("pr", "part7", 19), histories("pr", "part7m")),
-    "judge-fin": lambda: [histories("fin", file, faulty=None) for file in ("judge", "short")],
-    "judge-main": lambda: [histories("main", file, faulty=None) for file in ("judge", "short_main")],
-    "judge-read": lambda: [histories("read", file, faulty=None) for file in ("judge", "short", "part9")],
-    "look9-fin": lambda: histories("fin", "look9", faulty=None),
-    "look9-main": lambda: histories("main", "look9", faulty=None),
-    "live-fin": lambda: histories("fin", "live", faulty=None),
-    "live-main": lambda: histories("main", "live", faulty=None),
-    "hist-part8": lambda: (histories("fin", "part8"), histories("fin", "part8m")),
-    "hist-part9": lambda: histories("fin", "part9"),
-    "red-ended": lambda: red_assert(C + "a_replaced_feed_is_listed_as_ended_and_can_join_an_account_the_bank_still_reports", "replaced.ended", {"ENDED": "1"}),
-    "red-closed": lambda: red_assert(C + "the_account_of_a_removed_connection_s_feed_is_closed_after_a_correction", "setup.feeds().iter().all(|(closed, ..)| *closed)", {"CLOSED": "1"}),
-    "look-reading": lambda: [look("sw", [C + "a_purchase_"], {switch: "1"}) for switch in ("READ", "WORD", "MOVED")],
-    "red-word": lambda: red("sw", {C + "a_purchase_the_bank_moved_goes_with_its_later_name_and_not_with_the_account_it_left": ("[1400, 900]", "[500, 900]")}, {"WORD": "1"}),
-    "red-below": lambda: red("sw", {C + "a_removed_banks_purchase_stays_when_the_next_bank_moves_replaces_and_withdraws_its_own": ("[0, 0, 0, 0]", "[10000, 0, 0, 0]")}, {"BELOW": "1"}),
-    "red-late": lambda: red("sw", {C + "a_purchase_moved_there_and_back_under_a_new_name_counts_once_after_a_correction": ("[10000, 0, 10000]", "[0, 0, 10000]")}, {"LATE": "1"}),
-    "red-once": lambda: red("sw", {C + "a_purchase_withdrawn_under_all_its_names_stays_withdrawn_after_a_correction_there_and_back": ("[50000, 0]", "[0, 0]")}, {"ONCE": "1"}),
+    "hist-old": lambda: [histories("fin", file) for file in ("all3", "v2p1ok", "v2p2ok", "part3", "part9")],
+    "hist-new": lambda: [histories("fin", file) for file in ("part4", "part5", "part6", "part7", "part7m", "part8", "part8m")],
+    "hist-judge": lambda: [histories("fin", file, faulty=None) for file in ("judge", "short", "look9", "live")],
+    "main-pairs": lambda: [histories("main", file) for file in ("part6", "part7m", "part8m")],
     "against-main": lambda: against_main(("0", "1")),
-    "probe": lambda: subprocess.run([sys.executable, "kit/probe.py", "kit/hist/probe.txt"], check=True),
-    "hist-part8-main": lambda: histories("main", "part8m"),
-    "look-old-part8": lambda: histories("old", "part8", faulty=None),
-    "pr-part8": lambda: (histories("pr", "part8", 16), histories("pr", "part8m")),
-    "hist-part6-main": lambda: histories("main", "part6"),
     "cost-1000": lambda: cost("1000"),
     "cost-10000": lambda: cost("10000"),
     "same-0": lambda: same(0),
@@ -263,17 +264,10 @@ JOBS = {
     "red-old-fixed": lambda: red("old", PENDING),
     "red-old-listed": lambda: red_random("old", LISTED, {}, r"Pend\("),
     "red-old-among": lambda: red_random("old", AMONG, {}, r"pending: true"),
-    "red-old-part4": lambda: histories("old", "part4", faulty=True),
-    "red-old-part5": lambda: histories("old", "part5", faulty=True),
-    "look-switch-fixed": lambda: (results("sw", [C], [*LOOK, *RANDOM]), [look("sw", [C], env, [*LOOK, *RANDOM]) for env in SWITCHES]),
-    "look-switch-random": lambda: [look("sw", [name], {"PROPTEST_CASES": "200", **env}) for name in (AMONG, LISTED) for env in SWITCHES],
-    "pr-all3": lambda: histories("pr", "all3", 121),
-    "pr-v2": lambda: (histories("pr", "v2p1ok", 51), histories("pr", "v2p2ok", 13)),
-    "pr-part3": lambda: histories("pr", "part3", 24),
-    "pr-part4": lambda: histories("pr", "part4", 43),
-    "pr-part5": lambda: histories("pr", "part5", 32),
-    "pr-part6": lambda: histories("pr", "part6"),
-    "pr-same": lambda: same(0, "pr"),
+    "red-old-hist": lambda: [histories("old", file, faulty=True) for file in ("part4", "part5")],
+    "red-pr": lambda: [histories("pr", file, faulty=True) for file in ("all3", "v2p1ok", "v2p2ok", "part3", "part4", "part5", "part7", "part8")],
+    **{f"reach-{at}": lambda at=at: reach(at * 100000, 3000, "fin=fin", "long=long") for at in range(20, 28)},
+    **{f"reach-main-{at}": lambda at=at: reach(at * 100000, 2400, "no-main=main:REACH_UNCORRECTED", "no-fin=fin:REACH_UNCORRECTED") for at in (30, 31)},
     "missing-program": missing_program,
 }
 JOBS[sys.argv[1]]()
