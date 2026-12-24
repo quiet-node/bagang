@@ -156,6 +156,7 @@ def steps(w, side, conns):
         for to in list(range(len(e.acc))) + [None]:
             if to is None and len(e.acc) >= 5: continue
             if e.can_correct(f, to) and same_bank(w, e, f, to):
+                if TWICE and w.eng.get('base', e).twice(f, to): continue      # refused: a feed in the set was replaced twice or more, or came back
                 def g(n, f=f, to=to):
                     for k, x in n.eng.items():
                         x.correct(f, to)
@@ -169,6 +170,7 @@ def verdict(e, exp):
         if t[a] < lo: return 'below', a, t[a], lo
         if t[a] > up: return 'above', a, t[a], up
 
+TWICE = int(os.environ.get('TWICE', '0'))
 def main():
     depth, side, two, budget, part, parts = int(sys.argv[1]), sys.argv[2] == 'side', sys.argv[3] == '2', float(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
     rules = sys.argv[7].split(',') if len(sys.argv) > 7 else list(O)

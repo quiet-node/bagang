@@ -7,7 +7,7 @@ T = types.ModuleType('t'); exec(open('enum7.py').read().replace('\nmain()', '\n'
 from cases412 import O
 from engine import E
 from world import World
-RULES = ['closed', 'ref'] + ['slim'] * int(os.environ.get('SLIM', '0'))
+RULES = ['closed', 'ref'] + ['slim'] * int(os.environ.get('SLIM', '0')) + ['short'] * int(os.environ.get('SHORT', '0')) + os.environ.get('VARIANTS', '').split()
 class W(World):
     ops = ()
     def clone(self):
@@ -94,6 +94,7 @@ def look(w, note):
     for a in range(len(e.acc)):
         for k in RULES:
             x = ver[k][a]
+            if k not in ('closed', 'ref') and x != ver['closed'][a]: note(k, 'OTHER TOTAL than the whole rule', (a, x, ver['closed'][a]), w)
             if x != right[a]: note(k, 'account %s the replay from the start' % ('lower than' if x < right[a] else 'higher than'), (a, x, right[a]), w)
             if x != ver['ref'][a]: note(k, 'differs from the full replay', (a, x, ver['ref'][a]), w)
         reals = {w.real[f] for f, h in hold.items() if h == a}

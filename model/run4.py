@@ -117,6 +117,7 @@ def named(path):
         if ok and want is not None:
             got = {a: v for a, v in w.eng['closed' if 'closed' in w.eng else 'base'].totals().items() if v}; HAND[fits(got, want)] += 1
             if not fits(got, want): WRONG.append((want, got, line))
+ACT = Counter()      # distinct histories in which a piece of the rule changed a decision
 SKIP, WRONG, HAND = [], [], Counter()
 def main():
     mode, args = sys.argv[1], sys.argv[2:]; t0 = time.time()
@@ -133,9 +134,12 @@ def main():
     for w in it:
         n += 1; ids.add(hash('; '.join(w.log)))
         held.update(x for x, y in kinds(w).items() if y)
+        new = len(ids) > ACT['distinct']; ACT['distinct'] = len(ids)
         c.look(w, note)
+        if new: ACT.update({x for e in w.eng.values() for x in e.acted})
     print(json.dumps({'mode': sys.argv[1:], 'refuse': c.T.__dict__.get('REFUSE') or os.environ.get('REFUSE', '1'), 'histories': n, 'distinct': len(ids), 'sec': round(time.time() - t0)}))
     print('held', json.dumps(held)); print('checked', json.dumps(c.CHK))
+    print('acted in', json.dumps(ACT))
     print('second checker', json.dumps(c.TWO))
     print('BELOW THE BANK', sum(v for q, v in bad.items() if 'BELOW' in q[1] and q[0] != 'main'), '| main', sum(v for q, v in bad.items() if 'BELOW' in q[1] and q[0] == 'main'), '| NOT EXPLAINED', sum(v for q, v in bad.items() if q[2] == 'NOT EXPLAINED'))
     print('HISTORIES BELOW', len(low))

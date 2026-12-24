@@ -63,7 +63,7 @@ class E:
         n.tx = self.tx[:]
         n.acc = self.acc[:]
         n.conn = dict(self.conn)
-        n.swapped = self.swapped; n.side = self.side
+        n.swapped = self.swapped; n.side = self.side; n.line = self.line; n.acted = self.acted
         n.ev = self.ev[:]
         n.merged = self.merged; n.now = self.now; n.linked = dict(self.linked); n.ended = dict(self.ended); n.byold = set(self.byold)
         n.hold = dict(self.hold)
@@ -157,8 +157,13 @@ class E:
         return first
 
     def earlier_name(self, conn, name, ident):
+        upto = self.linked.get(self.now) if MOMENT and 'x-moment' not in self.o and self.replaying is not None else None
+        v = self.named_earlier(conn, name, ident, upto)
+        if upto is not None and v != self.named_earlier(conn, name, ident, None): self.acted |= {'moment'}
+        return v
+
+    def named_earlier(self, conn, name, ident, upto):
         n, o = {}, {}
-        upto = self.linked.get(self.now) if MOMENT and self.replaying is not None else None
         for i, l in enumerate(self.links):
             if upto is not None and i >= upto:
                 break
@@ -208,7 +213,8 @@ class E:
                         at = self.tx[l[0]][0]
                         same = [m[2] for m in self.links if m[0] == l[0] and m[4] is None and m[1] == conn and m[3] == l[3]]
                         held = [f for f in same if self.hold[f][-1] == at]
-                        said = next((f for f in held if not self.gone(f, True)), held[0]) if TIE and held else held[0] if held else said
+                        said = next((f for f in held if not self.gone(f, True)), held[0]) if TIE and 'x-tie' not in self.o and held else held[0] if held else said
+                        if held and self.gone(said, True) != self.gone(held[0], True): self.acted |= {'tie'}
                         nobody = not held and (len(set(same)) > 1 or not SINGLE)
                     if not (STRICT and nobody) and not self.gone(said, l[1] == conn):
                         continue
@@ -240,7 +246,8 @@ class E:
         began = min((self.ended[i] for i, l in enumerate(self.links) if l[0] == t and l[4] == ended and l[1] == feed[0] and l[3] == ident), default=0)
         for i, l in enumerate(self.links):
             if l[0] == t and l[4] == ended and l[2] != feed:
-                if ALONG and l[3] != ident and self.ended[i] < began:
+                if ALONG and 'x-along' not in self.o and l[3] != ident and self.ended[i] < began:
+                    self.acted |= {'along'}
                     continue      # it ended before the withdrawal of `ident` began: the bank withdrew it itself
                 if any(m[2] == l[2] and m[3] == l[3] for m in self.links[i + 1:]):
                     continue
@@ -396,10 +403,11 @@ class E:
                 self.end(h[0])
             return None
         live = self.named(self.links[h[0]][2])
-        if WORD1 and 'without' not in self.o and live and by_live is not None:
+        if WORD1 and 'without' not in self.o and 'x-word' not in self.o and live and by_live is not None:
             mine = [l[2] for l in self.links if l[0] == h[2] and l[1] == conn and l[3] == ident and l[4] is None]
             word = [f for f in mine if self.hold[f][-1] == self.tx[h[2]][0]]
             live = any(self.named(f) for f in word or mine)
+            if not live: self.acted |= {'word'}
         if by_live is not None and live != by_live:
             return None
         if not live: self.byold.add(h[2])
@@ -433,6 +441,7 @@ class E:
 
     def replace(self, old, new):
         self.swapped |= {old}
+        self.line = {**self.line, new: self.line.get(old, ()) + (old,)}      # the feeds before this one, in order
         self.begin('repair')
         for i, a in enumerate(self.acc):
             if a[0] == old:
@@ -537,15 +546,15 @@ class E:
                 continue
             for r in sorted(touched, key=lambda r: (pos[r[0]], r[1])):
                 lv = live.get(r)
-                if lv is None and r not in left or not own(r) and (lv or not ENDED or any(q[0][0] == r[0][0] and q[1] == r[1] for q in live)):
+                short = 'short' in self.o      # 329's short form: a report says something only in the account that holds the transaction
+                if lv is None and r not in left or not own(r) and (short or lv or not ENDED or any(q[0][0] == r[0][0] and q[1] == r[1] for q in live)):
                     continue
-                if DUMB and op == 'sync' and self.conn[r[0][0]] is not None and self.conn[r[0][0]] < time:
-                    continue      # a removed connection says nothing
+                dumb = DUMB and 'x-dumb' not in self.o and op == 'sync' and self.conn[r[0][0]] is not None and self.conn[r[0][0]] < time      # a removed connection says nothing
                 t = lv[0] if lv else left[r][0]
-                skip = 'moved' in self.o and not one and r[0] not in had[0] and lv is not None and facts[t][0] != holder.get(r[0])
-                if lv or not entry_rule:
+                skip = not short and 'moved' in self.o and not one and r[0] not in had[0] and lv is not None and facts[t][0] != holder.get(r[0])
+                if not short and (lv or not entry_rule):
                     skip = skip or any(own(q) and newer(q[0], r[0]) for q in reports.get(t, ()))
-                if not skip:
+                if not skip and not short:
                     for q, (u, en) in left.items():
                         if u == t and own(q) and (newer(q[0], r[0]) or ENDED and not own(r) and q[0] not in had[0]) and (not entry_rule or lv or en < left[r][1]):
                             skip = True
@@ -555,6 +564,9 @@ class E:
                 f = facts[t][1] if lv else None
                 key, val = ((r[0][0], r[1]), (r[0], f)) if silent else (r, f)
                 if (key not in said and f is not None) or (key in said and said[key] != val) if silent else said.get(r) != f:
+                    if dumb:
+                        self.acted |= {'dumb'}
+                        continue
                     said[key] = val
                     stm.append((time, r[0], r[1], f, r[0] in namednow))
                     if own(r): word.add((time, r[0], r[1]))
@@ -574,7 +586,7 @@ class E:
             order = sorted(feeds, key=functools.cmp_to_key(lambda a, b: 1 if newer(a, b) else -1))
         return dict(feeds=order, stm=stm, live=live, unnamed=unnamed)
 
-    swapped = frozenset(); side = frozenset()
+    swapped = frozenset(); side = frozenset(); line = {}; acted = frozenset()
     def can_correct(self, feed, to):
         """The refusals of correct_account; the bank is one."""
         h = self.hold[feed][-1]
@@ -621,21 +633,32 @@ class E:
             if a[0] and a[0] not in self.since:
                 self.since[a[0]] = (0, 0)
 
-    def replay(self, feed, frm, to, his):
-        pair = {frm, to}
-        at = {f: to if f == feed else self.hold.get(f, (None,))[-1] for f in his['feeds']}
-        if 'ref' in self.o:
-            pair |= set(at.values())
-        while self.o & {'hop', 'closed'}:
+    def twice(self, feed, to):
+        """Whether a correction of `feed` says again the statements of a feed that was replaced twice or more, or came back."""
+        lines = [{f} | set(old) for f, old in self.line.items() if len(old) > 1]
+        if not lines:
+            return False
+        at = {f: to if f == feed else h[-1] for f, h in self.hold.items()}
+        pair = self.pair(at, {self.hold[feed][-1], to}, self.history()['stm'], {'closed'})
+        return any(at.get(f) in pair for l in lines for f in l if f in at)
+
+    @staticmethod
+    def pair(at, pair, stm, o):
+        while o & {'hop', 'closed'}:
             by = {}
-            for s in his['stm']:
+            for s in stm:
                 by.setdefault((s[1][0], s[2]), set()).add(at[s[1]])
             more = pair.union(*(a for a in by.values() if a & pair))
             if more == pair:
                 break
             pair = more
-            if 'hop' in self.o:
+            if 'hop' in o:
                 break
+        return pair
+
+    def replay(self, feed, frm, to, his):
+        at = {f: to if f == feed else self.hold.get(f, (None,))[-1] for f in his['feeds']}
+        pair = self.pair(at, {frm, to} | (set(at.values()) if 'ref' in self.o else set()), his['stm'], self.o)
         wide = bool(self.o & {'hop', 'closed', 'ref'})
         acct = {}
         for f in his['feeds']:
@@ -677,7 +700,12 @@ class E:
                 txs = {l[0] for l in self.links if (l[1], l[3]) in {(c, d) for _, c, d in key}}; amounts = {self.tx[t][1] for t in txs}
                 if any(l[0] not in txs and self.tx[l[0]][1] in amounts and self.gone(l[2], True) and l[2] in fs for l in self.links): self.merged |= {'an equal purchase of the silent feed'}
                 if any(s[3] is not None and s[0] in {k[0] for k in key} for s in said): self.merged |= {'a new report in the same update'}
-            if ONCE: said = kept
+            if kept != said: self.acted |= {'once'}
+            if ONCE and 'x-once' not in self.o: said = kept
+        if 'f-silent' in self.o: said = [s for s in said if s[4]]      # the deliberate fault: a silent feed says nothing
+        if 'f-less' in self.o:      # the deliberate fault: the newest report with an amount is not said again
+            at = max((i for i, s in enumerate(said) if s[3] is not None), default=None)
+            said = [s for i, s in enumerate(said) if i != at]
         groups = []
         if 'chunk' in self.o:
             for s in said:
@@ -722,7 +750,8 @@ class E:
                 for i in self.reports_of(f[0], d, h[2] if live else None):
                     self.end(i)
                 changed.add(h[4])
-            elif OWNEND and 'without' not in self.o and h and not live and h[0] >= start and h[3] != self.now and self.went_along(f[0], d, h[2], h[3]):
+            elif OWNEND and 'without' not in self.o and 'x-ownend' not in self.o and h and not live and h[0] >= start and h[3] != self.now and self.went_along(f[0], d, h[2], h[3]):
+                self.acted |= {'ownend'}
                 self.end(h[0])
         for time, f, d, amt, live in group:
             if amt is None:
