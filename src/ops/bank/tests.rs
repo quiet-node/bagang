@@ -13,7 +13,8 @@ use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::testing::{
     StoredBatch, account_rows, add_account, add_closed_account, add_connection, batches,
-    connection as stored_connection, entries, links, sign_ins, stored_token, transactions,
+    connection as stored_connection, entries, journal_feed, links, sign_ins, stored_token,
+    transactions,
 };
 use crate::storage::{
     self, AccountId, ConnectionId, DATABASE_FILE, Database, HeldConnection, NewSignIn, Opened,
@@ -1382,8 +1383,9 @@ async fn the_owner_corrects_an_account_in_one_owner_batch_and_a_repeat_changes_n
     let connected = setup.connected().await;
     let new = connected.accounts[0];
     let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
+    journal_feed(&setup.path, old, connected.connection, "account-old");
     let listed = setup.bank_accounts(connected.connection).await.unwrap();
-    assert_eq!(listed.accounts.len(), 2);
+    assert_eq!(listed.accounts.len(), 3);
     let listed = listed
         .accounts
         .iter()
@@ -1450,6 +1452,7 @@ async fn the_answer_of_a_correction_names_another_account_that_reported_the_same
     let connected = setup.connected().await;
     let [new, card] = [connected.accounts[0], connected.accounts[1]];
     let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
+    journal_feed(&setup.path, old, connected.connection, "account-old");
     for provider_account in ["account-checking-1", "account-card-1"] {
         let stored = stored_connection(&setup.path, connected.connection);
         let purchase = Transaction {
@@ -1496,6 +1499,7 @@ async fn a_refused_correction_carries_its_code_and_no_bank_text_and_changes_noth
     let connection = connected.connection;
     let [new, card] = [connected.accounts[0], connected.accounts[1]];
     let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
+    journal_feed(&setup.path, old, connected.connection, "account-old");
     let other = add_closed_account(&setup.path, "Checking", "Second Bank", "0000");
     let (stored, rows) = (batches(&setup.path), account_rows(&setup.path));
     for (connection, from, to, code) in [
@@ -1523,6 +1527,7 @@ async fn the_undo_of_a_correction_is_refused_and_names_the_command_that_takes_it
     let setup = setup();
     let connected = setup.connected().await;
     let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
+    journal_feed(&setup.path, old, connected.connection, "account-old");
     let batch = setup
         .correct(connected.connection, connected.accounts[0], Some(old))
         .await
@@ -1549,6 +1554,7 @@ async fn an_agent_may_neither_list_nor_correct_a_bank_s_accounts() {
     let connected = setup.connected().await;
     let connection = connected.connection;
     let old = add_closed_account(&setup.path, "Old checking", "Placeholder Bank", "9999");
+    journal_feed(&setup.path, old, connected.connection, "account-old");
     let (stored, rows) = (batches(&setup.path), account_rows(&setup.path));
     let request = BankAccountsRequest { connection };
     let listed = bank_accounts(&setup.database, agent(), request).await;
@@ -1561,4 +1567,107 @@ async fn an_agent_may_neither_list_nor_correct_a_bank_s_accounts() {
     );
     assert_eq!(batches(&setup.path), stored);
     assert_eq!(account_rows(&setup.path), rows);
+}
+
+/// Two connections of two banks that have the name `name`, each with new accounts: the first bank's account is refused for the second bank's.
+async fn two_banks_called(name: &str) {
+    let setup = setup();
+    let mut made = Vec::new();
+    for place in ["1", "2"] {
+        let item = format!("item-{place}");
+        let id = setup.answering_for(&item).await;
+        let reported = fixture("accounts_get.json")
+            .replace("item-placeholder-1", &item)
+            .replace("institution-placeholder-1", &format!("institution-{place}"))
+            .replace("Placeholder Bank", name);
+        let fake = serve(vec![Reply::ok(reported)]).await;
+        let answers = vec![
+            answer("account-checking-1", None),
+            answer("account-card-1", None),
+        ];
+        let connected = setup.answer(&bank_of(&fake), id, answers).await.unwrap();
+        if place == "1" {
+            let fake = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
+            setup
+                .remove(&bank_of(&fake), connected.connection)
+                .await
+                .unwrap();
+        }
+        made.push(connected);
+    }
+    let (first, second) = (&made[0], &made[1]);
+    let listed = setup.bank_accounts(second.connection).await.unwrap();
+    assert_eq!(listed.accounts.len(), 2, "{name:?}");
+    for bank in &listed.accounts {
+        assert_eq!(bank.connection, second.connection);
+        assert!(bank.choices.is_empty(), "{name:?}");
+    }
+    let refused = setup
+        .correct(
+            second.connection,
+            second.accounts[0],
+            Some(first.accounts[0]),
+        )
+        .await;
+    assert_eq!(refused.unwrap_err().code(), "account_of_another_bank");
+}
+
+#[tokio::test]
+async fn an_account_of_another_bank_is_refused_also_when_both_have_one_name_or_none() {
+    two_banks_called("Placeholder Bank").await;
+    two_banks_called("").await;
+}
+
+#[tokio::test]
+async fn the_list_shows_the_name_the_bank_reports_now_for_an_account_it_continued() {
+    let setup = setup();
+    let first = setup.answering_for("item-placeholder-1").await;
+    let fake = serve(vec![accounts_with_masks("item-placeholder-1")]).await;
+    let answers = vec![
+        answer("account-checking-1", None),
+        answer("account-card-1", None),
+    ];
+    let connected = setup.answer(&bank_of(&fake), first, answers).await.unwrap();
+    let fake = serve(vec![Reply::ok(fixture("item_remove.json"))]).await;
+    setup
+        .remove(&bank_of(&fake), connected.connection)
+        .await
+        .unwrap();
+    let second = setup.answering_for("item-placeholder-2").await;
+    let renamed = fixture("accounts_get.json")
+        .replace(r#""mask": null"#, r#""mask": "1111""#)
+        .replace("item-placeholder-1", "item-placeholder-2")
+        .replace(r#""name": "Checking""#, r#""name": "Everyday""#);
+    let fake = serve(vec![Reply::ok(renamed)]).await;
+    let answers = vec![
+        answer("account-checking-1", Some(connected.accounts[0])),
+        answer("account-card-1", Some(connected.accounts[1])),
+    ];
+    let again = setup
+        .answer(&bank_of(&fake), second, answers)
+        .await
+        .unwrap();
+
+    let listed = setup.bank_accounts(again.connection).await.unwrap();
+    let shown = |connection: ConnectionId| {
+        listed
+            .accounts
+            .iter()
+            .find(|bank| {
+                bank.connection == connection && bank.provider_account == "account-checking-1"
+            })
+            .unwrap()
+    };
+    assert_eq!(shown(again.connection).name, "Everyday");
+    assert_eq!(shown(connected.connection).name, "Checking");
+    assert_eq!(shown(again.connection).account.name, "Checking");
+
+    let new = setup
+        .correct(again.connection, connected.accounts[0], None)
+        .await
+        .unwrap()
+        .account;
+    let listed = setup.bank_accounts(again.connection).await.unwrap();
+    let row = listed.accounts.iter().find(|bank| bank.account.id == new);
+    assert_eq!(row.unwrap().account.name, "Everyday");
 }

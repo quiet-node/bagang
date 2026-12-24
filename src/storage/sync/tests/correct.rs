@@ -3,42 +3,42 @@
 use super::*;
 use crate::storage::rules::Setter;
 use crate::storage::sync::correct::{BankAccount, Corrected};
-use crate::storage::testing::{account_rows, add_closed_account};
-use crate::storage::{CategoryId, NewAccount};
+use crate::storage::testing::{account_rows, add_closed_account, journal_feed};
+use crate::storage::{Account, CategoryId, NewAccount};
 use std::collections::BTreeSet;
 
 /// The provider's identifier for the same account on the bank's second connection.
 const AGAIN: &str = "account-checking-again";
 /// The provider's identifier for the same account on the bank's third connection.
 const THIRD: &str = "account-checking-third";
+/// The account another bank reports.
+const ELSEWHERE: &str = "account-elsewhere";
 
 /// A live link: its transaction's account, amount, posted date and category, and its connection, provider account and identifier.
 type Holding = (i64, i64, String, Option<i64>, i64, String, String);
 
-/// Journals that `account` names the provider's `provider_account` of `connection` as its feed, as a sign-in does.
-fn journal_feed(path: &Path, account: AccountId, connection: ConnectionId, provider_account: &str) {
-    let conn = Connection::open(path).unwrap();
-    conn.execute(
-        "INSERT INTO batches (created_at, actor, operation) VALUES (0, 'owner', 'connect_bank')",
-        [],
-    )
-    .unwrap();
-    let batch = conn.last_insert_rowid();
-    for (field, value) in [
-        ("provider_connection", serde_json::json!(connection.0)),
-        ("provider_account", serde_json::json!(provider_account)),
-    ] {
-        conn.execute(
-            "INSERT INTO journal_entries (batch_id, account_id, field, new_value) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![batch, account.0, field, value.to_string()],
+/// Records `bank` as Plaid's identifier for the bank of `connection`.
+fn name_bank(path: &Path, connection: ConnectionId, bank: &str) {
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE provider_connections SET provider_institution = ?1 WHERE id = ?2",
+            rusqlite::params![bank, connection.0],
         )
         .unwrap();
-    }
+}
+
+/// Adds a connection to the bank of the first one.
+fn add_connection(path: &Path, provider_item: &str, access_token: &str) -> ConnectionId {
+    let connection = super::add_connection(path, provider_item, access_token);
+    name_bank(path, connection, "bank-1");
+    connection
 }
 
 /// A new database with one connection, whose feed is journaled.
 fn setup() -> Setup {
     let setup = super::setup();
+    name_bank(&setup.path, setup.connection, "bank-1");
     journal_feed(&setup.path, setup.account, setup.connection, FIRST_FEED);
     setup
 }
@@ -126,6 +126,23 @@ impl Setup {
             )
             .unwrap();
         journal_feed(&self.path, account, connection, provider_account);
+    }
+
+    /// Adds the account of a removed connection to another bank, which is called `institution`.
+    fn other_bank(&self, institution: &str) -> AccountId {
+        let connection = super::add_connection(&self.path, "item-elsewhere", "token-elsewhere");
+        name_bank(&self.path, connection, "bank-2");
+        let account = add_account(&self.path, connection, ELSEWHERE);
+        self.describe(account, institution, "1111");
+        let sent = bought(ELSEWHERE, "elsewhere", &[1_000]);
+        self.send(
+            connection,
+            "item-elsewhere",
+            update(sent, vec![], &[], "z1"),
+            1,
+        );
+        self.remove(connection, 1);
+        account
     }
 
     /// Gives `account` the bank `institution` and the last digits `last_four`.
@@ -291,7 +308,7 @@ impl Setup {
             .unwrap()
     }
 
-    /// Each account's identifier, whether it is closed, and its feed.
+    /// Whether each account is closed, and its feed, in the order of the accounts.
     fn feeds(&self) -> Vec<(bool, Option<i64>, Option<String>)> {
         account_rows(&self.path)
             .into_iter()
@@ -305,6 +322,53 @@ impl Setup {
             .blocking_recv()
             .unwrap()
     }
+
+    /// The row that the list of `connection` shows for `provider_account`.
+    fn row(&self, connection: ConnectionId, provider_account: &str) -> BankAccount {
+        self.listed(connection)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.provider_account == provider_account)
+            .unwrap()
+    }
+
+    /// Checks that the owner's undo refuses the correction `batch`, names the command, and changes nothing.
+    fn refuses_to_undo(&self, batch: BatchId) {
+        let (feeds, links, total) = (self.feeds(), self.holdings(), self.total());
+        let made = batches(&self.path).len();
+        let error = self
+            .owner(Operation::Undo, move |journal| journal.owner_undo(batch))
+            .unwrap_err();
+        let StorageError::BatchNotUndoable { reason, .. } = error else {
+            panic!("a correction is not undoable: {error:?}");
+        };
+        assert!(reason.contains("bagang bank accounts"));
+        assert_eq!(
+            (self.feeds(), self.holdings(), self.total()),
+            (feeds, links, total)
+        );
+        assert_eq!(batches(&self.path).len(), made);
+    }
+}
+
+/// The identifiers of `accounts`.
+fn ids(accounts: &[Account]) -> Vec<AccountId> {
+    accounts.iter().map(|account| account.id).collect()
+}
+
+/// An account whose first feed reported only a pending purchase of 7.00 that the bank withdrew, and a closed account of the same bank.
+fn withdrawn() -> (Setup, AccountId) {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    journal_feed(&setup.path, other, setup.connection, "account-card");
+    let waiting = Transaction {
+        account_id: FIRST_FEED.to_owned(),
+        ..pending("waiting", 700, "2026-12-02", "SHOP")
+    };
+    setup.apply(update(vec![waiting], vec![], &[], "c1"), 0);
+    setup.apply(update(vec![], vec![], &["waiting"], "c2"), 1);
+    (setup, other)
 }
 
 #[test]
@@ -1091,8 +1155,7 @@ fn a_choice_that_cannot_stand_is_refused_and_changes_nothing() {
     setup.describe(wrong, "First Bank", "2222");
     let live = add_account(&setup.path, second, SAVINGS);
     setup.describe(live, "First Bank", "3333");
-    let elsewhere = add_account(&setup.path, setup.connection, "account-elsewhere");
-    setup.describe(elsewhere, "Second Bank", "1111");
+    let elsewhere = setup.other_bank("Second Bank");
     let (before, accounts) = (setup.holdings(), account_rows(&setup.path));
     let written = batches(&setup.path).len();
 
@@ -1158,27 +1221,181 @@ fn a_repeated_new_answer_for_a_removed_connection_makes_no_second_account() {
 }
 
 #[test]
-fn the_owners_undo_refuses_a_correction_and_names_the_command() {
+fn the_owners_undo_refuses_a_correction_that_moved_purchases_and_the_way_back_works() {
     let (setup, second, wrong) = wrong_new();
-    let (batch, _) = setup
+    let before = (setup.feeds(), setup.holdings());
+    let first = setup
         .correct(second, AGAIN, wrong, Some(setup.account))
         .unwrap();
-    let batch = batch.unwrap();
+    setup.refuses_to_undo(first.0.unwrap());
+    assert_eq!(setup.row(second, AGAIN).account.id, setup.account);
+    assert_eq!(setup.total(), 2_000_000);
+
+    let back = setup
+        .correct(second, AGAIN, setup.account, Some(wrong))
+        .unwrap();
+    setup.refuses_to_undo(first.0.unwrap());
+    setup.refuses_to_undo(back.0.unwrap());
+    assert_eq!(setup.row(second, AGAIN).account.id, wrong);
+    assert_eq!(
+        (setup.feeds()[1].clone(), setup.holdings()),
+        (before.0[1].clone(), before.1)
+    );
+    assert_eq!(setup.total(), 4_000_000);
+
+    let sent = bought(AGAIN, "later", &[300]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d2"), 5);
+    assert_eq!(setup.total_of(wrong), 2_000_300);
+    assert_eq!(setup.total(), 4_000_300);
+}
+
+#[test]
+fn the_owners_undo_refuses_a_correction_that_moved_nothing_and_the_way_back_works() {
+    let (setup, other) = withdrawn();
+    let bank = setup.connection;
+    let first = setup
+        .correct(bank, FIRST_FEED, setup.account, Some(other))
+        .unwrap();
+    setup.refuses_to_undo(first.0.unwrap());
+    assert_eq!(setup.row(bank, FIRST_FEED).account.id, other);
+    let sent = bought(FIRST_FEED, "one", &[300]);
+    setup.apply(update(sent, vec![], &[], "c3"), 5);
+    assert_eq!((setup.total(), setup.total_of(other)), (300, 300));
+
+    let back = setup
+        .correct(bank, FIRST_FEED, other, Some(setup.account))
+        .unwrap();
+    setup.refuses_to_undo(first.0.unwrap());
+    setup.refuses_to_undo(back.0.unwrap());
+    assert_eq!(setup.row(bank, FIRST_FEED).account.id, setup.account);
+    let sent = bought(FIRST_FEED, "two", &[400]);
+    setup.apply(update(sent, vec![], &[], "c4"), 6);
+    assert_eq!((setup.total(), setup.total_of(setup.account)), (700, 700));
+}
+
+#[test]
+fn an_answer_that_moves_no_purchase_is_kept_for_a_replaced_feed() {
+    let (setup, other) = withdrawn();
+    setup.continue_account(setup.account, setup.connection, NEW_FEED);
+    let (bank, feeds) = (setup.connection, setup.feeds());
+
+    let (batch, joined) = setup
+        .correct(bank, FIRST_FEED, setup.account, Some(other))
+        .unwrap();
+    assert!(batch.is_some(), "the owner's answer is a change");
+    assert_eq!(joined, other);
+    assert_eq!(setup.row(bank, FIRST_FEED).account.id, other);
+    assert_eq!(setup.row(bank, NEW_FEED).account.id, setup.account);
+    assert_eq!((setup.feeds(), setup.total()), (feeds, 0));
+
+    let again = setup.correct(bank, FIRST_FEED, other, Some(other)).unwrap();
+    assert_eq!(again, (None, other), "the answer in force already");
+    setup
+        .correct(bank, FIRST_FEED, other, Some(setup.account))
+        .unwrap();
+    assert_eq!(setup.row(bank, FIRST_FEED).account.id, setup.account);
+}
+
+#[test]
+fn an_answer_that_moves_no_purchase_is_kept_for_a_removed_connection() {
+    let (setup, _) = withdrawn();
+    let bank = setup.connection;
+    setup.remove(bank, 2);
+    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    let live = add_account(&setup.path, second, AGAIN);
+
+    let (batch, joined) = setup
+        .correct(bank, FIRST_FEED, setup.account, Some(live))
+        .unwrap();
+
+    assert!(batch.is_some());
+    assert_eq!(joined, live);
+    assert_eq!(setup.row(second, FIRST_FEED).account.id, live);
+    assert_eq!(setup.row(second, AGAIN).account.id, live);
+    let reported = (false, Some(second.0), Some(AGAIN.to_owned()));
+    assert_eq!(setup.feeds().pop(), Some(reported));
+}
+
+#[test]
+fn a_new_answer_that_moves_no_purchase_makes_one_account() {
+    let (setup, _) = withdrawn();
+    setup.continue_account(setup.account, setup.connection, NEW_FEED);
+    let bank = setup.connection;
+    let (batch, new) = setup
+        .correct(bank, FIRST_FEED, setup.account, None)
+        .unwrap();
+    assert!(batch.is_some());
+    assert_eq!(setup.row(bank, FIRST_FEED).account.id, new);
+    let accounts = account_rows(&setup.path);
+
     let error = setup
-        .owner(Operation::Undo, move |journal| journal.owner_undo(batch))
+        .correct(bank, FIRST_FEED, setup.account, None)
         .unwrap_err();
-    let StorageError::BatchNotUndoable { reason, .. } = error else {
-        panic!("a correction is not undoable: {error:?}");
+    assert!(matches!(error, StorageError::BankAccountChanged));
+    let again = setup.correct(bank, FIRST_FEED, new, None).unwrap();
+    assert_eq!(again, (None, new));
+    assert_eq!(account_rows(&setup.path), accounts);
+}
+
+#[test]
+fn a_correction_is_kept_in_a_database_of_the_last_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let released = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/upgrades/v0.0.2.sqlite3");
+    std::fs::copy(released, &path).unwrap();
+    let Opened::Ready(database) = open(&path).unwrap() else {
+        panic!("a released database is never newer");
     };
-    assert!(reason.contains("bagang bank accounts"));
+    let connection = add_connection(&path, "item-1", TOKEN);
+    let account = add_account(&path, connection, FIRST_FEED);
+    let setup = Setup {
+        _dir: dir,
+        path,
+        database,
+        connection,
+        account,
+    };
+    let sent = bought(FIRST_FEED, "one", &[500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    setup.continue_account(account, connection, NEW_FEED);
+
+    let (batch, new) = setup
+        .correct(connection, FIRST_FEED, account, None)
+        .unwrap();
+
+    let answer: String = setup
+        .raw()
+        .query_row(
+            "SELECT new_value FROM journal_entries WHERE batch_id = ?1 AND account_id = ?2 AND field = 'bank_account'",
+            [batch.unwrap().0, new.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["provider_connection"], connection.0);
+    assert_eq!(answer["provider_account"], FIRST_FEED);
+    assert_eq!(setup.row(connection, FIRST_FEED).account.id, new);
+    assert_eq!((setup.total(), setup.total_of(new)), (500, 500));
+}
+
+#[test]
+fn the_account_of_a_removed_connection_s_feed_is_closed_after_a_correction() {
+    let (setup, second, wrong) = wrong_new();
+    setup.remove(second, 3);
+
+    setup
+        .correct(second, AGAIN, wrong, Some(setup.account))
+        .unwrap();
+
+    assert!(setup.feeds().iter().all(|(closed, ..)| *closed));
+    assert_eq!(setup.row(second, AGAIN).account.id, setup.account);
     assert_eq!(setup.total(), 2_000_000);
 }
 
 #[test]
 fn the_list_names_each_account_of_the_bank_and_what_it_may_belong_to() {
     let (setup, second) = connected_again(&[1_000]);
-    let elsewhere = add_account(&setup.path, setup.connection, "account-elsewhere");
-    setup.describe(elsewhere, "Second Bank", "1111");
+    setup.other_bank("Second Bank");
     let answered = NewAccount {
         provider_account: AGAIN.to_owned(),
         name: "Card".to_owned(),
@@ -1190,14 +1407,6 @@ fn the_list_names_each_account_of_the_bank_and_what_it_may_belong_to() {
         .owner(Operation::ConnectBank, move |journal| {
             journal.connected_account(second, &answered)
         })
-        .unwrap();
-    setup
-        .raw()
-        .execute(
-            "INSERT INTO journal_entries (batch_id, account_id, field, new_value)
-             SELECT created_batch_id, ?1, 'provider_account', ?2 FROM provider_connections WHERE id = ?3",
-            rusqlite::params![card.0, serde_json::json!(AGAIN).to_string(), second.0],
-        )
         .unwrap();
     let sent = bought(AGAIN, "again", &[1_000]);
     setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 2);
@@ -1279,6 +1488,7 @@ fn a_change_of_an_identifier_and_back_leaves_only_the_last_purchase() {
     send("b", 2_300, &["a"], "c2", 1);
     send("a", 2_000, &["b"], "c3", 2);
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    journal_feed(&setup.path, other, setup.connection, "account-card");
     assert_eq!(setup.total(), 2_000);
 
     setup
@@ -1306,6 +1516,7 @@ fn what_the_bank_says_after_a_correction_and_back_still_decides() {
         send(vec![], &["again-0"], "d2", 3);
         send(bought(AGAIN, "again", &[2_000]), &[], "d3", 4);
         let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+        journal_feed(&setup.path, other, setup.connection, "account-card");
         setup
             .correct(second, AGAIN, setup.account, Some(other))
             .unwrap();
@@ -1339,7 +1550,9 @@ fn a_purchase_that_comes_back_joins_the_copy_a_file_holds() {
     let sent = bought(FIRST_FEED, "old", &[2_300, 2_300]);
     setup.apply(update(sent, vec![], &[], "c1"), 0);
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    journal_feed(&setup.path, other, setup.connection, "account-card");
     let third = add_closed_account(&setup.path, "Third", "First Bank", "3333");
+    journal_feed(&setup.path, third, setup.connection, "account-savings");
     setup
         .correct(setup.connection, FIRST_FEED, setup.account, Some(other))
         .unwrap();
@@ -1366,6 +1579,7 @@ fn a_purchase_that_comes_back_joins_the_copy_a_file_holds() {
 fn the_category_of_an_earlier_feed_stays_when_a_later_feed_comes_and_goes() {
     let (setup, second) = connected_again(&[2_000]);
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    journal_feed(&setup.path, other, setup.connection, "account-card");
     let category = add_spending_category(&setup.path, "Food");
     setup.continue_account(setup.account, second, AGAIN);
     let sent = bought(AGAIN, "again", &[2_000]);
@@ -1391,6 +1605,7 @@ fn the_category_of_an_earlier_feed_stays_when_a_later_feed_comes_and_goes() {
 fn a_category_set_after_a_feed_left_does_not_follow_that_feed() {
     let (setup, second) = connected_again(&[1_110]);
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    journal_feed(&setup.path, other, setup.connection, "account-card");
     let category = add_spending_category(&setup.path, "Food");
     setup.continue_account(setup.account, second, AGAIN);
     let sent = bought(AGAIN, "again", &[1_110]);
@@ -1415,6 +1630,7 @@ fn a_category_set_after_a_feed_left_does_not_follow_that_feed() {
 fn one_category_on_two_equal_purchases_stays_on_one_of_them() {
     let (setup, second) = connected_again(&[2_300]);
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    journal_feed(&setup.path, other, setup.connection, "account-card");
     let category = add_spending_category(&setup.path, "Food");
     setup.continue_account(setup.account, second, AGAIN);
     let sent = vec![sent_by(AGAIN, "n-1", 2_300)];
@@ -1441,23 +1657,89 @@ fn one_category_on_two_equal_purchases_stays_on_one_of_them() {
 }
 
 #[test]
-fn an_account_without_a_bank_name_can_only_become_a_new_account() {
+fn two_banks_of_the_same_name_stay_two_banks() {
     let (setup, second, wrong) = posted_again(&[1_000]);
-    setup
-        .raw()
-        .execute("UPDATE accounts SET institution = NULL", [])
-        .unwrap();
+    let elsewhere = setup.other_bank("First Bank");
+    assert_eq!(setup.total_of(elsewhere), 1_000);
 
     let listed = setup.listed(second).unwrap();
-    assert!(listed.iter().all(|row| row.choices.is_empty()));
+    assert!(listed.iter().all(|row| row.provider_account != ELSEWHERE
+        && row.choices.iter().all(|choice| choice.id != elsewhere)));
+    let total = setup.total();
+    let error = setup
+        .correct(second, AGAIN, wrong, Some(elsewhere))
+        .unwrap_err();
+
+    assert!(matches!(error, StorageError::AccountOfAnotherBank));
+    assert_eq!(setup.total(), total);
+    assert_eq!(setup.total_of(elsewhere), 1_000);
+}
+
+#[test]
+fn a_bank_that_changed_its_name_is_still_the_same_bank() {
+    let (setup, second, wrong) = posted_again(&[1_000]);
+    setup.describe(wrong, "First Bank & Trust", "1111");
+
+    let listed = setup.listed(second).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].choices[0].id, setup.account);
+    setup
+        .correct(second, AGAIN, wrong, Some(setup.account))
+        .unwrap();
+
+    assert_eq!(setup.total(), 1_000);
+}
+
+#[test]
+fn an_account_that_two_banks_reported_is_of_neither() {
+    let (setup, second, wrong) = posted_again(&[1_000]);
+    let elsewhere = setup.other_bank("First Bank");
+    journal_feed(&setup.path, elsewhere, setup.connection, "account-joined");
+
+    let error = setup
+        .correct(second, AGAIN, wrong, Some(elsewhere))
+        .unwrap_err();
+
+    assert!(matches!(error, StorageError::AccountOfAnotherBank));
+}
+
+#[test]
+fn an_account_of_a_bank_plaid_has_not_named_becomes_a_new_account_or_one_it_belonged_to() {
+    let setup = super::setup();
+    journal_feed(&setup.path, setup.account, setup.connection, FIRST_FEED);
+    setup.describe(setup.account, "First Bank", "1111");
+    setup.apply(
+        update(bought(FIRST_FEED, "old", &[1_000]), vec![], &[], "c1"),
+        0,
+    );
+    setup.remove(setup.connection, 1);
+    let second = super::add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    let account = setup.account;
+    setup.continue_account(account, second, AGAIN);
+    let sent = bought(AGAIN, "again", &[1_000]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 2);
+    let other = add_account(&setup.path, setup.connection, "account-other");
+
+    let listed = setup.listed(second).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].choices.is_empty());
     assert!(matches!(
-        setup.correct(second, AGAIN, wrong, Some(setup.account)),
+        setup.correct(second, AGAIN, account, Some(other)),
         Err(StorageError::AccountOfAnotherBank)
     ));
+    assert_eq!(setup.total(), 1_000);
+
+    let (_, new) = setup.correct(second, AGAIN, account, None).unwrap();
+    assert_eq!(setup.total_of(new), 1_000);
     assert_eq!(setup.total(), 2_000);
 
-    let (_, new) = setup.correct(second, AGAIN, wrong, None).unwrap();
-    assert_eq!(setup.total_of(new), 1_000);
+    assert_eq!(ids(&setup.row(second, AGAIN).choices), [account]);
+    assert!(matches!(
+        setup.correct(second, AGAIN, new, Some(other)),
+        Err(StorageError::AccountOfAnotherBank)
+    ));
+    setup.correct(second, AGAIN, new, Some(account)).unwrap();
+    assert_eq!((setup.total(), setup.total_of(account)), (1_000, 1_000));
 }
 
 /// The account with the `amounts` of its first feed, which a repair then replaced by [`NEW_FEED`], and a closed account of the same bank.
@@ -1465,6 +1747,7 @@ fn repaired(amounts: &[i64]) -> (Setup, AccountId) {
     let setup = setup();
     setup.describe(setup.account, "First Bank", "1111");
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    journal_feed(&setup.path, other, setup.connection, "account-card");
     let sent = bought(FIRST_FEED, "one", amounts);
     setup.apply(update(sent, vec![], &[], "c1"), 0);
     setup.continue_account(setup.account, setup.connection, NEW_FEED);
@@ -1511,6 +1794,26 @@ fn a_feed_that_a_repair_replaced_can_become_a_new_account_which_is_closed() {
 }
 
 #[test]
+fn a_replaced_feed_is_listed_as_ended_and_can_join_an_account_the_bank_still_reports() {
+    let (setup, other) = repaired(&[1_500_000, 500_000]);
+    let bank = setup.connection;
+    let live = add_account(&setup.path, bank, SAVINGS);
+
+    let (replaced, reported) = (setup.row(bank, FIRST_FEED), setup.row(bank, NEW_FEED));
+    assert!(replaced.ended);
+    assert_eq!(ids(&replaced.choices), [other, live]);
+    assert!(!reported.ended);
+    assert_eq!(ids(&reported.choices), [other]);
+
+    let feeds = setup.feeds();
+    setup
+        .correct(bank, FIRST_FEED, setup.account, Some(live))
+        .unwrap();
+    assert_eq!(setup.total_of(live), 2_000_000);
+    assert_eq!((setup.total(), setup.feeds()), (2_000_000, feeds));
+}
+
+#[test]
 fn a_replaced_feed_stays_where_the_owner_put_it_when_a_newer_feed_takes_its_purchase() {
     let (setup, other) = repaired(&[610]);
     let changed = bought(NEW_FEED, "one", &[600]);
@@ -1547,6 +1850,7 @@ fn a_replaced_feed_with_only_a_pending_purchase_is_listed_with_its_corrected_acc
     let setup = setup();
     setup.describe(setup.account, "First Bank", "1111");
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    journal_feed(&setup.path, other, setup.connection, "account-card");
     let waiting = Transaction {
         account_id: FIRST_FEED.to_owned(),
         ..pending("waiting", 700, "2026-12-02", "SHOP")
@@ -1588,6 +1892,7 @@ fn a_purchase_withdrawn_after_two_repairs_does_not_come_back() {
 fn the_answer_names_another_account_that_reported_the_same_purchase() {
     let (setup, other) = repaired(&[500]);
     let third = add_closed_account(&setup.path, "Third", "First Bank", "3333");
+    journal_feed(&setup.path, third, setup.connection, "account-savings");
     let again = bought(NEW_FEED, "one", &[500]);
     setup.apply(update(again, vec![], &[], "c2"), 1);
     let bank = setup.connection;
@@ -1595,12 +1900,94 @@ fn the_answer_names_another_account_that_reported_the_same_purchase() {
     let (_, corrected) = setup
         .corrected(bank, NEW_FEED, setup.account, Some(other))
         .unwrap();
-    assert_eq!((corrected.account, corrected.unsure), (other, vec![]));
+    assert_eq!(corrected.account, other);
+    assert_eq!(ids(&corrected.unsure), [setup.account]);
 
     let (_, corrected) = setup.corrected(bank, NEW_FEED, other, Some(third)).unwrap();
-    let unsure: Vec<AccountId> = corrected.unsure.iter().map(|account| account.id).collect();
-    assert_eq!((corrected.account, unsure), (third, vec![setup.account]));
+    assert_eq!(corrected.account, third);
+    assert_eq!(ids(&corrected.unsure), [setup.account]);
     assert_eq!((setup.total(), setup.total_of(third)), (500, 500));
+}
+
+#[test]
+fn the_answer_names_the_account_of_another_connection_that_is_still_wrong() {
+    let (setup, second, wrong) = wrong_new();
+    setup.remove(second, 3);
+    let third = add_connection(&setup.path, "item-3", "sentinel-access-token-3");
+    let last = add_account(&setup.path, third, THIRD);
+    let sent = bought(THIRD, "third", &[1_500_000, 500_000]);
+    setup.send(third, "item-3", update(sent, vec![], &[], "e1"), 4);
+    assert_eq!(setup.total(), 6_000_000);
+
+    let (_, corrected) = setup
+        .corrected(third, THIRD, last, Some(setup.account))
+        .unwrap();
+    assert_eq!(setup.total(), 4_000_000);
+    assert_eq!(setup.total_of(wrong), 2_000_000);
+    assert_eq!(ids(&corrected.unsure), [wrong]);
+
+    let (_, corrected) = setup
+        .corrected(second, AGAIN, wrong, Some(setup.account))
+        .unwrap();
+    assert_eq!(setup.total(), 2_000_000);
+    assert_eq!(corrected.unsure, []);
+}
+
+#[test]
+fn the_answer_names_the_account_the_feed_left_when_another_connection_is_still_wrong_there() {
+    let (setup, second, wrong) = wrong_new();
+    setup.remove(second, 3);
+    let third = add_connection(&setup.path, "item-3", "sentinel-access-token-3");
+    setup.continue_account(wrong, third, THIRD);
+    let sent = bought(THIRD, "third", &[1_500_000, 500_000]);
+    setup.send(third, "item-3", update(sent, vec![], &[], "e1"), 4);
+    assert_eq!(setup.total(), 4_000_000);
+
+    let (_, corrected) = setup
+        .corrected(second, AGAIN, wrong, Some(setup.account))
+        .unwrap();
+    assert_eq!(setup.total(), 4_000_000);
+    assert_eq!(ids(&corrected.unsure), [wrong]);
+
+    let (_, corrected) = setup
+        .corrected(third, THIRD, wrong, Some(setup.account))
+        .unwrap();
+    assert_eq!(setup.total(), 2_000_000);
+    assert_eq!(corrected.unsure, []);
+}
+
+#[test]
+fn the_answer_names_an_account_of_a_bank_not_known_but_none_of_another_bank() {
+    for (bank, named) in [(Some("bank-2"), false), (None, true)] {
+        let (setup, second, wrong) = posted_again(&[1_000]);
+        let third = super::add_connection(&setup.path, "item-3", "sentinel-access-token-3");
+        if let Some(bank) = bank {
+            name_bank(&setup.path, third, bank);
+        }
+        let elsewhere = add_account(&setup.path, third, ELSEWHERE);
+        let sent = bought(ELSEWHERE, "elsewhere", &[1_000]);
+        setup.send(third, "item-3", update(sent, vec![], &[], "e1"), 3);
+        let (_, corrected) = setup
+            .corrected(second, AGAIN, wrong, Some(setup.account))
+            .unwrap();
+        let expected = if named { vec![elsewhere] } else { vec![] };
+        assert_eq!(ids(&corrected.unsure), expected, "{bank:?}");
+    }
+}
+
+#[test]
+fn the_answer_names_no_account_whose_purchases_differ() {
+    let (setup, second, wrong) = posted_again(&[1_000]);
+    let other = add_account(&setup.path, second, SAVINGS);
+    let sent = bought(SAVINGS, "savings", &[999]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d2"), 3);
+
+    let (_, corrected) = setup
+        .corrected(second, AGAIN, wrong, Some(setup.account))
+        .unwrap();
+
+    assert_eq!(corrected.unsure, []);
+    assert_eq!((setup.total(), setup.total_of(other)), (1_999, 999));
 }
 
 #[test]
@@ -1609,9 +1996,11 @@ fn a_correction_leaves_an_account_that_another_live_connection_reports() {
     setup.describe(setup.account, "First Bank", "1111");
     let sent = bought(FIRST_FEED, "one", &[1_000, 500]);
     setup.apply(update(sent, vec![], &[], "c1"), 0);
-    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    let second = super::add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    name_bank(&setup.path, second, "bank-2");
     let wrong = add_account(&setup.path, second, AGAIN);
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    journal_feed(&setup.path, other, second, "account-card");
     let sent = bought(AGAIN, "again", &[500, 700]);
     setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 1);
 
@@ -1629,6 +2018,7 @@ fn a_category_does_not_end_on_a_second_purchase_after_the_way_back() {
     let setup = setup();
     setup.describe(setup.account, "First Bank", "1111");
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    journal_feed(&setup.path, other, setup.connection, "account-card");
     let category = add_spending_category(&setup.path, "Food");
     for (minute, amount, cursor) in [(0, 600, "c1"), (1, 610, "c2")] {
         let sent = bought(FIRST_FEED, "one", &[amount]);
@@ -1850,7 +2240,9 @@ proptest! {
         let setup = setup();
         setup.describe(setup.account, "First Bank", "1111");
         let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    journal_feed(&setup.path, other, setup.connection, "account-card");
         let savings = add_closed_account(&setup.path, "Savings", "First Bank", "3333");
+    journal_feed(&setup.path, savings, setup.connection, "account-savings");
         setup.continue_account(savings, setup.connection, SAVINGS);
         let accounts = [setup.account, other];
         let mut connections = vec![(setup.connection, "item-1", 0)];

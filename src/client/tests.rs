@@ -1129,6 +1129,69 @@ fn the_other_accounts_that_may_be_wrong_are_named_without_control_characters() {
 }
 
 #[test]
+fn names_are_shown_without_characters_that_hide_or_reorder_text() {
+    let listed = LISTED
+        .replace("Travel card", "Travel\u{202e} card")
+        .replace("Credit", "Cre\u{200b}dit")
+        .replace("3333", "33\u{2066}33");
+    assert_ne!(listed, LISTED);
+    let (request, prompts) = correction(&listed, "1\n1\n");
+    assert!(request.unwrap().is_some());
+    assert!(
+        !prompts.chars().any(crate::bank_text::invisible),
+        "{prompts:?}"
+    );
+    assert!(prompts.contains("Travel card ending in 2222"), "{prompts}");
+    assert!(prompts.contains("Old card ending in 3333"), "{prompts}");
+}
+
+#[tokio::test]
+async fn bank_accounts_names_the_accounts_that_may_be_wrong_after_the_correction() {
+    let data = tempfile::tempdir().unwrap();
+    let settings = crate::settings::Settings {
+        data_dir: data.path().to_path_buf(),
+        port: 0,
+        backups_dir: data.path().join("backups"),
+        plaid_stand_in: None,
+    };
+    let answers = |data: &str| {
+        let body = format!(r#"{{"data": {data}}}"#);
+        axum::routing::post(move || std::future::ready(body))
+    };
+    let corrected = r#"{"account": 3, "unsure": [
+        {"id": 5, "name": "Third card", "institution": "Placeholder Bank", "last_four": "5555", "closed": true}
+    ]}"#;
+    let engine = axum::Router::new()
+        .route(
+            "/owner/bank_accounts",
+            answers(&format!(r#"{{"accounts": {LISTED}}}"#)),
+        )
+        .route("/owner/correct_account", answers(corrected));
+    let socket = data.path().join(crate::server::OWNER_SOCKET);
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let engine = tokio::spawn(async move { axum::serve(listener, engine).await });
+
+    let mut prompts = Vec::new();
+    let code = super::bank_accounts(
+        &settings,
+        crate::storage::ConnectionId(2),
+        &mut "1\n1\n".as_bytes(),
+        &mut prompts,
+    )
+    .await
+    .unwrap();
+    engine.abort();
+
+    let prompts = String::from_utf8(prompts).unwrap();
+    assert_eq!(code, std::process::ExitCode::SUCCESS, "{prompts}");
+    let expected = "account 5, Third card ending in 5555 at Placeholder Bank";
+    assert!(
+        prompts.ends_with(&format!("{}: {expected}\n", super::UNSURE)),
+        "{prompts}"
+    );
+}
+
+#[test]
 fn a_bank_with_no_account_says_so_and_asks_nothing() {
     let mut prompts = Vec::new();
     let request = super::ask_correction(&[], &mut Unread, &mut prompts).unwrap();
@@ -1142,7 +1205,7 @@ async fn bank_accounts_sends_the_one_correction_the_owner_chose_and_nothing_on_a
     let served = Served::start().await;
     let database = served.database();
     let connection = crate::storage::testing::add_connection(&database, "item-b", "token-b");
-    crate::storage::testing::add_account(&database, connection, "account-1");
+    let live = crate::storage::testing::add_account(&database, connection, "account-1");
     let request = crate::ops::CreateAccountRequest {
         name: "Old checking".to_owned(),
     };
@@ -1151,9 +1214,15 @@ async fn bank_accounts_sends_the_one_correction_the_owner_chose_and_nothing_on_a
         .unwrap()
         .unwrap();
     assert!(made.ok, "{}", made.body);
+    crate::storage::testing::journal_feed(&database, live, connection, "account-1");
+    let old = serde_json::from_value(made.body["data"]["id"].clone()).unwrap();
+    crate::storage::testing::journal_feed(&database, old, connection, "account-old");
     rusqlite::Connection::open(&database)
         .unwrap()
-        .execute("UPDATE accounts SET institution = 'First Bank'", [])
+        .execute(
+            "UPDATE provider_connections SET provider_institution = 'bank-1'",
+            [],
+        )
         .unwrap();
     let state = || {
         (

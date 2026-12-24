@@ -234,6 +234,32 @@ pub(crate) fn add_closed_account(
     super::AccountId(conn.last_insert_rowid())
 }
 
+/// Journals that `account` names the provider's `provider_account` of `connection` as its feed, as a sign-in does.
+pub(crate) fn journal_feed(
+    path: &Path,
+    account: super::AccountId,
+    connection: super::ConnectionId,
+    provider_account: &str,
+) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (0, 'owner', 'connect_bank')",
+        [],
+    )
+    .unwrap();
+    let batch = conn.last_insert_rowid();
+    for (field, value) in [
+        ("provider_connection", serde_json::json!(connection.0)),
+        ("provider_account", serde_json::json!(provider_account)),
+    ] {
+        conn.execute(
+            "INSERT INTO journal_entries (batch_id, account_id, field, new_value) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![batch, account.0, field, value.to_string()],
+        )
+        .unwrap();
+    }
+}
+
 /// Every sign-in session's state, and whether it holds an access token, in the order made.
 pub(crate) fn sign_ins(path: &Path) -> Vec<(String, bool)> {
     let conn = Connection::open(path).unwrap();

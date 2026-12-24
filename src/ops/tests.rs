@@ -1472,10 +1472,12 @@ async fn run(
                 &format!("item-correct-{}", caller_name(&caller)),
                 "token",
             );
+            let from = storage::testing::add_account(&path, connection, "account-1");
+            storage::testing::journal_feed(&path, from, connection, "account-1");
             let request = super::CorrectAccountRequest {
                 connection,
                 provider_account: "account-1".to_owned(),
-                from: storage::testing::add_account(&path, connection, "account-1"),
+                from,
                 to: None,
             };
             super::correct_account(database, caller, request, now)
