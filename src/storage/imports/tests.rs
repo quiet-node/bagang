@@ -3546,6 +3546,39 @@ fn left_transactions(left: Vec<crate::storage::journal::Record>) -> Vec<i64> {
         .collect()
 }
 
+/// Checks that the undo of the exclusion `target` left only transactions whose category the exclusion had taken along and a later change replaced, by `journal`, the entries from before that undo.
+fn assert_changed_since(
+    journal: &[crate::storage::testing::StoredEntry],
+    target: crate::storage::BatchId,
+    left: &[i64],
+) {
+    let value = |text: &Option<String>| -> serde_json::Value {
+        serde_json::from_str(text.as_deref().unwrap_or("null")).unwrap()
+    };
+    for transaction in left {
+        let categories: Vec<_> = journal
+            .iter()
+            .filter(|entry| {
+                entry.record == ("transaction_id", *transaction)
+                    && entry.field.as_deref() == Some("category")
+            })
+            .collect();
+        let taken_along = categories.iter().rfind(|entry| entry.batch == target.0);
+        let last = categories.last();
+        assert!(
+            taken_along.is_some_and(|taken| {
+                last.is_some_and(|last| {
+                    let (taken, now) = (value(&taken.new), value(&last.new));
+                    last.batch > target.0
+                        && (&taken["category"], &taken["set_by"])
+                            != (&now["category"], &now["set_by"])
+                })
+            }),
+            "the undo of {target:?} left {transaction}, whose category did not change since: {last:?}"
+        );
+    }
+}
+
 /// A file row, excluded, then two provider copies of the same purchase, the first linked to the row, the second categorized, and the provider's removal of that first copy. Returns the exclusion's batch, and the category and the batch that set it.
 fn excluded_row_then_a_provider_removal(
     setup: &Setup,
@@ -5181,8 +5214,13 @@ enum OwnerStep {
     Undo(crate::storage::BatchId),
 }
 
-/// Applies `step` with `database` and, when it is accepted, brings `model` up to date. A refusal comes back as its error.
-fn apply(database: &Database, model: &mut Model, step: OwnerStep) -> Result<(), StorageError> {
+/// Applies `step` with `database`, the one at `copy`, and, when it is accepted, brings `model` up to date. A refusal comes back as its error.
+fn apply(
+    database: &Database,
+    copy: &Path,
+    model: &mut Model,
+    step: OwnerStep,
+) -> Result<(), StorageError> {
     match step {
         OwnerStep::Exclude(import) => {
             let (batch, changed) = database
@@ -5199,13 +5237,14 @@ fn apply(database: &Database, model: &mut Model, step: OwnerStep) -> Result<(), 
             }
         }
         OwnerStep::Undo(target) => {
+            let journal = entries(copy);
             let (_, undone) = database
                 .write(owner(Operation::Undo), Mode::Save, move |journal| {
                     journal.owner_undo(target)
                 })
                 .blocking_recv()
                 .unwrap()?;
-            left_transactions(undone.left);
+            assert_changed_since(&journal, target, &left_transactions(undone.left));
             if let Some(place) = model
                 .exclusions
                 .iter()
@@ -5330,7 +5369,7 @@ fn apply_hinted(
     step: OwnerStep,
     depth: usize,
 ) -> Result<(), TestCaseError> {
-    match apply(database, model, step) {
+    match apply(database, copy, model, step) {
         Ok(()) => Ok(()),
         Err(error) => follow(database, copy, model, step, &error, depth),
     }
@@ -6041,8 +6080,10 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 if !exclusions.is_empty() {
                     let (batch, place) = exclusions[chosen % exclusions.len()];
                     let before = setup.snapshot();
+                    let journal = entries(path(&setup));
                     match setup.undo_exclusion_leaving(batch) {
-                        Ok(_) => {
+                        Ok((_, left)) => {
+                            assert_changed_since(&journal, batch, &left);
                             exclusions.retain(|exclusion| exclusion.0 != batch);
                             imports[place].2 = true;
                         }
