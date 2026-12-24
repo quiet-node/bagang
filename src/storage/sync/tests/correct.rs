@@ -3635,9 +3635,12 @@ fn kinds() -> Vec<(&'static str, Vec<Changes>)> {
     ]
 }
 
+/// What a live provider link reports: whether its transaction is in the first account, its amount, date and state, whether it counts, and the link's connection, provider account and identifier.
+type Report = (bool, i64, Option<String>, String, bool, i64, String, String);
+
 impl Setup {
-    /// What each live provider link reports: whether its transaction is in the first account, its amount, date and state, whether it counts, and the link's connection, provider account and identifier.
-    fn seen(&self) -> Vec<(bool, i64, Option<String>, String, bool, i64, String, String)> {
+    /// What each live provider link reports.
+    fn seen(&self) -> Vec<Report> {
         let conn = self.raw();
         let mut statement = conn
             .prepare(
