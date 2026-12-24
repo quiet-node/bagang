@@ -902,9 +902,10 @@ done
 nogit=
 make_crate b-passes
 bump
-export GIT_TEST_ASSUME_DIFFERENT_OWNER=1
+# Without the git config of the machine: it can trust every folder (`safe.directory = *`), and git then refuses none.
+export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 expect_no_build "git refuses the repository of another account" "dubious ownership"
-unset GIT_TEST_ASSUME_DIFFERENT_OWNER
+unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL
 FAKE='echo "ran: $*"; [ "$1" != test ] || exit 101'
 make_crate b-passes
 bump
