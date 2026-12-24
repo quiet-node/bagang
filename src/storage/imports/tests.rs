@@ -5150,6 +5150,72 @@ fn the_undo_that_counts_one_purchase_as_two_carries_its_category_to_one_of_them(
     assert_eq!(each_copy(&setup), on_the_third((3, 1350)));
 }
 
+/// Two purchases count on the third and the fourth copy, each with the same category. The undo brings back the file that reports two, on the first two copies: each takes the category of one that no longer counts, so neither purchase loses its own. The undo of the other exclusion gives back the state before both.
+#[test]
+fn the_undo_that_moves_two_purchases_carries_the_category_of_each() {
+    let setup = setup();
+    let bank = setup.bank();
+    let four = equal_rows(&setup, &bank, 4);
+    let two = equal_rows(&setup, &bank, 2);
+    setup.sync(
+        &bank,
+        equal_purchases("acct-1", &["p-1", "p-2", "p-3", "p-4"]),
+    );
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup.provider_update(&bank, vec![], &["p-2"]);
+    let key = agent_key(&setup.path);
+    agent_classify(&setup, key, TransactionId(3), 1);
+    agent_classify(&setup, key, TransactionId(4), 1);
+    let on_the_last_two = |counted| {
+        (
+            named(&[(3, "p-3"), (4, "p-4")]),
+            vec![None, None, Some(1), Some(1)],
+            counted,
+        )
+    };
+    assert_eq!(each_copy(&setup), on_the_last_two((4, 1800)));
+    let of_two = accepted_exclusion(&setup, two);
+    assert_eq!(each_copy(&setup), on_the_last_two((4, 1800)));
+    let of_four = accepted_exclusion(&setup, four);
+    assert_eq!(each_copy(&setup), on_the_last_two((2, 900)));
+
+    setup.undo_exclusion(of_two).unwrap();
+    assert_eq!(
+        each_copy(&setup),
+        (named(&[(1, "p-4"), (2, "p-3")]), vec![Some(1); 4], (2, 900))
+    );
+
+    setup.undo_exclusion(of_four).unwrap();
+    assert_eq!(each_copy(&setup), on_the_last_two((4, 1800)));
+}
+
+/// Two feeds each report another copy of the file's two purchases, and the copies hold different categories. Without the file one purchase counts, with the category of the copy that stays. The other copy keeps its own category outside the totals, and the undo counts it again.
+#[test]
+fn an_exclusion_that_counts_two_categories_as_one_purchase_drops_neither() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(&bank, equal_purchases("acct-1", &["p-1", "p-2"]));
+    let import = two_file_purchases_at_450(&setup, &bank);
+    setup.start_feed(&bank, "acct-2");
+    setup.sync(&bank, equal_purchases("acct-2", &["n-1"]));
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    let key = agent_key(&setup.path);
+    agent_classify(&setup, key, TransactionId(1), 1);
+    agent_classify(&setup, key, TransactionId(2), 2);
+    let both = vec![Some(1), Some(2)];
+    let before = (named(&[(1, "n-1"), (2, "p-2")]), both.clone(), (2, 900));
+    assert_eq!(each_copy(&setup), before);
+
+    let exclusion = accepted_exclusion(&setup, import);
+    assert_eq!(
+        each_copy(&setup),
+        (named(&[(1, "n-1"), (1, "p-2")]), both, (1, 450))
+    );
+
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(each_copy(&setup), before);
+}
+
 /// The first undo leaves the category an agent changed on the copy the exclusion carried it to, and names that copy. The second exclusion carried nothing there, so its undo changes nothing on the copies and names none: an owner is told once of each purchase that is left.
 #[test]
 fn the_undo_of_a_second_exclusion_does_not_name_again_a_category_the_first_undo_left() {
