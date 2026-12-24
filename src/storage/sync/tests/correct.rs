@@ -1394,7 +1394,7 @@ fn an_answer_that_moves_no_purchase_is_kept_for_a_removed_connection_and_a_close
     let (setup, other) = withdrawn();
     let bank = setup.connection;
     setup.remove(bank, 2);
-    let mut feeds = setup.feeds();
+    let given = setup.feeds()[0].clone();
 
     let (batch, joined) = setup
         .correct(bank, FIRST_FEED, setup.account, Some(other))
@@ -1403,7 +1403,7 @@ fn an_answer_that_moves_no_purchase_is_kept_for_a_removed_connection_and_a_close
     assert!(batch.is_some());
     assert_eq!(joined, other);
     assert_eq!(setup.row(bank, FIRST_FEED).account.id, other);
-    feeds.reverse();
+    let feeds = vec![(true, None, None), given];
     assert_eq!((setup.feeds(), setup.total()), (feeds, 0));
 }
 

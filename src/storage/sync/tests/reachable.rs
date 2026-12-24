@@ -1108,3 +1108,114 @@ fn reachable_trace() {
         }
     }
 }
+
+/// Temporary: the acts of the history that `seed` makes.
+fn made(seed: u64) -> Vec<Act> {
+    let mut bytes = [0_u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    let rng = proptest::test_runner::TestRng::from_seed(
+        proptest::test_runner::RngAlgorithm::ChaCha,
+        &bytes,
+    );
+    let mut runner = proptest::test_runner::TestRunner::new_with_rng(
+        proptest::test_runner::Config::default(),
+        rng,
+    );
+    acts().new_tree(&mut runner).unwrap().current()
+}
+
+/// Temporary: every history that is one step shorter or simpler than `acts`.
+fn simpler(acts: &[Act]) -> Vec<Vec<Act>> {
+    let mut all = Vec::new();
+    for at in 0..acts.len() {
+        let mut one = acts.to_vec();
+        one.remove(at);
+        all.push(one);
+    }
+    for (at, act) in acts.iter().enumerate() {
+        let mut put = |act: Act| {
+            let mut one = acts.to_vec();
+            one[at] = act;
+            all.push(one);
+        };
+        match act {
+            Act::Sync(bank, words) => {
+                for word in 0..words.len() {
+                    let mut fewer = words.clone();
+                    fewer.remove(word);
+                    put(Act::Sync(*bank, fewer));
+                }
+                for (word, said) in words.iter().enumerate() {
+                    let plain = match said {
+                        Word::Report(purchase, side, amount, true) => {
+                            Word::Report(*purchase, *side, *amount, false)
+                        }
+                        Word::Post(purchase, side, amount) => {
+                            Word::Report(*purchase, *side, *amount, false)
+                        }
+                        _ => continue,
+                    };
+                    let mut plainer = words.clone();
+                    plainer[word] = plain;
+                    put(Act::Sync(*bank, plainer));
+                }
+            }
+            Act::Connect {
+                named,
+                answers,
+                again: true,
+            } => put(Act::Connect {
+                named: *named,
+                answers: *answers,
+                again: false,
+            }),
+            Act::Correct {
+                feed,
+                to,
+                back: true,
+            } => put(Act::Correct {
+                feed: *feed,
+                to: *to,
+                back: false,
+            }),
+            _ => {}
+        }
+    }
+    all
+}
+
+/// Temporary: shortens each history of `REACH_SHORTEN` as far as one still counts a purchase beside the ones that the plain limits allow, and writes what it counts after each act.
+#[test]
+fn reachable_shorter() {
+    let Ok(seeds) = std::env::var("REACH_SHORTEN") else {
+        return;
+    };
+    for seed in seeds.split(' ') {
+        let mut acts = made(seed.parse().unwrap());
+        if std::env::var("REACH_UNCORRECTED").is_ok() {
+            acts.retain(|act| !matches!(act, Act::Correct { .. }));
+        }
+        let shape = |acts: &[Act]| {
+            let (world, wrong) = run(acts.to_vec());
+            (wrong.is_some(), world.beside)
+        };
+        let first = shape(&acts);
+        println!("SHORT {seed}: wrong {}, beside {:?}", first.0, first.1);
+        if first == (false, [false, false]) {
+            continue;
+        }
+        while let Some(shorter) = simpler(&acts).into_iter().find(|one| shape(one) == first) {
+            acts = shorter;
+        }
+        for upto in 1..=acts.len() {
+            let (world, wrong) = run(acts[..upto].to_vec());
+            let rows = world.rows();
+            println!(
+                "SHORT {seed}: {:?} gives {rows:?}, beside {:?}{}",
+                acts[upto - 1],
+                world.beside,
+                wrong.map_or_else(String::new, |(_, why, _)| format!(", WRONG: {why}"))
+            );
+        }
+    }
+}
