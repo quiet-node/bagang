@@ -2715,12 +2715,16 @@ fn accounts_with_pending(setup: &Setup) -> Vec<AccountId> {
 #[test]
 fn a_purchase_sent_again_as_pending_leaves_the_removed_banks_one_once_corrected() {
     for older_moves in [false, true] {
-        let (setup, second, other) = overlapping();
+        let setup = setup();
+        let third = super::add_connection(&setup.path, "item-3", "access-sandbox-three");
+        let other = add_account(&setup.path, third, "account-other");
         let sent = update(bought(FIRST_FEED, "p", &[10_000]), vec![], &[], "c1");
         setup.apply(sent, 0);
         setup.remove(setup.connection, 1);
+        name_bank(&setup.path, third, "bank-1");
+        setup.remove(third, 1);
+        let second = super::add_connection(&setup.path, "item-2", "access-sandbox-two");
         name_bank(&setup.path, second, "bank-1");
-        setup.continue_account(other, second, "account-unused");
         setup.continue_account(setup.account, second, AGAIN);
         let sent = update(bought(AGAIN, "q", &[10_000]), vec![], &[], "d1");
         setup.send(second, "item-2", sent, 2);
@@ -2835,6 +2839,192 @@ fn an_equal_purchase_of_a_second_connection_answered_as_the_replaced_account_cou
         .correct(second, AGAIN, new, Some(setup.account))
         .unwrap();
     assert_eq!(setup.total(), 500);
+}
+
+#[test]
+fn a_purchase_the_bank_moved_goes_with_its_later_name_and_not_with_the_account_it_left() {
+    let setup = setup();
+    let left = add_account(&setup.path, setup.connection, "account-left");
+    let say = |feed: &str, identifier: &str, amount: i64, minute: i64| {
+        let cursor = format!("c{minute}");
+        let sent = vec![sent_by(feed, identifier, amount)];
+        setup.apply(update(vec![], sent, &[], &cursor), minute);
+    };
+    let totals = || [setup.total_of(setup.account), setup.total_of(left)];
+
+    say("account-left", "shared", 500, 0);
+    say("account-left", "a", 900, 1);
+    say(FIRST_FEED, "shared", 900, 2);
+    assert_eq!(totals(), [900, 900]);
+    setup.continue_account(setup.account, setup.connection, NEW_FEED);
+    say(NEW_FEED, "b", 500, 3);
+    say(NEW_FEED, "p", 900, 4);
+    assert_eq!(totals(), [1_400, 900]);
+
+    setup.apply(update(vec![], vec![], &["p"], "c5"), 5);
+
+    assert_eq!(totals(), [500, 900]);
+}
+
+#[test]
+fn a_purchase_withdrawn_under_its_later_name_first_stays_withdrawn_when_that_name_comes_and_goes() {
+    let setup = setup();
+    let sent = vec![sent_by(FIRST_FEED, "p", 600)];
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    setup.continue_account(setup.account, setup.connection, NEW_FEED);
+    let again = || vec![sent_by(NEW_FEED, "q", 600)];
+    setup.apply(update(again(), vec![], &[], "c2"), 1);
+    assert_eq!(setup.total(), 600);
+    setup.apply(update(vec![], vec![], &["q"], "c3"), 2);
+    setup.apply(update(vec![], vec![], &["p"], "c4"), 3);
+    assert_eq!(setup.total(), 0);
+    setup.apply(update(again(), vec![], &[], "c5"), 4);
+    assert_eq!(setup.total(), 600);
+    setup.continue_account(setup.account, setup.connection, "account-newest");
+
+    setup.apply(update(vec![], vec![], &["q"], "c6"), 5);
+
+    assert_eq!(setup.total(), 0);
+}
+
+#[test]
+fn a_removed_banks_purchase_stays_when_the_next_bank_moves_replaces_and_withdraws_its_own() {
+    let setup = setup();
+    let sent = update(bought(FIRST_FEED, "a", &[10_000]), vec![], &[], "c1");
+    setup.apply(sent, 0);
+    setup.remove(setup.connection, 1);
+    let second = super::add_connection(&setup.path, "item-2", "access-sandbox-two");
+    name_bank(&setup.path, second, "bank-1");
+    setup.continue_account(setup.account, second, AGAIN);
+    let moved = add_account(&setup.path, second, "account-moved");
+    let sent = update(bought(AGAIN, "p", &[10_000]), vec![], &[], "d1");
+    setup.send(second, "item-2", sent, 2);
+    let sent = update(vec![], bought("account-moved", "p", &[10_000]), &[], "d2");
+    setup.send(second, "item-2", sent, 3);
+    let (_, own) = setup.correct(second, "account-moved", moved, None).unwrap();
+    setup.continue_account(own, second, "account-moved-again");
+    setup.send(second, "item-2", update(vec![], vec![], &["p-0"], "d3"), 4);
+
+    let (_, new) = setup.correct(second, AGAIN, setup.account, None).unwrap();
+
+    assert_eq!(
+        [setup.account, moved, own, new].map(|account| setup.total_of(account)),
+        [10_000, 0, 0, 0]
+    );
+}
+
+/// The bank reports a purchase of `cents` under `feed` and the identifier `<name>-0`, at `minute`.
+fn report(setup: &Setup, feed: &str, name: &str, cents: i64, minute: i64) {
+    let sent = bought(feed, name, &[cents]);
+    setup.apply(update(vec![], sent, &[], &format!("c{minute}")), minute);
+}
+
+#[test]
+fn a_purchase_moved_on_to_a_third_account_still_counts_where_a_replaced_feed_reported_it() {
+    let setup = setup();
+    let second = add_account(&setup.path, setup.connection, "account-second");
+    let third = add_account(&setup.path, setup.connection, "account-third");
+    report(&setup, "account-second", "p", 10_000, 0);
+    report(&setup, "account-second", "q", 10_000, 1);
+    report(&setup, FIRST_FEED, "q", 10_000, 2);
+    setup.continue_account(setup.account, setup.connection, NEW_FEED);
+    report(&setup, NEW_FEED, "again", 10_000, 3);
+    report(&setup, "account-third", "again", 10_000, 4);
+    let accounts = [setup.account, second, third];
+    let before = accounts.map(|account| setup.total_of(account));
+
+    let (_, new) = setup
+        .correct(setup.connection, FIRST_FEED, setup.account, None)
+        .unwrap();
+
+    assert_eq!(before, [0, 10_000, 10_000]);
+    assert_eq!(
+        [setup.account, second, third, new].map(|account| setup.total_of(account)),
+        [0, 10_000, 10_000, 10_000]
+    );
+}
+
+#[test]
+fn a_new_amount_reaches_a_purchase_that_moved_twice_with_a_replaced_feed_in_between() {
+    let setup = setup();
+    let second = add_account(&setup.path, setup.connection, "account-second");
+    let third = add_account(&setup.path, setup.connection, "account-third");
+    report(&setup, "account-third", "p", 10_000, 0);
+    report(&setup, "account-second", "p", 10_000, 1);
+    setup.continue_account(second, setup.connection, "account-second-again");
+    report(&setup, "account-second-again", "again", 10_000, 2);
+    report(&setup, FIRST_FEED, "again", 10_000, 3);
+
+    report(&setup, FIRST_FEED, "again", 900, 4);
+
+    assert_eq!(
+        [setup.account, second, third].map(|account| setup.total_of(account)),
+        [900, 0, 0]
+    );
+}
+
+#[test]
+fn a_purchase_withdrawn_under_two_names_of_replaced_feeds_stays_withdrawn_after_a_correction() {
+    let setup = setup();
+    let second = add_account(&setup.path, setup.connection, "account-second");
+    report(&setup, "account-second", "p", 10_000, 0);
+    setup.continue_account(second, setup.connection, "account-second-again");
+    report(&setup, "account-second-again", "again", 10_000, 1);
+    report(&setup, FIRST_FEED, "again", 10_000, 2);
+    setup.continue_account(setup.account, setup.connection, NEW_FEED);
+    setup.apply(update(vec![], vec![], &["again-0", "p-0"], "c3"), 3);
+    setup.remove(setup.connection, 4);
+
+    let (_, new) = setup
+        .correct(setup.connection, "account-second", second, None)
+        .unwrap();
+
+    assert_eq!(
+        [setup.account, second, new].map(|account| setup.total_of(account)),
+        [0, 0, 0]
+    );
+}
+
+#[test]
+fn a_purchase_withdrawn_under_its_new_name_only_counts_again_for_the_replaced_feed_alone() {
+    let setup = setup();
+    let second = add_account(&setup.path, setup.connection, "account-second");
+    report(&setup, FIRST_FEED, "p", 10_000, 0);
+    report(&setup, "account-second", "p", 10_000, 1);
+    setup.continue_account(second, setup.connection, "account-second-again");
+    report(&setup, "account-second-again", "again", 10_000, 2);
+    setup.apply(update(vec![], vec![], &["again-0"], "c3"), 3);
+    let before = [setup.account, second].map(|account| setup.total_of(account));
+
+    let (_, new) = setup
+        .correct(setup.connection, "account-second", second, None)
+        .unwrap();
+
+    assert_eq!(before, [0, 0]);
+    assert_eq!(
+        [setup.account, second, new].map(|account| setup.total_of(account)),
+        [0, 0, 10_000]
+    );
+}
+
+#[test]
+fn a_purchase_moved_there_and_back_under_a_new_name_counts_once_after_a_correction() {
+    let setup = setup();
+    let moved = add_account(&setup.path, setup.connection, "account-moved");
+    report(&setup, "account-moved", "a", 10_000, 0);
+    report(&setup, FIRST_FEED, "a", 10_000, 1);
+    setup.continue_account(setup.account, setup.connection, NEW_FEED);
+    report(&setup, NEW_FEED, "b", 10_000, 2);
+    report(&setup, "account-moved", "b", 10_000, 3);
+
+    let (_, new) = setup
+        .correct(setup.connection, "account-moved", moved, None)
+        .unwrap();
+
+    assert_eq!(
+        [setup.account, moved, new].map(|account| setup.total_of(account)),
+        [0, 0, 10_000]
+    );
 }
 
 #[test]

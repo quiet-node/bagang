@@ -1,0 +1,83 @@
+# S1 0 for 100: a purchase travels on to a third account that holds none of its old feeds; the bank never withdraws P2.q under P1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+name 1
+sync 1 P2/P2.p/100
+= 0 100 0
+sync 1 P2/P2.q/100
+= 0 200 0
+sync 1 P1/P2.q/100
+= 100 100 0
+open 0 1 P1n
+sync 1 P1n/P1n.q/100
+= 100 100 0
+sync 1 P3/P1n.q/100
+= 0 100 100
+
+# S2 109 for 9: a purchase moved, its account's feed was replaced, it moved on, then its amount changed
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 P2/P3.p/100
+= 0 100 0
+open 1 1 P2n
+sync 1 P2n/P2n.p/100
+= 0 100 0
+sync 1 P1/P2n.p/100
+= 100 0 0
+sync 1 P1/P2n.p/9
+= 9 0 0
+
+# S3 too high: the bank withdraws both identifiers itself, under replaced feeds, in one update
+connection 1
+new 1 P1
+new 1 P2
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+open 1 1 P2n
+sync 1 P2n/P2n.p/100
+= 0 100
+sync 1 P1/P2n.p/100
+= 100 0
+open 0 1 P1n
+sync 1 -P2n.p -P2.p
+= 0 0
+remove 1
+= 0 0
+
+# S4 the careful one: the bank withdraws only the new identifier P2n.p; P1.p, last said under P2, is never withdrawn, so P2 alone in its own account counts it
+connection 1
+new 1 P1
+new 1 P2
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P2/P1.p/100
+= 0 100
+open 1 1 P2n
+sync 1 P2n/P2n.p/100
+= 0 100
+sync 1 -P2n.p
+= 0 0
+
+# S5 two equal purchases p and q, no replaced identifier: the removed connection reported both and never withdrew p, the new one sends only q and withdraws it: p stays, right 100 at the end
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100 P1/P1.q/100
+= 200
+remove 1
+connection 2
+open 0 2 Q2
+name 2
+sync 2 Q2/Q2.q/100
+= 200
+sync 2 -Q2.q
+= 100

@@ -73,7 +73,7 @@ jobs:
       fail-fast: false
       max-parallel: 14
       matrix:
-        job: [live-fin, live-main, fixed, random-listed, random-among, random-three, hist-all3, hist-v2, hist-part3, hist-part4, hist-part5, hist-part6, hist-part6-main, hist-part8, hist-part8-main, look-old-part8, pr-part8, hist-part7, hist-part7-main, red-old-part7, pr-part7, cost-1000, cost-10000, same-0, same-1, red-old-fixed, red-old-listed, red-old-among, red-old-part4, red-old-part5, look-switch-fixed, look-switch-random, missing-program, pr-all3, pr-v2, pr-part3, pr-part4, pr-part5, pr-part6, pr-same]
+        job: [look9-fin, look9-main, red-ended, red-closed, judge-fin, judge-main, judge-read, look-reading, hist-part9, red-word, red-below, red-late, live-fin, live-main, fixed, random-listed, random-among, random-three, hist-all3, hist-v2, hist-part3, hist-part4, hist-part5, hist-part6, hist-part6-main, hist-part8, hist-part8-main, look-old-part8, pr-part8, hist-part7, hist-part7-main, red-old-part7, pr-part7, cost-1000, cost-10000, same-0, same-1, red-old-fixed, red-old-listed, red-old-among, red-old-part4, red-old-part5, look-switch-fixed, look-switch-random, missing-program, pr-all3, pr-v2, pr-part3, pr-part4, pr-part5, pr-part6, pr-same]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

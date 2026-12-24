@@ -2,7 +2,7 @@
 
 mod correct;
 pub(crate) use correct::BankAccount;
-pub(super) use correct::Silent;
+pub(super) use correct::Moment;
 
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
 use super::refusals::{self, NewRefusal, Resolution};
@@ -1143,7 +1143,7 @@ impl Journal<'_> {
         Ok(reports)
     }
 
-    /// Whether `link` goes along with what `connection` says now under `identifier`, another name (ADR-0006 decision 14). A report of another connection goes along only once that connection is removed: until then it can still withdraw its own purchase, also one of a replaced feed, so its silence means the purchase is still there. One of the same connection goes along only when no account names its feed and its identifier is an earlier name of the purchase: the provider speaks for the whole connection, so only a feed that was replaced is silent. While a correction says again what a feed said, both are asked of the moment it was said.
+    /// Whether `link` goes along with what `connection` says now under `identifier`, another name (ADR-0006 decision 14). A report of another connection goes along only once that connection is removed: until then it can still withdraw its own purchase, also one of a replaced feed, so its silence means the purchase is still there. One of the same connection goes along only when no feed [`Self::stands`] for it any more and its identifier is an earlier name of the purchase: the provider speaks for the whole connection, so only a feed that was replaced is silent. While a correction says again what a feed said, both are asked of the moment it was said.
     fn goes_along(
         &self,
         link: &ProviderLink,
@@ -1151,8 +1151,8 @@ impl Journal<'_> {
         identifier: &str,
     ) -> Result<bool, StorageError> {
         if link.connection != connection {
-            return match &self.silent {
-                Some(silent) => Ok(silent.removed(link.connection)),
+            return match &self.moment {
+                Some(moment) => Ok(moment.removed(link.connection)),
                 None => Ok(self.tx.query_row(
                     "SELECT removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
                     [link.connection.0],
@@ -1160,41 +1160,83 @@ impl Journal<'_> {
                 )?),
             };
         }
-        let replaced = match &self.silent {
-            Some(silent) => silent.replaced(link.feed()),
-            None => self.account_of(connection, &link.account)?.is_none(),
-        };
-        Ok(replaced && self.earlier_name(connection, &link.identifier, identifier)?)
+        if std::env::var("WORD").is_ok() {
+            let replaced = match &self.moment {
+                Some(moment) => moment.replaced(link.feed()),
+                None => self.account_of(connection, &link.account)?.is_none(),
+            };
+            return Ok(replaced && self.earlier_name(connection, &link.identifier, identifier)?);
+        }
+        Ok(!self.stands(link)? && self.earlier_name(connection, &link.identifier, identifier)?)
     }
 
-    /// Whether `name` can be what an older feed of `connection` called the purchase it now reports under `identifier`: every feed that ever sent `name` is older than every feed that sent `identifier`. A feed is as old as its first link under the identifier. Any other two identifiers name two purchases.
+    /// Whether a feed still stands for what its connection says of the transaction of `link` under that link's identifier: the feed of one of these reports belongs to the account that holds the transaction. After the bank moved a purchase between two accounts, the report of the account it left says nothing.
+    fn stands(&self, link: &ProviderLink) -> Result<bool, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT same.provider_account, transactions.account_id
+             FROM transaction_links AS own
+             JOIN transactions ON transactions.id = own.transaction_id
+             JOIN transaction_links AS same
+                 ON same.transaction_id = own.transaction_id
+                     AND same.provider_connection_id = own.provider_connection_id
+                     AND same.source_identifier = own.source_identifier
+                     AND same.removed_at IS own.removed_at
+             WHERE own.id = ?1",
+        )?;
+        let reports = statement.query_map([link.link.0], |row| {
+            Ok((row.get::<_, String>(0)?, AccountId(row.get(1)?)))
+        })?;
+        for report in reports {
+            let (feed, account) = report?;
+            let belongs = match &self.moment {
+                Some(moment) => moment.belongs(
+                    Feed {
+                        connection: link.connection,
+                        account: &feed,
+                    },
+                    account,
+                ),
+                None => self.account_of(link.connection, &feed)? == Some(account),
+            };
+            if belongs {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `name` can be what an older feed of `connection` called the purchase it now reports under `identifier`: every feed that ever sent `name` is older than every feed that sent `identifier`, by the links made so far, or made by the moment that a correction says again. A feed is as old as its first link under the identifier. Any other two identifiers name two purchases.
     fn earlier_name(
         &self,
         connection: ConnectionId,
         name: &str,
         identifier: &str,
     ) -> Result<bool, StorageError> {
+        let (newest, start) = match &self.moment {
+            Some(moment) if std::env::var("LATE").is_err() => moment.links(),
+            Some(_) => (i64::MAX, i64::MAX),
+            None => (i64::MAX, i64::MAX),
+        };
         Ok(self.tx.query_row(
-            "SELECT NOT EXISTS (
-                 SELECT 1 FROM transaction_links AS named
-                 WHERE named.provider_connection_id = ?1 AND named.source_identifier = ?2
+            "WITH links AS (
+                 SELECT id, provider_account, source_identifier FROM transaction_links
+                 WHERE provider_connection_id = ?1 AND source_identifier IN (?2, ?3) AND (id <= ?4 OR id > ?5)
+             )
+             SELECT NOT EXISTS (
+                 SELECT 1 FROM links AS named
+                 WHERE named.source_identifier = ?2
                      AND (
                          EXISTS (
-                             SELECT 1 FROM transaction_links AS own
-                             WHERE own.provider_connection_id = ?1 AND own.source_identifier = ?3
-                                 AND own.provider_account = named.provider_account
+                             SELECT 1 FROM links AS own
+                             WHERE own.source_identifier = ?3 AND own.provider_account = named.provider_account
                          )
                          OR (
-                             SELECT min(first.id) FROM transaction_links AS first
-                             WHERE first.provider_connection_id = ?1 AND first.source_identifier = ?2
-                                 AND first.provider_account = named.provider_account
-                         ) > (
-                             SELECT min(own.id) FROM transaction_links AS own
-                             WHERE own.provider_connection_id = ?1 AND own.source_identifier = ?3
-                         )
+                             SELECT min(first.id) FROM links AS first
+                             WHERE first.source_identifier = ?2 AND first.provider_account = named.provider_account
+                         ) > (SELECT min(own.id) FROM links AS own WHERE own.source_identifier = ?3)
                      )
              )",
-            params![connection.0, name, identifier],
+            params![connection.0, name, identifier, newest, start],
             |row| row.get(0),
         )?)
     }

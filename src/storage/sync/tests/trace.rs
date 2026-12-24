@@ -42,6 +42,8 @@ fn trace(seed: u64) -> String {
     ];
     // The connection and feed that each account names.
     let mut named: [Option<(usize, usize)>; 2] = [Some((0, 0)), Some((0, 1))];
+    // The account that each feed was given to first.
+    let mut held = std::collections::BTreeMap::from([((0, 0), 0), ((0, 1), 1)]);
     let name = |feed: (usize, usize)| {
         if feed == (0, 0) {
             FIRST_FEED.to_owned()
@@ -108,9 +110,14 @@ fn trace(seed: u64) -> String {
             }
             15..=17 => {
                 let feed = (random.below(3), random.below(3));
-                if removed[feed.0] || named.contains(&Some(feed)) {
+                // The bank never gives an identifier of one account to another one.
+                if removed[feed.0] || held.get(&feed).is_some_and(|held| *held != account) {
                     continue;
                 }
+                if named.contains(&Some(feed)) {
+                    continue;
+                }
+                held.insert(feed, account);
                 let _ = write!(line, " name{account}{feed:?}");
                 setup.raw().execute(
                     "UPDATE accounts SET closed = 0, provider_connection_id = ?1, provider_account = ?2 WHERE id = ?3",

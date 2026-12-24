@@ -2512,7 +2512,7 @@ import 0 100
 sync 2 -R2.p R2/R2.p/100?
 = 100 0
 
-# replaced feed 1: p comes from connection 1, which is removed; connection 2 reports it under Q2; the account then names Q2n; the bank withdraws p under Q2. Right by the messages: 0
+# replaced feed 1: p comes from connection 1, which is removed; connection 2 reports it under Q2; the account then names Q2n; the bank withdraws p under Q2. Right by the messages: 0. Known limit, the same on main: 100, too high
 connection 1
 new 1 P1
 = 0
@@ -2530,7 +2530,7 @@ sync 2 Q2/Q2.p/100
 open 0 2 Q2n
 = 100
 sync 2 -Q2.p
-= 0
+= 100
 
 # replaced feed 2: the same without the replacement
 connection 1

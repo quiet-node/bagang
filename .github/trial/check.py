@@ -20,7 +20,7 @@ PENDING = {
     C + "a_purchase_sent_again_as_pending_leaves_the_removed_banks_one_once_corrected": ("[0, 0, 0]", "[0, 10000, 0]"),
     C + "a_purchase_sent_again_as_pending_leaves_the_replaced_accounts_one_once_corrected": ("[0, 0]", "[0, 10000]"),
     C + "a_purchase_sent_as_pending_before_the_other_connection_was_removed_leaves_that_ones_purchase": ("[10000, 0, 10000]", "[10000, 10000, 10000]"),
-    C + "a_purchase_that_was_pending_when_its_connection_was_removed_stays_uncounted_after_a_correction": ("[0, 10000, 0]", "[0, 0, 0]"),
+    C + "a_purchase_that_was_pending_when_its_connection_was_removed_stays_uncounted_after_a_correction": ("[0, 10000, 10000]", "[0, 0, 0]"),
 }
 bad = []
 
@@ -33,8 +33,9 @@ def fail(why):
 def run(variant, args, env):
     """The output of the variant's tests. A missing program ends the job."""
     # `old` is the same program with the replay from before the fix, and `sw` is it with single rules switched off.
-    program = f"bin/tb_{'fin' if variant in ('old', 'sw') else variant}"
+    program = f"bin/tb_{'fin' if variant in ('old', 'sw', 'read') else variant}"
     env = {**env, "PENDING": "old"} if variant == "old" else env
+    env = {**env, "READ": "1"} if variant == "read" else env
     if not os.path.isfile(program):
         sys.exit(f"NOT PROVEN: the program {program} is missing")
     os.chmod(program, 0o755)
@@ -80,6 +81,14 @@ def red(variant, expected, env=None):
         print("  ", name.removeprefix(C), done.get(name), got)
         if done.get(name) != "FAILED" or got != wanted:
             fail(f"{variant}: {name} should fail with {wanted}")
+
+
+def red_assert(name, assertion, env):
+    """The test must fail at this plain assertion once the switch takes the fix away."""
+    _, done, said = results("sw", [name], env=env, more=["--exact"])
+    print(said.get(name, "")[:600])
+    if done.get(name) != "FAILED" or f"assertion failed: {assertion}" not in said.get(name, ""):
+        fail(f"{name} should fail at {assertion}")
 
 
 def red_random(variant, name, env, word):
@@ -169,9 +178,21 @@ JOBS = {
     "hist-part7-main": lambda: histories("main", "part7m"),
     "red-old-part7": lambda: histories("old", "part7", faulty=True),
     "pr-part7": lambda: (histories("pr", "part7"), histories("pr", "part7m")),
+    "judge-fin": lambda: [histories("fin", file, faulty=None) for file in ("judge", "short")],
+    "judge-main": lambda: [histories("main", file, faulty=None) for file in ("judge", "short_main")],
+    "judge-read": lambda: [histories("read", file, faulty=None) for file in ("judge", "short", "part9")],
+    "look9-fin": lambda: histories("fin", "look9", faulty=None),
+    "look9-main": lambda: histories("main", "look9", faulty=None),
     "live-fin": lambda: histories("fin", "live", faulty=None),
     "live-main": lambda: histories("main", "live", faulty=None),
     "hist-part8": lambda: (histories("fin", "part8"), histories("fin", "part8m")),
+    "hist-part9": lambda: histories("fin", "part9"),
+    "red-ended": lambda: red_assert(C + "a_replaced_feed_is_listed_as_ended_and_can_join_an_account_the_bank_still_reports", "replaced.ended", {"ENDED": "1"}),
+    "red-closed": lambda: red_assert(C + "the_account_of_a_removed_connection_s_feed_is_closed_after_a_correction", "setup.feeds().iter().all(|(closed, ..)| *closed)", {"CLOSED": "1"}),
+    "look-reading": lambda: [look("sw", [C + "a_purchase_"], {switch: "1"}) for switch in ("READ", "WORD", "MOVED")],
+    "red-word": lambda: red("sw", {C + "a_purchase_the_bank_moved_goes_with_its_later_name_and_not_with_the_account_it_left": ("[1400, 900]", "[500, 900]")}, {"WORD": "1"}),
+    "red-below": lambda: red("sw", {C + "a_removed_banks_purchase_stays_when_the_next_bank_moves_replaces_and_withdraws_its_own": ("[0, 0, 0, 0]", "[10000, 0, 0, 0]")}, {"BELOW": "1"}),
+    "red-late": lambda: red("sw", {C + "a_purchase_moved_there_and_back_under_a_new_name_counts_once_after_a_correction": ("[10000, 0, 10000]", "[0, 0, 10000]")}, {"LATE": "1"}),
     "hist-part8-main": lambda: histories("main", "part8m"),
     "look-old-part8": lambda: histories("old", "part8", faulty=None),
     "pr-part8": lambda: (histories("pr", "part8"), histories("pr", "part8m")),

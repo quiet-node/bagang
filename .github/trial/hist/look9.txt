@@ -1,0 +1,12 @@
+# back to the first feed: the account names the first feed again, which sends the later name with another amount
+connection 1
+new 1 P1
+name 1
+sync 1 P1/a/100
+= 100
+open 0 1 P1n
+sync 1 P1n/b/100
+= 100
+open 0 1 P1
+sync 1 P1/b/110
+= 110
