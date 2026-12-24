@@ -4,9 +4,12 @@ use super::keys::KeyEntry;
 use super::{BeforeChange, Caller, OpError, gone, owner_only};
 use crate::key_file;
 use crate::plaid::Environment;
-use crate::storage::{BEFORE_RESTORE_KEPT, ConnectionId, Database, LostConnection};
+use crate::storage::{BEFORE_RESTORE_KEPT, ConnectionId, Database, LostConnection, StorageError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// What the restore command states when no Plaid keys are stored and the restored database holds a bank connection that is not removed.
+const NO_BANK_KEYS: &str = "No Plaid keys are stored, so the bank connections of the restored database are not read. Store the keys with bagang bank keys.";
 
 /// What the restore command states after it ran.
 pub(crate) const NOTICE: &str = "The restore cannot be undone. The database as it was before the restore is in the file named in before_restore. Every key listed is active; remove any key that should not be.";
@@ -42,6 +45,8 @@ pub(crate) struct RestoreDone {
     /// Every key that is active after the restore.
     pub(crate) active_keys: Vec<KeyEntry>,
     pub(crate) notice: &'static str,
+    /// In words, that no Plaid keys are stored while the restored database holds a bank connection that is not removed, so no bank is read.
+    pub(crate) bank_keys_warning: Option<&'static str>,
 }
 
 /// Checks the backup as a restore of it would, except that a cancelled bank sign-in of another Plaid environment is left to the restore, which knows the time, and names every provider connection made after the backup, which the restore would lose. It changes nothing. An owner command, which the restore command runs before the restore.
@@ -72,12 +77,20 @@ pub(crate) async fn restore(
     owner_only(&caller)?;
     // Held until the restored database is in place, so no keys of another environment are stored meanwhile.
     let _turn = database.environment_turn().await;
-    let keys = stored_environment(data_dir)?;
+    let environment = stored_environment(data_dir)?;
     let restored = database
-        .restore(&request.file, backups, keys, &request.lose_connections, now)
+        .restore(
+            &request.file,
+            backups,
+            environment,
+            &request.lose_connections,
+            now,
+        )
         .await?;
-    let keys = database
-        .read(|reader| reader.active_keys())
+    let (keys, connections) = database
+        .read(|reader| {
+            Ok::<_, StorageError>((reader.active_keys()?, reader.live_connection_count()?))
+        })
         .await
         .map_err(gone)??;
     Ok(RestoreDone {
@@ -87,6 +100,7 @@ pub(crate) async fn restore(
         },
         active_keys: keys.into_iter().map(KeyEntry::from).collect(),
         notice: NOTICE,
+        bank_keys_warning: (environment.is_none() && connections > 0).then_some(NO_BANK_KEYS),
     })
 }
 

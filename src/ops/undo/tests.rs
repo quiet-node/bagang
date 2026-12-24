@@ -517,6 +517,37 @@ async fn undo_of_an_undo_restores_the_batch_and_leaves_and_reports_a_record_chan
     );
 }
 
+/// The third change an undo of an undo leaves, beside a rule and a carry: a direct correction made since (ADR-0003 decision 5).
+#[tokio::test]
+async fn undo_of_an_undo_leaves_and_reports_a_transaction_corrected_since() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let grocer = e.add("GROCER");
+    e.classify(&full, vec![direct(grocer, GROCERIES)]).await;
+    let corrected = e
+        .correct_transaction(&full, grocer, GROCERIES, DINING)
+        .await;
+    let first_undo = e
+        .undo(&full, corrected, false)
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    let again = e
+        .correct_transaction(&full, grocer, GROCERIES, coffee)
+        .await;
+    let batches = testing::batches(&e.path).len();
+
+    let undone = e.undo(&full, first_undo, false).await.unwrap();
+
+    assert_eq!(undone.batch, None);
+    assert_eq!(undone.restored, 0);
+    assert_eq!(undone.left, vec![Record::Transaction(grocer)]);
+    assert_eq!(e.category_of(grocer), (Some(coffee.0), Some(again), None));
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
 #[tokio::test]
 async fn an_undo_that_finds_every_record_changed_since_saves_nothing_and_reports_them() {
     let e = engine();

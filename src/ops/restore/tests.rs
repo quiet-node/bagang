@@ -181,11 +181,25 @@ async fn a_backup_of_the_stored_keys_environment_is_restored() {
             .len(),
         1
     );
-    fixture.restore().await.unwrap();
+    let restored = fixture.restore().await.unwrap();
+    assert_eq!(restored.bank_keys_warning, None);
     assert_eq!(
         fixture.check(Caller::Owner).await.unwrap().lost_connections,
         []
     );
+}
+
+#[tokio::test]
+async fn a_restored_bank_connection_with_no_stored_keys_is_answered_with_a_warning() {
+    let fixture = setup().await;
+    let restored = fixture.restore().await.unwrap();
+    let warning = restored.bank_keys_warning.unwrap();
+    assert_eq!(
+        warning,
+        "No Plaid keys are stored, so the bank connections of the restored database are not read. Store the keys with bagang bank keys."
+    );
+    let answer = serde_json::to_value(&restored).unwrap();
+    assert_eq!(answer["bank_keys_warning"], warning);
 }
 
 #[tokio::test]

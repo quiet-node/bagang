@@ -210,11 +210,6 @@ fn every_error() -> Vec<OpError> {
             transaction: TransactionId(5),
             of: TransactionId(4),
         },
-        OpError::ExclusionLeavesUncounted {
-            import: crate::storage::ImportId(2),
-            transaction: TransactionId(5),
-            of: TransactionId(4),
-        },
         OpError::ExclusionWouldCountTwice {
             import: crate::storage::ImportId(2),
             transactions: vec![TransactionId(1), TransactionId(3)],
@@ -320,7 +315,6 @@ fn every_error() -> Vec<OpError> {
             | OpError::NotSeparable { .. }
             | OpError::SeparationWouldCountTwice { .. }
             | OpError::UndoKeptNotCounted { .. }
-            | OpError::ExclusionLeavesUncounted { .. }
             | OpError::ExclusionWouldCountTwice { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
@@ -393,7 +387,6 @@ fn codes_are_stable() {
             "currency_not_usd",
             "database_newer",
             "duplicate_of_itself",
-            "exclusion_leaves_uncounted",
             "exclusion_would_count_twice",
             "file_refused",
             "file_unreadable",
@@ -555,14 +548,6 @@ fn a_storage_error_maps_to_its_code() {
         "undo_kept_not_counted"
     );
     assert_eq!(
-        code(StorageError::ExclusionLeavesUncounted {
-            import: crate::storage::ImportId(2),
-            transaction: TransactionId(5),
-            of: TransactionId(4),
-        }),
-        "exclusion_leaves_uncounted"
-    );
-    assert_eq!(
         code(StorageError::ExclusionWouldCountTwice {
             import: crate::storage::ImportId(2),
             transactions: vec![TransactionId(1), TransactionId(3)],
@@ -584,7 +569,7 @@ fn a_storage_error_maps_to_its_code() {
     .hint();
     for said in [
         "exclude another import that reports one of them first, then exclude this import again",
-        "each of those exclusions is refused too, the import stays live until the provider corrects or removes its purchase",
+        "when no other import reports one of them, or each of those exclusions is refused too, the import stays live and the count stays as it is",
     ] {
         assert!(hint.contains(said), "{hint}");
     }
@@ -1271,12 +1256,15 @@ async fn run(
                 to: "2026-03-31".parse().unwrap(),
                 cursor: None,
             };
-            overview(database, caller, request).await.map(drop)
+            overview(database, caller, request, true, jiff::Timestamp::now())
+                .await
+                .map(drop)
         }
         "accounts_and_sync_status" => accounts_and_sync_status(
             database,
             caller,
             SyncStatusRequest::default(),
+            true,
             jiff::Timestamp::now(),
         )
         .await

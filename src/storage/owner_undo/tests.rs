@@ -555,7 +555,6 @@ impl Setup {
                     journal.exclude_import(import)
                 }) {
                     Ok((batch, _)) => batch,
-                    Err(StorageError::ExclusionLeavesUncounted { .. }) => None,
                     Err(error) => panic!("{error:?}"),
                 }
             }
