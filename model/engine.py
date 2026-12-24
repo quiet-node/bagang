@@ -12,7 +12,8 @@ Options (set of str):
 from collections import Counter
 import os
 PEND = 10**6      # an amount from here on is pending: the bank's report of a purchase it has not posted (or posts no more)
-ANYLIVE = int(os.environ.get('ANYLIVE', 0))
+ONCE = int(os.environ.get('ONCE', 2))
+COUNT = int(os.environ.get('COUNT', 0))      # with ONCE=0: only counts the histories that have the shape
 STRICT = int(os.environ.get('STRICT', 1))
 ENDED = int(os.environ.get('ENDED', 1))      # 1: a report that ended is judged by who left before it, also when it was not the word
 SINGLE = int(os.environ.get('SINGLE', 0))      # 1: a single report is its own word although its account does not hold the transaction
@@ -26,6 +27,9 @@ REFUSE = int(os.environ.get('REFUSE', '1'))
 DUMB = int(os.environ.get('DUMB', '1'))
 MOMENT = int(os.environ.get('MOMENT', '1'))
 ALONG = int(os.environ.get('ALONG', '1'))
+WORD1 = int(os.environ.get('WORD1', '1'))   # a withdrawal is a live feed's word only when that feed's account holds the transaction
+RENEW = int(os.environ.get('RENEW', '0'))   # an identifier said again under a feed that came back is written down as a new report, for #375
+OWNEND = int(os.environ.get('OWNEND', '1'))   # a replay writes down, like a sync, that the bank itself withdrew a report that had gone along before
 TIE = int(os.environ.get('TIE', '1'))
 
 LIVE = None
@@ -46,7 +50,7 @@ class E:
         self.acc = []     # (feed or None, closed)
         self.conn = {}    # conn -> removed batch or None
         self.ev = []      # journal
-        self.now = 0; self.linked = {}; self.ended = {}; self.byold = set()
+        self.merged = frozenset(); self.now = 0; self.linked = {}; self.ended = {}; self.byold = set()
         self.hold = {}    # feed -> accounts ever, last is now
         self.since = {}   # feed -> (link, entry)
         self.replaying = None
@@ -61,7 +65,7 @@ class E:
         n.conn = dict(self.conn)
         n.swapped = self.swapped; n.side = self.side
         n.ev = self.ev[:]
-        n.now = self.now; n.linked = dict(self.linked); n.ended = dict(self.ended); n.byold = set(self.byold)
+        n.merged = self.merged; n.now = self.now; n.linked = dict(self.linked); n.ended = dict(self.ended); n.byold = set(self.byold)
         n.hold = dict(self.hold)
         n.since = dict(self.since)
         n.over = self.over
@@ -294,6 +298,8 @@ class E:
             self.ev.append(('L', f, d, t))
 
     def take(self, feed, ident, h, facts):
+        if RENEW and h[1] and h[3] is None and any(l[4] is None and l[0] == h[2] and l[1] == feed[0] and l[3] == ident and l[2] != feed for l in self.links[h[0] + 1:]):
+            self.end(h[0]); h = (h[0], False, h[2], self.now) + tuple(h[4:])
         if h[1]:
             self.update(h, facts)
         else:
@@ -390,6 +396,10 @@ class E:
                 self.end(h[0])
             return None
         live = self.named(self.links[h[0]][2])
+        if WORD1 and 'without' not in self.o and live and by_live is not None:
+            mine = [l[2] for l in self.links if l[0] == h[2] and l[1] == conn and l[3] == ident and l[4] is None]
+            word = [f for f in mine if self.hold[f][-1] == self.tx[h[2]][0]]
+            live = any(self.named(f) for f in word or mine)
         if by_live is not None and live != by_live:
             return None
         if not live: self.byold.add(h[2])
@@ -459,7 +469,7 @@ class E:
             if holder.get(r[0]) == facts[t][0]: return True
             if not SINGLE: return False
             return not any(q != r and q[0][0] == r[0][0] and q[1] == r[1] and u[0] == t and (STRICT or holder.get(q[0]) == facts[t][0]) for d in (live, left) for q, u in d.items())
-        steps = []
+        steps, word = [], set()
         cur = None
         for n, e in enumerate(self.ev):
             if e[0] == 'B':
@@ -547,7 +557,8 @@ class E:
                 if (key not in said and f is not None) or (key in said and said[key] != val) if silent else said.get(r) != f:
                     said[key] = val
                     stm.append((time, r[0], r[1], f, r[0] in namednow))
-        self._namedlog = namedlog
+                    if own(r): word.add((time, r[0], r[1]))
+        self._namedlog = namedlog; self._word = word
 
         def unnamed(feed, when):
             """Named earlier, and not any more at batch `when`."""
@@ -647,6 +658,26 @@ class E:
         now = self.now
         said = [s for s in his['stm'] if moves(s[1], s[2])]
         if 'nopend' in self.o: said = [s for s in said if s[3] is None or posted(s[3])]      # the fault: a pending statement is not said again
+        if (ONCE or COUNT) and 'without' not in self.o:      # the bank withdraws an identifier once in an update: under the feed an account still names, when one of its reports has such a feed
+            kept = said
+            if ONCE == 4:      # as 329 - 412 ranks them: named and holds, named, neither
+                rank = lambda s: (2 if s[:3] in self._word else 1) if s[4] else 0
+                best = {}
+                for s in said:
+                    if s[3] is None: best[(s[0], s[1][0], s[2])] = max(rank(s), best.get((s[0], s[1][0], s[2]), 0))
+                kept = [s for s in said if s[3] is not None or rank(s) == best[(s[0], s[1][0], s[2])]]
+            for speaks in ((lambda s: s[:3] in self._word), (lambda s: s[4]))[{0: slice(0, 2), 2: slice(0, 2), 3: slice(0, 1), 4: slice(0, 0)}.get(ONCE, slice(1, 2))]:     # 2: first the word, whose account held the transaction; 3: only that
+                spoke = {(s[0], s[1][0], s[2]) for s in kept if s[3] is None and speaks(s)}
+                kept = [s for s in kept if s[3] is not None or speaks(s) or (s[0], s[1][0], s[2]) not in spoke]
+            gone = [s for s in said if s not in kept]
+            if gone:      # what the merged withdrawals held, for the counts only
+                key = {(s[0], s[1][0], s[2]) for s in gone}; fs = [f for f in {s[1] for s in gone}]
+                self.merged |= {'any'}
+                if any(len({acct.get(s[1], self.hold[s[1]][-1]) for s in said if (s[0], s[1][0], s[2]) == k}) > 1 for k in key): self.merged |= {'its feeds in two accounts'}
+                txs = {l[0] for l in self.links if (l[1], l[3]) in {(c, d) for _, c, d in key}}; amounts = {self.tx[t][1] for t in txs}
+                if any(l[0] not in txs and self.tx[l[0]][1] in amounts and self.gone(l[2], True) and l[2] in fs for l in self.links): self.merged |= {'an equal purchase of the silent feed'}
+                if any(s[3] is not None and s[0] in {k[0] for k in key} for s in said): self.merged |= {'a new report in the same update'}
+            if ONCE: said = kept
         groups = []
         if 'chunk' in self.o:
             for s in said:
@@ -684,9 +715,6 @@ class E:
         rem = [s for s in group if s[3] is None]
         if 'passes' in self.o and 'batch' in self.o:
             rem.sort(key=lambda s: s[4])
-        if ANYLIVE:      # one identifier is withdrawn once: under a feed still named, when one of its reports has such a feed
-            spoke = {(s[1][0], s[2]) for s in rem if s[4]}
-            rem = sorted([s[:4] + ((s[1][0], s[2]) in spoke,) + s[5:] for s in rem], key=lambda s: s[4])
         for time, f, d, amt, live in rem:
             h = self.held(f[0], None, d)
             if h and h[3] is None:
@@ -694,6 +722,8 @@ class E:
                 for i in self.reports_of(f[0], d, h[2] if live else None):
                     self.end(i)
                 changed.add(h[4])
+            elif OWNEND and 'without' not in self.o and h and not live and h[0] >= start and h[3] != self.now and self.went_along(f[0], d, h[2], h[3]):
+                self.end(h[0])
         for time, f, d, amt, live in group:
             if amt is None:
                 continue

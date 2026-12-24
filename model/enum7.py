@@ -28,6 +28,8 @@ def same_bank(w, e, f, to):
     if f[0] in w.unnamed: return False
     return to is None or all(g[0] not in w.unnamed for g, h in e.hold.items() if to in h)
 
+RETURN = int(os.environ.get('RETURN', 0))
+def e_names(w, c): return {o for k, o in w.real if k == c}
 def steps(w, side, conns):
     e = next(iter(w.eng.values())); live = w.live_conns()
     def after(f):
@@ -127,6 +129,18 @@ def steps(w, side, conns):
                 def g(n, c=c, real=real, new=new):
                     n.replace(c, real, new); n.sync(c)
                 yield 'replace %s by %s' % (f, new), g
+                if RETURN:
+                    def g0(n, c=c, real=real, old=(c, f), new=new):
+                        n.replace(c, real, new)
+                        for x in n.names:
+                            if n.owner.get(n.idn.get((old, x), old[1] + '.' + x)) == old: n.idn[((c, new), x)] = n.idn.get((old, x), old[1] + '.' + x)
+                        n.sync(c)
+                    if any(o == (c, f) for o in w.owner.values()) and new not in e_names(w, c): yield 'replace %s by %s, keeps the identifiers' % (f, new), g0
+                    for o in sorted(o for (k, o), r in w.real.items() if k == c and r == real and o not in (f, new)) if RETURN == 2 else ():
+                        if e.hold[(c, o)][-1] == e.account_of((c, f)):
+                            def gb(n, c=c, real=real, o=o):
+                                n.replace(c, real, o); n.sync(c)
+                            yield 'replace %s by %s' % (f, o), gb
                 if MANY and any(o == (c, f) and w.sent[d] is not None for d, o in w.owner.items()):
                     for rev in (0, 1):
                         def g2(n, c=c, real=real, new=new, rev=rev):
@@ -230,3 +244,19 @@ def main():
     for k in rules: print('%-14s' % k, dict(fails[k]))
     for (k, r, c), (v, log) in sorted(short.items(), key=str): print('  %-10s %s %s | %s' % (k, r, v, '; '.join(log)))
 main()
+
+MAXREP = int(os.environ.get('MAXREP', '99'))     # at most so many replacements of one bank account's identifier
+NOCORR = int(os.environ.get('NOCORR', '0'))      # no correction at all: plain syncs
+RIGHT = int(os.environ.get('RIGHT', '0'))        # the owner answers every question right
+def _pure(w, f):
+    n = w.clone(); f(n); m = {}
+    for g, h in next(iter(n.eng.values())).hold.items(): m.setdefault(h[-1], set()).add(n.real[g])
+    return all(len(r) == 1 for r in m.values())
+if MAXREP < 99 or NOCORR or RIGHT:
+    _steps = steps
+    def steps(w, *a, **k):
+        for l, f in _steps(w, *a, **k):
+            if NOCORR and l.startswith('correct '): continue
+            if l.startswith('replace ') and l.split(' ')[1].count('n') >= MAXREP: continue
+            if RIGHT and l.startswith(('connect ', 'replace ', 'correct ')) and not _pure(w, f): continue
+            yield l, f

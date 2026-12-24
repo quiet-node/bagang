@@ -89,7 +89,7 @@ class World:
         """What the bank sends at the next sync: every difference between its truth and what it sent."""
         rem, snt = [], []
         for f, d in self.stale:
-            if f[0] == conn and self.sent.get(d) is not None and self.owner.get(d) == f:
+            if f[0] == conn and f not in self.lists[conn].values() and self.sent.get(d) is not None and self.owner.get(d) == f:
                 rem.append((f, d, None))
         for r, f in sorted(self.lists[conn].items()):
             for x, (real, amt) in self.names.items():
@@ -209,12 +209,24 @@ class World:
         now = self.listed_now()
         return max([v for f, v in said.items() if f in now] or [0]), sum(said.values())
 
+    def before_return(self, f, now):
+        """The standing amounts of `f` that it last said before another feed of its connection took its place, when `f` came back since.
+        The feed between may have spoken of the same purchases: the messages allow both, so the lower limit leaves them out."""
+        if f not in self.listed_now(): return Counter()
+        steps = sorted(u for u, fs in self.active.items() if any(g[0] == f[0] for g in fs))
+        named = [u for u in steps if f in self.active[u]]
+        gap = [u for u in steps if named and u > named[0] and f not in self.active[u]]
+        if not gap: return Counter()
+        last = {d: t for t, h, d, _ in self.msgs if h == f}
+        return Counter(v for d, v in now.items() if v is not None and last[d] < gap[-1])
     def told(self, hold):
         """The oracle: only the bank's messages and the owner's answers (hold: feed -> account), never which purchase is which.
         1. What a feed last said stands, and equal purchases of an account count as often as the feed that reports the most of them.
         2. What an ended feed said falls only when another feed of the account, one its connection did not list beside it, reported as
            many equal purchases when it ended or later and reports fewer now; several such feeds, or a purchase withdrawn while
-           an equal one came under a new identifier, give a range.
+           an equal one came under a new identifier, give a range. For the upper limit, what an identifier withdraws in an update that
+           no longer lists it is a word about its own report only, and a purchase the ended feed withdrew itself after it had ended
+           may be the one the other feed lost.
         3. A bank lists each of its accounts once per connection, so feeds one connection listed side by side are different real accounts
            whose purchases are different purchases: in one account they add up. Feeds of different connections, or of one connection
            one after the other, may speak of the same purchases: there the largest number counts."""
@@ -230,26 +242,33 @@ class World:
             count = {f: Counter(v for v in ds.values() if v is not None) for f, ds in now.items()}
             lo, up, lows, highs = Counter(), Counter(), {}, {}
             for f in feeds:
-                low, high = Counter(count[f]), Counter(count[f])
+                low, high = Counter(count[f]) - self.before_return(f, now[f]), Counter(count[f])
                 if f not in listed and count[f]:
                     end = max([u for u, fs in self.active.items() if f in fs] or [0])
                     losses = {m: [] for m in count[f]}
+                    stood = {}
+                    for t, h, d, v in self.msgs:
+                        if h == f and t <= end:
+                            stood[d] = v if posted(v) else None
+                    own = Counter(v for d, v in stood.items() if v is not None and now[f][d] != v)
                     for g in feeds:
                         if g == f or g[0] == f[0] and (f, g) in self.beside:
                             continue
-                        at, ever, most = {}, set(), Counter()
+                        at, ever, most, word = {}, set(), Counter(), {}
                         times = sorted({t for t, h, _, _ in self.msgs if h == g})
                         for u in [None] + [u for u in times if u > end]:
                             for t, h, d, v in self.msgs:
                                 if h == g and (t <= end if u is None else t == u):
                                     at[d] = v if posted(v) else None
+                                    if g in self.active.get(t, ()):
+                                        word[d] = at[d]
                             ever |= {(d, v) for d, v in at.items() if v is not None}
                             most |= Counter(m for d, m in ever if at[d] is not None)
-                        each = Counter(m for _, m in ever)
+                        each, last = Counter(m for _, m in ever), Counter(v for v in word.values() if v is not None)
                         for m, n in count[f].items():
                             left = min(n, count[g][m])
                             # an identifier withdrawn while an equal one came may be one purchase under a new name, or two
-                            losses[m].append((min(n, most[m]) - left, min(n, each[m]) - left))
+                            losses[m].append((max(0, min(n, most[m] - own[m]) - min(n, last[m])), min(n, each[m]) - left))
                     for m, l in losses.items():
                         low[m] = max(0, low[m] - sum(y for _, y in l))
                         high[m] -= max([x for x, _ in l] or [0])

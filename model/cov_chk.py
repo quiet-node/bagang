@@ -7,7 +7,7 @@ T = types.ModuleType('t'); exec(open('enum7.py').read().replace('\nmain()', '\n'
 from cases412 import O
 from engine import E
 from world import World
-RULES = ['closed', 'ref']
+RULES = ['closed', 'ref'] + ['slim'] * int(os.environ.get('SLIM', '0'))
 class W(World):
     ops = ()
     def clone(self):
@@ -65,6 +65,9 @@ def states(w, side, d, part=0, parts=1, level=0):
         yield from states(n, side, d - 1, part, parts, level + 1)
 C = [0]; CHK = Counter()
 from engine import posted
+import check2
+from plain import plain
+TWO = Counter()
 PONLY = not any(k in os.environ for k in ('ALL',))
 def look(w, note):
     if PONLY and not any(t in x for x in w.log for t in os.environ.get('WORD', 'pending').split('|')): return
@@ -72,6 +75,10 @@ def look(w, note):
     e = next(iter(w.eng.values())); hold = {f: h[-1] for f, h in e.hold.items()}
     corr = 'base' not in w.eng
     ver = {k: x.totals() for k, x in w.eng.items()}
+    h = plain(w); TWO['histories'] += 1
+    for x in {n.split(':')[0] for n in check2.least(h)['notes']}: TWO['note ' + x] += 1
+    for k, t in ver.items():
+        for limit, a, got, least in check2.check(h, t): note(k, 'SECOND CHECKER: %s BELOW' % limit, (a, got, least), w)
     clean = not any('(only' in x for x in w.log) and not any(any(w.pending(c)) for c in w.live_conns())
     if not corr:
         for x in range(len(e.acc)):
@@ -87,7 +94,7 @@ def look(w, note):
     for a in range(len(e.acc)):
         for k in RULES:
             x = ver[k][a]
-            if x != right[a]: note(k, 'account %s right' % ('BELOW' if x < right[a] else 'above'), (a, x, right[a]), w)
+            if x != right[a]: note(k, 'account %s the replay from the start' % ('lower than' if x < right[a] else 'higher than'), (a, x, right[a]), w)
             if x != ver['ref'][a]: note(k, 'differs from the full replay', (a, x, ver['ref'][a]), w)
         reals = {w.real[f] for f, h in hold.items() if h == a}
         on = [f for f, h in hold.items() if h == a and f in w.listed_now()]
@@ -99,7 +106,7 @@ def look(w, note):
     lim = w.told(hold); CHK['accounts checked against the messages'] += len(e.acc)
     for a in range(len(e.acc)):
         lo, up = lim.get(a, (0, 0)); CHK['of these with one exact right total'] += lo == up; CHK['of these exact and not zero'] += lo == up > 0
-        for k in ('closed', 'ref'):
+        for k in RULES:
             x = ver[k][a]
             if x < lo or x > up: note(k, 'account %s the messages' % ('BELOW' if x < lo else 'above'), (a, x, (lo, up)), w)
     pure = {}

@@ -4,7 +4,7 @@ on:
     branches: [throwaway/375-model]
 permissions:
   contents: read
-concurrency: { group: model-375-found, cancel-in-progress: true }
+concurrency: { group: model-375-today, cancel-in-progress: true }
 jobs:
   run:
     runs-on: ubuntu-24.04
@@ -13,17 +13,37 @@ jobs:
       fail-fast: false
       max-parallel: 5
       matrix:
-        args:
-          - "5002 5400 12"
-          - "5003 5400 14"
-          - "5004 5400 9"
-          - "5006 5400 16"
-          - "5001 5400 10"
-          - "5005 5400 11"
+        include:
+          - { args: "9401 5400 14", maxrep: "0", once: "0", word: "0", ownend: "0", slim: "0", right: "0", nocorr: "0" }
+          - { args: "9402 5400 12", maxrep: "0", once: "2", word: "1", ownend: "1", slim: "1", right: "0", nocorr: "0" }
+          - { args: "9403 9000 14", maxrep: "1", once: "2", word: "1", ownend: "0", slim: "0", right: "0", nocorr: "0" }
+          - { args: "9404 9000 14", maxrep: "9", once: "2", word: "1", ownend: "0", slim: "0", right: "0", nocorr: "1" }
+          - { args: "9405 5400 14", maxrep: "9", once: "2", word: "0", ownend: "0", slim: "0", right: "1", nocorr: "1" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - name: run
         working-directory: model
-        env: { FOLLOW: "1", SWAP: "2", ALL: "1", PENDING: "0", CHANGE: "1", REFUSE: "2", FOUND: "1", ARGS: "${{ matrix.args }}" }
+        env: { FOLLOW: "1", SWAP: "3", ALL: "1", PENDING: "0", CHANGE: "1", REFUSE: "2", RETURN: "1", FOUND: "1", COUNT: "1", ARGS: "${{ matrix.args }}", MAXREP: "${{ matrix.maxrep }}", ONCE: "${{ matrix.once }}", WORD1: "${{ matrix.word }}", OWNEND: "${{ matrix.ownend }}", SLIM: "${{ matrix.slim }}", RIGHT: "${{ matrix.right }}", NOCORR: "${{ matrix.nocorr }}" }
         run: python3 run4.py rnd $ARGS
+  real:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, path: mine }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, path: engine, ref: trial/329-real-tree }
+      - name: build the tests of the real engine
+        working-directory: engine
+        env: { CARGO_INCREMENTAL: "0", CARGO_PROFILE_DEV_DEBUG: "0", CARGO_PROFILE_DEV_OPT_LEVEL: "1" }
+        run: |
+          set -euo pipefail
+          git log -1 --format='engine %H %s'
+          rustup toolchain install
+          cargo test --locked --lib --no-run --message-format=json-render-diagnostics > messages.json
+          cp "$(jq -r 'select(.reason=="compiler-artifact" and .profile.test and .executable!=null) | .executable' messages.json | tail -1)" ../mine/model/tb
+      - name: play random histories on it
+        working-directory: mine/model
+        env: { FOLLOW: "1", SWAP: "3", ALL: "1", PENDING: "0", CHANGE: "1", REFUSE: "2", RETURN: "1", MAXREP: "0", ONCE: "0", WORD1: "0", OWNEND: "0", COUNT: "1", PYTHONDONTWRITEBYTECODE: "1" }
+        run: python3 real.py ./tb 9451 5400 12

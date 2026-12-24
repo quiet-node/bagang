@@ -33,4 +33,7 @@ import os
 if os.environ.get('FOLLOW'):
     O = {k: v + ('follow',) if k in ('closed', 'ref') else v for k, v in O.items()}
 
+if int(os.environ.get('AGE', 0)): O = {k: v + ('age2',) if k in ('closed', 'ref', 'base') else v for k, v in O.items()}   # the age of a feed as #375 needs it, for identifiers that come back
 O['skip'] = O['closed'] + ('nopend',)
+
+O['slim'] = O['closed'] + ('without',)      # the three sentences of #375 left out

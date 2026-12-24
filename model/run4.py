@@ -15,6 +15,15 @@ def kinds(w):
     out['a purchase cancelled'] = any('cancel' in x for x in w.log); out['a purchase sent again after its withdrawal'] = has('sent again')
     out['withdrawn under old and new name at once'] = any('withdraws the old' in x or 'under all its names' in x for x in w.log)
     out['a pending purchase'] = any('pending' in x for x in w.log)
+    e = next(iter(w.eng.values())); listed = w.listed_now(); again = Counter()
+    for f, h in e.hold.items(): again[f] = sum(a == c != b for a, b, c in zip(h, h[1:], h[2:]))
+    out['corrected there and back'] = any(again.values()); out['there and back twice'] = any(n > 1 for n in again.values())
+    out['a replaced feed corrected there and back'] = any(n and f not in listed and e.conn[f[0]] is None for f, n in again.items())
+    rep = [x.split()[1:4:2] for x in w.log if x.startswith('replace')]; rep = [(a, b.rstrip(',')) for a, b in rep]
+    out['two replacements in a row'] = any(b == c for a, b in rep for c, _ in rep); out['three replacements in a row'] = any(b == c and d == g for a, b in rep for c, d in rep for g, _ in rep)
+    out['a feed came back'] = any(b == a2 for i, (a, b) in enumerate(rep) for a2, _ in rep[:i]); out['identifiers kept by a replacement'] = has('replace') and any('keeps' in x for x in w.log)
+    for x in w.eng.values():
+        for m in x.merged: out['merged withdrawals: ' + m] = True
     return out
 def kind(w, k, what, v):
     """The kind of a total that is too high: explained by the script or not at all."""
@@ -22,6 +31,10 @@ def kind(w, k, what, v):
     if 'BELOW' in what and k != 'right' and os.environ.get('REFUSE') == '1' and isinstance(v, tuple):
         on = [f for f, h in es.hold.items() if h[-1] == v[0]]
         if any(frozenset(p) in es.side for p in itertools.combinations(on, 2)): return 'C: two accounts the bank listed side by side were joined after one was replaced; the wide refusal of #375 ends it'
+    if 'the replay' in what or 'full replay' in what:
+        lo, up = w.told({f: h[-1] for f, h in es.hold.items()}).get(v[0], (0, 0))
+        if lo <= v[1] <= up: return 'the messages allow %s' % ('both' if lo <= v[2] <= up else 'this total only')
+        return kind(w, k, 'account above the messages', (v[0], v[1], (lo, up)))
     if 'nearer' in what: return 'better than the old sync'
     if k == 'main' and 'base' in w.eng and isinstance(v, tuple):
         lo, up = w.told({f: h[-1] for f, h in next(iter(w.eng.values())).hold.items()}).get(v[0], (0, 0))
@@ -31,17 +44,26 @@ def kind(w, k, what, v):
     e = w.eng['closed'] if k == 'right' else w.eng[k]
     lo, up = w.told({f: h[-1] for f, h in es.hold.items()}).get(a, (0, 0))
     if x <= up: return 'A: inside what the feeds of this account last said; the bank told the end elsewhere or never' if what.endswith('the real purchases') else 'NOT EXPLAINED'
-    listed = w.listed_now(); last = {d: m for _, _, d, m in w.msgs}; by = {}
+    # replaced: the bank went on listing accounts on this connection, and this identifier no more
+    spoke = {}
+    for u, fs in w.active.items():
+        for f in fs: spoke[f] = max(u, spoke.get(f, 0)); spoke[f[0]] = max(u, spoke.get(f[0], 0))
+    gone = {f for f in es.hold if f not in w.listed_now() and (f[0] in w.live_conns() or spoke.get(f, 0) < spoke.get(f[0], 0))}
+    listed = w.listed_now(); last = {(f, d): m for _, f, d, m in w.msgs}; by = {}
     for _, f, d, _ in w.msgs: by.setdefault((f[0], d), set()).add(f)
     old = [(t, [l for l in e.links if l[0] == t and l[4] is None]) for t, (b, m) in enumerate(e.tx) if b == a and posted(m) and e.counted(t)]
     # only reports that no listed feed makes, each of an identifier whose last word is still an amount
-    old = [(t, ls) for t, ls in old if all(l[2] not in listed and posted(last.get(l[3])) for l in ls)]
+    # a report its own feed took back later, because the purchase moved on under the same identifier, is no word any more
+    old = [(t, [l for l in ls if posted(last.get((l[2], l[3])))]) for t, ls in old]
+    old = [(t, ls) for t, ls in old if ls and all(l[2] not in listed for l in ls)]
     late = sum(e.tx[t][1] for t, ls in old if t in e.byold)
     if late and x - late <= up: return 'B: withdrawn under a replaced identifier, another ended report stays'
-    left = sum(e.tx[t][1] for t, ls in old if any(e.conn[l[2][0]] is None and any(len(by.get((m[1], m[3]), ())) > 1 for m in e.links if m[0] == t) for l in ls))
+    left = sum(e.tx[t][1] for t, ls in old if any(l[2] in gone and any(len(by.get((m[1], m[3]), ())) > 1 for m in e.links if m[0] == t) for l in ls))
     if left and x - late - left <= up: return 'E: a purchase moved between accounts around a replacement, the bank never withdrew the old identifier'
+    silent = sum(e.tx[t][1] for t, ls in old if any(l[2] in gone for l in ls))
+    if k in ('base', 'main') and silent and x - silent <= up: return 'G: a replaced identifier the bank never withdrew, its successor is in this account'
     here = {f[0] for f, h in es.hold.items() if h[-1] == a and f in listed}
-    away = sum(e.tx[t][1] for t, ls in old if any(e.conn[l[2][0]] is None and l[2][0] not in here for l in ls))
+    away = sum(e.tx[t][1] for t, ls in old if any(l[2] in gone and l[2][0] not in here for l in ls))
     if away and x - late - left - away <= up: return 'F: a replaced identifier the bank never withdrew, its successor is in another account'
     return 'NOT EXPLAINED'
 def bought(w, a):
@@ -51,21 +73,32 @@ def bought(w, a):
 def fits(got, want):
     """A hand count is one total, or the lowest and the highest one the bank's messages allow."""
     return all(lo <= got.get(a, 0) <= up for a in set(got) | set(want) for lo, up in [want.get(a, 0) if isinstance(want.get(a, 0), tuple) else (want.get(a, 0),) * 2])
+def there(w):
+    """The step that takes the last correction back."""
+    last = [x for x in w.log if x.startswith('correct ')]
+    if not last or getattr(w, 'frm', None) is None: return None
+    return 'correct %s to %d' % (last[-1].split()[1], w.frm)
 def walks(seed, seconds, length):
     rnd = random.Random(seed); end = time.time() + seconds; T.MAXP = 3
     while time.time() < end:
         T.PENDING, T.BACK = rnd.choice((0, 0, 1)), rnd.choice((0, 1))
+        focus = T.RETURN and rnd.random() < .4      # few kinds of steps, so that long chains of replacements and corrections occur
         st = rnd.choice(['X', 'XY', 'XYZ', 'XYZ', 'Z']); T.CONNS = rnd.choice((1, 2, 2, 3)); w = c.start(st)
         for turn in range(rnd.randint(4, length)):
             groups = {}
             for i, (l, f) in enumerate(T.steps(w, True, T.CONNS)): groups.setdefault(l.split()[0], []).append(i)
+            if focus: groups = {g: v for g, v in groups.items() if g in ('buy', 'replace', 'correct', 'cancel', 'move', 'sent', 'removed', 'change')} or groups
             if not groups: break
+            back = there(w) if T.RETURN and rnd.random() < .3 else None
             words = sorted(groups) + [g for g in ('move', 'replace', 'correct', 'connect') if g in groups]
             i = rnd.choice(groups['buy' if not turn and 'buy' in groups and rnd.random() < .7 else rnd.choice(words)])
+            if back: i = next((i for i, (l, _) in enumerate(T.steps(w, True, T.CONNS)) if l == back), i)
             label, f = next(itertools.islice(T.steps(w, True, T.CONNS), i, None))
             n = w.clone()
-            if label.startswith('correct'): n.split()
+            frm = None
+            if label.startswith('correct '): n.split(); frm = next(h[-1] for g, h in next(iter(n.eng.values())).hold.items() if g[1] == label.split()[1])
             n.log.append(label); f(n); w = n
+            w.frm = frm if frm is not None else getattr(w, 'frm', None)
             yield w
 def named(path):
     T.MAXP = 3; T.CONNS = 3; T.PENDING = T.BACK = T.CHANGE = T.ANEW = T.SIGN = 1
@@ -103,8 +136,10 @@ def main():
         c.look(w, note)
     print(json.dumps({'mode': sys.argv[1:], 'refuse': c.T.__dict__.get('REFUSE') or os.environ.get('REFUSE', '1'), 'histories': n, 'distinct': len(ids), 'sec': round(time.time() - t0)}))
     print('held', json.dumps(held)); print('checked', json.dumps(c.CHK))
-    print('BELOW THE BANK', sum(v for q, v in bad.items() if 'BELOW' in q[1]), '| NOT EXPLAINED', sum(v for q, v in bad.items() if q[2] == 'NOT EXPLAINED'))
+    print('second checker', json.dumps(c.TWO))
+    print('BELOW THE BANK', sum(v for q, v in bad.items() if 'BELOW' in q[1] and q[0] != 'main'), '| main', sum(v for q, v in bad.items() if 'BELOW' in q[1] and q[0] == 'main'), '| NOT EXPLAINED', sum(v for q, v in bad.items() if q[2] == 'NOT EXPLAINED'))
     print('HISTORIES BELOW', len(low))
+    print('LOWER THAN THE REPLAY FROM THE START', sum(v for q, v in bad.items() if 'lower than' in q[1]))
     for q, v in sorted(bad.items()): print('  %-7s %-42s %-8d %s' % (q[0], q[1], v, q[2]))
     for q, (v, log) in sorted(short.items()): print('SHORTEST', q[0], '|', q[1], '|', q[2][:13], '|', v, '|', '; '.join(log))
     print('hand counts right', HAND[True], 'wrong', HAND[False], *WRONG[:5], sep='\n   ')
