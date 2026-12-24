@@ -857,14 +857,14 @@ for name in $'x\351' $'x\303' $'x\360\237'; do
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "a document named $(printf '%q' "$name") and a changed module: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
 done
-for path in src/lib.rs src/main.rs src/bin/x.rs build.rs tests/x.rs tests/x.txt benches/x.rs examples/x.rs Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo/config.toml; do
+for path in src/lib.rs src/main.rs src/bin/x.rs src/bin/x.txt build.rs tests/x.rs tests/x.txt benches/x.rs examples/x.rs Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo/config.toml; do
   make_crate b-passes
   mkdir -p "$(dirname "$path")"
   echo >>"$path"
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "only $path changed: every test runs, and the failure blocks the stop" 0 stdout "$all"
 done
-for setting in GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS; do
+for setting in GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS; do
   make_crate b-passes
   mkdir src/n
   printf '// new\n' >src/n/c.rs
@@ -877,11 +877,15 @@ make_crate b-passes
 bump
 real_bash=$(command -v bash)
 export real_bash
-mkdir -p "$work/keyword"
-printf '#!/bin/sh\nexec env SHELLOPTS=keyword "$real_bash" "$@"\n' >"$work/keyword/bash"
-chmod +x "$work/keyword/bash"
-PATH="$work/keyword:$fake:$PATH" run stop-checks.sh "$(stop false)"
+mkdir -p "$work/option"
+printf '#!/bin/sh\nexec env SHELLOPTS="$shell_option" "$real_bash" "$@"\n' >"$work/option/bash"
+chmod +x "$work/option/bash"
+export shell_option=keyword
+PATH="$work/option:$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "bash starts with -k and a module changed: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
+shell_option=errexit
+PATH="$work/option:$fake:$PATH" run stop-checks.sh "$(stop true)"
+check "bash starts with -e and a check fails on the second stop: the user is told" 0 stdout '"systemMessage": "Stop checks fail'
 make_crate b-passes
 mkdir tests
 chmod 000 tests

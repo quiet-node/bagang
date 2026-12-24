@@ -5,9 +5,9 @@
 # The wait for the lock is bounded, and so is the build where the system has the `timeout` command. Together they are shorter than the hook's timeout in settings.json: at that timeout Claude Code cancels the hook, discards its output and lets the stop pass. A check that did not run or did not end within these limits is reported, never passed.
 # The hook fails closed: when a check failed or did not run and the hook ends without writing its decision, `finish` blocks the stop.
 
-# These settings can come from the environment. The first four change how git reads the paths below, and could hide a change. With -k bash does not give an argument such as message=... to `local`, and the decision would be empty.
+# These settings can come from the environment. The first three change how git reads the paths below, and could hide a change; the fourth only lets more paths match. With -e bash could end the hook before it reports a failure. With -k bash does not give an argument such as message=... to `local`, and the decision would be empty.
 unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
-set +k
+set +ek
 
 input=$(cat)
 
