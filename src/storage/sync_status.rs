@@ -67,6 +67,36 @@ const LOADING: &str = "This bank is still sending its history, so the totals can
 /// The warning for a load whose last sync failed.
 const LOAD_FAILED: &str = "This bank has not sent its whole history and its last sync failed, so the totals can be too low until a sync succeeds and the history is complete. Say so when you give them. Accounts and sync status shows the error.";
 
+/// The warning for a connection while no Plaid keys are stored.
+const NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and the totals can be too low. Say so when you give them. The owner stores the keys with bagang bank keys.";
+
+/// The warning for a connection that needs a new sign-in.
+const SIGN_IN_NEEDED: &str = "This bank needs the owner to sign in again, so it is not read and the totals can be too low. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
+
+/// The warning for a connection whose last successful sync is further away than [`CURRENT_FOR`].
+const NOT_SYNCED: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low. Say so when you give them. Accounts and sync status shows any error.";
+
+/// How long a connection counts as read after a successful sync.
+const CURRENT_FOR: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
+
+/// Why a connection is no longer read at `now`, or `None` when it is. `since` is its last successful sync, or the time it was made before the first one. It is judged by its age and not by a stored error, which can be missing when the failure could not be stored. A time further ahead of `now` than [`CURRENT_FOR`] means the clock was set back, so its age is unknown and it counts as old.
+fn stopped(
+    keys_stored: bool,
+    needs_repair: bool,
+    since: Timestamp,
+    now: Timestamp,
+) -> Option<&'static str> {
+    if !keys_stored {
+        Some(NO_KEYS)
+    } else if needs_repair {
+        Some(SIGN_IN_NEEDED)
+    } else if now.duration_since(since).abs() > CURRENT_FOR {
+        Some(NOT_SYNCED)
+    } else {
+        None
+    }
+}
+
 /// The state of a connection that is not removed, as the overview and sync status both judge it.
 struct LiveConnection {
     id: ConnectionId,
@@ -168,27 +198,47 @@ impl Reader<'_> {
     /// Every connection that is not removed, in the order made, judged at `now` and by whether Plaid keys are stored. The overview's notices and the state in sync status both come from here, so they cannot disagree.
     fn live_connections(
         &self,
-        _keys_stored: bool,
-        _now: Timestamp,
+        keys_stored: bool,
+        now: Timestamp,
     ) -> Result<Vec<LiveConnection>, StorageError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, history_complete, last_error IS NOT NULL, repair_needed_at IS NOT NULL, last_ok_at
-             FROM provider_connections WHERE removed_at IS NULL ORDER BY id",
+            "SELECT provider_connections.id, history_complete, last_error IS NOT NULL, repair_needed_at IS NOT NULL,
+                    last_ok_at, batches.created_at
+             FROM provider_connections JOIN batches ON batches.id = provider_connections.created_batch_id
+             WHERE removed_at IS NULL ORDER BY provider_connections.id",
         )?;
         let mut rows = statement.query([])?;
         let mut live = Vec::new();
         while let Some(row) = rows.next()? {
             let complete: bool = row.get(1)?;
+            let needs_repair = row.get(3)?;
+            let last_ok_at = time(row.get(4)?)?;
+            let made_at = Timestamp::from_millisecond(row.get(5)?)
+                .map_err(|error| StorageError::Internal(Box::new(error)))?;
             live.push(LiveConnection {
                 id: ConnectionId(row.get(0)?),
                 loading: !complete,
                 last_sync_failed: row.get(2)?,
-                needs_repair: row.get(3)?,
-                last_ok_at: time(row.get(4)?)?,
-                stopped: None,
+                needs_repair,
+                last_ok_at,
+                stopped: stopped(
+                    keys_stored,
+                    needs_repair,
+                    last_ok_at.unwrap_or(made_at),
+                    now,
+                ),
             });
         }
         Ok(live)
+    }
+
+    /// How many connections are not removed.
+    pub(crate) fn live_connection_count(&self) -> Result<i64, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM provider_connections WHERE removed_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     /// The connections the overview names beside its totals, judged as [`Reader::live_connections`] judges them.
@@ -205,11 +255,11 @@ impl Reader<'_> {
                 .map(|live| LoadingConnection {
                     connection: live.id,
                     last_sync_failed: live.last_sync_failed,
-                    warning: if live.last_sync_failed {
+                    warning: live.stopped.unwrap_or(if live.last_sync_failed {
                         LOAD_FAILED
                     } else {
                         LOADING
-                    },
+                    }),
                 })
                 .collect(),
             not_updating: live
