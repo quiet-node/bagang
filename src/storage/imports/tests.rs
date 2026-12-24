@@ -3572,57 +3572,71 @@ fn left_transactions(left: Vec<crate::storage::journal::Record>) -> Vec<i64> {
         .collect()
 }
 
-/// Checks that the undo of the exclusion `target` left only transactions to which an exclusion undone by now, or the undo of one, had last carried a category over, and whose category a later change replaced, by `journal`, the entries from before that undo.
+/// What [`assert_changed_since`] compares the undo of an exclusion with, read before that undo: every journal entry, and the transactions that count.
+struct BeforeUndo {
+    journal: Vec<crate::storage::testing::StoredEntry>,
+    counted: std::collections::BTreeSet<i64>,
+}
+
+impl BeforeUndo {
+    fn read(path: &Path) -> Self {
+        let counted = ids(path, "SELECT id FROM counted_transactions");
+        Self {
+            journal: entries(path),
+            counted,
+        }
+    }
+}
+
+/// Every identifier that `sql` selects.
+fn ids(path: &Path, sql: &str) -> std::collections::BTreeSet<i64> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn.prepare(sql).unwrap();
+    let ids = statement.query_map([], |row| row.get(0)).unwrap();
+    ids.map(Result::unwrap).collect()
+}
+
+/// Checks that the undo of the exclusion `target` left only transactions to which an exclusion undone by now, or the undo of one, had last carried a category over, and whose category a later change replaced. When `target` did not carry it over itself, the transaction it came from did not count before that undo: otherwise an earlier undo already left the category and named it.
 fn assert_changed_since(
     path: &Path,
-    journal: &[crate::storage::testing::StoredEntry],
+    before: &BeforeUndo,
     target: crate::storage::BatchId,
     left: &[i64],
 ) {
     let value = |text: &Option<String>| -> serde_json::Value {
         serde_json::from_str(text.as_deref().unwrap_or("null")).unwrap()
     };
-    let settling = settled_by_undone_exclusions(path);
+    let settling = ids(
+        path,
+        "SELECT id FROM batches WHERE operation = 'exclude_import' AND undone_by_batch_id IS NOT NULL
+         UNION SELECT undone_by_batch_id FROM batches
+         WHERE operation = 'exclude_import' AND undone_by_batch_id IS NOT NULL",
+    );
     for transaction in left {
-        let categories: Vec<_> = journal
+        let categories: Vec<_> = before
+            .journal
             .iter()
             .filter(|entry| {
                 entry.record == ("transaction_id", *transaction)
                     && entry.field.as_deref() == Some("category")
             })
             .collect();
-        let carried = categories
+        let settled = categories
             .iter()
-            .rfind(|entry| settling.contains(&entry.batch))
-            .filter(|entry| !value(&entry.new)["carried_from"].is_null());
+            .rfind(|entry| settling.contains(&entry.batch));
         let last = categories.last();
         assert!(
-            carried.is_some_and(|carried| {
-                last.is_some_and(|last| {
-                    let (before, now) = (value(&carried.new), value(&last.new));
-                    last.batch > carried.batch
-                        && (&before["category"], &before["set_by"])
-                            != (&now["category"], &now["set_by"])
-                })
+            settled.zip(last).is_some_and(|(settled, last)| {
+                let (carried, now) = (value(&settled.new), value(&last.new));
+                carried["carried_from"].as_i64().is_some_and(|from| {
+                    settled.batch == target.0 || !before.counted.contains(&from)
+                }) && last.batch > settled.batch
+                    && (&carried["category"], &carried["set_by"])
+                        != (&now["category"], &now["set_by"])
             }),
             "the undo of {target:?} left {transaction}, whose category did not change since: {last:?}"
         );
     }
-}
-
-/// The batch of every exclusion that is undone, and of its undo.
-fn settled_by_undone_exclusions(path: &Path) -> std::collections::BTreeSet<i64> {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    let mut statement = conn
-        .prepare(
-            "SELECT id, undone_by_batch_id FROM batches
-             WHERE operation = 'exclude_import' AND undone_by_batch_id IS NOT NULL",
-        )
-        .unwrap();
-    let batches = statement
-        .query_map([], |row| Ok([row.get::<_, i64>(0)?, row.get(1)?]))
-        .unwrap();
-    batches.flat_map(|pair| pair.unwrap()).collect()
 }
 
 /// A file row, excluded, then two provider copies of the same purchase, the first linked to the row, the second categorized, and the provider's removal of that first copy. Returns the exclusion's batch, and the category and the batch that set it.
@@ -5108,6 +5122,78 @@ fn the_undo_of_a_second_exclusion_leaves_a_category_cleared_since_the_first_undo
     );
 }
 
+/// With both files excluded, one purchase counts, on the third copy. The undo brings back the file that reports two: the category goes with the bank's link to the first copy, and the second copy, another purchase that never had a category, counts with none. The undo of the other exclusion gives back the state before both.
+#[test]
+fn the_undo_that_counts_one_purchase_as_two_carries_its_category_to_one_of_them() {
+    let setup = setup();
+    let bank = setup.bank();
+    let three = equal_rows(&setup, &bank, 3);
+    let two = equal_rows(&setup, &bank, 2);
+    setup.sync(&bank, equal_purchases("acct-1", &["p-1", "p-2", "p-3"]));
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup.provider_update(&bank, vec![], &["p-2"]);
+    agent_classify(&setup, agent_key(&setup.path), TransactionId(3), 1);
+    let on_the_third = |counted| (named(&[(3, "p-3")]), vec![None, None, Some(1)], counted);
+    assert_eq!(each_copy(&setup), on_the_third((3, 1350)));
+    let of_two = accepted_exclusion(&setup, two);
+    assert_eq!(each_copy(&setup), on_the_third((3, 1350)));
+    let of_three = accepted_exclusion(&setup, three);
+    assert_eq!(each_copy(&setup), on_the_third((1, 450)));
+
+    setup.undo_exclusion(of_two).unwrap();
+    assert_eq!(
+        each_copy(&setup),
+        (named(&[(1, "p-3")]), vec![Some(1), None, Some(1)], (2, 900))
+    );
+
+    setup.undo_exclusion(of_three).unwrap();
+    assert_eq!(each_copy(&setup), on_the_third((3, 1350)));
+}
+
+/// The first undo leaves the category an agent changed on the copy the exclusion carried it to, and names that copy. The second exclusion carried nothing there, so its undo changes nothing on the copies and names none: an owner is told once of each purchase that is left.
+#[test]
+fn the_undo_of_a_second_exclusion_does_not_name_again_a_category_the_first_undo_left() {
+    let setup = setup();
+    let bank = setup.bank();
+    let ([two, one], key, _) = two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
+    let on_the_first_copy = |first| (named(&[(1, "p-2")]), vec![first, Some(1)], (1, 450));
+    let older = accepted_exclusion(&setup, two);
+    assert_eq!(each_copy(&setup), on_the_first_copy(Some(1)));
+    let newer = accepted_exclusion(&setup, one);
+    assert_eq!(each_copy(&setup), on_the_first_copy(Some(1)));
+    set_by_hand(&setup, key, TransactionId(1), 1, &[2]);
+    assert_eq!(each_copy(&setup), on_the_first_copy(Some(2)));
+
+    for (exclusion, named_then) in [(older, &[1][..]), (newer, &[])] {
+        let (_, left) = setup.undo_exclusion_leaving(exclusion).unwrap();
+        assert_eq!(left, named_then);
+        assert_eq!(
+            each_copy(&setup),
+            (named(&[(2, "p-2")]), vec![Some(2), Some(1)], (2, 900))
+        );
+    }
+}
+
+/// A new file makes the second copy count again before the exclusion is undone. The exclusion itself carried the category to the first copy, so its undo still names that copy, whose category an agent changed since.
+#[test]
+fn the_undo_of_an_exclusion_names_its_changed_category_when_a_new_file_counts_the_other_copy() {
+    let setup = setup();
+    let bank = setup.bank();
+    let ([two, _], key, _) = two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
+    let exclusion = accepted_exclusion(&setup, two);
+    set_by_hand(&setup, key, TransactionId(1), 1, &[2]);
+    equal_rows(&setup, &bank, 2);
+    assert_eq!(setup.counted(), (2, 900));
+
+    let (_, left) = setup.undo_exclusion_leaving(exclusion).unwrap();
+
+    assert_eq!(left, [1]);
+    assert_eq!(
+        each_copy(&setup),
+        (named(&[(2, "p-2")]), vec![Some(2), Some(1)], (2, 900))
+    );
+}
+
 /// Three exclusions overlap in a row: the first is undone while the second stands, and the second while the third stands. The first undo gives the link and its category back, and the later ones find them in place: they move nothing and write no link.
 #[test]
 fn the_undo_of_exclusions_that_overlap_in_a_row_moves_a_link_back_once() {
@@ -6486,14 +6572,14 @@ fn apply(
             }
         }
         OwnerStep::Undo(target) => {
-            let journal = entries(copy);
+            let before = BeforeUndo::read(copy);
             let (_, undone) = database
                 .write(owner(Operation::Undo), Mode::Save, move |journal| {
                     journal.owner_undo(target)
                 })
                 .blocking_recv()
                 .unwrap()?;
-            assert_changed_since(copy, &journal, target, &left_transactions(undone.left));
+            assert_changed_since(copy, &before, target, &left_transactions(undone.left));
             if let Some(place) = model
                 .exclusions
                 .iter()
@@ -7644,10 +7730,10 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                 if !exclusions.is_empty() {
                     let (batch, place) = exclusions[chosen % exclusions.len()];
                     let before = setup.snapshot();
-                    let journal = entries(path(&setup));
+                    let before_undo = BeforeUndo::read(&setup.path);
                     match setup.undo_exclusion_leaving(batch) {
                         Ok((_, left)) => {
-                            assert_changed_since(&setup.path, &journal, batch, &left);
+                            assert_changed_since(&setup.path, &before_undo, batch, &left);
                             exclusions.retain(|exclusion| exclusion.0 != batch);
                             imports[place].2 = true;
                         }
@@ -7902,18 +7988,32 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                 set_by
             );
         }
-        // The counted copy holds the category: a step never stops counting a transaction with a category while it starts counting one with none of the same amount and day.
+        // The counted copy holds the category: when a step stops counting a transaction with a category and starts counting one with none of the same amount and day, a transaction it starts counting, one for each that stopped, has that category.
+        let counts_before = |transaction: &i64| {
+            let before = counted_before.get(transaction);
+            before.is_some_and(|before| before.1)
+        };
+        let with = |key: &(i64, u8), held: &Held, now: bool| {
+            counted_after
+                .iter()
+                .filter(|(transaction, (other_key, counted))| {
+                    other_key == key
+                        && *counted == now
+                        && counts_before(transaction) != now
+                        && categories_after[*transaction] == *held
+                })
+                .count()
+        };
         for (transaction, (key, counted)) in &counted_after {
-            let started = *counted
-                && !counted_before
-                    .get(transaction)
-                    .is_some_and(|before| before.1);
-            if started && categories_after[transaction].0.is_none() {
+            if *counted && !counts_before(transaction) && categories_after[transaction].0.is_none()
+            {
                 let lost = counted_before.iter().find(|(other, (other_key, before))| {
+                    let held = &categories_after[*other];
                     *before
                         && other_key == key
                         && !counted_after[*other].1
-                        && categories_after[*other].0.is_some()
+                        && held.0.is_some()
+                        && with(key, held, false) > with(key, held, true)
                 });
                 prop_assert!(
                     lost.is_none(),

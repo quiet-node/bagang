@@ -3,7 +3,7 @@
 use super::categories::fold;
 use super::category_requests::MERGED;
 use super::journal::{BatchId, Journal, Operation, Record};
-use super::sync::TransactionId;
+use super::sync::{Settled, TransactionId};
 use super::undo::{Change, Undone, change, one_more};
 use super::{AccountId, CategoryId, CountedTwice, ImportId, StorageError};
 use rusqlite::{OptionalExtension, params};
@@ -191,10 +191,14 @@ impl Journal<'_> {
                 undone.left.push(flag.record().0);
                 continue;
             }
+            // Read before the import is live again, because it depends on which transactions count without it.
+            let mut settled = match flag {
+                Flag::Excluded(_) => self.settled_since(target)?,
+                _ => Settled::default(),
+            };
             self.clear(&flag)?;
             match flag {
                 Flag::Excluded(import) => {
-                    let mut settled = self.settled_since(target)?;
                     let reached = self.move_links_back(import, &mut settled)?;
                     self.counts_again(target, reached)?;
                     self.take_back_carried(target, &settled.carried, &mut undone)?;

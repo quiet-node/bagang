@@ -1688,5 +1688,6 @@ impl Journal<'_> {
 }
 
 mod give_back;
+pub(super) use give_back::Settled;
 #[cfg(test)]
 mod tests;

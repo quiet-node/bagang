@@ -21,7 +21,8 @@ const ENTRIES: &str = "
                 WHERE operation = 'exclude_import' AND undone_by_batch_id IS NOT NULL
             ),
         entries.transaction_id, entries.field, entries.new_value, json_extract(entries.new_value, '$.carried_from'),
-        links.transaction_id, links.id, links.provider_connection_id, links.provider_account, links.source_identifier
+        links.transaction_id, links.id, links.provider_connection_id, links.provider_account, links.source_identifier,
+        batches.id = ?2
     FROM journal_entries AS entries
     JOIN batches ON batches.id = entries.batch_id
     LEFT JOIN transaction_links AS links ON links.id = entries.transaction_link_id
@@ -136,7 +137,10 @@ impl Journal<'_> {
                     match row.get::<_, Option<i64>>(5)?.map(TransactionId) {
                         Some(from) => {
                             let value = parse_category(new.as_deref())?;
-                            settled.carried.insert(transaction, Carried { from, value });
+                            let open = row.get::<_, bool>(11)? || !self.counted(from)?;
+                            settled
+                                .carried
+                                .insert(transaction, Carried { from, value, open });
                         }
                         None => {
                             settled.carried.remove(&transaction);

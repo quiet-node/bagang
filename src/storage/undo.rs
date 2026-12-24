@@ -94,10 +94,11 @@ fn rule_category(text: Option<&str>) -> Result<CategoryId, StorageError> {
         .ok_or_else(|| StorageError::Internal("a rule's category entry has no category".into()))
 }
 
-/// A category that settling gave a transaction which had none: the transaction it came from and its value.
+/// A category that settling gave a transaction which had none: the transaction it came from, its value, and whether it is open: the exclusion being undone carried it over itself, or the transaction it came from does not count yet. Any other was settled earlier, so when it changed since, an earlier undo already reported it.
 pub(super) struct Carried {
     pub(super) from: TransactionId,
     pub(super) value: Category,
+    pub(super) open: bool,
 }
 
 /// The categories carried over after a batch, as [`Journal::carries_after`] reads them: for each transaction a category carried from, each transaction it carried to with the value carried, in the order written.
@@ -262,15 +263,15 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Takes back each category of `carried`, which the settling of an exclusion that no longer stands, or of the undo of one, carried over from a transaction that is counted again, so the category stands on that one alone, as before the exclusion. A category carried from a transaction that is still not counted stays, and one changed since is left as it is.
+    /// Takes back each category of `carried`, which the settling of an exclusion that no longer stands, or of the undo of one, carried over from a transaction that is counted again, so the category stands on that one alone, as before the exclusion. A category carried from a transaction that is still not counted stays, and one changed since is left as it is, reported only when it is open.
     pub(super) fn take_back_carried(
         &mut self,
         target: BatchId,
         carried: &BTreeMap<TransactionId, Carried>,
         undone: &mut Undone,
     ) -> Result<(), StorageError> {
-        for (&transaction, Carried { from, value }) in carried {
-            if self.counted(*from)? {
+        for (&transaction, Carried { from, value, open }) in carried {
+            if self.counted(*from)? && (*open || self.category_of(transaction)? == *value) {
                 self.restore(target, transaction, None, *value, None, undone)?;
             }
         }
