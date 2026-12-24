@@ -1337,3 +1337,90 @@ async fn a_restore_or_a_removal_while_the_state_is_read_stores_no_bank() {
         assert_eq!(institutions(&path), [None], "restored: {restored}");
     }
 }
+
+/// A restore brings back a connection the owner removed after the backup, but Plaid no longer knows it: the next sync marks it removed again. Its posted purchases stay counted once, and its pending purchase ends (ADR-0013 decision 13).
+#[tokio::test]
+async fn a_connection_a_restore_brought_back_is_removed_again_when_the_provider_no_longer_knows_it()
+{
+    let setup = setup();
+    setup.sync(vec![page("first_loading.json")], 0).await;
+    setup.sync(vec![page("history_complete.json")], 1).await;
+    let Setup {
+        _dir: dir,
+        path,
+        database,
+        connection: id,
+        account,
+    } = setup;
+    let database = Arc::new(database);
+    let backups = dir.path().join("backups");
+    let backup = database.backup(&backups, at(2)).await.unwrap();
+    assert!(
+        database
+            .remove_connection(id, at(3))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    database
+        .restore(&backup, &backups, None, &[], at(4))
+        .await
+        .unwrap();
+    assert_eq!(connection(&path, id).removed_at, None, "brought back");
+    assert!(!account_closed(&path, account));
+    let ended = || -> Vec<(String, bool)> {
+        links(&path)
+            .into_iter()
+            .map(|link| (link.identifier, link.removed))
+            .collect()
+    };
+    let link = |identifier: &str, removed| (identifier.to_owned(), removed);
+    assert_eq!(
+        ended(),
+        [
+            link("transaction-1", false),
+            link("transaction-2", false),
+            link("transaction-3", false)
+        ]
+    );
+
+    let fake = serve(vec![Reply::status(
+        400,
+        fixture("error_item_not_found.json"),
+    )])
+    .await;
+    let polled = database
+        .read(|reader| reader.connections_to_poll())
+        .await
+        .unwrap()
+        .unwrap()
+        .remove(0);
+    let report = sync(&database, &fake.client(), polled, at(5)).await;
+    assert_eq!(report.outcome, Outcome::Removed);
+    assert_eq!(
+        connection(&path, id).removed_at,
+        Some(at(5).as_millisecond())
+    );
+    assert!(account_closed(&path, account));
+    let stored: Vec<_> = transactions(&path)
+        .into_iter()
+        .map(|row| (row.amount, row.state, row.counted))
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            (7210, "posted".to_owned(), true),
+            (-150_000, "posted".to_owned(), true),
+            (2834, "pending".to_owned(), false)
+        ]
+    );
+    assert_eq!(
+        ended(),
+        [
+            link("transaction-1", false),
+            link("transaction-2", false),
+            link("transaction-3", true)
+        ],
+        "only the pending purchase ends"
+    );
+}

@@ -709,3 +709,30 @@ async fn a_removed_connection_gives_no_consent_warning() {
         serde_json::Value::Null
     );
 }
+
+/// A purchase refused because its account is not one of the connection's accounts is counted like any other open refusal (ADR-0023 decision 36, ADR-0025 decision 27). The refusals are written straight into the database, so this does not depend on when a sync refuses for that reason.
+#[tokio::test]
+async fn an_open_refusal_for_an_unknown_account_is_counted_with_its_reason() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let conn = rusqlite::Connection::open(&s.path).unwrap();
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (1, 'engine', 'provider_sync')",
+        [],
+    )
+    .unwrap();
+    let batch = conn.last_insert_rowid();
+    for identifier in ["t-1", "t-2"] {
+        conn.execute(
+            "INSERT INTO refused_transactions (provider_connection_id, source_identifier, provider_account, amount_text,
+                     posted_date, reason, refused_batch_id)
+             VALUES (?1, ?2, 'savings', '12.34', '2026-12-01', 'unknown_account', ?3)",
+            rusqlite::params![link.0, identifier, batch],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        s.refused_counts().await,
+        [(link.0, "unknown_account".to_owned(), 2)]
+    );
+}
