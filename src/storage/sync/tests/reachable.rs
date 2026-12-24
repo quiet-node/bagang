@@ -143,6 +143,8 @@ struct Bank {
     words: BTreeMap<String, Option<Posted>>,
     /// Each posted purchase it once reported and then withdrew, moved or changed.
     left: Vec<Posted>,
+    /// Each posted purchase that got another amount: its identifier, what it was before, and the connections that were removed by then.
+    changed: Vec<(String, Posted, Vec<usize>)>,
     /// How often each purchase got a new identifier.
     renamed: [usize; PURCHASES.len()],
 }
@@ -169,6 +171,8 @@ struct World {
     corrected: bool,
     done: Vec<(&'static str, bool)>,
     counts: Counts,
+    /// Whether a purchase counted beside the ones a removed connection reported because another connection changed its amount.
+    beside: bool,
     /// The counted rows after each act.
     trace: String,
 }
@@ -203,6 +207,7 @@ impl World {
             corrected: false,
             done: Vec::new(),
             counts: Counts::new(),
+            beside: false,
             trace: String::new(),
         }
     }
@@ -319,6 +324,7 @@ impl World {
             holders: [connected.accounts[0], connected.accounts[1]],
             words: BTreeMap::new(),
             left: Vec::new(),
+            changed: Vec::new(),
             renamed: [0; PURCHASES.len()],
         });
         self.did(if place == 0 {
@@ -380,6 +386,9 @@ impl World {
     }
 
     fn sync(&mut self, at: usize, words: Vec<Word>) {
+        let removed: Vec<usize> = (0..self.banks.len())
+            .filter(|other| !self.banks[*other].live)
+            .collect();
         let bank = &mut self.banks[at];
         let (mut sent, mut withdrawn) = (Vec::new(), Vec::new());
         let mut spoken = BTreeSet::new();
@@ -421,6 +430,12 @@ impl World {
                         pending,
                         ..sent_by(&feed(at, side), &known, amount)
                     });
+                    if let (Some(old), Some(new)) = (before, posted)
+                        && old.0 == new.0
+                        && old.1 != new.1
+                    {
+                        bank.changed.push((known.clone(), old, removed.clone()));
+                    }
                     bank.words.insert(known, posted);
                     self.holds[purchase] = posted;
                 }
@@ -734,6 +749,117 @@ impl World {
         (sure, most.max(sure))
     }
 
+    /// How often `bank` reports a purchase of `amount` for `account`.
+    fn reported_by(bank: &Bank, account: AccountId, amount: i64) -> usize {
+        let posted = bank.words.values().flatten();
+        posted
+            .filter(|posted| bank.holders[posted.0] == account && posted.1 == amount)
+            .count()
+    }
+
+    /// How many purchases of `old` in `account` that the removed connection `at` reported can be the ones another connection changed to `amount` after the removal. Each of them is counted with the new amount only, so `counted` of `old` must leave room for it.
+    fn changed_from(
+        &self,
+        at: usize,
+        account: AccountId,
+        [old, amount]: [i64; 2],
+        counted: usize,
+    ) -> usize {
+        let changed: usize = self
+            .banks
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != at)
+            .map(|(_, other)| {
+                let now = other.words.iter().filter(|(name, posted)| {
+                    posted
+                        .is_some_and(|(side, now)| other.holders[side] == account && now == amount)
+                        && other.changed.iter().any(|(changed, before, removed)| {
+                            changed == *name
+                                && other.holders[before.0] == account
+                                && before.1 == old
+                                && removed.contains(&at)
+                        })
+                });
+                now.count()
+            })
+            .sum();
+        let elsewhere = self
+            .banks
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != at)
+            .map(|(_, other)| Self::reported_by(other, account, old))
+            .chain(
+                self.files
+                    .iter()
+                    .filter(|file| file.excluded.is_none() && file.account == account)
+                    .map(|file| file.amounts.iter().filter(|one| **one == old).count()),
+            )
+            .max()
+            .unwrap_or(0);
+        let held = Self::reported_by(&self.banks[at], account, old);
+        let room = if counted <= elsewhere {
+            held
+        } else {
+            held.saturating_sub(counted)
+        };
+        changed.min(room)
+    }
+
+    /// What the counted `rows` say that the messages do not allow, and how many purchases count beside the ones a removed connection reported because another connection changed their amount.
+    fn judge(&self, rows: &[(i64, i64)]) -> (Vec<String>, usize) {
+        const AMOUNTS: [i64; 4] = [500, 510, 600, 610];
+        let mut wrong = Vec::new();
+        let mut beside = 0;
+        for account in &self.accounts {
+            let count = |amount: i64| {
+                rows.iter()
+                    .filter(|row| **row == (account.0, amount))
+                    .count()
+            };
+            // The purchases of a removed connection that already count with a new amount.
+            let mut used = BTreeMap::<(usize, i64), usize>::new();
+            for amount in AMOUNTS {
+                let (sure, most) = self.bounds(*account, amount);
+                let counted = count(amount);
+                let mut over = counted.saturating_sub(most);
+                if over > 0 {
+                    let removed = (0..self.banks.len()).filter(|at| !self.banks[*at].live);
+                    let rooms = removed.map(|at| {
+                        AMOUNTS
+                            .into_iter()
+                            .filter(|old| *old != amount)
+                            .map(|old| {
+                                let free =
+                                    self.changed_from(at, *account, [old, amount], count(old));
+                                let taken = used.get(&(at, old)).copied().unwrap_or(0);
+                                ((at, old), free.saturating_sub(taken))
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    let best = rooms
+                        .max_by_key(|room| room.iter().map(|(_, free)| free).sum::<usize>())
+                        .unwrap_or_default();
+                    for (from, free) in best {
+                        let taken = free.min(over);
+                        *used.entry(from).or_default() += taken;
+                        beside += taken;
+                        over -= taken;
+                    }
+                }
+                if counted < sure || over > 0 {
+                    wrong.push(format!(
+                        "account {} counts {counted} of {amount}, the messages allow {sure} to {}",
+                        account.0,
+                        counted.max(most) - over
+                    ));
+                }
+            }
+        }
+        (wrong, beside)
+    }
+
     /// Checks every account against the messages, and that every bank account of a live connection is the one its stored account names: this branch replaces none.
     fn check(&mut self) -> Result<(), String> {
         let named: Vec<_> = self
@@ -753,14 +879,9 @@ impl World {
         }
         let rows = self.rows();
         let _ = write!(self.trace, " {rows:?}");
-        let mut wrong = Vec::new();
         for account in self.accounts.clone() {
             for amount in [500, 510, 600, 610] {
                 let (sure, most) = self.bounds(account, amount);
-                let counted = rows
-                    .iter()
-                    .filter(|row| **row == (account.0, amount))
-                    .count();
                 if most > 0 {
                     self.count(if sure == most {
                         "totals the messages fix exactly"
@@ -768,14 +889,10 @@ impl World {
                         "totals the messages leave a range for"
                     });
                 }
-                if !(sure..=most).contains(&counted) {
-                    wrong.push(format!(
-                        "account {} counts {counted} of {amount}, the messages allow {sure} to {most}",
-                        account.0
-                    ));
-                }
             }
         }
+        let (wrong, beside) = self.judge(&rows);
+        self.beside |= beside > 0;
         if wrong.is_empty() {
             Ok(())
         } else {
@@ -812,6 +929,9 @@ fn run(acts: Vec<Act>) -> (World, Option<(usize, String, bool)>) {
     for one in combined {
         world.count(one);
     }
+    if world.beside {
+        world.count("histories where a changed purchase counts beside a removed connection's");
+    }
     (world, wrong)
 }
 
@@ -840,6 +960,37 @@ fn corrections_after_everything_the_product_can_do_count_what_the_banks_say() {
     if let Err(error) = done {
         panic!("{error}");
     }
+}
+
+/// The one case in which a purchase counts beside the ones a removed connection reported: the new connection changed the amount of a purchase the removed one also had. The check still refuses the purchase counted with both its amounts.
+#[test]
+fn a_purchase_whose_amount_a_new_connection_changed_counts_once() {
+    let connect = |answers| Act::Connect {
+        named: true,
+        answers,
+        again: false,
+    };
+    let (world, wrong) = run(vec![
+        connect([5, 5]),
+        Act::Sync(
+            0,
+            vec![Word::Report(0, 0, 1, false), Word::Report(2, 0, 0, false)],
+        ),
+        Act::Remove(0),
+        connect([0, 5]),
+        Act::Sync(0, vec![Word::Report(0, 0, 0, false)]),
+        Act::Sync(0, vec![Word::Report(0, 0, 1, false)]),
+    ]);
+
+    assert_eq!(wrong, None);
+    let account = world.accounts[0].0;
+    assert_eq!(world.rows(), [(account, 510), (account, 510)]);
+    let twice = [(account, 500), (account, 510), (account, 510)];
+    let (wrong, _) = world.judge(&twice);
+    assert_eq!(
+        wrong,
+        ["account 1 counts 2 of 510, the messages allow 1 to 1"]
+    );
 }
 
 /// Temporary: writes what each history of a range of seeds counted after each act, for a comparison of two versions or two switches.
@@ -872,7 +1023,8 @@ fn reachable_trace() {
         let wrong = wrong.map_or_else(String::new, |(step, why, corrected)| {
             format!(" WRONG act {step} corrected {corrected}: {why}")
         });
-        writeln!(file, "{seed}:{}{wrong}\t{text}", world.trace).unwrap();
+        let beside = if world.beside { " BESIDE" } else { "" };
+        writeln!(file, "{seed}:{}{wrong}\t{text}{beside}", world.trace).unwrap();
         // The time limit ends the program, so the table is written again and again.
         if seed % 50 == 0 {
             let table: String = counts

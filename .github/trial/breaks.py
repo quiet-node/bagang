@@ -18,6 +18,8 @@ BREAKS = {
     "chain": (CORRECT, "if !holders.is_disjoint(&accounts) {", "if !holders.is_disjoint(&accounts) && accounts.is_empty() {"),
     # A withdrawal said again ends the report of a connection that was still there.
     "live": (SYNC, "then.is_none_or(|removed| removed.contains(&link.connection))", "then.is_none_or(|removed| removed.contains(&link.connection) || !removed.contains(&link.connection))"),
+    # A planted fault: when a new connection changes the amount of a purchase, the removed connection's report of the old amount stays.
+    "twice": (SYNC, "for link in &older { self.end(link.link)?; } older.retain(", "for link in &older { if link.connection == feed.connection { self.end(link.link)?; } } older.retain("),
 }
 file, old, new = BREAKS[sys.argv[1]]
 text = open(file).read()

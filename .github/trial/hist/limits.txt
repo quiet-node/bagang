@@ -1,0 +1,87 @@
+# L1 seeds 1008830 and 1701807: the new connection changes the amount of a purchase the removed one also had
+connection 1
+name 1
+new 1 A
+sync 1 A/p/510 A/q/500
+= 1010
+remove 1
+connection 2
+name 2
+open 0 2 B
+sync 2 B/r/500
+= 1010
+sync 2 B/r/510
+? L1
+= 1020
+
+# L2 seed 1512686 as main can play it: the owner's answer was right from the start
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/610 A/q/600
+= 1210 0
+remove 1
+connection 2
+name 2
+open 0 2 B
+sync 2 B/r/600
+= 1210 0
+sync 2 B/r/610
+? L2
+= 1220 0
+
+# L3 seed 2102729: L1 with a file that has the old amount
+connection 1
+name 1
+new 1 A
+sync 1 A/p/600 A/q/500
+= 1100
+remove 1
+connection 2
+name 2
+open 0 2 B
+import 0 500
+sync 2 B/r/500
+= 1100
+sync 2 B/r/600
+? L3
+= 1700
+
+# L4 seed 2102682: the new connection withdraws a purchase the removed one also had, and reports it again in the other account
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/500 A2/q/500
+= 500 500
+remove 1
+connection 2
+name 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 -r
+= 0 500
+sync 2 C/r/500
+? L4
+= 0 1000
+
+# L5 as L4, moved in one update
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/500 A2/q/500
+= 500 500
+remove 1
+connection 2
+name 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+? L5
+= 0 1000

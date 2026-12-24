@@ -22,6 +22,9 @@ PENDING = {
     C + "a_purchase_sent_as_pending_before_the_other_connection_was_removed_leaves_that_ones_purchase": ("[10000, 0, 10000]", "[10000, 10000, 10000]"),
     C + "a_purchase_that_was_pending_when_its_connection_was_removed_stays_uncounted_after_a_correction": ("[0, 10000, 10000]", "[0, 0, 0]"),
 }
+# The history in which a new connection changes the amount of a purchase that the removed one also had.
+SEED = 1008830
+RED_TWICE = ('Some((5, "account 1 counts 2 of 510, the messages allow 1 to 1", false))', "None")
 bad = []
 
 
@@ -200,11 +203,22 @@ def against_main(halves):
         fail(f"{len(differences)} totals differ from main")
 
 
-def reach(first, seconds, *runs):
+def reach(first, seconds, *runs, seeds=100000):
     """Random histories the product can make: no wrong total, and the same totals in every program."""
-    done = subprocess.run([sys.executable, "kit/reach.py", str(seconds), "100000", *runs], env={**os.environ, "FIRST": str(first)})
+    done = subprocess.run([sys.executable, "kit/reach.py", str(seconds), str(seeds), *runs], env={**os.environ, "FIRST": str(first)})
     if done.returncode:
         fail("a total is wrong or different, or a program gave no result")
+
+
+def twice():
+    """The planted fault: the removed connection's purchase stays beside the changed one. The check must see the purchase that counts twice."""
+    out = "twice.txt"
+    run("twice", ["reachable_trace"], {"REACH_OUT": out, "REACH_FROM": str(SEED), "REACH_TO": str(SEED + 1)})
+    text = open(out).read()
+    print(text)
+    if "WRONG act 15 corrected false: account 2 counts 2 of 510, the messages allow 1 to 1\t" not in text or "(2, 500), (2, 510), (2, 510)" not in text:
+        fail("the purchase that counts with both its amounts was not seen")
+    red("twice", {"storage::sync::tests::reachable::a_purchase_whose_amount_a_new_connection_changed_counts_once": RED_TWICE})
 
 
 def missing_program():
@@ -268,6 +282,8 @@ JOBS = {
     "red-pr": lambda: [histories("pr", file, faulty=True) for file in ("all3", "v2p1ok", "v2p2ok", "part3", "part4", "part5", "part7", "part8")],
     **{f"reach-{at}": lambda at=at: reach(at * 100000, 3000, "fin=fin", "long=long") for at in range(20, 28)},
     **{f"reach-main-{at}": lambda at=at: reach(at * 100000, 2400, "no-main=main:REACH_UNCORRECTED", "no-fin=fin:REACH_UNCORRECTED") for at in (30, 31)},
+    "seed": lambda: (reach(SEED, 300, "fin=fin", "long=long", seeds=1), reach(SEED, 300, "no-main=main:REACH_UNCORRECTED", "no-fin=fin:REACH_UNCORRECTED", seeds=1)),
+    "red-twice": twice,
     "missing-program": missing_program,
 }
 JOBS[sys.argv[1]]()

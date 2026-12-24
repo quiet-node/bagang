@@ -1,0 +1,55 @@
+# L2a seed 1512686: the wrong answer is corrected before the bank says anything
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/610 A/q/600
+= 1210 0
+remove 1
+connection 2
+name 2
+open 1 2 B
+correct 2 B 1 0
+sync 2 B/r/600
+= 1210 0
+sync 2 B/r/610
+? L2a
+= 1220 0
+
+# L2b the same answer corrected after the bank changed the amount
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/610 A/q/600
+= 1210 0
+remove 1
+connection 2
+name 2
+open 1 2 B
+sync 2 B/r/600
+= 1210 600
+sync 2 B/r/610
+= 1210 610
+correct 2 B 1 0
+? L2b
+= 1220 0
+
+# L2c the same answer corrected between the two
+connection 1
+name 1
+new 1 A
+new 1 A2
+sync 1 A/p/610 A/q/600
+= 1210 0
+remove 1
+connection 2
+name 2
+open 1 2 B
+sync 2 B/r/600
+= 1210 600
+correct 2 B 1 0
+= 1210 0
+sync 2 B/r/610
+? L2c
+= 1220 0
