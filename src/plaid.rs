@@ -104,7 +104,8 @@ pub(crate) enum PlaidError {
 }
 
 /// One of Plaid's error codes, such as `INSTITUTION_DOWN`. Only text shaped like a code is kept: 1 to 64 capital letters, digits, and underscores.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
 pub(crate) struct PlaidCode(String);
 
 impl PlaidCode {

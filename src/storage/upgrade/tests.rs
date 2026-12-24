@@ -1470,8 +1470,8 @@ fn the_marks_step_keeps_every_purchase_category_link_and_history_entry() {
     let kept = [
         "SELECT id, account_id, amount, posted_date, authorized_date, description, state, replaced_pending_id, category_id, category_set_by_rule_id, category_set_by_batch_id FROM transactions ORDER BY id",
         "SELECT * FROM transaction_links ORDER BY id",
-        "SELECT * FROM batches WHERE id <= 5 ORDER BY id",
-        "SELECT * FROM journal_entries WHERE batch_id <= 5 ORDER BY id",
+        "SELECT * FROM batches WHERE id <= 12 ORDER BY id",
+        "SELECT * FROM journal_entries WHERE batch_id <= 12 ORDER BY id",
     ];
     let (_dir, mut conn) = marked();
     let before = kept.map(|sql| rows(&conn, sql));
@@ -1485,7 +1485,7 @@ fn the_marks_step_journals_each_mark_it_ends_in_one_engine_batch() {
     run(&mut conn, STEPS).unwrap();
     let batches: Vec<(i64, String, String, bool)> = conn
         .prepare(
-            "SELECT id, actor, operation, created_at > 1700000000000 FROM batches WHERE id > 5",
+            "SELECT id, actor, operation, created_at > 1700000000000 FROM batches WHERE id > 12",
         )
         .unwrap()
         .query_map([], |row| {
@@ -1497,7 +1497,7 @@ fn the_marks_step_journals_each_mark_it_ends_in_one_engine_batch() {
     assert_eq!(
         batches,
         [(
-            6,
+            13,
             "engine".to_owned(),
             "end_duplicate_marks".to_owned(),
             true
@@ -1506,7 +1506,7 @@ fn the_marks_step_journals_each_mark_it_ends_in_one_engine_batch() {
     let entries: Vec<String> = conn
         .prepare(
             "SELECT json_array(batch_id, transaction_id, field, old_value, new_value)
-             FROM journal_entries WHERE batch_id > 5 ORDER BY id",
+             FROM journal_entries WHERE batch_id > 12 ORDER BY id",
         )
         .unwrap()
         .query_map([], |row| row.get(0))
@@ -1516,11 +1516,11 @@ fn the_marks_step_journals_each_mark_it_ends_in_one_engine_batch() {
     assert_eq!(
         entries,
         [
-            r#"[6,2,"duplicate_of","1",null]"#,
-            r#"[6,3,"duplicate_of","2",null]"#,
-            r#"[6,4,"duplicate_of","1",null]"#,
-            r#"[6,5,"duplicate_of","1",null]"#,
-            r#"[6,6,"duplicate_of","1",null]"#
+            r#"[13,2,"duplicate_of","1",null]"#,
+            r#"[13,3,"duplicate_of","2",null]"#,
+            r#"[13,4,"duplicate_of","1",null]"#,
+            r#"[13,5,"duplicate_of","1",null]"#,
+            r#"[13,6,"duplicate_of","1",null]"#
         ]
     );
 }
@@ -1532,11 +1532,53 @@ fn the_marks_step_writes_no_batch_when_no_mark_stands() {
         .unwrap();
     run(&mut conn, STEPS).unwrap();
     assert_eq!(
-        ids(&conn, "SELECT id FROM batches WHERE id > 5"),
+        ids(&conn, "SELECT id FROM batches WHERE id > 12"),
         Vec::<i64>::new()
     );
     assert_eq!(
-        ids(&conn, "SELECT id FROM journal_entries WHERE batch_id > 5"),
+        ids(&conn, "SELECT id FROM journal_entries WHERE batch_id > 12"),
         Vec::<i64>::new()
     );
+}
+
+/// Step 22 stores the error code of a sign-in that failed at Plaid (issue #286). Every sign-in already stored keeps its facts and has no code, and only a cancelled one may hold a code.
+#[test]
+fn step_22_lets_only_a_cancelled_sign_in_hold_an_error_code_and_keeps_every_sign_in() {
+    let (_dir, mut conn) = database();
+    run(&mut conn, &before_step(22)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sign_in_sessions (id, kind, link_token, url, created_at, expires_at, state, ended_at) VALUES
+             (1, 'connect', 'sentinel-link-token-1', 'https://hosted.plaid.example/1', 1, 9, 'expired', 5),
+             (2, 'connect', 'sentinel-link-token-2', 'https://hosted.plaid.example/2', 2, 9, 'cancelled', 6),
+             (3, 'connect', 'sentinel-link-token-3', 'https://hosted.plaid.example/3', 3, 9, 'waiting', NULL);",
+    )
+    .unwrap();
+    run(&mut conn, STEPS).unwrap();
+    let kept: Vec<String> = conn
+        .prepare("SELECT json_array(id, link_token, created_at, state, ended_at, error_code) FROM sign_in_sessions ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        kept,
+        [
+            r#"[1,"sentinel-link-token-1",1,"expired",5,null]"#,
+            r#"[2,"sentinel-link-token-2",2,"cancelled",6,null]"#,
+            r#"[3,"sentinel-link-token-3",3,"waiting",null,null]"#,
+        ]
+    );
+    conn.execute_batch("UPDATE sign_in_sessions SET error_code = 'INSTITUTION_DOWN' WHERE id = 2")
+        .unwrap();
+    for id in [1, 3] {
+        assert!(
+            conn.execute(
+                "UPDATE sign_in_sessions SET error_code = 'INSTITUTION_DOWN' WHERE id = ?1",
+                [id]
+            )
+            .is_err(),
+            "{id}"
+        );
+    }
 }

@@ -156,6 +156,20 @@ fn answer(provider_account: &str, same_as: Option<AccountId>) -> SignInAnswer {
 }
 
 #[tokio::test]
+async fn a_sign_in_shows_its_address_only_while_it_waits() {
+    let setup = setup();
+    let fake = serve(vec![created()]).await;
+    let bank = bank_of(&fake);
+    let id = setup.connect(&bank).await.unwrap().id;
+    let shown = serde_json::to_value(setup.view(&bank, id).await.unwrap()).unwrap();
+    assert_eq!(shown["url"], URL);
+    setup.cancel(id).await.unwrap();
+    let shown = serde_json::to_value(setup.view(&bank, id).await.unwrap()).unwrap();
+    assert_eq!(shown["state"], "cancelled");
+    assert_eq!(shown.get("url"), Some(&serde_json::Value::Null));
+}
+
+#[tokio::test]
 async fn connect_asks_plaid_for_730_days_of_history_on_its_hosted_page() {
     let setup = setup();
     let fake = serve(vec![created()]).await;

@@ -31,7 +31,7 @@ enum Flag {
     Closed(AccountId),
 }
 
-/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13). A source is one feed or one file import, and reports, in that group, the distinct counted copies it links live. Every step reads an index, and the copies are found once.
+/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 11). A source is one feed or one file import, and reports, in that group, the distinct counted copies it links live. Every step reads an index, and the copies are found once.
 pub(super) const COUNTED_BEYOND_REPORTED: &str = "WITH purchases AS (
          SELECT DISTINCT account_id, amount, posted_date FROM transactions
          WHERE id IN (SELECT value FROM json_each(?1))
@@ -155,14 +155,27 @@ impl Journal<'_> {
             }
             self.clear(&flag)?;
             if let Flag::Excluded(import) = flag {
-                self.nest_again(target, import)?;
+                self.counts_again(target, import)?;
             }
             one_more(&mut undone.restored)?;
         }
         Ok(undone)
     }
 
-    /// The counted copies of the purchases of `transactions`, when more of a purchase's copies are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13), in one statement: [`COUNTED_BEYOND_REPORTED`].
+    /// Settles each purchase `import` reports, once the undo of `target`, its exclusion, made it live again (ADR-0006 decision 13). When one is still counted more often than the live source that reports the most of its copies, as [`Self::counted_beyond_reported`] counts them, the undo is refused with its counted copies, and the caller's error rolls the whole batch back.
+    fn counts_again(&mut self, target: BatchId, import: ImportId) -> Result<(), StorageError> {
+        self.settle_import(import)?;
+        let transactions = self.counted_beyond_reported(&self.reached_by(import)?)?;
+        if transactions.is_empty() {
+            return Ok(());
+        }
+        Err(StorageError::UndoWouldCountTwice {
+            batch: target,
+            transactions,
+        })
+    }
+
+    /// The counted copies of the purchases of `transactions`, when more of a purchase's copies are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 11), in one statement: [`COUNTED_BEYOND_REPORTED`].
     pub(super) fn counted_beyond_reported(
         &self,
         transactions: &[TransactionId],
@@ -333,26 +346,27 @@ impl Journal<'_> {
     /// Every journal entry of `batch`, in the order written. Each must set an import's `excluded` or an account's `closed` from false to true.
     fn flags(&self, batch: BatchId) -> Result<Vec<Flag>, StorageError> {
         let mut statement = self.tx.prepare(
-            "SELECT file_import_id, account_id, field, old_value, new_value
+            "SELECT file_import_id, account_id, transaction_id, field, old_value, new_value
              FROM journal_entries WHERE batch_id = ?1 ORDER BY id",
         )?;
         let rows = statement.query_map(params![batch.0], |row| {
             Ok((
                 row.get::<_, Option<i64>>(0)?,
                 row.get::<_, Option<i64>>(1)?,
-                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<i64>>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })?;
         rows.map(|row| {
-            let (import, account, field, old, new) = row?;
+            let (import, account, transaction, field, old, new) = row?;
             let set = old.as_deref() == Some("false") && new.as_deref() == Some("true");
-            match (import, account, field.as_deref()) {
-                (Some(import), None, Some("excluded")) if set => {
+            match (import, account, transaction, field.as_deref()) {
+                (Some(import), None, None, Some("excluded")) if set => {
                     Ok(Flag::Excluded(ImportId(import)))
                 }
-                (None, Some(account), Some("closed")) if set => {
+                (None, Some(account), None, Some("closed")) if set => {
                     Ok(Flag::Closed(AccountId(account)))
                 }
                 _ => Err(StorageError::Internal(

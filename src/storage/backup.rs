@@ -9,6 +9,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// How many backups made by restores are kept, apart from the others.
 pub(crate) const BEFORE_RESTORE_KEPT: usize = 3;
@@ -288,12 +289,16 @@ impl Database {
         folder: &Path,
         now: Timestamp,
     ) -> Result<PathBuf, BackupError> {
-        let _one_at_a_time = self.maintenance.lock().await;
+        // The guard goes to the thread, so it is not released early when the caller goes away.
+        let one_at_a_time = Arc::clone(&self.maintenance).lock_owned().await;
         let database = self.path.clone();
         let into = folder.to_path_buf();
-        let made = tokio::task::spawn_blocking(move || back_up(&database, &into, Kind::Daily, now))
-            .await
-            .map_err(|error| StorageError::Internal(Box::new(error)))?;
+        let made = tokio::task::spawn_blocking(move || {
+            let _one_at_a_time = one_at_a_time;
+            back_up(&database, &into, Kind::Daily, now)
+        })
+        .await
+        .map_err(|error| StorageError::Internal(Box::new(error)))?;
         self.record_run(
             Job::Backup,
             now,

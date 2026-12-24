@@ -727,7 +727,7 @@ impl OpError {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
             }
             Self::BankAlreadyConnected { .. } => {
-                "to sign in again or to share one more account, run bagang bank repair <connection>; if the repair fails, run bagang bank remove <connection> and then bagang bank connect"
+                "to sign in again, run bagang bank repair <connection>; if the repair fails, or to share one more account, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay"
             }
             Self::ConnectionNotFound => {
                 "name a bank connection by the identifier bagang sync-status --owner shows for it"
@@ -746,7 +746,7 @@ impl OpError {
                 "nothing changed; the transactions named are counted copies of one purchase, more than any live source reports once the import is included again: exclude another import that reports one of them, then undo again; when no other import reports one of them, the import stays excluded"
             }
             Self::ExclusionWouldCountTwice { .. } => {
-                "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: exclude another import that reports one of them first, then exclude this import again; when a provider update left the purchase counted too often and each of those exclusions is refused too, the import stays live until the provider corrects or removes its purchase"
+                "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: exclude another import that reports one of them first, then exclude this import again; when no other import reports one of them, or each of those exclusions is refused too, the import stays live and the count stays as it is"
             }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {

@@ -4,7 +4,7 @@
 
 use super::{Caller, OpError, gone, owner_only};
 use crate::bank_text::invisible;
-use crate::plaid::{Bank, PlaidClient, PlaidError, SessionKind};
+use crate::plaid::{Bank, PlaidClient, PlaidCode, PlaidError, SessionKind};
 use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::{
@@ -95,11 +95,14 @@ impl From<SignIn> for SignInStarted {
 pub(crate) struct SignInView {
     pub(crate) id: SignInId,
     pub(crate) state: SignInState,
-    #[serde(serialize_with = "crate::secret::send")]
-    pub(crate) url: Secret,
+    /// The address the owner opens to sign in, while the sign-in waits for it. An ended sign-in never shows it: a sign-in finished there is not kept.
+    #[serde(serialize_with = "crate::secret::send_optional")]
+    pub(crate) url: Option<Secret>,
     pub(crate) expires_at: Timestamp,
     pub(crate) questions: Vec<Question>,
     pub(crate) connection: Option<ConnectionId>,
+    /// Plaid's error code, when the sign-in ended because it failed at Plaid.
+    pub(crate) error_code: Option<PlaidCode>,
 }
 
 /// One account the new connection supplies, and the closed accounts of the same institution with the same last four digits. Each one with matches needs an answer.
@@ -288,13 +291,14 @@ pub(crate) async fn sign_in(
     Ok(SignInView {
         id: session.id,
         state: session.state,
-        url: session.url,
+        url: (session.state == SignInState::Waiting).then_some(session.url),
         expires_at: session.expires_at,
         questions: asked,
         connection: match session.kind {
             SignInKind::Connect => session.connection,
             SignInKind::Repair(_) => None,
         },
+        error_code: session.error_code,
     })
 }
 

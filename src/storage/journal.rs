@@ -272,29 +272,7 @@ pub(super) fn write_batch_keeping<T, E: From<StorageError>>(
     Ok((id, value))
 }
 
-/// Whether the counted copies of the purchase of transaction `?1` that file imports and removed connections link live are more than the live source that reports the most of its copies reports, the state a provider update can leave (ADR-0006 decision 17).
-#[cfg(test)]
-const LEFT_BY_A_PROVIDER_UPDATE: &str = "WITH linked AS (
-         SELECT copies.id, links.provider_connection_id AS connection_id, links.provider_account, links.file_import_id AS import_id
-         FROM transactions AS named
-         JOIN counted_transactions AS copies
-             ON copies.account_id = named.account_id AND copies.amount = named.amount
-                 AND copies.posted_date = named.posted_date
-         JOIN live_transaction_links AS links ON links.transaction_id = copies.id
-         WHERE named.id = ?1
-     )
-     SELECT (
-         SELECT count(DISTINCT id) FROM linked
-         WHERE import_id IS NOT NULL
-             OR connection_id IN (SELECT id FROM provider_connections WHERE removed_at IS NOT NULL)
-     ) > (
-         SELECT max(copies) FROM (
-             SELECT count(DISTINCT id) AS copies FROM linked
-             GROUP BY connection_id, provider_account, import_id
-         )
-     )";
-
-/// In test builds, before a write commits, a debug assertion that no purchase is counted more often than the live source that reports the most of its copies reports it (ADR-0006 decisions 6 and 13), by [`super::owner_undo::COUNTED_BEYOND_REPORTED`] over every counted transaction. One state is accepted, in this write and in later ones: a provider update is applied as it comes, so it can leave the copies that file imports and removed connections link, by themselves, more than any one source reports (ADR-0006 decision 17). A schema of an older release, written by an upgrade test before the counted view exists, has nothing to check.
+/// In test builds, before a write commits, a debug assertion that no purchase is counted more often than the live source that reports the most of its copies reports it (ADR-0006 decisions 6 and 11), by [`super::owner_undo::COUNTED_BEYOND_REPORTED`] over every counted transaction. A schema of an older release, written by an upgrade test before the counted view exists, has nothing to check.
 #[cfg(test)]
 fn assert_counted_once(tx: &Transaction<'_>) -> Result<(), StorageError> {
     let current: bool = tx.query_row(
@@ -312,14 +290,9 @@ fn assert_counted_once(tx: &Transaction<'_>) -> Result<(), StorageError> {
         |row| row.get(0),
     )?;
     let mut statement = tx.prepare(super::owner_undo::COUNTED_BEYOND_REPORTED)?;
-    let mut left_by_an_update = tx.prepare(LEFT_BY_A_PROVIDER_UPDATE)?;
-    let mut beyond = Vec::new();
-    for id in statement.query_map([counted], |row| row.get::<_, i64>(0))? {
-        let id = id?;
-        if !left_by_an_update.query_row([id], |row| row.get::<_, bool>(0))? {
-            beyond.push(id);
-        }
-    }
+    let beyond: Vec<i64> = statement
+        .query_map([counted], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
     debug_assert!(
         beyond.is_empty(),
         "the write counts {beyond:?} more often than a live source reports them"

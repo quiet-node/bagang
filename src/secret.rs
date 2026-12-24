@@ -32,6 +32,17 @@ pub(crate) fn send<S: serde::Serializer>(
     serializer.serialize_str(secret.expose())
 }
 
+/// [`send`] for a field that can be empty: `None` is written as null.
+pub(crate) fn send_optional<S: serde::Serializer>(
+    secret: &Option<Secret>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match secret {
+        Some(secret) => send(secret, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[redacted]")

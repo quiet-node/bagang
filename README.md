@@ -10,7 +10,7 @@ The name comes from the three-span bag in the Vietnamese folk tale of the starfr
 
 Bagang is in early development. The engine is partly built: it installs and runs, bank sync is being tested against Plaid's Sandbox, and it is not ready for a real bank yet. Early releases, below 1.0.0, are published as pre-releases to test installing and upgrading ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
 
-**Connect only Plaid's Sandbox for now.** Bank sync is built and tested against saved answers, its test against Plaid's live Sandbox is not finished, and it has not yet passed the owner's trial against a real bank. A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet. What must happen first: the test against Plaid's live Sandbox and the owner's trial of the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)), then the steps in [Production](#production-your-first-real-bank).
+**Connect only Plaid's Sandbox for now.** A real connection on Plaid's Trial plan uses one of ten that are never given back, so do not connect a real bank account yet. Two things must happen first, in this order: the owner's trial of connect, sync, repair and remove in Plaid's Sandbox ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)), then a release that holds the bank features ([#195](https://github.com/quiet-node/bagang/issues/195)). After that, follow [Production](#production-your-first-real-bank).
 
 The design is in the documents below, and progress is tracked in the repository's issues.
 
@@ -119,9 +119,9 @@ This prints the key once. The kinds are `read-only`, `sorter` and `full`: pick t
 bagang bank connect
 ```
 
-It prints an address on Plaid's hosted page. Open it in a browser, on any device, and sign in to the bank. In the Sandbox, Plaid shows test bank logins. The address works until the time the command prints. The command waits for the result. It asks a question only when a new account may be one you closed before.
+It prints an address on Plaid's hosted page. Open it in a browser, on any device, and sign in to the bank. In the Sandbox, Plaid shows test bank logins. Use the address only while the sign-in waits, until the time the command prints at the latest. Once the sign-in has ended, do not use its address again: Plaid's page may still open there, but the engine does not keep a sign-in finished on it. The command waits for the result. It asks a question only when a new account may be one you closed before.
 
-If you close the terminal, run `bagang account list` first, because the server can finish the sign-in without it. If the bank's accounts are listed with `"closed": false`, the bank is connected: do not connect it again. An account with `"closed": true` does not count. If none is open, run `bagang bank connect` again: it shows the same address until that expires, and a sign-in that only waits for your answers is shown again after that too. One that still waits for Plaid's result after its address expired is refused until the server has ended it, which takes up to six hours while Plaid cannot be reached. `bagang bank cancel <id>`, with the identifier the command printed, cancels a waiting sign-in at once. A connection cannot be undone.
+If you close the terminal, run `bagang account list` first, because the server can finish the sign-in without it. If the bank's accounts are listed with `"closed": false`, the bank is connected: do not connect it again. An account with `"closed": true` does not count. If none is open, run `bagang bank connect` again. While the first sign-in still waits, the command shows the same address until that expires, and a sign-in that only waits for your answers is shown again after that too. While a sign-in still waits for Plaid's result after its address expired, the command is refused until the server has ended that sign-in, which takes up to six hours while Plaid cannot be reached. A sign-in that ended, as after a failure at Plaid or a cancel, is not shown again: the command starts a new one and shows a new address. Always open the address the command shows now, until the time shown with it at the latest, never an older one. `bagang bank cancel <id>`, with the identifier the command printed, cancels a waiting sign-in at once. A connection cannot be undone.
 
 **A real bank on the Trial plan uses one of ten connections that are never given back, even if you remove it. Repair a connection instead of connecting again.** Until the warning in [Status](#status) is lifted, connect only the Sandbox.
 
@@ -176,7 +176,7 @@ Write the full path of the backup, without `~`, and keep the quotes: the data fo
 
 ## Production: your first real bank
 
-Do this only after the Sandbox steps above work for you, and only once the warning in [Status](#status) is lifted. It is lifted when both are done: the test of bank sync against Plaid's live Sandbox is finished, and the connect and sync work ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)) has passed the owner's trial against a real bank. These steps were checked on 2026-12-21 against [Plaid's Quickstart](https://plaid.com/docs/quickstart/), [billing page](https://plaid.com/docs/account/billing/) and [OAuth page](https://plaid.com/docs/link/oauth/); Plaid changes its pages, so read them again if a step does not match what you see.
+Do this only after the Sandbox steps above work for you, and only once the warning in [Status](#status) is lifted. It is lifted when the owner's trial in Plaid's Sandbox has passed ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)) and a release holds the bank features ([#195](https://github.com/quiet-node/bagang/issues/195)). These steps were checked on 2026-12-21 against [Plaid's Quickstart](https://plaid.com/docs/quickstart/), [billing page](https://plaid.com/docs/account/billing/) and [OAuth page](https://plaid.com/docs/link/oauth/); Plaid changes its pages, so read them again if a step does not match what you see.
 
 **Know this first:**
 
@@ -220,7 +220,15 @@ Answer `production`, then type your Production `client_id` and `secret` from the
 
 ### P5. Connect your first bank
 
-An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid states that these sign-ins "will function properly on web even if you don't set up a redirect URI" ([OAuth](https://plaid.com/docs/link/oauth/)), and the hosted page that `bagang bank connect` uses is a web sign-in ([ADR-0013](docs/decisions/0013-bank-client-and-connecting-a-bank.md)), so you do not register one. Connect each bank once: a second sign-in at a connected bank can break the first connection, and Bagang refuses it when Plaid says it is the same bank. To sign in again or to share one more account, run `bagang bank repair <connection>`. Bagang has not yet been tried against an OAuth bank, so that first sign-in is also the test.
+An OAuth bank (for example Chase) sends you to its own website to sign in. Plaid states that these sign-ins "will function properly on web even if you don't set up a redirect URI" ([OAuth](https://plaid.com/docs/link/oauth/)), and the hosted page that `bagang bank connect` uses is a web sign-in ([ADR-0013](docs/decisions/0013-bank-client-and-connecting-a-bank.md)), so you do not register one. Connect each bank once: a second sign-in at a connected bank can break the first connection, and Bagang refuses it when Plaid says it is the same bank. To sign in again, run `bagang bank repair <connection>`. Bagang has not yet been tried against an OAuth bank, so that first sign-in is also the test.
+
+A repair offers no choice of accounts until [#328](https://github.com/quiet-node/bagang/issues/328), so it cannot share one more account of a connected bank. To share one today, run `bagang bank remove <connection>`, then `bagang bank connect`, and tick every account to share on the bank's page, the earlier ones too. What this does to your history:
+
+- Posted purchases and their categories stay, and stay counted.
+- Pending purchases of the removed connection leave the pending line. The new connection reports those that are still pending.
+- The connect command can ask which stored account a reported account continues. With the right answer, a purchase that both connections report is counted once.
+- A purchase whose amount or date the bank changed while it was disconnected can count twice, and one the bank withdrew in that time stays counted.
+- The removal cannot be undone, and on Plaid's Trial plan the new connection uses one more of the ten that are never given back.
 
 ```bash
 bagang bank connect
@@ -228,7 +236,7 @@ bagang bank connect
 
 Open the address it prints in a browser, sign in to the bank, and answer any question it asks, as in step 5. Then check the result with `bagang account list`. Step 6 shows the sync state, and steps 7 and 8 cover backups and repair.
 
-If a bank refuses or fails, check `bagang account list` first, because a connection that finished uses a slot. If the bank has no account there with `"closed": false`, open the same address again while it is valid. To give up, run `bagang bank cancel <id>`, and read the log (see [Sleep, restart and logs](#sleep-restart-and-logs)) before you try again.
+If a bank refuses or fails, check `bagang account list` first, because a connection that finished uses a slot. If the bank has no account there with `"closed": false`, do what the command says. When it says that the sign-in failed at Plaid, that sign-in has ended: run `bagang bank connect` again and open the new address, never the old one. While the command still waits, the sign-in has not ended: use the address the command printed, until the time printed with it at the latest, or give up with `bagang bank cancel <id>`. Read the log (see [Sleep, restart and logs](#sleep-restart-and-logs)) before you try again.
 
 ## For agents
 

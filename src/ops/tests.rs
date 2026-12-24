@@ -426,7 +426,7 @@ fn a_storage_error_maps_to_its_code() {
     .hint();
     for said in [
         "exclude another import that reports one of them first, then exclude this import again",
-        "each of those exclusions is refused too, the import stays live until the provider corrects or removes its purchase",
+        "when no other import reports one of them, or each of those exclusions is refused too, the import stays live and the count stays as it is",
     ] {
         assert!(hint.contains(said), "{hint}");
     }
@@ -1534,4 +1534,16 @@ async fn each_caller_may_run_exactly_what_the_authorization_table_allows() {
             }
         }
     }
+}
+
+#[test]
+fn the_hint_of_a_bank_already_connected_shares_one_more_account_by_remove_then_connect() {
+    let hint = OpError::BankAlreadyConnected {
+        connection: ConnectionId(1),
+    }
+    .hint();
+    assert_eq!(
+        hint,
+        "to sign in again, run bagang bank repair <connection>; if the repair fails, or to share one more account, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay"
+    );
 }
