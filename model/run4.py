@@ -89,10 +89,13 @@ def main():
     mode, args = sys.argv[1], sys.argv[2:]; t0 = time.time()
     it = walks(int(args[0]), int(args[1]), int(args[2])) if mode == 'rnd' else c.walks(int(args[0]), int(args[1]), int(args[2])) if mode == 'old' else named(args[0]) if mode == 'set' else c.states(c.start(args[1]), True, int(args[0]), int(args[2]), int(args[3]))
     n, held, bad, short, ids = 0, Counter(), Counter(), {}, set()
-    low = set()
+    low, seen = set(), set()
     def note(k, what, v, w):
         q = (k, what, kind(w, k, what, v) + (', NOT ABOVE THE REAL PURCHASES' if 'above' in what and isinstance(v, tuple) and v[1] <= bought(w, v[0]) else '')); bad[q] += 1
         if 'BELOW' in what: low.add('; '.join(w.log))
+        if os.environ.get('FOUND') and ('BELOW' in what or q[2] == 'NOT EXPLAINED') and (k, what, '; '.join(w.log)) not in seen:
+            seen.add((k, what, '; '.join(w.log)))
+            print('FOUND', json.dumps({'rule': k, 'what': what, 'value': v, 'totals': {r: {a: x for a, x in e.totals().items() if x} for r, e in w.eng.items()}, 'log': w.log}), flush=True)
         if q not in short or len(short[q][1]) > len(w.log): short[q] = (v, w.log[:])
     for w in it:
         n += 1; ids.add(hash('; '.join(w.log)))

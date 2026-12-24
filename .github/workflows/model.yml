@@ -4,37 +4,26 @@ on:
     branches: [throwaway/375-model]
 permissions:
   contents: read
-concurrency: { group: model-375-own, cancel-in-progress: true }
+concurrency: { group: model-375-found, cancel-in-progress: true }
 jobs:
   run:
     runs-on: ubuntu-24.04
     timeout-minutes: 340
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 5
       matrix:
         args:
-          - "1 r8 3 2 101 5400"
-          - "1 r10 3 2 102 5400"
-          - "1 r12 3 2 103 5400"
-          - "1 r15 3 3 104 5400"
-          - "0 r9 3 2 105 1800"
-          - "1 4 3 2 0 1"
-          - "1 5 3 2 0 6"
-          - "1 5 3 2 1 6"
-          - "1 5 3 2 2 6"
-          - "1 5 3 2 3 6"
-          - "1 5 3 2 4 6"
-          - "1 5 3 2 5 6"
+          - "5002 5400 12"
+          - "5003 5400 14"
+          - "5004 5400 9"
+          - "5006 5400 16"
+          - "5001 5400 10"
+          - "5005 5400 11"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - name: run
-        working-directory: model375
-        env: { FOLLOW: "1", SWAP: "2", ALL: "1", PENDING: "0", CHANGE: "1", REFUSE: "2", READ: "2", WREF: "1", DROP: "1", BACK: "1", ARGS: "${{ matrix.args }}" }
-        run: |
-          set -o pipefail
-          export MOVE="${ARGS%% *}"
-          python3 w375.py ${ARGS#* } cand | tee out.txt
-          grep -q '"histories": [1-9]' out.txt
-          if grep -q 'every feed where it belongs\|BELOW THE BANK\|WORSE' out.txt; then exit 1; fi
+        working-directory: model
+        env: { FOLLOW: "1", SWAP: "2", ALL: "1", PENDING: "0", CHANGE: "1", REFUSE: "2", FOUND: "1", ARGS: "${{ matrix.args }}" }
+        run: python3 run4.py rnd $ARGS
