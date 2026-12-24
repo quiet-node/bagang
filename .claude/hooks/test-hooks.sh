@@ -565,9 +565,8 @@ if command -v flock >/dev/null 2>&1; then
   bump
   FAKE='sleep 300 & echo $! >>"$work/left.pids"; exit 0'
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-  code=0
+  flock -n "$lock" true && code=0 || code=1
   while read -r pid; do kill "$pid" || code=1; done <"$work/left.pids"
-  flock -n "$lock" true || code=1
   out=
   err="left behind"
   check "a check leaves a process behind: the hook ends without it and the lock is free" 0 stderr "left behind"
@@ -606,7 +605,13 @@ if command -v flock >/dev/null 2>&1; then
   flock -o "$lock" sh -c 'for _ in $(seq 1500); do [ -e "$1" ] || break; sleep 0.2; done' sh "$work/held" &
   holder=$!
   for _ in $(seq 300); do flock -n "$lock" true || break; sleep 0.1; done
-  run stop-checks.sh "$(stop false)"
+  # This stand-in for flock notes how it is called.
+  real_flock=$(command -v flock)
+  export real_flock
+  mkdir -p "$work/waits"
+  printf '#!/usr/bin/env bash\necho "$*" >>"$work/waits/calls"\nexec "$real_flock" "$@"\n' >"$work/waits/flock"
+  chmod +x "$work/waits/flock"
+  PATH="$work/waits:$PATH" run stop-checks.sh "$(stop false)"
   check "lock held past the wait: the stop is blocked" 0 stdout '"decision": "block"'
   check "same stop: the reason says the checks did not run" 0 stdout "did not run"
   check "same stop: the reason names the held lock" 0 stdout "another build held $lock for 1 seconds"
@@ -617,6 +622,9 @@ if command -v flock >/dev/null 2>&1; then
   out=
   err="lock held"
   check "same stop: the wait ends after the limit, not when the lock is free" 0 stderr "lock held"
+  err="flock was called with: $(cat "$work/waits/calls")"
+  [ "$err" = "flock was called with: -w 1 -E 200 9" ] && code=0 || code=1
+  check "same stop: the hook waits once, and exactly as long as the limit" 0 stderr "flock was called"
   run stop-checks.sh "$(stop true)"
   check "same lock, stop_hook_active true: the message says the checks did not run" 0 stdout "did not run"
   check "same lock, stop_hook_active true: the message names the held lock" 0 stdout "another build held $lock for 1 seconds"
@@ -732,7 +740,7 @@ if command -v timeout >/dev/null 2>&1; then
   real_timeout=$(command -v timeout)
   export real_timeout
   mkdir -p "$work/notes"
-  printf '#!/usr/bin/env bash\necho "$3" >>"$work/limits"\n[ "$(wc -l <"$work/limits")" -eq 1 ] || set -- "$1" "$2" 2 "${@:4}"\nexec "$real_timeout" "$@"\n' >"$work/notes/timeout"
+  printf '#!/usr/bin/env bash\necho "$3" >>"$work/limits"\necho "$1 $2" >>"$work/kills"\n[ "$(wc -l <"$work/limits")" -eq 1 ] || set -- "$1" "$2" 2 "${@:4}"\nexec "$real_timeout" "$@"\n' >"$work/notes/timeout"
   chmod +x "$work/notes/timeout"
   PATH="$work/notes:$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "clippy and the tests together pass the limit: the stop is blocked" 0 stdout '"decision": "block"'
@@ -742,6 +750,9 @@ if command -v timeout >/dev/null 2>&1; then
   out=
   err="limits: $(tr '\n' ' ' <"$work/limits")"
   check "same stop: clippy and the tests share one limit" 0 stderr "limits: 100 "
+  err="timeout was called with: $(sort -u "$work/kills")"
+  [ "$err" = "timeout was called with: -k 10" ] && code=0 || code=1
+  check "same stop: a build that ignores the stop signal is killed after exactly 10 seconds" 0 stderr "timeout was called"
 
   # A limit of 0 means no limit to the timeout command.
   BAGANG_STOP_BUILD_LIMIT=0
@@ -846,6 +857,37 @@ for name in $'x\351' $'x\303' $'x\360\237'; do
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "a document named $(printf '%q' "$name") and a changed module: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
 done
+for path in src/lib.rs src/main.rs src/bin/x.rs build.rs tests/x.rs tests/x.txt benches/x.rs examples/x.rs Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo/config.toml; do
+  make_crate b-passes
+  mkdir -p "$(dirname "$path")"
+  echo >>"$path"
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "only $path changed: every test runs, and the failure blocks the stop" 0 stdout "$all"
+done
+for setting in GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS; do
+  make_crate b-passes
+  mkdir src/n
+  printf '// new\n' >src/n/c.rs
+  export "$setting=1"
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  unset "$setting"
+  check "$setting is set and a module changed: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- n::c::\n"
+done
+make_crate b-passes
+bump
+real_bash=$(command -v bash)
+export real_bash
+mkdir -p "$work/keyword"
+printf '#!/bin/sh\nexec env SHELLOPTS=keyword "$real_bash" "$@"\n' >"$work/keyword/bash"
+chmod +x "$work/keyword/bash"
+PATH="$work/keyword:$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "bash starts with -k and a module changed: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
+make_crate b-passes
+mkdir tests
+chmod 000 tests
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+chmod 755 tests
+check "git warns about a folder it cannot read: every test runs, and the failure blocks the stop" 0 stdout "$all"
 make_crate b-passes
 printf 'notes\n' >notes.md
 hooktmp="$work/no-such-folder" PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
@@ -912,6 +954,17 @@ for cause in missing broken "not readable"; do
   bump
   PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "origin/main is $cause, and a module changed: every test runs, and the failure blocks the stop" 0 stdout "$all"
+done
+for format in sha1 sha256; do
+  make_crate b-passes
+  rm -rf .git
+  git init --quiet --object-format="$format" .
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "a new $format repository with no commit: every test runs, and the failure blocks the stop" 0 stdout "$all"
+  git add -A
+  git -c user.name=t -c user.email=t@t.invalid commit -q -m base
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "a $format repository with a commit and no origin/main: every test runs, and the failure blocks the stop" 0 stdout "$all"
 done
 
 echo "-- git refuses the repository or cannot list the changes"

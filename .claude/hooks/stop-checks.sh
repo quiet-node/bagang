@@ -5,6 +5,10 @@
 # The wait for the lock is bounded, and so is the build where the system has the `timeout` command. Together they are shorter than the hook's timeout in settings.json: at that timeout Claude Code cancels the hook, discards its output and lets the stop pass. A check that did not run or did not end within these limits is reported, never passed.
 # The hook fails closed: when a check failed or did not run and the hook ends without writing its decision, `finish` blocks the stop.
 
+# These settings can come from the environment. The first four change how git reads the paths below, and could hide a change. With -k bash does not give an argument such as message=... to `local`, and the decision would be empty.
+unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
+set +k
+
 input=$(cat)
 
 # The loop guard is read without jq, so it holds when jq does not work. Inside a JSON string a quote is escaped, so only the field itself matches.
@@ -75,17 +79,17 @@ not_run() {
   answer "" "Stop checks did not run in $root: $1. $2"
 }
 
-# git decides whether a Rust or build file changed. Without a common commit with origin/main nobody knows what changed since, so every check runs, but only if git can still read the repository.
-full=0
-base=$(git merge-base HEAD origin/main 2>/dev/null) || { base=HEAD && full=1; }
+# git decides whether a Rust or build file changed. Without a common commit with origin/main nobody knows what changed since, so git compares with its empty tree: every file counts as a change.
+base=$(git merge-base HEAD origin/main 2>/dev/null) || base=$(git hash-object -t tree /dev/null)
 set -- 'src/*.rs' src/bin build.rs tests benches examples Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo
 # Nothing is built unless both git commands succeed. ls-files comes first, because diff does not say why git refuses a repository. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
 # With --no-renames a moved file is listed under its old name too. A warning of git, for example about a folder it cannot read, counts as a change.
 changed=$({ git -c core.quotePath=true ls-files --others --exclude-standard -- "$@" && git -c core.quotePath=true diff --name-only --no-renames "$base" -- "$@"; } 2>&1) ||
   not_run "git cannot list the changes: ${changed:-it gives no reason}" "No build was started. Repair what git reports, then stop again. When git refuses the repository because another account owns it, do not mark it as safe yourself: ask the owner."
-[ -n "$changed" ] || [ "$full" -eq 1 ] || { open=0 && exit 0; }
+[ -n "$changed" ] || { open=0 && exit 0; }
 
 # A change to a module file scopes the tests to that module. Anything else runs every test, and so does a name that is no module name, which git puts in quotes when it holds an unusual character: it could match no test, or be an option of the test program.
+full=0
 set --
 while IFS= read -r f; do
   m=${f#src/}
