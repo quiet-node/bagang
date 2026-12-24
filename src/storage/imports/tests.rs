@@ -4447,24 +4447,53 @@ fn the_undo_of_an_exclusion_brings_back_no_link_the_bank_removed_since() {
     assert_eq!(live_provider_links(&setup), []);
 }
 
-/// The bank removes the purchase after the undo and reports it again. It returns to the copy it had before the exclusion, not to the one the exclusion gave it for a while.
+/// The bank removes a purchase and reports it again unchanged. After an undone exclusion it ends where it ends without one: on the copy that the most live sources report, which both files do.
 #[test]
-fn a_purchase_the_bank_reports_again_after_an_undone_exclusion_returns_to_its_own_copy() {
+fn a_purchase_the_bank_reports_again_ends_on_the_same_copy_with_and_without_an_undone_exclusion() {
+    let [without, with] = [false, true].map(|exclude| {
+        let setup = setup();
+        let bank = setup.bank();
+        let first = a_second_file_and_a_provider_each_report_one_of_two(&setup, &bank);
+        if exclude {
+            let exclusion = accepted_exclusion(&setup, first);
+            setup.undo_exclusion(exclusion).unwrap();
+        }
+        setup.provider_update(&bank, vec![], &["p-2"]);
+        assert_eq!(live_provider_links(&setup), []);
+        setup.sync(
+            &bank,
+            vec![provider("p-2", 450, "2026-12-01", "BUS", false)],
+        );
+        (live_provider_links(&setup), setup.counted())
+    });
+
+    assert_eq!(with, without);
+    assert_eq!(with, (named(&[(1, "p-2")]), (2, 900)));
+}
+
+/// The bank removes the purchase after the undo and reports it again at a corrected amount. The new transaction takes the category of the copy the purchase had before the exclusion, not of the one the exclusion gave it for a while. The file still reports two purchases at the old amount.
+#[test]
+fn a_purchase_the_bank_corrects_after_an_undone_exclusion_keeps_the_category_of_its_own_copy() {
     let setup = setup();
     let bank = setup.bank();
     let first = a_second_file_and_a_provider_each_report_one_of_two(&setup, &bank);
+    let bus = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
+    let key = agent_key(&setup.path);
+    let batch = agent_classify(&setup, key, TransactionId(2), bus);
     let exclusion = accepted_exclusion(&setup, first);
     setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(categories(&setup.path)[&1], (None, None, None));
     setup.provider_update(&bank, vec![], &["p-2"]);
     assert_eq!(live_provider_links(&setup), []);
 
     setup.sync(
         &bank,
-        vec![provider("p-2", 450, "2026-12-01", "BUS", false)],
+        vec![provider("p-2", 460, "2026-12-01", "BUS", false)],
     );
 
-    assert_eq!(live_provider_links(&setup), [(2, "p-2".to_owned())]);
-    assert_eq!(setup.counted(), (2, 900));
+    assert_eq!(live_provider_links(&setup), [(3, "p-2".to_owned())]);
+    assert_eq!(setup.counted(), (3, 1360));
+    assert_eq!(categories(&setup.path)[&3], (Some(bus), Some(batch), None));
 }
 
 /// The bank corrects one of two purchases whose links the exclusion moved. The undo gives the other one's link back.
@@ -4906,13 +4935,13 @@ fn the_undo_of_an_exclusion_leaves_a_category_whose_first_copy_is_still_not_coun
         &bank,
         vec![provider("p-1", 460, "2026-12-01", "BUS", false)],
     );
+    let bus = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
+    let key = agent_key(&setup.path);
+    let batch = agent_classify(&setup, key, TransactionId(3), bus);
     rusqlite::Connection::open(&setup.path)
         .unwrap()
         .execute("UPDATE transactions SET amount = 450 WHERE id = 3", [])
         .unwrap();
-    let bus = crate::storage::testing::add_spending_category(&setup.path, "Test bus");
-    let key = agent_key(&setup.path);
-    let batch = agent_classify(&setup, key, TransactionId(3), bus);
     assert_eq!(setup.counted(), (3, 1350), "the file reports only two");
     let exclusion = accepted_exclusion(&setup, first);
     let held = (Some(bus), Some(batch), None);
