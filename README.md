@@ -57,11 +57,13 @@ On Linux with Bash, use `~/.bashrc` in place of `~/.zshrc`.
 loginctl enable-linger "$USER"
 ```
 
+To take Bagang off again, see [Remove](#remove).
+
 ## From install to a connected bank
 
 Eight steps, all with Plaid's practice bank. **With `v0.0.2`, do only steps 1, 2 and 7, and create the key in step 6.** The rest needs a newer release.
 
-Type each command in a terminal, under your own account. Most commands print one line that holds `"ok":true` when they worked. When one did not, the line holds `"ok":false`, a `message` that says what is wrong, and a `hint` that says what to do. The examples below are made up. Longer explanations are in the [owner's guide](docs/owner-guide.md).
+Type each command in a terminal, under your own account. Each step says what you see when it worked. When you see something else, read it: it says what is wrong, in plain words or in a line with `"ok":false`, a `message`, and often a `hint` that says what to do. The examples below are made up. Longer explanations are in the [owner's guide](docs/owner-guide.md).
 
 ### 1. Check the server
 
@@ -147,9 +149,9 @@ It is valid until 2026-12-24T22:00:00Z. This command waits for the result. If it
 
 1. Open the address in a browser and leave the command running.
 2. Choose a bank, for example First Platypus Bank, and sign in with Plaid's test login: user name `user_good`, password `pass_good`. If a code is asked, it is `1234`. If Plaid's page first asks for a phone number, its test number is `415-555-0010` with the code `123456` ([Plaid's test logins](https://plaid.com/docs/sandbox/test-credentials/)).
-3. Finish on Plaid's page, then go back to the terminal. Within seconds you see a line with `"connection":1` and `"ok":true`. The bank is connected.
+3. Finish on Plaid's page, then go back to the terminal. Within seconds you see a line with `"state":"finished"` and `"connection":1`. The bank is connected. If you see another `state`, read [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish).
 
-Bagang may ask you whether an account is one you closed before. It asks only when the bank and the last four digits are the same as those of a closed account. Answer `y` when it is the same account, and `n` when it is not. When it lists several, answer with the number of the right one, or `n`.
+Bagang may ask you whether an account is one you closed before. It asks only when the bank and the last four digits are the same as those of a closed account. Answer `y` when it is the same account, and `n` when it is not. When it lists several, answer with the number of the right one, or `n`. After your answer, the line shows `"connection":1` and `"ok":true`, with no `state`.
 
 If the command ended, failed, or you closed the window, see [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish) before you connect again.
 
@@ -203,8 +205,8 @@ You see the key once, after `"key":`. It starts with `bagang_readonly_`. Copy it
 | Kind | What it may do |
 |---|---|
 | `read-only` | See everything an agent can see, and change nothing. |
-| `sorter` | See the purchases that wait for a category, and sort them. |
-| `full` | Read, sort, correct, undo, and ask you for changes to the categories. |
+| `sorter` | See the purchases that wait for a category, the list of categories, and the sorting rules, which hold names of shops from purchases already sorted. Sort the waiting purchases into spending and income categories, and make rules that also sort later purchases of a shop. |
+| `full` | See the same as `read-only`. Sort, correct, undo the changes of agents, and ask you for changes to the categories. |
 
 Pick the smallest kind that does the job. An agent finds its key in the variable `BAGANG_API_KEY`. To look at your purchases yourself, set that variable in this window only. Run this line alone. The window then waits: paste the key and press Enter. The key is not shown:
 
@@ -225,7 +227,7 @@ You see your newest purchases, at most 50, each with its date, its `amount` in c
 bagang overview --from 2026-12-01 --to 2026-12-31
 ```
 
-These totals can be too low while `still_loading` or `not_updating` names a bank. The `warning` there says why.
+These totals can be too low while `still_loading` or `not_updating` names a bank. The `warning` there says why. Purchases that are not in US dollars are never counted.
 
 To set up your agent, see [For agents](#for-agents). `bagang key list` lists the keys without showing them, and `bagang key remove 1` stops the key with the `id` 1. A restore on a new machine can make a removed key work again: see [Restore a backup](docs/owner-guide.md#restore-a-backup).
 
@@ -271,7 +273,7 @@ You see `"removed":true`. Its accounts close. Posted purchases and their categor
 
 - **Start.** The installed server starts when you log in, not when the machine starts. On Linux, the `loginctl` command in [Install](#install) makes it start with the machine. After a failure it starts again by itself. On Linux it stops at your last logout, unless you ran that command.
 - **Sleep.** Bagang never wakes the machine and never keeps it awake. A backup or a bank read that was due while the machine slept runs once, within about a minute after it wakes.
-- **Logs.** The `logs` folder in the data folder has one file for each day the server wrote something, and keeps the newest 14 files. If the server does not start at all, read `~/Library/Logs/bagang.log` on macOS, or run `journalctl --user -u bagang.service` on Linux.
+- **Logs.** The `logs` folder in the data folder has one file for each day the server wrote something, and keeps at least the newest 14 files. If the server does not start at all, read `~/Library/Logs/bagang.log` on macOS, or run `journalctl --user -u bagang.service` on Linux.
 
 More is in the owner's guide: [Folders and files](docs/owner-guide.md#folders-and-files), and [Start, stop and restart the server](docs/owner-guide.md#start-stop-and-restart-the-server).
 
@@ -309,7 +311,7 @@ Put them on another disk ([how](docs/owner-guide.md#backups-on-another-disk)), t
 
 ### P4. Store the Production keys
 
-Run `bagang bank keys` as in step 3, and answer `production`. Give the same `client_id` and the **Production** secret. If it answers `plaid_environment_mismatch`, a practice bank was once connected in this data folder, and one data folder holds the banks of one environment only.
+Run `bagang bank keys` as in step 3, and answer `production`. Give the same `client_id` and the **Production** secret. If it answers `plaid_environment_mismatch`, a practice bank was connected in this data folder, or a practice sign-in was started there not long ago. One data folder holds the banks of one environment only. If you only started a sign-in, try again the next day.
 
 ### P5. Connect the bank
 
