@@ -2240,9 +2240,9 @@ proptest! {
         let setup = setup();
         setup.describe(setup.account, "First Bank", "1111");
         let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, other, setup.connection, "account-card");
+        journal_feed(&setup.path, other, setup.connection, "account-card");
         let savings = add_closed_account(&setup.path, "Savings", "First Bank", "3333");
-    journal_feed(&setup.path, savings, setup.connection, "account-savings");
+        journal_feed(&setup.path, savings, setup.connection, "account-savings");
         setup.continue_account(savings, setup.connection, SAVINGS);
         let accounts = [setup.account, other];
         let mut connections = vec![(setup.connection, "item-1", 0)];

@@ -17,7 +17,7 @@
 - **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the bank, through Plaid, is the one source of truth, so the owner's duplicate mark and its separation are removed, and the build order names that as done (decision 5) ([#371](https://github.com/quiet-node/bagang/issues/371))
 - **Amended:** 2026-12-23, the live Sandbox workflow's list of what it covers names the sync after a restore (decision 4) ([#398](https://github.com/quiet-node/bagang/issues/398))
 - **Amended:** 2026-12-23, a sign-in that fails at Plaid ends at the next check, with Plaid's error code and the command to run again, and a connection finished later at its old address is removed at Plaid, or refused with no exchange when its bank is connected by then (decision 5) ([#286](https://github.com/quiet-node/bagang/issues/286))
-- **Amended:** 2026-12-23, the owner command that corrects which stored account a bank's account belongs to is built; it also lists and corrects an identifier that Plaid replaced on a connection, which counts like one of a removed connection, and its answer names another row whose decision may be wrong too (decision 5) ([#329](https://github.com/quiet-node/bagang/issues/329))
+- **Amended:** 2026-12-24, the owner command that corrects which stored account a bank's account belongs to is built; it also lists and corrects an identifier that Plaid replaced on a connection, which counts like one of a removed connection, its answer names each other row whose decision may be wrong too, each answer has its own journal entry, and a row is of a bank by the institution identifier, never by the name (decision 5) ([#329](https://github.com/quiet-node/bagang/issues/329))
 
 ## Context
 
