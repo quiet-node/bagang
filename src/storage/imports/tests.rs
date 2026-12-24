@@ -3572,8 +3572,9 @@ fn left_transactions(left: Vec<crate::storage::journal::Record>) -> Vec<i64> {
         .collect()
 }
 
-/// Checks that the undo of the exclusion `target` left only transactions whose category the exclusion had taken along and a later change replaced, by `journal`, the entries from before that undo.
+/// Checks that the undo of the exclusion `target` left only transactions to which an exclusion undone by now, or the undo of one, had last carried a category over, and whose category a later change replaced, by `journal`, the entries from before that undo.
 fn assert_changed_since(
+    path: &Path,
     journal: &[crate::storage::testing::StoredEntry],
     target: crate::storage::BatchId,
     left: &[i64],
@@ -3581,6 +3582,7 @@ fn assert_changed_since(
     let value = |text: &Option<String>| -> serde_json::Value {
         serde_json::from_str(text.as_deref().unwrap_or("null")).unwrap()
     };
+    let settling = settled_by_undone_exclusions(path);
     for transaction in left {
         let categories: Vec<_> = journal
             .iter()
@@ -3589,20 +3591,38 @@ fn assert_changed_since(
                     && entry.field.as_deref() == Some("category")
             })
             .collect();
-        let taken_along = categories.iter().rfind(|entry| entry.batch == target.0);
+        let carried = categories
+            .iter()
+            .rfind(|entry| settling.contains(&entry.batch))
+            .filter(|entry| !value(&entry.new)["carried_from"].is_null());
         let last = categories.last();
         assert!(
-            taken_along.is_some_and(|taken| {
+            carried.is_some_and(|carried| {
                 last.is_some_and(|last| {
-                    let (taken, now) = (value(&taken.new), value(&last.new));
-                    last.batch > target.0
-                        && (&taken["category"], &taken["set_by"])
+                    let (before, now) = (value(&carried.new), value(&last.new));
+                    last.batch > carried.batch
+                        && (&before["category"], &before["set_by"])
                             != (&now["category"], &now["set_by"])
                 })
             }),
             "the undo of {target:?} left {transaction}, whose category did not change since: {last:?}"
         );
     }
+}
+
+/// The batch of every exclusion that is undone, and of its undo.
+fn settled_by_undone_exclusions(path: &Path) -> std::collections::BTreeSet<i64> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT id, undone_by_batch_id FROM batches
+             WHERE operation = 'exclude_import' AND undone_by_batch_id IS NOT NULL",
+        )
+        .unwrap();
+    let batches = statement
+        .query_map([], |row| Ok([row.get::<_, i64>(0)?, row.get(1)?]))
+        .unwrap();
+    batches.flat_map(|pair| pair.unwrap()).collect()
 }
 
 /// A file row, excluded, then two provider copies of the same purchase, the first linked to the row, the second categorized, and the provider's removal of that first copy. Returns the exclusion's batch, and the category and the batch that set it.
@@ -6473,7 +6493,7 @@ fn apply(
                 })
                 .blocking_recv()
                 .unwrap()?;
-            assert_changed_since(&journal, target, &left_transactions(undone.left));
+            assert_changed_since(copy, &journal, target, &left_transactions(undone.left));
             if let Some(place) = model
                 .exclusions
                 .iter()
@@ -7627,7 +7647,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                     let journal = entries(path(&setup));
                     match setup.undo_exclusion_leaving(batch) {
                         Ok((_, left)) => {
-                            assert_changed_since(&journal, batch, &left);
+                            assert_changed_since(&setup.path, &journal, batch, &left);
                             exclusions.retain(|exclusion| exclusion.0 != batch);
                             imports[place].2 = true;
                         }
