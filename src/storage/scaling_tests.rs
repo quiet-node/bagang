@@ -119,6 +119,31 @@ impl Bench {
             .unwrap();
     }
 
+    /// Writes `count` journal entries, in batches of ten, on the transactions 1 to 8 and their links.
+    fn seed_later_entries(&self, count: usize) {
+        self.conn
+            .execute(
+                "WITH RECURSIVE numbers (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ?1)
+                 INSERT INTO batches (id, created_at, actor, operation)
+                 SELECT (SELECT max(id) FROM batches) + n, 4, 'engine', 'provider_sync' FROM numbers",
+                params![i64::try_from(count.div_ceil(10)).unwrap()],
+            )
+            .unwrap();
+        self.conn
+            .execute(
+                "WITH RECURSIVE numbers (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM numbers WHERE n + 1 < ?1)
+                 INSERT INTO journal_entries (batch_id, transaction_id, transaction_link_id, field, new_value)
+                 SELECT (SELECT max(id) FROM batches) - n / 10,
+                        CASE WHEN n % 3 < 2 THEN 1 + n % 8 END,
+                        CASE WHEN n % 3 = 2 THEN (SELECT id FROM transaction_links WHERE source_identifier = 'p-' || (1 + n % 8)) END,
+                        CASE n % 3 WHEN 0 THEN 'category' WHEN 1 THEN 'description' ELSE 'removed_at' END,
+                        CASE n % 3 WHEN 0 THEN NULL WHEN 1 THEN '\"SHOP\"' ELSE '4' END
+                 FROM numbers",
+                params![i64::try_from(count).unwrap()],
+            )
+            .unwrap();
+    }
+
     /// Runs `operation` on the connection with a step counter that stops it once it passes `budget` steps.
     fn count<T>(
         &mut self,
@@ -297,8 +322,18 @@ fn exclude(size: usize, budget: u64) -> Outcome {
 
 /// `owner_undo` of the exclusion of an import of `size` rows.
 fn include(size: usize, budget: u64) -> Outcome {
+    undo_exclusion(size, 0, budget)
+}
+
+/// `owner_undo` of the exclusion of an import of 100 rows, with `size` journal entries written since: a third each are a category, a bank fact and the end of a feed's link, all of purchases whose link the exclusion left.
+fn include_later(size: usize, budget: u64) -> Outcome {
+    undo_exclusion(100, size, budget)
+}
+
+/// `owner_undo` of the exclusion of an import of `rows` rows, with `entries` journal entries written since.
+fn undo_exclusion(rows: usize, entries: usize, budget: u64) -> Outcome {
     let mut bench = Bench::new();
-    let import = seed_shared(&bench, size);
+    let import = seed_shared(&bench, rows);
     let (made, _) = write_batch(
         &mut bench.conn,
         &batch(Actor::Owner, Operation::ExcludeImport),
@@ -307,6 +342,9 @@ fn include(size: usize, budget: u64) -> Outcome {
     )
     .unwrap();
     let target: BatchId = made.unwrap();
+    if entries > 0 {
+        bench.seed_later_entries(entries);
+    }
     bench.count(budget, |conn| {
         write_batch(
             conn,
@@ -355,6 +393,12 @@ fn undoing_an_exclusion_scales_linearly_with_the_rows_of_its_import() {
 
 #[test]
 #[ignore = "advisory until stable"]
+fn undoing_an_old_exclusion_scales_linearly_with_the_journal_written_since() {
+    assert_scales("undo of an old exclude_import", 1_000, include_later);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
 fn the_import_match_query_reads_an_index_and_scans_no_transactions() {
     let bench = Bench::new();
     let plan: Vec<String> = bench
@@ -391,6 +435,7 @@ fn every_scenario_counts_steps_at_a_small_size_and_stops_over_budget() {
         ("undo", undo),
         ("exclude", exclude),
         ("include", include),
+        ("include_later", include_later),
     ] {
         let Outcome::Steps(steps) = run(20, u64::MAX) else {
             panic!("{what}: stopped without a budget");

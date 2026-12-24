@@ -4971,10 +4971,10 @@ fn the_undo_of_two_exclusions_in_either_order_leaves_what_the_bank_changed_in_be
 }
 
 /// The links, the category of each copy, and the count and the total, as the tests of two exclusions beside one feed list them after each step.
-type BothCopies = (Vec<(i64, String)>, Vec<Option<i64>>, (i64, i64));
+type EachCopy = (Vec<(i64, String)>, Vec<Option<i64>>, (i64, i64));
 
-/// [`BothCopies`] of a database whose only transactions are the two copies.
-fn both_copies(setup: &Setup) -> BothCopies {
+/// [`EachCopy`] of a database whose only transactions are copies of one purchase.
+fn each_copy(setup: &Setup) -> EachCopy {
     let categories = transactions(&setup.path)
         .iter()
         .map(|copy| copy.category)
@@ -4998,7 +4998,7 @@ fn two_files_and_a_feed_left_on_the_second_copy(
     let key = agent_key(&setup.path);
     let classified = agent_classify(setup, key, TransactionId(2), 1);
     assert_eq!(
-        both_copies(setup),
+        each_copy(setup),
         (named(&[(2, "p-2")]), vec![None, Some(1)], (2, 900))
     );
     ([two, one], key, classified)
@@ -5016,53 +5016,138 @@ fn the_undo_of_two_exclusions_in_either_order_gives_back_what_the_other_undo_mov
         let ([two, one], key, classified) =
             two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
         let older = accepted_exclusion(&setup, one);
-        assert_eq!(both_copies(&setup), first);
+        assert_eq!(each_copy(&setup), first);
         let newer = accepted_exclusion(&setup, two);
-        assert_eq!(both_copies(&setup), alone);
+        assert_eq!(each_copy(&setup), alone);
         let undone = if newest_first {
             [newer, older]
         } else {
             [older, newer]
         };
         setup.undo_exclusion(undone[0]).unwrap();
-        assert_eq!(
-            both_copies(&setup),
-            *between,
-            "newest first: {newest_first}"
-        );
+        assert_eq!(each_copy(&setup), *between, "newest first: {newest_first}");
         setup.undo_exclusion(undone[1]).unwrap();
-        assert_eq!(both_copies(&setup), first, "newest first: {newest_first}");
+        assert_eq!(each_copy(&setup), first, "newest first: {newest_first}");
         agent_undo(&setup, key, classified);
         assert_eq!(
-            both_copies(&setup),
+            each_copy(&setup),
             (named(&[(2, "p-2")]), vec![None, None], (2, 900)),
             "newest first: {newest_first}"
         );
     }
 }
 
-/// A category set by hand on the copy that the undo of the older exclusion carried one to is the owner's: the undo of the newer one leaves it and names its transaction.
+/// A category set by hand on the copy that the undo of the older exclusion carried one to is the owner's, also when it is the same category again: the undo of the newer one leaves it and names its transaction.
 #[test]
 fn the_undo_of_a_second_exclusion_leaves_a_category_set_by_hand_since_the_first_undo() {
+    for by_hand in [&[2][..], &[2, 1]] {
+        let setup = setup();
+        let bank = setup.bank();
+        let ([two, one], key, _) = two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
+        let older = accepted_exclusion(&setup, one);
+        let newer = accepted_exclusion(&setup, two);
+        setup.undo_exclusion(older).unwrap();
+        let set = set_by_hand(&setup, key, TransactionId(1), 1, by_hand);
+        assert_eq!(
+            each_copy(&setup),
+            (named(&[(1, "p-2")]), vec![set, Some(1)], (1, 450))
+        );
+
+        let (_, left) = setup.undo_exclusion_leaving(newer).unwrap();
+
+        assert_eq!(left, [1], "set by hand: {by_hand:?}");
+        assert_eq!(
+            each_copy(&setup),
+            (named(&[(2, "p-2")]), vec![set, Some(1)], (2, 900)),
+            "set by hand: {by_hand:?}"
+        );
+    }
+}
+
+/// The classification is undone between the undos of the two exclusions, which clears the category on both copies. The undo of the newer exclusion brings none back.
+#[test]
+fn the_undo_of_a_second_exclusion_leaves_a_category_cleared_since_the_first_undo() {
     let setup = setup();
     let bank = setup.bank();
-    let ([two, one], key, _) = two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
+    let ([two, one], key, classified) = two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
     let older = accepted_exclusion(&setup, one);
     let newer = accepted_exclusion(&setup, two);
     setup.undo_exclusion(older).unwrap();
-    agent_classify(&setup, key, TransactionId(1), 2);
+    agent_undo(&setup, key, classified);
     assert_eq!(
-        both_copies(&setup),
-        (named(&[(1, "p-2")]), vec![Some(2), Some(1)], (1, 450))
+        each_copy(&setup),
+        (named(&[(1, "p-2")]), vec![None, None], (1, 450))
     );
 
-    let (_, left) = setup.undo_exclusion_leaving(newer).unwrap();
+    setup.undo_exclusion(newer).unwrap();
 
-    assert_eq!(left, [1]);
     assert_eq!(
-        both_copies(&setup),
-        (named(&[(2, "p-2")]), vec![Some(2), Some(1)], (2, 900))
+        each_copy(&setup),
+        (named(&[(2, "p-2")]), vec![None, None], (2, 900))
     );
+}
+
+/// Three files report three, two and one of three equal purchases. Excluding the first moves the bank's last link from the third copy to the second, and excluding the second moves it on to the first; its category goes along both times. The three exclusions are undone in every order. A category set by hand on the copy in the middle, the same one included, stays there and does not hold up the rest.
+#[test]
+fn the_undo_of_three_exclusions_in_every_order_gives_back_what_moved_from_copy_to_copy() {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        for by_hand in [&[][..], &[2], &[2, 1]] {
+            let case = format!("order {order:?}, set by hand {by_hand:?}");
+            let setup = setup();
+            let bank = setup.bank();
+            let files = [3, 2, 1].map(|rows| equal_rows(&setup, &bank, rows));
+            setup.sync(&bank, equal_purchases("acct-1", &["p-1", "p-2", "p-3"]));
+            setup.provider_update(&bank, vec![], &["p-2"]);
+            let key = agent_key(&setup.path);
+            agent_classify(&setup, key, TransactionId(3), 1);
+            let first = accepted_exclusion(&setup, files[0]);
+            assert_eq!(
+                each_copy(&setup),
+                (
+                    named(&[(1, "p-1"), (2, "p-3")]),
+                    vec![None, Some(1), Some(1)],
+                    (2, 900)
+                ),
+                "{case}"
+            );
+            setup.provider_update(&bank, vec![], &["p-1"]);
+            let second = accepted_exclusion(&setup, files[1]);
+            assert_eq!(
+                each_copy(&setup),
+                (named(&[(1, "p-3")]), vec![Some(1); 3], (1, 450)),
+                "{case}"
+            );
+            let exclusions = [first, second, accepted_exclusion(&setup, files[2])];
+            let middle = set_by_hand(&setup, key, TransactionId(2), 1, by_hand);
+
+            let mut left = std::collections::BTreeSet::new();
+            let mut counted = 1;
+            for file in order {
+                left.extend(setup.undo_exclusion_leaving(exclusions[file]).unwrap().1);
+                counted = counted.max([3, 2, 1][file]);
+                assert_eq!(setup.counted(), (counted, counted * 450), "{case}");
+            }
+
+            let middle = middle.filter(|_| !by_hand.is_empty());
+            assert_eq!(
+                each_copy(&setup),
+                (named(&[(3, "p-3")]), vec![None, middle, Some(1)], (3, 1350)),
+                "{case}"
+            );
+            assert_eq!(
+                Vec::from_iter(left),
+                middle.map_or(vec![], |_| vec![2]),
+                "{case}"
+            );
+        }
+    }
 }
 
 /// The bank corrects the description of the purchase on the copy that the undo of the older exclusion moved its link to. The corrected facts are on that copy, so the undo of the newer one leaves the link there.
@@ -5081,7 +5166,7 @@ fn the_undo_of_a_second_exclusion_leaves_a_link_the_bank_corrected_since_the_fir
     setup.undo_exclusion(newer).unwrap();
 
     assert_eq!(
-        both_copies(&setup),
+        each_copy(&setup),
         (named(&[(1, "p-2")]), vec![None, Some(1)], (2, 900))
     );
     assert_eq!(transactions(&setup.path)[0].description, "BUS LINE 2");
@@ -5098,7 +5183,7 @@ fn the_undo_of_two_exclusions_leaves_a_link_and_a_category_a_new_import_moved_si
         let newer = accepted_exclusion(&setup, two);
         equal_rows(&setup, &bank, 1);
         let moved = (named(&[(1, "p-2")]), vec![Some(1), Some(1)], (1, 450));
-        assert_eq!(both_copies(&setup), moved);
+        assert_eq!(each_copy(&setup), moved);
         let (undone, between) = if newest_first {
             ([newer, older], (2, 900))
         } else {
@@ -5110,7 +5195,7 @@ fn the_undo_of_two_exclusions_leaves_a_link_and_a_category_a_new_import_moved_si
         setup.undo_exclusion(undone[1]).unwrap();
 
         assert_eq!(
-            both_copies(&setup),
+            each_copy(&setup),
             (moved.0, moved.1, (2, 900)),
             "newest first: {newest_first}"
         );
@@ -5775,6 +5860,39 @@ fn agent_classify(
         .unwrap()
         .unwrap();
     batch.unwrap()
+}
+
+/// Corrects the category of `transaction` from `held` to each of `categories` in turn, as an agent does for the owner. Returns the category it ends with.
+fn set_by_hand(
+    setup: &Setup,
+    key: crate::storage::KeyId,
+    transaction: TransactionId,
+    held: i64,
+    categories: &[i64],
+) -> Option<i64> {
+    let mut held = held;
+    for &category in categories {
+        let batch = NewBatch {
+            actor: Actor::Agent(key),
+            operation: Operation::Correct,
+            now: now(),
+        };
+        let (_, changed) = setup
+            .database
+            .write(batch, Mode::Save, move |journal| {
+                journal.correct_transaction(
+                    transaction,
+                    crate::storage::CategoryId(held),
+                    crate::storage::CategoryId(category),
+                )
+            })
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        assert!(changed, "{held} to {category}");
+        held = category;
+    }
+    Some(held)
 }
 
 /// An agent key made directly, for the agent's classify and undo.
@@ -6669,7 +6787,7 @@ fn every_order_carries_no_category_from_a_copy_another_live_source_keeps_counted
 }
 
 #[test]
-fn every_order_counts_the_categorized_copy_when_a_purchase_is_sent_again_after_both_copies_were_removed()
+fn every_order_counts_the_categorized_copy_when_a_purchase_is_sent_again_after_each_copy_were_removed()
  {
     every_order(vec![
         Step::Sync(vec![(0, 1, false), (0, 1, false)]),
