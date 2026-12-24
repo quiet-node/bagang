@@ -1,9 +1,10 @@
 //! Runs the built `bagang` program, which tests compile without the release mark: its refusals at start (ADR-0017 decisions 2 and 17, ADR-0010 decision 6), its exit codes (ADR-0015 decision 5, ADR-0025 decision 7), and `bagang status` over the owner socket.
 
 use crate::common::{
-    Folders, START, Server, VERSION, command, mode, newest_schema_version, set_mode, status,
+    Folders, START, Server, VERSION, command, logs, mode, newest_schema_version, set_mode, status,
     stderr, stdout,
 };
+use crate::seed;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 
@@ -259,4 +260,34 @@ fn an_agent_command_with_no_server_names_the_service_that_starts_it() {
         .unwrap();
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     assert!(stderr(&output).contains(START), "{}", stderr(&output));
+}
+
+#[test]
+fn a_start_with_a_live_bank_connection_and_no_plaid_keys_writes_one_log_line_about_it() {
+    let folders = Folders::new();
+    let warnings = || {
+        let log = logs(&folders);
+        log.lines()
+            .filter(|line| line.contains("no Plaid keys are stored"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let server = Server::start(&folders);
+    seed::bank(&folders, Some("SENTINEL BANK"), true);
+    assert!(server.stop().success());
+    assert!(Server::start(&folders).stop().success());
+    assert_eq!(
+        warnings(),
+        Vec::<String>::new(),
+        "a start with no connection, and one with a removed connection"
+    );
+
+    seed::bank(&folders, Some("SENTINEL BANK"), false);
+    assert!(Server::start(&folders).stop().success());
+    let lines = warnings();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("WARN"), "{lines:?}");
+    assert!(lines[0].contains("count=1"), "{lines:?}");
+    assert!(lines[0].contains("bagang bank keys"), "{lines:?}");
+    assert!(!lines[0].to_lowercase().contains("sentinel"), "{lines:?}");
 }

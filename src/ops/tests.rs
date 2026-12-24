@@ -1256,12 +1256,15 @@ async fn run(
                 to: "2026-03-31".parse().unwrap(),
                 cursor: None,
             };
-            overview(database, caller, request).await.map(drop)
+            overview(database, caller, request, true, jiff::Timestamp::now())
+                .await
+                .map(drop)
         }
         "accounts_and_sync_status" => accounts_and_sync_status(
             database,
             caller,
             SyncStatusRequest::default(),
+            true,
             jiff::Timestamp::now(),
         )
         .await

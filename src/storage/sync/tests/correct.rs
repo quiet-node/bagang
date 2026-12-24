@@ -1674,15 +1674,13 @@ fn a_purchase_that_comes_back_joins_the_copy_a_file_holds() {
 #[test]
 fn the_category_of_an_earlier_feed_stays_when_a_later_feed_comes_and_goes() {
     let (setup, second) = connected_again(&[2_000]);
-    let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, other, setup.connection, "account-card");
     let category = add_spending_category(&setup.path, "Food");
     setup.continue_account(setup.account, second, AGAIN);
     let sent = bought(AGAIN, "again", &[2_000]);
     setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 2);
     setup.categorize(setup.counted(setup.account, 2_000)[0], category);
-    setup
-        .correct(setup.connection, FIRST_FEED, setup.account, Some(other))
+    let (_, other) = setup
+        .correct(setup.connection, FIRST_FEED, setup.account, None)
         .unwrap();
     assert_eq!(setup.category(other, 2_000), Some(category));
 
@@ -1700,14 +1698,12 @@ fn the_category_of_an_earlier_feed_stays_when_a_later_feed_comes_and_goes() {
 #[test]
 fn a_category_set_after_a_feed_left_does_not_follow_that_feed() {
     let (setup, second) = connected_again(&[1_110]);
-    let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, other, setup.connection, "account-card");
     let category = add_spending_category(&setup.path, "Food");
     setup.continue_account(setup.account, second, AGAIN);
     let sent = bought(AGAIN, "again", &[1_110]);
     setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 2);
-    setup
-        .correct(setup.connection, FIRST_FEED, setup.account, Some(other))
+    let (_, other) = setup
+        .correct(setup.connection, FIRST_FEED, setup.account, None)
         .unwrap();
     setup.categorize(setup.counted(setup.account, 1_110)[0], category);
 
@@ -2720,10 +2716,10 @@ fn accounts_with_pending(setup: &Setup) -> Vec<AccountId> {
 fn a_purchase_sent_again_as_pending_leaves_the_removed_banks_one_once_corrected() {
     for older_moves in [false, true] {
         let (setup, second, other) = overlapping();
-        name_bank(&setup.path, second, "bank-1");
         let sent = update(bought(FIRST_FEED, "p", &[10_000]), vec![], &[], "c1");
         setup.apply(sent, 0);
         setup.remove(setup.connection, 1);
+        name_bank(&setup.path, second, "bank-1");
         setup.continue_account(other, second, "account-unused");
         setup.continue_account(setup.account, second, AGAIN);
         let sent = update(bought(AGAIN, "q", &[10_000]), vec![], &[], "d1");
@@ -2810,8 +2806,8 @@ fn a_purchase_that_was_pending_when_its_connection_was_removed_stays_uncounted_a
     let sent = update(bought(AGAIN, "q", &[10_000]), vec![], &[], "d1");
     setup.send(second, "item-2", sent, 0);
     setup.send(second, "item-2", pending_again(AGAIN, "d2"), 1);
-    name_bank(&setup.path, second, "bank-1");
     setup.remove(second, 2);
+    name_bank(&setup.path, second, "bank-1");
 
     assert_eq!(
         there_and_back(&setup, (second, AGAIN), other, setup.account),
@@ -2832,10 +2828,13 @@ fn an_equal_purchase_of_a_second_connection_answered_as_the_replaced_account_cou
     setup.send(second, "item-2", sent, 1);
     setup.remove(second, 2);
 
-    assert_eq!(
-        there_and_back(&setup, (second, AGAIN), setup.account, other),
-        [500, 1_000, 500]
-    );
+    assert_eq!(setup.total(), 500);
+    let (_, new) = setup.correct(second, AGAIN, setup.account, None).unwrap();
+    assert_eq!(setup.total(), 1_000);
+    setup
+        .correct(second, AGAIN, new, Some(setup.account))
+        .unwrap();
+    assert_eq!(setup.total(), 500);
 }
 
 #[test]
@@ -3064,11 +3063,21 @@ fn an_account_said_again_with_a_corrected_one_keeps_its_categories_exclusions_an
         (setup.account, 10_000, categories[0]),
         (card, 50, categories[1]),
         (apart, 10_000, categories[3]),
-        (card, 300, categories[2]),
     ] {
         setup.categorize(setup.counted(account, amount)[0], category);
     }
-    let set = i64::try_from(batches(&setup.path).len()).unwrap();
+    let (_, agent) = setup
+        .owner(Operation::CreateKey, |journal| {
+            journal.create_key("claude", KeyKind::Full, &[1; 32])
+        })
+        .unwrap();
+    let (purchase, category) = (setup.counted(card, 300)[0], CategoryId(categories[2]));
+    let (set, _) = setup
+        .by(Actor::Agent(agent), Operation::Classify, move |journal| {
+            journal.classify(purchase, category, None)
+        })
+        .unwrap();
+    let set = set.unwrap();
     let shown = || -> Vec<_> {
         let rows = transactions(&setup.path).into_iter();
         let mut shown: Vec<_> = rows
@@ -3092,11 +3101,14 @@ fn an_account_said_again_with_a_corrected_one_keeps_its_categories_exclusions_an
         assert!(changed.contains(&card.0));
         assert!(!changed.contains(&apart.0));
     }
-    for batch in [BatchId(set), excluded] {
-        setup
-            .owner(Operation::Undo, move |journal| journal.owner_undo(batch))
-            .unwrap();
-    }
+    setup
+        .by(Actor::Agent(agent), Operation::Undo, move |journal| {
+            journal.undo(set)
+        })
+        .unwrap();
+    setup
+        .owner(Operation::Undo, move |journal| journal.owner_undo(excluded))
+        .unwrap();
     assert_eq!(setup.category(card, 300), None);
     assert_eq!(setup.category(card, 50), Some(categories[1]));
     assert_eq!(setup.total_of(card), 1_250);
@@ -3420,6 +3432,8 @@ fn an_account_that_two_of_one_connection_belong_to_can_give_one_away() {
         0,
     );
     setup.remove(bank, 1);
+    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    journal_feed(&setup.path, card, second, AGAIN);
     setup
         .correct(bank, FIRST_FEED, setup.account, Some(card))
         .unwrap();
@@ -3635,9 +3649,12 @@ fn kinds() -> Vec<(&'static str, Vec<Changes>)> {
     ]
 }
 
+/// What a live provider link reports: whether its transaction is in the first account, its amount, date and state, whether it counts, and the link's connection, provider account and identifier.
+type Report = (bool, i64, Option<String>, String, bool, i64, String, String);
+
 impl Setup {
-    /// What each live provider link reports: whether its transaction is in the first account, its amount, date and state, whether it counts, and the link's connection, provider account and identifier.
-    fn seen(&self) -> Vec<(bool, i64, Option<String>, String, bool, i64, String, String)> {
+    /// What each live provider link reports.
+    fn seen(&self) -> Vec<Report> {
         let conn = self.raw();
         let mut statement = conn
             .prepare(
@@ -4190,7 +4207,7 @@ proptest! {
         }
     }
 
-    /// Two accounts of one connection, and one of a second connection that is live beside it and whose bank Plaid names only after the first is removed. In half of the runs, the second connection's account was answered as one of the first connection's accounts. Each reports, changes and withdraws one purchase, also as pending after it was posted, two of them also in one sync, and the bank moves a purchase between the first two, in any order with the removals, the corrections, the repairs that end an account's identifier and bring it back, and files that are imported, excluded and taken back. Each account counts exactly what a simple model of those statements and files says, once per amount. Two accounts of one connection belong to one stored account only when one of them was replaced, so what a connection reports there under the identifiers that were not replaced never exceeds the total. A correction and the correction back give the same totals, and a refused one changes nothing.
+    /// Two accounts of one connection, and one of a second connection that is live beside it and whose bank Plaid names only after the first is removed. In half of the runs, the second connection's account was answered as one of the first connection's accounts. Each reports, changes and withdraws one purchase, also as pending after it was posted, two of them also in one sync, and the bank moves a purchase between the first two, in any order with the removals, the corrections, the repairs that end an account's identifier and bring it back, and files that are imported, excluded and taken back. Each account counts exactly what a simple model of those statements and files says, once per amount. Two accounts of one connection belong to one stored account only when one of them was replaced, so the purchases a connection reports there under the identifiers that were not replaced never exceed the ones that count, and neither do its refunds. A correction and the correction back give the same totals, and a refused one changes nothing.
     #[test]
     fn corrections_of_accounts_listed_side_by_side_keep_what_each_still_reports(steps in beside()) {
         let setup = setup();
@@ -4337,7 +4354,12 @@ proptest! {
             let told: Vec<Told> = told.filter(|told| told.3.is_none()).collect();
             for (account, place) in accounts.into_iter().flat_map(|account| [(account, 0), (account, 1)]) {
                 let listed = told.iter().filter(|(feed, held, ..)| *held == account && feeds[*feed].0 == place && !replaced[*feed]);
-                prop_assert!(listed.map(|told| told.2).sum::<i64>() <= setup.total_of(account));
+                let amounts: Vec<i64> = listed.map(|told| told.2).collect();
+                let counted: Vec<i64> = counted_rows(&setup).into_iter().filter(|row| row.0 == account.0).map(|row| row.1).collect();
+                for sign in [1, -1] {
+                    let sum = |amounts: &[i64]| amounts.iter().map(|amount| (sign * amount).max(0)).sum::<i64>();
+                    prop_assert!(sum(&amounts) <= sum(&counted));
+                }
             }
             let mut right: BTreeSet<Counted> = told.into_iter().map(|(_, account, amount, _)| (account.0, amount)).collect();
             right.extend(files.live().map(|account| (account.0, 500)));

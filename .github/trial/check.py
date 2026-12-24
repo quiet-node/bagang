@@ -51,7 +51,7 @@ def results(variant, filters, skip=(), env=None, more=()):
     if not names:
         fail(f"{variant} {filters}: no test has this name")
     code, text = run(variant, args, env or {})
-    done = dict(re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", text, re.M))
+    done = dict(re.findall(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)", text, re.M))
     missing = names - set(done)
     if missing:
         fail(f"{variant} {filters}: did not run: {sorted(missing)}")
@@ -70,7 +70,7 @@ def green(filters, skip=(), env=None):
 
 def numbers(text):
     found = re.search(r"left: (.*)\n\s*right: (.*)", text)
-    return found.groups() if found else (None)
+    return found.groups() if found else (None, None)
 
 
 def red(variant, expected, env=None):
@@ -169,6 +169,8 @@ JOBS = {
     "hist-part7-main": lambda: histories("main", "part7m"),
     "red-old-part7": lambda: histories("old", "part7", faulty=True),
     "pr-part7": lambda: (histories("pr", "part7"), histories("pr", "part7m")),
+    "live-fin": lambda: histories("fin", "live", faulty=None),
+    "live-main": lambda: histories("main", "live", faulty=None),
     "hist-part8": lambda: (histories("fin", "part8"), histories("fin", "part8m")),
     "hist-part8-main": lambda: histories("main", "part8m"),
     "look-old-part8": lambda: histories("old", "part8", faulty=None),

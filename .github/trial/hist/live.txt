@@ -1,0 +1,71 @@
+# live 0 the bank withdraws both names in one sync, the earlier one first, then sends the later one again and withdraws it
+connection 1
+new 1 F0
+= 0
+sync 1 F0/n1/600
+= 600
+open 0 1 F1
+sync 1 F1/n10/600
+= 600
+sync 1 -n1 -n10
+= 0
+sync 1 F1/n10/600
+= 600
+open 0 1 F2
+sync 1 -n10
+= 0
+
+# live 1 the same with the later name first
+connection 1
+new 1 F0
+= 0
+sync 1 F0/n1/600
+= 600
+open 0 1 F1
+sync 1 F1/n10/600
+= 600
+sync 1 -n10 -n1
+= 0
+sync 1 F1/n10/600
+= 600
+open 0 1 F2
+sync 1 -n10
+= 0
+
+# live 2 the bank withdraws the later name, and the earlier one in a later sync
+connection 1
+new 1 F0
+= 0
+sync 1 F0/n1/600
+= 600
+open 0 1 F1
+sync 1 F1/n10/600
+= 600
+sync 1 -n10
+= 0
+sync 1 -n1
+= 0
+sync 1 F1/n10/600
+= 600
+open 0 1 F2
+sync 1 -n10
+= 0
+
+# live 3 the bank withdraws the earlier name, and the later one in a later sync
+connection 1
+new 1 F0
+= 0
+sync 1 F0/n1/600
+= 600
+open 0 1 F1
+sync 1 F1/n10/600
+= 600
+sync 1 -n1
+= 600
+sync 1 -n10
+= 0
+sync 1 F1/n10/600
+= 600
+open 0 1 F2
+sync 1 -n10
+= 0

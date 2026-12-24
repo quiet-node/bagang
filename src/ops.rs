@@ -99,7 +99,7 @@ pub(crate) struct Agent {
 const PAGE: usize = 50;
 
 /// The storage thread dropped the reply: it ended, which only a panic does.
-fn gone(error: tokio::sync::oneshot::error::RecvError) -> OpError {
+pub(crate) fn gone(error: tokio::sync::oneshot::error::RecvError) -> OpError {
     OpError::Internal(Box::new(error))
 }
 

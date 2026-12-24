@@ -111,11 +111,21 @@ async fn backup(
     answer(result)
 }
 
-async fn accounts_and_sync_status(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+async fn accounts_and_sync_status(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
     let result = match request(&body) {
         Ok(request) => {
-            ops::accounts_and_sync_status(&database, Caller::Owner, request, jiff::Timestamp::now())
-                .await
+            ops::accounts_and_sync_status(
+                &database,
+                Caller::Owner,
+                request,
+                facts.bank.client().is_some(),
+                jiff::Timestamp::now(),
+            )
+            .await
         }
         Err(error) => Err(error),
     };
