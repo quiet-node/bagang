@@ -3,7 +3,7 @@
 use super::*;
 use crate::storage::rules::Setter;
 use crate::storage::sync::correct::{BankAccount, Corrected};
-use crate::storage::testing::{account_rows, add_closed_account, journal_feed};
+use crate::storage::testing::{account_rows, add_closed_account, earlier_connection, journal_feed};
 use crate::storage::{Account, CategoryId, NewAccount};
 use std::collections::BTreeSet;
 
@@ -126,6 +126,17 @@ impl Setup {
             )
             .unwrap();
         journal_feed(&self.path, account, connection, provider_account);
+    }
+
+    /// Makes the closed `account` the one that the provider's `provider_account` of an earlier connection fed, which the owner removed. It is a connection to the bank of `like`.
+    fn leave_by_an_earlier_connection(
+        &self,
+        account: AccountId,
+        like: ConnectionId,
+        provider_account: &str,
+    ) {
+        let earlier = earlier_connection(&self.path, account, like, provider_account);
+        self.remove(earlier, 0);
     }
 
     /// Adds the account of a removed connection to another bank, which is called `institution`.
@@ -371,7 +382,7 @@ fn withdrawn() -> (Setup, AccountId) {
     let setup = setup();
     setup.describe(setup.account, "First Bank", "1111");
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, other, setup.connection, "account-card");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
     let waiting = Transaction {
         account_id: FIRST_FEED.to_owned(),
         ..pending("waiting", 700, "2026-12-02", "SHOP")
@@ -1397,7 +1408,7 @@ fn an_answer_that_moves_no_purchase_is_kept_for_a_removed_connection_and_a_close
 fn an_account_continued_before_the_journal_kept_names_shows_the_first_accounts_name() {
     let (setup, other) = withdrawn();
     let right = add_closed_account(&setup.path, "Another card", "First Bank", "3333");
-    journal_feed(&setup.path, right, setup.connection, "account-another");
+    setup.leave_by_an_earlier_connection(right, setup.connection, "account-another");
     setup.continue_account(other, setup.connection, NEW_FEED);
     let shown = |setup: &Setup| {
         let row = setup.row(setup.connection, NEW_FEED);
@@ -1584,7 +1595,7 @@ fn a_change_of_an_identifier_and_back_leaves_only_the_last_purchase() {
     send("b", 2_300, &["a"], "c2", 1);
     send("a", 2_000, &["b"], "c3", 2);
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, other, setup.connection, "account-card");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
     assert_eq!(setup.total(), 2_000);
 
     setup
@@ -1612,7 +1623,7 @@ fn what_the_bank_says_after_a_correction_and_back_still_decides() {
         send(vec![], &["again-0"], "d2", 3);
         send(bought(AGAIN, "again", &[2_000]), &[], "d3", 4);
         let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-        journal_feed(&setup.path, other, setup.connection, "account-card");
+        setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
         setup
             .correct(second, AGAIN, setup.account, Some(other))
             .unwrap();
@@ -1646,9 +1657,9 @@ fn a_purchase_that_comes_back_joins_the_copy_a_file_holds() {
     let sent = bought(FIRST_FEED, "old", &[2_300, 2_300]);
     setup.apply(update(sent, vec![], &[], "c1"), 0);
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, other, setup.connection, "account-card");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
     let third = add_closed_account(&setup.path, "Third", "First Bank", "3333");
-    journal_feed(&setup.path, third, setup.connection, "account-savings");
+    setup.leave_by_an_earlier_connection(third, setup.connection, "account-savings");
     setup
         .correct(setup.connection, FIRST_FEED, setup.account, Some(other))
         .unwrap();
@@ -1722,7 +1733,7 @@ fn a_category_set_after_a_feed_left_does_not_follow_that_feed() {
 fn one_category_on_two_equal_purchases_stays_on_one_of_them() {
     let (setup, second) = connected_again(&[2_300]);
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, other, setup.connection, "account-card");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
     let category = add_spending_category(&setup.path, "Food");
     setup.continue_account(setup.account, second, AGAIN);
     let sent = vec![sent_by(AGAIN, "n-1", 2_300)];
@@ -1839,7 +1850,7 @@ fn repaired(amounts: &[i64]) -> (Setup, AccountId) {
     let setup = setup();
     setup.describe(setup.account, "First Bank", "1111");
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, other, setup.connection, "account-card");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
     let sent = bought(FIRST_FEED, "one", amounts);
     setup.apply(update(sent, vec![], &[], "c1"), 0);
     setup.continue_account(setup.account, setup.connection, NEW_FEED);
@@ -1942,7 +1953,7 @@ fn a_replaced_feed_with_only_a_pending_purchase_is_listed_with_its_corrected_acc
     let setup = setup();
     setup.describe(setup.account, "First Bank", "1111");
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, other, setup.connection, "account-card");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
     let waiting = Transaction {
         account_id: FIRST_FEED.to_owned(),
         ..pending("waiting", 700, "2026-12-02", "SHOP")
@@ -2070,7 +2081,7 @@ fn a_report_withdrawn_after_it_ended_with_another_does_not_come_back_when_either
 fn the_answer_names_another_account_that_reported_the_same_purchase() {
     let (setup, other) = repaired(&[500]);
     let third = add_closed_account(&setup.path, "Third", "First Bank", "3333");
-    journal_feed(&setup.path, third, setup.connection, "account-savings");
+    setup.leave_by_an_earlier_connection(third, setup.connection, "account-savings");
     let again = bought(NEW_FEED, "one", &[500]);
     setup.apply(update(again, vec![], &[], "c2"), 1);
     let bank = setup.connection;
@@ -2178,7 +2189,7 @@ fn a_correction_leaves_an_account_that_another_live_connection_reports() {
     name_bank(&setup.path, second, "bank-2");
     let wrong = add_account(&setup.path, second, AGAIN);
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, other, second, "account-card");
+    setup.leave_by_an_earlier_connection(other, second, "account-card");
     let sent = bought(AGAIN, "again", &[500, 700]);
     setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 1);
 
@@ -2196,7 +2207,7 @@ fn a_category_does_not_end_on_a_second_purchase_after_the_way_back() {
     let setup = setup();
     setup.describe(setup.account, "First Bank", "1111");
     let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, other, setup.connection, "account-card");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
     let category = add_spending_category(&setup.path, "Food");
     for (minute, amount, cursor) in [(0, 600, "c1"), (1, 610, "c2")] {
         let sent = bought(FIRST_FEED, "one", &[amount]);
@@ -2430,9 +2441,9 @@ proptest! {
         let setup = setup();
         setup.describe(setup.account, "First Bank", "1111");
         let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-        journal_feed(&setup.path, other, setup.connection, "account-card");
+        setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
         let savings = add_closed_account(&setup.path, "Savings", "First Bank", "3333");
-        journal_feed(&setup.path, savings, setup.connection, "account-savings");
+        setup.leave_by_an_earlier_connection(savings, setup.connection, "account-savings");
         setup.continue_account(savings, setup.connection, SAVINGS);
         let accounts = [setup.account, other];
         let mut connections = vec![(setup.connection, "item-1", 0)];
@@ -3212,7 +3223,7 @@ fn a_purchase_the_bank_moved_to_a_wrongly_continued_account_leaves_the_removed_b
     let (setup, second, _) = overlapping();
     let card = add_account(&setup.path, second, "account-live-card");
     let new = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, new, second, "account-new-card");
+    setup.leave_by_an_earlier_connection(new, setup.connection, "account-new-card");
     setup.describe(setup.account, "First Bank", "1111");
     let sent = update(bought(FIRST_FEED, "p", &[10_000]), vec![], &[], "c1");
     setup.apply(sent, 0);
@@ -3246,7 +3257,7 @@ fn moved_twice() -> (Setup, ConnectionId, [AccountId; 3]) {
     let (setup, second, other) = overlapping();
     let card = add_account(&setup.path, second, "account-live-card");
     let new = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-    journal_feed(&setup.path, new, second, "account-new-card");
+    setup.leave_by_an_earlier_connection(new, setup.connection, "account-new-card");
     setup.describe(setup.account, "First Bank", "1111");
     let sent = update(bought(FIRST_FEED, "r", &[10_000, 700]), vec![], &[], "c1");
     setup.apply(sent, 0);
@@ -4352,7 +4363,7 @@ proptest! {
         accounts.extend(feeds[1..].iter().map(|feed| add_account(&setup.path, setup.connection, feed)));
         for (feed, digits) in [("account-e", "2222"), ("account-f", "3333")] {
             let closed = add_closed_account(&setup.path, "Card", "First Bank", digits);
-            journal_feed(&setup.path, closed, setup.connection, feed);
+            setup.leave_by_an_earlier_connection(closed, setup.connection, feed);
             accounts.push(closed);
         }
         let again = feeds.map(|feed| format!("{feed}-again"));
@@ -4608,7 +4619,7 @@ fn a_replaced_account_of_a_connection_that_is_still_there_keeps_its_purchase_aft
         let (setup, second, _) = overlapping();
         setup.describe(setup.account, "First Bank", "1111");
         let card = add_closed_account(&setup.path, "Card", "First Bank", "2222");
-        journal_feed(&setup.path, card, setup.connection, "account-card");
+        setup.leave_by_an_earlier_connection(card, setup.connection, "account-card");
         setup.apply(
             update(bought(FIRST_FEED, "p", &[10_000]), vec![], &[], "c1"),
             0,
