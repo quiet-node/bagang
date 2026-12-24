@@ -63,7 +63,7 @@ use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
     BackupError, BatchId, CategoryId, CategoryRequestId, ConnectionId, CountedTwice, Database,
     ImportId, Job, KeyId, KeyKind, NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup,
-    SignInId, SignInState, StorageError, TransactionId, named_connections,
+    SignInId, SignInKind, SignInState, StorageError, TransactionId, named_connections,
 };
 use std::path::PathBuf;
 
@@ -763,16 +763,22 @@ impl OpError {
             }
             Self::PlaidKeysMissing => "enter the Plaid keys first: bagang bank keys",
             Self::SignInWaiting {
-                stands: Some(OpenSignIn::Waiting),
+                stands: Some(OpenSignIn::Waiting(SignInKind::Connect)),
                 ..
             } => {
-                "run the command that started it again (bagang bank connect, or bagang bank repair <connection>) and open the address it shows; to give up before you finish at the bank, run bagang bank cancel <id>"
+                "run bagang bank connect and open the address it shows; to give up before you finish at the bank, run bagang bank cancel <id>"
+            }
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Waiting(SignInKind::Repair(_))),
+                ..
+            } => {
+                "it is a repair: run bagang bank repair <connection> again and open the address it shows; to give up before you finish at the bank, or if the repair answers connection_removed, run bagang bank cancel <id>"
             }
             Self::SignInWaiting {
                 stands: Some(OpenSignIn::Expired),
                 ..
             } => {
-                "its address no longer works; if you did not finish at the bank, run bagang bank cancel <id>; if you finished at the bank, do not cancel it: the server asks Plaid for the result until about 6 hours after the address expired, but only while the Plaid keys are stored (bagang bank keys); look with bagang sync-status --owner: a new bank is listed once it is connected, and while needs_repair is true a repair has not worked; if it is still not there or not repaired after that time, run the same command again"
+                "its address no longer works; if you did not finish at the bank, run bagang bank cancel <id>; if you finished at the bank, do not cancel it: the server asks Plaid for the result until about 6 hours after the address expired, but only while the Plaid keys are stored (bagang bank keys); look with bagang sync-status --owner, which shows the needs_repair, error and consent_warning of each bank connection, before you run bagang bank connect or bagang bank repair <connection> again"
             }
             Self::SignInWaiting {
                 stands: Some(OpenSignIn::Answering),
@@ -785,7 +791,7 @@ impl OpError {
                 "Plaid has made its connection, so it cannot be cancelled: run bagang bank connect to finish it, and answer any question it asks about a closed account"
             }
             Self::SignInWaiting { stands: None, .. } => {
-                "look first with bagang sync-status --owner, which shows the banks that are connected; then run the same command again"
+                "look first with bagang sync-status --owner, which shows the banks that are connected; then try the refused command again"
             }
             Self::SignInNotFound => {
                 "check the number, and look with bagang sync-status --owner, which shows the banks that are connected, before you run bagang bank connect"
@@ -794,7 +800,7 @@ impl OpError {
                 state: SignInState::Waiting,
                 ..
             } => {
-                "it has no questions yet: run the command that started it again (bagang bank connect, or bagang bank repair <connection>) to see where it stands"
+                "it has no questions to answer now: run the command that started it again (bagang bank connect, or bagang bank repair <connection>) to see where it stands"
             }
             Self::SignInNotWaiting {
                 state: SignInState::Finished,
@@ -806,7 +812,7 @@ impl OpError {
                 state: SignInState::Cancelled | SignInState::Expired,
                 ..
             } => {
-                "it is over, with nothing left to answer or cancel; look with bagang sync-status --owner: if the bank is there and needs a new sign-in, run bagang bank repair <connection>, and only if it is not there, run bagang bank connect"
+                "it is over, with nothing left to answer or cancel; look with bagang sync-status --owner, which shows the banks that are connected, before you run bagang bank connect or bagang bank repair <connection> again"
             }
             Self::SignInAnswersInvalid => {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"

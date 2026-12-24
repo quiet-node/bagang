@@ -181,8 +181,8 @@ fn resumed(open: SignIn, kind: SignInKind, now: Timestamp) -> Result<SignInStart
 /// Where an open sign-in stands, which decides what the owner can do with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OpenSignIn {
-    /// It waits for the owner at its address.
-    Waiting,
+    /// It waits for the owner at its address, which the command of its kind shows again.
+    Waiting(SignInKind),
     /// It waits for its result at Plaid, and its address no longer works.
     Expired,
     /// It holds a connection made at Plaid and waits for the owner's answers.
@@ -194,7 +194,7 @@ impl OpenSignIn {
     pub(super) fn of(session: &SignIn, now: Timestamp) -> Option<Self> {
         match session.state {
             SignInState::Waiting if session.expires_at <= now => Some(Self::Expired),
-            SignInState::Waiting => Some(Self::Waiting),
+            SignInState::Waiting => Some(Self::Waiting(session.kind)),
             SignInState::Answering => Some(Self::Answering),
             SignInState::Finished | SignInState::Cancelled | SignInState::Expired => None,
         }
