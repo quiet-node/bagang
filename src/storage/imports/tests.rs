@@ -5578,19 +5578,31 @@ fn step() -> impl Strategy<Value = Step> {
     proptest::strategy::Union::new_weighted(OPERATIONS.into_iter().flat_map(steps_of).collect())
 }
 
+/// The first steps of a case in which links move: a file reports two to four equal purchases, a second file fewer of them, and a feed two or three.
+fn two_files_beside_a_feed() -> impl Strategy<Value = Vec<Step>> {
+    let equal = |count| vec![(0, 1); count];
+    (2_usize..5, any::<usize>(), 2_usize..4).prop_map(move |(rows, fewer, sent)| {
+        vec![
+            Step::Import(equal(rows)),
+            Step::Import(equal(1 + fewer % (rows - 1))),
+            Step::Sync(vec![(0, 1, false); sent]),
+        ]
+    })
+}
+
 /// One step over purchases of one day that are nearly all equal, chosen from the steps that move a provider's links: the feeds of one account, files, exclusions and their undos, and a category to carry along.
 fn step_over_equal_purchases() -> impl Strategy<Value = Step> {
     let any = any::<usize>;
     prop_oneof![
-        3 => (1_usize..3).prop_map(|count| Step::Sync(vec![(0, 1, false); count])),
-        2 => any().prop_map(Step::Remove),
+        2 => (1_usize..4).prop_map(|count| Step::Sync(vec![(0, 1, false); count])),
+        4 => any().prop_map(Step::Remove),
         1 => any().prop_map(Step::Resend),
         1 => (any(), 0_i64..2).prop_map(|(modified, amount)| Step::Modify(modified, (amount, 1), None)),
-        2 => Just(Step::Reconnect),
+        1 => Just(Step::Reconnect),
         1 => Just(Step::ReplaceFeed),
         1 => (1_usize..3).prop_map(|count| Step::Import(vec![(0, 1); count])),
         1 => any().prop_map(|chosen| Step::Classify(chosen, false)),
-        3 => any().prop_map(Step::Exclude),
+        4 => any().prop_map(Step::Exclude),
         2 => any().prop_map(Step::Include),
     ]
 }
@@ -5805,24 +5817,28 @@ fn standing_undone(path: &Path) -> std::collections::BTreeSet<crate::storage::Ba
     undone
 }
 
-/// Whether anything but the purchase that `connection` reports under `identifier` links `transaction`: a file import, excluded or not, or another provider connection, whatever the state of its link, or a live link of `connection` under another identifier.
+/// The links of `transaction` that belong to anything but the purchase that `connection` reports under `identifier`: those of a file import, excluded or not, or of another provider connection, whatever the state of its link, and the live ones of `connection` under another identifier.
 fn other_source_links(
     path: &Path,
     transaction: i64,
     connection: crate::storage::ConnectionId,
     identifier: &str,
-) -> bool {
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM transaction_links
-                 WHERE transaction_id = ?1
-                     AND (provider_connection_id IS NOT ?2 OR (removed_at IS NULL AND source_identifier <> ?3))
-             )",
+) -> std::collections::BTreeSet<i64> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT id FROM transaction_links
+             WHERE transaction_id = ?1
+                 AND (provider_connection_id IS NOT ?2 OR (removed_at IS NULL AND source_identifier <> ?3))",
+        )
+        .unwrap();
+    statement
+        .query_map(
             rusqlite::params![transaction, connection.0, identifier],
             |row| row.get(0),
         )
+        .unwrap()
+        .collect::<Result<_, _>>()
         .unwrap()
 }
 
@@ -6337,17 +6353,69 @@ proptest! {
     ) {
         every_order(steps)?;
     }
+}
 
-    /// The same checks where links move: a file reports two or three equal purchases, then feeds that follow each other report some of them while files are excluded and included again. Steps drawn from every operation seldom meet in this order.
-    #[test]
-    fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once(
-        rows in 2_usize..4,
-        steps in prop::collection::vec(step_over_equal_purchases(), 4..12),
-    ) {
-        let mut all = vec![Step::Import(vec![(0, 1); rows])];
-        all.extend(steps);
-        every_order(all)?;
+/// The checks of [`every_order`] where links move: feeds that follow each other withdraw some of the equal purchases two files report too, while the files are excluded and included again. Steps drawn from every operation seldom meet in this order, so the test also counts the cases in which the undo of an exclusion moved a link back, and fails when there are too few to prove anything.
+#[test]
+fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once() {
+    let config = proptest::test_runner::Config {
+        source_file: Some(file!()),
+        ..crate::proptest_cases::config(256)
+    };
+    let cases = config.cases;
+    let moved_back = std::cell::Cell::new(0);
+    let steps = (
+        two_files_beside_a_feed(),
+        prop::collection::vec(step_over_equal_purchases(), 2..9),
+    )
+        .prop_map(|(first, steps)| [first, steps].concat());
+    let mut runner = proptest::test_runner::TestRunner::new(config);
+    let result = runner.run(&steps, |steps| {
+        if every_order(steps)? {
+            moved_back.set(moved_back.get() + 1);
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        panic!("{error}\n{runner}");
     }
+    let moved_back = moved_back.get();
+    println!("the undo of an exclusion moved a link back in {moved_back} of {cases} cases");
+    assert!(moved_back > 0, "no case moved a link back");
+}
+
+/// The bank withdraws a purchase of 5.00, its new feed for the account reports one again, and corrects that to 4.50, which the ended feed reports too. The corrected purchase keeps its transaction, and the older report joins it there: two feeds that report one each are one purchase.
+#[test]
+fn a_correction_to_what_an_ended_feed_reports_joins_that_report_to_the_corrected_purchase() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 500, "2026-12-01", "BUS", false),
+            provider("p-2", 450, "2026-12-01", "BUS", false),
+        ],
+    );
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    setup.start_feed(&bank, "acct-2");
+    let of_new_feed = |amount| crate::plaid::Transaction {
+        account_id: "acct-2".to_owned(),
+        ..provider("q-1", amount, "2026-12-01", "BUS", false)
+    };
+    setup.sync(&bank, vec![of_new_feed(500)]);
+    assert_eq!(
+        sorted_live_links(&setup),
+        [(1, "q-1".to_owned()), (2, "p-2".to_owned())]
+    );
+    assert_eq!(setup.counted(), (2, 950));
+
+    setup.provider_changes(&bank, vec![], vec![of_new_feed(450)], &[]);
+
+    assert_eq!(
+        sorted_live_links(&setup),
+        [(1, "p-2".to_owned()), (1, "q-1".to_owned())]
+    );
+    assert_eq!(setup.counted(), (1, 450));
 }
 
 #[test]
@@ -6980,8 +7048,9 @@ fn sent_by(provided: &[Provided], feed: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 11 and 13); an exclusion or an undo the engine refuses changes nothing, and its hint counts each purchase as often (ADR-0006 decisions 13 and 17); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, except the older reports of the same purchase, by a removed connection or an ended feed, which go along at the corrected facts, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). A purchase the feed removes takes its older reports along, and one it sends again brings them back (ADR-0006 decision 14). The count also keeps within the bounds of [`check_bounds`], which do not depend on the engine's links as the exact count does: which older reports belong to a purchase is read from them. No pending transaction has a link from a file.
-fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
+/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 11 and 13); an exclusion or an undo the engine refuses changes nothing, and its hint counts each purchase as often (ADR-0006 decisions 13 and 17); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, except the older reports of the same purchase, by a removed connection or an ended feed, which go along at the corrected facts, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). A purchase the feed removes takes its older reports along, and one it sends again brings them back (ADR-0006 decision 14). The count also keeps within the bounds of [`check_bounds`], which do not depend on the engine's links as the exact count does: which older reports belong to a purchase is read from them. No pending transaction has a link from a file. Returns whether an exclusion moved a link that its undo moved back.
+fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
+    let mut moved_back = false;
     let setup = setup();
     let mut bank = setup.bank();
     let key = agent_key(&setup.path);
@@ -7029,8 +7098,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             standing.clear();
         }
         let model_before = Model::of(&provided, &feeds, &imports, &exclusions);
-        // The identifiers of the purchase a provider update corrects in this step, its own first, then its older reports', and whether another source links its transaction.
-        let mut corrected: Option<(Vec<String>, bool)> = None;
+        // The identifiers of the purchase a provider update corrects in this step, its own first, then its older reports', the transaction it is on, and the links other sources have to that one before the update.
+        let mut corrected: Option<(Vec<String>, i64, std::collections::BTreeSet<i64>)> = None;
         match step {
             Step::Sync(added) => {
                 let added: Vec<_> = added
@@ -7128,6 +7197,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     let place = chosen % imports.len();
                     let import = &mut imports[place];
                     let before = counted_state(&setup.path);
+                    let links = live_provider_links(&setup);
                     // The rows of equal purchases of every file match the same copies first, so the provider's links can always settle and no exclusion is refused (ADR-0006 decision 17).
                     let excluded = setup.exclude(import.0).map_err(|error| {
                         TestCaseError::fail(format!("step {done} was refused: {error:?}"))
@@ -7135,6 +7205,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     if let (Some(batch), true) = excluded {
                         standing.push((batch, before));
                         undo_gives_back(&setup.path, &standing)?;
+                        // Each undo just gave back the links as they were before the exclusion.
+                        moved_back |= live_provider_links(&setup) != links;
                         exclusions.push((batch, place));
                     }
                     import.2 = false;
@@ -7187,7 +7259,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                         .find(|link| link.1 == identifier && link.2)
                         .unwrap()
                         .0;
-                    let shared =
+                    let others_links =
                         other_source_links(&setup.path, held, bank.connection, &identifier);
                     let removed_ids: Vec<String> = removed
                         .iter()
@@ -7223,7 +7295,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                         }
                     }
                     let names = std::iter::once(identifier).chain(older).collect();
-                    corrected = Some((names, shared));
+                    corrected = Some((names, held, others_links));
                 }
             }
             Step::Correct(chosen) => {
@@ -7335,15 +7407,21 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
         );
         let categories_after = categories(&setup.path);
         let counted_after = counted_by_id(&setup.path);
-        if let Some((names, _)) = &corrected {
-            // A correction rewrites only a transaction no other source links, whatever the state of that link (ADR-0006 decision 14).
+        if let Some((names, held, others_links)) = &corrected {
+            // A correction rewrites only a transaction no other source links, whatever the state of that link (ADR-0006 decision 14). A link this update ended does not hold it back, and one it made joined the purchase at its new facts.
             for (transaction, (key, _)) in &counted_after {
                 if counted_before
                     .get(transaction)
                     .is_some_and(|(before, _)| before != key)
                 {
+                    prop_assert_eq!(
+                        transaction,
+                        held,
+                        "only the corrected purchase is rewritten"
+                    );
                     prop_assert!(
-                        !other_source_links(&setup.path, *transaction, bank.connection, &names[0]),
+                        other_source_links(&setup.path, *transaction, bank.connection, &names[0])
+                            .is_disjoint(others_links),
                         "{} was rewritten while another source links it",
                         transaction
                     );
@@ -7365,9 +7443,9 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                     .unwrap_or_default();
                 let copy_counted = counted_after.get(copy).is_some_and(|after| after.1);
                 // A link a correction moves off a transaction another source links (ADR-0006 decision 14).
-                let shared = corrected
-                    .as_ref()
-                    .is_some_and(|(names, shared)| *shared && names.contains(identifier));
+                let shared = corrected.as_ref().is_some_and(|(names, _, others)| {
+                    !others.is_empty() && names.contains(identifier)
+                });
                 let expected = if own.0.is_some() {
                     own
                 } else if shared {
@@ -7452,7 +7530,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             0,
             "a pending transaction is never matched"
         );
-    Ok(())
+    Ok(moved_back)
 }
 
 #[test]
