@@ -548,7 +548,7 @@ fn a_storage_error_maps_to_its_code() {
     .hint();
     for said in [
         "exclude another import that reports one of them first, then exclude this import again",
-        "each of those exclusions is refused too, the import stays live until the provider corrects or removes its purchase",
+        "when no other import reports one of them, or each of those exclusions is refused too, the import stays live and the count stays as it is",
     ] {
         assert!(hint.contains(said), "{hint}");
     }

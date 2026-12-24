@@ -4667,7 +4667,7 @@ fn counted_by_id(path: &Path) -> std::collections::BTreeMap<i64, ((i64, u8), boo
 
 /// The agent's undo of `target`, itself the undo of a classification, and the batch it wrote, or none when it changed nothing.
 ///
-/// Each purchase gets its category back, unless the journal holds a category that a rule gave it after `target`: that purchase is reported as left and keeps the rule's category (ADR-0003 decision 5). Only when every purchase is left does the undo write no batch, and then nothing changes.
+/// Each purchase gets its category back, unless the journal holds a later change of it by a rule, or one carried over from another copy: that purchase is reported as left and keeps the category it holds (ADR-0003 decision 5). No direct classification or correction comes in between, since each one empties the list of undos to undo. Only when every purchase is left does the undo write no batch, and then nothing changes.
 fn undo_an_undo(
     setup: &Setup,
     key: crate::storage::KeyId,
@@ -4688,18 +4688,24 @@ fn undo_an_undo(
             && entry.field.as_deref() == Some("category")
     }) {
         let id = entry.record.1;
-        let since = journal.iter().rfind(|later| {
-            later.batch > target.0 && later.record == entry.record && later.field == entry.field
-        });
+        let since = journal
+            .iter()
+            .rfind(|later| {
+                later.batch > target.0 && later.record == entry.record && later.field == entry.field
+            })
+            .map(|later| category(&later.new))
+            .filter(|now| {
+                let undone = category(&entry.new);
+                (&now["category"], &now["set_by"]) != (&undone["category"], &undone["set_by"])
+            });
         if let Some(since) = since {
-            if category(&since.new)["set_by"]["rule"].is_null() {
+            if since["set_by"]["rule"].is_null() && since["carried_from"].is_null() {
                 return Err(format!(
-                    "no rule set the category of {id} since: {:?}",
-                    since.new
+                    "neither a rule nor another copy gave {id} its category since: {since}"
                 ));
             }
             if held[&id] != held_before[&id] {
-                return Err(format!("the undo replaced the category a rule set on {id}"));
+                return Err(format!("the undo replaced the category set on {id} since"));
             }
             left.push(crate::storage::journal::Record::Transaction(TransactionId(
                 id,
@@ -5001,7 +5007,7 @@ fn hinted(
     })
 }
 
-/// Fails unless the refusal to undo the exclusion of `import`, which names `transactions`, has its cause in the state `conn` reads (ADR-0006 decision 13): files alone hold every copy named, another live import reports one of them, and they are more copies than the source in `model` that reports the most of the purchase reports, with `import` live again.
+/// Fails unless the refusal to undo the exclusion of `import`, which names `transactions`, has its cause in the state `conn` reads (ADR-0006 decision 13): a file reports every copy named, another live import reports one of them, and they are more copies than the source in `model` that reports the most of the purchase reports, with `import` live again.
 fn justified(
     conn: &rusqlite::Connection,
     model: &Model,
@@ -5266,6 +5272,21 @@ fn every_order_leaves_the_category_a_rule_set_since_when_an_undo_is_undone() {
         Step::Rule,
         Step::Undo,
         Step::Replace(0, 0),
+        Step::Redo,
+    ])
+    .unwrap();
+}
+
+/// The undo of a classification is undone after the provider corrected another purchase onto the same copy, which carried that purchase's category over: the carried category stays, and the copy is reported as left.
+#[test]
+fn every_order_leaves_the_category_a_correction_carried_over_since_when_an_undo_is_undone() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Classify(0, false),
+        Step::Classify(0, false),
+        Step::Undo,
+        Step::Modify(0, (1, 1), None),
         Step::Redo,
     ])
     .unwrap();
