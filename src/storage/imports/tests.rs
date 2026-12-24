@@ -3862,6 +3862,36 @@ fn undoing_an_exclusion_that_would_count_a_purchase_twice_is_refused_and_changes
     assert_eq!(setup.counted(), (1, 400));
 }
 
+/// The files' links hold every copy named, so the provider ends no refusal when it corrects or removes its own purchase (ADR-0006 decision 13).
+#[test]
+fn undoing_an_exclusion_stays_refused_after_the_provider_corrects_or_removes_its_purchase() {
+    for (corrected, removed) in [
+        (
+            vec![provider("p-2", 500, "2026-12-01", "BUS", false)],
+            vec![],
+        ),
+        (vec![], vec!["p-2"]),
+    ] {
+        let setup = setup();
+        let bank = setup.bank();
+        let (exclusion, _) = excluded_row_then_a_provider_removal(&setup, &bank);
+        an_earlier_version_s_import(&setup.path, bank.account, 2);
+        assert!(setup.undo_exclusion(exclusion).is_err());
+
+        setup.provider_changes(&bank, vec![], corrected, &removed);
+
+        let refused = setup.undo_exclusion(exclusion).unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                StorageError::UndoWouldCountTwice { transactions, .. }
+                    if *transactions == [TransactionId(1), TransactionId(2)]
+            ),
+            "{refused:?}"
+        );
+    }
+}
+
 /// Every transaction, every provider link, and the count of journal entries and batches.
 type Snapshot = (
     Vec<crate::storage::testing::StoredTransaction>,
@@ -3913,7 +3943,7 @@ fn assert_inclusion_hint(refused: StorageError) {
     let record = include_str!("../../../docs/decisions/0006-duplicate-removal.md");
     assert!(
         record.contains(
-            "the import stays excluded until the provider corrects or removes its purchase"
+            "the owner has no step that lets the undo through: the import stays excluded."
         ),
         "decision 13"
     );
@@ -4198,14 +4228,13 @@ fn excluding_a_file_that_counts_no_purchase_past_a_live_source_is_accepted_and_i
 /// One file reports two equal purchases as T1 and T2, a second file reports one of them, T1, and the provider still reports the other, T2, after it removed its copy of T1. Returns the first file.
 fn a_second_file_and_a_provider_each_report_one_of_two(setup: &Setup, bank: &Bank) -> ImportId {
     let first = two_file_purchases_at_450(setup, bank);
-    let second = setup
+    setup
         .import(
             bank.account,
             Format::Csv,
             vec![row(None, 450, "2026-12-01", "BUS")],
         )
         .unwrap();
-    assert_eq!((second.added, second.linked), (0, 1));
     setup.sync(
         bank,
         vec![
@@ -4438,6 +4467,81 @@ fn an_exclusion_that_would_count_a_purchase_twice_is_refused_until_another_impor
     assert_eq!(setup.counted(), (1, 450), "one file is left, with one row");
 }
 
+/// The provider corrects its first purchase to another amount instead of removing it: the exclusion of the first file still moves the link of the second one, and its undo moves it back.
+#[test]
+fn an_exclusion_after_the_provider_corrects_one_of_two_purchases_settles_the_other() {
+    let setup = setup();
+    let bank = setup.bank();
+    let first = two_file_purchases_at_450(&setup, &bank);
+    setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![row(None, 450, "2026-12-01", "BUS")],
+        )
+        .unwrap();
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 450, "2026-12-01", "BUS", false),
+            provider("p-2", 450, "2026-12-01", "BUS", false),
+        ],
+    );
+    setup.provider_changes(
+        &bank,
+        vec![],
+        vec![provider("p-1", 500, "2026-12-01", "BUS", false)],
+        &[],
+    );
+    assert_eq!(setup.counted(), (3, 1400));
+    let before = counted_state(&setup.path);
+
+    let exclusion = accepted_exclusion(&setup, first);
+
+    assert_eq!(
+        setup.counted(),
+        (2, 950),
+        "the provider reports one purchase at 5.00 and one at 4.50"
+    );
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(counted_state(&setup.path), before);
+}
+
+/// The first file reports two purchases, and the second file and the provider one each. Both files are excluded, and both exclusions are undone, in every order.
+#[test]
+fn undoing_the_exclusions_of_both_files_counts_each_purchase_once_in_every_order() {
+    for (first_excluded_first, first_undone_first) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let setup = setup();
+        let bank = setup.bank();
+        let first = a_second_file_and_a_provider_each_report_one_of_two(&setup, &bank);
+        let second = ImportId(2);
+        let (of_first, of_second) = if first_excluded_first {
+            let of_first = accepted_exclusion(&setup, first);
+            (of_first, accepted_exclusion(&setup, second))
+        } else {
+            let of_second = accepted_exclusion(&setup, second);
+            (accepted_exclusion(&setup, first), of_second)
+        };
+        assert_eq!(setup.counted(), (1, 450), "the provider reports one");
+
+        let undone = if first_undone_first {
+            [(of_first, (2, 900)), (of_second, (2, 900))]
+        } else {
+            [(of_second, (1, 450)), (of_first, (2, 900))]
+        };
+        for (exclusion, counted) in undone {
+            setup.undo_exclusion(exclusion).unwrap();
+            assert_eq!(
+                setup.counted(),
+                counted,
+                "{first_excluded_first} {first_undone_first}"
+            );
+        }
+    }
+}
+
 // What an exclusion and its undo leave counted when several files report purchases (issues #337 and #338).
 
 /// #337: one file reports a purchase at 4.00, and another reports one at 4.50 and is imported twice. The exclusion of the first file is accepted at once, and its undo restores the count.
@@ -4466,6 +4570,88 @@ fn excluding_a_file_beside_another_file_imported_twice_is_accepted_and_undone() 
     assert_eq!(setup.counted(), (1, 450));
     setup.undo_exclusion(exclusion).unwrap();
     assert_eq!(setup.counted(), (2, 850));
+}
+
+/// A file imported twice into a second account, whose row the first account's bank reports at the same amount and day: the row is counted once while either import is live, and the bank's purchase always, in every order of the two exclusions and their undos.
+#[test]
+fn excluding_and_restoring_a_file_imported_twice_counts_its_row_while_either_import_is_live() {
+    // Each number names an import: its first step excludes the import, its second undoes that.
+    for order in [
+        [0, 0, 1, 1],
+        [0, 1, 0, 1],
+        [0, 1, 1, 0],
+        [1, 0, 0, 1],
+        [1, 0, 1, 0],
+        [1, 1, 0, 0],
+    ] {
+        let setup = setup();
+        let bank = setup.bank();
+        let second_account =
+            crate::storage::testing::add_account(&setup.path, bank.connection, "acct-2");
+        setup.sync(
+            &bank,
+            vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+        );
+        let imports = [(); 2].map(|()| {
+            setup
+                .import(
+                    second_account,
+                    Format::Csv,
+                    vec![row(None, 400, "2026-12-01", "BUS")],
+                )
+                .unwrap()
+                .import
+        });
+        assert_eq!(setup.counted(), (2, 800));
+
+        let mut exclusions = [None, None];
+        for import in order {
+            match exclusions[import].take() {
+                Some(exclusion) => {
+                    setup.undo_exclusion(exclusion).unwrap();
+                }
+                None => {
+                    let (Some(exclusion), true) = setup.exclude(imports[import]).unwrap() else {
+                        panic!("the import was not excluded");
+                    };
+                    exclusions[import] = Some(exclusion);
+                }
+            }
+            let expected = if exclusions.iter().all(Option::is_some) {
+                (1, 400)
+            } else {
+                (2, 800)
+            };
+            assert_eq!(setup.counted(), expected, "{order:?}: {exclusions:?}");
+        }
+    }
+}
+
+/// One update removes the provider's purchase at 4.00 and sends it again at 4.50 under a new identifier, beside a file that reports two at 4.50.
+#[test]
+fn a_purchase_replaced_at_another_amount_in_one_update_joins_a_copy_the_file_reports() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    two_file_purchases_at_450(&setup, &bank);
+    setup.provider_update(
+        &bank,
+        vec![provider("p-9", 450, "2026-12-01", "BUS", false)],
+        &["p-1"],
+    );
+    let live: Vec<_> = provider_links(path(&setup))
+        .into_iter()
+        .filter(|link| link.2)
+        .collect();
+    assert_eq!(live, [(2, "p-9".to_owned(), true)]);
+    assert_eq!(
+        amounts(&setup),
+        [(400, false), (450, true), (450, true)],
+        "the provider no longer reports the purchase at 4.00"
+    );
 }
 
 /// #338: two files that report a purchase each are excluded, and the undo of one exclusion counts that file's purchase again, in either order of the exclusions.
@@ -4746,12 +4932,90 @@ fn counted_by_id(path: &Path) -> std::collections::BTreeMap<i64, ((i64, u8), boo
         .collect()
 }
 
-/// The agent's undo of `target`, and the batch it wrote.
+/// The agent's undo of `target`, itself the undo of a classification, and the batch it wrote, or none when it changed nothing.
+///
+/// Each purchase gets its category back, unless the journal holds a later change of it by a rule, or one carried over from another copy: that purchase is reported as left and keeps the category it holds (ADR-0003 decision 5). No direct classification or correction comes in between, since each one empties the list of undos to undo. Only when every purchase is left does the undo write no batch, and then nothing changes.
+fn undo_an_undo(
+    setup: &Setup,
+    key: crate::storage::KeyId,
+    target: crate::storage::BatchId,
+) -> Result<Option<crate::storage::BatchId>, String> {
+    let category = |text: &Option<String>| -> serde_json::Value {
+        serde_json::from_str(text.as_deref().unwrap_or("null")).unwrap()
+    };
+    let journal = entries(path(setup));
+    let before = setup.snapshot();
+    let held_before = categories(path(setup));
+    let (batch, undone) = agent_undo(setup, key, target);
+    let held = categories(path(setup));
+    let (mut restored, mut left) = (0, Vec::new());
+    for entry in journal.iter().filter(|entry| {
+        entry.batch == target.0
+            && entry.record.0 == "transaction_id"
+            && entry.field.as_deref() == Some("category")
+    }) {
+        let id = entry.record.1;
+        let since = journal
+            .iter()
+            .rfind(|later| {
+                later.batch > target.0 && later.record == entry.record && later.field == entry.field
+            })
+            .map(|later| category(&later.new))
+            .filter(|now| {
+                let undone = category(&entry.new);
+                (&now["category"], &now["set_by"]) != (&undone["category"], &undone["set_by"])
+            });
+        if let Some(since) = since {
+            if since["set_by"]["rule"].is_null() && since["carried_from"].is_null() {
+                return Err(format!(
+                    "neither a rule nor another copy gave {id} its category since: {since}"
+                ));
+            }
+            if held[&id] != held_before[&id] {
+                return Err(format!("the undo replaced the category set on {id} since"));
+            }
+            left.push(crate::storage::journal::Record::Transaction(TransactionId(
+                id,
+            )));
+        } else {
+            if held[&id].0 != category(&entry.old)["category"].as_i64() {
+                return Err(format!(
+                    "{id} did not get its category back: {:?}",
+                    held[&id]
+                ));
+            }
+            restored += 1;
+        }
+    }
+    if undone.left != left {
+        return Err(format!(
+            "reported as left: {:?}, expected {left:?}",
+            undone.left
+        ));
+    }
+    if batch.is_some() != (restored > 0) {
+        return Err(format!(
+            "{restored} purchases restored by the batch {batch:?}"
+        ));
+    }
+    if batch.is_none() && setup.snapshot() != before {
+        return Err("an undo that wrote no batch changed something".into());
+    }
+    if provider_links(path(setup)) != before.1 {
+        return Err("the undo of a category changed a link".into());
+    }
+    Ok(batch)
+}
+
+/// The agent's undo of `target`, and the batch it wrote, or none when it changed nothing.
 fn agent_undo(
     setup: &Setup,
     key: crate::storage::KeyId,
     target: crate::storage::BatchId,
-) -> (crate::storage::BatchId, crate::storage::undo::Undone) {
+) -> (
+    Option<crate::storage::BatchId>,
+    crate::storage::undo::Undone,
+) {
     let batch = NewBatch {
         actor: Actor::Agent(key),
         operation: Operation::Undo,
@@ -4763,7 +5027,7 @@ fn agent_undo(
         .blocking_recv()
         .unwrap()
         .unwrap();
-    (batch.unwrap(), undone)
+    (batch, undone)
 }
 
 /// Each batch whose undo stands: undone by a batch whose own undo does not stand.
@@ -4979,6 +5243,7 @@ fn hinted(
                 .iter()
                 .find(|exclusion| exclusion.0 == batch)
                 .ok_or_else(|| format!("{batch:?} is no exclusion the model holds"))?;
+            justified(conn, model, *import, transactions)?;
             (*import, transactions)
         }
         _ => return Err(none()),
@@ -5003,6 +5268,58 @@ fn hinted(
         Some(other) => (vec![OwnerStep::Exclude(other)], true),
         None => (vec![], false),
     })
+}
+
+/// Fails unless the refusal to undo the exclusion of `import`, which names `transactions`, has its cause in the state `conn` reads (ADR-0006 decision 13): a file reports every copy named, another live import reports one of them, and they are more copies than the source in `model` that reports the most of the purchase reports, with `import` live again.
+fn justified(
+    conn: &rusqlite::Connection,
+    model: &Model,
+    import: i64,
+    transactions: &[TransactionId],
+) -> Result<(), String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT transactions.amount, transactions.posted_date,
+                 EXISTS (SELECT 1 FROM transaction_links WHERE transaction_id = transactions.id AND file_import_id = ?2),
+                 EXISTS (SELECT 1 FROM live_transaction_links WHERE transaction_id = transactions.id AND file_import_id IS NOT NULL)
+             FROM transactions WHERE id = ?1",
+        )
+        .unwrap();
+    let mut reports = model.reports.clone();
+    reports.insert((None, Some(import)), model.imports[&import].clone());
+    let most = expected_counts(&reports);
+    let mut beside = false;
+    let mut named = Counts::new();
+    for transaction in transactions {
+        let (amount, posted, own, other): (i64, String, bool, bool) = statement
+            .query_row([transaction.0, import], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap();
+        if !own && !other {
+            return Err(format!(
+                "the refusal names {transaction:?}, which no file reports"
+            ));
+        }
+        beside |= other;
+        *named
+            .entry((amount - 100, posted[8..].parse().unwrap()))
+            .or_default() += 1;
+    }
+    if !beside {
+        return Err(format!(
+            "no other live import reports one of {transactions:?}"
+        ));
+    }
+    for (key, copies) in named {
+        let reported = most.get(&key).copied().unwrap_or_default();
+        if copies <= reported {
+            return Err(format!(
+                "the refusal names {copies} copies of {key:?}, and a source reports {reported}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Applies `step` and, when it is refused, follows the refusal's hint with [`follow`].
@@ -5046,7 +5363,7 @@ fn follow(
     Ok(())
 }
 
-/// Follows the hint of `error`, the engine's refusal of `refused` in the state at `path` that `model` describes, on a copy of the database, so nothing changes, then checks the copy's count with [`check_counts`]. A refusal passes only when its hint names an owner's step that the journal holds and the owner can undo, or ADR-0006 lets it stand (#212, ADR-0006 decisions 13 and 17).
+/// Follows the hint of `error`, the engine's refusal of `refused` in the state at `path` that `model` describes, on a copy of the database, so nothing changes, then checks the copy's count with [`check_counts`]. A refusal passes only when its hint names another import to exclude first and the refused step then goes through, or when it names no step because ADR-0006 decision 13 lets the refusal stand (#212).
 fn follow_hint(
     path: &Path,
     model: &Model,
@@ -5190,9 +5507,9 @@ fn excluding_a_file_is_accepted_once_a_new_connection_removed_the_copy_a_removed
     assert_eq!(setup.counted(), (1, 450), "the new connection reports one");
 }
 
-/// The provider sends a purchase again under new identifiers beside a file that reports it: the steps of a random run that failed on the hints of a refused undo of a duplicate mark (issue #371), without the mark.
+/// The provider removes one of its two purchases and reports two on the next day, then a file reports the removed one: the steps of a random run that failed on the hints of a refused undo of a duplicate mark (issue #371), without the mark.
 #[test]
-fn every_order_counts_a_purchase_the_provider_sends_again_beside_a_file_as_often_as_the_provider_reports_it()
+fn every_order_counts_the_purchases_a_provider_reports_after_a_removal_beside_a_file_that_reports_the_removed_one()
  {
     every_order(vec![
         Step::Sync(vec![(0, 1, false), (0, 1, true), (0, 1, false)]),
@@ -5251,6 +5568,48 @@ fn every_order_keeps_an_import_excluded_when_its_undo_would_count_a_purchase_twi
         Step::Include(0),
         Step::Exclude(1),
         Step::Include(0),
+    ])
+    .unwrap();
+}
+
+/// The undo of a classification is undone after a rule categorized the purchase, which the provider sent again under a new identifier: the rule's category stays, and the purchase is reported as left.
+#[test]
+fn every_order_leaves_the_category_a_rule_set_since_when_an_undo_is_undone() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Classify(0, false),
+        Step::Rule,
+        Step::Undo,
+        Step::Replace(0, 0),
+        Step::Redo,
+    ])
+    .unwrap();
+}
+
+/// The same steps without the rule: nothing set the category since, so the undo of the undo writes a batch and gives it back.
+#[test]
+fn every_order_gives_a_category_back_when_an_undo_is_undone_and_no_rule_set_one_since() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Classify(0, false),
+        Step::Undo,
+        Step::Replace(0, 0),
+        Step::Redo,
+    ])
+    .unwrap();
+}
+
+/// The undo of a classification is undone after the provider corrected another purchase onto the same copy, which carried that purchase's category over: the carried category stays, and the copy is reported as left.
+#[test]
+fn every_order_leaves_the_category_a_correction_carried_over_since_when_an_undo_is_undone() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Import(vec![(1, 1)]),
+        Step::Classify(0, false),
+        Step::Classify(0, false),
+        Step::Undo,
+        Step::Modify(0, (1, 1), None),
+        Step::Redo,
     ])
     .unwrap();
 }
@@ -5802,14 +6161,14 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 if let Some(target) = classified.pop() {
                     let (batch, undone) = agent_undo(&setup, key, target);
                     prop_assert!(undone.left.is_empty(), "{:?}", undone.left);
-                    undos.push(batch);
+                    undos.push(batch.unwrap());
                 }
             }
             Step::Redo => {
                 if let Some(target) = undos.pop() {
-                    let (batch, undone) = agent_undo(&setup, key, target);
-                    prop_assert!(undone.left.is_empty(), "{:?}", undone.left);
-                    classified.push(batch);
+                    let batch = undo_an_undo(&setup, key, target);
+                    prop_assert!(batch.is_ok(), "{:?}", batch);
+                    classified.extend(batch.unwrap());
                 }
             }
             Step::Rule => {
