@@ -137,7 +137,7 @@ This lists your accounts, closed ones included. It needs no key. While the engin
 bagang sync-status --owner
 ```
 
-It needs no key. Under `connection`, each account shows its last successful sync in `last_ok_at`, which is `null` before the first one, and, while a sync is failing, the reason in `error`. `"needs_repair": true` means the connection needs step 8. The answer carries no warning of its own, so check these fields, and `last_failure` for the backups. An agent reads the same with `bagang sync-status` and a `read-only` or `full` key.
+It needs no key. Under `connection`, each account shows its last successful sync in `last_ok_at`, which is `null` before the first one, and, while a sync is failing, the reason in `error`. `"needs_repair": true` means the connection needs step 8. `not_updating_warning` says in words when a bank is no longer read, and why: no Plaid keys are stored, the bank needs a new sign-in, or no sync has succeeded in the last 24 hours. The overview gives your agent the same warning beside the totals. For the backups, check `last_failure`. An agent reads the same with `bagang sync-status` and a `read-only` or `full` key.
 
 ### 7. Backups
 
@@ -147,7 +147,7 @@ The engine makes a backup every day while it runs and keeps the newest 14, count
 bagang backup
 ```
 
-Backups go in a `backups` folder inside the data folder. A backup holds your full transaction history and your bank tokens, so keep copies only in encrypted storage. It does not hold your Plaid keys: after a restore on a new machine, do step 3 again. To put backups on another disk, put `backups_folder` in `settings.json` in the data folder, creating the file if it is not there, then restart the server:
+Backups go in a `backups` folder inside the data folder. A backup holds your full transaction history and your bank tokens, so keep copies only in encrypted storage. It does not hold your Plaid keys: after a restore on a new machine, do step 3 again. The answer of the restore says so in `bank_keys_warning`. To put backups on another disk, put `backups_folder` in `settings.json` in the data folder, creating the file if it is not there, then restart the server:
 
 ```json
 {"backups_folder": "/Volumes/Backup/bagang"}

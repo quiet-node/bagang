@@ -779,6 +779,7 @@ async fn a_connection_that_needs_repair_is_shown_in_accounts_and_sync_status_unt
             &setup.database,
             caller,
             SyncStatusRequest::default(),
+            true,
             jiff::Timestamp::now(),
         )
         .await
@@ -825,6 +826,7 @@ async fn the_owner_reads_each_connection_s_last_sync_and_the_reason_of_a_failure
             &setup.database,
             Caller::Owner,
             SyncStatusRequest::default(),
+            true,
             jiff::Timestamp::now(),
         )
         .await
@@ -876,6 +878,7 @@ async fn consent_in_status(setup: &Setup, minute: i64) -> (serde_json::Value, se
         &setup.database,
         caller,
         SyncStatusRequest::default(),
+        true,
         at(minute),
     )
     .await
