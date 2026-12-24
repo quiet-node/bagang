@@ -732,10 +732,14 @@ impl Journal<'_> {
         for identifier in &removed {
             self.resolve_refusal(connection, identifier, Resolution::Removed)?;
         }
-        for removed in &changes.removed {
-            if let Some(purchase) = self.withdraw(connection, &removed.transaction_id)? {
-                applied.removed += 1;
-                changed.insert(purchase);
+        // A replaced feed's withdrawal goes first, so the journal shows it as its own, not as one that went along with the live feed's.
+        for by_live_feed in [false, true] {
+            for removed in &changes.removed {
+                let withdrawn = self.withdraw(connection, &removed.transaction_id, by_live_feed)?;
+                if let Some(purchase) = withdrawn {
+                    applied.removed += 1;
+                    changed.insert(purchase);
+                }
             }
         }
         let mut unknown = Vec::new();
@@ -947,18 +951,22 @@ impl Journal<'_> {
             .optional()?)
     }
 
-    /// Ends the bank's report of the purchase the connection links live under `identifier`, which the update removed, and, when a live feed reported it, every older report that goes along with it (ADR-0006 decision 11, ADR-0013 decision 13). A withdrawal by an ended feed ends only that feed's report. Returns the purchase, or `None` when no link was live.
+    /// Ends the bank's report of the purchase the connection links live under `identifier`, which the update removed, and, when a live feed reported it, every older report that goes along with it (ADR-0006 decision 11, ADR-0013 decision 13). A withdrawal by an ended feed ends only that feed's report. The bank's withdrawal of a report that went along before is journaled as its own, once, so the report no longer follows the other one. Returns the purchase, or `None` when no link was live or its feed is not live as `by_live_feed` says.
     fn withdraw(
         &mut self,
         connection: ConnectionId,
         identifier: &str,
+        by_live_feed: bool,
     ) -> Result<Option<Purchase>, StorageError> {
-        let Some(held) = self
-            .held(connection, None, identifier)?
-            .filter(|held| held.removed_at.is_none())
-        else {
+        let Some(held) = self.held(connection, None, identifier)? else {
             return Ok(None);
         };
+        if let Some(ended) = held.removed_at {
+            if !by_live_feed && self.went_along(connection, identifier, held.transaction, ended)? {
+                self.end_again(held.link, Some(ended))?;
+            }
+            return Ok(None);
+        }
         let live_feed: bool = self.tx.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM transaction_links AS links JOIN accounts
@@ -968,6 +976,9 @@ impl Journal<'_> {
             params![held.link.0],
             |row| row.get(0),
         )?;
+        if live_feed != by_live_feed {
+            return Ok(None);
+        }
         let decided = live_feed.then_some(held.transaction);
         for link in self.reports_of(connection, identifier, decided)? {
             self.end(link.link)?;
@@ -1168,6 +1179,30 @@ impl Journal<'_> {
             params![connection.0, name, identifier],
             |row| row.get(0),
         )?)
+    }
+
+    /// Whether the report of `transaction` under `identifier`, which ended at `ended`, went along with a report of the same purchase under a later name.
+    fn went_along(
+        &self,
+        connection: ConnectionId,
+        identifier: &str,
+        transaction: TransactionId,
+        ended: i64,
+    ) -> Result<bool, StorageError> {
+        let mut statement = self.tx.prepare(
+            "SELECT source_identifier FROM transaction_links
+             WHERE transaction_id = ?1 AND removed_at = ?2 AND provider_connection_id = ?3 AND source_identifier <> ?4",
+        )?;
+        let names = statement.query_map(
+            params![transaction.0, ended, connection.0, identifier],
+            |row| row.get::<_, String>(0),
+        )?;
+        for name in names {
+            if self.earlier_name(connection, identifier, &name?)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The links of feeds other than `feed` that ended on `transaction` at `ended`, together with the report under `identifier`, report the same purchase, and have no later link under their identifier: at most one of each feed, that of `identifier` before the newest.
@@ -1507,6 +1542,11 @@ impl Journal<'_> {
 
     /// Marks `link` removed at this update's time, and journals it.
     fn end(&mut self, link: LinkId) -> Result<(), StorageError> {
+        self.end_again(link, None)
+    }
+
+    /// Marks `link`, which ended at `before` already when that is set, removed at this update's time, and journals it.
+    fn end_again(&mut self, link: LinkId, before: Option<i64>) -> Result<(), StorageError> {
         self.tx.execute(
             "UPDATE transaction_links SET removed_at = ?1 WHERE id = ?2",
             params![self.now, link.0],
@@ -1514,7 +1554,7 @@ impl Journal<'_> {
         self.record(
             Record::TransactionLink(link),
             Some("removed_at"),
-            None,
+            before.map(|before| json!(before)).as_ref(),
             Some(&json!(self.now)),
         )
     }

@@ -447,6 +447,37 @@ fn a_wrong_continued_account_becomes_a_new_one_and_both_purchases_of_one_day_cou
 }
 
 #[test]
+fn a_purchase_only_the_corrected_feed_reported_keeps_its_transaction() {
+    let (setup, second) = wrong_continued();
+    let before = setup.counted(setup.account, 499_550);
+    assert_eq!(before.len(), 1);
+    let stored = transactions(&setup.path).len();
+
+    let (_, new) = setup.correct(second, AGAIN, setup.account, None).unwrap();
+    assert_eq!(setup.counted(new, 499_550), before);
+
+    setup
+        .correct(second, AGAIN, new, Some(setup.account))
+        .unwrap();
+    assert_eq!(setup.counted(setup.account, 499_550), before);
+    // Only the purchase of 4.50 that both accounts reported needed a transaction of its own.
+    assert_eq!(transactions(&setup.path).len(), stored + 1);
+}
+
+#[test]
+fn a_correction_stores_no_second_copy_of_a_withdrawn_pending_purchase() {
+    let (setup, other) = withdrawn();
+    let stored: Vec<TransactionId> = transactions(&setup.path).iter().map(|row| row.id).collect();
+
+    setup
+        .correct(setup.connection, FIRST_FEED, setup.account, Some(other))
+        .unwrap();
+
+    let after: Vec<TransactionId> = transactions(&setup.path).iter().map(|row| row.id).collect();
+    assert_eq!(after, stored);
+}
+
+#[test]
 fn a_change_and_the_change_back_restore_the_totals_links_and_categories() {
     let (setup, second, wrong) = wrong_new();
     let (old, meanwhile) = (
@@ -1888,6 +1919,92 @@ fn a_purchase_withdrawn_after_two_repairs_does_not_come_back() {
     assert_eq!(setup.total(), 0);
 }
 
+/// The bank withdraws the replaced feed's report of a purchase that the new feed reports under another identifier, in the sync that brings the new report or in a later one.
+#[test]
+fn a_withdrawn_report_of_a_replaced_feed_does_not_come_back_when_either_feed_moves() {
+    for later in [false, true] {
+        for moved in [NEW_FEED, FIRST_FEED] {
+            let (setup, other) = repaired(&[500]);
+            let again = bought(NEW_FEED, "two", &[500]);
+            if later {
+                setup.apply(update(again, vec![], &[], "c2"), 1);
+                setup.apply(update(vec![], vec![], &["one-0"], "c3"), 2);
+            } else {
+                setup.apply(update(again, vec![], &["one-0"], "c2"), 1);
+            }
+            assert_eq!(setup.total(), 500, "{moved}, later: {later}");
+
+            setup
+                .correct(setup.connection, moved, setup.account, Some(other))
+                .unwrap();
+            let stays = if moved == NEW_FEED { 0 } else { 500 };
+            assert_eq!(
+                (setup.total_of(setup.account), setup.total_of(other)),
+                (stays, 500 - stays),
+                "{moved}, later: {later}"
+            );
+            setup
+                .correct(setup.connection, moved, other, Some(setup.account))
+                .unwrap();
+            assert_eq!(
+                (setup.total_of(setup.account), setup.total_of(other)),
+                (500, 0),
+                "{moved}, later: {later}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_purchase_withdrawn_under_both_its_names_does_not_come_back_when_either_feed_moves() {
+    for withdrawn in [["one-0", "two-0"], ["two-0", "one-0"]] {
+        for moved in [NEW_FEED, FIRST_FEED] {
+            let (setup, other) = repaired(&[500]);
+            let again = bought(NEW_FEED, "two", &[500]);
+            setup.apply(update(again, vec![], &[], "c2"), 1);
+            setup.apply(update(vec![], vec![], &withdrawn, "c3"), 2);
+            assert_eq!(setup.total(), 0, "{moved}, {withdrawn:?}");
+
+            for (from, to) in [(setup.account, other), (other, setup.account)] {
+                setup
+                    .correct(setup.connection, moved, from, Some(to))
+                    .unwrap();
+                assert_eq!(setup.total(), 0, "{moved}, {withdrawn:?}");
+            }
+        }
+    }
+}
+
+/// The replaced feed's report ends together with the new feed's, and the bank withdraws it by its own name in a later sync. That withdrawal is journaled once, so a correction does not bring the purchase back.
+#[test]
+fn a_report_withdrawn_after_it_ended_with_another_does_not_come_back_when_either_feed_moves() {
+    for moved in [NEW_FEED, FIRST_FEED] {
+        let (setup, other) = repaired(&[500]);
+        let again = bought(NEW_FEED, "two", &[500]);
+        setup.apply(update(again, vec![], &[], "c2"), 1);
+        let mut withdrawals = Vec::new();
+        let syncs: [&[&str]; 4] = [&["two-0"], &["two-0"], &["one-0"], &["one-0", "two-0"]];
+        for (sync, minute) in syncs.into_iter().zip(2..) {
+            setup.apply(update(vec![], vec![], sync, &format!("d{minute}")), minute);
+            assert_eq!(setup.total(), 0, "{moved}");
+            withdrawals.push(
+                entries(&setup.path)
+                    .iter()
+                    .filter(|entry| entry.field.as_deref() == Some("removed_at"))
+                    .count(),
+            );
+        }
+
+        for (from, to) in [(setup.account, other), (other, setup.account)] {
+            setup
+                .correct(setup.connection, moved, from, Some(to))
+                .unwrap();
+            assert_eq!(setup.total(), 0, "{moved}");
+        }
+        assert_eq!(withdrawals, [2, 2, 3, 3], "a repeated one adds nothing");
+    }
+}
+
 #[test]
 fn the_answer_names_another_account_that_reported_the_same_purchase() {
     let (setup, other) = repaired(&[500]);
@@ -2127,17 +2244,19 @@ proptest! {
     }
 }
 
-/// The identifiers under which a connection reports its purchases. Each has amounts of its own, so an amount names one purchase.
+/// The identifiers under which a connection reports its purchases, until a repair gives them other ones. Each has amounts of its own, so an amount names one purchase.
 const PURCHASES: [(&str, [i64; 2]); 2] = [("n-0", [500, 510]), ("n-1", [600, 610])];
 
 /// One step of the property of three connections.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Statement {
     /// The live connection reports a purchase with one of its amounts, for the first time, again, or changed.
     Report(usize, usize),
     Withdraw(usize),
-    /// A repair of the live connection gives its account a new identifier.
-    Repair,
+    /// The live connection withdraws a purchase under the identifier it had before the repair that gave it another one, and in the same sync also under its present one: not, before, or after.
+    WithdrawOld(usize, Option<bool>),
+    /// A repair of the live connection gives its account a new identifier, and its purchases other identifiers when set: `true` when it reports them again at once.
+    Repair(Option<bool>),
     /// The owner removes the live connection and connects the bank again.
     Reconnect,
     /// The owner says that a feed's account belongs to the other stored account, and then either leaves it there or takes the answer back.
@@ -2149,29 +2268,39 @@ enum Statement {
 fn statements() -> impl Strategy<Value = Vec<Statement>> {
     let step = prop_oneof![
         5 => (0..2_usize, 0..2_usize).prop_map(|(purchase, amount)| Statement::Report(purchase, amount)),
-        3 => (0..2_usize).prop_map(Statement::Withdraw),
-        2 => Just(Statement::Repair),
+        2 => (0..2_usize).prop_map(Statement::Withdraw),
+        3 => (0..2_usize, any::<Option<bool>>()).prop_map(|(purchase, both)| Statement::WithdrawOld(purchase, both)),
+        1 => prop::option::of(Just(false)).prop_map(Statement::Repair),
+        2 => Just(Statement::Repair(Some(true))),
         2 => Just(Statement::Reconnect),
         6 => (0..5_usize, any::<bool>()).prop_map(|(which, stays)| Statement::Correct(which, stays)),
         1 => (0..2_usize, prop::sample::select(vec![500_i64, 510, 600, 610]))
             .prop_map(|(account, amount)| Statement::Import(account, amount)),
     ];
-    prop::collection::vec(step, 4..24)
+    // The bank withdraws a purchase under both its names in two syncs, the present name first.
+    let late = (0..2_usize).prop_map(|purchase| {
+        vec![
+            Statement::Withdraw(purchase),
+            Statement::WithdrawOld(purchase, None),
+        ]
+    });
+    let steps = prop_oneof![22 => step.prop_map(|step| vec![step]), 3 => late];
+    prop::collection::vec(steps, 4..24).prop_map(|steps| steps.concat())
 }
 
 /// One of the bank's identifiers for the account: the place of its connection, the identifier, and the stored account the owner's answers give it.
 type Answered = (usize, String, AccountId);
 
-/// Everything each connection said of each purchase, in order: the feed that spoke and the amount, or that the purchase is gone.
+/// Everything a connection said of each purchase under one identifier, in order: the feed that spoke and the amount, or that the purchase is gone. The first place counts the identifiers of a purchase over all connections, the oldest first.
 type Said = BTreeMap<(usize, usize), Vec<(usize, Option<i64>)>>;
 
 /// An account and the amount of a purchase in it.
 type Counted = (i64, i64);
 
-/// The accounts and amounts that count, with today's answers: what a file reported, and what each connection said last of a purchase, unless a later connection said the same and then something else. A withdrawal by another feed than the one that reported the purchase last ends only that connection's report: an earlier connection that said the same keeps the purchase as it was changed last (ADR-0006 decision 11). It knows nothing of links or transactions.
+/// The accounts and amounts that count, with today's answers: what a file reported, and what was said last of a purchase under each identifier, unless the same was said under a later one and then something else. A withdrawal by another feed than the one that reported the purchase last ends only the report under that identifier: an earlier identifier under which the same was said keeps the purchase as it was changed last (ADR-0006 decision 11). It knows nothing of links or transactions.
 fn expected(feeds: &[Answered], said: &Said, imports: &[(AccountId, i64)]) -> BTreeSet<Counted> {
     let mut told: BTreeMap<(usize, usize), Vec<Option<Counted>>> = BTreeMap::new();
-    for (&(connection, purchase), words) in said {
+    for (&(name, purchase), words) in said {
         let mut own: Vec<Option<Counted>> = Vec::new();
         let mut speaker = None;
         for &(feed, amount) in words {
@@ -2190,16 +2319,16 @@ fn expected(feeds: &[Answered], said: &Said, imports: &[(AccountId, i64)]) -> BT
             own.push(amount.map(|amount| (feeds[feed].2.0, amount)));
             speaker = Some(feed);
         }
-        told.insert((connection, purchase), own);
+        told.insert((name, purchase), own);
     }
     let mut counted: BTreeSet<_> = imports
         .iter()
         .map(|(account, amount)| (account.0, *amount))
         .collect();
-    for ((connection, purchase), words) in &told {
+    for ((name, purchase), words) in &told {
         let last = words.last().copied().flatten();
         let ended = told.iter().any(|((later, other), words)| {
-            later > connection
+            later > name
                 && other == purchase
                 && words.last().copied().flatten() != last
                 && words.contains(&last)
@@ -2234,7 +2363,7 @@ fn reports(setup: &Setup) -> Vec<Holding> {
 proptest! {
     #![proptest_config(crate::proptest_cases::config(48))]
 
-    /// Three connections of one bank, connected one after the other and each repaired now and then, and two stored accounts. Whatever the connections report, change and withdraw, whatever files the owner imports, and however often the owner corrects the account of any feed, each account counts exactly what a simple model of those statements says. A correction and the correction back give the same totals, and every live link is there again. The bank's other account, which every sync reports too, is never touched.
+    /// Three connections of one bank, connected one after the other and each repaired now and then, with or without other identifiers for the purchases, and two stored accounts. Whatever the connections report, change and withdraw, whatever files the owner imports, and however often the owner corrects the account of any feed, each account counts exactly what a simple model of those statements says. A correction and the correction back give the same totals, and every live link is there again. The bank's other account, which every sync reports too, is never touched.
     #[test]
     fn corrections_of_three_connections_count_what_each_account_was_told(steps in statements()) {
         let setup = setup();
@@ -2247,30 +2376,55 @@ proptest! {
         let accounts = [setup.account, other];
         let mut connections = vec![(setup.connection, "item-1", 0)];
         let mut feeds: Vec<Answered> = vec![(0, FIRST_FEED.to_owned(), setup.account)];
+        // What each name of the purchases adds to their identifiers.
+        let mut names = vec![String::new()];
         let mut said = Said::new();
         let mut imports = Vec::new();
         for (step, taken) in steps.into_iter().enumerate() {
             let minute = i64::try_from(step).unwrap();
             let last = connections.len() - 1;
             let live = feeds.len() - 1;
+            let name = names.len() - 1;
+            let named = |name: usize, purchase: usize| format!("{}{}", PURCHASES[purchase].0, names[name]);
             let mut sent = vec![sent_by(SAVINGS, &format!("s-{step}"), 500)];
             let mut withdrawn = Vec::new();
             match taken {
                 Statement::Report(purchase, amount) => {
-                    let (id, amounts) = PURCHASES[purchase];
-                    said.entry((last, purchase)).or_default().push((live, Some(amounts[amount])));
-                    sent.push(sent_by(&feeds[live].1, id, amounts[amount]));
+                    let amount = PURCHASES[purchase].1[amount];
+                    said.entry((name, purchase)).or_default().push((live, Some(amount)));
+                    sent.push(sent_by(&feeds[live].1, &named(name, purchase), amount));
                 }
                 Statement::Withdraw(purchase) => {
-                    said.entry((last, purchase)).or_default().push((live, None));
-                    withdrawn.push(PURCHASES[purchase].0);
+                    said.entry((name, purchase)).or_default().push((live, None));
+                    withdrawn.push(named(name, purchase));
                 }
-                Statement::Repair => {
+                Statement::WithdrawOld(purchase, both) => {
+                    if !names[name].is_empty() {
+                        said.entry((name - 1, purchase)).or_default().push((live, None));
+                        withdrawn.push(named(name - 1, purchase));
+                        if let Some(first) = both {
+                            said.entry((name, purchase)).or_default().push((live, None));
+                            withdrawn.insert(usize::from(!first), named(name, purchase));
+                        }
+                    }
+                }
+                Statement::Repair(renames) => {
                     if feeds.len() < 5 {
                         let (_, _, account) = feeds[live];
                         let feed = format!("account-repaired-{live}");
                         setup.continue_account(account, connections[last].0, &feed);
                         feeds.push((last, feed, account));
+                        if let Some(again) = renames {
+                            names.push(format!("-{live}"));
+                            for (purchase, known) in PURCHASES.iter().enumerate() {
+                                let last = said.get(&(name, purchase)).and_then(|words| words.last());
+                                if let Some(&(_, Some(amount))) = last.filter(|_| again) {
+                                    said.insert((name + 1, purchase), vec![(live + 1, Some(amount))]);
+                                    let identifier = format!("{}-{live}", known.0);
+                                    sent.push(sent_by(&feeds[live + 1].1, &identifier, amount));
+                                }
+                            }
+                        }
                     }
                 }
                 Statement::Reconnect => {
@@ -2282,6 +2436,7 @@ proptest! {
                         setup.continue_account(savings, connection, SAVINGS);
                         connections.push((connection, item, 0));
                         feeds.push((last + 1, feed, setup.account));
+                        names.push(String::new());
                     }
                 }
                 Statement::Correct(which, stays) => {
@@ -2311,6 +2466,7 @@ proptest! {
             }
             let (connection, item, reported) = connections.last_mut().unwrap();
             *reported += 1;
+            let withdrawn: Vec<&str> = withdrawn.iter().map(String::as_str).collect();
             setup.send(*connection, item, update(sent, vec![], &withdrawn, &format!("c{step}")), minute);
             let counted: Vec<_> = counted_rows(&setup).into_iter().filter(|row| row.0 != savings.0).collect();
             let right: Vec<_> = expected(&feeds, &said, &imports).into_iter().collect();

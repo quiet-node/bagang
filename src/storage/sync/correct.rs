@@ -123,8 +123,8 @@ struct Step {
     time: i64,
     /// Each report whose link was made or ended, with its place before the batch.
     before: BTreeMap<Reported, Option<Place>>,
-    /// The transaction each ended report left last.
-    left: BTreeMap<Reported, i64>,
+    /// The transaction each ended report left last, with the journal entry that ended it.
+    left: BTreeMap<Reported, Place>,
     /// The transactions that got other facts.
     changed: BTreeSet<i64>,
     /// Each transaction that got its category from another one, with that one.
@@ -213,7 +213,7 @@ impl History {
         let reports = self.reports.entry(transaction).or_default();
         let before = if ended {
             reports.remove(&reported);
-            step.left.insert(reported.clone(), transaction);
+            step.left.insert(reported.clone(), (transaction, entry));
             self.live.remove(&reported)
         } else {
             reports.insert(reported.clone());
@@ -252,7 +252,7 @@ impl History {
         }
     }
 
-    /// Ends the batch `step`. In a sync, a purchase's newest feed speaks; the older reports of the same transaction only follow it (ADR-0013 decision 13).
+    /// Ends the batch `step`. In a sync, a purchase's newest feed speaks; the older reports of the same transaction only follow it (ADR-0013 decision 13). A report that ended follows a newer one only when that one ended before it: a withdrawal ends its own report first, then those that go along. Any other end is a withdrawal of the report itself.
     fn close(&mut self, mut step: Step) -> Result<(), StorageError> {
         for account in std::mem::take(&mut step.named) {
             let feed = self
@@ -274,25 +274,32 @@ impl History {
         for transaction in &step.changed {
             touched.extend(self.reports.get(transaction).into_iter().flatten().cloned());
         }
-        // The newest feed whose report left each transaction.
-        let mut newest: BTreeMap<i64, usize> = BTreeMap::new();
-        for ((place, _), transaction) in &step.left {
-            let newest = newest.entry(*transaction).or_insert(*place);
-            *newest = (*newest).max(*place);
+        // The feeds whose reports left each transaction, with the entry that ended the report.
+        let mut left: BTreeMap<i64, Vec<(usize, i64)>> = BTreeMap::new();
+        for ((feed, _), (transaction, entry)) in &step.left {
+            left.entry(*transaction).or_default().push((*feed, *entry));
         }
         for reported in touched {
             let live = self.live.get(&reported).map(|(transaction, _)| transaction);
-            let Some(transaction) = live.or_else(|| step.left.get(&reported)) else {
+            let ended = step.left.get(&reported);
+            let Some(transaction) = live.or(ended.map(|(transaction, _)| transaction)) else {
                 continue;
             };
-            let newer = self
-                .reports
+            let ended = ended.filter(|_| live.is_none()).map(|(_, entry)| *entry);
+            let newer_left = left
                 .get(transaction)
-                .and_then(BTreeSet::last)
-                .map(|(place, _)| place)
-                .max(newest.get(transaction))
-                .is_some_and(|newest| *newest > reported.0);
-            if newer {
+                .into_iter()
+                .flatten()
+                .any(|(feed, entry)| {
+                    *feed > reported.0 && ended.is_none_or(|ended| *entry < ended)
+                });
+            let newer_stays = ended.is_none()
+                && self
+                    .reports
+                    .get(transaction)
+                    .and_then(BTreeSet::last)
+                    .is_some_and(|(feed, _)| *feed > reported.0);
+            if newer_left || newer_stays {
                 continue;
             }
             let facts = live
