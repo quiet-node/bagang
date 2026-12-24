@@ -46,16 +46,30 @@ jobs:
               MODEL_PART=$part MODEL_HISTORIES="$RUNNER_TEMP/hist/$file.txt" cargo test --locked --lib -- the_engine_counts_what_the_model_counts --nocapture 2>&1 | grep -E "total L|engine|histories|# L|rror" || true
             done
           done
-      - name: The seeds
-        run: |
-          for seed in 1008830 1701807 1512686 2102729 2102682; do
-            for mode in as-it-is REACH_UNCORRECTED; do
-              if [ "$PROGRAM$mode" = mainas-it-is ]; then continue; fi
-              env "$mode=1" REACH_OUT="$RUNNER_TEMP/out.txt" REACH_FROM=$seed REACH_TO=$((seed + 1)) cargo test --locked --lib -- reachable_trace > /dev/null 2>&1 || echo "no result"
-              echo "SEED $mode $(cut -f1 "$RUNNER_TEMP/out.txt")"
-            done
-          done
-        env:
-          PROGRAM: ${{ matrix.program }}
       - name: The check of one changed amount
-        run: cargo test --locked --lib -- a_purchase_whose_amount_a_new 2>&1 | tail -30
+        run: cargo test --locked --lib -- storage::sync::tests::reachable::a_purchase 2>&1 | tail -30
+  breaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        rule: [none]
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.rule != 'none'
+        run: python3 .github/trial/breaks.py "$RULE"
+        env:
+          RULE: ${{ matrix.rule }}
+      - run: rustup toolchain install
+      - name: The tests that notice it
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib --no-run
+          cargo test --locked --lib -- storage::sync::tests ops::bank client::tests scaling > all.txt 2>&1 || true
+          grep -E "^test .*FAILED|^test result" all.txt
+          sed -n '/^failures:/,$p' all.txt | cut -c1-500 | head -300
