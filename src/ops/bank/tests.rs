@@ -256,7 +256,7 @@ async fn an_expired_sign_in_still_being_read_is_reported_as_waiting_and_its_addr
             SignInKind::Repair(connection) => setup.repair(&bank, connection).await.unwrap_err(),
         };
         assert!(
-            matches!(error, OpError::SignInWaiting { id } if id == open.id),
+            matches!(error, OpError::SignInWaiting { id, .. } if id == open.id),
             "{error}"
         );
         assert!(fake.requests().is_empty());
@@ -288,7 +288,7 @@ async fn connect_while_a_repair_is_open_is_refused() {
     let fake = serve(vec![]).await;
     let error = setup.connect(&bank_of(&fake)).await.unwrap_err();
     assert!(
-        matches!(error, OpError::SignInWaiting { id } if id == repair.id),
+        matches!(error, OpError::SignInWaiting { id, .. } if id == repair.id),
         "{error}"
     );
     assert!(fake.requests().is_empty());
@@ -810,14 +810,14 @@ async fn repair_while_another_sign_in_is_open_is_refused() {
     let fake = serve(vec![]).await;
     let error = setup.repair(&bank_of(&fake), connection).await.unwrap_err();
     assert!(
-        matches!(error, OpError::SignInWaiting { id } if id == open.id),
+        matches!(error, OpError::SignInWaiting { id, .. } if id == open.id),
         "{error}"
     );
     setup.cancel(open.id).await.unwrap();
     let id = setup.answering().await;
     let error = setup.repair(&bank_of(&fake), connection).await.unwrap_err();
     assert!(
-        matches!(error, OpError::SignInWaiting { id: open } if open == id),
+        matches!(error, OpError::SignInWaiting { id: open, .. } if open == id),
         "{error}"
     );
     assert!(fake.requests().is_empty());

@@ -71,6 +71,7 @@ impl Fixture {
             caller,
             self.request(Vec::new()),
             self.dir.path(),
+            at(60),
         )
         .await
     }

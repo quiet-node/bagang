@@ -127,7 +127,10 @@ fn every_error() -> Vec<OpError> {
             held: Environment::Sandbox,
         },
         OpError::PlaidKeysMissing,
-        OpError::SignInWaiting { id: SignInId(1) },
+        OpError::SignInWaiting {
+            id: SignInId(1),
+            stands: None,
+        },
         OpError::SignInNotFound,
         OpError::SignInNotWaiting {
             id: SignInId(1),
@@ -1105,6 +1108,7 @@ async fn run(
                     lose_connections: Vec::new(),
                 },
                 data_dir(backups),
+                now,
             )
             .await
             .map(drop)
