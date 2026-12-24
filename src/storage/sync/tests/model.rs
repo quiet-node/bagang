@@ -240,6 +240,17 @@ fn replay_of_the_model(history: &str) -> Result<usize, String> {
                 }
                 compared += real.len();
             }
+            // Says the totals without judging them, for the comparison of two programs.
+            "?" => {
+                let rows = transactions(&path);
+                let totals = accounts.iter().map(|account| {
+                    rows.iter()
+                        .filter(|row| row.counted && row.account == *account)
+                        .map(|row| row.amount)
+                        .sum::<i64>()
+                });
+                println!("total {} {:?}", words[1], totals.collect::<Vec<_>>());
+            }
             other => return Err(format!("line {step}: unknown step {other}")),
         }
     }

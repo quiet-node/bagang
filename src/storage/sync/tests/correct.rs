@@ -3008,6 +3008,50 @@ fn a_purchase_withdrawn_under_its_new_name_only_counts_again_for_the_replaced_fe
 }
 
 #[test]
+fn a_purchase_withdrawn_under_all_its_names_stays_withdrawn_after_a_correction_there_and_back() {
+    let setup = setup();
+    let other = add_account(&setup.path, setup.connection, "account-other");
+    report(&setup, FIRST_FEED, "a", 50_000, 0);
+    setup.continue_account(setup.account, setup.connection, "account-again");
+    report(&setup, "account-again", "b", 50_000, 1);
+    setup.continue_account(setup.account, setup.connection, "account-third");
+    report(&setup, "account-third", "c", 50_000, 2);
+    setup.continue_account(setup.account, setup.connection, NEW_FEED);
+    report(&setup, NEW_FEED, "c", 50_000, 3);
+    setup.apply(update(vec![], vec![], &["c-0"], "c4"), 4);
+    setup.apply(update(vec![], vec![], &["b-0"], "c5"), 5);
+    let accounts = [setup.account, other];
+    let before = accounts.map(|account| setup.total_of(account));
+
+    setup
+        .correct(setup.connection, FIRST_FEED, setup.account, Some(other))
+        .unwrap();
+    let moved = accounts.map(|account| setup.total_of(account));
+    setup
+        .correct(setup.connection, FIRST_FEED, other, Some(setup.account))
+        .unwrap();
+
+    // The bank never withdrew `a`: alone in the other account it counts, and beside its later names it is the purchase that they ended.
+    assert_eq!(before, [0, 0]);
+    assert_eq!(moved, [0, 50_000]);
+    assert_eq!(accounts.map(|account| setup.total_of(account)), [0, 0]);
+}
+
+#[test]
+fn an_account_back_at_its_first_feed_counts_every_purchase_that_feed_reports() {
+    let setup = setup();
+    report(&setup, FIRST_FEED, "a", 10_000, 0);
+    setup.continue_account(setup.account, setup.connection, NEW_FEED);
+    report(&setup, NEW_FEED, "b", 10_000, 1);
+    setup.continue_account(setup.account, setup.connection, FIRST_FEED);
+
+    report(&setup, FIRST_FEED, "b", 11_000, 2);
+
+    // The first feed reported both identifiers and withdrew neither, so they are two purchases.
+    assert_eq!(setup.total_of(setup.account), 21_000);
+}
+
+#[test]
 fn a_purchase_moved_there_and_back_under_a_new_name_counts_once_after_a_correction() {
     let setup = setup();
     let moved = add_account(&setup.path, setup.connection, "account-moved");

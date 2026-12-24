@@ -1,0 +1,293 @@
+# 1 as the random test found it
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+open 0 1 P3
+sync 1 P3/n3/500
+open 0 1 P4
+sync 1 P4/n3/500
+sync 1 -n3
+sync 1 -n2
+correct 1 P1 0 1
+correct 1 P1 1 0
+
+# 2 without the second report of n3
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+open 0 1 P3
+sync 1 P3/n3/500
+open 0 1 P4
+sync 1 -n3
+sync 1 -n2
+correct 1 P1 0 1
+correct 1 P1 1 0
+
+# 3 without the last repair
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+open 0 1 P3
+sync 1 P3/n3/500
+sync 1 -n3
+sync 1 -n2
+correct 1 P1 0 1
+correct 1 P1 1 0
+
+# 4 without the withdrawal of n2
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+open 0 1 P3
+sync 1 P3/n3/500
+open 0 1 P4
+sync 1 P4/n3/500
+sync 1 -n3
+correct 1 P1 0 1
+correct 1 P1 1 0
+
+# 5 three names, one withdrawal, no last repair
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+open 0 1 P3
+sync 1 P3/n3/500
+sync 1 -n3
+correct 1 P1 0 1
+correct 1 P1 1 0
+
+# 6 two names, a repair, the second report
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+open 0 1 P3
+sync 1 P3/n2/500
+sync 1 -n2
+correct 1 P1 0 1
+correct 1 P1 1 0
+
+# 7 two names
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+sync 1 -n2
+correct 1 P1 0 1
+correct 1 P1 1 0
+
+# 8 both withdrawn in one update
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+open 0 1 P3
+sync 1 P3/n3/500
+open 0 1 P4
+sync 1 P4/n3/500
+sync 1 -n3 -n2
+correct 1 P1 0 1
+correct 1 P1 1 0
+
+# 9 the older name first
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+open 0 1 P3
+sync 1 P3/n3/500
+open 0 1 P4
+sync 1 P4/n3/500
+sync 1 -n2
+sync 1 -n3
+correct 1 P1 0 1
+correct 1 P1 1 0
+
+# 10 as 1, to a new account and back
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+open 0 1 P3
+sync 1 P3/n3/500
+open 0 1 P4
+sync 1 P4/n3/500
+sync 1 -n3
+sync 1 -n2
+correct 1 P1 0 new
+correct 1 P1 2 0
+
+# 11 as 1, the second feed there and back
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+open 0 1 P3
+sync 1 P3/n3/500
+open 0 1 P4
+sync 1 P4/n3/500
+sync 1 -n3
+sync 1 -n2
+correct 1 P2 0 1
+correct 1 P2 1 0
+
+# 12 as 1, there and back twice
+connection 1
+new 1 P1
+new 1 O
+name 1
+sync 1 P1/n/500
+open 0 1 P2
+sync 1 P2/n2/500
+open 0 1 P3
+sync 1 P3/n3/500
+open 0 1 P4
+sync 1 P4/n3/500
+sync 1 -n3
+sync 1 -n2
+correct 1 P1 0 1
+correct 1 P1 1 0
+correct 1 P1 0 1
+correct 1 P1 1 0
+
+# 13 back to the first feed, another amount
+connection 1
+new 1 P1
+name 1
+sync 1 P1/a/100
+open 0 1 P1n
+sync 1 P1n/b/100
+open 0 1 P1
+sync 1 P1/b/110
+
+# 14 back to the first feed, the same amount, withdrawn
+connection 1
+new 1 P1
+name 1
+sync 1 P1/a/100
+open 0 1 P1n
+sync 1 P1n/b/100
+open 0 1 P1
+sync 1 P1/b/100
+sync 1 -b
+
+# 15 back to the first feed, withdrawn at once
+connection 1
+new 1 P1
+name 1
+sync 1 P1/a/100
+open 0 1 P1n
+sync 1 P1n/b/100
+open 0 1 P1
+sync 1 -b
+
+# 16 back to the first feed, a new name
+connection 1
+new 1 P1
+name 1
+sync 1 P1/a/100
+open 0 1 P1n
+sync 1 P1n/b/100
+open 0 1 P1
+sync 1 P1/c/100
+sync 1 -c
+
+# 17 disputed line, history 1 of the judge
+connection 1
+new 1 P1
+new 1 P2
+name 1
+sync 1 P2/P2.p/100
+sync 1 P2/P2.p/9
+sync 1 P1/P2.p/9
+sync 1 P2/P2.p/9
+correct 1 P2 1 new
+open 2 1 P2n
+sync 1 P2n/P2n.p/9
+sync 1 -P2n.p
+connection 2
+open 1 2 Q2
+correct 1 P2n 2 new
+
+# 18 disputed line, history 2 of the judge
+connection 1
+new 1 P1
+new 1 P2
+name 1
+sync 1 P2/P2.p/100
+sync 1 P1/P2.p/100
+correct 1 P1 0 new
+open 2 1 P1n
+sync 1 P1n/P1n.p/100
+sync 1 -P1n.p
+remove 1
+
+# 19 disputed line, history 3 of the judge
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+name 1
+sync 1 P2/p/100
+sync 1 P2/q/100
+sync 1 P1/q/100
+open 0 1 P1n
+sync 1 P3/q/100
+correct 1 P1 0 new
+
+# 20 a new name withdrawn, no correction
+connection 1
+new 1 P1
+name 1
+sync 1 P1/a/100
+open 0 1 P1n
+sync 1 P1n/b/100
+sync 1 -b
+
+# 21 as 20, then the bank is removed
+connection 1
+new 1 P1
+name 1
+sync 1 P1/a/100
+open 0 1 P1n
+sync 1 P1n/b/100
+sync 1 -b
+remove 1

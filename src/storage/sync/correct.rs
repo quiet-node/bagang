@@ -404,6 +404,7 @@ impl History {
                 *first = (*first).min(*entry);
             }
         }
+        let mut spoken = Vec::new();
         for reported in touched {
             let live = self.live.get(&reported).map(|(transaction, _)| transaction);
             let ended = step.left.get(&reported).map(|(place, _)| place);
@@ -501,7 +502,22 @@ impl History {
                 .and_then(|transaction| self.transactions.get(transaction))
                 .map(facts)
                 .transpose()?;
-            let name = (feed.0, reported.1.clone());
+            spoken.push((reported, facts));
+        }
+        // In one update an identifier is withdrawn once: when one of its reports has a feed that an account still names, only that one is said again.
+        let name = |reported: &Reported| (self.feeds[reported.0].0, reported.1.clone());
+        let withdrawn: BTreeSet<_> = spoken
+            .iter()
+            .filter(|(reported, facts)| facts.is_none() && spoke(reported.0))
+            .map(|(reported, _)| name(reported))
+            .collect();
+        if std::env::var("ONCE").is_err() {
+            spoken.retain(|(reported, facts)| {
+                facts.is_some() || spoke(reported.0) || !withdrawn.contains(&name(reported))
+            });
+        }
+        for (reported, facts) in spoken {
+            let name = name(&reported);
             let said = (reported.0, facts.clone());
             let known = self.said.get(&name);
             if known.map_or(facts.is_some(), |known| *known != said) {

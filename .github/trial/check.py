@@ -102,7 +102,7 @@ def red_random(variant, name, env, word):
 
 
 def histories(variant, file, faulty=False):
-    """Every history of the file must run. The new code may give no other total, and the `faulty` old code must give one; None only counts."""
+    """Every history of the file must run. The new code may give no other total, and the `faulty` old code must give one, or exactly the number that `faulty` is; None only counts."""
     path = f"kit/hist/{file}.txt"
     count = len([one for one in open(path).read().split("\n\n") if one.strip()])
     total = wrong = 0
@@ -121,9 +121,65 @@ def histories(variant, file, faulty=False):
         wrong += other
     if total != count:
         fail(f"{file}: {total} of {count} histories ran")
-    if faulty is not None and bool(wrong) != faulty:
+    if faulty is not None and (bool(wrong) if isinstance(faulty, bool) else wrong) != faulty:
         fail(f"{file}: {variant} gave {wrong} other results")
     print(f"{file}: {total} of {count} histories ran")
+
+
+# Histories without a correction in which the new code counts differently from main, each decided: file, history, totals of main, totals of the new code.
+WANTED = {
+    ("look9", "0", "[110]", "[210]"),  # The account is back at its first feed, which reports both purchases.
+    ("live", "2", "[600]", "[0]"),  # The bank withdrew the purchase under every name.
+}
+
+
+def against_main(halves):
+    """Every history up to its first correction gives the same totals on main and on the new code after each step, or is listed."""
+    differences = set()
+    for file in sorted(os.listdir("kit/hist")):
+        histories = [one.split("\n") for one in open(f"kit/hist/{file}").read().split("\n\n") if one.strip()]
+        asked = []
+        for at, lines in enumerate(histories):
+            kept = []
+            for step, line in enumerate(lines):
+                if line.startswith("correct "):
+                    break
+                if line.strip() and line[0] not in "=#":
+                    kept.append(line)
+                    if line.split()[0] in ("sync", "remove", "open", "import"):
+                        kept.append(f"? {at}:{step}")
+            asked.append("\n".join(kept))
+        want = {line[2:] for one in asked for line in one.split("\n") if line.startswith("? ")}
+        open("asked.txt", "w").write("\n\n".join(asked) + "\n")
+        said = {}
+        for variant in ("main", "fin"):
+            text = ""
+            for half in halves:
+                text += run(variant, ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": half, "MODEL_HISTORIES": "asked.txt"})[1]
+            said[variant] = dict(re.findall(r"total (\d+:\d+) (\[.*?\])", text))
+            if set(said[variant]) != want:
+                print(text[-1500:])
+                fail(f"{file}: {variant} said {len(said[variant])} of {len(want)} totals")
+        different = [key for key in want if said["main"].get(key) != said["fin"].get(key)]
+        print(f"{file}: {len(histories)} histories, {len(want)} totals, different {len(different)}")
+        for key in sorted(different, key=lambda key: [int(part) for part in key.split(":")]):
+            at, step = key.split(":")
+            found = (file.removesuffix(".txt"), at, said["main"].get(key), said["fin"].get(key))
+            print(" ", found, "after", histories[int(at)][int(step)], "" if found in WANTED else "NOT LISTED")
+            differences.add(found)
+    if differences != WANTED:
+        fail(f"not listed: {sorted(map(str, differences - WANTED))}; listed but gone: {sorted(map(str, WANTED - differences))}")
+
+
+def missing_program():
+    """The planted fault: a job whose program is missing must end with that message."""
+    try:
+        red("absent", PENDING)
+    except SystemExit as end:
+        if str(end) == "NOT PROVEN: the program bin/tb_absent is missing":
+            print("the job ends as it must:", end)
+            return
+    fail("a missing program did not end the job")
 
 
 def same(first, new_code="fin"):
@@ -177,7 +233,7 @@ JOBS = {
     "hist-part7": lambda: (histories("fin", "part7"), histories("fin", "part7m")),
     "hist-part7-main": lambda: histories("main", "part7m"),
     "red-old-part7": lambda: histories("old", "part7", faulty=True),
-    "pr-part7": lambda: (histories("pr", "part7"), histories("pr", "part7m")),
+    "pr-part7": lambda: (histories("pr", "part7", 19), histories("pr", "part7m")),
     "judge-fin": lambda: [histories("fin", file, faulty=None) for file in ("judge", "short")],
     "judge-main": lambda: [histories("main", file, faulty=None) for file in ("judge", "short_main")],
     "judge-read": lambda: [histories("read", file, faulty=None) for file in ("judge", "short", "part9")],
@@ -193,9 +249,12 @@ JOBS = {
     "red-word": lambda: red("sw", {C + "a_purchase_the_bank_moved_goes_with_its_later_name_and_not_with_the_account_it_left": ("[1400, 900]", "[500, 900]")}, {"WORD": "1"}),
     "red-below": lambda: red("sw", {C + "a_removed_banks_purchase_stays_when_the_next_bank_moves_replaces_and_withdraws_its_own": ("[0, 0, 0, 0]", "[10000, 0, 0, 0]")}, {"BELOW": "1"}),
     "red-late": lambda: red("sw", {C + "a_purchase_moved_there_and_back_under_a_new_name_counts_once_after_a_correction": ("[10000, 0, 10000]", "[0, 0, 10000]")}, {"LATE": "1"}),
+    "red-once": lambda: red("sw", {C + "a_purchase_withdrawn_under_all_its_names_stays_withdrawn_after_a_correction_there_and_back": ("[50000, 0]", "[0, 0]")}, {"ONCE": "1"}),
+    "against-main": lambda: against_main(("0", "1")),
+    "probe": lambda: subprocess.run([sys.executable, "kit/probe.py", "kit/hist/probe.txt"], check=True),
     "hist-part8-main": lambda: histories("main", "part8m"),
     "look-old-part8": lambda: histories("old", "part8", faulty=None),
-    "pr-part8": lambda: (histories("pr", "part8"), histories("pr", "part8m")),
+    "pr-part8": lambda: (histories("pr", "part8", 16), histories("pr", "part8m")),
     "hist-part6-main": lambda: histories("main", "part6"),
     "cost-1000": lambda: cost("1000"),
     "cost-10000": lambda: cost("10000"),
@@ -208,14 +267,14 @@ JOBS = {
     "red-old-part5": lambda: histories("old", "part5", faulty=True),
     "look-switch-fixed": lambda: (results("sw", [C], [*LOOK, *RANDOM]), [look("sw", [C], env, [*LOOK, *RANDOM]) for env in SWITCHES]),
     "look-switch-random": lambda: [look("sw", [name], {"PROPTEST_CASES": "200", **env}) for name in (AMONG, LISTED) for env in SWITCHES],
-    "pr-all3": lambda: histories("pr", "all3"),
-    "pr-v2": lambda: (histories("pr", "v2p1ok"), histories("pr", "v2p2ok")),
-    "pr-part3": lambda: histories("pr", "part3"),
-    "pr-part4": lambda: histories("pr", "part4"),
-    "pr-part5": lambda: histories("pr", "part5"),
+    "pr-all3": lambda: histories("pr", "all3", 121),
+    "pr-v2": lambda: (histories("pr", "v2p1ok", 51), histories("pr", "v2p2ok", 13)),
+    "pr-part3": lambda: histories("pr", "part3", 24),
+    "pr-part4": lambda: histories("pr", "part4", 43),
+    "pr-part5": lambda: histories("pr", "part5", 32),
     "pr-part6": lambda: histories("pr", "part6"),
     "pr-same": lambda: same(0, "pr"),
-    "missing-program": lambda: red("absent", PENDING),
+    "missing-program": missing_program,
 }
 JOBS[sys.argv[1]]()
 print("NOT PROVEN" if bad else "PROVEN", sys.argv[1])
