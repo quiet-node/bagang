@@ -1130,7 +1130,10 @@ fn simpler(acts: &[Act]) -> Vec<Vec<Act>> {
     for at in 0..acts.len() {
         let mut one = acts.to_vec();
         one.remove(at);
-        all.push(one);
+        // An owner's first act is to connect a bank.
+        if matches!(one.first(), Some(Act::Connect { .. })) {
+            all.push(one);
+        }
     }
     for (at, act) in acts.iter().enumerate() {
         let mut put = |act: Act| {

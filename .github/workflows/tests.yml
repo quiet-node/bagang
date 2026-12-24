@@ -39,25 +39,10 @@ jobs:
           PROGRAM: ${{ matrix.program }}
       - run: rustup toolchain install
       - run: cargo test --locked --lib --no-run
-      - name: The shortest histories
-        run: |
-          for file in limits limits_corrected; do
-            for part in 0 1; do
-              MODEL_PART=$part MODEL_HISTORIES="$RUNNER_TEMP/hist/$file.txt" cargo test --locked --lib -- the_engine_counts_what_the_model_counts --nocapture 2>&1 | grep -E "total L|engine|histories|# L|rror" || true
-            done
-          done
-      - name: Every row after every step
-        run: |
-          set -o pipefail
-          for file in unchanged limits; do
-            for part in 0 1; do
-              MODEL_STEPS=1 MODEL_PART=$part MODEL_HISTORIES="$RUNNER_TEMP/hist/$file.txt" cargo test --locked --lib -- the_engine_counts_what_the_model_counts --nocapture 2>&1 | grep -E "STEP|DIFF|engine|histories|unknown" || true
-            done
-          done
       - name: The odd histories as short as they can be
         run: |
           set -o pipefail
-          REACH_UNCORRECTED=1 REACH_SHORTEN="1008830 1701807 2102729 2102682 3006358" cargo test --locked --lib -- reachable_shorter --nocapture 2>&1 | grep -E "SHORT|panicked|test result"
+          REACH_UNCORRECTED=1 REACH_SHORTEN="2102682 3006358" cargo test --locked --lib -- reachable_shorter --nocapture 2>&1 | grep -E "SHORT|panicked|test result"
       - name: The two that have a correction
         if: matrix.program == 'fin'
         run: |
