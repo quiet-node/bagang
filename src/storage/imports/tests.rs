@@ -3980,18 +3980,28 @@ fn the_count_of_an_owner_undo_reads_each_transaction_and_link_at_most_once() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert!(
-        !plan
-            .iter()
-            .any(|step| step.starts_with("SCAN transactions") || step.starts_with("SCAN marked")),
-        "{plan:#?}"
+    for table in ["transactions", "marked", "transaction_links"] {
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.starts_with(&format!("SCAN {table}"))),
+            "{plan:#?}"
+        );
+    }
+    let read = |table: &str| -> Vec<&str> {
+        plan.iter()
+            .filter_map(|step| step.strip_prefix(&format!("SEARCH {table} USING ")))
+            .collect()
+    };
+    assert_eq!(
+        read("marked"),
+        ["AUTOMATIC COVERING INDEX (duplicate_of_id=?)"],
+        "the rows marked as a duplicate of a copy are found in one index made once: {plan:#?}"
     );
     assert_eq!(
-        plan.iter()
-            .filter(|step| step.starts_with("SCAN transaction_links"))
-            .count(),
-        1,
-        "the rows marked as a duplicate of a copy are found in one pass over the links: {plan:#?}"
+        read("transaction_links"),
+        ["INDEX transaction_links_by_transaction (transaction_id=?)"; 3],
+        "each link is read from the one transaction it joins: {plan:#?}"
     );
 }
 
@@ -4543,6 +4553,7 @@ every_operation!(
     Correct,
     MarkDuplicate,
     SeparatePurchases,
+    CorrectAccount,
 );
 
 /// The steps that stand for the batches of `operation`, each with its weight. The match has no wildcard arm, so a new operation with no steps here does not compile (#212). Syncs, imports, removals and classifications weigh more, so that runs often reach a link that moves from a copy with a category to one without.
@@ -4607,6 +4618,8 @@ fn steps_of(operation: Operation) -> Vec<(u32, BoxedStrategy<Step>)> {
         Operation::RemoveConnection => vec![(1, Just(Step::Reconnect).boxed())],
         // The first connection is made before the steps; a new one is Reconnect's, under RemoveConnection.
         Operation::ConnectBank => vec![],
+        // The property of corrections in `src/storage/sync/tests/correct.rs` orders it among syncs and imports.
+        Operation::CorrectAccount => vec![],
         // These change no count: keys, categories and their requests, an account made or closed with its transactions still counted, and a repaired connection. A restore replaces the whole database, which the backup and restore tests cover.
         Operation::CreateKey
         | Operation::RemoveKey

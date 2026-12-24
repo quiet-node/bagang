@@ -167,6 +167,7 @@ Write the full path of the backup, without `~`, and keep the quotes: the data fo
 
 - When the bank asks you to sign in again, `bagang sync-status --owner` shows `"needs_repair": true`. Run `bagang bank repair <connection>` with the `id` inside `connection`, not the account's own `id`. It prints an address to open in a browser. The stored connection is kept and no new one is used.
 - To stop a connection, run `bagang bank remove <connection>`. It acts at once, with no question. Polling stops and its accounts close. Their posted transactions stay counted, and pending ones do not. A removal cannot be undone, and a real connection's Trial slot is not given back.
+- To see which stored account each of the bank's accounts belongs to, or to correct a wrong one, run `bagang bank accounts <connection>` and answer by number. To take a correction back, run it again and choose the earlier account.
 
 ### Sleep, restart and logs
 

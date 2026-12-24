@@ -1,7 +1,7 @@
 //! The change journal (ADR-0003): every change is written with its journal entry, in one transaction, inside a batch.
 
 use super::rules::RuleId;
-use super::sync::{ConnectionId, LinkId, RefusalId, TransactionId};
+use super::sync::{ConnectionId, LinkId, RefusalId, Silent, TransactionId};
 use super::{AccountId, CategoryId, CategoryRequestId, ImportId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -74,6 +74,8 @@ pub(crate) enum Operation {
         )
     )]
     SeparatePurchases,
+    /// The owner's batch that says which stored account a bank's account belongs to (issue #329). The same command with the earlier account changes it back; no undo does.
+    CorrectAccount,
 }
 
 impl Operation {
@@ -99,6 +101,7 @@ impl Operation {
             Self::Correct => "correct",
             Self::MarkDuplicate => "mark_duplicate",
             Self::SeparatePurchases => "separate_purchases",
+            Self::CorrectAccount => "correct_account",
         }
     }
 }
@@ -199,6 +202,8 @@ pub(crate) struct Journal<'t> {
     pub(super) now: i64,
     entries: usize,
     settled: bool,
+    /// While a correction says again what a feed said, the feeds nobody spoke for at that moment; `None` in every other batch, where the stored records tell.
+    pub(super) silent: Option<Silent>,
 }
 
 impl Journal<'_> {
@@ -331,6 +336,7 @@ fn open_batch<'t>(tx: &'t Transaction<'t>, batch: &NewBatch) -> Result<Journal<'
         now,
         entries: 0,
         settled: false,
+        silent: None,
     })
 }
 

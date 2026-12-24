@@ -20,6 +20,9 @@ const OWNER_UNDOABLE: [Operation; 3] = [
 /// Why the owner's undo refuses a batch that no record lets the owner undo.
 pub(crate) const NOT_AN_OWNER_UNDO: &str = "the owner undoes only a batch that excluded an import, closed an account, or applied an approved category change";
 
+/// Why the owner's undo refuses a correction of the stored account a bank's account belongs to: the same command gives the earlier account back (issue #329).
+pub(crate) const ACCOUNT_CORRECTED: &str = "a correction of a bank account is changed back with the command that made it: run bagang bank accounts again and choose the earlier account";
+
 /// Why the owner's undo refuses the batch that applied an approved creation of a category: a category is never removed, and one made by mistake is merged into another (ADR-0003 decision 5, ADR-0009 decision 5).
 pub(crate) const CATEGORY_CREATED: &str =
     "a category the owner approved is never removed; merge a category made by mistake into another";
@@ -42,7 +45,7 @@ enum Flag {
     },
 }
 
-/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 11). A source is one feed or one file import, and reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group. Since `duplicate_of_id` has no index, the rows marked as a duplicate of a copy are found in one pass over the links; every other step reads an index, and the copies are found once.
+/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 11). A source is one feed or one file import, and reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group. The marked rows count only where the links of the copies themselves fall short. Since `duplicate_of_id` has no index, they are found in one that SQLite makes for the statement, in one pass over the transactions; every other step reads a stored index, and the copies are found once.
 pub(super) const COUNTED_BEYOND_REPORTED: &str = "WITH purchases AS (
          SELECT DISTINCT account_id, amount, posted_date FROM transactions
          WHERE id IN (SELECT value FROM json_each(?1))
@@ -53,33 +56,48 @@ pub(super) const COUNTED_BEYOND_REPORTED: &str = "WITH purchases AS (
              ON copies.account_id = purchases.account_id AND copies.amount = purchases.amount
                  AND copies.posted_date = purchases.posted_date
      ),
-     reached AS (
-         SELECT links.provider_connection_id AS connection_id, links.provider_account, links.file_import_id AS import_id,
-             copies.id, copies.account_id, copies.amount, copies.posted_date
-         FROM copies JOIN live_transaction_links AS links ON links.transaction_id = copies.id
-         UNION
-         SELECT links.provider_connection_id, links.provider_account, links.file_import_id,
-             copies.id, copies.account_id, copies.amount, copies.posted_date
-         FROM copies JOIN transactions AS marked ON marked.duplicate_of_id = copies.id
-         JOIN live_transaction_links AS links ON links.transaction_id = marked.id
-     ),
-     reported AS (
-         SELECT account_id, amount, posted_date, count(*) AS copies FROM reached
-         GROUP BY account_id, amount, posted_date, connection_id, provider_account, import_id
-     ),
-     most AS (
-         SELECT account_id, amount, posted_date, max(copies) AS copies FROM reported
-         GROUP BY account_id, amount, posted_date
-     ),
      counted AS (
          SELECT account_id, amount, posted_date, count(*) AS copies FROM copies
          GROUP BY account_id, amount, posted_date
+     ),
+     linked AS MATERIALIZED (
+         SELECT DISTINCT links.provider_connection_id AS connection_id, links.provider_account, links.file_import_id AS import_id,
+             copies.id, copies.account_id, copies.amount, copies.posted_date
+         FROM copies CROSS JOIN live_transaction_links AS links ON links.transaction_id = copies.id
+     ),
+     linked_most AS (
+         SELECT account_id, amount, posted_date, max(copies) AS copies FROM (
+             SELECT account_id, amount, posted_date, count(*) AS copies FROM linked
+             GROUP BY account_id, amount, posted_date, connection_id, provider_account, import_id
+         )
+         GROUP BY account_id, amount, posted_date
+     ),
+     short AS MATERIALIZED (
+         SELECT copies.* FROM copies
+         JOIN counted USING (account_id, amount, posted_date)
+         JOIN linked_most USING (account_id, amount, posted_date)
+         WHERE counted.copies > linked_most.copies
+     ),
+     reached AS (
+         SELECT linked.* FROM linked JOIN short USING (id)
+         UNION
+         SELECT links.provider_connection_id, links.provider_account, links.file_import_id,
+             short.id, short.account_id, short.amount, short.posted_date
+         FROM short CROSS JOIN transactions AS marked ON marked.duplicate_of_id = short.id
+         CROSS JOIN live_transaction_links AS links ON links.transaction_id = marked.id
+     ),
+     most AS (
+         SELECT account_id, amount, posted_date, max(copies) AS copies FROM (
+             SELECT account_id, amount, posted_date, count(*) AS copies FROM reached
+             GROUP BY account_id, amount, posted_date, connection_id, provider_account, import_id
+         )
+         GROUP BY account_id, amount, posted_date
      )
-     SELECT copies.id FROM copies
+     SELECT short.id FROM short
      JOIN counted USING (account_id, amount, posted_date)
      JOIN most USING (account_id, amount, posted_date)
      WHERE counted.copies > most.copies
-     ORDER BY copies.id";
+     ORDER BY short.id";
 
 /// One change to a category that the batch applying an approved request made.
 enum Applied {
@@ -162,7 +180,11 @@ impl Journal<'_> {
         if actor != "owner" || !accepted.iter().any(|made| made.name() == operation) {
             return Err(StorageError::BatchNotUndoable {
                 batch: target,
-                reason: NOT_AN_OWNER_UNDO,
+                reason: if operation == Operation::CorrectAccount.name() {
+                    ACCOUNT_CORRECTED
+                } else {
+                    NOT_AN_OWNER_UNDO
+                },
             });
         }
         if let Some(by) = undone_by {

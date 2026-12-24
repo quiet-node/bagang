@@ -3,7 +3,7 @@
 //! The scaling tests are ignored until they have run stable in CI (`cargo test -- --ignored`). The harness test at the end runs every scenario at a small size on each default test run, so the harness cannot rot while they are ignored.
 
 use super::journal::write_batch;
-use super::testing::add_rule;
+use super::testing::{add_account, add_connection, add_rule, journal_feed};
 use super::upgrade;
 use super::{
     AccountId, Actor, BatchId, CategoryId, Format, ImportedRow, KeyId, Mode, NewBatch, Operation,
@@ -11,6 +11,7 @@ use super::{
 };
 use crate::bank_text::BankText;
 use crate::money::Cents;
+use crate::plaid::{Changes, History, Skipped, Transaction};
 use jiff::civil::Date;
 use rusqlite::{Connection, params};
 use std::sync::Arc;
@@ -263,6 +264,177 @@ fn undo(size: usize, budget: u64) -> Outcome {
     })
 }
 
+/// `correct_account` of a bank account with `size` purchases: it joins the account of the bank's removed connection, which holds the same purchases, and a second correction separates the two again.
+fn correction(size: usize, budget: u64) -> Outcome {
+    corrected_twice(size, budget, false)
+}
+
+/// As [`correction`], where a file imported into the removed connection's account holds each purchase twice, so no single feed reports every copy.
+fn correction_beside_a_file(size: usize, budget: u64) -> Outcome {
+    corrected_twice(size, budget, true)
+}
+
+/// Joins the account of a second connection to the removed connection's one, and separates the two again. Each holds the same `size` purchases, and `with_file` a file holds each of them twice in the older account.
+fn corrected_twice(size: usize, budget: u64, with_file: bool) -> Outcome {
+    let mut bench = Bench::new();
+    let super::Opened::Ready(database) = super::open(&bench.path).unwrap() else {
+        panic!("this version's database is never newer");
+    };
+    let [(first, old), (second, new)] = ["1", "2"].map(|number| {
+        let (item, feed) = (format!("item-{number}"), format!("account-{number}"));
+        let connection = add_connection(&bench.path, &item, "sentinel-access-token");
+        let account = add_account(&bench.path, connection, &feed);
+        journal_feed(&bench.path, account, connection, &feed);
+        let added = import_rows(size)
+            .into_iter()
+            .enumerate()
+            .map(|(place, row)| Transaction {
+                transaction_id: format!("purchase-{number}-{place}"),
+                account_id: feed.clone(),
+                amount: row.amount,
+                date: row.posted,
+                authorized_date: None,
+                description: row.description,
+                pending: false,
+                pending_transaction_id: None,
+            })
+            .collect();
+        let changes = Changes {
+            added,
+            modified: Vec::new(),
+            removed: Vec::new(),
+            skipped: Skipped::default(),
+            refused: Vec::new(),
+            cursor: "1".to_owned(),
+            history: History::Complete,
+        };
+        database
+            .apply_changes(connection, item, String::new(), changes, now())
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        (connection, account)
+    });
+    if with_file {
+        let rows: Vec<ImportedRow> = import_rows(size)
+            .into_iter()
+            .chain(import_rows(size))
+            .collect();
+        write_batch(
+            &mut bench.conn,
+            &batch(Actor::Owner, Operation::ImportFile),
+            Mode::Save,
+            |journal| journal.import_file(old, "march.csv", Format::Csv, &rows),
+        )
+        .unwrap();
+    }
+    database
+        .remove_connection(first, now())
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    bench
+        .conn
+        .execute(
+            "UPDATE provider_connections SET provider_institution = 'bank-1'",
+            [],
+        )
+        .unwrap();
+    bench.count(budget, |conn| {
+        for (from, to) in [(new, old), (old, new)] {
+            write_batch(
+                conn,
+                &batch(Actor::Owner, Operation::CorrectAccount),
+                Mode::Save,
+                |journal| journal.correct_account(second, "account-2", from, Some(to)),
+            )?;
+        }
+        Ok::<_, StorageError>(())
+    })
+}
+
+/// `correct_account` of the first of ten accounts of one connection, there and back. They hold `size` purchases in equal parts, and the bank moved half of each account's to the next one, so the correction says all ten again.
+fn correction_along_a_chain(size: usize, budget: u64) -> Outcome {
+    let mut bench = Bench::new();
+    let super::Opened::Ready(database) = super::open(&bench.path).unwrap() else {
+        panic!("this version's database is never newer");
+    };
+    let bank = add_connection(&bench.path, "item-1", "sentinel-access-token");
+    let feeds: Vec<String> = (0..10).map(|place| format!("account-{place}")).collect();
+    let accounts: Vec<AccountId> = feeds
+        .iter()
+        .map(|feed| {
+            let account = add_account(&bench.path, bank, feed);
+            journal_feed(&bench.path, account, bank, feed);
+            account
+        })
+        .collect();
+    let new = add_account(&bench.path, bank, "account-new");
+    bench
+        .conn
+        .execute(
+            "UPDATE accounts SET closed = 1, provider_connection_id = NULL, provider_account = NULL WHERE id = ?1",
+            [new.0],
+        )
+        .unwrap();
+    journal_feed(&bench.path, new, bank, "account-new");
+    bench
+        .conn
+        .execute(
+            "UPDATE provider_connections SET provider_institution = 'bank-1'",
+            [],
+        )
+        .unwrap();
+    for moves in [false, true] {
+        let sent = import_rows(size)
+            .into_iter()
+            .enumerate()
+            .filter(|(place, _)| !moves || (place / 10) % 2 == 0 && place % 10 < 9)
+            .map(|(place, row)| Transaction {
+                transaction_id: format!("purchase-{place}"),
+                account_id: feeds[place % 10 + usize::from(moves)].clone(),
+                amount: row.amount,
+                date: row.posted,
+                authorized_date: None,
+                description: row.description,
+                pending: false,
+                pending_transaction_id: None,
+            })
+            .collect();
+        let (added, modified) = if moves {
+            (Vec::new(), sent)
+        } else {
+            (sent, Vec::new())
+        };
+        let changes = Changes {
+            added,
+            modified,
+            removed: Vec::new(),
+            skipped: Skipped::default(),
+            refused: Vec::new(),
+            cursor: u8::from(moves).to_string(),
+            history: History::Complete,
+        };
+        let from = if moves { "0" } else { "" };
+        database
+            .apply_changes(bank, "item-1".to_owned(), from.to_owned(), changes, now())
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+    }
+    bench.count(budget, |conn| {
+        for (from, to) in [(accounts[0], new), (new, accounts[0])] {
+            write_batch(
+                conn,
+                &batch(Actor::Owner, Operation::CorrectAccount),
+                Mode::Save,
+                |journal| journal.correct_account(bank, "account-0", from, Some(to)),
+            )?;
+        }
+        Ok::<_, StorageError>(())
+    })
+}
+
 #[test]
 #[ignore = "advisory until stable"]
 fn importing_a_file_scales_linearly_with_the_rows_held_and_imported() {
@@ -285,6 +457,32 @@ fn the_overview_scales_linearly_with_the_transactions_in_range() {
 #[ignore = "advisory until stable"]
 fn an_undo_scales_linearly_with_the_changes_of_its_batch() {
     assert_scales("undo", 1_000, undo);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn correcting_a_bank_account_scales_linearly_with_its_purchases() {
+    assert_scales("correct_account", 200, correction);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn correcting_a_bank_account_beside_a_file_scales_linearly_with_its_purchases() {
+    assert_scales(
+        "correct_account beside a file",
+        200,
+        correction_beside_a_file,
+    );
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn correcting_a_bank_account_along_a_chain_scales_linearly_with_its_purchases() {
+    assert_scales(
+        "correct_account along a chain",
+        200,
+        correction_along_a_chain,
+    );
 }
 
 #[test]
@@ -323,11 +521,33 @@ fn every_scenario_counts_steps_at_a_small_size_and_stops_over_budget() {
         ("sweep", sweep),
         ("overview", overview),
         ("undo", undo),
+        ("correction", correction),
+        ("correction beside a file", correction_beside_a_file),
+        ("correction along a chain", correction_along_a_chain),
     ] {
         let Outcome::Steps(steps) = run(20, u64::MAX) else {
             panic!("{what}: stopped without a budget");
         };
         assert!(steps > 0, "{what}");
         assert_eq!(run(20, 1), Outcome::OverBudget, "{what}");
+    }
+}
+
+// TEMP MEASURE
+#[test]
+#[ignore = "measure"]
+fn measure_corrections() {
+    let size: usize = std::env::var("SIZE").unwrap().parse().unwrap();
+    for (what, run) in [
+        ("two accounts", correction as fn(usize, u64) -> Outcome),
+        ("beside a file", correction_beside_a_file),
+        ("chain of ten", correction_along_a_chain),
+    ] {
+        let start = std::time::Instant::now();
+        println!(
+            "{what} {size}: {:?} in {:?} with setup",
+            run(size, u64::MAX),
+            start.elapsed()
+        );
     }
 }

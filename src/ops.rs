@@ -26,8 +26,9 @@ pub(crate) use accounts::{
 };
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use bank::{
-    AnswerSignInRequest, ConnectBankRequest, RemoveConnectionRequest, RepairConnectionRequest,
-    Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in, connect_bank,
+    AnswerSignInRequest, BankAccountsRequest, ConnectBankRequest, CorrectAccountRequest,
+    RemoveConnectionRequest, RepairConnectionRequest, Settled, SignInAnswer, SignInRequest,
+    answer_sign_in, bank_accounts, cancel_sign_in, connect_bank, correct_account,
     remove_connection, repair_connection, settle, sign_in,
 };
 pub(crate) use categories::{Change, EditCategoriesRequest, HeldRequest, edit_categories};
@@ -431,6 +432,19 @@ pub(crate) enum OpError {
     /// The bank connection was removed, or Plaid no longer knows it, so it cannot be repaired (ADR-0013 decision 13).
     #[error("the bank connection was removed")]
     ConnectionRemoved,
+    /// The account chosen for a bank's account is of another bank, or Plaid has not named the bank of one of them (issue #329).
+    #[error(
+        "the chosen account is of another bank, or the bank of one of the two is not known, so nothing was corrected"
+    )]
+    AccountOfAnotherBank,
+    /// The account chosen for a bank's account is one that another account at a bank belongs to (issue #329).
+    #[error(
+        "another account at the bank belongs to the chosen account already, and one account cannot stand for two, so nothing was corrected"
+    )]
+    AccountReportedAlready,
+    /// The bank's account does not belong to the account the owner's list showed (issue #329).
+    #[error("the bank's account changed since it was listed, so nothing was corrected")]
+    BankAccountChanged,
     /// No batch has this identifier.
     #[error("no batch has the identifier {}", batch.0)]
     BatchNotFound { batch: BatchId },
@@ -618,6 +632,9 @@ impl OpError {
             Self::BankAlreadyConnected { .. } => "bank_already_connected",
             Self::ConnectionNotFound => "connection_not_found",
             Self::ConnectionRemoved => "connection_removed",
+            Self::AccountOfAnotherBank => "account_of_another_bank",
+            Self::AccountReportedAlready => "account_reported_already",
+            Self::BankAccountChanged => "bank_account_changed",
             Self::BatchNotFound { .. } => "batch_not_found",
             Self::BatchNotUndoable { .. } => "batch_not_undoable",
             Self::AlreadyUndone { .. } => "already_undone",
@@ -779,6 +796,15 @@ impl OpError {
             Self::ConnectionRemoved => {
                 "a removed connection is not repaired; run bagang bank connect to connect the bank again"
             }
+            Self::AccountOfAnotherBank => {
+                "run bagang bank accounts <connection> and choose one of the accounts it offers, or a new account"
+            }
+            Self::AccountReportedAlready => {
+                "run bagang bank accounts <connection> and choose one of the accounts it offers, or a new account; to swap two accounts, answer new for the first, then give the second its place, then give the first the place the second left"
+            }
+            Self::BankAccountChanged => {
+                "run bagang bank accounts <connection> again to see which account it belongs to now"
+            }
             Self::BatchNotFound { .. } => "read the history to find the batch's identifier",
             Self::BatchNotUndoable { .. } => {
                 "read the history: each entry names its batch, actor, and operation; ask the owner about a batch an agent cannot undo"
@@ -925,6 +951,9 @@ impl From<StorageError> for OpError {
             StorageError::SignInAnswersInvalid => Self::SignInAnswersInvalid,
             StorageError::ConnectionNotFound => Self::ConnectionNotFound,
             StorageError::ConnectionRemoved => Self::ConnectionRemoved,
+            StorageError::AccountOfAnotherBank => Self::AccountOfAnotherBank,
+            StorageError::AccountReportedAlready => Self::AccountReportedAlready,
+            StorageError::BankAccountChanged => Self::BankAccountChanged,
             StorageError::BankAlreadyConnected(connection) => {
                 Self::BankAlreadyConnected { connection }
             }

@@ -87,6 +87,8 @@ fn the_http_port_does_not_offer_the_connect_commands() {
         "cancel_sign_in",
         "repair_connection",
         "remove_connection",
+        "bank_accounts",
+        "correct_account",
     ] {
         for path in [format!("/op/{command}"), format!("/owner/{command}")] {
             let response = http(&server.address, &post(&path, &headers));
@@ -203,10 +205,10 @@ fn cancelling_a_sign_in_that_does_not_exist_is_refused_with_its_code() {
 }
 
 #[test]
-fn repairing_or_removing_a_connection_that_does_not_exist_is_refused_with_its_code() {
+fn a_command_on_a_connection_that_does_not_exist_is_refused_with_its_code() {
     let folders = Folders::new();
     let _server = Server::start(&folders);
-    for command in ["repair", "remove"] {
+    for command in ["repair", "remove", "accounts"] {
         let output = folders.command(&["bank", command, "5"]).output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
         let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
@@ -266,6 +268,18 @@ fn the_owner_socket_answers_each_connect_command_with_its_code() {
             "connection_not_found",
         ),
         ("remove_connection", "{}", "invalid_request"),
+        (
+            "bank_accounts",
+            r#"{"connection": 1}"#,
+            "connection_not_found",
+        ),
+        ("bank_accounts", "{}", "invalid_request"),
+        (
+            "correct_account",
+            r#"{"connection": 1, "provider_account": "a", "from": 1}"#,
+            "connection_not_found",
+        ),
+        ("correct_account", "{}", "invalid_request"),
     ] {
         let response = owner_post(&folders, command, body);
         let answer: serde_json::Value = serde_json::from_str(&response.body).unwrap();

@@ -1,0 +1,2444 @@
+# main 0 refund p 100 in X; pending again p; buy q pending 100 in X; refund pending r 100 in X; cancel p then q in one sync; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 0}
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100
+= -100
+sync 1 P1/P1.p/-100?
+= 0
+sync 1 P1/P1.q/100?
+= 0
+sync 1 P1/P1.r/-100?
+= 0
+sync 1 -P1.p -P1.q
+= 0
+remove 1
+= 0
+connection 2
+open 0 2 Q2
+= 0
+sync 2 Q2/Q2.r/-100?
+= 0
+name 2
+
+# main 1 buy p pending 100 in X; another day for p; posts p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; refund pending q 100 in Y; buy r 100 in Y; another day for p; cancel r then p in one sync
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100?
+= 0
+sync 1 P1/P1.p/100?@1
+= 0
+sync 1 P1/P1.p/100@1
+= 100
+remove 1
+= 100
+connection 2
+new 2 Q2
+open 0 2 R2
+= 100 0
+sync 2 Q2/Q2.p/100@1
+= 100 100
+name 2
+sync 2 R2/R2.q/-100?
+= 100 100
+sync 2 R2/R2.r/100
+= 200 100
+sync 2 Q2/Q2.p/100
+= 200 100
+sync 2 -R2.r -Q2.p
+= 100 0
+
+# main 2 refund pending p 100 in Y; refund q 100 in Y; posts p; refund pending r 100 in X; pending again p; pending again q; posts another day r
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100?
+= 0 0
+sync 1 P2/P2.q/-100
+= 0 -100
+sync 1 P2/P2.p/-100
+= 0 -200
+sync 1 P1/P1.r/-100?
+= 0 -200
+sync 1 P2/P2.p/-100?
+= 0 -100
+sync 1 P2/P2.q/-100?
+= 0 0
+sync 1 P1/P1.r/-100@1
+= -100 0
+
+# main 3 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; file with 2 x 100 into account 1; file with 2 x 100 into account 0; buy p pending 100 in Y; posts another day p; file with 2 x 100 into account 0; cancel p; buy q pending 100 in Y
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+= 0 0
+connection 2
+open 0 2 R2
+= 0 0
+= 0 0
+name 2
+import 1 100 100
+= 0 200
+import 0 100 100
+= 200 200
+sync 2 R2/R2.p/100?
+= 200 200
+sync 2 R2/R2.p/100@1
+= 300 200
+import 0 100 100
+= 300 200
+sync 2 -R2.p
+= 200 200
+sync 2 R2/R2.q/100?
+= 200 200
+
+# main 4 buy p 100 in X; refund q 100 in Z; another day for p; pending again q; posts q
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+sync 1 P3/P3.q/-100
+= 100 0 -100
+sync 1 P1/P1.p/100@1
+= 100 0 -100
+sync 1 P3/P3.q/-100?
+= 100 0 0
+sync 1 P3/P3.q/-100
+= 100 0 -100
+
+# main 5 refund p 100 in Y; buy q pending 100 in Y; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 2, 'R2': 0}; remove 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/-100
+= 0 -100 0
+sync 1 P2/P2.q/100?
+= 0 -100 0
+remove 1
+= 0 -100 0
+connection 2
+open 2 2 Q2
+open 0 2 R2
+= 0 -100 0
+sync 2 R2/R2.p/-100 R2/R2.q/100?
+= -100 -100 0
+name 2
+remove 2
+= -100 -100 0
+
+# main 6 refund pending p 100 in Y; cancel p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': 1}; remove 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 0, 'R3': None}
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/-100?
+= 0 0 0
+sync 1 -P2.p
+= 0 0 0
+remove 1
+= 0 0 0
+connection 2
+open 0 2 Q2
+open 1 2 R2
+= 0 0 0
+= 0 0 0
+name 2
+remove 2
+= 0 0 0
+connection 3
+open 0 3 Q3
+new 3 R3
+= 0 0 0 0
+= 0 0 0 0
+name 3
+
+# main 7 buy p 100 in X; cancel p; refund pending q 100 in X; another day for q; another day for q; posts q; cancel q; refund pending r 100 in X; posts r
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 -P1.p
+= 0
+sync 1 P1/P1.q/-100?
+= 0
+sync 1 P1/P1.q/-100?@1
+= 0
+sync 1 P1/P1.q/-100?
+= 0
+sync 1 P1/P1.q/-100
+= -100
+sync 1 -P1.q
+= 0
+sync 1 P1/P1.r/-100?
+= 0
+sync 1 P1/P1.r/-100
+= -100
+
+# main 8 buy p 100 in X; pending again p; cancel p; refund q 100 in X; cancel q; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; refund r 100 in Y
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.p/100?
+= 0
+sync 1 -P1.p
+= 0
+sync 1 P1/P1.q/-100
+= -100
+sync 1 -P1.q
+= 0
+remove 1
+= 0
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0
+= 0 0 0
+name 2
+sync 2 R2/R2.r/-100
+= 0 0 -100
+
+# main 9 buy p 100 in Y; another day for p; another day for p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; another day for p
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P2/P2.p/100@1
+= 0 100
+sync 1 P2/P2.p/100
+= 0 100
+remove 1
+= 0 100
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 100 0
+sync 2 R2/R2.p/100
+= 0 100 100
+name 2
+sync 2 R2/R2.p/100@1
+= 0 100 100
+
+# main 10 buy p 100 in Z; another day for p; buy q 100 in Y; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 2}; buy r pending 100 in X; another day for q; cancel r
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 P3/P3.p/100@1
+= 0 0 100
+sync 1 P2/P2.q/100
+= 0 100 100
+remove 1
+= 0 100 100
+connection 2
+new 2 Q2
+open 2 2 R2
+= 0 100 100 0
+sync 2 R2/R2.q/100
+= 0 100 200 0
+name 2
+sync 2 Q2/Q2.r/100?
+= 0 100 200 0
+sync 2 R2/R2.q/100@1
+= 0 100 100 0
+sync 2 -Q2.r
+= 0 100 100 0
+
+# main 11 refund p 100 in X; cancel p; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': None}; buy q 100 in Y; pending again q; another day for q; remove 2
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100
+= -100
+sync 1 -P1.p
+= 0
+remove 1
+= 0
+connection 2
+new 2 R2
+= 0 0
+= 0 0
+name 2
+sync 2 R2/R2.q/100
+= 0 100
+sync 2 R2/R2.q/100?
+= 0 0
+sync 2 R2/R2.q/100?@1
+= 0 0
+remove 2
+= 0 0
+
+# main 12 remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 1}; buy p pending 100 in X; another day for p; refund q 100 in X
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+= 0 0
+connection 2
+open 1 2 Q2
+= 0 0
+= 0 0
+name 2
+sync 2 Q2/Q2.p/100?
+= 0 0
+sync 2 Q2/Q2.p/100?@1
+= 0 0
+sync 2 Q2/Q2.q/-100
+= 0 -100
+
+# main 13 file with 2 x 100 into account 0; buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; another day for p; refund pending q 100 in X; file with 1 x 100 into account 2; another day for q
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+import 0 100 100
+= 200 0
+sync 1 P1/P1.p/100
+= 200 0
+remove 1
+= 200 0
+connection 2
+open 0 2 Q2
+new 2 R2
+= 200 0 0
+sync 2 Q2/Q2.p/100
+= 200 0 0
+name 2
+sync 2 Q2/Q2.p/100@1
+= 300 0 0
+sync 2 Q2/Q2.q/-100?
+= 300 0 0
+import 2 100
+= 300 0 100
+sync 2 Q2/Q2.q/-100?@1
+= 300 0 100
+
+# main 14 buy p 100 in X; buy q pending 100 in X; refund pending r 100 in X; posts r; pending again r; remove 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+sync 1 P1/P1.q/100?
+= 100 0 0
+sync 1 P1/P1.r/-100?
+= 100 0 0
+sync 1 P1/P1.r/-100
+= 0 0 0
+sync 1 P1/P1.r/-100?
+= 100 0 0
+remove 1
+= 100 0 0
+
+# main 15 buy p pending 100 in Y; posts another day p; refund q 100 in Z; refund pending r 100 in Z; posts another day r; file with 2 x 100 into account 1; remove 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100?
+= 0 0 0
+sync 1 P2/P2.p/100@1
+= 0 100 0
+sync 1 P3/P3.q/-100
+= 0 100 -100
+sync 1 P3/P3.r/-100?
+= 0 100 -100
+sync 1 P3/P3.r/-100@1
+= 0 100 -200
+import 1 100 100
+= 0 300 -200
+remove 1
+= 0 300 -200
+
+# main 16 refund pending p 100 in X; buy q 100 in Z; posts p; buy r pending 100 in Z; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 2, 'R2': 0}
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/-100?
+= 0 0 0
+sync 1 P3/P3.q/100
+= 0 0 100
+sync 1 P1/P1.p/-100
+= -100 0 100
+sync 1 P3/P3.r/100?
+= -100 0 100
+remove 1
+= -100 0 100
+connection 2
+open 2 2 Q2
+open 0 2 R2
+= -100 0 100
+sync 2 Q2/Q2.p/-100
+= -100 0 0
+name 2
+
+# main 17 refund p 100 in X; cancel p; buy q 100 in X; buy r pending 100 in X; cancel r then q in one sync; remove 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100
+= -100
+sync 1 -P1.p
+= 0
+sync 1 P1/P1.q/100
+= 100
+sync 1 P1/P1.r/100?
+= 100
+sync 1 -P1.r -P1.q
+= 0
+remove 1
+= 0
+
+# main 18 buy p pending 100 in X; refund q 100 in X; refund r 100 in X; pending again q; cancel p then r then q in one sync; connect 2 listing {'X': 'Q2'}, {'Q2': None} (1 without bank name); remove 1; remove 2
+connection 1
+new 1 P1
+= 0
+sync 1 P1/P1.p/100?
+= 0
+sync 1 P1/P1.q/-100
+= -100
+sync 1 P1/P1.r/-100
+= -200
+sync 1 P1/P1.q/-100?
+= -100
+sync 1 -P1.p -P1.r -P1.q
+= 0
+connection 2
+new 2 Q2
+= 0 0
+= 0 0
+name 2
+remove 1
+= 0 0
+remove 2
+= 0 0
+
+# main 19 file with 2 x 100 into account 0; file with 2 x 100 into account 0; file with 1 x 100 into account 0; refund pending p 100 in X; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (2 without bank name); cancel p (both sync)
+connection 1
+new 1 P1
+= 0
+name 1
+import 0 100 100
+= 200
+import 0 100 100
+= 200
+import 0 100
+= 200
+sync 1 P1/P1.p/-100?
+= 200
+connection 2
+new 2 Q2
+new 2 R2
+= 200 0 0
+sync 2 Q2/Q2.p/-100?
+= 200 0 0
+sync 1 -P1.p
+= 200 0 0
+sync 2 -Q2.p
+= 200 0 0
+
+# main 20 refund p 100 in Y; pending again p; posts another day p; buy q pending 100 in Y; pending again p
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100
+= 0 -100
+sync 1 P2/P2.p/-100?
+= 0 0
+sync 1 P2/P2.p/-100@1
+= 0 -100
+sync 1 P2/P2.q/100?
+= 0 -100
+sync 1 P2/P2.p/-100?@1
+= 0 0
+
+# main 21 refund p 100 in X; another day for p; cancel p; refund q 100 in Y; cancel q; file with 1 x 100 into account 1; refund r 100 in X; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 1}
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/-100
+= -100 0
+sync 1 P1/P1.p/-100@1
+= -100 0
+sync 1 -P1.p
+= 0 0
+sync 1 P2/P2.q/-100
+= 0 -100
+sync 1 -P2.q
+= 0 0
+import 1 100
+= 0 100
+sync 1 P1/P1.r/-100
+= -100 100
+remove 1
+= -100 100
+connection 2
+open 1 2 Q2
+= -100 100
+sync 2 Q2/Q2.r/-100
+= -100 0
+name 2
+
+# main 22 refund pending p 100 in X; another day for p; refund q 100 in Z; cancel p; pending again q; another day for q
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/-100?
+= 0 0 0
+sync 1 P1/P1.p/-100?@1
+= 0 0 0
+sync 1 P3/P3.q/-100
+= 0 0 -100
+sync 1 -P1.p
+= 0 0 -100
+sync 1 P3/P3.q/-100?
+= 0 0 0
+sync 1 P3/P3.q/-100?@1
+= 0 0 0
+
+# main 23 refund pending p 100 in X; refund q 100 in Z; posts p; connect 2 listing {'Y': 'R2'}, {'R2': None} (1 without bank name); refund r 100 in X (only 2 syncs); pending again r (only 1 syncs); another day for p (only 2 syncs); pending again q (only 1 syncs); another day for p (only 1 syncs)
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+sync 1 P1/P1.p/-100?
+= 0 0 0
+sync 1 P3/P3.q/-100
+= 0 0 -100
+sync 1 P1/P1.p/-100
+= -100 0 -100
+connection 2
+new 2 R2
+= -100 0 -100 0
+= -100 0 -100 0
+name 2
+= -100 0 -100 0
+sync 1 P1/P1.r/-100?
+= -100 0 -100 0
+= -100 0 -100 0
+sync 1 P1/P1.p/-100@1 P3/P3.q/-100?
+= -100 0 0 0
+sync 1 P1/P1.p/-100
+= -100 0 0 0
+
+# main 24 buy p pending 100 in X; posts p; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (1 without bank name); file with 1 x 100 into account 4; remove 1; buy q pending 100 in X; file with 2 x 100 into account 2; another day for q; refund r 100 in Y
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+sync 1 P1/P1.p/100?
+= 0 0 0
+sync 1 P1/P1.p/100
+= 100 0 0
+connection 2
+new 2 Q2
+new 2 R2
+= 100 0 0 0 0
+sync 2 Q2/Q2.p/100
+= 100 0 0 100 0
+name 2
+import 4 100
+= 100 0 0 100 100
+remove 1
+= 100 0 0 100 100
+sync 2 Q2/Q2.q/100?
+= 100 0 0 100 100
+import 2 100 100
+= 100 0 200 100 100
+sync 2 Q2/Q2.q/100?@1
+= 100 0 200 100 100
+sync 2 R2/R2.r/-100
+= 100 0 200 100 0
+
+# main 25 buy p pending 100 in X; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; buy q 100 in Y; another day for q; refund r 100 in Y; another day for r; another day for r
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100?
+= 0
+remove 1
+= 0
+connection 2
+open 0 2 R2
+= 0
+= 0
+name 2
+sync 2 R2/R2.q/100
+= 100
+sync 2 R2/R2.q/100@1
+= 100
+sync 2 R2/R2.r/-100
+= 0
+sync 2 R2/R2.r/-100@1
+= 0
+sync 2 R2/R2.r/-100
+= 0
+
+# main 26 refund pending p 100 in X; file with 1 x 100 into account 0; cancel p; buy q pending 100 in Y; buy r pending 100 in Y; another day for r; file with 1 x 100 into account 0
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/-100?
+= 0 0
+import 0 100
+= 100 0
+sync 1 -P1.p
+= 100 0
+sync 1 P2/P2.q/100?
+= 100 0
+sync 1 P2/P2.r/100?
+= 100 0
+sync 1 P2/P2.r/100?@1
+= 100 0
+import 0 100
+= 100 0
+
+# main 27 refund pending p 100 in Y; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': None}; remove 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100?
+= 0 0
+remove 1
+= 0 0
+connection 2
+new 2 R2
+= 0 0 0
+sync 2 R2/R2.p/-100?
+= 0 0 0
+name 2
+remove 2
+= 0 0 0
+
+# main 28 file with 2 x 100 into account 1; refund p 100 in X; cancel p; refund pending q 100 in Y; another day for q; cancel q; remove 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+import 1 100 100
+= 0 200
+sync 1 P1/P1.p/-100
+= -100 200
+sync 1 -P1.p
+= 0 200
+sync 1 P2/P2.q/-100?
+= 0 200
+sync 1 P2/P2.q/-100?@1
+= 0 200
+sync 1 -P2.q
+= 0 200
+remove 1
+= 0 200
+
+# main 29 buy p 100 in X; buy q 100 in Z; pending again p; refund r 100 in X; cancel q; remove 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+sync 1 P3/P3.q/100
+= 100 0 100
+sync 1 P1/P1.p/100?
+= 0 0 100
+sync 1 P1/P1.r/-100
+= -100 0 100
+sync 1 -P3.q
+= -100 0 0
+remove 1
+= -100 0 0
+
+# main 30 buy p 100 in X; cancel p; file with 1 x 100 into account 2; buy q pending 100 in Y; buy r pending 100 in X; file with 1 x 100 into account 1; file with 1 x 100 into account 2; another day for q
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+sync 1 -P1.p
+= 0 0 0
+import 2 100
+= 0 0 100
+sync 1 P2/P2.q/100?
+= 0 0 100
+sync 1 P1/P1.r/100?
+= 0 0 100
+import 1 100
+= 0 100 100
+import 2 100
+= 0 100 100
+sync 1 P2/P2.q/100?@1
+= 0 100 100
+
+# main 31 refund pending p 100 in Y; cancel p; buy q 100 in Z; cancel q; refund pending r 100 in Z; posts r; another day for r
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/-100?
+= 0 0 0
+sync 1 -P2.p
+= 0 0 0
+sync 1 P3/P3.q/100
+= 0 0 100
+sync 1 -P3.q
+= 0 0 0
+sync 1 P3/P3.r/-100?
+= 0 0 0
+sync 1 P3/P3.r/-100
+= 0 0 -100
+sync 1 P3/P3.r/-100@1
+= 0 0 -100
+
+# main 32 refund pending p 100 in X; cancel p; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; refund q 100 in X; pending again q; refund pending r 100 in X; posts r
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100?
+= 0
+sync 1 -P1.p
+= 0
+remove 1
+= 0
+connection 2
+new 2 Q2
+= 0 0
+= 0 0
+name 2
+sync 2 Q2/Q2.q/-100
+= 0 -100
+sync 2 Q2/Q2.q/-100?
+= 0 0
+sync 2 Q2/Q2.r/-100?
+= 0 0
+sync 2 Q2/Q2.r/-100
+= 0 -100
+
+# main 33 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; connect 3 listing {'Y': 'R3'}, {'R3': None} (2 without bank name); refund pending p 100 in X (only 3 syncs); buy q 100 in Y (only 3 syncs); remove 3
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+= 0
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0
+= 0 0
+connection 3
+new 3 R3
+= 0 0 0
+= 0 0 0
+name 3
+= 0 0 0
+sync 3 R3/R3.q/100
+= 0 0 100
+remove 3
+= 0 0 100
+name 2
+
+# main 34 file with 2 x 100 into account 0; buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 0}; file with 2 x 100 into account 0; another day for p; file with 1 x 100 into account 0; buy q 100 in X
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+import 0 100 100
+= 200 0
+sync 1 P1/P1.p/100
+= 200 0
+remove 1
+= 200 0
+connection 2
+open 0 2 Q2
+= 200 0
+sync 2 Q2/Q2.p/100
+= 200 0
+name 2
+import 0 100 100
+= 200 0
+sync 2 Q2/Q2.p/100@1
+= 300 0
+import 0 100
+= 300 0
+sync 2 Q2/Q2.q/100
+= 300 0
+
+# main 35 file with 1 x 100 into account 2; buy p 100 in Y; connect 2 listing {'X': 'Q2'}, {'Q2': None} (2 without bank name); refund pending q 100 in Y (only 2 syncs); buy r pending 100 in Z (only 1 syncs); file with 1 x 100 into account 2; pending again p (only 1 syncs); file with 2 x 100 into account 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+import 2 100
+= 0 0 100
+sync 1 P2/P2.p/100
+= 0 100 100
+connection 2
+new 2 Q2
+= 0 100 100 0
+= 0 100 100 0
+= 0 100 100 0
+sync 1 P2/P2.q/-100? P3/P3.r/100?
+= 0 100 100 0
+import 2 100
+= 0 100 100 0
+sync 1 P2/P2.p/100?
+= 0 0 100 0
+import 1 100 100
+= 0 200 100 0
+
+# main 36 refund p 100 in X; cancel p; buy q 100 in X; another day for q; cancel q; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 0}; remove 2
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100
+= -100
+sync 1 -P1.p
+= 0
+sync 1 P1/P1.q/100
+= 100
+sync 1 P1/P1.q/100@1
+= 100
+sync 1 -P1.q
+= 0
+remove 1
+= 0
+connection 2
+open 0 2 Q2
+= 0
+= 0
+name 2
+remove 2
+= 0
+
+# main 37 refund pending p 100 in Y; posts another day p; cancel p; refund q 100 in X; pending again q; cancel q; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100?
+= 0 0
+sync 1 P2/P2.p/-100@1
+= 0 -100
+sync 1 -P2.p
+= 0 0
+sync 1 P1/P1.q/-100
+= -100 0
+sync 1 P1/P1.q/-100?
+= 0 0
+sync 1 -P1.q
+= 0 0
+remove 1
+= 0 0
+connection 2
+new 2 Q2
+= 0 0 0
+= 0 0 0
+name 2
+
+# main 38 buy p pending 100 in Z; posts p; another day for p; file with 1 x 100 into account 2; refund pending q 100 in X; refund pending r 100 in Y; pending again p; cancel p
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100?
+= 0 0 0
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 P3/P3.p/100@1
+= 0 0 100
+import 2 100
+= 0 0 200
+sync 1 P1/P1.q/-100?
+= 0 0 200
+sync 1 P2/P2.r/-100?
+= 0 0 200
+sync 1 P3/P3.p/100?@1
+= 0 0 100
+sync 1 -P3.p
+= 0 0 100
+
+# main 39 refund pending p 100 in Z; another day for p; posts p; cancel p; refund pending q 100 in X
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/-100?
+= 0 0 0
+sync 1 P3/P3.p/-100?@1
+= 0 0 0
+sync 1 P3/P3.p/-100@1
+= 0 0 -100
+sync 1 -P3.p
+= 0 0 0
+sync 1 P1/P1.q/-100?
+= 0 0 0
+
+# main 40 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; refund pending p 100 in Y; cancel p; remove 2
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+= 0
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0
+= 0 0
+name 2
+sync 2 R2/R2.p/-100?
+= 0 0
+sync 2 -R2.p
+= 0 0
+remove 2
+= 0 0
+
+# main 41 refund pending p 100 in X; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': None}; refund pending q 100 in Y; refund pending r 100 in Y; file with 2 x 100 into account 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/-100?
+= 0 0
+remove 1
+= 0 0
+connection 2
+new 2 R2
+= 0 0 0
+= 0 0 0
+name 2
+sync 2 R2/R2.q/-100?
+= 0 0 0
+sync 2 R2/R2.r/-100?
+= 0 0 0
+import 1 100 100
+= 0 200 0
+
+# main 42 buy p pending 100 in Y; buy q pending 100 in X; refund r 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': 1}; another day for q; remove 2; connect 3 listing {'Y': 'R3'}, {'R3': 0}
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100?
+= 0 0
+sync 1 P1/P1.q/100?
+= 0 0
+sync 1 P1/P1.r/-100
+= -100 0
+remove 1
+= -100 0
+connection 2
+open 0 2 Q2
+open 1 2 R2
+= -100 0
+sync 2 Q2/Q2.q/100? Q2/Q2.r/-100 R2/R2.p/100?
+= -100 0
+name 2
+sync 2 Q2/Q2.q/100?@1
+= -100 0
+remove 2
+= -100 0
+connection 3
+open 0 3 R3
+= -100 0
+sync 3 R3/R3.p/100?
+= -100 0
+name 3
+
+# main 43 refund p 100 in Z; buy q pending 100 in X; buy r pending 100 in X; file with 1 x 100 into account 2; posts r; cancel q then r in one sync; file with 1 x 100 into account 2; cancel p
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/-100
+= 0 0 -100
+sync 1 P1/P1.q/100?
+= 0 0 -100
+sync 1 P1/P1.r/100?
+= 0 0 -100
+import 2 100
+= 0 0 0
+sync 1 P1/P1.r/100
+= 100 0 0
+sync 1 -P1.q -P1.r
+= 0 0 0
+import 2 100
+= 0 0 0
+sync 1 -P3.p
+= 0 0 100
+
+# main 44 connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (2 without bank name); buy p 100 in Z (both sync); another day for p (only 1 syncs); pending again p (both sync); another day for p (only 1 syncs)
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0 0 0
+= 0 0 0 0 0
+sync 1 P3/P3.p/100
+= 0 0 100 0 0
+= 0 0 100 0 0
+sync 1 P3/P3.p/100@1
+= 0 0 100 0 0
+sync 1 P3/P3.p/100?@1
+= 0 0 0 0 0
+= 0 0 0 0 0
+sync 1 P3/P3.p/100?
+= 0 0 0 0 0
+
+# main 45 refund p 100 in X; remove 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100
+= -100
+remove 1
+= -100
+
+# main 46 refund pending p 100 in X; refund pending q 100 in X; refund pending r 100 in X; cancel q then r then p in one sync; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': None}; remove 2; file with 2 x 100 into account 0
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100?
+= 0
+sync 1 P1/P1.q/-100?
+= 0
+sync 1 P1/P1.r/-100?
+= 0
+sync 1 -P1.q -P1.r -P1.p
+= 0
+remove 1
+= 0
+connection 2
+new 2 R2
+= 0 0
+= 0 0
+name 2
+remove 2
+= 0 0
+import 0 100 100
+= 200 0
+
+# main 47 buy p 100 in X; buy q 100 in X; pending again q; posts q; another day for q; refund pending r 100 in X
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+sync 1 P1/P1.q/100?
+= 100
+sync 1 P1/P1.q/100
+= 200
+sync 1 P1/P1.q/100@1
+= 200
+sync 1 P1/P1.r/-100?
+= 200
+
+# main 48 refund p 100 in Y; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; cancel p; buy q 100 in Y; remove 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100
+= 0 -100
+remove 1
+= 0 -100
+connection 2
+open 0 2 R2
+= 0 -100
+sync 2 R2/R2.p/-100
+= -100 -100
+name 2
+sync 2 -R2.p
+= 0 -100
+sync 2 R2/R2.q/100
+= 100 -100
+remove 2
+= 100 -100
+
+# main 49 refund pending p 100 in Y; file with 1 x 100 into account 1; refund pending q 100 in Y; another day for p; refund r 100 in Y; file with 2 x 100 into account 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100?
+= 0 0
+import 1 100
+= 0 100
+sync 1 P2/P2.q/-100?
+= 0 100
+sync 1 P2/P2.p/-100?@1
+= 0 100
+sync 1 P2/P2.r/-100
+= 0 0
+import 1 100 100
+= 0 100
+
+# main 50 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 2, 'R2': 1}; buy p pending 100 in Y; file with 1 x 100 into account 0; refund q 100 in X
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+= 0 0 0
+connection 2
+open 2 2 Q2
+open 1 2 R2
+= 0 0 0
+= 0 0 0
+name 2
+sync 2 R2/R2.p/100?
+= 0 0 0
+import 0 100
+= 100 0 0
+sync 2 Q2/Q2.q/-100
+= 100 0 -100
+
+# main 51 buy p pending 100 in X; refund q 100 in X; pending again q; cancel p then q in one sync; buy r 100 in X; another day for r; file with 2 x 100 into account 0
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100?
+= 0
+sync 1 P1/P1.q/-100
+= -100
+sync 1 P1/P1.q/-100?
+= 0
+sync 1 -P1.p -P1.q
+= 0
+sync 1 P1/P1.r/100
+= 100
+sync 1 P1/P1.r/100@1
+= 100
+import 0 100 100
+= 300
+
+# main 52 file with 2 x 100 into account 1; connect 2 listing {'Y': 'R2'}, {'R2': None} (1 without bank name); file with 2 x 100 into account 1; refund pending p 100 in X (both sync); file with 2 x 100 into account 0; refund q 100 in Y (both sync); cancel p (only 2 syncs); cancel q (only 1 syncs); buy r pending 100 in X (both sync)
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+import 1 100 100
+= 0 200
+connection 2
+new 2 R2
+= 0 200 0
+= 0 200 0
+name 2
+import 1 100 100
+= 0 200 0
+sync 1 P1/P1.p/-100?
+= 0 200 0
+= 0 200 0
+import 0 100 100
+= 200 200 0
+sync 1 P2/P2.q/-100
+= 200 100 0
+sync 2 R2/R2.q/-100
+= 200 100 -100
+= 200 100 -100
+sync 1 -P1.p -P2.q
+= 200 200 -100
+sync 1 P1/P1.r/100?
+= 200 200 -100
+sync 2 -R2.q
+= 200 200 0
+
+# main 53 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 2}; remove 2; file with 2 x 100 into account 3; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 0, 'R3': 3}; refund pending p 100 in X; posts another day p
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+= 0 0 0
+connection 2
+new 2 Q2
+open 2 2 R2
+= 0 0 0 0
+= 0 0 0 0
+name 2
+remove 2
+= 0 0 0 0
+import 3 100 100
+= 0 0 0 200
+connection 3
+open 0 3 Q3
+open 3 3 R3
+= 0 0 0 200
+= 0 0 0 200
+name 3
+sync 3 Q3/Q3.p/-100?
+= 0 0 0 200
+sync 3 Q3/Q3.p/-100@1
+= -100 0 0 200
+
+# main 54 file with 2 x 100 into account 0; refund pending p 100 in X; posts p; cancel p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; file with 2 x 100 into account 0; refund pending q 100 in X; posts another day q
+connection 1
+new 1 P1
+= 0
+name 1
+import 0 100 100
+= 200
+sync 1 P1/P1.p/-100?
+= 200
+sync 1 P1/P1.p/-100
+= 100
+sync 1 -P1.p
+= 200
+remove 1
+= 200
+connection 2
+new 2 Q2
+open 0 2 R2
+= 200 0
+= 200 0
+name 2
+import 0 100 100
+= 200 0
+sync 2 Q2/Q2.q/-100?
+= 200 0
+sync 2 Q2/Q2.q/-100@1
+= 200 -100
+
+# main 55 refund p 100 in Y; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; another day for p; another day for p
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100
+= 0 -100
+remove 1
+= 0 -100
+connection 2
+open 0 2 R2
+= 0 -100
+sync 2 R2/R2.p/-100
+= -100 -100
+name 2
+sync 2 R2/R2.p/-100@1
+= -100 -100
+sync 2 R2/R2.p/-100
+= -100 -100
+
+# main 56 refund p 100 in Y; buy q 100 in Y; refund pending r 100 in X; cancel p then r in one sync; pending again q; file with 1 x 100 into account 0; remove 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100
+= 0 -100
+sync 1 P2/P2.q/100
+= 0 0
+sync 1 P1/P1.r/-100?
+= 0 0
+sync 1 -P2.p -P1.r
+= 0 100
+sync 1 P2/P2.q/100?
+= 0 0
+import 0 100
+= 100 0
+remove 1
+= 100 0
+
+# main 57 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; refund pending p 100 in Y; file with 1 x 100 into account 0; another day for p; buy q pending 100 in X; remove 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+= 0 0 0
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0 0 0
+= 0 0 0 0 0
+name 2
+sync 2 R2/R2.p/-100?
+= 0 0 0 0 0
+import 0 100
+= 100 0 0 0 0
+sync 2 R2/R2.p/-100?@1
+= 100 0 0 0 0
+sync 2 Q2/Q2.q/100?
+= 100 0 0 0 0
+remove 2
+= 100 0 0 0 0
+
+# main 58 file with 1 x 100 into account 0; buy p 100 in X; buy q 100 in X; file with 2 x 100 into account 0; refund pending r 100 in X; another day for p
+connection 1
+new 1 P1
+= 0
+name 1
+import 0 100
+= 100
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+import 0 100 100
+= 200
+sync 1 P1/P1.r/-100?
+= 200
+sync 1 P1/P1.p/100@1
+= 300
+
+# main 59 file with 1 x 100 into account 1; file with 2 x 100 into account 2; buy p 100 in Y; cancel p; refund pending q 100 in X
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+import 1 100
+= 0 100 0
+import 2 100 100
+= 0 100 200
+sync 1 P2/P2.p/100
+= 0 100 200
+sync 1 -P2.p
+= 0 100 200
+sync 1 P1/P1.q/-100?
+= 0 100 200
+
+# main 60 buy p pending 100 in Y; file with 2 x 100 into account 2; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (1 without bank name); posts p (both sync); cancel p (only 2 syncs); refund pending q 100 in Y (both sync); refund r 100 in Y (only 2 syncs)
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+sync 1 P2/P2.p/100?
+= 0 0 0
+import 2 100 100
+= 0 0 200
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 200 0 0
+sync 2 R2/R2.p/100?
+= 0 0 200 0 0
+name 2
+sync 1 P2/P2.p/100
+= 0 100 200 0 0
+sync 2 R2/R2.p/100
+= 0 100 200 0 100
+sync 2 -R2.p
+= 0 100 200 0 0
+sync 1 -P2.p P2/P2.q/-100?
+= 0 0 200 0 0
+sync 2 R2/R2.q/-100?
+= 0 0 200 0 0
+sync 2 R2/R2.r/-100
+= 0 0 200 0 -100
+
+# main 61 remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 0}; refund p 100 in X; cancel p; remove 2; connect 3 listing {'Y': 'R3'}, {'R3': None}
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+= 0
+connection 2
+open 0 2 Q2
+= 0
+= 0
+name 2
+sync 2 Q2/Q2.p/-100
+= -100
+sync 2 -Q2.p
+= 0
+remove 2
+= 0
+connection 3
+new 3 R3
+= 0 0
+= 0 0
+name 3
+
+# main 62 buy p pending 100 in Y; posts p; pending again p; file with 1 x 100 into account 0; file with 1 x 100 into account 0; refund q 100 in X; file with 2 x 100 into account 0; buy r pending 100 in Y
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100?
+= 0 0
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P2/P2.p/100?
+= 0 0
+import 0 100
+= 100 0
+import 0 100
+= 100 0
+sync 1 P1/P1.q/-100
+= 0 0
+import 0 100 100
+= 100 0
+sync 1 P2/P2.r/100?
+= 100 0
+
+# main 63 refund pending p 100 in X; refund pending q 100 in X; refund pending r 100 in Z; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 2}; remove 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': None, 'R3': None}; posts p; pending again p
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/-100?
+= 0 0 0
+sync 1 P1/P1.q/-100?
+= 0 0 0
+sync 1 P3/P3.r/-100?
+= 0 0 0
+remove 1
+= 0 0 0
+connection 2
+open 2 2 R2
+= 0 0 0
+= 0 0 0
+name 2
+remove 2
+= 0 0 0
+connection 3
+new 3 Q3
+new 3 R3
+= 0 0 0 0 0
+sync 3 Q3/Q3.p/-100? Q3/Q3.q/-100?
+= 0 0 0 0 0
+name 3
+sync 3 Q3/Q3.p/-100
+= 0 0 0 -100 0
+sync 3 Q3/Q3.p/-100?
+= 0 0 0 0 0
+
+# main 64 refund p 100 in X; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; pending again p; connect 3 listing {'X': 'Q3'}, {'Q3': 1} (2 without bank name)
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/-100
+= -100 0
+remove 1
+= -100 0
+connection 2
+new 2 Q2
+= -100 0 0
+sync 2 Q2/Q2.p/-100
+= -100 0 -100
+sync 2 Q2/Q2.p/-100?
+= -100 0 0
+connection 3
+open 1 3 Q3
+= -100 0 0
+sync 3 Q3/Q3.p/-100?
+= -100 0 0
+name 3
+
+# main 65 buy p pending 100 in Y; refund pending q 100 in Y; refund r 100 in Z; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 1}; remove 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100?
+= 0 0 0
+sync 1 P2/P2.q/-100?
+= 0 0 0
+sync 1 P3/P3.r/-100
+= 0 0 -100
+remove 1
+= 0 0 -100
+connection 2
+open 1 2 Q2
+= 0 0 -100
+= 0 0 -100
+name 2
+remove 2
+= 0 0 -100
+
+# main 66 refund pending p 100 in X; file with 2 x 100 into account 0; posts another day p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; buy q 100 in Y; buy r pending 100 in Y; remove 2
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100?
+= 0
+import 0 100 100
+= 200
+sync 1 P1/P1.p/-100@1
+= 100
+remove 1
+= 100
+connection 2
+open 0 2 Q2
+new 2 R2
+= 100 0
+sync 2 Q2/Q2.p/-100@1
+= 100 0
+name 2
+sync 2 R2/R2.q/100
+= 100 100
+sync 2 R2/R2.r/100?
+= 100 100
+remove 2
+= 100 100
+
+# main 67 refund p 100 in X; another day for p; another day for p; pending again p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; posts p; remove 2; connect 3 listing {'X': 'Q3'}, {'Q3': 1}
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100
+= -100
+sync 1 P1/P1.p/-100@1
+= -100
+sync 1 P1/P1.p/-100
+= -100
+sync 1 P1/P1.p/-100?
+= 0
+remove 1
+= 0
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0
+sync 2 Q2/Q2.p/-100?
+= 0 0 0
+name 2
+sync 2 Q2/Q2.p/-100
+= 0 -100 0
+remove 2
+= 0 -100 0
+connection 3
+open 1 3 Q3
+= 0 -100 0
+sync 3 Q3/Q3.p/-100
+= 0 -100 0
+name 3
+
+# main 68 buy p 100 in Y; cancel p; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 1}; refund pending q 100 in Y; posts another day q; remove 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 -P2.p
+= 0 0
+remove 1
+= 0 0
+connection 2
+open 1 2 R2
+= 0 0
+= 0 0
+name 2
+sync 2 R2/R2.q/-100?
+= 0 0
+sync 2 R2/R2.q/-100@1
+= 0 -100
+remove 2
+= 0 -100
+
+# main 69 refund p 100 in Y; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': None}; pending again p; buy q pending 100 in X; refund r 100 in Y; another day for r
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100
+= 0 -100
+remove 1
+= 0 -100
+connection 2
+open 1 2 Q2
+new 2 R2
+= 0 -100 0
+sync 2 R2/R2.p/-100
+= 0 -100 -100
+name 2
+sync 2 R2/R2.p/-100?
+= 0 -100 0
+sync 2 Q2/Q2.q/100?
+= 0 -100 0
+sync 2 R2/R2.r/-100
+= 0 -100 -100
+sync 2 R2/R2.r/-100@1
+= 0 -100 -100
+
+# main 70 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': 1}; refund pending p 100 in Y; connect 3 listing {'X': 'Q3'}, {'Q3': 2} (2 without bank name); file with 2 x 100 into account 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+= 0 0 0
+connection 2
+open 0 2 Q2
+open 1 2 R2
+= 0 0 0
+= 0 0 0
+sync 2 R2/R2.p/-100?
+= 0 0 0
+connection 3
+open 2 3 Q3
+= 0 0 0
+= 0 0 0
+name 3
+import 1 100 100
+= 0 200 0
+
+# main 71 buy p 100 in Y; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': 1}; buy q pending 100 in X; refund r 100 in X
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+remove 1
+= 0 100
+connection 2
+open 0 2 Q2
+open 1 2 R2
+= 0 100
+sync 2 R2/R2.p/100
+= 0 100
+name 2
+sync 2 Q2/Q2.q/100?
+= 0 100
+sync 2 Q2/Q2.r/-100
+= -100 100
+
+# main 72 file with 1 x 100 into account 0; buy p 100 in Y; refund pending q 100 in Y; cancel p; refund pending r 100 in Y; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 0}; file with 1 x 100 into account 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+import 0 100
+= 100 0
+sync 1 P2/P2.p/100
+= 100 100
+sync 1 P2/P2.q/-100?
+= 100 100
+sync 1 -P2.p
+= 100 0
+sync 1 P2/P2.r/-100?
+= 100 0
+remove 1
+= 100 0
+connection 2
+open 0 2 Q2
+= 100 0
+= 100 0
+name 2
+import 1 100
+= 100 100
+
+# main 73 refund pending p 100 in Y; remove 1; file with 1 x 100 into account 1; file with 2 x 100 into account 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; file with 2 x 100 into account 0; remove 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100?
+= 0 0
+remove 1
+= 0 0
+import 1 100
+= 0 100
+import 1 100 100
+= 0 200
+connection 2
+open 0 2 R2
+= 0 200
+sync 2 R2/R2.p/-100?
+= 0 200
+name 2
+import 0 100 100
+= 200 200
+remove 2
+= 200 200
+
+# main 74 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': None}; remove 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 2, 'R3': None}; refund p 100 in Y
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+= 0 0
+connection 2
+open 1 2 Q2
+new 2 R2
+= 0 0 0
+= 0 0 0
+name 2
+remove 2
+= 0 0 0
+connection 3
+open 2 3 Q3
+new 3 R3
+= 0 0 0 0
+= 0 0 0 0
+name 3
+sync 3 R3/R3.p/-100
+= 0 0 0 -100
+
+# main 75 refund p 100 in X; cancel p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; buy q pending 100 in Y; another day for q
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100
+= -100
+sync 1 -P1.p
+= 0
+remove 1
+= 0
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0
+= 0 0
+name 2
+sync 2 R2/R2.q/100?
+= 0 0
+sync 2 R2/R2.q/100?@1
+= 0 0
+
+# main 76 buy p 100 in X; refund pending q 100 in X; cancel p then q in one sync; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 1}; remove 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P1/P1.q/-100?
+= 100 0
+sync 1 -P1.p -P1.q
+= 0 0
+remove 1
+= 0 0
+connection 2
+open 1 2 Q2
+= 0 0
+= 0 0
+name 2
+remove 2
+= 0 0
+
+# main 77 refund pending p 100 in X; refund pending q 100 in Y; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 1}; refund r 100 in Y; remove 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 3, 'R3': 0}
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/-100?
+= 0 0 0
+sync 1 P2/P2.q/-100?
+= 0 0 0
+remove 1
+= 0 0 0
+connection 2
+new 2 Q2
+open 1 2 R2
+= 0 0 0 0
+sync 2 Q2/Q2.p/-100? R2/R2.q/-100?
+= 0 0 0 0
+name 2
+sync 2 R2/R2.r/-100
+= 0 -100 0 0
+remove 2
+= 0 -100 0 0
+connection 3
+open 3 3 Q3
+open 0 3 R3
+= 0 -100 0 0
+sync 3 Q3/Q3.p/-100? R3/R3.q/-100? R3/R3.r/-100
+= -100 -100 0 0
+name 3
+
+# main 78 buy p pending 100 in X; posts another day p; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; refund pending q 100 in Y; cancel q
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100?
+= 0
+sync 1 P1/P1.p/100@1
+= 100
+remove 1
+= 100
+connection 2
+open 0 2 R2
+= 100
+= 100
+name 2
+sync 2 R2/R2.q/-100?
+= 100
+sync 2 -R2.q
+= 100
+
+# main 79 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 1}; buy p pending 100 in Y; remove 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': None, 'R3': None}; refund pending q 100 in Y; cancel p then q in one sync; remove 3
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+= 0 0
+connection 2
+open 1 2 R2
+= 0 0
+= 0 0
+name 2
+sync 2 R2/R2.p/100?
+= 0 0
+remove 2
+= 0 0
+connection 3
+new 3 Q3
+new 3 R3
+= 0 0 0 0
+sync 3 R3/R3.p/100?
+= 0 0 0 0
+name 3
+sync 3 R3/R3.q/-100?
+= 0 0 0 0
+sync 3 -R3.p -R3.q
+= 0 0 0 0
+remove 3
+= 0 0 0 0
+
+# main 80 refund pending p 100 in X; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': None}; refund q 100 in Y; cancel q; remove 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 0, 'R3': None}; cancel p; remove 3
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100?
+= 0
+remove 1
+= 0
+connection 2
+new 2 R2
+= 0 0
+= 0 0
+name 2
+sync 2 R2/R2.q/-100
+= 0 -100
+sync 2 -R2.q
+= 0 0
+remove 2
+= 0 0
+connection 3
+open 0 3 Q3
+new 3 R3
+= 0 0 0
+sync 3 Q3/Q3.p/-100?
+= 0 0 0
+name 3
+sync 3 -Q3.p
+= 0 0 0
+remove 3
+= 0 0 0
+
+# main 81 refund p 100 in Y; refund pending q 100 in Y; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': 0}; refund pending r 100 in Y; cancel r then p then q in one sync; file with 1 x 100 into account 0
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100
+= 0 -100
+sync 1 P2/P2.q/-100?
+= 0 -100
+remove 1
+= 0 -100
+connection 2
+open 1 2 Q2
+open 0 2 R2
+= 0 -100
+sync 2 R2/R2.p/-100 R2/R2.q/-100?
+= -100 -100
+name 2
+sync 2 R2/R2.r/-100?
+= -100 -100
+sync 2 -R2.r -R2.p -R2.q
+= 0 -100
+import 0 100
+= 100 -100
+
+# main 82 buy p 100 in Z; another day for p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': None}; file with 1 x 100 into account 2; remove 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 P3/P3.p/100@1
+= 0 0 100
+remove 1
+= 0 0 100
+connection 2
+open 1 2 Q2
+new 2 R2
+= 0 0 100 0
+= 0 0 100 0
+name 2
+import 2 100
+= 0 0 200 0
+remove 2
+= 0 0 200 0
+
+# main 83 refund p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; cancel p; remove 2; file with 1 x 100 into account 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/-100
+= -100 0 0
+remove 1
+= -100 0 0
+connection 2
+open 0 2 Q2
+new 2 R2
+= -100 0 0 0
+sync 2 Q2/Q2.p/-100
+= -100 0 0 0
+name 2
+sync 2 -Q2.p
+= 0 0 0 0
+remove 2
+= 0 0 0 0
+import 1 100
+= 0 100 0 0
+
+# main 84 file with 1 x 100 into account 0; remove 1; file with 1 x 100 into account 1; file with 1 x 100 into account 0; connect 2 listing {'Y': 'R2'}, {'R2': 0}; refund pending p 100 in Y; posts p
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+import 0 100
+= 100 0
+remove 1
+= 100 0
+import 1 100
+= 100 100
+import 0 100
+= 100 100
+connection 2
+open 0 2 R2
+= 100 100
+= 100 100
+name 2
+sync 2 R2/R2.p/-100?
+= 100 100
+sync 2 R2/R2.p/-100
+= 0 100
+
+# main 85 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': 2}; buy p 100 in Y; pending again p; another day for p; file with 1 x 100 into account 0; another day for p; file with 2 x 100 into account 0; file with 2 x 100 into account 0
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+= 0 0 0
+connection 2
+open 1 2 Q2
+open 2 2 R2
+= 0 0 0
+= 0 0 0
+name 2
+sync 2 R2/R2.p/100
+= 0 0 100
+sync 2 R2/R2.p/100?
+= 0 0 0
+sync 2 R2/R2.p/100?@1
+= 0 0 0
+import 0 100
+= 100 0 0
+sync 2 R2/R2.p/100?
+= 100 0 0
+import 0 100 100
+= 200 0 0
+import 0 100 100
+= 200 0 0
+
+# main 86 refund pending p 100 in Y; file with 1 x 100 into account 0; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': 0}; refund q 100 in X
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/-100?
+= 0 0
+import 0 100
+= 100 0
+remove 1
+= 100 0
+connection 2
+open 1 2 Q2
+open 0 2 R2
+= 100 0
+sync 2 R2/R2.p/-100?
+= 100 0
+name 2
+sync 2 Q2/Q2.q/-100
+= 100 -100
+
+# main 87 refund p 100 in X; file with 2 x 100 into account 0; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; pending again p; file with 2 x 100 into account 1; remove 2; file with 1 x 100 into account 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100
+= -100
+import 0 100 100
+= 100
+remove 1
+= 100
+connection 2
+new 2 Q2
+open 0 2 R2
+= 100 0
+sync 2 Q2/Q2.p/-100
+= 100 -100
+name 2
+sync 2 Q2/Q2.p/-100?
+= 100 0
+import 1 100 100
+= 100 200
+remove 2
+= 100 200
+import 1 100
+= 100 200
+
+# main 88 file with 1 x 100 into account 0; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': 2}; buy p 100 in X; file with 2 x 100 into account 2; refund pending q 100 in X
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+import 0 100
+= 100 0 0
+remove 1
+= 100 0 0
+connection 2
+open 1 2 Q2
+open 2 2 R2
+= 100 0 0
+= 100 0 0
+name 2
+sync 2 Q2/Q2.p/100
+= 100 100 0
+import 2 100 100
+= 100 100 200
+sync 2 Q2/Q2.q/-100?
+= 100 100 200
+
+# main 89 refund pending p 100 in X; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; buy q 100 in Y; refund r 100 in Y; cancel r; file with 1 x 100 into account 0; cancel q
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100?
+= 0
+remove 1
+= 0
+connection 2
+open 0 2 R2
+= 0
+= 0
+name 2
+sync 2 R2/R2.q/100
+= 100
+sync 2 R2/R2.r/-100
+= 0
+sync 2 -R2.r
+= 100
+import 0 100
+= 100
+sync 2 -R2.q
+= 100
+
+# main 90 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; buy p 100 in X; pending again p; posts another day p; refund pending q 100 in X; file with 1 x 100 into account 0
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+= 0 0
+connection 2
+new 2 Q2
+open 0 2 R2
+= 0 0 0
+= 0 0 0
+name 2
+sync 2 Q2/Q2.p/100
+= 0 0 100
+sync 2 Q2/Q2.p/100?
+= 0 0 0
+sync 2 Q2/Q2.p/100@1
+= 0 0 100
+sync 2 Q2/Q2.q/-100?
+= 0 0 100
+import 0 100
+= 100 0 100
+
+# main 91 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; buy p pending 100 in Y; another day for p; cancel p; buy q 100 in Y; file with 2 x 100 into account 1; buy r pending 100 in Y
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+= 0 0 0
+connection 2
+open 0 2 R2
+= 0 0 0
+= 0 0 0
+name 2
+sync 2 R2/R2.p/100?
+= 0 0 0
+sync 2 R2/R2.p/100?@1
+= 0 0 0
+sync 2 -R2.p
+= 0 0 0
+sync 2 R2/R2.q/100
+= 100 0 0
+import 1 100 100
+= 100 200 0
+sync 2 R2/R2.r/100?
+= 100 200 0
+
+# main 92 refund p 100 in X; file with 1 x 100 into account 0; cancel p; refund pending q 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; posts q
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/-100
+= -100
+import 0 100
+= 0
+sync 1 -P1.p
+= 100
+sync 1 P1/P1.q/-100?
+= 100
+remove 1
+= 100
+connection 2
+new 2 Q2
+open 0 2 R2
+= 100 0
+sync 2 Q2/Q2.q/-100?
+= 100 0
+name 2
+sync 2 Q2/Q2.q/-100
+= 100 -100
+
+# main 93 remove 1; file with 1 x 100 into account 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': None}; buy p pending 100 in Y; refund pending q 100 in Y; file with 1 x 100 into account 1; cancel p then q in one sync
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+= 0 0
+import 1 100
+= 0 100
+connection 2
+open 1 2 Q2
+new 2 R2
+= 0 100 0
+= 0 100 0
+name 2
+sync 2 R2/R2.p/100?
+= 0 100 0
+sync 2 R2/R2.q/-100?
+= 0 100 0
+import 1 100
+= 0 100 0
+sync 2 -R2.p -R2.q
+= 0 100 0
+
+# main 94 file with 1 x 100 into account 1; refund p 100 in Y; another day for p; another day for p; buy q 100 in Y; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 1}
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+import 1 100
+= 0 100 0
+sync 1 P2/P2.p/-100
+= 0 0 0
+sync 1 P2/P2.p/-100@1
+= 0 0 0
+sync 1 P2/P2.p/-100
+= 0 0 0
+sync 1 P2/P2.q/100
+= 0 0 0
+remove 1
+= 0 0 0
+connection 2
+new 2 Q2
+open 1 2 R2
+= 0 0 0 0
+sync 2 R2/R2.p/-100 R2/R2.q/100
+= 0 0 0 0
+name 2
+
+# main 95 file with 2 x 100 into account 1; buy p pending 100 in Y; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; posts another day p; file with 2 x 100 into account 0; remove 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': None, 'R3': None}
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+import 1 100 100
+= 0 200
+sync 1 P2/P2.p/100?
+= 0 200
+remove 1
+= 0 200
+connection 2
+open 0 2 R2
+= 0 200
+sync 2 R2/R2.p/100?
+= 0 200
+name 2
+sync 2 R2/R2.p/100@1
+= 100 200
+import 0 100 100
+= 300 200
+remove 2
+= 300 200
+connection 3
+new 3 Q3
+new 3 R3
+= 300 200 0 0
+sync 3 R3/R3.p/100@1
+= 300 200 0 100
+name 3
+
+# main 96 file with 2 x 100 into account 1; refund pending p 100 in Y; cancel p; buy q pending 100 in Y; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 1}; cancel q; remove 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+import 1 100 100
+= 0 200
+sync 1 P2/P2.p/-100?
+= 0 200
+sync 1 -P2.p
+= 0 200
+sync 1 P2/P2.q/100?
+= 0 200
+remove 1
+= 0 200
+connection 2
+new 2 Q2
+open 1 2 R2
+= 0 200 0
+sync 2 R2/R2.q/100?
+= 0 200 0
+name 2
+sync 2 -R2.q
+= 0 200 0
+remove 2
+= 0 200 0
+
+# main 97 remove 1; file with 2 x 100 into account 0; connect 2 listing {'X': 'Q2'}, {'Q2': 1}; remove 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': None, 'R3': 0}; buy p pending 100 in X; another day for p; remove 3
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+= 0 0
+import 0 100 100
+= 200 0
+connection 2
+open 1 2 Q2
+= 200 0
+= 200 0
+name 2
+remove 2
+= 200 0
+connection 3
+new 3 Q3
+open 0 3 R3
+= 200 0 0
+= 200 0 0
+name 3
+sync 3 Q3/Q3.p/100?
+= 200 0 0
+sync 3 Q3/Q3.p/100?@1
+= 200 0 0
+remove 3
+= 200 0 0
+
+# main 98 buy p 100 in Z; file with 1 x 100 into account 2; another day for p; pending again p; cancel p; buy q 100 in X; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 1}
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+import 2 100
+= 0 0 100
+sync 1 P3/P3.p/100@1
+= 0 0 200
+sync 1 P3/P3.p/100?@1
+= 0 0 100
+sync 1 -P3.p
+= 0 0 100
+sync 1 P1/P1.q/100
+= 100 0 100
+remove 1
+= 100 0 100
+connection 2
+open 1 2 R2
+= 100 0 100
+= 100 0 100
+name 2
+
+# main 99 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; buy p pending 100 in Y; file with 2 x 100 into account 1; refund pending q 100 in Y; buy r 100 in Y
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+= 0 0
+connection 2
+new 2 Q2
+open 0 2 R2
+= 0 0 0
+= 0 0 0
+name 2
+sync 2 R2/R2.p/100?
+= 0 0 0
+import 1 100 100
+= 0 200 0
+sync 2 R2/R2.q/-100?
+= 0 200 0
+sync 2 R2/R2.r/100
+= 100 200 0

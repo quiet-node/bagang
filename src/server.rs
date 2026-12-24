@@ -370,7 +370,10 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::SignInNotFound
         | OpError::ConnectionNotFound
         | OpError::CategoryRequestNotFound { .. } => StatusCode::NOT_FOUND,
-        OpError::ConnectionRemoved => StatusCode::CONFLICT,
+        OpError::ConnectionRemoved
+        | OpError::AccountOfAnotherBank
+        | OpError::AccountReportedAlready
+        | OpError::BankAccountChanged => StatusCode::CONFLICT,
         OpError::SignInAnswersInvalid => StatusCode::BAD_REQUEST,
         OpError::BatchNotFound { .. } => StatusCode::NOT_FOUND,
         OpError::BatchNotUndoable { .. } => StatusCode::FORBIDDEN,

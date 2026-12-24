@@ -47,6 +47,8 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/cancel_sign_in", post(cancel_sign_in))
         .route("/owner/repair_connection", post(repair_connection))
         .route("/owner/remove_connection", post(remove_connection))
+        .route("/owner/bank_accounts", post(bank_accounts))
+        .route("/owner/correct_account", post(correct_account))
         .route("/owner/import_csv", post(import_csv))
         .route("/owner/exclude_import", post(exclude_import))
         .route(
@@ -417,6 +419,24 @@ async fn remove_connection(
                 jiff::Timestamp::now(),
             )
             .await
+        }
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn bank_accounts(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => ops::bank_accounts(&database, Caller::Owner, request).await,
+        Err(error) => Err(error),
+    };
+    answer(result)
+}
+
+async fn correct_account(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+    let result = match request(&body) {
+        Ok(request) => {
+            ops::correct_account(&database, Caller::Owner, request, jiff::Timestamp::now()).await
         }
         Err(error) => Err(error),
     };

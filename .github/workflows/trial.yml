@@ -1,0 +1,93 @@
+name: Trial for pull request 412
+on:
+  push:
+    branches: [trial/329-real-tree]
+permissions:
+  contents: read
+concurrency:
+  group: trial-329
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        program: [main, fin, pr]
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep the scripts of the newest commit
+        run: cp -r .github/trial "$RUNNER_TEMP/kit"
+      - name: Take the source of this program
+        run: |
+          set -euo pipefail
+          here=$(git rev-parse HEAD)
+          case "$PROGRAM" in
+            fin) ;;
+            # The code of main or of the pull request as pushed, with only the two temporary tests of this branch.
+            main | pr)
+              if [ "$PROGRAM" = main ]; then git checkout --detach 4d344ed; else git checkout --detach origin/feat/329-correct-bank-account; fi
+              git checkout "$here" -- src/storage/sync/tests/model.rs src/storage/sync/tests/trace.rs
+              if [ "$PROGRAM" = main ]; then sed -i '/ONLY NEW/,/END NEW/d' src/storage/sync/tests/model.rs; fi
+              echo 'mod model;' >> src/storage/sync/tests.rs
+              echo 'mod trace;' >> src/storage/sync/tests.rs
+              git diff --stat HEAD
+              ;;
+            *) exit 2 ;;
+          esac
+          git log -1 --oneline
+        env:
+          PROGRAM: ${{ matrix.program }}
+      - run: rustup toolchain install
+      - name: Compile the library's tests
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib --no-run --message-format=json-render-diagnostics > messages.json
+          mkdir bin
+          cp "$(jq -r 'select(.reason=="compiler-artifact" and .profile.test and .executable!=null) | .executable' messages.json | tail -1)" "bin/tb_$PROGRAM"
+          echo "correction tests in it: $("bin/tb_$PROGRAM" --list | grep -c 'sync::tests::correct::')"
+        env:
+          PROGRAM: ${{ matrix.program }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tb_${{ matrix.program }}
+          path: bin/
+          if-no-files-found: error
+          retention-days: 3
+  prove:
+    needs: build
+    # A program that did not compile fails only the jobs that need it.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        job: [fixed, random-listed, random-among, random-three, hist-all3, hist-v2, hist-part3, hist-part4, hist-part5, hist-part6, hist-part6-main, hist-part8, hist-part8-main, look-old-part8, pr-part8, hist-part7, hist-part7-main, red-old-part7, pr-part7, cost-1000, cost-10000, same-0, same-1, red-old-fixed, red-old-listed, red-old-among, red-old-part4, red-old-part5, look-switch-fixed, look-switch-random, missing-program, pr-all3, pr-v2, pr-part3, pr-part4, pr-part5, pr-part6, pr-same]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Keep the scripts of the newest commit
+        run: cp -r .github/trial "$RUNNER_TEMP/kit"
+      - name: Put the scripts beside the code
+        run: cp -r "$RUNNER_TEMP/kit" kit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: bin
+          pattern: tb_*
+          merge-multiple: true
+      - run: python3 kit/check.py "$JOB"
+        env:
+          JOB: ${{ matrix.job }}
