@@ -1,6 +1,6 @@
 //! Runs `bagang bank` against a `bagang serve` whose settings name a local stand-in for Plaid. The stand-in is a listener of the test, so no test here reaches Plaid.
 
-use crate::common::{Folders, Server, create_key, logs, stderr, stdout};
+use crate::common::{Folders, Server, create_key, logs, point_at, stderr, stdout};
 use crate::mcp::tool_2026;
 use serde_json::{Value, json};
 use std::fs;
@@ -214,6 +214,7 @@ fn a_bank_connects_through_the_stand_in_alone_and_its_accounts_are_listed() {
 
     // An agent gets the same answer from the command line and from MCP.
     let reader = create_key(&folders, "reader", "read-only");
+    point_at(&folders, &server);
     let by_command = |args: &[&str]| -> Value {
         let output = folders
             .command(args)
@@ -253,6 +254,7 @@ fn a_bank_connects_through_the_stand_in_alone_and_its_accounts_are_listed() {
     // A server started again calls the stand-in with the stored keys.
     let first_run = server.stop_and_read();
     let before = stand_in.received().len();
+    name_stand_in(&folders, &stand_in.address);
     let server = serve_behind(&folders, &proxy);
     let again = folders.run(&["bank", "connect"]);
     assert!(stand_in.received().len() > before, "{again:?}");
