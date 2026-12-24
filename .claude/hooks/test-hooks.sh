@@ -885,7 +885,8 @@ PATH="$work/option:$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "bash starts with -k and a module changed: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
 shell_option=errexit
 PATH="$work/option:$fake:$PATH" run stop-checks.sh "$(stop true)"
-check "bash starts with -e and a check fails on the second stop: the user is told" 0 stdout '"systemMessage": "Stop checks fail'
+check "bash starts with -e and a check fails on the second stop: the user gets a message" 0 stdout '"systemMessage"'
+check "same stop: the message says the checks fail" 0 stdout "Stop checks fail, and the agent was already sent back once"
 make_crate b-passes
 mkdir tests
 chmod 000 tests
