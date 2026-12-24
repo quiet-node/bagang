@@ -2,7 +2,7 @@
 # Stop and SubagentStop hook (ADR-0021 decision 4): when Rust code changed against the default branch, it runs `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` scoped to the changed modules, and sends the agent back to work when either fails.
 # Guard against an endless loop: when the agent is already continuing because of a stop hook (`stop_hook_active`), a failure is reported to the owner and the agent is allowed to stop.
 # One build at a time: the checks run under the lock file the builders take by hand around their own cargo commands, `flock "$XDG_RUNTIME_DIR/bagang-cargo.lock" <command>`.
-# The wait for the lock and the build are both bounded, and together shorter than the hook's timeout in settings.json: at that timeout Claude Code cancels the hook, discards its output and lets the stop pass. A check that did not run or did not finish is reported, never passed.
+# The wait for the lock is bounded, and so is the build where the system has the `timeout` command. Together they are shorter than the hook's timeout in settings.json: at that timeout Claude Code cancels the hook, discards its output and lets the stop pass. A check that did not run or did not finish is reported, never passed.
 
 input=$(cat)
 
@@ -53,6 +53,11 @@ wait_limit=${BAGANG_CARGO_LOCK_WAIT:-300}
 build_limit=${BAGANG_STOP_BUILD_LIMIT:-1200}
 note=
 
+# last_lines: the end of the output of the last check, cut to a size that fits in an argument of jq.
+last_lines() {
+  tail -n 30 "$log" | tail -c 20000
+}
+
 # answer <message for the owner> [reason that sends the agent back]: prints the hook's decision, with the note in front of the message, and ends the hook.
 answer() {
   jq -n --arg m "$note$1" --arg r "${2:-}" '(if $m == "" then {} else {systemMessage: $m} end) + (if $r == "" then {} else {decision: "block", reason: $r} end)'
@@ -61,10 +66,10 @@ answer() {
 
 fail() {
   if [ "$active" = "true" ]; then
-    answer "Stop checks still fail after one retry: \`$1\` failed in $root."
+    answer "Stop checks fail, and the agent was already sent back once: \`$1\` failed in $root."
   fi
   answer "" "\`$1\` failed in $root. Fix it, run it again until it passes, then stop. Last lines of its output:
-$(printf '%s\n' "$2" | tail -n 30)
+$(last_lines)
 A reviewer or the verifier never changes the branch and reports this failure as a finding instead (ADR-0027 decision 1)."
 }
 
@@ -75,6 +80,14 @@ not_run() {
   fi
   answer "" "Stop checks did not run in $root: $1. $2"
 }
+
+case "$wait_limit$build_limit" in
+  *[!0-9]*) not_run "BAGANG_CARGO_LOCK_WAIT and BAGANG_STOP_BUILD_LIMIT must be whole numbers of seconds" "Stopping again does not run them until they are." ;;
+esac
+
+# The checks write their output to this file. Read through a pipe, it would keep the hook waiting for every process that a check leaves behind.
+log=$(mktemp) || not_run "no temporary file can be made" "Stopping again does not run them until there is room in ${TMPDIR:-/tmp}."
+trap 'rm -f "$log"' EXIT
 
 # The system makes the runtime folder for this user alone (mode 700), so no other account can reach the lock file and the hook checks nothing about it. Opening it for reading and writing never waits, not even when it is a named pipe.
 if ! command -v flock >/dev/null 2>&1; then
@@ -88,27 +101,31 @@ else
   flock -w "$wait_limit" -E 200 9
   case $? in
     0) ;;
-    200) not_run "another build held $lock for $wait_limit seconds" "Stop again to run them. If this session holds the lock itself, release it first." ;;
-    *) not_run "flock failed on $lock" "Stopping again does not run them until \`flock $lock true\` works." ;;
+    200) not_run "another build held $lock for $wait_limit seconds" "Run them yourself under that lock before you stop: the next stop is allowed even when they fail. If this session holds the lock itself, release it first." ;;
+    *) not_run "flock failed on $lock" "Stopping again does not run them until \`flock \"$lock\" true\` works." ;;
   esac
 fi
 
-# check <cargo arguments>: runs cargo in what is left of the build limit. It writes no incremental files, which took a third of a build folder. It closes the lock's file descriptor, so a process it leaves behind never keeps the lock.
+# check <cargo arguments>: runs cargo in what is left of the build limit. It writes no incremental files, which took a third of a build folder.
+# `timeout` keeps the lock's file descriptor and cargo does not: a build that outlives a cancelled hook still holds the lock, and a process that outlives cargo does not.
 SECONDS=0
 check() {
-  local left=$((build_limit - SECONDS)) out
-  [ "$left" -gt 0 ] || left=1
+  local left=$((10#$build_limit - SECONDS)) status=124
   set -- cargo "$@"
-  if command -v timeout >/dev/null 2>&1; then
-    out=$(CARGO_INCREMENTAL=0 timeout -k 10 "$left" "$@" 2>&1 9>&-)
-  else
-    out=$(CARGO_INCREMENTAL=0 "$@" 2>&1 9>&-)
+  : >"$log"
+  if ! command -v timeout >/dev/null 2>&1; then
+    CARGO_INCREMENTAL=0 "$@" >"$log" 2>&1 9>&-
+    status=$?
+  elif [ "$left" -gt 0 ]; then
+    CARGO_INCREMENTAL=0 timeout -k 10 "$left" sh -c 'exec 9>&-; exec "$@"' sh "$@" >"$log" 2>&1
+    status=$?
   fi
-  case $? in
+  case $status in
     0) ;;
     # timeout ends with 124, or with 137 when the command had to be killed.
-    124 | 137) not_run "\`$*\` was stopped before its end, by the limit of $build_limit seconds for the build or by the system" "Stop again to run them: what is already built is kept." ;;
-    *) fail "$*" "$out" ;;
+    124 | 137) not_run "\`$*\` did not end within the limit of $build_limit seconds for the build, or the system killed it" "Run it yourself, under the build lock, before you stop: the next stop is allowed even when it fails. What is already built is kept. Last lines of its output:
+$(last_lines)" ;;
+    *) fail "$*" ;;
   esac
 }
 
