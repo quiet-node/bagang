@@ -126,7 +126,7 @@ def walks(seed, seconds, length):
             n.log.append(label); f(n); w = n
             yield w
 def run(depth, kind, side, part, parts):
-    fails, short, cnt = {k: Counter() for k in ['base', 'right'] + RULES}, {}, Counter()
+    fails, short, cnt = {k: Counter() for k in ['main', 'base', 'right'] + RULES}, {}, Counter()
     t0 = time.time()
     def note(k, what, v, w):
         fails[k][what] += 1; q = (k, what)

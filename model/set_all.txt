@@ -1097,3 +1097,5 @@ connect 1 listing {'X': 'P1'}; buy p 100 in X; replace P1 by P1n; cancel p under
 connect 1 listing {'X': 'P1'}; buy p 100 in X; replace P1 by P1n; cancel p under all its names, the old ones one update later; sent again p; cancel p => {}
 connect 1 listing {'X': 'P1'}; buy p 100 in X; replace P1 by P1n; cancel p under all its names, the old ones one update later; correct P1 to new => {}
 connect 1 listing {'X': 'P1'}; buy p 100 in X; replace P1 by P1n; cancel p under all its names, the old ones one update later; sent again p; replace P1n by P1nn, cancels p, withdraws the old ones => {}
+# p (account Z) and q (account X) are two purchases, put into one account by the answer 'Q2 is account 0': the real total is 109. The bank's messages alone also allow that q was p sent again: then 100.
+connect 1 listing {'Z': 'P1'}; buy p 100 in Z; change p to 9; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 0}; buy q 100 in X; change q to 9; buy r 100 in X; replace Q2 by Q2n, cancels q, withdraws the old ones, last first => {0: (100, 109)}

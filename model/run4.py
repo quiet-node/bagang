@@ -44,6 +44,13 @@ def kind(w, k, what, v):
     away = sum(e.tx[t][1] for t, ls in old if any(e.conn[l[2][0]] is None and l[2][0] not in here for l in ls))
     if away and x - late - left - away <= up: return 'F: a replaced identifier the bank never withdrew, its successor is in another account'
     return 'NOT EXPLAINED'
+def bought(w, a):
+    """What the real accounts behind account `a` really hold: two purchases that look equal are two here, which the messages alone cannot tell."""
+    es = next(iter(w.eng.values())); reals = {w.real[f] for f, h in es.hold.items() if h[-1] == a}
+    return sum(m for r, m in w.names.values() if r in reals and posted(m))
+def fits(got, want):
+    """A hand count is one total, or the lowest and the highest one the bank's messages allow."""
+    return all(lo <= got.get(a, 0) <= up for a in set(got) | set(want) for lo, up in [want.get(a, 0) if isinstance(want.get(a, 0), tuple) else (want.get(a, 0),) * 2])
 def walks(seed, seconds, length):
     rnd = random.Random(seed); end = time.time() + seconds; T.MAXP = 3
     while time.time() < end:
@@ -75,16 +82,16 @@ def named(path):
             if lab.startswith('correct'): w.split()
             w.log.append(lab); f(w); yield w
         if ok and want is not None:
-            got = {a: v for a, v in w.eng['closed' if 'closed' in w.eng else 'base'].totals().items() if v}; HAND[got == want] += 1
-            if got != want: WRONG.append((want, got, line))
+            got = {a: v for a, v in w.eng['closed' if 'closed' in w.eng else 'base'].totals().items() if v}; HAND[fits(got, want)] += 1
+            if not fits(got, want): WRONG.append((want, got, line))
 SKIP, WRONG, HAND = [], [], Counter()
 def main():
     mode, args = sys.argv[1], sys.argv[2:]; t0 = time.time()
-    it = walks(int(args[0]), int(args[1]), int(args[2])) if mode == 'rnd' else named(args[0]) if mode == 'set' else c.states(c.start(args[1]), True, int(args[0]), int(args[2]), int(args[3]))
+    it = walks(int(args[0]), int(args[1]), int(args[2])) if mode == 'rnd' else c.walks(int(args[0]), int(args[1]), int(args[2])) if mode == 'old' else named(args[0]) if mode == 'set' else c.states(c.start(args[1]), True, int(args[0]), int(args[2]), int(args[3]))
     n, held, bad, short, ids = 0, Counter(), Counter(), {}, set()
     low = set()
     def note(k, what, v, w):
-        q = (k, what, kind(w, k, what, v)); bad[q] += 1
+        q = (k, what, kind(w, k, what, v) + (', NOT ABOVE THE REAL PURCHASES' if 'above' in what and isinstance(v, tuple) and v[1] <= bought(w, v[0]) else '')); bad[q] += 1
         if 'BELOW' in what: low.add('; '.join(w.log))
         if q not in short or len(short[q][1]) > len(w.log): short[q] = (v, w.log[:])
     for w in it:
@@ -98,6 +105,7 @@ def main():
     for q, v in sorted(bad.items()): print('  %-7s %-42s %-8d %s' % (q[0], q[1], v, q[2]))
     for q, (v, log) in sorted(short.items()): print('SHORTEST', q[0], '|', q[1], '|', q[2][:13], '|', v, '|', '; '.join(log))
     print('hand counts right', HAND[True], 'wrong', HAND[False], *WRONG[:5], sep='\n   ')
+    print('HAND WRONG', HAND[False]); print('HISTORIES', 'ok' if n >= int(os.environ.get('LEAST') or 0) else 'TOO FEW')
     floor = int(os.environ.get('FLOOR') or 0)
     print('DISTINCT', len(ids), 'floor', floor, 'ok' if len(ids) >= floor else 'TOO FEW')
     print('not playable', len(SKIP), *('%s <- %s' % s for s in SKIP[:3]), sep='\n   ')
