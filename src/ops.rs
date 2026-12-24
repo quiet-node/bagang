@@ -437,8 +437,10 @@ pub(crate) enum OpError {
         "the chosen account is of another bank, or the bank of one of the two is not known, so nothing was corrected"
     )]
     AccountOfAnotherBank,
-    /// The account chosen for a bank's account is one that a connected bank reports (issue #329).
-    #[error("a connected bank reports the chosen account already, so nothing was corrected")]
+    /// The account chosen for a bank's account is one that another account at a bank belongs to (issue #329).
+    #[error(
+        "another account at the bank belongs to the chosen account already, and one account cannot stand for two, so nothing was corrected"
+    )]
     AccountReportedAlready,
     /// The bank's account does not belong to the account the owner's list showed (issue #329).
     #[error("the bank's account changed since it was listed, so nothing was corrected")]
@@ -802,8 +804,11 @@ impl OpError {
             Self::ConnectionRemoved => {
                 "a removed connection is not repaired; run bagang bank connect to connect the bank again"
             }
-            Self::AccountOfAnotherBank | Self::AccountReportedAlready => {
+            Self::AccountOfAnotherBank => {
                 "run bagang bank accounts <connection> and choose one of the accounts it offers, or a new account"
+            }
+            Self::AccountReportedAlready => {
+                "run bagang bank accounts <connection> and choose one of the accounts it offers, or a new account; to swap two accounts, answer new for the first, then give the second its place, then give the first the place the second left"
             }
             Self::BankAccountChanged => {
                 "run bagang bank accounts <connection> again to see which account it belongs to now"

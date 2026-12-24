@@ -282,8 +282,8 @@ pub(crate) enum StorageError {
     /// The account chosen for a bank's account is of another bank, or Plaid has not named the bank of one of them (issue #329).
     #[error("the chosen account is of another bank, or the bank of one of the two is not known")]
     AccountOfAnotherBank,
-    /// The account chosen for a bank's account is one that a connected bank reports (issue #329).
-    #[error("a connected bank reports the chosen account")]
+    /// The account chosen for a bank's account is one that another account at a bank belongs to (issue #329).
+    #[error("another account at a bank belongs to the chosen account")]
     AccountReportedAlready,
     /// The bank's account does not belong to the account that the owner's list showed (issue #329).
     #[error("the bank account changed since it was listed")]

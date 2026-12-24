@@ -353,6 +353,88 @@ fn corrected_twice(size: usize, budget: u64, with_file: bool) -> Outcome {
     })
 }
 
+/// `correct_account` of the first of ten accounts of one connection, there and back. They hold `size` purchases in equal parts, and the bank moved half of each account's to the next one, so the correction says all ten again.
+fn correction_along_a_chain(size: usize, budget: u64) -> Outcome {
+    let mut bench = Bench::new();
+    let super::Opened::Ready(database) = super::open(&bench.path).unwrap() else {
+        panic!("this version's database is never newer");
+    };
+    let bank = add_connection(&bench.path, "item-1", "sentinel-access-token");
+    let feeds: Vec<String> = (0..10).map(|place| format!("account-{place}")).collect();
+    let accounts: Vec<AccountId> = feeds
+        .iter()
+        .map(|feed| {
+            let account = add_account(&bench.path, bank, feed);
+            journal_feed(&bench.path, account, bank, feed);
+            account
+        })
+        .collect();
+    let new = add_account(&bench.path, bank, "account-new");
+    bench
+        .conn
+        .execute(
+            "UPDATE accounts SET closed = 1, provider_connection_id = NULL, provider_account = NULL WHERE id = ?1",
+            [new.0],
+        )
+        .unwrap();
+    journal_feed(&bench.path, new, bank, "account-new");
+    bench
+        .conn
+        .execute(
+            "UPDATE provider_connections SET provider_institution = 'bank-1'",
+            [],
+        )
+        .unwrap();
+    for moves in [false, true] {
+        let sent = import_rows(size)
+            .into_iter()
+            .enumerate()
+            .filter(|(place, _)| !moves || (place / 10) % 2 == 0 && place % 10 < 9)
+            .map(|(place, row)| Transaction {
+                transaction_id: format!("purchase-{place}"),
+                account_id: feeds[place % 10 + usize::from(moves)].clone(),
+                amount: row.amount,
+                date: row.posted,
+                authorized_date: None,
+                description: row.description,
+                pending: false,
+                pending_transaction_id: None,
+            })
+            .collect();
+        let (added, modified) = if moves {
+            (Vec::new(), sent)
+        } else {
+            (sent, Vec::new())
+        };
+        let changes = Changes {
+            added,
+            modified,
+            removed: Vec::new(),
+            skipped: Skipped::default(),
+            refused: Vec::new(),
+            cursor: u8::from(moves).to_string(),
+            history: History::Complete,
+        };
+        let from = if moves { "0" } else { "" };
+        database
+            .apply_changes(bank, "item-1".to_owned(), from.to_owned(), changes, now())
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+    }
+    bench.count(budget, |conn| {
+        for (from, to) in [(accounts[0], new), (new, accounts[0])] {
+            write_batch(
+                conn,
+                &batch(Actor::Owner, Operation::CorrectAccount),
+                Mode::Save,
+                |journal| journal.correct_account(bank, "account-0", from, Some(to)),
+            )?;
+        }
+        Ok::<_, StorageError>(())
+    })
+}
+
 #[test]
 #[ignore = "advisory until stable"]
 fn importing_a_file_scales_linearly_with_the_rows_held_and_imported() {
@@ -395,6 +477,16 @@ fn correcting_a_bank_account_beside_a_file_scales_linearly_with_its_purchases() 
 
 #[test]
 #[ignore = "advisory until stable"]
+fn correcting_a_bank_account_along_a_chain_scales_linearly_with_its_purchases() {
+    assert_scales(
+        "correct_account along a chain",
+        200,
+        correction_along_a_chain,
+    );
+}
+
+#[test]
+#[ignore = "advisory until stable"]
 fn the_import_match_query_reads_an_index_and_scans_no_transactions() {
     let bench = Bench::new();
     let plan: Vec<String> = bench
@@ -431,6 +523,7 @@ fn every_scenario_counts_steps_at_a_small_size_and_stops_over_budget() {
         ("undo", undo),
         ("correction", correction),
         ("correction beside a file", correction_beside_a_file),
+        ("correction along a chain", correction_along_a_chain),
     ] {
         let Outcome::Steps(steps) = run(20, u64::MAX) else {
             panic!("{what}: stopped without a budget");

@@ -1133,7 +1133,8 @@ fn names_are_shown_without_characters_that_hide_or_reorder_text() {
     let listed = LISTED
         .replace("Travel card", "Travel\u{202e} card")
         .replace("Credit", "Cre\u{200b}dit")
-        .replace("3333", "33\u{2066}33");
+        .replace("3333", "33\u{2066}33")
+        .replace("Placeholder", "Place\u{202e}holder");
     assert_ne!(listed, LISTED);
     let (request, prompts) = correction(&listed, "1\n1\n");
     assert!(request.unwrap().is_some());
@@ -1143,6 +1144,21 @@ fn names_are_shown_without_characters_that_hide_or_reorder_text() {
     );
     assert!(prompts.contains("Travel card ending in 2222"), "{prompts}");
     assert!(prompts.contains("Old card ending in 3333"), "{prompts}");
+    assert!(prompts.contains("at Placeholder Bank"), "{prompts}");
+
+    let hidden = QUESTIONS
+        .replace("Checking", "Check\u{202e}ing")
+        .replace("Old checking", "Old\u{200b} checking")
+        .replace("Placeholder", "Place\u{2066}holder")
+        .replace("0000", "00\u{202e}00");
+    assert_ne!(hidden, QUESTIONS);
+    let (answers, prompts) = run_answers(&asked(&hidden), "y\n1\n");
+    assert!(answers.is_ok());
+    assert!(
+        !prompts.chars().any(crate::bank_text::invisible),
+        "{prompts:?}"
+    );
+    assert!(prompts.contains("Placeholder"), "{prompts}");
 }
 
 #[tokio::test]

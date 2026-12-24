@@ -234,7 +234,7 @@ pub(crate) fn add_closed_account(
     super::AccountId(conn.last_insert_rowid())
 }
 
-/// Journals that `account` names the provider's `provider_account` of `connection` as its feed, as a sign-in does.
+/// Journals that `account` names the provider's `provider_account` of `connection` as its feed, as a sign-in does. A closed account of a connection that is still there names it no more, as after a correction that took the feed away.
 pub(crate) fn journal_feed(
     path: &Path,
     account: super::AccountId,
@@ -242,21 +242,35 @@ pub(crate) fn journal_feed(
     provider_account: &str,
 ) {
     let conn = Connection::open(path).unwrap();
-    conn.execute(
-        "INSERT INTO batches (created_at, actor, operation) VALUES (0, 'owner', 'connect_bank')",
-        [],
-    )
-    .unwrap();
-    let batch = conn.last_insert_rowid();
-    for (field, value) in [
-        ("provider_connection", serde_json::json!(connection.0)),
-        ("provider_account", serde_json::json!(provider_account)),
-    ] {
+    let journal = |connection: serde_json::Value, provider_account: serde_json::Value| {
         conn.execute(
-            "INSERT INTO journal_entries (batch_id, account_id, field, new_value) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![batch, account.0, field, value.to_string()],
+            "INSERT INTO batches (created_at, actor, operation) VALUES (0, 'owner', 'connect_bank')",
+            [],
         )
         .unwrap();
+        let batch = conn.last_insert_rowid();
+        for (field, value) in [
+            ("provider_connection", connection),
+            ("provider_account", provider_account),
+        ] {
+            conn.execute(
+                "INSERT INTO journal_entries (batch_id, account_id, field, new_value) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![batch, account.0, field, value.to_string()],
+            )
+            .unwrap();
+        }
+    };
+    journal(connection.0.into(), provider_account.into());
+    let left: bool = conn
+        .query_row(
+            "SELECT closed AND EXISTS (SELECT 1 FROM provider_connections WHERE id = ?2 AND removed_at IS NULL)
+             FROM accounts WHERE id = ?1",
+            [account.0, connection.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    if left {
+        journal(serde_json::Value::Null, serde_json::Value::Null);
     }
 }
 

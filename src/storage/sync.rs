@@ -2,6 +2,7 @@
 
 mod correct;
 pub(crate) use correct::BankAccount;
+pub(super) use correct::Silent;
 
 use super::journal::{self, Actor, Journal, Mode, NewBatch, Operation, Record};
 use super::refusals::{self, NewRefusal, Resolution};
@@ -1096,7 +1097,7 @@ impl Journal<'_> {
         Ok(())
     }
 
-    /// The live links that report the purchase the connection links under `identifier`: each of the connection's links under that identifier, the first ones returned, and, when a live feed decides on it, each link to `decided`, the transaction that holds it, from a removed connection or under an earlier name of the purchase (ADR-0006 decision 14).
+    /// The live links that report the purchase the connection links under `identifier`: each of the connection's links under that identifier, the first ones returned, and, when a live feed decides on it, each link to `decided`, the transaction that holds it, that goes along, as [`Self::of_one_purchase`] says.
     fn reports_of(
         &self,
         connection: ConnectionId,
@@ -1108,13 +1109,7 @@ impl Journal<'_> {
              FROM transaction_links AS links
              WHERE links.removed_at IS NULL AND (
                  (links.provider_connection_id = ?1 AND links.source_identifier = ?2)
-                 OR (links.transaction_id = ?3 AND (
-                     links.provider_connection_id = ?1
-                     OR EXISTS (
-                         SELECT 1 FROM provider_connections
-                         WHERE provider_connections.id = links.provider_connection_id AND provider_connections.removed_at IS NOT NULL
-                     )
-                 ))
+                 OR (links.transaction_id = ?3 AND links.provider_connection_id IS NOT NULL)
              )
              ORDER BY links.provider_connection_id = ?1 AND links.source_identifier = ?2 DESC, links.id",
         )?;
@@ -1129,7 +1124,7 @@ impl Journal<'_> {
         self.of_one_purchase(connection, identifier, rows)
     }
 
-    /// Those of `links` that report the purchase `connection` reports under `identifier`: each link of another connection, and each link of this one under that identifier or an earlier name of it.
+    /// Those of `links` that report the purchase `connection` reports under `identifier`: each link of the connection under that identifier, and each other one that [`Self::goes_along`].
     fn of_one_purchase(
         &self,
         connection: ConnectionId,
@@ -1139,14 +1134,37 @@ impl Journal<'_> {
         let mut reports = Vec::new();
         for link in links {
             let link = link?;
-            if link.connection != connection
-                || link.identifier == identifier
-                || self.earlier_name(connection, &link.identifier, identifier)?
+            if (link.connection == connection && link.identifier == identifier)
+                || self.goes_along(&link, connection, identifier)?
             {
                 reports.push(link);
             }
         }
         Ok(reports)
+    }
+
+    /// Whether `link` goes along with what `connection` says now under `identifier`, another name (ADR-0006 decision 14). A report of another connection goes along only once that connection is removed: until then it can still withdraw its own purchase, also one of a replaced feed, so its silence means the purchase is still there. One of the same connection goes along only when no account names its feed and its identifier is an earlier name of the purchase: the provider speaks for the whole connection, so only a feed that was replaced is silent. While a correction says again what a feed said, both are asked of the moment it was said.
+    fn goes_along(
+        &self,
+        link: &ProviderLink,
+        connection: ConnectionId,
+        identifier: &str,
+    ) -> Result<bool, StorageError> {
+        if link.connection != connection {
+            return match &self.silent {
+                Some(silent) => Ok(silent.removed(link.connection)),
+                None => Ok(self.tx.query_row(
+                    "SELECT removed_at IS NOT NULL FROM provider_connections WHERE id = ?1",
+                    [link.connection.0],
+                    |row| row.get(0),
+                )?),
+            };
+        }
+        let replaced = match &self.silent {
+            Some(silent) => silent.replaced(link.feed()),
+            None => self.account_of(connection, &link.account)?.is_none(),
+        };
+        Ok(replaced && self.earlier_name(connection, &link.identifier, identifier)?)
     }
 
     /// Whether `name` can be what an older feed of `connection` called the purchase it now reports under `identifier`: every feed that ever sent `name` is older than every feed that sent `identifier`. A feed is as old as its first link under the identifier. Any other two identifiers name two purchases.
@@ -1634,6 +1652,26 @@ impl Journal<'_> {
         Ok(true)
     }
 
+    /// Ends the links of `connection` made after the link `after` to pending transactions. A pending transaction is the provider's promise of a posting, which a removed connection can never keep (ADR-0013 decision 13).
+    fn end_pending(&mut self, connection: ConnectionId, after: i64) -> Result<(), StorageError> {
+        let pending = {
+            let mut statement = self.tx.prepare(
+                "SELECT transaction_links.id
+                 FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
+                 WHERE transaction_links.provider_connection_id = ?1 AND transaction_links.removed_at IS NULL
+                     AND transactions.state = 'pending' AND transaction_links.id > ?2
+                 ORDER BY transaction_links.id",
+            )?;
+            let rows =
+                statement.query_map(params![connection.0, after], |row| row.get(0).map(LinkId))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for link in pending {
+            self.end(link)?;
+        }
+        Ok(())
+    }
+
     /// Marks the connection removed, ends its links to pending transactions, and closes its open accounts, each with its journal entry, and cancels a waiting repair sign-in of it. A connection already removed changes nothing.
     fn remove_connection(&mut self, connection: ConnectionId) -> Result<(), StorageError> {
         let removed_at: Option<i64> = self.tx.query_row(
@@ -1654,21 +1692,7 @@ impl Journal<'_> {
             None,
             Some(&json!(self.now)),
         )?;
-        // A pending transaction is the provider's promise of a posting, which a removed connection can never keep, so its link ends (ADR-0013 decision 13).
-        let pending = {
-            let mut statement = self.tx.prepare(
-                "SELECT transaction_links.id
-                 FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
-                 WHERE transaction_links.provider_connection_id = ?1 AND transaction_links.removed_at IS NULL
-                     AND transactions.state = 'pending'
-                 ORDER BY transaction_links.id",
-            )?;
-            let rows = statement.query_map(params![connection.0], |row| row.get(0).map(LinkId))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        for link in pending {
-            self.end(link)?;
-        }
+        self.end_pending(connection, 0)?;
         // A waiting repair of the connection ends with it, as bookkeeping, so it blocks no later sign-in.
         self.tx.execute(
             "UPDATE sign_in_sessions SET state = 'cancelled', ended_at = ?1
