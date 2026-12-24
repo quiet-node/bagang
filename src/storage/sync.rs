@@ -615,40 +615,61 @@ struct Held {
     facts: Facts,
 }
 
-/// Every provider link that the batch ?1 moved to another transaction: the link the identifier had before the batch, when that one ended, the link it had after the batch, and whether the bank changed either since. A link the batch both made and ended lies between the two and is left out.
+/// Every identifier whose link the batch ?1, the exclusion of an import, moved to another transaction, in the order the links it ended were made: its live link, with the feed and the identifier, the transaction the link left, the one it joined, the one the live link is on, and whether the bank changed the purchase since. The live link is on another transaction than the batch gave it when a later exclusion, or its undo, moved it on. A link the batch both made and ended lies between the two and is left out, and so is an identifier that the later undo of an earlier exclusion already gave back. Entries by transaction or by link have no index, so each kind is read in one pass over the later entries.
 const LINKS_MOVED: &str = "
-    WITH own AS (
+    WITH own AS MATERIALIZED (
         SELECT transaction_link_id AS link, MAX(field IS NULL) AS made, MAX(field IS NOT NULL) AS ended
         FROM journal_entries
         WHERE batch_id = ?1 AND transaction_link_id IS NOT NULL
         GROUP BY transaction_link_id
     ),
+    later AS MATERIALIZED (
+        SELECT links.provider_connection_id AS connection, links.provider_account AS account, links.source_identifier AS identifier,
+            MAX(batches.operation NOT IN ('exclude_import', 'undo')) AS by_bank,
+            MAX(batch_id IN (
+                SELECT undone_by_batch_id FROM batches WHERE id < ?1 AND operation = 'exclude_import' AND undone_by_batch_id > ?1
+            )) AS given_back
+        FROM journal_entries
+        JOIN batches ON batches.id = batch_id
+        JOIN transaction_links AS links ON links.id = transaction_link_id
+        WHERE batch_id > ?1 AND links.provider_connection_id IS NOT NULL
+        GROUP BY links.provider_connection_id, links.provider_account, links.source_identifier
+    ),
     moved AS MATERIALIZED (
-        SELECT first.id AS first, first.transaction_id AS first_transaction, first.removed_at AS first_removed_at,
-            last.id AS last, last.transaction_id AS last_transaction, last.removed_at AS last_removed_at,
-            first.provider_connection_id AS connection, first.provider_account AS account
+        SELECT first.id AS first, first.transaction_id AS first_transaction,
+            first.provider_connection_id AS connection, first.provider_account AS account, first.source_identifier AS identifier,
+            last.transaction_id AS last_transaction, coalesce(live.id, last.id) AS held,
+            coalesce(live.transaction_id, last.transaction_id) AS held_transaction, later.by_bank IS TRUE AS by_bank
         FROM own AS before
         JOIN transaction_links AS first ON first.id = before.link
-        JOIN own AS after ON after.made AND NOT after.ended
-        JOIN transaction_links AS last ON last.id = after.link
-            AND last.provider_connection_id = first.provider_connection_id
+        JOIN transaction_links AS last ON last.provider_connection_id = first.provider_connection_id
             AND last.provider_account = first.provider_account
             AND last.source_identifier = first.source_identifier
-        WHERE before.ended AND NOT before.made
+        JOIN own AS after ON after.link = last.id AND NOT after.ended
+        LEFT JOIN later ON later.connection = first.provider_connection_id
+            AND later.account = first.provider_account
+            AND later.identifier = first.source_identifier
+        LEFT JOIN transaction_links AS live ON live.provider_connection_id = first.provider_connection_id
+            AND live.provider_account = first.provider_account
+            AND live.source_identifier = first.source_identifier
+            AND live.removed_at IS NULL
+        WHERE NOT before.made AND later.given_back IS NOT TRUE
+    ),
+    corrected AS MATERIALIZED (
+        SELECT DISTINCT transaction_id FROM journal_entries
+        WHERE batch_id > ?1 AND transaction_id IS NOT NULL
+            AND field IN ('account', 'amount', 'posted_date', 'authorized_date', 'description', 'state')
     )
-    SELECT first, first_removed_at, last,
-        first_removed_at IS NULL
-        OR last_removed_at IS NOT NULL
-        OR EXISTS (
-            SELECT 1 FROM journal_entries
-            WHERE batch_id > ?1 AND transaction_id IN (first_transaction, last_transaction)
-                AND field IN ('account', 'amount', 'posted_date', 'authorized_date', 'description', 'state')
-        )
+    SELECT held, connection, account, identifier, first_transaction, last_transaction, held_transaction,
+        by_bank
+        OR first_transaction IN (SELECT transaction_id FROM corrected)
+        OR last_transaction IN (SELECT transaction_id FROM corrected)
+        OR held_transaction IN (SELECT transaction_id FROM corrected)
         OR EXISTS (
             SELECT 1 FROM transaction_links AS other
             WHERE other.transaction_id = first_transaction AND other.provider_connection_id = connection
                 AND other.provider_account = account AND other.removed_at IS NULL
-                AND other.id NOT IN (SELECT last FROM moved)
+                AND other.id NOT IN (SELECT held FROM moved)
         )
     FROM moved ORDER BY first";
 
@@ -1390,7 +1411,16 @@ impl Journal<'_> {
         }
         let revived = held.removed_at.is_some();
         if let Some(removed_at) = held.removed_at {
-            self.reopen(held.link, removed_at)?;
+            self.tx.execute(
+                "UPDATE transaction_links SET removed_at = NULL WHERE id = ?1",
+                params![held.link.0],
+            )?;
+            self.record(
+                Record::TransactionLink(held.link),
+                Some("removed_at"),
+                Some(&json!(removed_at)),
+                None,
+            )?;
         }
         Ok(changed || revived)
     }
@@ -1433,16 +1463,18 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Settles each purchase that `import` reports, as [`Self::settle_copies`] does.
+    /// Settles each purchase that `import` reports, as [`Self::settle_copies`] does. The purchases counted too often are found first, in one pass, because [`Self::settle_copies`] reads every link for each purchase it settles, and nearly every purchase of a file is settled already.
     pub(super) fn settle_import(&mut self, import: super::ImportId) -> Result<(), StorageError> {
+        let beyond = self.counted_beyond_reported(&self.reached_by(import)?)?;
+        let identifiers =
+            serde_json::Value::from_iter(beyond.iter().map(|transaction| transaction.0));
         let purchases = {
             let mut statement = self.tx.prepare(
                 "SELECT DISTINCT account_id, amount, posted_date
-                 FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
-                 WHERE file_import_id = ?1
+                 FROM transactions WHERE id IN (SELECT value FROM json_each(?1))
                  ORDER BY account_id, amount, posted_date",
             )?;
-            let rows = statement.query_map(params![import.0], |row| {
+            let rows = statement.query_map(params![identifiers.to_string()], |row| {
                 Ok(Purchase {
                     account: row.get(0)?,
                     amount: row.get(1)?,
@@ -1544,46 +1576,41 @@ impl Journal<'_> {
         )
     }
 
-    /// Makes `link`, marked removed at `removed_at`, live again, and journals it.
-    fn reopen(&mut self, link: LinkId, removed_at: i64) -> Result<(), StorageError> {
-        self.tx.execute(
-            "UPDATE transaction_links SET removed_at = NULL WHERE id = ?1",
-            params![link.0],
-        )?;
-        self.record(
-            Record::TransactionLink(link),
-            Some("removed_at"),
-            Some(&json!(removed_at)),
-            None,
-        )
-    }
-
-    /// Moves every link that `target`, the exclusion of an import, moved back to the transaction it came from (ADR-0006 decision 17). When the bank changed any of them since, none moves back: a link that ended since, a bank fact that changed on either transaction, or a feed that reports the first transaction again. The first link would then bring back a purchase or an amount the bank no longer reports, or a second link of one feed.
+    /// Moves every link that `target`, the exclusion of an import, moved back to the transaction it came from (ADR-0006 decision 17), also when a later exclusion moved it on, except those of a purchase the bank changed since: a link the bank ended or made, a bank fact that changed on a transaction the link was on, or a feed that reports the first transaction again. A link moved back there would bring back a purchase or an amount the bank no longer reports, or a second link of one feed. Links that share a transaction are of one purchase, so they move back together or not at all.
+    ///
+    /// A link moves back as every link moves, by a new link, so the newest link of an identifier always joins the transaction that holds its purchase.
     pub(super) fn move_links_back(&mut self, target: super::BatchId) -> Result<(), StorageError> {
-        let moved = {
+        let mut moved = {
             let mut statement = self.tx.prepare(LINKS_MOVED)?;
             let rows = statement.query_map(params![target.0], |row| {
                 Ok((
-                    LinkId(row.get(0)?),
-                    row.get::<_, Option<i64>>(1)?,
-                    LinkId(row.get(2)?),
-                    row.get::<_, bool>(3)?,
+                    ProviderLink::stored(row)?,
+                    [row.get(4)?, row.get(5)?, row.get(6)?].map(TransactionId),
+                    row.get::<_, bool>(7)?,
                 ))
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        if moved.iter().any(|(_, _, _, changed)| *changed) {
-            return Ok(());
+        let mut changed = BTreeSet::new();
+        loop {
+            let held = moved.len();
+            moved.retain(|(_, transactions, by_bank)| {
+                let stays = *by_bank || transactions.iter().any(|on| changed.contains(on));
+                if stays {
+                    changed.extend(*transactions);
+                }
+                !stays
+            });
+            if moved.len() == held {
+                break;
+            }
         }
-        // Every link ends before one reopens, because a feed links a transaction, and an identifier a feed gives, only once at a time.
-        for (_, _, last, _) in &moved {
-            self.end(*last)?;
+        // Every link ends before one is made, because a feed links a transaction, and an identifier a feed gives, only once at a time.
+        for (link, ..) in &moved {
+            self.end(link.link)?;
         }
-        for (first, removed_at, _, _) in &moved {
-            let removed_at = removed_at.ok_or_else(|| {
-                StorageError::Internal("a link that has to move back never ended".into())
-            })?;
-            self.reopen(*first, removed_at)?;
+        for (link, [first, ..], _) in &moved {
+            self.link(link.feed(), *first, &link.identifier)?;
         }
         Ok(())
     }

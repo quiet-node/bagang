@@ -6,8 +6,8 @@ use super::journal::write_batch;
 use super::testing::add_rule;
 use super::upgrade;
 use super::{
-    AccountId, Actor, BatchId, CategoryId, Format, ImportedRow, KeyId, Mode, NewBatch, Operation,
-    Reader, StorageError, TransactionId, connection, imports,
+    AccountId, Actor, BatchId, CategoryId, Format, ImportId, ImportedRow, KeyId, Mode, NewBatch,
+    Operation, Reader, StorageError, TransactionId, connection, imports,
 };
 use crate::bank_text::BankText;
 use crate::money::Cents;
@@ -263,6 +263,60 @@ fn undo(size: usize, budget: u64) -> Outcome {
     })
 }
 
+/// Seeds `size` transactions that one import reports, each reported by one provider account too. Every 10th is one of two copies of a purchase that import reports, and a second import and the provider each report another of the two, so excluding the first import, which is returned, moves the provider's link.
+fn seed_shared(bench: &Bench, size: usize) -> ImportId {
+    bench.seed(size, 0, false);
+    bench
+        .conn
+        .execute_batch(
+            "INSERT INTO batches (created_at, actor, operation) VALUES (3, 'owner', 'connect_bank');
+             INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id) VALUES ('sandbox', 'item-1', 'token', last_insert_rowid());
+             INSERT INTO file_imports (account_id, file_name, format, imported_at) SELECT account_id, 'later.csv', 'csv', 2 FROM file_imports;
+             UPDATE transactions SET amount = amount - 1, posted_date = (SELECT posted_date FROM transactions AS other WHERE other.id = transactions.id - 1) WHERE id % 10 = 0;
+             INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier)
+             SELECT id, 1, 'acct-1', 'p-' || id FROM transactions WHERE id % 10 <> 9;
+             INSERT INTO transaction_links (transaction_id, file_import_id) SELECT id, 2 FROM transactions WHERE id % 10 = 9;",
+        )
+        .unwrap();
+    ImportId(1)
+}
+
+/// `exclude_import` of an import of `size` rows, each reported by a provider too.
+fn exclude(size: usize, budget: u64) -> Outcome {
+    let mut bench = Bench::new();
+    let import = seed_shared(&bench, size);
+    bench.count(budget, |conn| {
+        write_batch(
+            conn,
+            &batch(Actor::Owner, Operation::ExcludeImport),
+            Mode::Save,
+            |journal| journal.exclude_import(import),
+        )
+    })
+}
+
+/// `owner_undo` of the exclusion of an import of `size` rows.
+fn include(size: usize, budget: u64) -> Outcome {
+    let mut bench = Bench::new();
+    let import = seed_shared(&bench, size);
+    let (made, _) = write_batch(
+        &mut bench.conn,
+        &batch(Actor::Owner, Operation::ExcludeImport),
+        Mode::Save,
+        |journal| journal.exclude_import(import),
+    )
+    .unwrap();
+    let target: BatchId = made.unwrap();
+    bench.count(budget, |conn| {
+        write_batch(
+            conn,
+            &batch(Actor::Owner, Operation::Undo),
+            Mode::Save,
+            |journal| journal.owner_undo(target),
+        )
+    })
+}
+
 #[test]
 #[ignore = "advisory until stable"]
 fn importing_a_file_scales_linearly_with_the_rows_held_and_imported() {
@@ -285,6 +339,18 @@ fn the_overview_scales_linearly_with_the_transactions_in_range() {
 #[ignore = "advisory until stable"]
 fn an_undo_scales_linearly_with_the_changes_of_its_batch() {
     assert_scales("undo", 1_000, undo);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn excluding_an_import_scales_linearly_with_its_rows() {
+    assert_scales("exclude_import", 1_000, exclude);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn undoing_an_exclusion_scales_linearly_with_the_rows_of_its_import() {
+    assert_scales("undo of exclude_import", 1_000, include);
 }
 
 #[test]
@@ -323,6 +389,8 @@ fn every_scenario_counts_steps_at_a_small_size_and_stops_over_budget() {
         ("sweep", sweep),
         ("overview", overview),
         ("undo", undo),
+        ("exclude", exclude),
+        ("include", include),
     ] {
         let Outcome::Steps(steps) = run(20, u64::MAX) else {
             panic!("{what}: stopped without a budget");

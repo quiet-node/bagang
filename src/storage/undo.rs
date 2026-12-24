@@ -94,7 +94,7 @@ fn rule_category(text: Option<&str>) -> Result<CategoryId, StorageError> {
         .ok_or_else(|| StorageError::Internal("a rule's category entry has no category".into()))
 }
 
-/// The categories carried over after a batch: for each transaction a category carried from, each transaction it carried to with the value carried, in the order written.
+/// The categories carried over after a batch, as [`Journal::carries_after`] reads them: for each transaction a category carried from, each transaction it carried to with the value carried, in the order written.
 type Carries = BTreeMap<TransactionId, Vec<(TransactionId, Category)>>;
 
 /// Every transaction the category `new` carried over to from `from` in `carries`, directly or through another transaction it carried over to, in the order reached, each with the transaction it carried from: a posted transaction that replaced a pending one (ADR-0023 decision 28), or the copy of a purchase that a provider's link moved to (ADR-0006 decision 11). Each transaction is visited once, so a cycle ends the walk.
@@ -675,12 +675,21 @@ impl Journal<'_> {
         }
     }
 
-    /// Every category carried over after `target` by a batch not undone since, read in one pass over the journal: for each transaction a category carried from, each transaction it carried to with the value carried, in the order written. A carry before `target` cannot hold the value `target` left, so an earlier carry of the same value is never followed, nor one an undo reversed.
+    /// Every category carried over after `target` by a batch not undone since, or by an undone exclusion of an import whose undo left the category there, read in one pass over the journal: for each transaction a category carried from, each transaction it carried to with the value carried, in the order written. A carry before `target` cannot hold the value `target` left, so an earlier carry of the same value is never followed, nor one an undo reversed.
+    ///
+    /// The bank can carry a category on from a transaction that got it from an exclusion, before the exclusion is undone. The undo can take the category back from that transaction but not from the one the bank carried it to. So a carry out of a transaction from which the undo of an exclusion took the same value back counts as a carry out of the transaction that exclusion took it from.
     fn carries_after(&self, target: BatchId) -> Result<Carries, StorageError> {
         let mut statement = self.tx.prepare(
-            "SELECT json_extract(new_value, '$.carried_from'), transaction_id, new_value FROM journal_entries
-             JOIN batches ON batches.id = journal_entries.batch_id
-             WHERE journal_entries.batch_id > ?1 AND batches.undone_by_batch_id IS NULL
+            "WITH taken_back AS MATERIALIZED (
+                 SELECT batch_id, transaction_id FROM journal_entries
+                 WHERE field = 'category'
+                     AND batch_id IN (SELECT undone_by_batch_id FROM batches WHERE operation = 'exclude_import')
+             )
+             SELECT json_extract(new_value, '$.carried_from'), transaction_id, new_value,
+                 ((undone_by_batch_id, transaction_id) IN (SELECT batch_id, transaction_id FROM taken_back)) IS TRUE
+             FROM journal_entries JOIN batches ON batches.id = journal_entries.batch_id
+             WHERE journal_entries.batch_id > ?1
+                 AND (batches.undone_by_batch_id IS NULL OR batches.operation = 'exclude_import')
                  AND field = 'category' AND json_extract(new_value, '$.carried_from') IS NOT NULL
              ORDER BY journal_entries.id",
         )?;
@@ -689,15 +698,28 @@ impl Journal<'_> {
                 TransactionId(row.get(0)?),
                 TransactionId(row.get(1)?),
                 row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
             ))
         })?;
         let mut carries = Carries::new();
+        // For each transaction from which the undo of an exclusion took a category back, each transaction it came from with the value carried.
+        let mut passed = Carries::new();
         for row in rows {
-            let (from, to, value) = row?;
-            carries
-                .entry(from)
-                .or_default()
-                .push((to, parse_category(Some(&value))?));
+            let (from, to, value, taken_back) = row?;
+            let value = parse_category(Some(&value))?;
+            let mut sources = vec![from];
+            for (source, carried) in passed.get(&from).into_iter().flatten() {
+                if *carried == value {
+                    sources.push(*source);
+                }
+            }
+            for source in sources {
+                if taken_back {
+                    passed.entry(to).or_default().push((source, value));
+                } else {
+                    carries.entry(source).or_default().push((to, value));
+                }
+            }
         }
         Ok(carries)
     }
