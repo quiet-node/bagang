@@ -277,7 +277,11 @@ impl History {
     /// The feeds nobody spoke for just before `batch`, by the order of the journal.
     fn silent_before(&self, batch: i64) -> Silent {
         let last = self.silent.range(..batch).next_back();
-        last.map(|(_, silent)| silent.clone()).unwrap_or_default()
+        let mut silent = last.map(|(_, silent)| silent.clone()).unwrap_or_default();
+        if std::env::var("REPL").is_ok() {
+            silent.replaced.clear();
+        }
+        silent
     }
 
     /// The account that holds `transaction` now.
@@ -477,7 +481,8 @@ impl History {
                     (Some(transaction), _) => {
                         let account = self.held(*transaction);
                         !self.is_word(&silent, reported.0, account)
-                            && (new_left.contains_key(transaction)
+                            && (std::env::var("LIVEWORD").is_ok()
+                                || new_left.contains_key(transaction)
                                 || self
                                     .reports
                                     .get(transaction)
@@ -487,7 +492,8 @@ impl History {
                     }
                     (None, Some(((transaction, entry), account))) => {
                         !self.is_word(&silent, reported.0, *account)
-                            && (new_left.get(transaction).is_some_and(|left| left < entry)
+                            && (std::env::var("ENDWORD").is_ok()
+                                || new_left.get(transaction).is_some_and(|left| left < entry)
                                 || (0..self.feeds.len()).any(|feed| {
                                     self.feeds[feed].0 == connection
                                         && self.live.contains_key(&(feed, reported.1.clone()))
@@ -514,6 +520,21 @@ impl History {
         if std::env::var("ONCE").is_err() {
             spoken.retain(|(reported, facts)| {
                 facts.is_some() || spoke(reported.0) || !withdrawn.contains(&name(reported))
+            });
+        }
+        if std::env::var("RANK").is_ok() {
+            // The withdrawal of the feed whose account held the transaction, else of one that an account still names.
+            let rank = |reported: &Reported| match step.left.get(reported) {
+                Some((_, account)) if self.is_word(&silent, reported.0, *account) => 2,
+                _ => u8::from(spoke(reported.0)),
+            };
+            let mut best: BTreeMap<_, u8> = BTreeMap::new();
+            for (reported, _) in spoken.iter().filter(|(_, facts)| facts.is_none()) {
+                let best = best.entry(name(reported)).or_default();
+                *best = rank(reported).max(*best);
+            }
+            spoken.retain(|(reported, facts)| {
+                facts.is_some() || best.get(&name(reported)) == Some(&rank(reported))
             });
         }
         for (reported, facts) in spoken {

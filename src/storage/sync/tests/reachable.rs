@@ -1,0 +1,825 @@
+//! The owner's corrections after everything the product itself can do (issue #329). Accounts change here only through the real operations: a sign-in, its repair, a removal, a sync, a file, an exclusion, a close, an undo and a correction.
+use super::*;
+use crate::plaid::Environment;
+use crate::secret::Secret;
+use crate::storage::{HeldConnection, NewAccount, NewSignIn, RepairEnd, SignInId, SignInKind};
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestCaseError;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::sync::Mutex;
+
+/// The amounts the bank can report for each of its purchases. Some are equal, as two real purchases can be.
+const PURCHASES: [[i64; 2]; 4] = [[500, 510], [500, 600], [500, 500], [600, 610]];
+
+/// What a sync says of one purchase.
+#[derive(Clone, Debug)]
+enum Word {
+    /// Reported in one of the bank's two accounts, with one of its amounts, posted or pending.
+    Report(usize, usize, usize, bool),
+    /// Withdrawn.
+    Withdraw(usize),
+    /// Reported as posted under a new identifier, which replaces the one before.
+    Post(usize, usize, usize),
+}
+
+/// One thing the owner, the bank or Plaid does. A number picks one of those there are.
+#[derive(Clone, Debug)]
+enum Act {
+    /// The owner connects the bank and answers for each of its two accounts which closed account it continues, or that it is new. The bank sends what it holds again, or only part of it later. Plaid names the bank, or not yet.
+    Connect {
+        named: bool,
+        answers: [usize; 2],
+        again: bool,
+    },
+    Repair(usize),
+    Remove(usize),
+    /// Plaid names the bank of a connection later.
+    Name(usize),
+    Sync(usize, Vec<Word>),
+    Import(usize, Vec<i64>),
+    Exclude(usize),
+    /// The owner takes an exclusion back.
+    Include(usize),
+    Close(usize),
+    /// The owner takes a close back.
+    Open(usize),
+    /// The owner says which stored account a bank account belongs to, and takes that back at once.
+    Correct {
+        feed: usize,
+        to: usize,
+        back: bool,
+    },
+}
+
+fn word() -> impl Strategy<Value = Word> {
+    let purchase = 0..PURCHASES.len();
+    prop_oneof![
+        6 => (purchase.clone(), 0..2_usize, 0..2_usize, prop::bool::weighted(0.15))
+            .prop_map(|(purchase, side, amount, pending)| Word::Report(purchase, side, amount, pending)),
+        3 => purchase.clone().prop_map(Word::Withdraw),
+        1 => (purchase, 0..2_usize, 0..2_usize)
+            .prop_map(|(purchase, side, amount)| Word::Post(purchase, side, amount)),
+    ]
+}
+
+fn connect() -> impl Strategy<Value = Act> {
+    let answers = [0..6_usize, 0..6_usize];
+    (prop::bool::weighted(0.85), answers, any::<bool>()).prop_map(|(named, answers, again)| {
+        Act::Connect {
+            named,
+            answers,
+            again,
+        }
+    })
+}
+
+fn act() -> impl Strategy<Value = Act> {
+    let pick = 0..8_usize;
+    let amount = prop::sample::select(vec![500_i64, 510, 600, 610]);
+    prop_oneof![
+        3 => connect(),
+        1 => pick.clone().prop_map(Act::Repair),
+        3 => pick.clone().prop_map(Act::Remove),
+        1 => pick.clone().prop_map(Act::Name),
+        10 => (pick.clone(), prop::collection::vec(word(), 1..4)).prop_map(|(one, words)| Act::Sync(one, words)),
+        2 => (pick.clone(), prop::collection::vec(amount, 1..3)).prop_map(|(one, amounts)| Act::Import(one, amounts)),
+        1 => pick.clone().prop_map(Act::Exclude),
+        1 => pick.clone().prop_map(Act::Include),
+        1 => pick.clone().prop_map(Act::Close),
+        1 => pick.clone().prop_map(Act::Open),
+        7 => (pick.clone(), pick, prop::bool::weighted(0.3))
+            .prop_map(|(feed, to, back)| Act::Correct { feed, to, back }),
+    ]
+}
+
+/// A history starts with a connection and its first sync.
+fn acts() -> impl Strategy<Value = Vec<Act>> {
+    let first = prop::collection::vec(word(), 2..5).prop_map(|words| Act::Sync(0, words));
+    (connect(), first, prop::collection::vec(act(), 4..18))
+        .prop_map(|(connect, first, acts)| [vec![connect, first], acts].concat())
+}
+
+/// A posted purchase the bank reports or reported: the bank's account and the amount.
+type Posted = (usize, i64);
+
+/// A connection as its messages describe it.
+struct Bank {
+    id: ConnectionId,
+    item: String,
+    named: bool,
+    live: bool,
+    /// The stored account each of the bank's two accounts belongs to, by the owner's answers.
+    holders: [AccountId; 2],
+    /// What it reports now under each identifier. A pending purchase is `None`.
+    words: BTreeMap<String, Option<Posted>>,
+    /// Each posted purchase it once reported and then withdrew, moved or changed.
+    left: Vec<Posted>,
+    /// How often each purchase got a new identifier.
+    renamed: [usize; PURCHASES.len()],
+}
+
+struct File {
+    import: ImportId,
+    account: AccountId,
+    amounts: Vec<i64>,
+    excluded: Option<BatchId>,
+}
+
+/// How often each thing was done, in how many histories it was done before or after a correction, and how sharp the bounds were.
+type Counts = BTreeMap<String, usize>;
+
+struct World {
+    setup: Setup,
+    minute: i64,
+    banks: Vec<Bank>,
+    accounts: Vec<AccountId>,
+    files: Vec<File>,
+    closed: Vec<BatchId>,
+    /// What the bank holds now: where each purchase is, and its amount.
+    holds: [Option<Posted>; PURCHASES.len()],
+    corrected: bool,
+    done: Vec<(&'static str, bool)>,
+    counts: Counts,
+    /// The counted rows after each act.
+    trace: String,
+}
+
+fn feed(bank: usize, side: usize) -> String {
+    format!("account-{bank}-{side}")
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        let Opened::Ready(database) = open(&path).unwrap() else {
+            panic!("a new database is never newer");
+        };
+        // No connection and no account exists yet: the two identifiers are never used.
+        let setup = Setup {
+            _dir: dir,
+            path,
+            database,
+            connection: ConnectionId(0),
+            account: AccountId(0),
+        };
+        Self {
+            setup,
+            minute: 0,
+            banks: Vec::new(),
+            accounts: Vec::new(),
+            files: Vec::new(),
+            closed: Vec::new(),
+            holds: [None; PURCHASES.len()],
+            corrected: false,
+            done: Vec::new(),
+            counts: Counts::new(),
+            trace: String::new(),
+        }
+    }
+
+    fn count(&mut self, what: impl Into<String>) {
+        *self.counts.entry(what.into()).or_default() += 1;
+    }
+
+    /// Notes that `what` was done.
+    fn did(&mut self, what: &'static str) {
+        self.count(format!("done: {what}"));
+        self.done.push((what, self.corrected));
+    }
+
+    /// The place of a connection that is not removed.
+    fn live(&self, pick: usize) -> Option<usize> {
+        let live: Vec<usize> = (0..self.banks.len())
+            .filter(|at| self.banks[*at].live)
+            .collect();
+        live.get(pick % live.len().max(1)).copied()
+    }
+
+    fn session(&self, kind: SignInKind) -> SignInId {
+        let (session, made) = self
+            .setup
+            .database
+            .start_sign_in(NewSignIn {
+                kind,
+                link_token: Secret::new(format!("sentinel-link-token-{}", self.minute)),
+                url: Secret::new("https://hosted.plaid.example/link/sentinel-url".to_owned()),
+                expires_at: now(self.minute + 30),
+                now: now(self.minute),
+            })
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        assert!(made);
+        session.id
+    }
+
+    /// Connects the bank as `server::owner` does: a sign-in, its answer from Plaid, and the owner's answers for the two accounts.
+    fn connect(&mut self, named: bool, answers: [usize; 2], again: bool) {
+        // A named bank with a live connection refuses a second one.
+        if self.banks.len() == 4 || named && self.banks.iter().any(|bank| bank.live && bank.named) {
+            return;
+        }
+        // Two connections that Plaid has not named yet are the most a history needs.
+        if self.banks.iter().filter(|bank| bank.live).count() == 2 {
+            return;
+        }
+        let place = self.banks.len();
+        let item = format!("item-{place}");
+        let id = self.session(SignInKind::Connect);
+        let database = &self.setup.database;
+        let held = HeldConnection {
+            access_token: Secret::new(format!("sentinel-access-token-{place}")),
+            provider_item: item.clone(),
+        };
+        assert!(
+            database
+                .sign_in_answered(id, held)
+                .blocking_recv()
+                .unwrap()
+                .unwrap()
+        );
+        if named {
+            database
+                .name_held_institution(id, Environment::Sandbox, item.clone(), "bank-1".to_owned())
+                .blocking_recv()
+                .unwrap()
+                .unwrap();
+        }
+        // The closed accounts that no live connection reports can be continued, each by one of the bank's accounts.
+        let mut closed: Vec<AccountId> = self
+            .stored()
+            .into_iter()
+            .filter(|(account, closed, _)| *closed && !self.reported(*account))
+            .map(|(account, ..)| account)
+            .collect();
+        let accounts: Vec<NewAccount> = (0..2)
+            .map(|side| {
+                let reopen = (answers[side] < closed.len()).then(|| closed.remove(answers[side]));
+                if reopen.is_some() {
+                    self.count("answer: continues a closed account");
+                } else {
+                    self.count("answer: new account");
+                }
+                NewAccount {
+                    provider_account: feed(place, side),
+                    name: format!("Checking {side}"),
+                    institution: Some("First Bank".to_owned()),
+                    last_four: Some("1111".to_owned()),
+                    reopen,
+                }
+            })
+            .collect();
+        let connected = self
+            .setup
+            .database
+            .finish_connect(id, Environment::Sandbox, accounts, now(self.minute))
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        for account in &connected.accounts {
+            if !self.accounts.contains(account) {
+                self.accounts.push(*account);
+            }
+        }
+        self.banks.push(Bank {
+            id: connected.connection,
+            item,
+            named,
+            live: true,
+            holders: [connected.accounts[0], connected.accounts[1]],
+            words: BTreeMap::new(),
+            left: Vec::new(),
+            renamed: [0; PURCHASES.len()],
+        });
+        self.did(if place == 0 {
+            "connect"
+        } else {
+            "connect again"
+        });
+        if again && self.holds.iter().any(Option::is_some) {
+            let words = (0..PURCHASES.len())
+                .filter_map(|purchase| {
+                    let (side, amount) = self.holds[purchase]?;
+                    let amount = PURCHASES[purchase]
+                        .iter()
+                        .position(|one| *one == amount)
+                        .unwrap();
+                    Some(Word::Report(purchase, side, amount, false))
+                })
+                .collect();
+            self.sync(place, words);
+        }
+    }
+
+    /// Every stored account: whether it is closed, and the connection and bank account its row names.
+    fn stored(&self) -> Vec<(AccountId, bool, Option<(i64, String)>)> {
+        let conn = Connection::open(&self.setup.path).unwrap();
+        let mut statement = conn
+            .prepare("SELECT id, closed, provider_connection_id, provider_account FROM accounts")
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                let connection: Option<i64> = row.get(2)?;
+                let feed: Option<String> = row.get(3)?;
+                Ok((AccountId(row.get(0)?), row.get(1)?, connection.zip(feed)))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Whether a live connection reports `account`.
+    fn reported(&self, account: AccountId) -> bool {
+        self.banks
+            .iter()
+            .any(|bank| bank.live && bank.holders.contains(&account))
+    }
+
+    fn repair(&mut self, pick: usize) {
+        let Some(at) = self.live(pick) else { return };
+        let id = self.session(SignInKind::Repair(self.banks[at].id));
+        let end = self
+            .setup
+            .database
+            .finish_repair(id, now(self.minute))
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(end, RepairEnd::Finished));
+        self.did("repair");
+    }
+
+    fn sync(&mut self, at: usize, words: Vec<Word>) {
+        let bank = &mut self.banks[at];
+        let (mut sent, mut withdrawn) = (Vec::new(), Vec::new());
+        let mut spoken = BTreeSet::new();
+        for word in words {
+            let (Word::Report(purchase, ..) | Word::Withdraw(purchase) | Word::Post(purchase, ..)) =
+                word;
+            // One update says one thing of a purchase.
+            if !spoken.insert(purchase) {
+                continue;
+            }
+            let name = |renamed: usize| format!("{at}-{purchase}-{renamed}");
+            let known = name(bank.renamed[purchase]);
+            let mut leave = |now: Option<Posted>| {
+                let before = bank.words.remove(&known).flatten();
+                bank.left
+                    .extend(before.filter(|before| Some(*before) != now));
+            };
+            match word {
+                Word::Report(_, side, amount, pending) => {
+                    let amount = PURCHASES[purchase][amount];
+                    let posted = (!pending).then_some((side, amount));
+                    leave(posted);
+                    sent.push(Transaction {
+                        pending,
+                        ..sent_by(&feed(at, side), &known, amount)
+                    });
+                    bank.words.insert(known, posted);
+                    self.holds[purchase] = posted;
+                }
+                Word::Withdraw(_) => {
+                    leave(None);
+                    withdrawn.push(known);
+                    self.holds[purchase] = None;
+                }
+                Word::Post(_, side, amount) => {
+                    let amount = PURCHASES[purchase][amount];
+                    leave(None);
+                    bank.renamed[purchase] += 1;
+                    let next = name(bank.renamed[purchase]);
+                    sent.push(Transaction {
+                        pending_transaction_id: Some(known.clone()),
+                        ..sent_by(&feed(at, side), &next, amount)
+                    });
+                    withdrawn.push(known);
+                    bank.words.insert(next, Some((side, amount)));
+                    self.holds[purchase] = Some((side, amount));
+                }
+            }
+        }
+        let (id, item) = (bank.id, bank.item.clone());
+        let withdrawn: Vec<&str> = withdrawn.iter().map(String::as_str).collect();
+        let changes = update(sent, vec![], &withdrawn, &format!("c{}", self.minute));
+        let from = super::connection(&self.setup.path, id).cursor;
+        self.setup
+            .database
+            .apply_changes(id, item, from, changes, now(self.minute))
+            .blocking_recv()
+            .unwrap()
+            .unwrap();
+        self.did("sync");
+    }
+
+    fn import(&mut self, pick: usize, amounts: Vec<i64>) {
+        let account = self.accounts[pick % self.accounts.len()];
+        let rows: Vec<ImportedRow> = amounts
+            .iter()
+            .map(|amount| ImportedRow {
+                identifier: None,
+                posted: day("2026-12-01"),
+                amount: Cents::new(*amount),
+                description: BankText::new("SHOP".to_owned()),
+            })
+            .collect();
+        let name = format!("file-{}.csv", self.minute);
+        let imported = self.setup.owner(Operation::ImportFile, move |journal| {
+            journal.import_file(account, &name, Format::Csv, &rows)
+        });
+        match imported {
+            Ok((_, imported)) => {
+                self.files.push(File {
+                    import: imported.import,
+                    account,
+                    amounts,
+                    excluded: None,
+                });
+                self.did("import");
+            }
+            Err(StorageError::AccountClosed) => self.count("refused: import into a closed account"),
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    /// Excludes a file, or takes that back.
+    fn exclude(&mut self, pick: usize, exclude: bool) {
+        let files: Vec<usize> = (0..self.files.len())
+            .filter(|at| self.files[*at].excluded.is_none() == exclude)
+            .collect();
+        let Some(at) = files.get(pick % files.len().max(1)).copied() else {
+            return;
+        };
+        if let Some(batch) = self.files[at].excluded {
+            let undone = self.setup.owner(Operation::Undo, move |journal| {
+                journal.owner_undo(batch).map(|_| ())
+            });
+            if undone.is_ok() {
+                self.files[at].excluded = None;
+                self.did("undo an exclusion");
+            } else {
+                self.count("refused: undo of an exclusion");
+            }
+        } else {
+            let import = self.files[at].import;
+            let (batch, _) = self
+                .setup
+                .owner(Operation::ExcludeImport, move |journal| {
+                    journal.exclude_import(import)
+                })
+                .unwrap();
+            self.files[at].excluded = batch;
+            self.did("exclude");
+        }
+    }
+
+    fn close(&mut self, pick: usize) {
+        let account = self.accounts[pick % self.accounts.len()];
+        let closed = self.setup.owner(Operation::CloseAccount, move |journal| {
+            journal.close_account(account)
+        });
+        if let Ok((Some(batch), true)) = closed {
+            self.closed.push(batch);
+            self.did("close");
+        }
+    }
+
+    fn open(&mut self, pick: usize) {
+        if self.closed.is_empty() {
+            return;
+        }
+        let batch = self.closed.remove(pick % self.closed.len());
+        let undone = self.setup.owner(Operation::Undo, move |journal| {
+            journal.owner_undo(batch).map(|_| ())
+        });
+        if undone.is_ok() {
+            self.did("undo a close");
+        } else {
+            self.count("refused: undo of a close");
+        }
+    }
+
+    // ONLY NEW
+    fn correct(&mut self, pick: usize, to: usize, back: bool) {
+        let feeds: Vec<(usize, usize)> = (0..self.banks.len())
+            .flat_map(|at| [(at, 0), (at, 1)])
+            .collect();
+        let (at, side) = feeds[pick % feeds.len()];
+        let from = self.banks[at].holders[side];
+        let to = self
+            .accounts
+            .get(to % (self.accounts.len() + 1))
+            .copied()
+            .filter(|to| *to != from);
+        let before = self.rows();
+        if !self.give(at, side, to) || !back {
+            return;
+        }
+        if self.banks[at].holders[side] != from && self.give(at, side, Some(from)) {
+            let same = self.rows() == before;
+            self.count(if same {
+                "there and back: every total as before"
+            } else {
+                "there and back: another total"
+            });
+        }
+    }
+
+    /// Whether the owner's answer that the account `side` of the bank `at` belongs to `to`, or to a new account, was taken.
+    fn give(&mut self, at: usize, side: usize, to: Option<AccountId>) -> bool {
+        let from = self.banks[at].holders[side];
+        let (connection, name) = (self.banks[at].id, feed(at, side));
+        let kind = match (to.is_none(), self.banks[at].live) {
+            (true, true) => "correct a live bank account to a new one",
+            (true, false) => "correct a removed bank account to a new one",
+            (false, true) => "correct a live bank account to a stored one",
+            (false, false) => "correct a removed bank account to a stored one",
+        };
+        let given = self.setup.owner(Operation::CorrectAccount, move |journal| {
+            journal.correct_account(connection, &name, from, to)
+        });
+        match given {
+            Ok((_, given)) => {
+                self.banks[at].holders[side] = given.account;
+                if !self.accounts.contains(&given.account) {
+                    self.accounts.push(given.account);
+                }
+                if given.account != from {
+                    self.corrected = true;
+                    self.did(kind);
+                }
+                true
+            }
+            Err(
+                error @ (StorageError::AccountReportedAlready | StorageError::AccountOfAnotherBank),
+            ) => {
+                self.count(format!("refused: {error:?}"));
+                false
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    // END NEW
+
+    /// The account and amount of each counted purchase, sorted.
+    fn rows(&self) -> Vec<(i64, i64)> {
+        let mut rows: Vec<_> = transactions(&self.setup.path)
+            .into_iter()
+            .filter(|row| row.counted)
+            .map(|row| (row.account.0, row.amount))
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    fn act(&mut self, act: Act) {
+        self.minute += 1;
+        match act {
+            Act::Connect {
+                named,
+                answers,
+                again,
+            } => self.connect(named, answers, again),
+            Act::Repair(pick) => self.repair(pick),
+            Act::Remove(pick) => {
+                if let Some(at) = self.live(pick) {
+                    self.setup
+                        .database
+                        .remove_connection(self.banks[at].id, now(self.minute))
+                        .blocking_recv()
+                        .unwrap()
+                        .unwrap();
+                    self.banks[at].live = false;
+                    self.did("remove");
+                }
+            }
+            Act::Name(pick) => {
+                let Some(at) = self.live(pick).filter(|at| !self.banks[*at].named) else {
+                    return;
+                };
+                let named = self
+                    .setup
+                    .database
+                    .name_institution(
+                        self.banks[at].id,
+                        self.banks[at].item.clone(),
+                        "bank-1".to_owned(),
+                        now(self.minute),
+                    )
+                    .blocking_recv()
+                    .unwrap()
+                    .unwrap();
+                if named.is_some() {
+                    self.banks[at].named = true;
+                    self.did("Plaid names the bank later");
+                }
+            }
+            Act::Sync(pick, words) => {
+                if let Some(at) = self.live(pick) {
+                    self.sync(at, words);
+                }
+            }
+            Act::Import(pick, amounts) => self.import(pick, amounts),
+            Act::Exclude(pick) => self.exclude(pick, true),
+            Act::Include(pick) => self.exclude(pick, false),
+            Act::Close(pick) => self.close(pick),
+            Act::Open(pick) => self.open(pick),
+            // ONLY NEW
+            Act::Correct { feed, to, back } => self.correct(feed, to, back),
+            // END NEW
+            #[allow(unreachable_patterns, reason = "main has no correction")]
+            _ => {}
+        }
+    }
+
+    /// The fewest and the most purchases of `amount` that `account` can count, from the messages alone. A live connection, and a file that is not excluded, count as often as they report it, and the one that reports the most decides. A removed connection's purchases stay, except for one that another connection reported and then withdrew: whether that was the same purchase, the messages do not say.
+    fn bounds(&self, account: AccountId, amount: i64) -> (usize, usize) {
+        let here =
+            |bank: &Bank, posted: &Posted| bank.holders[posted.0] == account && posted.1 == amount;
+        let mut sure = 0;
+        let mut most = 0;
+        for file in self
+            .files
+            .iter()
+            .filter(|file| file.excluded.is_none() && file.account == account)
+        {
+            sure = sure.max(file.amounts.iter().filter(|one| **one == amount).count());
+        }
+        for (at, bank) in self.banks.iter().enumerate() {
+            let reports = bank
+                .words
+                .values()
+                .flatten()
+                .filter(|posted| here(bank, posted))
+                .count();
+            if bank.live {
+                sure = sure.max(reports);
+            } else {
+                let withdrawn: usize = self
+                    .banks
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != at)
+                    .map(|(_, other)| {
+                        other
+                            .left
+                            .iter()
+                            .filter(|posted| here(other, posted))
+                            .count()
+                    })
+                    .sum();
+                sure = sure.max(reports.saturating_sub(withdrawn));
+                most = most.max(reports);
+            }
+        }
+        (sure, most.max(sure))
+    }
+
+    /// Checks every account against the messages, and that every bank account of a live connection is the one its stored account names: this branch replaces none.
+    fn check(&mut self) -> Result<(), String> {
+        let named: Vec<_> = self
+            .stored()
+            .into_iter()
+            .map(|(account, _, feed)| (account, feed))
+            .collect();
+        for (at, bank) in self.banks.iter().enumerate().filter(|(_, bank)| bank.live) {
+            for side in 0..2 {
+                let row = (bank.holders[side], Some((bank.id.0, feed(at, side))));
+                if !named.contains(&row) {
+                    return Err(format!(
+                        "a live bank account was replaced: {row:?} of {named:?}"
+                    ));
+                }
+            }
+        }
+        let rows = self.rows();
+        let _ = write!(self.trace, " {rows:?}");
+        let mut wrong = Vec::new();
+        for account in self.accounts.clone() {
+            for amount in [500, 510, 600, 610] {
+                let (sure, most) = self.bounds(account, amount);
+                let counted = rows
+                    .iter()
+                    .filter(|row| **row == (account.0, amount))
+                    .count();
+                if most > 0 {
+                    self.count(if sure == most {
+                        "totals the messages fix exactly"
+                    } else {
+                        "totals the messages leave a range for"
+                    });
+                }
+                if !(sure..=most).contains(&counted) {
+                    wrong.push(format!(
+                        "account {} counts {counted} of {amount}, the messages allow {sure} to {most}",
+                        account.0
+                    ));
+                }
+            }
+        }
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(wrong.join("; "))
+        }
+    }
+}
+
+/// Runs a history and checks it after each act: what it counted and traced, with the first act that left a wrong total and whether a correction came before it.
+fn run(acts: Vec<Act>) -> (World, Option<(usize, String, bool)>) {
+    let mut world = World::new();
+    let mut wrong = None;
+    for (step, act) in acts.into_iter().enumerate() {
+        world.act(act);
+        if let Err(why) = world.check() {
+            wrong = Some((step, why, world.corrected));
+            break;
+        }
+    }
+    // A thing done before a correction, and one done after a correction, once for each history.
+    let last = world
+        .done
+        .iter()
+        .rposition(|(what, _)| what.starts_with("correct "));
+    let mut combined = BTreeSet::new();
+    for (at, (what, after)) in world.done.iter().enumerate() {
+        if last.is_some_and(|last| at < last) {
+            combined.insert(format!("before a correction: {what}"));
+        }
+        if *after {
+            combined.insert(format!("after a correction: {what}"));
+        }
+    }
+    for one in combined {
+        world.count(one);
+    }
+    (world, wrong)
+}
+
+fn add(all: &mut Counts, counts: &Counts) {
+    for (what, times) in counts {
+        *all.entry(what.clone()).or_default() += times;
+    }
+}
+
+/// Every history the product can make counts what the banks' messages and the files say, after each act, and no account whose connection is live ever has a bank account that was replaced.
+#[test]
+fn corrections_after_everything_the_product_can_do_count_what_the_banks_say() {
+    let all = Mutex::new(Counts::new());
+    let mut runner = proptest::test_runner::TestRunner::new(crate::proptest_cases::config(48));
+    let done = runner.run(&acts(), |acts| {
+        let (world, wrong) = run(acts);
+        add(&mut all.lock().unwrap(), &world.counts);
+        match wrong {
+            None => Ok(()),
+            Some((step, why, _)) => Err(TestCaseError::fail(format!("act {step}: {why}"))),
+        }
+    });
+    for (what, times) in all.into_inner().unwrap() {
+        println!("{times:>8} {what}");
+    }
+    if let Err(error) = done {
+        panic!("{error}");
+    }
+}
+
+/// Temporary: writes what each history of a range of seeds counted after each act, for a comparison of two versions or two switches.
+#[test]
+fn reachable_trace() {
+    let Ok(out) = std::env::var("REACH_OUT") else {
+        return;
+    };
+    let number = |name: &str| std::env::var(name).unwrap().parse::<u64>().unwrap();
+    let mut file = std::fs::File::create(&out).unwrap();
+    let mut counts = Counts::new();
+    for seed in number("REACH_FROM")..number("REACH_TO") {
+        let mut bytes = [0_u8; 32];
+        bytes[..8].copy_from_slice(&seed.to_le_bytes());
+        let rng = proptest::test_runner::TestRng::from_seed(
+            proptest::test_runner::RngAlgorithm::ChaCha,
+            &bytes,
+        );
+        let mut runner = proptest::test_runner::TestRunner::new_with_rng(
+            proptest::test_runner::Config::default(),
+            rng,
+        );
+        let mut acts = acts().new_tree(&mut runner).unwrap().current();
+        if std::env::var("REACH_UNCORRECTED").is_ok() {
+            acts.retain(|act| !matches!(act, Act::Correct { .. }));
+        }
+        let text = format!("{acts:?}");
+        let (world, wrong) = run(acts);
+        add(&mut counts, &world.counts);
+        let wrong = wrong.map_or_else(String::new, |(step, why, corrected)| {
+            format!(" WRONG act {step} corrected {corrected}: {why}")
+        });
+        writeln!(file, "{seed}:{}{wrong}\t{text}", world.trace).unwrap();
+    }
+    let mut table = std::fs::File::create(format!("{out}.counts")).unwrap();
+    for (what, times) in counts {
+        writeln!(table, "{times}\t{what}").unwrap();
+    }
+}

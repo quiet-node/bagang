@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 mod correct;
 mod model;
+mod reachable;
 mod trace;
 
 const TOKEN: &str = "sentinel-access-token";
