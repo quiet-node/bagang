@@ -73,8 +73,7 @@ pub(crate) struct FoundTransaction {
     pub(crate) authorized_date: Option<Date>,
     pub(crate) state: TransactionState,
     pub(crate) category: Option<CategoryId>,
-    pub(crate) duplicate_of: Option<TransactionId>,
-    /// Whether the transaction is in the counted set: posted, not marked as a duplicate, and with a live link.
+    /// Whether the transaction is in the counted set: posted, and with a live link.
     pub(crate) counted: bool,
     pub(crate) bank_text: BankText,
 }
@@ -109,7 +108,6 @@ struct RawFound {
     authorized_date: Option<String>,
     state: String,
     category: Option<i64>,
-    duplicate_of: Option<i64>,
     counted: bool,
     description: String,
 }
@@ -124,9 +122,8 @@ impl RawFound {
             authorized_date: row.get(4)?,
             state: row.get(5)?,
             category: row.get(6)?,
-            duplicate_of: row.get(7)?,
-            counted: row.get(8)?,
-            description: row.get(9)?,
+            counted: row.get(7)?,
+            description: row.get(8)?,
         })
     }
 
@@ -139,7 +136,6 @@ impl RawFound {
             authorized_date: self.authorized_date.as_deref().map(date).transpose()?,
             state: TransactionState::parse(&self.state)?,
             category: self.category.map(CategoryId),
-            duplicate_of: self.duplicate_of.map(TransactionId),
             counted: self.counted,
             bank_text: BankText::new(self.description),
         })
@@ -155,7 +151,7 @@ impl Reader<'_> {
         limit: usize,
     ) -> Result<Vec<FoundTransaction>, StorageError> {
         let mut statement = self.conn.prepare(
-            "SELECT id, account_id, amount, posted_date, authorized_date, state, category_id, duplicate_of_id,
+            "SELECT id, account_id, amount, posted_date, authorized_date, state, category_id,
                     EXISTS (SELECT 1 FROM counted_transactions WHERE counted_transactions.id = transactions.id),
                     description
              FROM transactions

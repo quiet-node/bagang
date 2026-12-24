@@ -10,17 +10,15 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-/// The operations whose owner batches the owner's undo accepts: their records say the owner can undo them (ADR-0006 decision 9, ADR-0009 decision 5, ADR-0024 decisions 13 and 14). Every other batch is refused: a provider sync is never undone, and key creation and removal, restore, account creation, an import, and connecting, repairing, or removing a connection cannot be undone (ADR-0003 decision 8).
-const OWNER_UNDOABLE: [Operation; 5] = [
+/// The operations whose owner batches the owner's undo accepts: their records say the owner can undo them (ADR-0009 decision 5, ADR-0024 decisions 13 and 14). Every other batch is refused: a provider sync is never undone, and key creation and removal, restore, account creation, an import, and connecting, repairing, or removing a connection cannot be undone (ADR-0003 decision 8).
+const OWNER_UNDOABLE: [Operation; 3] = [
     Operation::ExcludeImport,
     Operation::CloseAccount,
-    Operation::MarkDuplicate,
-    Operation::SeparatePurchases,
     Operation::ApproveCategoryRequest,
 ];
 
 /// Why the owner's undo refuses a batch that no record lets the owner undo.
-pub(crate) const NOT_AN_OWNER_UNDO: &str = "the owner undoes only a batch that excluded an import, closed an account, marked a duplicate, separated two purchases, or applied an approved category change";
+pub(crate) const NOT_AN_OWNER_UNDO: &str = "the owner undoes only a batch that excluded an import, closed an account, or applied an approved category change";
 
 /// Why the owner's undo refuses the batch that applied an approved creation of a category: a category is never removed, and one made by mistake is merged into another (ADR-0003 decision 5, ADR-0009 decision 5).
 pub(crate) const CATEGORY_CREATED: &str =
@@ -44,7 +42,7 @@ enum Flag {
     },
 }
 
-/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13). A source is one feed or one file import, and reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group. Since `duplicate_of_id` has no index, the rows marked as a duplicate of a copy are found in one pass over the links; every other step reads an index, and the copies are found once.
+/// The counted copies of each purchase of the transactions in the JSON array `?1`, the counted transactions of its account, amount and posted date, when more of them are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 11). A source is one feed or one file import, and reports, in that group, the distinct counted copies it reaches: the counted rows it links live, plus the counted transaction a row it links live is marked as a duplicate of, when that transaction is in the group. Since `duplicate_of_id` has no index, the rows marked as a duplicate of a copy are found in one pass over the links; every other step reads an index, and the copies are found once.
 pub(super) const COUNTED_BEYOND_REPORTED: &str = "WITH purchases AS (
          SELECT DISTINCT account_id, amount, posted_date FROM transactions
          WHERE id IN (SELECT value FROM json_each(?1))
@@ -129,8 +127,27 @@ impl Flag {
 }
 
 impl Journal<'_> {
-    /// Undoes `target`, an owner batch that excluded an import, closed an account, marked a duplicate, separated two purchases, or applied an approved category change, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction since, or whose marked transaction, counted again, would count its purchase more often than the live source that reports the most of its copies. A separation undone marks its transaction again, which counts no purchase more often, and is refused while the transaction that mark keeps is not counted, as a new mark is (ADR-0006 decision 9). An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
+    /// Undoes `target`, an owner batch of one of the operations [`OWNER_UNDOABLE`] names, in this batch, as [`Self::undo_accepted`] says. A batch that marked a duplicate or separated two purchases before the upgrade that ended every mark is refused: its undo would set or end a mark, and no transaction carries one (ADR-0006 decision 9).
     pub(crate) fn owner_undo(&mut self, target: BatchId) -> Result<Undone, StorageError> {
+        self.undo_accepted(target, &OWNER_UNDOABLE)
+    }
+
+    /// Undoes `target` as [`Self::owner_undo`] does, and a duplicate mark or a separation too, for the tests of the storage code that #371 removes last.
+    #[cfg(test)]
+    pub(super) fn owner_undo_with_marks(
+        &mut self,
+        target: BatchId,
+    ) -> Result<Undone, StorageError> {
+        let marks = [Operation::MarkDuplicate, Operation::SeparatePurchases];
+        self.undo_accepted(target, &[&OWNER_UNDOABLE[..], &marks[..]].concat())
+    }
+
+    /// Undoes `target`, an owner batch of one of the operations `accepted`, in this batch (ADR-0003 decision 5). Each record whose newest entry on that field is still the batch's gets its old value back with its journal entry; a record changed since is left as it is and reported. None of these batches removes anything a later record can depend on. An import included again nests the copies of each purchase it reports again, and is refused when a purchase would be counted twice (ADR-0006 decision 13); so is a duplicate mark whose kept transaction was marked since, or lost its live link to a provider link that moved to another transaction since, or whose marked transaction, counted again, would count its purchase more often than the live source that reports the most of its copies. A separation undone marks its transaction again, which counts no purchase more often, and is refused while the transaction that mark keeps is not counted, as a new mark is (ADR-0006 decision 9). An approved change is undone as [`Journal::undo_approval`] says. Any refusal rolls the whole batch back.
+    fn undo_accepted(
+        &mut self,
+        target: BatchId,
+        accepted: &[Operation],
+    ) -> Result<Undone, StorageError> {
         let found: Option<(String, String, Option<i64>)> = self
             .tx
             .query_row(
@@ -142,7 +159,7 @@ impl Journal<'_> {
         let Some((actor, operation, undone_by)) = found else {
             return Err(StorageError::BatchNotFound(target));
         };
-        if actor != "owner" || !OWNER_UNDOABLE.iter().any(|made| made.name() == operation) {
+        if actor != "owner" || !accepted.iter().any(|made| made.name() == operation) {
             return Err(StorageError::BatchNotUndoable {
                 batch: target,
                 reason: NOT_AN_OWNER_UNDO,
@@ -176,7 +193,7 @@ impl Journal<'_> {
             }
             self.clear(&flag)?;
             match flag {
-                Flag::Excluded(import) => self.nest_again(target, import)?,
+                Flag::Excluded(import) => self.counts_again(target, import)?,
                 Flag::Duplicate { transaction, of } => {
                     self.counted_once(target, transaction, of)?;
                     if let Some((transactions, cause)) = self.counted_too_often(transaction, of)? {
@@ -201,6 +218,20 @@ impl Journal<'_> {
             one_more(&mut undone.restored)?;
         }
         Ok(undone)
+    }
+
+    /// Settles each purchase `import` reports, once the undo of `target`, its exclusion, made it live again (ADR-0006 decision 13). When one is still counted more often than the live source that reports the most of its copies, as [`Self::counted_beyond_reported`] counts them, the undo is refused with its counted copies, and the caller's error rolls the whole batch back.
+    fn counts_again(&mut self, target: BatchId, import: ImportId) -> Result<(), StorageError> {
+        self.settle_import(import)?;
+        let transactions = self.counted_beyond_reported(&self.reached_by(import)?)?;
+        if transactions.is_empty() {
+            return Ok(());
+        }
+        Err(StorageError::UndoWouldCountTwice {
+            batch: target,
+            transactions,
+            cause: CountedTwice::Copies,
+        })
     }
 
     /// Refuses the undo of `target`, the mark of `transaction` as a duplicate of `of`, when `of` has been marked as a duplicate since, or has no live link because a provider link it held moved to another transaction since: `transaction` would count again beside the transaction those marks and links lead to, now or once that one is counted again, so the purchase would count twice (ADR-0006 decision 9). The refusal names `transaction` and that transaction. The owner undoes a later mark first; a link move cannot be undone, so it refuses the undo while the kept transaction is not counted, even while the transaction it leads to is not counted either: a source that counts the purchase again there would count it beside `transaction`. A path of link moves alone that leads to a counted copy of `transaction`'s own purchase refuses nothing here: the count decides, as [`Self::counted_beside`] says. Nor does a path of link moves alone that leads to a counted transaction one live source links beside `transaction`: that source reports two purchases, which stay two, so [`Self::counted_too_often`] decides, as [`Self::reported_beside`] says.
@@ -317,7 +348,7 @@ impl Journal<'_> {
         Ok(Some((copies, cause)))
     }
 
-    /// The counted copies of the purchases of `transactions`, when more of a purchase's copies are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 13), in one statement: [`COUNTED_BEYOND_REPORTED`].
+    /// The counted copies of the purchases of `transactions`, when more of a purchase's copies are counted than the live source that reports the most of them reports (ADR-0006 decisions 6 and 11), in one statement: [`COUNTED_BEYOND_REPORTED`].
     pub(super) fn counted_beyond_reported(
         &self,
         transactions: &[TransactionId],

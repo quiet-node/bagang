@@ -517,6 +517,37 @@ async fn undo_of_an_undo_restores_the_batch_and_leaves_and_reports_a_record_chan
     );
 }
 
+/// The third change an undo of an undo leaves, beside a rule and a carry: a direct correction made since (ADR-0003 decision 5).
+#[tokio::test]
+async fn undo_of_an_undo_leaves_and_reports_a_transaction_corrected_since() {
+    let e = engine();
+    let full = e.agent("claude", KeyKind::Full).await;
+    let coffee = third(&e);
+    let grocer = e.add("GROCER");
+    e.classify(&full, vec![direct(grocer, GROCERIES)]).await;
+    let corrected = e
+        .correct_transaction(&full, grocer, GROCERIES, DINING)
+        .await;
+    let first_undo = e
+        .undo(&full, corrected, false)
+        .await
+        .unwrap()
+        .batch
+        .unwrap();
+    let again = e
+        .correct_transaction(&full, grocer, GROCERIES, coffee)
+        .await;
+    let batches = testing::batches(&e.path).len();
+
+    let undone = e.undo(&full, first_undo, false).await.unwrap();
+
+    assert_eq!(undone.batch, None);
+    assert_eq!(undone.restored, 0);
+    assert_eq!(undone.left, vec![Record::Transaction(grocer)]);
+    assert_eq!(e.category_of(grocer), (Some(coffee.0), Some(again), None));
+    assert_eq!(testing::batches(&e.path).len(), batches);
+}
+
 #[tokio::test]
 async fn an_undo_that_finds_every_record_changed_since_saves_nothing_and_reports_them() {
     let e = engine();
@@ -1458,7 +1489,7 @@ async fn the_owner_undoes_an_approved_merge_and_every_total_adds_up_to_the_same_
     let by_rule = e.add("COFFEE SHOP 1");
     let beans = testing::add_amount(&e.path, e.account, 500, "posted");
     let tea = testing::add_amount(&e.path, e.account, 700, "posted");
-    let copy = testing::add_amount(&e.path, e.account, 700, "posted");
+    let unreported = testing::add_amount(&e.path, e.account, 700, "posted");
     let diner = testing::add_amount(&e.path, e.account, 2_000, "posted");
     e.sync(vec![provided("p-1", "CAFE", true)], &[])
         .await
@@ -1471,13 +1502,13 @@ async fn the_owner_undoes_an_approved_merge_and_every_total_adds_up_to_the_same_
                 merchant(by_rule, coffee, "COFFEE SHOP"),
                 direct(beans, coffee),
                 direct(tea, coffee),
-                direct(copy, coffee),
+                direct(unreported, coffee),
                 direct(pending, coffee),
                 direct(diner, DINING),
             ],
         )
         .await;
-    testing::mark_duplicate(&e.path, copy, tea);
+    testing::end_links(&e.path, unreported);
     let rule = testing::rules(&e.path)[0].id;
     assert_eq!(
         totals(&e),
@@ -1532,7 +1563,7 @@ async fn the_owner_undoes_an_approved_merge_and_every_total_adds_up_to_the_same_
         (by_rule, (Some(coffee.0), None, Some(rule))),
         (synced, (Some(coffee.0), None, Some(rule))),
         (tea, (Some(coffee.0), Some(classified), None)),
-        (copy, (Some(coffee.0), Some(classified), None)),
+        (unreported, (Some(coffee.0), Some(classified), None)),
         (pending, (Some(coffee.0), Some(classified), None)),
         (posted, (Some(coffee.0), Some(classified), None)),
         (beans, (Some(GROCERIES.0), Some(corrected), None)),
