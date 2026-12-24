@@ -290,7 +290,7 @@ fn call_2026_with(
     post(server, &headers, &body.to_string())
 }
 
-fn tool_2026(server: &Server, key: &str, tool: &str, arguments: Value) -> (Value, bool) {
+pub fn tool_2026(server: &Server, key: &str, tool: &str, arguments: Value) -> (Value, bool) {
     let answer = call_2026(
         server,
         key,
@@ -879,8 +879,9 @@ fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
     let description = tool["description"].as_str().unwrap();
     for words in [
         "`still_loading`",
+        "while it is not empty the totals can still be too low, so always pass that on with the totals.",
         "`not_updating`",
-        "pass that on with the totals",
+        "While it is not empty the totals can be too low, so always pass that on with the totals too.",
     ] {
         assert!(description.contains(words), "{words}: {description}");
     }

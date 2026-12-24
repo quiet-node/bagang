@@ -1,6 +1,8 @@
 //! Runs `bagang bank` against a `bagang serve` whose settings name a local stand-in for Plaid. The stand-in is a listener of the test, so no test here reaches Plaid.
 
-use crate::common::{Folders, Server, logs, stderr, stdout};
+use crate::common::{Folders, Server, create_key, logs, stderr, stdout};
+use crate::mcp::tool_2026;
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -209,6 +211,44 @@ fn a_bank_connects_through_the_stand_in_alone_and_its_accounts_are_listed() {
         serde_json::Value::Null,
         "{answer}"
     );
+
+    // An agent gets the same answer from the command line and from MCP.
+    let reader = create_key(&folders, "reader", "read-only");
+    let by_command = |args: &[&str]| -> Value {
+        let output = folders
+            .command(args)
+            .env("BAGANG_API_KEY", &reader)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_str(&stdout(&output)).unwrap()
+    };
+    let by_mcp = |tool: &str, arguments: Value| {
+        let (answer, is_error) = tool_2026(&server, &reader, tool, arguments);
+        assert!(!is_error, "{answer}");
+        answer
+    };
+    for overview in [
+        by_command(&["overview", "--from", "2026-03-01", "--to", "2026-03-31"]),
+        by_mcp(
+            "overview",
+            json!({"from": "2026-03-01", "to": "2026-03-31"}),
+        ),
+    ] {
+        assert_eq!(overview["data"]["not_updating"], json!([]), "{overview}");
+        assert!(
+            !overview.to_string().contains("No Plaid keys are stored"),
+            "{overview}"
+        );
+    }
+    for status in [
+        by_command(&["sync-status"]),
+        by_mcp("accounts_and_sync_status", json!({})),
+    ] {
+        let connection = &status["data"]["accounts"][0]["connection"];
+        assert!(connection["id"].is_i64(), "{status}");
+        assert_eq!(connection["not_updating_warning"], Value::Null, "{status}");
+    }
 
     // A server started again calls the stand-in with the stored keys.
     let first_run = server.stop_and_read();

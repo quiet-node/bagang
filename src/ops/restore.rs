@@ -8,7 +8,7 @@ use crate::storage::{BEFORE_RESTORE_KEPT, ConnectionId, Database, LostConnection
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// What the restore command states when no Plaid keys are stored and the restored database holds a bank connection.
+/// What the restore command states when no Plaid keys are stored and the restored database holds a bank connection that is not removed.
 const NO_BANK_KEYS: &str = "No Plaid keys are stored, so the bank connections of the restored database are not read. Store the keys with bagang bank keys.";
 
 /// What the restore command states after it ran.
@@ -45,7 +45,7 @@ pub(crate) struct RestoreDone {
     /// Every key that is active after the restore.
     pub(crate) active_keys: Vec<KeyEntry>,
     pub(crate) notice: &'static str,
-    /// In words, that no Plaid keys are stored while the restored database holds a bank connection, so no bank is read.
+    /// In words, that no Plaid keys are stored while the restored database holds a bank connection that is not removed, so no bank is read.
     pub(crate) bank_keys_warning: Option<&'static str>,
 }
 

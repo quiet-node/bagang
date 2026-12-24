@@ -24,7 +24,7 @@ pub(crate) struct ConnectionStatus {
     pub(crate) initial_import_running: bool,
     /// Whether the owner must sign in to the bank again before the connection can update (ADR-0013 decision 6). A removed connection is no longer polled or repaired, so it never needs repair.
     pub(crate) needs_repair: bool,
-    /// In words, why the connection is no longer read, so totals can be too low. The overview gives the same warning, except where its notice of a running load says less. A removed connection has none.
+    /// In words, why the connection is no longer read, so totals can be too low. The overview gives the same warning, in its notice of a load while the history is not complete. A removed connection has none.
     pub(crate) not_updating_warning: Option<&'static str>,
     /// When the bank's consent for the connection ends, for a bank whose consent expires (ADR-0013 decision 6).
     pub(crate) consent_expires_at: Option<Timestamp>,
@@ -38,7 +38,7 @@ pub(crate) struct ConnectionStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct LoadingConnection {
     pub(crate) connection: ConnectionId,
-    /// Whether the last sync failed, so the load is stopped until a sync succeeds. Otherwise it still runs, or waits for its first sync.
+    /// Whether the last sync failed, so the load is stopped until a sync succeeds. Otherwise it still runs, waits for its first sync, or is stopped for the reason the warning gives.
     pub(crate) last_sync_failed: bool,
     /// What that means for the totals, in words that hold no text of the bank.
     pub(crate) warning: &'static str,

@@ -228,3 +228,23 @@ fn a_restore_warns_of_missing_plaid_keys_only_when_the_backup_holds_a_live_bank_
         }
     }
 }
+
+#[test]
+fn a_restore_warns_of_missing_plaid_keys_by_the_restored_database_and_not_by_the_replaced_one() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    let without_bank = backup(&folders);
+    seed::bank(&folders, Some("Tartan Bank"), false);
+    let with_bank = backup(&folders);
+    // Each restore replaces a database of the other kind.
+    for (file, warns) in [(without_bank, false), (with_bank, true)] {
+        let output = folders.run(&["restore", "--yes", file.to_str().unwrap()]);
+        assert!(output.status.success(), "{output:?}");
+        let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(
+            answer["data"]["bank_keys_warning"].is_string(),
+            warns,
+            "{output:?}"
+        );
+    }
+}

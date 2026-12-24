@@ -120,7 +120,7 @@ impl Polled {
     }
 }
 
-/// Runs, in order, each job that is due at `now`, and records its result in the database and in `runs`. A failure is recorded and logged; it never stops the other jobs. Nothing runs while the database is newer than this engine. The bank poll runs only with `bank`, a Plaid client: with none, no Plaid keys are stored, so no bank can be read, and the overview and sync status warn of each connection.
+/// Runs, in order, each job that is due at `now`, and records its result in the database and in `runs`. A failure is recorded and logged; it never stops the other jobs. Nothing runs while the database is newer than this engine. The bank poll runs only with `bank`, a Plaid client: with none, no Plaid keys are stored, so no bank can be read, and the overview and sync status warn of each connection that is not removed.
 pub(crate) async fn run_due(
     database: &Database,
     backups: &Path,
