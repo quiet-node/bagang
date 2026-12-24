@@ -1,0 +1,1 @@
+connect 1 listing {'X': 'P1', 'Y': 'P2', 'Z': 'P3'}; buy p 100 in Y; buy q 100 in Y; move q to X; replace P1 by P1n; move q to Z; correct P1 to new => {1: 100, 2: 100, 3: 100}

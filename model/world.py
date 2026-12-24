@@ -1,0 +1,263 @@
+"""The bank's side: real accounts X, Y, real purchases, connections with identifiers; and the oracle.
+The oracle never looks at the rule. It keeps the last word each feed got about each real purchase."""
+from collections import Counter
+import itertools
+from engine import posted
+from engine import E
+
+class World:
+    def __init__(self, optsets):
+        self.eng = {k: E(o) for k, o in optsets.items()}
+        self.names = {}            # purchase -> [real, amount or None]
+        self.lists = {}            # conn -> {real: feed}
+        self.sent = {}             # ident -> amount or None last sent by the bank
+        self.word = {}             # (feed, purchase) -> (time, amount or None)
+        self.real = {}             # feed -> real account
+        self.t = 0
+        self.events = []           # (time, feed, purchase, amount or None), every word of the bank
+        self.msgs = []             # (time, feed, identifier, amount or None): exactly what the bank sent
+        self.active = {}           # time -> the feeds that live connections listed then
+        self.beside = frozenset()  # pairs of feeds listed at the same time
+        self.odd = frozenset()     # purchases whose withdrawal comes with a new copy of the same identifier in one update
+        self.ver = {}              # purchase -> how often the bank gave it a new identifier
+        self.log = []
+        self.idn, self.owner, self.order, self.stale = {}, {}, (), ()
+
+    def clone(self):
+        n = World.__new__(World)
+        n.eng = {k: e.clone() for k, e in self.eng.items()}
+        n.names = dict(self.names)
+        n.lists = {c: dict(l) for c, l in self.lists.items()}
+        n.sent = dict(self.sent)
+        n.word = dict(self.word)
+        n.real = dict(self.real)
+        n.t = self.t
+        n.events = self.events[:]
+        n.msgs = self.msgs[:]
+        n.active = dict(self.active)
+        n.beside = self.beside
+        n.ver = dict(self.ver); n.odd = self.odd
+        n.log = self.log[:]
+        n.idn, n.owner, n.order, n.stale = dict(self.idn), dict(self.owner), self.order, self.stale
+        return n
+
+    def live_conns(self):
+        e = next(iter(self.eng.values()))
+        return [c for c, r in e.conn.items() if r is None]
+
+    def listed_now(self):
+        return frozenset(f for c in self.live_conns() for f in self.lists[c].values())
+
+    def note_beside(self):
+        fs = self.listed_now()
+        self.beside |= {(f, g) for f in fs for g in fs if f != g}
+
+    # ---- owner steps
+    def connect(self, conn, listed, mapping):
+        """listed: {real: feed name}; mapping: {feed name: account index or None (new)}"""
+        self.lists[conn] = {}
+        for r, f in listed.items():
+            self.lists[conn][r] = (conn, f)
+            self.real[(conn, f)] = r
+        for e in self.eng.values():
+            e.begin('connect')
+            e.conn[conn] = None
+            for r, f in listed.items():
+                a = mapping[f]
+                if a is None:
+                    e.new_account((conn, f))
+                else:
+                    e.set_feed(a, (conn, f), False)
+            e.finish()
+        self.note_beside()
+
+    def replace(self, conn, real, name):
+        """A repair: the connection stays, the bank names the account `name` from now on; nothing is said under the old identifier."""
+        old = self.lists[conn][real]
+        self.lists[conn][real] = (conn, name)
+        self.real[(conn, name)] = real
+        for e in self.eng.values():
+            e.replace(old, (conn, name))
+        self.note_beside()
+
+    def remove(self, conn):
+        for e in self.eng.values():
+            e.remove(conn)
+
+    # ---- bank steps
+    def pending(self, conn):
+        """What the bank sends at the next sync: every difference between its truth and what it sent."""
+        rem, snt = [], []
+        for f, d in self.stale:
+            if f[0] == conn and self.sent.get(d) is not None and self.owner.get(d) == f:
+                rem.append((f, d, None))
+        for r, f in sorted(self.lists[conn].items()):
+            for x, (real, amt) in self.names.items():
+                if real != r:
+                    o = self.idn.get((f, x), f[1] + '.' + x)
+                    if self.sent.get(o) is not None and self.owner.get(o) == f and real not in self.lists[conn]:
+                        rem.append((f, o, None))      # moved to an account this connection does not list
+                    continue
+                k = self.ver.get(x, 0)
+                for old in range(k):      # a new identifier is no word about the purchase
+                    o = f[1] + '.' + x + "'" * old
+                    if self.sent.get(o) is not None:
+                        rem.append((self.owner.get(o, f), o, None if amt is not None else x))
+                d = self.idn.get((f, x), f[1] + '.' + x) + "'" * k
+                was = self.sent.get(d)
+                if amt is None:
+                    if was is not None:
+                        rem.append((self.owner.get(d, f), d, x))
+                elif was != amt or self.owner.get(d, f) != f:
+                    snt.append((f, d, x, amt))
+        rem = [m for m in rem if m[1] not in {d for _, d, _, _ in snt}]
+        rem.sort(key=lambda m: self.order.index(m[2]) if m[2] in self.order else -1 if m[2] is None else 9)
+        return rem, snt + [(f, d, x, self.sent[d]) for f, d, x in rem if x in self.odd]
+
+    def sync(self, conn, rem=None, snt=None, words=True):
+        if rem is None:
+            rem, snt = self.pending(conn)
+        if not rem and not snt:
+            return
+        self.t += 1
+        self.active[self.t] = self.listed_now()
+        for f, d, x in rem:
+            self.sent[d] = None
+            self.msgs.append((self.t, f, d, None))
+            if words and x:
+                self.word[(f, x)] = (self.t, None)
+                self.events.append((self.t, f, x, None))
+        for f, d, x, amt in snt:
+            if d in {d for _, d, _ in rem}: continue      # the removal wins (ADR-0006 decision 6)
+            g = self.owner.get(d, f)
+            if g != f and self.sent.get(d) is not None:       # the bank now says this purchase of `f`, no longer of `g`
+                self.msgs.append((self.t, g, d, None))
+            self.owner[d] = f
+            self.sent[d] = amt
+            self.msgs.append((self.t, f, d, amt))
+            self.word[(f, x)] = (self.t, amt)
+            self.events.append((self.t, f, x, amt))
+        for e in self.eng.values():
+            e.sync(conn, [d for _, d, _ in rem], [(f, d, a) for f, d, _, a in snt])
+
+    def move(self, x, to=None):
+        """The bank books `x` in the other real account; it keeps its identifier on every connection that lists both."""
+        r, amt = self.names[x]; to = to or ('Y' if r == 'X' else 'X')
+        for c in self.live_conns():
+            g, h = self.lists[c].get(r), self.lists[c].get(to)
+            if g and h:
+                self.idn[(h, x)] = self.idn.get((g, x), g[1] + '.' + x)
+        self.names[x] = (to, amt)
+
+    # ---- oracle
+    def expected(self, hold):
+        """hold: feed -> account. Returns account -> (lower, upper), or None where the messages do not decide.
+        A report stands until its own feed, or a feed that spoke of the same purchase after it had ended, says otherwise."""
+        by = {}
+        for f, a in hold.items():
+            by.setdefault(a, {}).setdefault(self.real[f], []).append(f)
+        out, self.joined = {}, {}
+        for a, reals in by.items():
+            if len(reals) > 1 and not all((f, g) in self.beside for r, fs in reals.items() for f in fs
+                                          for q, gs in reals.items() if q != r for g in gs):
+                out[a] = None      # a wrong answer nobody corrected: the messages fit one real account too
+                self.joined[a] = self.bounds([f for f, h in hold.items() if h == a])
+                continue
+            lo, up = Counter(), 0
+            for r, feeds in reals.items():
+                stand, maybe = {}, []
+                for (f, x), (t, amt) in self.word.items():
+                    if f not in feeds or amt is None:
+                        continue
+                    end = max(u for u, fs in self.active.items() if f in fs)
+                    over, known, maybe_same = False, False, False
+                    inforce = {}                # what another feed said last while f could still answer
+                    for u, g, y, v in self.events:
+                        if g == f or hold.get(g) != a:
+                            continue
+                        if self.real[g] != r and (g[0] == f[0] or (f, g) not in self.beside):
+                            continue            # accounts one connection lists together are two accounts
+                        if self.real[g] == r and y == x:
+                            if u <= end:
+                                inforce[g, y] = v
+                            else:
+                                over = True
+                                known |= v == amt
+                        elif self.real[g] != r:
+                            if u <= end:
+                                inforce[g, y] = v
+                            elif inforce.get((g, y)) == amt:
+                                maybe_same = True   # one purchase of one account would send the same messages
+                    known |= any(v == amt for (g, y), v in inforce.items() if y == x and self.real[g] == r)
+                    if maybe_same and not over:
+                        maybe.append(amt)
+                    elif not over:
+                        stand.setdefault(f, []).append((amt, x))
+                    elif not known:
+                        maybe.append(amt)       # no message links it to the later feed's report
+                one = Counter()
+                for l in stand.values():        # equal purchases count as often as the feed that reports the most
+                    one |= Counter(m for m, _ in l)
+                lo |= one
+                up += sum(m for m, _ in {y for l in stand.values() for y in l}) + sum(maybe)
+            out[a] = (sum(m * n for m, n in lo.items()), up)
+        return out
+
+    def bounds(self, feeds):
+        """Of an account that a wrong answer joined: at least what each live feed reports, at most what all feeds last reported."""
+        said = {f: sum(m for (g, _), (_, m) in self.word.items() if g == f and m is not None) for f in feeds}
+        now = self.listed_now()
+        return max([v for f, v in said.items() if f in now] or [0]), sum(said.values())
+
+    def told(self, hold):
+        """The oracle: only the bank's messages and the owner's answers (hold: feed -> account), never which purchase is which.
+        1. What a feed last said stands, and equal purchases of an account count as often as the feed that reports the most of them.
+        2. What an ended feed said falls only when another feed of the account, one its connection did not list beside it, reported as
+           many equal purchases when it ended or later and reports fewer now; several such feeds, or a purchase withdrawn while
+           an equal one came under a new identifier, give a range.
+        3. A bank lists each of its accounts once per connection, so feeds one connection listed side by side are different real accounts
+           whose purchases are different purchases: in one account they add up. Feeds of different connections, or of one connection
+           one after the other, may speak of the same purchases: there the largest number counts."""
+        out, groups, self.bag = {}, {}, {}
+        for f, a in hold.items():
+            groups.setdefault(a, []).append(f)
+        listed = self.listed_now()
+        for a, feeds in groups.items():
+            now = {f: {} for f in feeds}
+            for t, f, d, v in self.msgs:
+                if f in now:
+                    now[f][d] = v if posted(v) else None      # pending counts nowhere: sent as pending, a posted purchase is posted no more
+            count = {f: Counter(v for v in ds.values() if v is not None) for f, ds in now.items()}
+            lo, up, lows, highs = Counter(), Counter(), {}, {}
+            for f in feeds:
+                low, high = Counter(count[f]), Counter(count[f])
+                if f not in listed and count[f]:
+                    end = max([u for u, fs in self.active.items() if f in fs] or [0])
+                    losses = {m: [] for m in count[f]}
+                    for g in feeds:
+                        if g == f or g[0] == f[0] and (f, g) in self.beside:
+                            continue
+                        at, ever, most = {}, set(), Counter()
+                        times = sorted({t for t, h, _, _ in self.msgs if h == g})
+                        for u in [None] + [u for u in times if u > end]:
+                            for t, h, d, v in self.msgs:
+                                if h == g and (t <= end if u is None else t == u):
+                                    at[d] = v if posted(v) else None
+                            ever |= {(d, v) for d, v in at.items() if v is not None}
+                            most |= Counter(m for d, m in ever if at[d] is not None)
+                        each = Counter(m for _, m in ever)
+                        for m, n in count[f].items():
+                            left = min(n, count[g][m])
+                            # an identifier withdrawn while an equal one came may be one purchase under a new name, or two
+                            losses[m].append((min(n, most[m]) - left, min(n, each[m]) - left))
+                    for m, l in losses.items():
+                        low[m] = max(0, low[m] - sum(y for _, y in l))
+                        high[m] -= max([x for x, _ in l] or [0])
+                lows[f], highs[f] = low, high
+            for some in range(1, len(feeds) + 1):
+                for fs in itertools.combinations(feeds, some):
+                    if all(f[0] == g[0] and (f, g) in self.beside for f, g in itertools.combinations(fs, 2)):
+                        lo |= sum((lows[f] for f in fs), Counter())
+                        up |= sum((highs[f] for f in fs), Counter())
+            out[a] = (sum(m * n for m, n in lo.items()), sum(m * n for m, n in up.items())); self.bag[a] = lo
+        return out

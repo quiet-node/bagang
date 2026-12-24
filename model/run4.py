@@ -1,0 +1,104 @@
+"""The frozen rule against new seeds, with every wrong total put in a kind by this script, and a count of what the histories held.
+usage: run4.py rnd <seed> <seconds> <length> | run4.py all <depth> <start> <part> <parts> | run4.py set <file>"""
+import os, sys, json, time, random, itertools
+from collections import Counter
+os.environ.setdefault('SWAP', '2'); os.environ['ALL'] = '1'; os.environ['FOLLOW'] = '1'; os.environ.setdefault('PENDING', '0'); os.environ.setdefault('CHANGE', '1')
+import cov_chk as c
+from engine import posted, cents
+T = c.T
+def kinds(w):
+    out = {}
+    def has(*ws): return any(x.startswith(ws) for x in w.log)
+    out['a replaced identifier'] = has('replace'); out['a move'] = has('move'); out['a removed bank'] = has('remove '); out['a correction'] = has('correct')
+    out['all four'] = all(out.values())
+    out['all four, and a purchase was reported'] = out['all four'] and any(v is not None for _, _, _, v in w.msgs)
+    out['a purchase cancelled'] = any('cancel' in x for x in w.log); out['a purchase sent again after its withdrawal'] = has('sent again')
+    out['withdrawn under old and new name at once'] = any('withdraws the old' in x or 'under all its names' in x for x in w.log)
+    out['a pending purchase'] = any('pending' in x for x in w.log)
+    return out
+def kind(w, k, what, v):
+    """The kind of a total that is too high: explained by the script or not at all."""
+    es = next(iter(w.eng.values()))
+    if 'BELOW' in what and k != 'right' and os.environ.get('REFUSE') == '1' and isinstance(v, tuple):
+        on = [f for f, h in es.hold.items() if h[-1] == v[0]]
+        if any(frozenset(p) in es.side for p in itertools.combinations(on, 2)): return 'C: two accounts the bank listed side by side were joined after one was replaced; the wide refusal of #375 ends it'
+    if 'nearer' in what: return 'better than the old sync'
+    if k == 'main' and 'base' in w.eng and isinstance(v, tuple):
+        lo, up = w.told({f: h[-1] for f, h in next(iter(w.eng.values())).hold.items()}).get(v[0], (0, 0))
+        if lo <= w.eng['base'].totals().get(v[0], 0) <= up: return 'the old sync only; the new one is right'
+    if 'BELOW' in what or 'differs' in what or not isinstance(v, tuple): return 'NOT EXPLAINED'
+    a, x, _ = v
+    e = w.eng['closed'] if k == 'right' else w.eng[k]
+    lo, up = w.told({f: h[-1] for f, h in es.hold.items()}).get(a, (0, 0))
+    if x <= up: return 'A: inside what the feeds of this account last said; the bank told the end elsewhere or never' if what.endswith('the real purchases') else 'NOT EXPLAINED'
+    listed = w.listed_now(); last = {d: m for _, _, d, m in w.msgs}; by = {}
+    for _, f, d, _ in w.msgs: by.setdefault((f[0], d), set()).add(f)
+    old = [(t, [l for l in e.links if l[0] == t and l[4] is None]) for t, (b, m) in enumerate(e.tx) if b == a and posted(m) and e.counted(t)]
+    # only reports that no listed feed makes, each of an identifier whose last word is still an amount
+    old = [(t, ls) for t, ls in old if all(l[2] not in listed and posted(last.get(l[3])) for l in ls)]
+    late = sum(e.tx[t][1] for t, ls in old if t in e.byold)
+    if late and x - late <= up: return 'B: withdrawn under a replaced identifier, another ended report stays'
+    left = sum(e.tx[t][1] for t, ls in old if any(e.conn[l[2][0]] is None and any(len(by.get((m[1], m[3]), ())) > 1 for m in e.links if m[0] == t) for l in ls))
+    if left and x - late - left <= up: return 'E: a purchase moved between accounts around a replacement, the bank never withdrew the old identifier'
+    here = {f[0] for f, h in es.hold.items() if h[-1] == a and f in listed}
+    away = sum(e.tx[t][1] for t, ls in old if any(e.conn[l[2][0]] is None and l[2][0] not in here for l in ls))
+    if away and x - late - left - away <= up: return 'F: a replaced identifier the bank never withdrew, its successor is in another account'
+    return 'NOT EXPLAINED'
+def walks(seed, seconds, length):
+    rnd = random.Random(seed); end = time.time() + seconds; T.MAXP = 3
+    while time.time() < end:
+        T.PENDING, T.BACK = rnd.choice((0, 0, 1)), rnd.choice((0, 1))
+        st = rnd.choice(['X', 'XY', 'XYZ', 'XYZ', 'Z']); T.CONNS = rnd.choice((1, 2, 2, 3)); w = c.start(st)
+        for turn in range(rnd.randint(4, length)):
+            groups = {}
+            for i, (l, f) in enumerate(T.steps(w, True, T.CONNS)): groups.setdefault(l.split()[0], []).append(i)
+            if not groups: break
+            words = sorted(groups) + [g for g in ('move', 'replace', 'correct', 'connect') if g in groups]
+            i = rnd.choice(groups['buy' if not turn and 'buy' in groups and rnd.random() < .7 else rnd.choice(words)])
+            label, f = next(itertools.islice(T.steps(w, True, T.CONNS), i, None))
+            n = w.clone()
+            if label.startswith('correct'): n.split()
+            n.log.append(label); f(n); w = n
+            yield w
+def named(path):
+    T.MAXP = 3; T.CONNS = 3; T.PENDING = T.BACK = T.CHANGE = T.ANEW = T.SIGN = 1
+    for line in open(path):
+        line = line.strip()
+        if not line or line[0] == '#': continue
+        line, _, h = line.partition(' => '); want = eval(h) if h else None
+        first, *steps = line.split('; '); w = c.start(''.join(sorted(eval(first[len('connect 1 listing '):].split('}')[0] + '}')))); ok = True
+        for lab in steps:
+            if 'the other account' in lab: lab = lab.replace('the other account', 'Y' if w.names[lab.split()[1]][0] == 'X' else 'X')   # an older wording
+            f = next((f for l, f in T.steps(w, True, 3) if l == lab), None)
+            if f is None: SKIP.append((lab, line)); ok = False; break
+            w = w.clone()
+            if lab.startswith('correct'): w.split()
+            w.log.append(lab); f(w); yield w
+        if ok and want is not None:
+            got = {a: v for a, v in w.eng['closed' if 'closed' in w.eng else 'base'].totals().items() if v}; HAND[got == want] += 1
+            if got != want: WRONG.append((want, got, line))
+SKIP, WRONG, HAND = [], [], Counter()
+def main():
+    mode, args = sys.argv[1], sys.argv[2:]; t0 = time.time()
+    it = walks(int(args[0]), int(args[1]), int(args[2])) if mode == 'rnd' else named(args[0]) if mode == 'set' else c.states(c.start(args[1]), True, int(args[0]), int(args[2]), int(args[3]))
+    n, held, bad, short, ids = 0, Counter(), Counter(), {}, set()
+    low = set()
+    def note(k, what, v, w):
+        q = (k, what, kind(w, k, what, v)); bad[q] += 1
+        if 'BELOW' in what: low.add('; '.join(w.log))
+        if q not in short or len(short[q][1]) > len(w.log): short[q] = (v, w.log[:])
+    for w in it:
+        n += 1; ids.add(hash('; '.join(w.log)))
+        held.update(x for x, y in kinds(w).items() if y)
+        c.look(w, note)
+    print(json.dumps({'mode': sys.argv[1:], 'refuse': c.T.__dict__.get('REFUSE') or os.environ.get('REFUSE', '1'), 'histories': n, 'distinct': len(ids), 'sec': round(time.time() - t0)}))
+    print('held', json.dumps(held)); print('checked', json.dumps(c.CHK))
+    print('BELOW THE BANK', sum(v for q, v in bad.items() if 'BELOW' in q[1]), '| NOT EXPLAINED', sum(v for q, v in bad.items() if q[2] == 'NOT EXPLAINED'))
+    print('HISTORIES BELOW', len(low))
+    for q, v in sorted(bad.items()): print('  %-7s %-42s %-8d %s' % (q[0], q[1], v, q[2]))
+    for q, (v, log) in sorted(short.items()): print('SHORTEST', q[0], '|', q[1], '|', q[2][:13], '|', v, '|', '; '.join(log))
+    print('hand counts right', HAND[True], 'wrong', HAND[False], *WRONG[:5], sep='\n   ')
+    floor = int(os.environ.get('FLOOR') or 0)
+    print('DISTINCT', len(ids), 'floor', floor, 'ok' if len(ids) >= floor else 'TOO FEW')
+    print('not playable', len(SKIP), *('%s <- %s' % s for s in SKIP[:3]), sep='\n   ')
+if __name__ == '__main__': main()
