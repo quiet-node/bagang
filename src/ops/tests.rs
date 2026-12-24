@@ -885,6 +885,7 @@ fn a_restore_error_maps_to_its_code() {
         unread.starts_with("look first with bagang sync-status --owner"),
         "{unread}"
     );
+    assert!(!unread.contains("same command"), "{unread}");
     assert_eq!(
         code(RestoreError::LosesConnections {
             connections: vec![ConnectionId(4)],

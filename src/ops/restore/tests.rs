@@ -296,6 +296,7 @@ async fn a_restore_refused_by_an_open_sign_in_says_what_can_be_done_in_its_state
     let id = open_sign_in(&fixture, at(61)).await;
     for hint in refused_hints(&fixture).await {
         assert!(hint.contains("open the address it shows"), "{hint}");
+        assert!(!hint.contains("bagang bank repair"), "{hint}");
     }
     let held = storage::HeldConnection {
         access_token: Secret::new("sentinel-access-token".to_owned()),
@@ -321,5 +322,6 @@ async fn a_restore_refused_by_a_sign_in_whose_address_expired_says_not_to_cancel
             "{hint}"
         );
         assert!(!hint.contains("open the address"), "{hint}");
+        assert!(!hint.contains("same command"), "{hint}");
     }
 }

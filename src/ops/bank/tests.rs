@@ -1343,6 +1343,36 @@ impl Setup {
     }
 }
 
+impl Setup {
+    /// Runs the command that starts a sign-in of `kind`, and returns the new sign-in, which waits at its address.
+    async fn opens(&self, kind: SignInKind) -> SignInId {
+        let fake = serve(vec![created()]).await;
+        let bank = bank_of(&fake);
+        let started = match kind {
+            SignInKind::Connect => self.connect(&bank).await,
+            SignInKind::Repair(connection) => self.repair(&bank, connection).await,
+        }
+        .unwrap();
+        assert_eq!(started.state, SignInState::Waiting);
+        assert_eq!(fake.requests().len(), 1);
+        started.id
+    }
+
+    /// What `bagang sync-status --owner` shows of the first account's bank connection.
+    async fn connection_status(&self) -> serde_json::Value {
+        let status = crate::ops::accounts_and_sync_status(
+            &self.database,
+            Caller::Owner,
+            crate::ops::SyncStatusRequest::default(),
+            true,
+            now(),
+        )
+        .await
+        .unwrap();
+        serde_json::to_value(&status.accounts[0]).unwrap()["connection"].clone()
+    }
+}
+
 /// Whether `hint` sends the owner to look before it names a new connect.
 fn looks_before_connecting(hint: &str) -> bool {
     let look = hint.find("bagang sync-status --owner");
@@ -1356,17 +1386,88 @@ async fn a_command_refused_by_a_sign_in_whose_address_works_says_how_to_open_it_
     let connection = add_connection(&setup.path, "item-old", "sentinel-old-token");
     let other = add_connection(&setup.path, "item-other", "sentinel-other-token");
     let later = now() + jiff::SignedDuration::from_mins(1);
-    for (kind, connect) in [
-        (SignInKind::Connect, false),
-        (SignInKind::Repair(other), true),
+    let (connects, repairs) = ("bagang bank connect", "bagang bank repair <connection>");
+    for (kind, connect, started_by, never) in [
+        (SignInKind::Connect, false, connects, repairs),
+        (SignInKind::Repair(other), true, repairs, connects),
     ] {
         let id = setup.waiting(kind, later).await;
         for hint in setup.refused(connection, connect).await {
             assert!(hint.contains("open the address it shows"), "{hint}");
-            assert!(hint.contains("bagang bank repair <connection>"), "{hint}");
+            assert!(hint.contains(started_by), "{hint}");
+            assert!(!hint.contains(never), "{hint}");
             assert!(hint.contains("bagang bank cancel <id>"), "{hint}");
         }
         setup.cancel(id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_open_repair_whose_connection_was_removed_is_ended_as_its_hint_says() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", "sentinel-old-token");
+    let later = now() + jiff::SignedDuration::from_mins(1);
+    let id = setup.waiting(SignInKind::Repair(connection), later).await;
+    setup
+        .database
+        .remove_connection(connection, now())
+        .await
+        .unwrap()
+        .unwrap();
+    let fake = serve(vec![]).await;
+    let bank = bank_of(&fake);
+    let error = setup.repair(&bank, connection).await.unwrap_err();
+    assert_eq!(error.code(), "connection_removed");
+    let error = setup.connect(&bank).await.unwrap_err();
+    assert_eq!(error.code(), "sign_in_waiting");
+    let hint = error.hint();
+    assert!(
+        hint.contains("if the repair answers connection_removed, run bagang bank cancel <id>"),
+        "{hint}"
+    );
+    setup.cancel(id).await.unwrap();
+    setup.opens(SignInKind::Connect).await;
+}
+
+#[tokio::test]
+async fn a_sign_in_that_ended_with_its_connection_removed_is_replaced_by_a_connect_after_a_look() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", "sentinel-old-token");
+    add_account(&setup.path, connection, "account-old");
+    let id = setup.waiting(SignInKind::Repair(connection), now()).await;
+    setup
+        .database
+        .end_sign_in(id, Ending::Expired, now())
+        .await
+        .unwrap()
+        .unwrap();
+    setup
+        .database
+        .remove_connection(connection, now())
+        .await
+        .unwrap()
+        .unwrap();
+    let error = setup.cancel(id).await.unwrap_err();
+    assert_eq!(error.code(), "sign_in_not_waiting");
+    let hint = error.hint();
+    assert!(looks_before_connecting(hint), "{hint}");
+    assert!(!hint.contains("only if it is not there"), "{hint}");
+    assert!(setup.connection_status().await["removed_at"].is_string());
+    let fake = serve(vec![]).await;
+    let error = setup.repair(&bank_of(&fake), connection).await.unwrap_err();
+    assert_eq!(error.code(), "connection_removed");
+    setup.opens(SignInKind::Connect).await;
+}
+
+#[tokio::test]
+async fn a_connect_finished_after_its_address_expired_shows_where_its_hint_says_to_look() {
+    let setup = setup();
+    let id = setup.answering().await;
+    let fake = serve(vec![accounts()]).await;
+    setup.answer(&bank_of(&fake), id, vec![]).await.unwrap();
+    let shown = setup.connection_status().await;
+    for field in ["needs_repair", "error", "consent_warning"] {
+        assert!(shown.get(field).is_some(), "{field}: {shown}");
     }
 }
 
@@ -1383,13 +1484,16 @@ async fn a_command_refused_by_a_sign_in_whose_address_expired_says_not_to_cancel
                 "{hint}"
             );
             assert!(!hint.contains("ends the sign-in by itself"), "{hint}");
-            assert!(hint.contains("needs_repair"), "{hint}");
-            assert!(hint.contains("run the same command again"), "{hint}");
-            assert!(hint.contains("bagang sync-status --owner"), "{hint}");
+            for field in ["needs_repair", "error", "consent_warning"] {
+                assert!(hint.contains(field), "{field}: {hint}");
+            }
+            assert!(!hint.contains("same command"), "{hint}");
+            assert!(looks_before_connecting(hint), "{hint}");
             assert!(!hint.contains("open the address"), "{hint}");
-            assert!(!hint.contains("bagang bank connect"), "{hint}");
         }
         setup.cancel(id).await.unwrap();
+        let opened = setup.opens(kind).await;
+        setup.cancel(opened).await.unwrap();
     }
 }
 
@@ -1454,19 +1558,20 @@ async fn a_sign_in_that_ended_with_nothing_stored_says_to_look_before_a_new_conn
         assert_eq!(error.code(), "sign_in_not_waiting");
         let hint = error.hint();
         assert!(looks_before_connecting(hint), "{hint}");
+        assert!(!hint.contains("only if it is not there"), "{hint}");
         assert!(!hint.contains("worked"), "{hint}");
     }
 }
 
 #[tokio::test]
-async fn answers_to_a_waiting_sign_in_say_it_has_no_questions_yet() {
+async fn answers_to_a_waiting_sign_in_say_it_has_no_questions_to_answer() {
     let setup = setup();
     let id = setup.waiting(SignInKind::Connect, now()).await;
     let fake = serve(vec![]).await;
     let error = setup.answer(&bank_of(&fake), id, vec![]).await.unwrap_err();
     assert_eq!(error.code(), "sign_in_not_waiting");
     let hint = error.hint();
-    assert!(hint.contains("has no questions yet"), "{hint}");
+    assert!(hint.contains("has no questions to answer now"), "{hint}");
     assert!(
         hint.contains("run the command that started it again"),
         "{hint}"
