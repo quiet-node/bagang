@@ -5064,7 +5064,7 @@ fn the_undo_of_a_second_exclusion_leaves_a_category_set_by_hand_since_the_first_
     }
 }
 
-/// The classification is undone between the undos of the two exclusions, which clears the category on both copies. The undo of the newer exclusion brings none back.
+/// The classification is undone between the undos of the two exclusions, which clears the category on both copies. The undo of the newer exclusion brings none back, and names the copy whose category changed since.
 #[test]
 fn the_undo_of_a_second_exclusion_leaves_a_category_cleared_since_the_first_undo() {
     let setup = setup();
@@ -5079,8 +5079,9 @@ fn the_undo_of_a_second_exclusion_leaves_a_category_cleared_since_the_first_undo
         (named(&[(1, "p-2")]), vec![None, None], (1, 450))
     );
 
-    setup.undo_exclusion(newer).unwrap();
+    let (_, left) = setup.undo_exclusion_leaving(newer).unwrap();
 
+    assert_eq!(left, [1]);
     assert_eq!(
         each_copy(&setup),
         (named(&[(2, "p-2")]), vec![None, None], (2, 900))

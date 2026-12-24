@@ -27,7 +27,7 @@ const ENTRIES: &str = "
         AND (links.provider_connection_id IS NOT NULL
             OR (entries.transaction_id IS NOT NULL
                 AND entries.field IN ('account', 'amount', 'posted_date', 'authorized_date', 'description', 'state', 'category')))
-    ORDER BY entries.id";
+    ORDER BY entries.batch_id, entries.id";
 
 /// A purchase as one feed names it: the connection, its account and the identifier.
 type Reported = (ConnectionId, String, String);
