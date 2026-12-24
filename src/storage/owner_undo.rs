@@ -194,9 +194,10 @@ impl Journal<'_> {
             self.clear(&flag)?;
             match flag {
                 Flag::Excluded(import) => {
-                    self.move_links_back(target)?;
-                    self.counts_again(target, import)?;
-                    self.take_back_carried(target, &mut undone)?;
+                    let mut settled = self.settled_since(target)?;
+                    let reached = self.move_links_back(import, &mut settled)?;
+                    self.counts_again(target, reached)?;
+                    self.take_back_carried(target, &settled.carried, &mut undone)?;
                 }
                 Flag::Duplicate { transaction, of } => {
                     self.counted_once(target, transaction, of)?;
@@ -224,10 +225,14 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Settles each purchase `import` reports, once the undo of `target`, its exclusion, made it live again (ADR-0006 decision 13). When one is still counted more often than the live source that reports the most of its copies, as [`Self::counted_beyond_reported`] counts them, the undo is refused with its counted copies, and the caller's error rolls the whole batch back.
-    fn counts_again(&mut self, target: BatchId, import: ImportId) -> Result<(), StorageError> {
-        self.settle_import(import)?;
-        let transactions = self.counted_beyond_reported(&self.reached_by(import)?)?;
+    /// Settles each purchase of `reached`, the transactions that the import `target` excluded reports or whose links that exclusion moved, once its undo made the import live again (ADR-0006 decision 13). When one is still counted more often than the live source that reports the most of its copies, as [`Self::counted_beyond_reported`] counts them, the undo is refused with its counted copies, and the caller's error rolls the whole batch back.
+    fn counts_again(
+        &mut self,
+        target: BatchId,
+        reached: Vec<TransactionId>,
+    ) -> Result<(), StorageError> {
+        self.settle_reached(reached.clone())?;
+        let transactions = self.counted_beyond_reported(&reached)?;
         if transactions.is_empty() {
             return Ok(());
         }

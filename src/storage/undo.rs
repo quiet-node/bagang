@@ -65,7 +65,7 @@ fn category_json(category: Category) -> Option<Value> {
 }
 
 /// The category value a journal entry holds as JSON text. Any other key, such as `carried_from`, is not part of it.
-fn parse_category(text: Option<&str>) -> Result<Category, StorageError> {
+pub(super) fn parse_category(text: Option<&str>) -> Result<Category, StorageError> {
     let Some(text) = text else {
         return Ok(None);
     };
@@ -92,6 +92,12 @@ fn rule_category(text: Option<&str>) -> Result<CategoryId, StorageError> {
         .as_i64()
         .map(CategoryId)
         .ok_or_else(|| StorageError::Internal("a rule's category entry has no category".into()))
+}
+
+/// A category that settling gave a transaction which had none: the transaction it came from and its value.
+pub(super) struct Carried {
+    pub(super) from: TransactionId,
+    pub(super) value: Category,
 }
 
 /// The categories carried over after a batch, as [`Journal::carries_after`] reads them: for each transaction a category carried from, each transaction it carried to with the value carried, in the order written.
@@ -256,33 +262,27 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Takes back each category that `target`, the exclusion of an import, carried over from a transaction that is counted again, so the category stands on that one alone, as before `target`. A category carried from a transaction that is still not counted stays, and one changed since is left as it is.
+    /// Takes back each category of `carried`, which the settling of an exclusion that no longer stands, or of the undo of one, carried over from a transaction that is counted again, so the category stands on that one alone, as before the exclusion. A category that reached its transaction through others is taken back once any of those is counted again. A category carried from a transaction that is still not counted stays, and one changed since is left as it is.
     pub(super) fn take_back_carried(
         &mut self,
         target: BatchId,
+        carried: &BTreeMap<TransactionId, Carried>,
         undone: &mut Undone,
     ) -> Result<(), StorageError> {
-        let carried = {
-            let mut statement = self.tx.prepare(
-                "SELECT transaction_id, old_value, new_value FROM journal_entries
-                 WHERE batch_id = ?1 AND field = 'category'
-                     AND EXISTS (SELECT 1 FROM counted_transactions
-                                 WHERE id = json_extract(new_value, '$.carried_from'))
-                 ORDER BY id",
-            )?;
-            let rows = statement.query_map(params![target.0], |row| {
-                Ok((
-                    TransactionId(row.get(0)?),
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        for (transaction, old, new) in carried {
-            let old = parse_category(old.as_deref())?;
-            let new = parse_category(new.as_deref())?;
-            self.restore(target, transaction, old, new, None, undone)?;
+        for (&transaction, Carried { from, value }) in carried {
+            let mut from = *from;
+            let mut passed = BTreeSet::from([transaction]);
+            while !self.counted(from)? {
+                match carried.get(&from) {
+                    Some(earlier) if earlier.value == *value && passed.insert(from) => {
+                        from = earlier.from;
+                    }
+                    _ => break,
+                }
+            }
+            if self.counted(from)? {
+                self.restore(target, transaction, None, *value, None, undone)?;
+            }
         }
         Ok(())
     }
@@ -681,13 +681,17 @@ impl Journal<'_> {
     fn carries_after(&self, target: BatchId) -> Result<Carries, StorageError> {
         let mut statement = self.tx.prepare(
             "WITH taken_back AS MATERIALIZED (
-                 SELECT batch_id, transaction_id FROM journal_entries
-                 WHERE field = 'category'
+                 SELECT transaction_id, old_value AS value, MAX(batch_id) AS batch FROM journal_entries
+                 WHERE field = 'category' AND new_value IS NULL
                      AND batch_id IN (SELECT undone_by_batch_id FROM batches WHERE operation = 'exclude_import')
+                 GROUP BY transaction_id, old_value
              )
-             SELECT json_extract(new_value, '$.carried_from'), transaction_id, new_value,
-                 ((undone_by_batch_id, transaction_id) IN (SELECT batch_id, transaction_id FROM taken_back)) IS TRUE
+             SELECT json_extract(new_value, '$.carried_from'), journal_entries.transaction_id, new_value,
+                 batches.operation IN ('exclude_import', 'undo') AND taken_back.batch IS NOT NULL
              FROM journal_entries JOIN batches ON batches.id = journal_entries.batch_id
+             LEFT JOIN taken_back ON taken_back.transaction_id = journal_entries.transaction_id
+                 AND taken_back.value = json_remove(journal_entries.new_value, '$.carried_from')
+                 AND taken_back.batch > journal_entries.batch_id
              WHERE journal_entries.batch_id > ?1
                  AND (batches.undone_by_batch_id IS NULL OR batches.operation = 'exclude_import')
                  AND field = 'category' AND json_extract(new_value, '$.carried_from') IS NOT NULL
