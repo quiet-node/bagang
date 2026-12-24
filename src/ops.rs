@@ -432,8 +432,10 @@ pub(crate) enum OpError {
     /// The bank connection was removed, or Plaid no longer knows it, so it cannot be repaired (ADR-0013 decision 13).
     #[error("the bank connection was removed")]
     ConnectionRemoved,
-    /// The account chosen for a bank's account is of another bank (issue #329).
-    #[error("the chosen account is of another bank, so nothing was corrected")]
+    /// The account chosen for a bank's account is of another bank, or Plaid has not named the bank of one of them (issue #329).
+    #[error(
+        "the chosen account is of another bank, or the bank of one of the two is not known, so nothing was corrected"
+    )]
     AccountOfAnotherBank,
     /// The account chosen for a bank's account is one that a connected bank reports (issue #329).
     #[error("a connected bank reports the chosen account already, so nothing was corrected")]

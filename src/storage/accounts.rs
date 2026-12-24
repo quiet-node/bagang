@@ -2,8 +2,9 @@
 
 use super::journal::Record;
 use super::{ConnectionId, Journal, Reader, StorageError};
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::json;
+use std::collections::BTreeSet;
 
 /// An account's identifier.
 #[derive(
@@ -46,7 +47,33 @@ impl Account {
     }
 }
 
+/// The journal's field for the bank's account that a stored account was given.
+pub(super) const BANK_ACCOUNT: &str = "bank_account";
+
 impl Journal<'_> {
+    /// Journals the owner's answer that the provider's `provider_account` of `connection` belongs to `account`, with the name and last digits the bank reports for it. The newest answer for a bank's account is the one in force, also when no account row names it.
+    pub(super) fn give_bank_account(
+        &mut self,
+        account: AccountId,
+        connection: ConnectionId,
+        provider_account: &str,
+        name: &str,
+        last_four: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let answer = json!({
+            "provider_connection": connection.0,
+            "provider_account": provider_account,
+            "name": name,
+            "last_four": last_four,
+        });
+        self.record(
+            Record::Account(account),
+            Some(BANK_ACCOUNT),
+            None,
+            Some(&answer),
+        )
+    }
+
     /// Opens or closes `account`, and gives it the feed `feed`, a connection and the provider's identifier for the account, or none. Journals each field that changes.
     pub(super) fn set_feed(
         &mut self,
@@ -156,6 +183,29 @@ impl Reader<'_> {
             .query_row("SELECT count(*) FROM accounts", [], |row| row.get(0))?;
         u64::try_from(count).map_err(|error| StorageError::Internal(Box::new(error)))
     }
+}
+
+/// The accounts that the bank of `connection`, and no other bank, ever reported, as the journal holds it. Banks are told apart by Plaid's identifier in one environment, never by name, because two banks can have the same name. A bank Plaid has not named is no other connection's bank, nor its own.
+pub(super) fn accounts_of_bank(
+    conn: &Connection,
+    connection: ConnectionId,
+) -> Result<BTreeSet<AccountId>, StorageError> {
+    let mut statement = conn.prepare(
+        "SELECT reports.account_id
+         FROM (
+             SELECT account_id,
+                 json_extract(new_value, CASE WHEN field IS NULL THEN '$.provider_connection' ELSE '$' END) AS connection
+             FROM journal_entries
+             WHERE account_id IS NOT NULL AND (field IS NULL OR field = 'provider_connection')
+         ) AS reports
+         JOIN provider_connections AS reporter ON reporter.id = reports.connection
+         JOIN provider_connections AS asked ON asked.id = ?1
+         GROUP BY reports.account_id
+         HAVING min(coalesce(reporter.environment = asked.environment
+             AND reporter.provider_institution = asked.provider_institution, 0)) = 1",
+    )?;
+    let rows = statement.query_map(params![connection.0], |row| Ok(AccountId(row.get(0)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 #[cfg(test)]

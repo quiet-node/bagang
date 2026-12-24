@@ -853,6 +853,13 @@ impl super::Journal<'_> {
             return Err(StorageError::SignInAnswersInvalid);
         }
         self.set_feed(closed, Some((connection, &account.provider_account)), false)?;
+        self.give_bank_account(
+            closed,
+            connection,
+            &account.provider_account,
+            &account.name,
+            account.last_four.as_deref(),
+        )?;
         Ok(closed)
     }
 }

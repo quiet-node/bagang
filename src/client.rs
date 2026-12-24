@@ -4,6 +4,7 @@ use crate::app::{
     self, AccountCommand, BankCommand, CategoryCommand, FindArgs, ImportCommand, KeyCommand, Kind,
     Sign,
 };
+use crate::bank_text;
 use crate::import::csv::{AmountColumns, DateFormat, Layout, SignRule};
 use crate::money::Cents;
 use crate::ops::{
@@ -756,9 +757,9 @@ fn cancelled_notice(code: Option<&str>, resume: &str, connects: bool) -> String 
     )
 }
 
-/// Text from the engine shown on the terminal, with control characters removed, so a name cannot move the cursor or change the terminal.
+/// Text from the engine shown on the terminal, without control and invisible characters, so a name cannot move the cursor, change the terminal, or read as another one.
 fn shown(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    text.chars().filter(|c| bank_text::shown(*c)).collect()
 }
 
 /// Asks on `prompts`, for each new account with closed matches, whether it is one of them, and reads the answers from `input`, a line each. One match is answered y or n; several are answered by number, or n for a new account. A question is asked again until its answer is one of those.

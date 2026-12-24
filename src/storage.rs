@@ -279,8 +279,8 @@ pub(crate) enum StorageError {
     /// The bank of an answering connect has this live connection by now, so the connect was refused and ended (ADR-0013 decision 5).
     #[error("the bank is already connected")]
     BankAlreadyConnected(ConnectionId),
-    /// The account chosen for a bank's account is of another bank (issue #329).
-    #[error("the chosen account is of another bank")]
+    /// The account chosen for a bank's account is of another bank, or Plaid has not named the bank of one of them (issue #329).
+    #[error("the chosen account is of another bank, or the bank of one of the two is not known")]
     AccountOfAnotherBank,
     /// The account chosen for a bank's account is one that a connected bank reports (issue #329).
     #[error("a connected bank reports the chosen account")]
