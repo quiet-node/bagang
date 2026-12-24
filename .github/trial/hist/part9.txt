@@ -72,4 +72,5 @@ open 0 1 P1n
 sync 1 P3/q/100
 = 0 100 100
 correct 1 P1 0 new
-= 0 100 100 100
+# counted from the messages by a judge that saw no totals: p was only ever in P2; q is one purchase, last in P3; P1 keeps nothing
+= 0 100 100 0
