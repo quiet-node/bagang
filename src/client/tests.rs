@@ -1232,14 +1232,14 @@ async fn bank_accounts_sends_the_one_correction_the_owner_chose_and_nothing_on_a
     assert!(made.ok, "{}", made.body);
     crate::storage::testing::journal_feed(&database, live, connection, "account-1");
     let old = serde_json::from_value(made.body["data"]["id"].clone()).unwrap();
-    crate::storage::testing::journal_feed(&database, old, connection, "account-old");
     rusqlite::Connection::open(&database)
         .unwrap()
-        .execute(
-            "UPDATE provider_connections SET provider_institution = 'bank-1'",
-            [],
+        .execute_batch(
+            "UPDATE provider_connections SET provider_institution = 'bank-1';
+             UPDATE accounts SET closed = 1 WHERE name = 'Old checking';",
         )
         .unwrap();
+    crate::storage::testing::journal_feed(&database, old, connection, "account-old");
     let state = || {
         (
             crate::storage::testing::batches(&database),
