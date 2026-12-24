@@ -198,6 +198,18 @@ fn a_bank_connects_through_the_stand_in_alone_and_its_accounts_are_listed() {
     let proxied = proxy.received();
     assert!(proxied.is_empty(), "{proxied:?}");
 
+    // The keys were stored while the server ran, so the bank is read and nothing warns.
+    let status = folders.run(&["sync-status", "--owner"]);
+    assert!(status.status.success(), "{status:?}");
+    let answer: serde_json::Value = serde_json::from_str(&stdout(&status)).unwrap();
+    let connection = &answer["data"]["accounts"][0]["connection"];
+    assert!(connection["id"].is_i64(), "{answer}");
+    assert_eq!(
+        connection["not_updating_warning"],
+        serde_json::Value::Null,
+        "{answer}"
+    );
+
     // A server started again calls the stand-in with the stored keys.
     let first_run = server.stop_and_read();
     let before = stand_in.received().len();
@@ -207,6 +219,7 @@ fn a_bank_connects_through_the_stand_in_alone_and_its_accounts_are_listed() {
     let proxied = proxy.received();
     assert!(proxied.is_empty(), "{proxied:?}");
     let second_run = server.stop_and_read();
+    assert!(!logs(&folders).contains("no Plaid keys are stored"));
     assert_no_secret(&[
         first_run,
         second_run,

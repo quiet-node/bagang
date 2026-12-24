@@ -1042,7 +1042,46 @@ fn the_overview_names_a_bank_that_is_still_loading_and_not_a_removed_one() {
     assert_eq!(notice[0]["connection"], bank);
     assert_eq!(notice[0]["last_sync_failed"], false);
     let warning = notice[0]["warning"].as_str().unwrap();
-    assert!(warning.contains("can still be too low"), "{warning}");
+    // This server has no Plaid keys, so the load does not run.
+    assert!(warning.contains("No Plaid keys are stored"), "{warning}");
+}
+
+#[test]
+fn the_overview_and_sync_status_name_a_bank_that_is_not_read_as_no_plaid_keys_are_stored() {
+    let e = engine();
+    let removed = seed::bank(&e.folders, Some("SENTINEL BANK"), true);
+    seed::synced(&e.folders, &removed);
+    let bank = seed::bank(&e.folders, Some("SENTINEL BANK"), false);
+    seed::synced(&e.folders, &bank);
+    let period = ["overview", "--from", "2026-03-01", "--to", "2026-03-31"];
+    let read = agent(&e.folders, &e.read_only, &period);
+    assert!(read.status.success(), "{read:?}");
+    assert!(!stdout(&read).contains("SENTINEL"), "{read:?}");
+    let data = &printed(&read)["data"];
+    assert_eq!(data["still_loading"], serde_json::json!([]));
+    let named = data["not_updating"].as_array().unwrap();
+    assert_eq!(named.len(), 1, "{data}");
+    assert_eq!(named[0]["connection"].to_string(), bank);
+    let warning = named[0]["warning"].as_str().unwrap();
+    for words in ["No Plaid keys are stored", "too low", "bagang bank keys"] {
+        assert!(warning.contains(words), "{words}: {warning}");
+    }
+
+    let of_agent = printed(&agent(&e.folders, &e.read_only, &["sync-status"]));
+    let of_owner = printed(&e.folders.run(&["sync-status", "--owner"]));
+    for status in [of_agent, of_owner] {
+        let accounts = status["data"]["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 4, "{status}");
+        for account in accounts {
+            let connection = &account["connection"];
+            let expected = if connection["id"] == bank.parse::<i64>().unwrap() {
+                Value::from(warning)
+            } else {
+                Value::Null
+            };
+            assert_eq!(connection["not_updating_warning"], expected, "{status}");
+        }
+    }
 }
 
 #[test]

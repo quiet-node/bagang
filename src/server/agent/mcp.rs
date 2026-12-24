@@ -12,6 +12,7 @@ use crate::ops::{
     EditCategoriesRequest, FindRequest, HeldRequest, HistoryRequest, OpError, OverviewRequest,
     SyncStatusRequest, UndoRequest, WorkQueueRequest,
 };
+use crate::plaid::Bank;
 use crate::server::{ErrorBody, Failure, INTERNAL_ANSWER, Success, answer};
 use crate::storage::{CategoryRequestId, Database, KeyId, RequestState};
 use axum::Router;
@@ -54,12 +55,17 @@ macro_rules! account_text_statement {
 }
 
 /// The router of the MCP path: the body limit, then the time limit, then rmcp. A session of the 2025-11-25 revision ends after rmcp's default idle limit of 300 seconds.
-pub(super) fn router(database: Arc<Database>, limit: Duration) -> Router {
-    router_with(database, limit, SessionConfig::DEFAULT_KEEP_ALIVE)
+pub(super) fn router(database: Arc<Database>, bank: Arc<Bank>, limit: Duration) -> Router {
+    router_with(database, bank, limit, SessionConfig::DEFAULT_KEEP_ALIVE)
 }
 
 /// [`router`] with sessions that end after `keep_alive` without an event. While a question waits in a session, the engine pings the client every third of `keep_alive`; each ping is an event, so the session lives on while the client answers (ADR-0009).
-fn router_with(database: Arc<Database>, limit: Duration, keep_alive: Duration) -> Router {
+fn router_with(
+    database: Arc<Database>,
+    bank: Arc<Bank>,
+    limit: Duration,
+    keep_alive: Duration,
+) -> Router {
     let config = StreamableHttpServerConfig::default().enforce_origin_validation();
     let mut manager = LocalSessionManager::default();
     manager.session_config.keep_alive = Some(keep_alive);
@@ -71,6 +77,7 @@ fn router_with(database: Arc<Database>, limit: Duration, keep_alive: Duration) -
         move || {
             Ok(Tools {
                 database: Arc::clone(&database),
+                bank: Arc::clone(&bank),
                 limit,
                 beat: keep_alive / 3,
                 asked: Arc::clone(&asked),
@@ -219,6 +226,8 @@ impl<T: JsonSchema> JsonSchema for Arguments<T> {
 #[derive(Clone)]
 struct Tools {
     database: Arc<Database>,
+    /// The client of the stored Plaid keys, if any.
+    bank: Arc<Bank>,
     limit: Duration,
     /// How often the engine pings a 2025-11-25 client while a question waits in its session.
     beat: Duration,
@@ -407,8 +416,16 @@ impl Tools {
         Parameters(Arguments(request)): Parameters<Arguments<OverviewRequest>>,
     ) -> Result<CallToolResult, ErrorData> {
         let database = Arc::clone(&self.database);
+        let keys_stored = self.bank.client().is_some();
         self.run(&parts, async move |caller| {
-            ops::overview(&database, caller, request?).await
+            ops::overview(
+                &database,
+                caller,
+                request?,
+                keys_stored,
+                jiff::Timestamp::now(),
+            )
+            .await
         })
         .await
     }
@@ -427,8 +444,16 @@ impl Tools {
         Parameters(Arguments(request)): Parameters<Arguments<SyncStatusRequest>>,
     ) -> Result<CallToolResult, ErrorData> {
         let database = Arc::clone(&self.database);
+        let keys_stored = self.bank.client().is_some();
         self.run(&parts, async move |caller| {
-            ops::accounts_and_sync_status(&database, caller, request?, jiff::Timestamp::now()).await
+            ops::accounts_and_sync_status(
+                &database,
+                caller,
+                request?,
+                keys_stored,
+                jiff::Timestamp::now(),
+            )
+            .await
         })
         .await
     }

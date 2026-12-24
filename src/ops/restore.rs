@@ -42,6 +42,8 @@ pub(crate) struct RestoreDone {
     /// Every key that is active after the restore.
     pub(crate) active_keys: Vec<KeyEntry>,
     pub(crate) notice: &'static str,
+    /// In words, that no Plaid keys are stored while the restored database holds a bank connection, so no bank is read.
+    pub(crate) bank_keys_warning: Option<&'static str>,
 }
 
 /// Checks the backup as a restore of it would, except that a cancelled bank sign-in of another Plaid environment is left to the restore, which knows the time, and names every provider connection made after the backup, which the restore would lose. It changes nothing. An owner command, which the restore command runs before the restore.
@@ -87,6 +89,7 @@ pub(crate) async fn restore(
         },
         active_keys: keys.into_iter().map(KeyEntry::from).collect(),
         notice: NOTICE,
+        bank_keys_warning: None,
     })
 }
 

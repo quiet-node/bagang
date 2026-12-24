@@ -182,6 +182,9 @@ pub(crate) fn folded_names(path: &Path) -> Vec<(String, String, Option<i64>)> {
 
 // Connections, accounts and transactions, made and read for tests until the connect command of #31 exists.
 
+/// When a connection of [`add_connection`] was made, in milliseconds: the time the tests of the notices count from.
+pub(crate) const CONNECTED_AT: i64 = 1_765_000_000_000;
+
 /// Adds a provider connection in the Sandbox, made by an owner batch of its own, and returns its identifier.
 pub(crate) fn add_connection(
     path: &Path,
@@ -190,8 +193,8 @@ pub(crate) fn add_connection(
 ) -> super::ConnectionId {
     let conn = Connection::open(path).unwrap();
     conn.execute(
-        "INSERT INTO batches (created_at, actor, operation) VALUES (1, 'owner', 'connect_bank')",
-        [],
+        "INSERT INTO batches (created_at, actor, operation) VALUES (?1, 'owner', 'connect_bank')",
+        [CONNECTED_AT],
     )
     .unwrap();
     conn.execute(

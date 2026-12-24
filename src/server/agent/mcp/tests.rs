@@ -74,6 +74,7 @@ async fn a_tool_past_the_limit_answers_a_timed_out_tool_result_and_its_op_runs_o
     };
     let tools = Tools {
         database: std::sync::Arc::new(database),
+        bank: std::sync::Arc::default(),
         limit: Duration::from_millis(10),
         beat: Duration::from_secs(100),
         asked: std::sync::Arc::default(),
@@ -130,7 +131,12 @@ async fn through_the_mcp_router_a_slow_tool_answers_a_timed_out_tool_result_not_
         name: "claude".to_owned(),
         kind: crate::storage::KeyKind::Full,
     });
-    let app = router(database, Duration::from_millis(50)).layer(axum::Extension(caller));
+    let app = router(
+        database,
+        std::sync::Arc::default(),
+        Duration::from_millis(50),
+    )
+    .layer(axum::Extension(caller));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -222,7 +228,12 @@ async fn the_wait_for_the_dialog_of_a_2025_11_25_client_is_not_bounded_by_the_ti
     });
     // A bound far above any database step, so the test does not depend on the speed of the machine.
     let limit = Duration::from_secs(5);
-    let app = router(std::sync::Arc::clone(&database), limit).layer(axum::Extension(caller));
+    let app = router(
+        std::sync::Arc::clone(&database),
+        std::sync::Arc::default(),
+        limit,
+    )
+    .layer(axum::Extension(caller));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -338,6 +349,7 @@ async fn hold(
 fn tools(database: &std::sync::Arc<crate::storage::Database>) -> Tools {
     Tools {
         database: std::sync::Arc::clone(database),
+        bank: std::sync::Arc::default(),
         limit: Duration::from_secs(5),
         beat: Duration::from_secs(100),
         asked: std::sync::Arc::default(),
@@ -505,6 +517,7 @@ async fn a_cancelled_2025_11_25_call_ends_the_wait_and_the_request_waits_for_the
     let keep_alive = Duration::from_secs(1);
     let app = router_with(
         std::sync::Arc::clone(&database),
+        std::sync::Arc::default(),
         Duration::from_secs(5),
         keep_alive,
     )
@@ -530,6 +543,7 @@ async fn an_answer_sent_after_the_call_was_cancelled_applies_nothing() {
     let keep_alive = Duration::from_secs(1);
     let app = router_with(
         std::sync::Arc::clone(&database),
+        std::sync::Arc::default(),
         Duration::from_secs(5),
         keep_alive,
     )
@@ -557,6 +571,7 @@ async fn a_2025_11_25_dialog_outlives_the_session_idle_limit_while_the_client_an
     let keep_alive = Duration::from_secs(1);
     let app = router_with(
         std::sync::Arc::clone(&database),
+        std::sync::Arc::default(),
         Duration::from_secs(5),
         keep_alive,
     )
@@ -605,6 +620,7 @@ async fn a_dialog_answer_after_the_client_stopped_answering_leaves_the_request_w
     let keep_alive = Duration::from_secs(1);
     let app = router_with(
         std::sync::Arc::clone(&database),
+        std::sync::Arc::default(),
         Duration::from_secs(5),
         keep_alive,
     )
@@ -677,6 +693,7 @@ async fn a_cancelled_2025_11_25_call_cancels_the_question_with_the_client() {
     let keep_alive = Duration::from_secs(3);
     let app = router_with(
         std::sync::Arc::clone(&database),
+        std::sync::Arc::default(),
         Duration::from_secs(5),
         keep_alive,
     )
@@ -710,6 +727,7 @@ async fn an_unanswered_ping_cancels_the_question_with_the_client() {
     let keep_alive = Duration::from_secs(1);
     let app = router_with(
         std::sync::Arc::clone(&database),
+        std::sync::Arc::default(),
         Duration::from_secs(5),
         keep_alive,
     )
@@ -747,6 +765,7 @@ async fn a_question_the_client_answered_with_cancel_is_never_cancelled_by_the_en
     let keep_alive = Duration::from_secs(3);
     let app = router_with(
         std::sync::Arc::clone(&database),
+        std::sync::Arc::default(),
         Duration::from_secs(5),
         keep_alive,
     )

@@ -4,6 +4,7 @@ use crate::common::{
     Folders, Server, VERSION, create_key, http, owner, post, set_mode, status, stderr, stdout,
     wait_until,
 };
+use crate::seed;
 use std::fs;
 use std::path::PathBuf;
 
@@ -205,4 +206,25 @@ fn the_yes_flag_restores_a_backup_that_loses_no_connection_and_asks_nothing() {
         !stderr(&output).contains("provider connections"),
         "{output:?}"
     );
+}
+
+#[test]
+fn a_restore_warns_of_missing_plaid_keys_only_when_the_backup_holds_a_live_bank_connection() {
+    for removed in [false, true] {
+        let folders = Folders::new();
+        let _server = Server::start(&folders);
+        seed::bank(&folders, Some("Tartan Bank"), removed);
+        let file = backup(&folders);
+        let output = folders.run(&["restore", "--yes", file.to_str().unwrap()]);
+        assert!(output.status.success(), "{output:?}");
+        let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        let warning = &answer["data"]["bank_keys_warning"];
+        assert_eq!(warning.is_null(), removed, "{output:?}");
+        if !removed {
+            assert_eq!(
+                warning,
+                "No Plaid keys are stored, so the bank connections of the restored database are not read. Store the keys with bagang bank keys."
+            );
+        }
+    }
 }

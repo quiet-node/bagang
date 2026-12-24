@@ -113,6 +113,7 @@ fn the_overview_drops_what_only_an_excluded_import_supplied_and_the_owner_s_undo
             "pending": {"total": 0, "count": 0},
             "uncategorized": {"total": 0, "count": 0},
             "still_loading": [],
+            "not_updating": [],
         })
     );
 
@@ -131,6 +132,7 @@ fn the_overview_drops_what_only_an_excluded_import_supplied_and_the_owner_s_undo
             "pending": {"total": 0, "count": 0},
             "uncategorized": {"total": 0, "count": 0},
             "still_loading": [],
+            "not_updating": [],
         })
     );
 

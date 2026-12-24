@@ -877,7 +877,11 @@ fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
         );
     }
     let description = tool["description"].as_str().unwrap();
-    for words in ["`still_loading`", "pass that on with the totals"] {
+    for words in [
+        "`still_loading`",
+        "`not_updating`",
+        "pass that on with the totals",
+    ] {
         assert!(description.contains(words), "{words}: {description}");
     }
     let bank: i64 = seed::bank(&folders, Some("Test Bank"), false)
@@ -887,6 +891,21 @@ fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
     let (read, is_error) = client.call("overview", period.clone());
     assert!(!is_error, "{read}");
     assert_eq!(read["data"]["still_loading"][0]["connection"], bank);
+    assert_eq!(read["data"]["not_updating"], json!([]));
+    seed::synced(&folders, &bank.to_string());
+    let (stopped, is_error) = client.call("overview", period.clone());
+    assert!(!is_error, "{stopped}");
+    assert_eq!(stopped["data"]["still_loading"], json!([]));
+    let notice = &stopped["data"]["not_updating"][0];
+    assert_eq!(notice["connection"], bank, "{stopped}");
+    let warning = notice["warning"].as_str().unwrap();
+    assert!(warning.contains("No Plaid keys are stored"), "{warning}");
+    let (status, is_error) = client.call("accounts_and_sync_status", json!({}));
+    assert!(!is_error, "{status}");
+    assert_eq!(
+        status["data"]["accounts"][0]["connection"]["not_updating_warning"],
+        warning
+    );
     assert_eq!(read["data"]["spending"], json!([]));
     assert_eq!(read["data"]["pending"], json!({"total": 0, "count": 0}));
     let (refused, is_error) = tool_2026(&server, &sorter, "overview", period);

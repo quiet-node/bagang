@@ -201,7 +201,12 @@ impl Server {
         };
         let http = axum::serve(
             self.http,
-            agent::router(self.address, Arc::clone(&self.database), TIME_LIMIT),
+            agent::router(
+                self.address,
+                Arc::clone(&self.database),
+                Arc::clone(&self.bank),
+                TIME_LIMIT,
+            ),
         )
         .with_graceful_shutdown(wait(stopped.clone()))
         .into_future();

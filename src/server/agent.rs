@@ -10,6 +10,7 @@ mod mcp;
 
 use super::{Refused, answer, refuse_while_newer, request, same_version};
 use crate::ops::{self, Caller, OpError};
+use crate::plaid::Bank;
 use crate::secret::Secret;
 use crate::storage::Database;
 use axum::extract::rejection::{BytesRejection, FailedToBufferBody};
@@ -27,18 +28,25 @@ use std::time::Duration;
 /// The largest request body (ADR-0025 decision 12).
 const REQUEST_LIMIT: usize = 1024 * 1024;
 
-/// What an operation's handler needs: the database, and how long the engine handles one request.
+/// What an operation's handler needs: the database, the client of the stored Plaid keys, if any, and how long the engine handles one request.
 #[derive(Clone)]
 struct Engine {
     database: Arc<Database>,
+    bank: Arc<Bank>,
     limit: Duration,
 }
 
 /// The agent router for a server bound to `address`, handling each operation for at most `limit`.
-pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Duration) -> Router {
+pub(super) fn router(
+    address: SocketAddr,
+    database: Arc<Database>,
+    bank: Arc<Bank>,
+    limit: Duration,
+) -> Router {
     let host: Arc<str> = address.to_string().into();
     let engine = Engine {
         database: Arc::clone(&database),
+        bank: Arc::clone(&bank),
         limit,
     };
     Router::new()
@@ -67,7 +75,7 @@ pub(super) fn router(address: SocketAddr, database: Arc<Database>, limit: Durati
         .route_layer(middleware::from_fn(same_version))
         .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
         .with_state(engine)
-        .merge(mcp::router(Arc::clone(&database), limit))
+        .merge(mcp::router(Arc::clone(&database), bank, limit))
         .fallback(unknown)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&database),
@@ -132,8 +140,16 @@ async fn overview(
     Extension(caller): Extension<Caller>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    let keys_stored = engine.bank.client().is_some();
     run(engine, body, move |database, request| async move {
-        ops::overview(&database, caller, request).await
+        ops::overview(
+            &database,
+            caller,
+            request,
+            keys_stored,
+            jiff::Timestamp::now(),
+        )
+        .await
     })
     .await
 }
@@ -143,8 +159,16 @@ async fn accounts_and_sync_status(
     Extension(caller): Extension<Caller>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    let keys_stored = engine.bank.client().is_some();
     run(engine, body, move |database, request| async move {
-        ops::accounts_and_sync_status(&database, caller, request, jiff::Timestamp::now()).await
+        ops::accounts_and_sync_status(
+            &database,
+            caller,
+            request,
+            keys_stored,
+            jiff::Timestamp::now(),
+        )
+        .await
     })
     .await
 }

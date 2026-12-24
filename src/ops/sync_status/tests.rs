@@ -53,9 +53,15 @@ fn setup() -> Setup {
 
 impl Setup {
     async fn status(&self, request: SyncStatusRequest) -> SyncStatus {
-        accounts_and_sync_status(&self.database, agent(KeyKind::ReadOnly), request, now())
-            .await
-            .unwrap()
+        accounts_and_sync_status(
+            &self.database,
+            agent(KeyKind::ReadOnly),
+            request,
+            true,
+            now(),
+        )
+        .await
+        .unwrap()
     }
 
     /// The status of the account `id`, on the first page.
@@ -242,6 +248,7 @@ async fn a_connected_account_shows_its_last_update_and_whether_its_initial_impor
             "error": null,
             "initial_import_running": true,
             "needs_repair": false,
+            "not_updating_warning": null,
             "consent_expires_at": null,
             "consent_warning": null,
             "removed_at": null,
@@ -600,6 +607,7 @@ async fn a_sorter_key_is_refused_and_a_read_only_key_a_full_key_and_the_owner_re
         &s.database,
         agent(KeyKind::Sorter),
         SyncStatusRequest::default(),
+        true,
         now(),
     )
     .await;
@@ -608,6 +616,7 @@ async fn a_sorter_key_is_refused_and_a_read_only_key_a_full_key_and_the_owner_re
         &s.database,
         Caller::Owner,
         SyncStatusRequest::default(),
+        true,
         now(),
     )
     .await
@@ -618,6 +627,7 @@ async fn a_sorter_key_is_refused_and_a_read_only_key_a_full_key_and_the_owner_re
             &s.database,
             agent(kind),
             SyncStatusRequest::default(),
+            true,
             now(),
         )
         .await
