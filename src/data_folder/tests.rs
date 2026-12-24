@@ -1,6 +1,8 @@
 use super::{DataFolderError, KEY_FILE, prepare};
 use crate::storage::DATABASE_FILE;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -144,4 +146,16 @@ fn the_printed_command_reads_a_leading_dash_as_part_of_the_path() {
     };
     run_printed_command(&error, root.path());
     assert_eq!(mode(&data), 0o700);
+}
+
+#[test]
+fn a_path_that_is_not_utf_8_gets_the_mode_to_set_and_no_command() {
+    let error = DataFolderError::Exposed {
+        path: PathBuf::from(OsStr::from_bytes(b"bank-\xff")),
+        mode: 0o755,
+        fix: 0o700,
+    };
+    let message = error.to_string();
+    assert!(message.contains("set its mode to 700"), "{message}");
+    assert!(!message.contains("chmod"), "{message}");
 }

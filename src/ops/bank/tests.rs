@@ -1382,7 +1382,9 @@ async fn a_command_refused_by_a_sign_in_whose_address_expired_says_not_to_cancel
                 hint.contains("if you finished at the bank, do not cancel it"),
                 "{hint}"
             );
-            assert!(hint.contains("ends the sign-in by itself"), "{hint}");
+            assert!(!hint.contains("ends the sign-in by itself"), "{hint}");
+            assert!(hint.contains("needs_repair"), "{hint}");
+            assert!(hint.contains("run the same command again"), "{hint}");
             assert!(hint.contains("bagang sync-status --owner"), "{hint}");
             assert!(!hint.contains("open the address"), "{hint}");
             assert!(!hint.contains("bagang bank connect"), "{hint}");
@@ -1401,10 +1403,9 @@ async fn a_command_refused_by_a_sign_in_with_questions_says_to_answer_them_and_o
     assert_eq!(error.code(), "sign_in_not_waiting");
     hints.push(error.hint());
     for hint in hints {
-        assert!(
-            hint.contains("run bagang bank connect and answer them"),
-            "{hint}"
-        );
+        assert!(hint.contains("run bagang bank connect"), "{hint}");
+        assert!(hint.contains("any question"), "{hint}");
+        assert!(!hint.contains("are left"), "{hint}");
         assert!(!hint.contains("bagang bank cancel"), "{hint}");
     }
 }
@@ -1423,7 +1424,10 @@ async fn a_finished_sign_in_is_never_followed_by_advice_to_connect_again() {
         assert_eq!(error.code(), "sign_in_not_waiting");
         let hint = error.hint();
         assert!(hint.contains("this sign-in worked"), "{hint}");
-        assert!(hint.contains("do not connect the bank again"), "{hint}");
+        assert!(
+            hint.contains("do not connect the bank again unless removed_at holds a time"),
+            "{hint}"
+        );
         assert!(hint.contains("bagang sync-status --owner"), "{hint}");
         assert!(!hint.contains("bagang bank connect"), "{hint}");
     }

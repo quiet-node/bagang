@@ -304,10 +304,8 @@ async fn a_restore_refused_by_an_open_sign_in_says_what_can_be_done_in_its_state
     let answering = fixture.database.sign_in_answered(id, held).await;
     assert!(answering.unwrap().unwrap());
     for hint in refused_hints(&fixture).await {
-        assert!(
-            hint.contains("run bagang bank connect and answer them"),
-            "{hint}"
-        );
+        assert!(hint.contains("run bagang bank connect"), "{hint}");
+        assert!(!hint.contains("are left"), "{hint}");
         assert!(!hint.contains("bagang bank cancel"), "{hint}");
     }
 }
