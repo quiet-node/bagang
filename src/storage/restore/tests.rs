@@ -2156,3 +2156,105 @@ async fn a_backup_made_before_the_connections_to_remove_is_refused_under_keys_of
         .unwrap_err();
     assert_environments(&error, Environment::Sandbox, Environment::Production);
 }
+
+/// How long a test below waits for work that is about to end, so work that never ends fails the test and does not hang it.
+const TURN_LIMIT: Duration = Duration::from_secs(60);
+
+/// A runtime with one thread for work that blocks, so that work runs in the order it was started.
+fn one_blocking_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+}
+
+/// Lets `work` run until it has to wait, and tells whether it had to.
+async fn has_to_wait(work: &mut (impl Future + Unpin)) -> bool {
+    tokio::time::timeout(Duration::ZERO, work).await.is_err()
+}
+
+#[test]
+fn a_restore_keeps_its_turn_until_its_work_ends_when_its_caller_goes_away() {
+    one_blocking_thread().block_on(async {
+        let setup = Setup::new().await;
+        create_key(&setup.database, "second", 2).await.unwrap();
+        let maintenance = &setup.database.maintenance;
+        let copying = || {
+            names(setup.dir.path())
+                .iter()
+                .any(|name| name.contains(".tmp-"))
+        };
+
+        // With the thread busy, the restore gets its turn and its work cannot begin yet.
+        let (busy, freed) = mpsc::channel::<()>();
+        let blocked = tokio::task::spawn_blocking(move || freed.recv());
+        let mut restore = Box::pin(setup.restore(&setup.backup));
+        assert!(has_to_wait(&mut restore).await);
+        drop(restore);
+        assert!(
+            maintenance.try_lock().is_err(),
+            "a restore that has not begun still has its turn"
+        );
+
+        // A restore waits for the reads that run before it replaces the file, so this one stops it after it made its copy.
+        let (reading, ended) = mpsc::channel::<()>();
+        let read = setup.database.read(move |_| ended.recv());
+        drop(busy);
+        assert!(blocked.await.unwrap().is_err());
+        let started = Instant::now();
+        while !copying() {
+            assert!(started.elapsed() < TURN_LIMIT, "the restore never began");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            maintenance.try_lock().is_err(),
+            "a restore in the middle of its work still has its turn"
+        );
+
+        drop(reading);
+        assert!(read.await.unwrap().is_err());
+        let turn = tokio::time::timeout(TURN_LIMIT, maintenance.lock()).await;
+        assert!(turn.is_ok(), "the turn is free once the work has ended");
+        assert!(!copying(), "the turn is free only once the work has ended");
+        let removed: Vec<_> = keys(&setup.database)
+            .await
+            .into_iter()
+            .map(|key| key.removed_at)
+            .collect();
+        assert_eq!(removed, [None, Some(at(60))], "the backup is restored");
+    });
+}
+
+#[test]
+fn a_check_a_backup_and_a_restore_that_wait_run_normally_once_their_turn_comes() {
+    one_blocking_thread().block_on(async {
+        let setup = Setup::new().await;
+        let folder = setup.backups();
+        let before = names(setup.dir.path());
+        let running = setup.database.maintenance.lock().await;
+        let mut check = Box::pin(setup.lost_connections(&setup.backup, None));
+        let mut backup = Box::pin(setup.database.backup(&folder, at(1)));
+        let mut restore = Box::pin(setup.restore(&setup.backup));
+        assert!(has_to_wait(&mut check).await);
+        assert!(has_to_wait(&mut backup).await);
+        assert!(has_to_wait(&mut restore).await);
+
+        // Work that began without its turn is on the one thread before this, so it has ended when this ends.
+        let after = tokio::task::spawn_blocking(|| ());
+        let ended = tokio::time::timeout(TURN_LIMIT, after).await;
+        assert!(ended.is_ok(), "work that waits holds the thread");
+        assert!(has_to_wait(&mut check).await, "a check took no turn");
+        assert!(has_to_wait(&mut backup).await, "a backup took no turn");
+        assert!(has_to_wait(&mut restore).await, "a restore took no turn");
+        assert_eq!(names(setup.dir.path()), before, "work took no turn");
+
+        // Turns come in the order they were asked for.
+        drop(running);
+        assert_eq!(check.await.unwrap(), []);
+        assert!(backup.await.unwrap().starts_with(&folder));
+        let restored = restore.await.unwrap().before_restore;
+        assert!(!restored.in_data_folder);
+        assert_eq!(names(&folder).len(), 2, "one backup each");
+    });
+}
