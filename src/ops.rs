@@ -486,13 +486,6 @@ pub(crate) enum OpError {
         transaction: TransactionId,
         of: TransactionId,
     },
-    /// The owner's exclusion of an import would leave a transaction a live source reports counted nowhere, since the transaction its duplicate mark leads to would no longer be counted (ADR-0006 decision 15).
-    #[error("excluding import {} would leave transaction {}, which a live source reports, counted nowhere: it is marked as a duplicate of transaction {}, whose purchase would no longer be counted", import.0, transaction.0, of.0)]
-    ExclusionLeavesUncounted {
-        import: ImportId,
-        transaction: TransactionId,
-        of: TransactionId,
-    },
     /// The owner's exclusion of an import would count a purchase more often than the live source that reports the most of its copies, on the transactions named (ADR-0006 decision 17).
     #[error("excluding import {} would count one purchase more often than a live source reports it, on transactions {}", import.0, transactions.iter().map(|transaction| transaction.0.to_string()).collect::<Vec<_>>().join(", "))]
     ExclusionWouldCountTwice {
@@ -636,7 +629,6 @@ impl OpError {
             Self::NotSeparable { .. } => "not_separable",
             Self::SeparationWouldCountTwice { .. } => "separation_would_count_twice",
             Self::UndoKeptNotCounted { .. } => "undo_kept_not_counted",
-            Self::ExclusionLeavesUncounted { .. } => "exclusion_leaves_uncounted",
             Self::ExclusionWouldCountTwice { .. } => "exclusion_would_count_twice",
             Self::RuleNotFound { .. } => "rule_not_found",
             Self::CategoryDiffers { .. } => "category_differs",
@@ -851,11 +843,8 @@ impl OpError {
             Self::UndoKeptNotCounted { .. } => {
                 "nothing changed; undoing the separation would mark the first transaction named again as a duplicate of the second, which is not counted now, so the separation stays. While a later duplicate mark made the second transaction a duplicate, undo each later mark first with bagang undo <batch> --owner, newest first, then undo again; while its import is excluded, undo that exclusion first, then undo again. While bank link moves made after the mark took its link and no live source links it, the way back is a new mark: when the first transaction is one purchase with the transaction the separation named with --from, or with another counted transaction that holds that purchase now, mark it with bagang duplicate <first> --of <transaction>, which the owner can undo"
             }
-            Self::ExclusionLeavesUncounted { .. } => {
-                "nothing changed, and the import stays live; undo the duplicate mark of the first transaction named with bagang undo <batch> --owner first, bagang history shows its batch, then exclude the import again. When that undo is refused, follow its hint, but mark nothing more when it says that the transactions named already count the marked transaction's row. When the mark stays and the exclusion is refused again for the same transaction, stop: these steps do not exclude the import, it stays live, and no purchase is lost. A mark undone on the way can be made again only while the transaction it was a duplicate of is counted; when it is not, mark the transaction as a duplicate of the counted copy of its purchase instead"
-            }
             Self::ExclusionWouldCountTwice { .. } => {
-                "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: exclude another import that reports one of them first, then exclude this import again; when a provider update left the purchase counted too often and each of those exclusions is refused too, the import stays live until the provider corrects or removes its purchase"
+                "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: exclude another import that reports one of them first, then exclude this import again; when no other import reports one of them, or each of those exclusions is refused too, the import stays live and the count stays as it is"
             }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {
@@ -981,15 +970,6 @@ impl From<StorageError> for OpError {
                 of,
             } => Self::UndoKeptNotCounted {
                 batch,
-                transaction,
-                of,
-            },
-            StorageError::ExclusionLeavesUncounted {
-                import,
-                transaction,
-                of,
-            } => Self::ExclusionLeavesUncounted {
-                import,
                 transaction,
                 of,
             },

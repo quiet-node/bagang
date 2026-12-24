@@ -319,14 +319,6 @@ async fn each_code_has_its_status() {
             StatusCode::CONFLICT,
         ),
         (
-            OpError::ExclusionLeavesUncounted {
-                import: crate::storage::ImportId(2),
-                transaction: TransactionId(5),
-                of: TransactionId(4),
-            },
-            StatusCode::CONFLICT,
-        ),
-        (
             OpError::ExclusionWouldCountTwice {
                 import: crate::storage::ImportId(2),
                 transactions: vec![TransactionId(1), TransactionId(3)],
