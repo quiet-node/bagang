@@ -877,6 +877,11 @@ fn a_restore_error_maps_to_its_code() {
         code(RestoreError::SignInWaiting { id: SignInId(4) }),
         "sign_in_waiting"
     );
+    let unread = OpError::from(RestoreError::SignInWaiting { id: SignInId(4) }).hint();
+    assert!(
+        unread.starts_with("look first with bagang sync-status --owner"),
+        "{unread}"
+    );
     assert_eq!(
         code(RestoreError::LosesConnections {
             connections: vec![ConnectionId(4)],
