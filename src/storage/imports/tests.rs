@@ -4665,12 +4665,84 @@ fn counted_by_id(path: &Path) -> std::collections::BTreeMap<i64, ((i64, u8), boo
         .collect()
 }
 
-/// The agent's undo of `target`, and the batch it wrote.
+/// The agent's undo of `target`, itself the undo of a classification, and the batch it wrote, or none when it changed nothing.
+///
+/// Each purchase gets its category back, unless the journal holds a category that a rule gave it after `target`: that purchase is reported as left and keeps the rule's category (ADR-0003 decision 5). Only when every purchase is left does the undo write no batch, and then nothing changes.
+fn undo_an_undo(
+    setup: &Setup,
+    key: crate::storage::KeyId,
+    target: crate::storage::BatchId,
+) -> Result<Option<crate::storage::BatchId>, String> {
+    let category = |text: &Option<String>| -> serde_json::Value {
+        serde_json::from_str(text.as_deref().unwrap_or("null")).unwrap()
+    };
+    let journal = entries(path(setup));
+    let before = setup.snapshot();
+    let held_before = categories(path(setup));
+    let (batch, undone) = agent_undo(setup, key, target);
+    let held = categories(path(setup));
+    let (mut restored, mut left) = (0, Vec::new());
+    for entry in journal.iter().filter(|entry| {
+        entry.batch == target.0
+            && entry.record.0 == "transaction_id"
+            && entry.field.as_deref() == Some("category")
+    }) {
+        let id = entry.record.1;
+        let since = journal.iter().rfind(|later| {
+            later.batch > target.0 && later.record == entry.record && later.field == entry.field
+        });
+        if let Some(since) = since {
+            if category(&since.new)["set_by"]["rule"].is_null() {
+                return Err(format!(
+                    "no rule set the category of {id} since: {:?}",
+                    since.new
+                ));
+            }
+            if held[&id] != held_before[&id] {
+                return Err(format!("the undo replaced the category a rule set on {id}"));
+            }
+            left.push(crate::storage::journal::Record::Transaction(TransactionId(
+                id,
+            )));
+        } else {
+            if held[&id].0 != category(&entry.old)["category"].as_i64() {
+                return Err(format!(
+                    "{id} did not get its category back: {:?}",
+                    held[&id]
+                ));
+            }
+            restored += 1;
+        }
+    }
+    if undone.left != left {
+        return Err(format!(
+            "reported as left: {:?}, expected {left:?}",
+            undone.left
+        ));
+    }
+    if batch.is_some() != (restored > 0) {
+        return Err(format!(
+            "{restored} purchases restored by the batch {batch:?}"
+        ));
+    }
+    if batch.is_none() && setup.snapshot() != before {
+        return Err("an undo that wrote no batch changed something".into());
+    }
+    if provider_links(path(setup)) != before.1 {
+        return Err("the undo of a category changed a link".into());
+    }
+    Ok(batch)
+}
+
+/// The agent's undo of `target`, and the batch it wrote, or none when it changed nothing.
 fn agent_undo(
     setup: &Setup,
     key: crate::storage::KeyId,
     target: crate::storage::BatchId,
-) -> (crate::storage::BatchId, crate::storage::undo::Undone) {
+) -> (
+    Option<crate::storage::BatchId>,
+    crate::storage::undo::Undone,
+) {
     let batch = NewBatch {
         actor: Actor::Agent(key),
         operation: Operation::Undo,
@@ -4682,7 +4754,7 @@ fn agent_undo(
         .blocking_recv()
         .unwrap()
         .unwrap();
-    (batch.unwrap(), undone)
+    (batch, undone)
 }
 
 /// Each batch whose undo stands: undone by a batch whose own undo does not stand.
@@ -5181,6 +5253,33 @@ fn every_order_keeps_an_import_excluded_when_its_undo_would_count_a_purchase_twi
         Step::Include(0),
         Step::Exclude(1),
         Step::Include(0),
+    ])
+    .unwrap();
+}
+
+/// The undo of a classification is undone after a rule categorized the purchase, which the provider sent again under a new identifier: the rule's category stays, and the purchase is reported as left.
+#[test]
+fn every_order_leaves_the_category_a_rule_set_since_when_an_undo_is_undone() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Classify(0, false),
+        Step::Rule,
+        Step::Undo,
+        Step::Replace(0, 0),
+        Step::Redo,
+    ])
+    .unwrap();
+}
+
+/// The same steps without the rule: nothing set the category since, so the undo of the undo writes a batch and gives it back.
+#[test]
+fn every_order_gives_a_category_back_when_an_undo_is_undone_and_no_rule_set_one_since() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false)]),
+        Step::Classify(0, false),
+        Step::Undo,
+        Step::Replace(0, 0),
+        Step::Redo,
     ])
     .unwrap();
 }
@@ -5780,14 +5879,14 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                 if let Some(target) = classified.pop() {
                     let (batch, undone) = agent_undo(&setup, key, target);
                     prop_assert!(undone.left.is_empty(), "{:?}", undone.left);
-                    undos.push(batch);
+                    undos.push(batch.unwrap());
                 }
             }
             Step::Redo => {
                 if let Some(target) = undos.pop() {
-                    let (batch, undone) = agent_undo(&setup, key, target);
-                    prop_assert!(undone.left.is_empty(), "{:?}", undone.left);
-                    classified.push(batch);
+                    let batch = undo_an_undo(&setup, key, target);
+                    prop_assert!(batch.is_ok(), "{:?}", batch);
+                    classified.extend(batch.unwrap());
                 }
             }
             Step::Rule => {
