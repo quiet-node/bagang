@@ -3843,6 +3843,36 @@ fn undoing_an_exclusion_that_would_count_a_purchase_twice_is_refused_and_changes
     assert_eq!(setup.counted(), (1, 400));
 }
 
+/// The files' links hold every copy named, so the provider ends no refusal when it corrects or removes its own purchase (ADR-0006 decision 13).
+#[test]
+fn undoing_an_exclusion_stays_refused_after_the_provider_corrects_or_removes_its_purchase() {
+    for (corrected, removed) in [
+        (
+            vec![provider("p-2", 500, "2026-12-01", "BUS", false)],
+            vec![],
+        ),
+        (vec![], vec!["p-2"]),
+    ] {
+        let setup = setup();
+        let bank = setup.bank();
+        let (exclusion, _) = excluded_row_then_a_provider_removal(&setup, &bank);
+        an_earlier_version_s_import(&setup.path, bank.account, 2);
+        assert!(setup.undo_exclusion(exclusion).is_err());
+
+        setup.provider_changes(&bank, vec![], corrected, &removed);
+
+        let refused = setup.undo_exclusion(exclusion).unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                StorageError::UndoWouldCountTwice { transactions, .. }
+                    if *transactions == [TransactionId(1), TransactionId(2)]
+            ),
+            "{refused:?}"
+        );
+    }
+}
+
 /// Every transaction, every provider link, and the count of journal entries and batches.
 type Snapshot = (
     Vec<crate::storage::testing::StoredTransaction>,
@@ -3894,7 +3924,7 @@ fn assert_inclusion_hint(refused: StorageError) {
     let record = include_str!("../../../docs/decisions/0006-duplicate-removal.md");
     assert!(
         record.contains(
-            "the import stays excluded until the provider corrects or removes its purchase"
+            "the owner has no step that lets the undo through: the import stays excluded."
         ),
         "decision 13"
     );
