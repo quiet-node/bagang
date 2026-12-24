@@ -1403,44 +1403,12 @@ async fn a_command_refused_by_a_sign_in_whose_address_works_says_how_to_open_it_
 }
 
 #[tokio::test]
-async fn an_open_repair_whose_connection_was_removed_is_ended_as_its_hint_says() {
-    let setup = setup();
-    let connection = add_connection(&setup.path, "item-old", "sentinel-old-token");
-    let later = now() + jiff::SignedDuration::from_mins(1);
-    let id = setup.waiting(SignInKind::Repair(connection), later).await;
-    setup
-        .database
-        .remove_connection(connection, now())
-        .await
-        .unwrap()
-        .unwrap();
-    let fake = serve(vec![]).await;
-    let bank = bank_of(&fake);
-    let error = setup.repair(&bank, connection).await.unwrap_err();
-    assert_eq!(error.code(), "connection_removed");
-    let error = setup.connect(&bank).await.unwrap_err();
-    assert_eq!(error.code(), "sign_in_waiting");
-    let hint = error.hint();
-    assert!(
-        hint.contains("if the repair answers connection_removed, run bagang bank cancel <id>"),
-        "{hint}"
-    );
-    setup.cancel(id).await.unwrap();
-    setup.opens(SignInKind::Connect).await;
-}
-
-#[tokio::test]
-async fn a_sign_in_that_ended_with_its_connection_removed_is_replaced_by_a_connect_after_a_look() {
+async fn removing_the_connection_of_an_open_repair_ends_it_and_a_connect_opens_after_a_look() {
     let setup = setup();
     let connection = add_connection(&setup.path, "item-old", "sentinel-old-token");
     add_account(&setup.path, connection, "account-old");
-    let id = setup.waiting(SignInKind::Repair(connection), now()).await;
-    setup
-        .database
-        .end_sign_in(id, Ending::Expired, now())
-        .await
-        .unwrap()
-        .unwrap();
+    let later = now() + jiff::SignedDuration::from_mins(1);
+    let id = setup.waiting(SignInKind::Repair(connection), later).await;
     setup
         .database
         .remove_connection(connection, now())

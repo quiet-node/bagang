@@ -772,7 +772,7 @@ impl OpError {
                 stands: Some(OpenSignIn::Waiting(SignInKind::Repair(_))),
                 ..
             } => {
-                "it is a repair: run bagang bank repair <connection> again and open the address it shows; to give up before you finish at the bank, or if the repair answers connection_removed, run bagang bank cancel <id>"
+                "it is a repair: run bagang bank repair <connection> again and open the address it shows; to give up before you finish at the bank, run bagang bank cancel <id>"
             }
             Self::SignInWaiting {
                 stands: Some(OpenSignIn::Expired),
