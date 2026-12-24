@@ -5,7 +5,8 @@ use crate::ops::{Agent, Caller, OpError, PAGE, SyncStatusRequest, accounts_and_s
 use crate::plaid::{Changes, History, PlaidError, Skipped, Transaction};
 use crate::secret::Secret;
 use crate::storage::testing::{
-    add_account, add_connection, add_spending_category, add_transaction, classify, connection,
+    CONNECTED_AT, add_account, add_connection, add_spending_category, add_transaction, classify,
+    connection,
 };
 use crate::storage::{
     self, AccountId, CategoryId, CategorySpending, ConnectionId, DATABASE_FILE, Database, KeyId,
@@ -48,7 +49,7 @@ fn setup() -> Setup {
 }
 
 fn at(hours: i64) -> jiff::Timestamp {
-    jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap()
+    jiff::Timestamp::from_millisecond(CONNECTED_AT).unwrap()
         + jiff::SignedDuration::from_hours(hours)
 }
 

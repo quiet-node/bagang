@@ -9,7 +9,7 @@ use crate::plaid::{
     Changes, History, List, PlaidError, Refusal, Refused, Removed, Skipped, Transaction,
 };
 use crate::secret::Secret;
-use crate::storage::testing::{add_account, add_connection, connection};
+use crate::storage::testing::{CONNECTED_AT, add_account, add_connection, connection};
 use crate::storage::{
     self, AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
     RepairEnd, SignInKind,
@@ -17,7 +17,7 @@ use crate::storage::{
 use std::path::PathBuf;
 
 fn now() -> jiff::Timestamp {
-    jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap()
+    jiff::Timestamp::from_millisecond(CONNECTED_AT).unwrap()
 }
 
 fn later(hours: i64) -> jiff::Timestamp {

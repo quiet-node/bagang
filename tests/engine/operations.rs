@@ -334,6 +334,20 @@ fn history_lists_the_changes_of_a_time_range_on_the_command_line_and_over_http()
 }
 
 #[test]
+fn the_overview_help_says_which_banks_each_notice_names() {
+    let output = Folders::new().run(&["overview", "--help"]);
+    assert!(output.status.success(), "{output:?}");
+    let help = stdout(&output);
+    for said in [
+        "While a bank is still loading its history, still_loading names its connection",
+        "When a connected bank whose history is complete is no longer read, not_updating names its connection",
+        "A bank that is still loading stays in still_loading when it is no longer read, and its warning then says why.",
+    ] {
+        assert!(help.contains(said), "{said}: {help}");
+    }
+}
+
+#[test]
 fn the_history_help_says_from_is_included_and_to_excluded() {
     let output = Folders::new().run(&["history", "--help"]);
     assert!(output.status.success(), "{output:?}");
