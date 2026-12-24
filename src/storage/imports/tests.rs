@@ -4764,6 +4764,109 @@ impl BankStep {
     }
 }
 
+/// The bank changes the description of `r-2` between the two exclusions, after them, or between their undos. The links that were on that copy stay where the bank described it, and both orders of the undos end alike unless the first undo already moved a link away.
+#[test]
+fn the_undo_of_two_exclusions_leaves_the_links_of_a_copy_the_bank_described_anew() {
+    let on_first = &[(1, "p-2"), (1, "q-3"), (1, "r-2")][..];
+    let on_second = &[(2, "p-2"), (2, "q-3"), (2, "r-2")][..];
+    let apart = &[(1, "p-2"), (1, "r-2"), (3, "q-3")][..];
+    for (described, newest_first, links) in [
+        (1, true, on_second),
+        (1, false, on_second),
+        (2, true, on_first),
+        (2, false, on_first),
+        (3, true, on_second),
+        (3, false, apart),
+    ] {
+        let case = format!("described after step {described}, newest first: {newest_first}");
+        let setup = setup();
+        let bank = setup.bank();
+        let files = three_files_and_three_feeds(&setup, &bank);
+        let describe = |step| {
+            if step == described {
+                describe_anew(&setup, &bank, "r-2");
+            }
+        };
+        let first = accepted_exclusion(&setup, files[0]);
+        describe(1);
+        let second = accepted_exclusion(&setup, files[1]);
+        describe(2);
+        assert_eq!(setup.counted(), (1, 450), "{case}");
+        let (undone, between) = if newest_first {
+            ([second, first], (2, 900))
+        } else {
+            ([first, second], (3, 1350))
+        };
+        setup.undo_exclusion(undone[0]).unwrap();
+        assert_eq!(setup.counted(), between, "{case}");
+        describe(3);
+        setup.undo_exclusion(undone[1]).unwrap();
+        assert_eq!(sorted_live_links(&setup), named(links), "{case}");
+        assert_eq!(setup.counted(), (3, 1350), "{case}");
+    }
+}
+
+/// The exclusion moves the link of `q-3` from the third copy to the second. The bank then reports another purchase on the third copy and changes its description, so the undo leaves `q-3` where it is.
+#[test]
+fn the_undo_of_an_exclusion_moves_no_link_back_to_a_copy_the_bank_described_anew() {
+    let setup = setup();
+    let bank = setup.bank();
+    let files = three_files_and_three_feeds(&setup, &bank);
+    let exclusion = accepted_exclusion(&setup, files[0]);
+    setup.sync(&bank, equal_purchases("acct-3", &["r-3", "r-4"]));
+    let links = named(&[(1, "r-3"), (2, "p-2"), (2, "q-3"), (2, "r-2"), (3, "r-4")]);
+    assert_eq!(sorted_live_links(&setup), links);
+    describe_anew(&setup, &bank, "r-4");
+
+    setup.undo_exclusion(exclusion).unwrap();
+
+    assert_eq!(sorted_live_links(&setup), links);
+    assert_eq!(setup.counted(), (3, 1350));
+}
+
+/// The bank changes the description of the purchase `acct-3` reports under `identifier`.
+fn describe_anew(setup: &Setup, bank: &Bank, identifier: &str) {
+    let described = crate::plaid::Transaction {
+        account_id: "acct-3".to_owned(),
+        ..provider(identifier, 450, "2026-12-01", "BUS LINE 2", false)
+    };
+    setup.provider_changes(bank, vec![], vec![described], &[]);
+}
+
+/// Two feeds that followed one another report one purchase, and the bank corrects it to the amount of two purchases of the file. Both reports go to the same copy, so when the bank withdraws the purchase, neither is left to count it without the file.
+#[test]
+fn a_corrected_purchase_takes_its_earlier_report_to_the_same_one_of_two_equal_copies() {
+    let setup = setup();
+    let bank = setup.bank();
+    let file = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            [450, 500, 500]
+                .map(|amount| row(None, amount, "2026-12-01", "BUS"))
+                .into(),
+        )
+        .unwrap()
+        .import;
+    setup.sync(&bank, equal_purchases("acct-1", &["p-1"]));
+    setup.start_feed(&bank, "acct-2");
+    setup.sync(&bank, equal_purchases("acct-2", &["q-1"]));
+    assert_eq!(sorted_live_links(&setup), named(&[(1, "p-1"), (1, "q-1")]));
+    let corrected = crate::plaid::Transaction {
+        account_id: "acct-2".to_owned(),
+        ..provider("q-1", 500, "2026-12-01", "BUS", false)
+    };
+    setup.provider_changes(&bank, vec![], vec![corrected], &[]);
+    assert_eq!(sorted_live_links(&setup), named(&[(2, "p-1"), (2, "q-1")]));
+    assert_eq!(setup.counted(), (3, 1450));
+
+    setup.provider_update(&bank, vec![], &["q-1"]);
+    accepted_exclusion(&setup, file);
+
+    assert_eq!(sorted_live_links(&setup), named(&[]));
+    assert_eq!(setup.counted(), (0, 0));
+}
+
 /// The bank corrects or withdraws `r-2` between the two exclusions, between their undos, or both. A link the bank ended or made since stays, in either order of the undos: those of a corrected purchase stay on the corrected one, and those of a withdrawn purchase stay ended. A link the bank left alone moves back: undone first, the first exclusion gives `q-3` back to the third copy before the bank's step, which then no longer reaches it.
 ///
 /// The counts are those after the bank's first step, the second exclusion, the first undo, the bank's second step, and the second undo. While the first exclusion stands, the files report two purchases at 4.50, or one when the second stands too, and three when the first is undone; the corrected purchase counts at 5.00 beside them.
