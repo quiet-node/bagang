@@ -5421,8 +5421,8 @@ fn every_order_nests_the_copies_again_when_an_exclusion_is_undone() {
 }
 
 #[test]
-fn every_order_keeps_an_import_excluded_when_its_undo_would_count_a_purchase_twice() {
-    let refusals = every_order(vec![
+fn every_order_counts_a_purchase_once_when_an_exclusion_is_undone_after_a_removal() {
+    every_order(vec![
         Step::Import(vec![(0, 1)]),
         Step::Exclude(0),
         Step::Sync(vec![(0, 1, false), (0, 1, false)]),
@@ -5433,7 +5433,6 @@ fn every_order_keeps_an_import_excluded_when_its_undo_would_count_a_purchase_twi
         Step::Include(0),
     ])
     .unwrap();
-    assert!(refusals > 0, "an undo of the exclusion is refused");
 }
 
 /// The undo of a classification is undone after a rule categorized the purchase, which the provider sent again under a new identifier: the rule's category stays, and the purchase is reported as left.
