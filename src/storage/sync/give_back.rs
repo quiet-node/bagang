@@ -8,10 +8,12 @@ use crate::storage::undo::{Carried, parse_category};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Every journal entry from the batch ?1 on that names a provider link, a bank fact or a category, in the order written, read in one pass. Each comes with whether its batch is one that settles for another reason than an exclusion, such as a sync or an import; whether it is ?2, the exclusion being undone; and whether that batch no longer stands: ?2 itself, an exclusion undone before, or the undo of one.
+#[cfg(test)]
+mod tests;
+
+/// Every journal entry from the batch ?1 on that names a provider link, a bank fact or a category, in the order written, read in one pass. Each comes with whether its batch is one that settles for another reason than an exclusion, such as a sync or an import, and whether that batch no longer stands: ?2, the exclusion being undone, an exclusion undone before, or the undo of one.
 const ENTRIES: &str = "
     SELECT batches.operation NOT IN ('exclude_import', 'undo'),
-        batches.id = ?2,
         batches.id = ?2
             OR (batches.operation = 'exclude_import' AND batches.undone_by_batch_id IS NOT NULL)
             OR batches.id IN (
@@ -38,8 +40,6 @@ struct Moves {
     /// The transactions the link was on, in order: the first is where it was before, the last is where it is.
     transactions: Vec<TransactionId>,
     live: Option<LinkId>,
-    /// Whether the exclusion being undone moved it.
-    by_target: bool,
 }
 
 /// What settling moved since the first exclusion the undo of `target` has to look behind.
@@ -79,14 +79,7 @@ impl Settled {
     }
 
     /// Notes that a batch ended `link`, on the transaction `on`, or made it when `live`. A link that is back where it was has not moved.
-    fn moved(
-        &mut self,
-        reported: Reported,
-        link: LinkId,
-        on: TransactionId,
-        live: bool,
-        by_target: bool,
-    ) {
+    fn moved(&mut self, reported: Reported, link: LinkId, on: TransactionId, live: bool) {
         let moves = self.links.entry(reported.clone()).or_default();
         if live && moves.transactions.first() == Some(&on) {
             self.links.remove(&reported);
@@ -96,7 +89,6 @@ impl Settled {
             moves.transactions.push(on);
         }
         moves.live = live.then_some(link);
-        moves.by_target |= by_target;
         self.on.entry(on).or_default().push(reported);
     }
 }
@@ -126,23 +118,22 @@ impl Journal<'_> {
         let mut rows = statement.query(params![first, target.0])?;
         while let Some(row) = rows.next()? {
             let by_bank: bool = row.get(0)?;
-            let by_target: bool = row.get(1)?;
-            let undone: bool = row.get(2)?;
-            let field: Option<String> = row.get(4)?;
-            let new: Option<String> = row.get(5)?;
-            if let Some(on) = row.get::<_, Option<i64>>(7)?.map(TransactionId) {
-                let reported = (ConnectionId(row.get(9)?), row.get(10)?, row.get(11)?);
+            let undone: bool = row.get(1)?;
+            let field: Option<String> = row.get(3)?;
+            let new: Option<String> = row.get(4)?;
+            if let Some(on) = row.get::<_, Option<i64>>(6)?.map(TransactionId) {
+                let reported = (ConnectionId(row.get(8)?), row.get(9)?, row.get(10)?);
                 if by_bank {
                     settled.stays(&reported);
                 } else if undone || settled.links.contains_key(&reported) {
-                    let link = LinkId(row.get(8)?);
-                    settled.moved(reported, link, on, field.is_none(), by_target);
+                    let link = LinkId(row.get(7)?);
+                    settled.moved(reported, link, on, field.is_none());
                 }
-            } else if let Some(transaction) = row.get::<_, Option<i64>>(3)?.map(TransactionId) {
+            } else if let Some(transaction) = row.get::<_, Option<i64>>(2)?.map(TransactionId) {
                 if field.as_deref() != Some("category") {
                     settled.corrected(transaction);
                 } else if undone {
-                    match row.get::<_, Option<i64>>(6)?.map(TransactionId) {
+                    match row.get::<_, Option<i64>>(5)?.map(TransactionId) {
                         Some(from) => {
                             let value = parse_category(new.as_deref())?;
                             settled.carried.insert(transaction, Carried { from, value });
@@ -157,7 +148,7 @@ impl Journal<'_> {
         Ok(settled)
     }
 
-    /// Moves the link of each purchase that `import` reports, or that its exclusion moved, back to the transaction it was on before the exclusions `settled` starts at (ADR-0006 decision 17). A link stays when the bank changed its purchase since, when only an exclusion that still stands moved it, or when its feed reports that transaction again. Returns the transactions whose purchases have to be settled then.
+    /// Moves the link of each purchase that `import` reports, or an equal one, back to the transaction it was on before the exclusions `settled` starts at (ADR-0006 decision 17). A link stays when the bank changed its purchase since, when only an exclusion that still stands moved it, or when its feed reports that transaction again. Returns the transactions whose purchases have to be settled then.
     ///
     /// A link moves back as every link moves, by a new link, so the newest link of an identifier always joins the transaction that holds its purchase.
     pub(in crate::storage) fn move_links_back(
@@ -165,11 +156,7 @@ impl Journal<'_> {
         import: ImportId,
         settled: &mut Settled,
     ) -> Result<Vec<TransactionId>, StorageError> {
-        let mut reached: BTreeSet<TransactionId> = self.reached_by(import)?.into_iter().collect();
-        for moves in settled.links.values().filter(|moves| moves.by_target) {
-            reached.extend(&moves.transactions);
-        }
-        let reached: Vec<TransactionId> = reached.into_iter().collect();
+        let reached = self.reached_by(import)?;
         let copies = self.equal_to(&reached)?;
         settled.links.retain(|_, moves| {
             moves.live.is_some()

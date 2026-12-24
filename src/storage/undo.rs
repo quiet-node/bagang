@@ -262,7 +262,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Takes back each category of `carried`, which the settling of an exclusion that no longer stands, or of the undo of one, carried over from a transaction that is counted again, so the category stands on that one alone, as before the exclusion. A category that reached its transaction through others is taken back once any of those is counted again. A category carried from a transaction that is still not counted stays, and one changed since is left as it is.
+    /// Takes back each category of `carried`, which the settling of an exclusion that no longer stands, or of the undo of one, carried over from a transaction that is counted again, so the category stands on that one alone, as before the exclusion. A category carried from a transaction that is still not counted stays, and one changed since is left as it is.
     pub(super) fn take_back_carried(
         &mut self,
         target: BatchId,
@@ -270,17 +270,7 @@ impl Journal<'_> {
         undone: &mut Undone,
     ) -> Result<(), StorageError> {
         for (&transaction, Carried { from, value }) in carried {
-            let mut from = *from;
-            let mut passed = BTreeSet::from([transaction]);
-            while !self.counted(from)? {
-                match carried.get(&from) {
-                    Some(earlier) if earlier.value == *value && passed.insert(from) => {
-                        from = earlier.from;
-                    }
-                    _ => break,
-                }
-            }
-            if self.counted(from)? {
+            if self.counted(*from)? {
                 self.restore(target, transaction, None, *value, None, undone)?;
             }
         }
@@ -677,20 +667,19 @@ impl Journal<'_> {
 
     /// Every category carried over after `target` by a batch not undone since, or by an undone exclusion of an import whose undo left the category there, read in one pass over the journal: for each transaction a category carried from, each transaction it carried to with the value carried, in the order written. A carry before `target` cannot hold the value `target` left, so an earlier carry of the same value is never followed, nor one an undo reversed.
     ///
-    /// The bank can carry a category on from a transaction that got it from an exclusion, before the exclusion is undone. The undo can take the category back from that transaction but not from the one the bank carried it to. So a carry out of a transaction from which the undo of an exclusion took the same value back counts as a carry out of the transaction that exclusion took it from.
+    /// The bank can carry a category on from a transaction that got it from an exclusion, before the exclusion is undone. The undo can take the category back from that transaction but not from the one the bank carried it to. So a carry out of a transaction from which the undo of an exclusion took a category back later counts as a carry out of the transaction that exclusion took it from.
     fn carries_after(&self, target: BatchId) -> Result<Carries, StorageError> {
         let mut statement = self.tx.prepare(
             "WITH taken_back AS MATERIALIZED (
-                 SELECT transaction_id, old_value AS value, MAX(batch_id) AS batch FROM journal_entries
+                 SELECT transaction_id, MAX(batch_id) AS batch FROM journal_entries
                  WHERE field = 'category' AND new_value IS NULL
                      AND batch_id IN (SELECT undone_by_batch_id FROM batches WHERE operation = 'exclude_import')
-                 GROUP BY transaction_id, old_value
+                 GROUP BY transaction_id
              )
              SELECT json_extract(new_value, '$.carried_from'), journal_entries.transaction_id, new_value,
-                 batches.operation IN ('exclude_import', 'undo') AND taken_back.batch IS NOT NULL
+                 taken_back.batch IS NOT NULL
              FROM journal_entries JOIN batches ON batches.id = journal_entries.batch_id
              LEFT JOIN taken_back ON taken_back.transaction_id = journal_entries.transaction_id
-                 AND taken_back.value = json_remove(journal_entries.new_value, '$.carried_from')
                  AND taken_back.batch > journal_entries.batch_id
              WHERE journal_entries.batch_id > ?1
                  AND (batches.undone_by_batch_id IS NULL OR batches.operation = 'exclude_import')
@@ -707,19 +696,15 @@ impl Journal<'_> {
         })?;
         let mut carries = Carries::new();
         // For each transaction from which the undo of an exclusion took a category back, each transaction it came from with the value carried.
-        let mut passed = Carries::new();
+        let mut passed: BTreeMap<TransactionId, Vec<TransactionId>> = BTreeMap::new();
         for row in rows {
             let (from, to, value, taken_back) = row?;
             let value = parse_category(Some(&value))?;
             let mut sources = vec![from];
-            for (source, carried) in passed.get(&from).into_iter().flatten() {
-                if *carried == value {
-                    sources.push(*source);
-                }
-            }
+            sources.extend(passed.get(&from).into_iter().flatten());
             for source in sources {
                 if taken_back {
-                    passed.entry(to).or_default().push((source, value));
+                    passed.entry(to).or_default().push(source);
                 } else {
                     carries.entry(source).or_default().push((to, value));
                 }

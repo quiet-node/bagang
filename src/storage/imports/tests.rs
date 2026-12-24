@@ -5088,7 +5088,73 @@ fn the_undo_of_a_second_exclusion_leaves_a_category_cleared_since_the_first_undo
     );
 }
 
-/// Three files report three, two and one of three equal purchases. Excluding the first moves the bank's last link from the third copy to the second, and excluding the second moves it on to the first; its category goes along both times. The three exclusions are undone in every order. A category set by hand on the copy in the middle, the same one included, stays there and does not hold up the rest.
+/// Three exclusions overlap in a row: the first is undone while the second stands, and the second while the third stands. The first undo gives the link and its category back, and the later ones find them in place: they move nothing and write no link.
+#[test]
+fn the_undo_of_exclusions_that_overlap_in_a_row_moves_a_link_back_once() {
+    let setup = setup();
+    let bank = setup.bank();
+    let files = [2, 1, 1].map(|rows| equal_rows(&setup, &bank, rows));
+    setup.sync(&bank, equal_purchases("acct-1", &["p-1", "p-2"]));
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    agent_classify(&setup, agent_key(&setup.path), TransactionId(2), 1);
+    let before = (named(&[(2, "p-2")]), vec![None, Some(1)], (2, 900));
+    assert_eq!(each_copy(&setup), before);
+
+    let first = accepted_exclusion(&setup, files[0]);
+    assert_eq!(
+        each_copy(&setup),
+        (named(&[(1, "p-2")]), vec![Some(1); 2], (1, 450))
+    );
+    let second = accepted_exclusion(&setup, files[1]);
+    setup.undo_exclusion(first).unwrap();
+    assert_eq!(each_copy(&setup), before);
+    let links = provider_links(&setup.path);
+    let third = accepted_exclusion(&setup, files[2]);
+    for exclusion in [second, third] {
+        setup.undo_exclusion(exclusion).unwrap();
+        assert_eq!(each_copy(&setup), before);
+        assert_eq!(provider_links(&setup.path), links);
+    }
+}
+
+/// The undo of the first exclusion moves the link of a purchase of 4.50, because the exclusion of the file that reports two of them stands. The undo of a third exclusion, of a file that reports only a purchase of 5.00, leaves that link where it is, or 4.50 would count twice.
+#[test]
+fn the_undo_of_an_exclusion_leaves_a_link_of_another_purchase_that_a_standing_exclusion_moved() {
+    let setup = setup();
+    let bank = setup.bank();
+    let file = |amounts: &[i64]| {
+        let rows = amounts
+            .iter()
+            .map(|amount| row(None, *amount, "2026-12-01", "BUS"))
+            .collect();
+        setup
+            .import(bank.account, Format::Csv, rows)
+            .unwrap()
+            .import
+    };
+    let files = [file(&[450, 500]), file(&[450, 450]), file(&[500])];
+    setup.sync(&bank, equal_purchases("acct-1", &["p-1", "p-2"]));
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    let links = live_provider_links(&setup);
+    assert_eq!(setup.counted(), (3, 1400));
+    let [first, second, third] = files.map(|file| accepted_exclusion(&setup, file));
+    assert_eq!(live_provider_links(&setup), links);
+    assert_eq!(setup.counted(), (1, 450));
+
+    setup.undo_exclusion(first).unwrap();
+    let moved = named(&[(1, "p-2")]);
+    assert_eq!(live_provider_links(&setup), moved);
+    assert_eq!(setup.counted(), (2, 950));
+    setup.undo_exclusion(third).unwrap();
+    assert_eq!(live_provider_links(&setup), moved);
+    assert_eq!(setup.counted(), (2, 950));
+
+    setup.undo_exclusion(second).unwrap();
+    assert_eq!(live_provider_links(&setup), links);
+    assert_eq!(setup.counted(), (3, 1400));
+}
+
+/// Three files report three, two and one of three equal purchases. Excluding the first moves the bank's last link from the third copy to the second, and excluding the second moves it on to the first; its category goes along both times. The three exclusions are undone in every order. A category set by hand on the copy in the middle, the same one included, stays there and does not hold up the rest. An exclusion undone oldest first gave these back already when only the exclusion itself was read, so this guards what held before.
 #[test]
 fn the_undo_of_three_exclusions_in_every_order_gives_back_what_moved_from_copy_to_copy() {
     for order in [
@@ -5390,6 +5456,29 @@ fn an_undone_exclusion_changes_nothing_about_the_undo_of_an_earlier_classificati
     assert!(without.1.is_empty());
     assert_eq!(run(1), without);
     assert_eq!(run(2), without);
+}
+
+/// The exclusion of a file takes a category along to another copy, its undo takes it back, and the same file is excluded again. The agent's undo of the classification clears the copy that the second exclusion took the category to.
+#[test]
+fn the_undo_of_a_classification_reaches_the_copy_a_repeated_exclusion_took_it_to() {
+    let setup = setup();
+    let bank = setup.bank();
+    let first = a_second_file_and_a_provider_each_report_one_of_two(&setup, &bank);
+    let key = agent_key(&setup.path);
+    let classification = agent_classify(&setup, key, TransactionId(2), 1);
+    let exclusion = accepted_exclusion(&setup, first);
+    setup.undo_exclusion(exclusion).unwrap();
+    accepted_exclusion(&setup, first);
+    let link = named(&[(1, "p-2")]);
+    assert_eq!(
+        each_copy(&setup),
+        (link.clone(), vec![Some(1); 2], (1, 450))
+    );
+
+    let (_, undone) = agent_undo(&setup, key, classification);
+
+    assert!(undone.left.is_empty(), "{:?}", undone.left);
+    assert_eq!(each_copy(&setup), (link, vec![None, None], (1, 450)));
 }
 
 /// The refusal that remains: two files of an earlier version of Bagang each report another copy, and a file's link never moves. Without the first file each of the two reports one purchase, but both copies would stay counted.
@@ -5821,6 +5910,35 @@ fn files_beside_a_feed() -> impl Strategy<Value = Vec<Step>> {
         steps.push(Step::Sync(vec![(0, 1, false); sent]));
         steps
     })
+}
+
+/// The steps of a case in which an exclusion moves a link: a file reports two to four equal purchases and a second file fewer, in half of the cases a third file up to three, and a feed as many as the first file. The feed withdraws one that the second file reports too, so the first file's exclusion moves a link of a later purchase onto that copy. The other files are excluded too, in half of the cases after the feed withdraws another purchase, and the exclusions are undone in any order, with a change by the agent after the first undo.
+fn exclusions_that_move_a_link() -> impl Strategy<Value = Vec<Step>> {
+    let any = any::<usize>;
+    let equal = |count| Step::Import(vec![(0, 1); count]);
+    let files = (2_usize..5, any(), prop::option::of(1_usize..4));
+    let feed = (any(), any(), prop::option::of(any()));
+    let change = prop_oneof![any().prop_map(Step::Correct), Just(Step::Undo)];
+    (files, feed, change, prop::array::uniform3(any())).prop_map(
+        move |((rows, fewer, third), (classified, removed, removed_later), change, undone)| {
+            let fewer = 1 + fewer % (rows - 1);
+            let mut steps = vec![equal(rows), equal(fewer)];
+            steps.extend(third.map(equal));
+            steps.extend([
+                Step::Sync(vec![(0, 1, false); rows]),
+                Step::Classify(classified, false),
+                Step::Remove(removed % fewer),
+                Step::Exclude(0),
+            ]);
+            steps.extend(removed_later.map(Step::Remove));
+            steps.push(Step::Exclude(1));
+            steps.extend(third.map(|_| Step::Exclude(2)));
+            let [first, others @ ..] = undone.map(Step::Include);
+            steps.extend([first, change]);
+            steps.extend(others);
+            steps
+        },
+    )
 }
 
 /// One step over purchases of one day that are nearly all equal, chosen from the steps that move a provider's links: the feeds of one account, files, exclusions and their undos, and a category to carry along.
@@ -6650,11 +6768,12 @@ fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_
     };
     let cases = config.cases;
     let moved_back = std::cell::Cell::new(0);
-    let steps = (
+    let any_steps = (
         files_beside_a_feed(),
         prop::collection::vec(step_over_equal_purchases(), 2..9),
     )
         .prop_map(|(first, steps)| [first, steps].concat());
+    let steps = prop_oneof![any_steps, exclusions_that_move_a_link()];
     let mut runner = proptest::test_runner::TestRunner::new(config);
     let result = runner.run(&steps, |steps| {
         if every_order(steps)? {
@@ -6667,7 +6786,10 @@ fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_
     }
     let moved_back = moved_back.get();
     println!("the undo of an exclusion moved a link back in {moved_back} of {cases} cases");
-    assert!(moved_back > 0, "no case moved a link back");
+    assert!(
+        moved_back >= cases / 4,
+        "the undo of an exclusion moved a link back in only {moved_back} of {cases} cases"
+    );
 }
 
 /// The bank withdraws a purchase of 5.00, its new feed for the account reports one again, and corrects that to 4.50, which the ended feed reports too. The corrected purchase keeps its transaction, and the older report joins it there: two feeds that report one each are one purchase.
