@@ -614,6 +614,7 @@ impl Live {
             &self.database,
             reader,
             SyncStatusRequest::default(),
+            true,
             jiff::Timestamp::now(),
         )
         .await?;
