@@ -16,9 +16,9 @@ jobs:
     timeout-minutes: 40
     strategy:
       fail-fast: false
-      max-parallel: 11
+      max-parallel: 6
       matrix:
-        program: [fin, main, now, category, wrong, setter, place, third-account]
+        program: [fin, main, now, long, category]
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
@@ -78,9 +78,9 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      max-parallel: 11
+      max-parallel: 6
       matrix:
-        job: [survivors, fixed-category, category, order-0, equal-0, replaced, rows, twins, fixed, hist-old, hist-new, hist-judge, against-main, reach-main-50, reach-main-51, random-listed, random-among, random-three, model, same-0, limits, look, then-0, then-1, then-2, then-3, then-4, then-5]
+        job: [replaced, category, order-0, equal-0, against-main, reach-main-50, reach-main-51, model, same-0, limits, look, then-0, then-1, then-2, then-3, then-4, then-5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

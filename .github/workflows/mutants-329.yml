@@ -7,11 +7,15 @@ permissions:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
-  RELATED: "storage::sync::tests::correct storage::accounts storage::sign_in storage::owner_undo ops::bank ops::tests"
 jobs:
-  list:
+  mutate:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,16 +25,37 @@ jobs:
       - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-mutants@27.1.0
-      - name: List the mutants of the changed product lines
+      - name: Try each mutant with the related tests, then what is left with every test
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
+          set +e -uo pipefail
+          # A mutant can make a loop that fills the memory: the test process then aborts, and the mutant counts as caught.
+          ulimit -v 6291456
           git diff 4b465b7 HEAD -- src ':(exclude)**/tests.rs' ':(exclude)**/tests/**' ':(exclude)src/storage/testing.rs' > "$RUNNER_TEMP/mutants.diff"
-          cargo mutants --list --in-diff "$RUNNER_TEMP/mutants.diff" > "$RUNNER_TEMP/list.txt"
-          echo "COUNT $(wc -l < "$RUNNER_TEMP/list.txt")"
-          cut -d: -f1 "$RUNNER_TEMP/list.txt" | sort | uniq -c
-          cat "$RUNNER_TEMP/list.txt"
-      - name: Time the related tests
-        run: |
-          time cargo test --locked --lib --no-run
-          time cargo test --locked --lib -- $RELATED
-          touch src/storage/sync/correct.rs
-          time cargo test --locked --lib --no-run
+          counts() {
+            for kind in caught missed timeout unviable; do echo "$1 $kind $(cat "mutants.out/$kind.txt" 2>/dev/null | wc -l)"; done
+            sed "s/^/$1 MISSED /" mutants.out/missed.txt; sed "s/^/$1 TIMEOUT /" mutants.out/timeout.txt
+          }
+          common=(--caught --unviable --colors=never --cargo-arg=--locked --in-diff "$RUNNER_TEMP/mutants.diff" --no-shuffle --shard "$SHARD/6")
+          C=storage::sync::tests::correct
+          # The five tests that take over a minute run in the second pass only.
+          timeout 50m cargo mutants "${common[@]}" --timeout 240 -- --lib -- $C storage::accounts storage::sign_in storage::owner_undo storage::journal ops:: client:: server:: \
+            --skip $C::corrections_among_accounts --skip $C::corrections_of_accounts_listed --skip $C::corrections_of_three_connections \
+            --skip $C::every_kind_of_statement_reads --skip $C::no_order_of_corrections
+          echo "FIRST exit $?"
+          counts FIRST
+          if [ -s mutants.out/missed.txt ] || [ -s mutants.out/timeout.txt ]; then
+            timeout 28m cargo mutants "${common[@]}" --iterate --timeout 900
+            echo "SECOND exit $?"
+            counts SECOND
+          fi
+          grep -q "^" mutants.out/missed.txt mutants.out/timeout.txt && exit 1 || exit 0
+      - name: Keep the verdicts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verdicts-${{ matrix.shard }}
+          path: |
+            mutants.out*/*.txt
+            mutants.out*/outcomes.json
