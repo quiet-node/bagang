@@ -68,6 +68,14 @@ pub(crate) enum BackupError {
         #[source]
         source: std::io::Error,
     },
+    /// The disk that holds `folder` filled up, so no backup was made. `left` is the new file when it was in place already and could not be removed again.
+    #[error("there is not enough free space in {}", folder.display())]
+    DiskFull {
+        folder: PathBuf,
+        left: Option<PathBuf>,
+        #[source]
+        source: StorageError,
+    },
     #[error("the new backup failed its check, so it was removed")]
     CheckFailed,
     #[error(transparent)]
@@ -91,27 +99,62 @@ pub(crate) fn back_up(
     kind: Kind,
     now: Timestamp,
 ) -> Result<PathBuf, BackupError> {
+    let made = write(database, folder, kind, now)?;
+    prune(&made, kind);
+    Ok(made)
+}
+
+/// Makes the backup as `back_up` does, and removes no earlier one.
+fn write(
+    database: &Path,
+    folder: &Path,
+    kind: Kind,
+    now: Timestamp,
+) -> Result<PathBuf, BackupError> {
     let unreachable = |source| BackupError::Unreachable {
         folder: folder.to_path_buf(),
         source,
+    };
+    let not_written = |source: StorageError| {
+        if source.is_disk_full() {
+            BackupError::DiskFull {
+                folder: folder.to_path_buf(),
+                left: None,
+                source,
+            }
+        } else {
+            source.into()
+        }
     };
     match fs::DirBuilder::new().mode(0o700).create(folder) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(unreachable(error)),
     }
-    let name = kind.file_name(now);
-    let file = folder.join(&name);
+    let file = folder.join(kind.file_name(now));
     let temporary = Temporary::create(&file).map_err(unreachable)?;
-    copy(database, &temporary.0)?;
+    copy(database, &temporary.0).map_err(not_written)?;
     check(&temporary.0)?;
     fs::File::open(&temporary.0)
         .and_then(|copy| copy.sync_all())
-        .map_err(internal)?;
-    fs::rename(&temporary.0, &file).map_err(internal)?;
-    sync_folder(folder)?;
-    prune(folder, kind, &name);
+        .and_then(|()| fs::rename(&temporary.0, &file))
+        .map_err(|error| not_written(StorageError::Internal(Box::new(error))))?;
+    // The backup is in place by now, but not surely on disk. A full disk made no backup here either, so the file is removed again.
+    sync_folder(folder).map_err(|source| {
+        let mut error = not_written(source);
+        if let BackupError::DiskFull { left, .. } = &mut error {
+            *left = withdraw(&file);
+        }
+        error
+    })?;
     Ok(file)
+}
+
+/// Removes `made`, the backup just made for a command that a full disk stopped. Returns its path when it cannot be removed, and logs why.
+pub(super) fn withdraw(made: &Path) -> Option<PathBuf> {
+    let error = fs::remove_file(made).err()?;
+    tracing::warn!(reason = %error, "the backup made by a command that a full disk stopped could not be removed");
+    Some(made.to_path_buf())
 }
 
 /// Makes the backup before an upgrade from `from` to `to`: in the backups folder, or in the data folder when the backups folder cannot be reached.
@@ -122,16 +165,13 @@ pub(crate) fn before_upgrade(
     (from, to): (u32, u32),
     now: Timestamp,
 ) -> Result<SafetyBackup, BackupError> {
-    safety_backup(
-        database,
-        backups,
-        data,
-        Kind::BeforeUpgrade { from, to },
-        now,
-    )
+    let kind = Kind::BeforeUpgrade { from, to };
+    let made = safety_backup(database, backups, data, kind, now)?;
+    prune(&made.file, kind);
+    Ok(made)
 }
 
-/// Makes a backup of `kind` before the database changes: in the backups folder, or in the data folder when the backups folder cannot be reached (ADR-0017 decision 9).
+/// Makes a backup of `kind` before the database changes: in the backups folder, or in the data folder when the backups folder cannot be reached (ADR-0017 decision 9). A backups folder on a full disk stops a restore, which can wait until there is room. An upgrade goes on with the data folder when the disk has no room to create the backups folder or a file in it, and stops when the copy cannot be written. It removes no earlier backup: the caller does, once the change is made.
 pub(super) fn safety_backup(
     database: &Path,
     backups: &Path,
@@ -139,13 +179,15 @@ pub(super) fn safety_backup(
     kind: Kind,
     now: Timestamp,
 ) -> Result<SafetyBackup, BackupError> {
-    match back_up(database, backups, kind, now) {
+    match write(database, backups, kind, now) {
         Ok(file) => Ok(SafetyBackup {
             file,
             in_data_folder: false,
         }),
-        Err(BackupError::Unreachable { .. }) => {
-            let file = back_up(database, data, kind, now)?;
+        Err(BackupError::Unreachable { source, .. })
+            if kind != Kind::BeforeRestore || source.kind() != ErrorKind::StorageFull =>
+        {
+            let file = write(database, data, kind, now)?;
             tracing::warn!(
                 "the backups folder cannot be reached, so the backup before the change is in the data folder"
             );
@@ -179,7 +221,7 @@ pub(crate) fn remove_temporary(folder: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// A temporary file, removed when dropped unless it was renamed away first.
+/// A temporary file, removed when dropped unless it was renamed away first, with the files SQLite makes beside it while it is written as a database.
 pub(super) struct Temporary(pub(super) PathBuf);
 
 impl Temporary {
@@ -204,20 +246,22 @@ impl Temporary {
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        // After the rename the file is gone, and there is nothing to remove.
-        let _ = fs::remove_file(&self.0);
+        // After the rename the file is gone, and there is nothing to remove. A failure is left alone, so that it does not hide why the file was given up.
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let mut name = self.0.clone().into_os_string();
+            name.push(suffix);
+            let _ = fs::remove_file(name);
+        }
     }
 }
 
 /// Copies the database into the empty file `into` on a read-only connection of its own. The copy holds every change committed when it began.
-fn copy(database: &Path, into: &Path) -> Result<(), BackupError> {
+fn copy(database: &Path, into: &Path) -> Result<(), StorageError> {
     let into = into
         .to_str()
         .ok_or_else(|| StorageError::Internal("a backup path is not UTF-8".into()))?;
     let source = connection::open(database, Role::Reader)?;
-    source
-        .execute("VACUUM INTO ?1", [into])
-        .map_err(StorageError::from)?;
+    source.execute("VACUUM INTO ?1", [into])?;
     Ok(())
 }
 
@@ -245,15 +289,15 @@ pub(super) fn passes_quick_check(conn: &Connection) -> Result<bool, StorageError
 }
 
 /// Syncs `folder`, so a rename in it is on disk.
-pub(super) fn sync_folder(folder: &Path) -> Result<(), BackupError> {
+pub(super) fn sync_folder(folder: &Path) -> Result<(), StorageError> {
     fs::File::open(folder)
         .and_then(|folder| folder.sync_all())
-        .map_err(internal)
+        .map_err(|error| StorageError::Internal(Box::new(error)))
 }
 
-/// Removes the oldest backups of `kind` in `folder` beyond the number kept, never the backup just made, named `made`, even when a clock set back gives it the oldest name. A failure is logged: the new backup is made either way.
-fn prune(folder: &Path, kind: Kind, made: &str) {
-    let names = fs::read_dir(folder).and_then(|entries| {
+/// Removes the oldest backups of `kind` beyond the number kept from the folder of `made`, the backup just made, and never that one, even when a clock set back gives it the oldest name. A failure is logged: the new backup is made either way.
+pub(super) fn prune(made: &Path, kind: Kind) {
+    let names = fs::read_dir(made.with_file_name("")).and_then(|entries| {
         entries
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<Result<Vec<_>, _>>()
@@ -271,15 +315,12 @@ fn prune(folder: &Path, kind: Kind, made: &str) {
     };
     names.sort_unstable();
     let extra = names.len().saturating_sub(kind.kept());
-    for name in names.iter().filter(|name| *name != made).take(extra) {
-        if let Err(error) = fs::remove_file(folder.join(name)) {
+    let earlier = names.iter().map(|name| made.with_file_name(name));
+    for old in earlier.filter(|old| old != made).take(extra) {
+        if let Err(error) = fs::remove_file(old) {
             tracing::warn!(reason = %error, "an old backup could not be removed");
         }
     }
-}
-
-fn internal(error: std::io::Error) -> BackupError {
-    BackupError::Storage(StorageError::Internal(Box::new(error)))
 }
 
 impl Database {
