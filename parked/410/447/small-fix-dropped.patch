@@ -1,0 +1,43 @@
+--- a/src/storage/owner_undo.rs
++++ b/src/storage/owner_undo.rs
+@@ -196,12 +196,23 @@
+                 Flag::Excluded(_) => self.settled_since(target)?,
+                 _ => Settled::default(),
+             };
++            let mut counting = BTreeSet::new();
++            for carried in settled.carried.values() {
++                if self.counted(carried.from)? {
++                    counting.insert(carried.from);
++                }
++            }
+             self.clear(&flag)?;
+             match flag {
+                 Flag::Excluded(import) => {
+                     let reached = self.move_links_back(import, &mut settled)?;
+                     self.counts_again(target, reached)?;
+-                    self.take_back_carried(target, &settled.carried, &mut undone)?;
++                    // A copy that counted before this undo counts for another purchase, so the category stays with the one it moved with, unless that one is back.
++                    let mut carried = std::mem::take(&mut settled.carried);
++                    carried.retain(|_, carried| {
++                        !counting.contains(&carried.from) || settled.gave_back(carried.from)
++                    });
++                    self.take_back_carried(target, &carried, &mut undone)?;
+                 }
+                 Flag::Duplicate { transaction, of } => {
+                     self.counted_once(target, transaction, of)?;
+--- a/src/storage/sync/give_back.rs
++++ b/src/storage/sync/give_back.rs
+@@ -51,6 +51,13 @@
+ }
+ 
+ impl Settled {
++    /// Whether [`Journal::move_links_back`] moved a link back onto `transaction`.
++    pub(in crate::storage) fn gave_back(&self, transaction: TransactionId) -> bool {
++        self.links
++            .values()
++            .any(|moves| moves.transactions.first() == Some(&transaction))
++    }
++
+     /// Leaves the link of `reported` where it is, because the bank changed the purchase, and with it every link that shares a transaction with it: moving one of those back could bring back a purchase or an amount the bank no longer reports, or a second link of one feed.
+     fn stays(&mut self, reported: &Reported) {
+         let moves = self.links.remove(reported).unwrap_or_default();

@@ -1,0 +1,211 @@
+--- a/src/storage/testing.rs
++++ b/src/storage/testing.rs
+@@ -794,10 +794,16 @@
+         .unwrap()
+ }
+ 
+-/// Makes a database at `path` as it was before the step that ends every duplicate mark (issue #371), and returns its connection. The journal holds an entry for every mark, separation, exclusion and category its rows show. One account, one file import in force and one the owner's batch 9 excluded. 1 is posted and live. 2 is marked onto 1 and 3 onto 2, both posted and live. 4 is pending, live and marked onto 1. 5 is marked onto 1 and only the excluded import reports it. 6 is marked onto 1, posted, and holds a category the owner's batch 2 set. Batch 3 marked 3 onto 1, batch 4 separated the two, and batches 5 to 8 and 10 made the marks of 3, 2, 4, 5 and 6. Batch 11 separated 6 from 1, and batch 12 undid batch 11.
+-pub(super) fn marked_folder(path: &Path) -> Connection {
++/// Makes an empty database at `path` with the schema before the step that ends every duplicate mark, and returns its connection.
++pub(super) fn folder_before_the_marks_end(path: &Path) -> Connection {
+     let mut conn = Connection::open(path).unwrap();
+     super::upgrade::run(&mut conn, &super::upgrade::STEPS[..marks_step()]).unwrap();
++    conn
++}
++
++/// Makes a database at `path` as it was before the step that ends every duplicate mark (issue #371), and returns its connection. The journal holds an entry for every mark, separation, exclusion and category its rows show. One account, one file import in force and one the owner's batch 9 excluded. 1 is posted and live. 2 is marked onto 1 and 3 onto 2, both posted and live. 4 is pending, live and marked onto 1. 5 is marked onto 1 and only the excluded import reports it. 6 is marked onto 1, posted, and holds a category the owner's batch 2 set. Batch 3 marked 3 onto 1, batch 4 separated the two, and batches 5 to 8 and 10 made the marks of 3, 2, 4, 5 and 6. Batch 11 separated 6 from 1, and batch 12 undid batch 11.
++pub(super) fn marked_folder(path: &Path) -> Connection {
++    let conn = folder_before_the_marks_end(path);
+     conn.execute_batch(
+         "INSERT INTO batches (id, created_at, actor, operation) VALUES
+              (1, 1, 'owner', 'import_file'), (2, 2, 'owner', 'classify'), (3, 3, 'owner', 'mark_duplicate'),
+--- a/src/storage/imports/tests.rs
++++ b/src/storage/imports/tests.rs
+@@ -8538,3 +8538,187 @@
+     );
+     assert_eq!(setup.counted(), (2, 900), "the bank has two at 450");
+ }
++
++/// Opens a folder of a development build that still held duplicate marks, so the upgrade ends them. `stored` holds its imports, numbered from 1, its transactions and their links; `counted` is what counted while the marks stood. No release stored a mark.
++fn upgraded_from_marks(stored: &str, counted: (i64, i64)) -> Setup {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join(DATABASE_FILE);
++    let conn = crate::storage::testing::folder_before_the_marks_end(&path);
++    conn.execute_batch("INSERT INTO accounts (id, name) VALUES (1, 'Checking');")
++        .unwrap();
++    conn.execute_batch(stored).unwrap();
++    let before: (i64, i64) = conn
++        .query_row(
++            "SELECT count(*), coalesce(sum(amount), 0) FROM counted_transactions",
++            [],
++            |row| Ok((row.get(0)?, row.get(1)?)),
++        )
++        .unwrap();
++    assert_eq!(before, counted, "the marks stand before the upgrade");
++    drop(conn);
++    let Opened::Ready(database) = open(&path).unwrap() else {
++        panic!("the database is never newer than the engine");
++    };
++    Setup {
++        _dir: dir,
++        path,
++        database,
++        account: AccountId(1),
++        clock: std::cell::Cell::new(now()),
++    }
++}
++
++/// File A reports T1 at 4.00 and file B reports T2 at 4.50, marked as a duplicate of T1 (#338).
++const A_MARKED_PURCHASE: &str = "
++    INSERT INTO file_imports (id, account_id, file_name, format, imported_at) VALUES
++        (1, 1, 'a.csv', 'csv', 1), (2, 1, 'b.csv', 'csv', 1);
++    INSERT INTO transactions (id, account_id, amount, posted_date, description, state) VALUES
++        (1, 1, 400, '2026-12-01', 'BUS', 'posted'), (2, 1, 450, '2026-12-01', 'BUS', 'posted');
++    INSERT INTO transaction_links (transaction_id, file_import_id) VALUES (1, 1), (2, 2);
++    UPDATE transactions SET duplicate_of_id = 1 WHERE id = 2;";
++
++/// File A reports T1 at 1.00, file B T2 at 1.01 and file X T3 at 1.01; T2 is marked as a duplicate of T1, and T1 of T3 (#338).
++const A_CHAIN_OF_MARKS: &str = "
++    INSERT INTO file_imports (id, account_id, file_name, format, imported_at) VALUES
++        (1, 1, 'a.csv', 'csv', 1), (2, 1, 'b.csv', 'csv', 1), (3, 1, 'x.csv', 'csv', 1);
++    INSERT INTO transactions (id, account_id, amount, posted_date, description, state) VALUES
++        (1, 1, 100, '2026-12-01', 'BUS', 'posted'), (2, 1, 101, '2026-12-01', 'BUS', 'posted'),
++        (3, 1, 101, '2026-12-01', 'BUS', 'posted');
++    INSERT INTO transaction_links (transaction_id, file_import_id) VALUES (1, 1), (2, 2), (3, 3);
++    UPDATE transactions SET duplicate_of_id = 1 WHERE id = 2;
++    UPDATE transactions SET duplicate_of_id = 3 WHERE id = 1;";
++
++/// As [`A_MARKED_PURCHASE`], and file B was imported again while T2 was marked, which added T3 at 4.50 (#337).
++const A_MARKED_FILE_IMPORTED_AGAIN: &str = "
++    INSERT INTO file_imports (id, account_id, file_name, format, imported_at) VALUES
++        (1, 1, 'a.csv', 'csv', 1), (2, 1, 'b.csv', 'csv', 1), (3, 1, 'b.csv', 'csv', 1);
++    INSERT INTO transactions (id, account_id, amount, posted_date, description, state) VALUES
++        (1, 1, 400, '2026-12-01', 'BUS', 'posted'), (2, 1, 450, '2026-12-01', 'BUS', 'posted'),
++        (3, 1, 450, '2026-12-01', 'BUS', 'posted');
++    INSERT INTO transaction_links (transaction_id, file_import_id) VALUES (1, 1), (2, 2), (3, 3);
++    UPDATE transactions SET duplicate_of_id = 1 WHERE id = 2;";
++
++/// The posted transactions that a live import links and that are not counted, as (import, transaction).
++fn uncounted_of_live_imports(path: &Path) -> Vec<(i64, i64)> {
++    let conn = rusqlite::Connection::open(path).unwrap();
++    let mut statement = conn
++        .prepare(
++            "SELECT file_imports.id, transactions.id FROM transaction_links
++             JOIN file_imports ON file_imports.id = transaction_links.file_import_id
++             JOIN transactions ON transactions.id = transaction_links.transaction_id
++             WHERE file_imports.excluded = 0 AND transactions.state = 'posted'
++                 AND transactions.id NOT IN (SELECT id FROM counted_transactions)
++             ORDER BY 1, 2",
++        )
++        .unwrap();
++    statement
++        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
++        .unwrap()
++        .collect::<Result<_, _>>()
++        .unwrap()
++}
++
++/// The steps of #338: while the mark stood, the last one left file B live and its purchase counted nowhere.
++#[test]
++fn a_purchase_marked_before_the_upgrade_counts_again_once_its_file_s_exclusion_is_undone() {
++    let setup = upgraded_from_marks(A_MARKED_PURCHASE, (1, 400));
++    assert_eq!(setup.counted(), (2, 850));
++    let exclusion = accepted_exclusion(&setup, ImportId(2));
++    assert_eq!(setup.counted(), (1, 400));
++    accepted_exclusion(&setup, ImportId(1));
++    assert_eq!(setup.counted(), (0, 0), "no live source is left");
++    setup.undo_exclusion(exclusion).unwrap();
++    assert_eq!(setup.counted(), (1, 450), "file B is live again");
++}
++
++/// The longer path of #338: while the marks stood, it left file B live and its purchase counted nowhere.
++#[test]
++fn a_purchase_in_a_chain_of_marks_before_the_upgrade_stays_counted_while_its_file_is_live() {
++    let setup = upgraded_from_marks(A_CHAIN_OF_MARKS, (1, 101));
++    assert_eq!(setup.counted(), (3, 302));
++    accepted_exclusion(&setup, ImportId(1));
++    accepted_exclusion(&setup, ImportId(3));
++    assert_eq!(setup.counted(), (1, 101), "file B is live");
++}
++
++/// The upgrade ends the mark and joins no transactions, so a purchase that a file imported again supplied twice counts twice until the owner excludes one of the two imports (#337).
++#[test]
++fn a_file_imported_again_beside_a_mark_is_counted_once_after_the_upgrade_once_one_import_is_excluded()
++ {
++    let setup = upgraded_from_marks(A_MARKED_FILE_IMPORTED_AGAIN, (2, 850));
++    assert_eq!(setup.counted(), (3, 1300));
++    accepted_exclusion(&setup, ImportId(1));
++    assert_eq!(setup.counted(), (2, 900));
++    accepted_exclusion(&setup, ImportId(2));
++    assert_eq!(setup.counted(), (1, 450));
++}
++
++/// Every order of three exclusions and undos of one, on each folder that held marks: an exclusion is never refused, a refused undo changes nothing, and after every step each purchase of a live import is counted (#338).
++#[test]
++fn no_exclusion_or_its_undo_after_the_upgrade_of_a_folder_with_marks_leaves_a_live_file_s_purchase_uncounted()
++ {
++    for (stored, counted, imports) in [
++        (A_MARKED_PURCHASE, (1, 400), 2_usize),
++        (A_CHAIN_OF_MARKS, (1, 101), 3),
++        (A_MARKED_FILE_IMPORTED_AGAIN, (2, 850), 3),
++    ] {
++        for order in 0..imports.pow(3) {
++            let setup = upgraded_from_marks(stored, counted);
++            assert_eq!(uncounted_of_live_imports(&setup.path), []);
++            let mut exclusions = vec![None; imports];
++            for step in [
++                order % imports,
++                order / imports % imports,
++                order / imports.pow(2),
++            ] {
++                if let Some(exclusion) = exclusions[step] {
++                    let before = setup.snapshot();
++                    match setup.undo_exclusion(exclusion) {
++                        Ok(_) => exclusions[step] = None,
++                        Err(StorageError::UndoWouldCountTwice { .. }) => {
++                            assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
++                        }
++                        Err(error) => panic!("{error:?}"),
++                    }
++                } else {
++                    let import = ImportId(i64::try_from(step).unwrap() + 1);
++                    exclusions[step] = Some(accepted_exclusion(&setup, import));
++                }
++                assert_eq!(
++                    uncounted_of_live_imports(&setup.path),
++                    [],
++                    "order {order}, import {step}: {stored}"
++                );
++            }
++        }
++    }
++}
++
++/// The steps of #337 and of the two states its review reported, without the marks that no longer exist: once the first file is excluded, each purchase of the files left is counted as often as the file that reports the most of it.
++#[test]
++fn excluding_a_file_beside_files_of_another_amount_imported_again_counts_their_purchases_as_reported()
++ {
++    let files: [(&[&[i64]], (i64, i64)); 3] = [
++        (&[&[400], &[450], &[450]], (1, 450)),
++        (&[&[400], &[450], &[450, 450]], (2, 900)),
++        (&[&[400], &[450, 455], &[450], &[450, 450]], (3, 1355)),
++    ];
++    for (files, counted) in files {
++        let setup = setup();
++        let imports: Vec<ImportId> = files
++            .iter()
++            .map(|amounts| {
++                let rows = amounts
++                    .iter()
++                    .map(|amount| row(None, *amount, "2026-12-01", "BUS"))
++                    .collect();
++                setup
++                    .import(setup.account, Format::Csv, rows)
++                    .unwrap()
++                    .import
++            })
++            .collect();
++        accepted_exclusion(&setup, imports[0]);
++        assert_eq!(setup.counted(), counted, "{files:?}");
++    }
++}

@@ -1,0 +1,48 @@
+
+/// One bank, no file, no exclusion: does an equal purchase that arrives later show the category of one that moved on?
+#[test]
+fn probe_one_bank() {
+    for name in ["corrected in place", "taken back, sent again, corrected", "taken back, returned with another amount"] {
+        let setup = setup();
+        let bank = setup.bank();
+        setup.sync(&bank, equal_purchases("acct-1", &["p-1"]));
+        agent_classify(&setup, agent_key(&setup.path), TransactionId(1), 1);
+        let other = |identifier: &str| crate::plaid::Transaction {
+            amount: provider("x", 500, "2026-12-01", "BUS", false).amount,
+            ..equal_purchases("acct-1", &[identifier]).remove(0)
+        };
+        if name == "corrected in place" {
+            setup.provider_changes(&bank, vec![], vec![other("p-1")], &[]);
+        } else {
+            setup.provider_update(&bank, vec![], &["p-1"]);
+            setup.sync(&bank, equal_purchases("acct-1", &["p-2"]));
+            let changed = if name.ends_with("corrected") { "p-2" } else { "p-1" };
+            setup.provider_changes(&bank, vec![], vec![other(changed)], &[]);
+        }
+        println!("PROBE one bank, {name}: before the new one {:?}", each_copy(&setup));
+        setup.sync(&bank, equal_purchases("acct-1", &["p-3"]));
+        println!("PROBE one bank, {name}: after the new one {:?}", each_copy(&setup));
+    }
+}
+
+/// Every order of the steps one bank and an agent take, with no file, no exclusion, no new connection and no new feed.
+#[test]
+fn probe_one_bank_orders() {
+    let config = crate::proptest_cases::config(256);
+    let steps = prop::collection::vec(prop_oneof![step_over_equal_purchases(), step()], 6..30).prop_map(|steps| {
+        steps
+            .into_iter()
+            .filter(|step| {
+                !matches!(
+                    step,
+                    Step::Import(_) | Step::Reimport(_) | Step::Exclude(_) | Step::Include(_) | Step::Reconnect | Step::ReplaceFeed
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut runner = proptest::test_runner::TestRunner::new(config);
+    match runner.run(&steps, |steps| every_order(steps).map(|_| ())) {
+        Ok(()) => println!("PROBE one bank orders: green"),
+        Err(error) => println!("PROBE one bank orders: {error}"),
+    }
+}

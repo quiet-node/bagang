@@ -1,0 +1,245 @@
+--- a/src/storage/journal.rs
++++ b/src/storage/journal.rs
+@@ -199,6 +199,8 @@
+     pub(super) now: i64,
+     entries: usize,
+     settled: bool,
++    /// Read by [`Journal::leave_carried`] the first time this batch needs it.
++    pub(super) carries: Option<super::undo::Joined>,
+ }
+ 
+ impl Journal<'_> {
+@@ -331,6 +333,7 @@
+         now,
+         entries: 0,
+         settled: false,
++        carries: None,
+     })
+ }
+ 
+--- a/src/storage/undo.rs
++++ b/src/storage/undo.rs
+@@ -104,6 +104,9 @@
+ /// The categories carried over after a batch, as [`Journal::carries_after`] reads them: for each transaction a category carried from, each transaction it carried to with the value carried, in the order written.
+ type Carries = BTreeMap<TransactionId, Vec<(TransactionId, Category)>>;
+ 
++/// For each transaction, the ones its category was carried to and the one it came from, while both still have it from there, as [`Journal::joined`] reads them.
++pub(super) type Joined = BTreeMap<TransactionId, Vec<TransactionId>>;
++
+ /// Every transaction the category `new` carried over to from `from` in `carries`, directly or through another transaction it carried over to, in the order reached, each with the transaction it carried from: a posted transaction that replaced a pending one (ADR-0023 decision 28), or the copy of a purchase that a provider's link moved to (ADR-0006 decision 11). Each transaction is visited once, so a cycle ends the walk.
+ fn carried_to(
+     carries: &Carries,
+@@ -250,16 +253,27 @@
+             {
+                 // The value to give back is settled once, on the transaction the entry names, so each transaction the category carried over to gets the same value.
+                 let (old, source) = self.standing(target, *transaction, *old)?;
+-                if reached.insert(*transaction) {
++                let carried = carried_to(&carries, *transaction, *new);
++                // A transaction whose category moved on with its purchase and that counts for another one since has none to give back.
++                let moved_on = !carried.is_empty() && self.category_of(*transaction)?.is_none();
++                if reached.insert(*transaction) && !moved_on {
+                     self.restore(target, *transaction, old, *new, source, &mut undone)?;
+                 }
+-                for (carried, from) in carried_to(&carries, *transaction, *new) {
++                for (carried, from) in carried {
+                     if reached.insert(carried) {
+                         self.restore(target, carried, old, *new, Some(from), &mut undone)?;
+                     }
+                 }
+             }
+         }
++        // An undo of an undo gives a category back to each transaction that had it, also to one that counts for another purchase since.
++        for change in changes {
++            if let Change::Category { transaction, .. } = change
++                && self.leave_carried(*transaction)?
++            {
++                undone.restored = undone.restored.saturating_sub(1);
++            }
++        }
+         Ok(undone)
+     }
+ 
+@@ -271,7 +285,10 @@
+         undone: &mut Undone,
+     ) -> Result<(), StorageError> {
+         for (&transaction, Carried { from, value, open }) in carried {
+-            if self.counted(*from)? && (*open || self.category_of(transaction)? == *value) {
++            if self.counted(*from)?
++                && self.category_of(*from)?.is_some()
++                && (*open || self.category_of(transaction)? == *value)
++            {
+                 self.restore(target, transaction, None, *value, None, undone)?;
+             }
+         }
+@@ -714,6 +731,69 @@
+         Ok(carries)
+     }
+ 
++    /// Clears the category of `transaction`, which starts to count, when that category moved on with a purchase that still counts on another transaction, whatever category it has there now: `transaction` counts for another purchase, and one category never ends on two. When no such purchase counts, the new one has the category, as ADR-0006 decision 6 says.
++    /// Returns whether it was cleared.
++    pub(super) fn leave_carried(
++        &mut self,
++        transaction: TransactionId,
++    ) -> Result<bool, StorageError> {
++        let held = self.category_of(transaction)?;
++        if held.is_none() || !self.counted(transaction)? {
++            return Ok(false);
++        }
++        let joined = match self.carries.take() {
++            Some(joined) => joined,
++            None => self.joined()?,
++        };
++        let mut visited = BTreeSet::from([transaction]);
++        let mut next = vec![transaction];
++        let mut moved_on = false;
++        while let (false, Some(from)) = (moved_on, next.pop()) {
++            for other in joined.get(&from).into_iter().flatten() {
++                if visited.insert(*other) {
++                    moved_on |= self.counted(*other)? && self.category_of(*other)?.is_some();
++                    next.push(*other);
++                }
++            }
++        }
++        self.carries = Some(joined);
++        if moved_on {
++            self.put_category(transaction, held, None, None)?;
++        }
++        Ok(moved_on)
++    }
++
++    /// Adds a category carried from `from` to `to` in this batch to what [`Self::joined`] read.
++    pub(super) fn join(&mut self, from: TransactionId, to: TransactionId) {
++        if let Some(joined) = &mut self.carries {
++            joined.entry(from).or_default().push(to);
++            joined.entry(to).or_default().push(from);
++        }
++    }
++
++    /// Reads which transactions share a carried category, in one pass over the journal. A carry holds until the transaction it came from gets another entry, or the one it went to has no category.
++    fn joined(&self) -> Result<Joined, StorageError> {
++        let mut statement = self.tx.prepare(
++            "WITH last AS (
++                 SELECT transaction_id, MAX(id) AS changed, MAX(iif(new_value IS NULL, id, 0)) AS emptied
++                 FROM journal_entries WHERE field = 'category' GROUP BY transaction_id
++             )
++             SELECT source.transaction_id, target.transaction_id FROM journal_entries AS entry
++             JOIN last AS source ON source.transaction_id = json_extract(entry.new_value, '$.carried_from')
++             JOIN last AS target ON target.transaction_id = entry.transaction_id
++             WHERE entry.field = 'category' AND entry.id > source.changed AND entry.id > target.emptied
++             ORDER BY entry.id",
++        )?;
++        let mut rows = statement.query([])?;
++        let mut joined = Joined::new();
++        while let Some(row) = rows.next()? {
++            let (from, to) = (TransactionId(row.get(0)?), TransactionId(row.get(1)?));
++            joined.entry(from).or_default().push(to);
++            joined.entry(to).or_default().push(from);
++        }
++        Ok(joined)
++    }
++
+     /// The category of `transaction` and what set it.
+     pub(super) fn category_of(&self, transaction: TransactionId) -> Result<Category, StorageError> {
+         let (category, batch, rule): (Option<i64>, Option<i64>, Option<i64>) = self.tx.query_row(
+@@ -745,6 +825,7 @@
+         let mut new = category_json(to);
+         if let (Some(value), Some(source)) = (new.as_mut(), carried_from) {
+             value["carried_from"] = json!(source.0);
++            self.join(source, transaction);
+         }
+         self.record(
+             Record::Transaction(transaction),
+--- a/src/storage/sync.rs
++++ b/src/storage/sync.rs
+@@ -1005,7 +1005,11 @@
+         };
+         if stays {
+             let returned = held.removed_at.is_some();
++            let counted = self.counted(left)?;
+             self.take(feed, identifier, held, reported, applied)?;
++            if !counted {
++                self.leave_carried(left)?;
++            }
+             if returned {
+                 self.link_again(&older, left)?;
+             }
+@@ -1060,7 +1064,11 @@
+     ) -> Result<TransactionId, StorageError> {
+         let transaction = if let Some(matched) = self.matching(feed, older, reported)? {
+             applied.linked += 1;
++            let counted = self.counted(matched)?;
+             self.link(feed, matched, identifier)?;
++            if !counted {
++                self.leave_carried(matched)?;
++            }
+             matched
+         } else {
+             applied.added += 1;
+--- a/src/storage/imports.rs
++++ b/src/storage/imports.rs
+@@ -132,7 +132,11 @@
+                 }
+                 None => self.add_imported(account, row)?,
+             };
++            let counted = self.counted(transaction)?;
+             self.link_imported(transaction, import, row)?;
++            if !counted {
++                self.leave_carried(transaction)?;
++            }
+             stored.push(transaction);
+         }
+         self.apply_rules(&stored)?;
+--- a/src/storage/owner_undo.rs
++++ b/src/storage/owner_undo.rs
+@@ -196,12 +196,25 @@
+                 Flag::Excluded(_) => self.settled_since(target)?,
+                 _ => Settled::default(),
+             };
++            let mut started = Vec::new();
++            if let Flag::Excluded(import) = flag {
++                for transaction in self.reached_by(import)? {
++                    if !self.counted(transaction)? {
++                        started.push(transaction);
++                    }
++                }
++            }
+             self.clear(&flag)?;
+             match flag {
+                 Flag::Excluded(import) => {
+                     let reached = self.move_links_back(import, &mut settled)?;
+                     self.counts_again(target, reached)?;
+                     self.take_back_carried(target, &settled.carried, &mut undone)?;
++                    for transaction in started {
++                        if !settled.gave_back(transaction) {
++                            self.leave_carried(transaction)?;
++                        }
++                    }
+                 }
+                 Flag::Duplicate { transaction, of } => {
+                     self.counted_once(target, transaction, of)?;
+--- a/src/storage/rules.rs
++++ b/src/storage/rules.rs
+@@ -510,6 +510,7 @@
+         let mut value = json!({"category": category.0, "set_by": setter.json()});
+         if let Some(pending) = carried_from {
+             value["carried_from"] = json!(pending.0);
++            self.join(pending, transaction);
+         }
+         self.record(
+             Record::Transaction(transaction),
+--- a/src/storage/sync/give_back.rs
++++ b/src/storage/sync/give_back.rs
+@@ -51,6 +51,13 @@
+ }
+ 
+ impl Settled {
++    /// Whether a link that [`Journal::move_links_back`] moved is on `transaction` again.
++    pub(in crate::storage) fn gave_back(&self, transaction: TransactionId) -> bool {
++        self.links
++            .values()
++            .any(|moves| moves.transactions.first() == Some(&transaction))
++    }
++
+     /// Leaves the link of `reported` where it is, because the bank changed the purchase, and with it every link that shares a transaction with it: moving one of those back could bring back a purchase or an amount the bank no longer reports, or a second link of one feed.
+     fn stays(&mut self, reported: &Reported) {
+         let moves = self.links.remove(reported).unwrap_or_default();

@@ -1,0 +1,29 @@
+diff --git b/src/storage/scaling_tests.rs a/src/storage/scaling_tests.rs
+index bcf283b..4a50690 100644
+--- b/src/storage/scaling_tests.rs
++++ a/src/storage/scaling_tests.rs
+@@ -379,6 +379,24 @@ fn an_undo_scales_linearly_with_the_changes_of_its_batch() {
+     assert_scales("undo", 1_000, undo);
+ }
+ 
++#[test]
++#[ignore = "advisory until stable"]
++fn excluding_an_import_scales_linearly_with_its_rows() {
++    assert_scales("exclude_import", 1_000, exclude);
++}
++
++#[test]
++#[ignore = "advisory until stable"]
++fn undoing_an_exclusion_scales_linearly_with_the_rows_of_its_import() {
++    assert_scales("undo of exclude_import", 1_000, include);
++}
++
++#[test]
++#[ignore = "advisory until stable"]
++fn undoing_an_old_exclusion_scales_linearly_with_the_journal_written_since() {
++    assert_scales("undo of an old exclude_import", 1_000, include_later);
++}
++
+ #[test]
+ #[ignore = "advisory until stable"]
+ fn the_import_match_query_reads_an_index_and_scans_no_transactions() {

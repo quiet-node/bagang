@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# The final code is the second parent of the tip, and the tip itself holds the planted faults.
+set -uo pipefail
+FIX=origin/fix/410-exclude-beside-two-feeds
+P=syncs_removals_imports_and_exclusions
+Q=feeds_and_exclusions_over_equal_purchases
+S=storage::imports::tests
+FAULTS_A="window chain bybank facts description authorized shared undoof undoneexclusion standing onward back taken"
+FAULTS_B="copies reopen wrong_older standingcarry takenback c5 c1 c1not c1taken c1when again ownwrite nocarry carryonce"
+die() { echo "UNEXPECTED: $*"; exit 1; }
+source_of() { git rm -rfq --cached src tests && rm -rf src tests && git checkout --quiet "$1" -- src tests || die "no source of $1"; echo "source of $(git rev-parse "$1")"; }
+build() {
+  cargo test --locked --lib --no-run > build.log 2>&1 || { grep -E '^(error|warning)' -A9 build.log | head -150; die "does not compile"; }
+  bin=$(sed -nE 's/^ *Executable unittests src\/lib\.rs \(([^)]+)\).*/\1/p' build.log | tail -1); { [ -n "$bin" ] && [ -x "$bin" ]; } || { tail -5 build.log; die "no program"; }; echo "built $bin, $("$bin" --list | grep -c ": test$") tests"
+}
+# Tests that ran: passed plus failed.
+ran() { grep -E '^test result' "$1" | tail -1 | sed -E 's/.* ([0-9]+) passed; ([0-9]+) failed.*/\1 \2/' | awk '{print $1+$2}'; }
+shown() { grep -E 'PROBE|panicked|^ *(left|right): |\.\.\. (ok|FAILED)|^test result' "$1" | cut -c1-600; }
+NEW="the_undo_of_an_older_exclusion_does_not_name_a_category_that_was_taken_back the_undo_that_moves_two_purchases_carries_the_category_of_each an_exclusion_that_counts_two_categories_as_one_purchase_drops_neither the_undo_that_counts_one_purchase_as_two_carries_its_category_to_one_of_them the_undo_of_a_second_exclusion_does_not_name_again_a_category_the_first_undo_left the_undo_of_an_exclusion_names_its_changed_category_when_a_new_file_counts_the_other_copy the_undo_of_exclusions_that_overlap_in_a_row_moves_a_link_back_once the_undo_of_an_exclusion_leaves_a_link_of_another_purchase_that_a_standing_exclusion_moved the_undo_of_a_classification_reaches_the_copy_a_repeated_exclusion_took_it_to a_link_that_stays_keeps_every_link_that_would_need_its_copy the_undo_of_two_exclusions_in_either_order_gives_back_what_the_other_undo_moved the_undo_of_a_second_exclusion_leaves_a_category_set_by_hand_since_the_first_undo the_undo_of_a_second_exclusion_leaves_a_link_the_bank_corrected_since_the_first_undo the_undo_of_two_exclusions_leaves_a_link_and_a_category_a_new_import_moved_since the_undo_of_a_second_exclusion_leaves_a_category_cleared_since_the_first_undo the_undo_of_three_exclusions_in_every_order_gives_back_what_moved_from_copy_to_copy"
+named() { "$bin" $NEW --nocapture --test-threads 1 > "$1" 2>&1; shown "$1"; [ "$(ran "$1")" = 15 ] || die "not all fifteen tests ran"; }
+undos() { source_of "$1"; cat probe/two-undos.txt >> src/storage/imports/tests.rs; build; "$bin" probe_two_undos --nocapture > "$2" 2>&1; shown "$2"; [ "$(ran "$2")" = 1 ] || die "the probe did not run"; }
+fixed() { "$bin" "$S" storage::sync::give_back:: --skip "$P" --skip "$Q" > "$1" 2>&1; }
+case "$1" in
+  final) source_of HEAD^2; cargo test --locked 2>&1 | tee all.log | grep -E 'FAILED|panicked|^ *(left|right): |^test result|^error'; c=${PIPESTATUS[0]}
+    for t in $NEW; do grep "$t \.\.\. ok" all.log || die "$t"; done; exit "$c" ;;
+  before) source_of 9dfd4d7; git checkout --quiet HEAD^2 -- src/storage/imports/tests.rs; build; named n.log
+    sed -n '/^failures:$/,$p' n.log | grep -q '^ *storage.*gives_back_what_the_other_undo_moved$' || die "the named test is green before the fix" ;;
+  lints) source_of HEAD^2; cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings ;;
+  scaling) source_of HEAD^2; cargo test --locked --lib scaling_tests -- --ignored --nocapture --test-threads 1 2>&1 | tee s.log; [ "${PIPESTATUS[0]}" = 0 ] && [ "$(ran s.log)" -ge 8 ] || die scaling ;;
+  two-undos) undos 31d82be main.log; undos 9dfd4d7 old.log; undos HEAD^2 new.log ;;
+  narrow-*|property-*) export PROPTEST_RNG_SEED=$((413000 + ${1##*-})); echo "seed $PROPTEST_RNG_SEED"; [ "${1%-*}" = narrow ] && name=$Q || name=$P
+    source_of HEAD^2; build; PROPTEST_CASES=1000 timeout 6600 "$bin" "$name" --nocapture > p.log 2>&1; c=$?; grep -E 'panicked|Test failed|moved a link back' p.log | cut -c1-900; tail -90 p.log | cut -c1-900; [ "$(ran p.log)" = 1 ] || die "the property did not run"; exit "$c" ;;
+  faults-narrow-a|faults-narrow-b) git checkout --quiet "$FIX" -- src/storage/imports/tests.rs src/storage/testing.rs || die "no tests"; build; export PROPTEST_MAX_SHRINK_ITERS=0 PROPTEST_RNG_SEED=413001 PROPTEST_CASES=300
+    timeout 2400 "$bin" "$Q" --nocapture > m.log 2>&1; [ "$(ran m.log)" = 1 ] && grep -qE '^test result: ok' m.log || { grep -E 'panicked|Test failed' m.log | cut -c1-900; tail -40 m.log | cut -c1-600; die "the control without a fault is not green"; }
+    echo "control: green, $(grep 'moved a link back' m.log)"
+    [ "$1" = faults-narrow-a ] && list=$FAULTS_A || list=$FAULTS_B
+    for m in $list; do
+      VMUT=$m timeout 900 "$bin" "$Q" --nocapture > m.log 2>&1; [ "$(ran m.log)" = 1 ] || { echo "$m: NO RESULT"; continue; }
+      if grep -qE '^test result: ok' m.log; then echo "$m: missed, $(grep 'moved a link back' m.log)"
+      elif grep -q 'no case moved a link back' m.log; then echo "$m: missed, only the floor failed"
+      else echo "$m: CAUGHT"; grep -A2 'panicked at' m.log | cut -c1-420; grep -E '^ *(left|right): ' m.log | head -2 | cut -c1-300; fi
+    done ;;
+  faults) build; fixed base.log || { grep -E 'FAILED|panicked' -A4 base.log | head -80; die "the control without a fault is not green"; }
+    n=$(ran base.log); echo "control: $n tests, all green"; missed=
+    for m in $FAULTS_A $FAULTS_B; do
+      VMUT=$m fixed m.log; echo "== $m"; shown m.log | grep -v '\.\.\. ok'
+      [ "$(ran m.log)" = "$n" ] || die "$m: not every test ran"
+      grep -qE '\.\.\. FAILED' m.log || missed="$missed $m"
+    done
+    [ -z "$missed" ] || die "not caught:$missed" ;;
+  guards) build; : > red; G="a_corrected_purchase_takes_its_earlier_report_to_the_same_one_of_two_equal_copies a_correction_to_what_an_ended_feed_reports_joins_that_report_to_the_corrected_purchase a_purchase_corrected_and_corrected_back_after_a_new_connection_keeps_the_total_of_both_purchases a_purchase_removed_and_sent_again_after_a_new_connection_keeps_the_total_of_both_purchases every_order_brings_back_the_reports_of_a_removed_connection_with_a_purchase_sent_again every_order_corrects_a_purchase_to_equal_one_that_a_file_reports every_order_corrects_a_purchase_to_equal_one_that_only_a_removed_connection_reports every_order_corrects_a_purchase_to_equal_two_that_only_a_removed_connection_reports every_order_corrects_the_reports_of_a_removed_connection_along_with_the_purchase every_order_moves_a_removed_connection_s_report_to_the_corrected_purchase every_order_takes_an_ended_feed_s_report_along_with_the_purchase the_undo_of_two_exclusions_leaves_a_link_and_a_category_a_new_import_moved_since"
+    "$bin" $G > base.log 2>&1; shown base.log; [ "$(ran base.log)" = 12 ] || die "not all twelve tests ran"; grep -qE '^test result: ok' base.log || die "the control is not green"
+    for m in noalong noend noreturn unsettled wrong_older standingcarry; do VMUT=$m "$bin" $G > m.log 2>&1; echo "== $m"; shown m.log | grep -v '\.\.\. ok'; [ "$(ran m.log)" = 12 ] || die "$m: not every test ran"; grep -E '\.\.\. FAILED' m.log >> red; done
+    for t in $G; do grep -q "::$t " red || die "no fault turns $t red"; done; echo "each of the twelve is red under a fault" ;;
+  hunt-*) source_of b4b1d3f77a1423e0d79c104b0100b5fd45f8d2d7; build; export PROPTEST_DISABLE_FAILURE_PERSISTENCE=1 PROPTEST_CASES=250
+    hunt() { local i=0 seed; while [ "$SECONDS" -lt 3000 ]; do i=$((i + 1)); seed=$((${2} * 100000 + $1 * 10000 + i))
+        if ! PROPTEST_RNG_SEED=$seed timeout 1500 "$bin" "$Q" --nocapture > "h$1.log" 2>&1; then echo "HUNT FOUND seed $seed"; grep -vE '^$|note: run with' "h$1.log" | tail -40 | cut -c1-1500; fi
+      done; echo "HUNT worker $1: $i runs of 250"; }
+    for w in 1 2 3 4; do hunt "$w" "${1##*-}" & done; wait ;;
+  proof-*) bad=0
+    for d in "probe/proof/${1#proof-}/"; do n=$(basename "$d"); c=$(cat "$d/commit" 2>/dev/null || echo "$FIX"); git clean -fdq src tests; source_of "$c"; echo "PROOF $n on $c"
+      if [ -s "$d/change.patch" ] && ! git apply --verbose "$d/change.patch"; then echo "PROOF $n: the patch does not apply"; bad=1; continue; fi
+      while IFS= read -r f; do [ -n "$f" ] || continue; echo "PROOF $n filter $f"; timeout 1500 cargo test --locked --lib -- "$f" 2>&1 | tail -150 | cut -c1-1500; echo "PROOF $n filter $f: exit ${PIPESTATUS[0]}"; done < "$d/filter"
+    done; exit $bad ;;
+  timing) source_of "$FIX"; build; nproc; export PROPTEST_DISABLE_FAILURE_PERSISTENCE=1
+    one() { local s=$(date +%s.%N) c; "${@:2}" > t.log 2>&1; c=$?; echo "TIME $1: exit $c, $(echo "$(date +%s.%N) - $s" | bc) s, $(grep -o 'moved a link back in .*' t.log | head -1)"; [ $c = 0 ] || { grep -vE '^$' t.log | tail -30 | cut -c1-1200; bad=1; }; }
+    bad=0; full="$S::$Q""_in_every_order_count_each_purchase_once"; other="$S::$P""_in_every_order_count_each_purchase_once"
+    for i in 1 2 3 4 5; do one "alone $i" "$bin" --exact "$full" --test-threads=1 --nocapture; done
+    one "the other property" "$bin" --exact "$other" --test-threads=1 --nocapture; exit $bad ;;
+  chain-*) cat probe/chain-tail.rs >> src/storage/imports/tests.rs; build
+    for m in none shared; do echo "== hand, fault $m"; VMUT=$m "$bin" probe_chain_replay --nocapture > r.log 2>&1; grep -E 'PROBE|panicked' -A2 r.log | cut -c1-400; done
+    SEED=${1##*-} VMUT=shared "$bin" probe_chain_search --nocapture > c.log 2>&1; grep -E '^PROBE|^test result' c.log | cut -c1-500
+    grep '^PROBESEQ' c.log | sort -u | cut -d' ' -f2- > seqs; while read -r q; do for m in none shared; do echo "== $q, fault $m"; SEQ=$q VMUT=$m "$bin" probe_chain_replay --nocapture > r.log 2>&1; grep -E 'PROBE|panicked' -A2 r.log | cut -c1-400; done; done < seqs ;;
+  main-now) source_of 4e5e0e1; cat probe/main-tail.rs >> src/storage/imports/tests.rs; build; "$bin" probe_main --nocapture > m.log 2>&1; shown m.log; [ "$(ran m.log)" = 2 ] || die "the probe did not run"; grep -qE '^test result: ok' m.log || die "main gives another count" ;;
+  cost) source_of HEAD^2; sed -i 's/^const ENTRIES/pub(in crate::storage) const ENTRIES/' src/storage/sync/give_back.rs; sed -i 's/^mod give_back;/pub(in crate::storage) mod give_back;/' src/storage/sync.rs; cat probe/cost-tail.rs >> src/storage/scaling_tests.rs
+    cargo test --release --locked --lib --no-run > build.log 2>&1 || { grep -E '^error' -A9 build.log | head -80; die "does not compile"; }
+    bin=$(sed -nE 's/^ *Executable unittests src\/lib\.rs \(([^)]+)\).*/\1/p' build.log | tail -1)
+    for t in plan entries_a entries_b entries_c rows_a rows_b rows_c; do timeout 1500 "$bin" "probe_cost_$t" --nocapture --test-threads 1 > c.log 2>&1; grep -E 'PROBE|panicked' -A9 c.log | grep -vE '^$|running' | cut -c1-300; [ "$(ran c.log)" = 1 ] || die "$t did not run"; grep -qE '^test result: ok' c.log || die "$t failed"; done ;;
+  r3-*) BASE=bbb4add9a1bb5d5fb3068b7d051dcba1d459213c; export PROPTEST_DISABLE_FAILURE_PERSISTENCE=1; cp -r probe/r3 /tmp/r3
+    T1=the_undo_of_an_exclusion_leaves_two_links_that_were_on_one_copy; T2=a_purchase_sent_between_exclusions_and_their_undos_is_counted_once_in_every_order
+    with() { source_of "$1"; shift; for x in "$@"; do git apply --verbose "/tmp/r3/$x.patch" 2>&1 | tail -1 || die "$x"; done; }
+    prop() { local s=$SECONDS; PROPTEST_RNG_SEED=$1 PROPTEST_CASES=$2 timeout 3000 "$bin" "$Q" --nocapture > "p$1.log" 2>&1; local c=$?; echo "SEED $1, $2 cases: exit $c, $((SECONDS - s)) s, $(grep -oE '(moved a link back in|before an undo in) .*' "p$1.log" | sort -u | tr '\n' ' ')"; [ "$c" = 0 ] || sed -n '/^Test failed/,/^\]/p' "p$1.log" | tr -s ' \n' ' ' | cut -c1-9000; echo; return "$c"; }
+    case "$1" in
+      r3-before) with "$BASE" tests; build; "$bin" $T1 $T2 --nocapture --test-threads 1 > n.log 2>&1; shown n.log; [ "$(ran n.log)" = 2 ] || die "not both ran"; [ "$(grep -c '\.\.\. FAILED\|^test result: FAILED. 0 passed; 2' n.log)" -ge 1 ] || die "green before the fix"
+        found=0; for i in 1 2 3 4 5; do prop $((413100 + i)) 256 || found=$((found + 1)); done; echo "BEFORE THE FIX: found with $found of 5 seeds"; [ "$found" = 5 ] || exit 1 ;;
+      r3-after) with "$BASE" tests fix; cargo fmt --check || die "not formatted"; cargo clippy --all-targets --locked -- -D warnings > clip.log 2>&1 || { grep -A9 -E '^(error|warning)' clip.log | head -60; die "clippy is red"; }; echo "clippy is clean"; build; "$bin" $T1 $T2 --nocapture --test-threads 1 > n.log 2>&1; shown n.log; s=$SECONDS; "$bin" $T2 > /dev/null 2>&1; echo "T2 alone $((SECONDS - s)) s"
+        bad=0; for i in 1 2 3 4 5; do prop $((413100 + i)) 256 || bad=1; done
+        fixed all.log; shown all.log | grep -v '\.\.\. ok'; grep -qE '^test result: ok' all.log || bad=1; exit $bad ;;
+      r3-hunt-*) with "$BASE" tests fix; build; hunt3() { local i=0 bad=0; while [ "$SECONDS" -lt 2700 ]; do i=$((i + 1)); prop $((${1##*-} * 1000000 + $2 * 10000 + i)) 250 > "o$2" || { bad=1; cat "o$2"; }; done; echo "HUNT worker $2: $i runs of 250, bad=$bad"; return $bad; }
+        for w in 1 2 3 4; do hunt3 "$1" "$w" & done; bad=0; for j in $(jobs -p); do wait "$j" || bad=1; done; exit $bad ;;
+      r3-faults-*) with "$BASE" tests fix-and-faults; build; export PROPTEST_MAX_SHRINK_ITERS=0; prop 413001 300 || die "the control is not green"; list="window bybank undoof undoneexclusion c1not again nocarry taken c5"
+        for m in $list; do export VMUT=$m; echo "== $m"; hit=0; for seed in 413001 413002 413003 413004; do
+          if prop "$seed" 300 > m.out; then echo "$m: seed $seed missed"; elif grep -q 'in only' "p$seed.log"; then echo "$m: seed $seed, only a floor failed"; else echo "$m: seed $seed CAUGHT"; hit=1; head -4 m.out; break; fi; done
+          [ "$hit" = 1 ] || echo "$m: NOT FOUND with four seeds"; done ;;
+      r3-nightly-*) with "$BASE" tests fix; build; [ "${1##*-}" = p ] && t=$P || t=$Q; s=$SECONDS; PROPTEST_CASES=10000 "$bin" "$t" --nocapture > n.log 2>&1; c=$?; grep -E 'panicked|minimal|Import|moved a link|before an undo|^test ' n.log | head -12 | cut -c1-1500; echo "NIGHTLY $t, 10000 cases: exit $c, $((SECONDS - s)) s"; [ "$c" = 0 ] && [ "$(ran n.log)" = 1 ] || exit 1 ;;
+      r3-replay-*) with "$BASE" tests-1 fix; build; bad=0; [ "${1##*-}" = 1 ] && seeds="2010004 2020006 2010007 2030009 2020007 2030011" || seeds="2020015 1020005 1040012 1040016 1010022 1030034"
+        for seed in $seeds; do (PROPTEST_RNG_SEED=$seed PROPTEST_CASES=250 timeout 3000 "$bin" "$Q" --nocapture > "r$seed.log" 2>&1) & done; wait
+        for seed in $seeds; do echo "== $seed"; sed -n '/^Test failed/,/^\]/p' "r$seed.log" | tr -s ' \n' ' ' | cut -c1-3000; echo; grep -cE '7191:9' "r$seed.log"; done ;;
+      r3-c5) with "$BASE" tests fix-and-faults; build; fixed c.log; grep '^test result' c.log; VMUT=c5 fixed m.log; grep -E '\.\.\. FAILED|panicked|^ *(left|right): |^test result' m.log | cut -c1-500; grep -q '\.\.\. FAILED' m.log || die "c5 not caught" ;;
+      r3-cat-*) if [[ "$1" = *-main ]]; then source_of 0fde251754fde9c04728ade76a66833563f46f89; git checkout --quiet "$BASE" -- $(git ls-tree -r --name-only "$BASE" src | grep "/tests.rs$"); git apply /tmp/r3/tests.patch || die tests; else with "$BASE" tests fix; fi
+        [ "$1" = r3-cat-nofix ] && with "$BASE" tests; cat /tmp/r3/cat.rs >> src/storage/imports/tests.rs; [ "$(grep -c 'let counted_after = counted_by_id(&conn);' src/storage/imports/tests.rs)" = 1 ] || die "no place"; sed -i 's/let counted_after = counted_by_id(&conn);/&\n        probe_state(\&conn);/' src/storage/imports/tests.rs; build
+        case "$1" in *-day*) t=probe_cat_day ;; *-main|*-nofix|*-trace) t=probe_cat_trace ;; *-two) t=probe_cat_two ;; *) t="probe_cat_one probe_cat_three" ;; esac; "$bin" $t --nocapture --test-threads 1 > c.log 2>&1; grep -E 'PROBE|panicked' -A2 c.log | grep -v '^--' | cut -c1-900; [ "$(ran c.log)" -ge 1 ] || die "did not run" ;;
+      r3-model) with "$BASE" tests-2 fix; cargo fmt --check || die "not formatted"; cargo clippy --all-targets --locked -- -D warnings > clip.log 2>&1 || { grep -A9 -E '^(error|warning)' clip.log | head -60; die "clippy is red"; }; echo "clippy is clean"; bad=0
+        cat /tmp/r3/twelve.rs >> src/storage/imports/tests.rs; build; "$bin" probe_cat_twelve --nocapture > t.log 2>&1; grep PROBE t.log | cut -c1-300; grep -q 'PROBE twelve: 0 of 12 fail' t.log || bad=1
+        fixed all.log; shown all.log | grep -v '\.\.\. ok'; grep -E 'two_purchases|marks|marked|another_amount' all.log; grep -qE '^test result: ok' all.log || bad=1
+        for i in 1 2 3 4 5; do prop $((413100 + i)) 256 || bad=1; done; s=$SECONDS; PROPTEST_CASES=256 "$bin" "$P" > p.log 2>&1 || { bad=1; grep -E 'panicked|minimal' p.log; }; echo "older property $((SECONDS - s)) s"; exit $bad ;;
+      r3-mfaults) with "$BASE" tests-2 fix-and-faults; python3 - <<'PY' || die "no place for the new fault"
+p = "src/storage/sync.rs"; s = open(p).read(); a = "self.carry(from.transaction, category, to.transaction)?;"
+assert s.count(a) == 1
+open(p, "w").write(s.replace(a, 'if !(vmut("movedrop") && to.files > 1) { ' + a + ' }'))
+PY
+        build; export PROPTEST_MAX_SHRINK_ITERS=0; prop 413001 300 || die "the control is not green"
+        for m in window bybank undoof undoneexclusion c1not again nocarry taken movedrop; do export VMUT=$m; echo "== $m"; "$bin" an_undo_that_moves_two_purchases > f.log 2>&1; echo "$m: new fixed tests: $(grep '^test result' f.log)"; hit=0; for seed in 413001 413002 413003 413004; do
+          if prop "$seed" 300 > m.out; then echo "$m: seed $seed missed"; elif grep -q 'in only' "p$seed.log"; then echo "$m: seed $seed, only a floor failed"; else echo "$m: seed $seed CAUGHT"; hit=1; head -4 m.out; break; fi; done
+          [ "$hit" = 1 ] || echo "$m: NOT FOUND with four seeds"; done ;;
+      r3-mhunt-*) with "$BASE" tests-2 fix; build; hunt3() { local i=0 bad=0; while [ "$SECONDS" -lt 2700 ]; do i=$((i + 1)); prop $((${1##*-} * 1000000 + $2 * 10000 + i)) 250 > "o$2" || { bad=1; cat "o$2"; }; done; echo "HUNT worker $2: $i runs of 250, bad=$bad"; return $bad; }
+        for w in 1 2 3 4; do hunt3 "$1" "$w" & done; bad=0; for j in $(jobs -p); do wait "$j" || bad=1; done; exit $bad ;;
+      r3-one) with "$BASE" tests-5 fix; cat /tmp/r3/onebank.rs >> src/storage/imports/tests.rs; build; "$bin" probe_one_bank --nocapture --test-threads 1 > o.log 2>&1; grep -vE '^running|^$' o.log | tr -s ' ' | cut -c1-2500 | head -120; [ "$(ran o.log)" = 2 ] || die "not both ran"; for i in 1 2 3; do PROPTEST_RNG_SEED=$i PROPTEST_CASES=2000 "$bin" probe_one_bank_orders --nocapture 2>&1 | grep -A60 PROBE | tr -s ' \n' ' ' | cut -c1-2500; echo; done; exit 0 ;;
+      r3-five-*) sets="tests-5 fix"; [ "$1" = r3-five-now ] || sets="$sets fix-6"; with "$BASE" $sets; cargo fmt --check || echo "NOT FORMATTED"; cargo clippy --all-targets --locked -- -D warnings > clip.log 2>&1 && echo "clippy is clean" || grep -A9 -E '^(error|warning)' clip.log | head -60
+        [ "$1" = r3-five-loose ] && { python3 /tmp/r3/nohold.py || die "no place"; }; python3 /tmp/r3/rows.py || die "no place for the rows"; cat /tmp/r3/twelve.rs >> src/storage/imports/tests.rs; build
+        fixed all.log; echo "== FIXED"; grep -E '\.\.\. FAILED|^test result' all.log; grep -A4 -E '^thread .*panicked' all.log | cut -c1-700 | head -90
+        "$bin" probe_cat_twelve --nocapture > t.log 2>&1; grep PROBE t.log | cut -c1-300; for i in 1 2 3 4 5 6 7 8; do prop $((413000 + i)) 300; done; exit 0 ;;
+      r3-why) with "$BASE" tests-2 fix; python3 /tmp/r3/rows.py || die "no place for the rows"; cat /tmp/r3/twelve.rs >> src/storage/imports/tests.rs; build; "$bin" probe_cat_twelve --nocapture > t.log 2>&1; grep PROBE t.log | cut -c1-300; for i in 1 2 3 4 5 6 7 8; do prop $((413000 + i)) 300; done; exit 0 ;;
+      r3-scale) with "$BASE" tests fix wrappers; cargo test --locked --lib scaling_tests -- --ignored --nocapture --test-threads 1 2>&1 | tee s.log; [ "${PIPESTATUS[0]}" = 0 ] && [ "$(ran s.log)" -ge 8 ] || die scaling ;;
+      r3-cost-*) if [ "$1" = r3-cost-main ]; then source_of 9b6b4f2b0c7bc97b5dd5ec3de5e74b4ceaf5e02c; git checkout --quiet "$BASE" -- src/storage/imports/tests.rs; else with "$BASE" fix; fi; cat /tmp/r3/scale.rs >> src/storage/imports/tests.rs
+        cargo test --release --locked --lib --no-run > build.log 2>&1 || { grep -E '^error' -A9 build.log | head -80; die "does not compile"; }
+        bin=$(sed -nE 's/^ *Executable unittests src\/lib\.rs \(([^)]+)\).*/\1/p' build.log | tail -1); "$bin" probe_scale_equal --nocapture > c.log 2>&1; grep -E 'PROBE|panicked' -A3 c.log | cut -c1-300; [ "$(ran c.log)" = 1 ] || die "did not run" ;;
+      *) die "no part $1" ;;
+    esac ;;
+  r5-guards) FIX=49679157f730a5f9f40469e2dcdfce312d44a0e4; bad=0
+    A=a_purchase_marked_before_the_upgrade_counts_again_once_its_file_s_exclusion_is_undone; B=excluding_a_file_beside_files_of_another_amount_imported_again_counts_their_purchases_as_reported
+    for m in none mark undo next match; do source_of "$FIX"; case "$m" in
+        mark) sed -i '/^UPDATE transactions SET duplicate_of_id = NULL/d' src/storage/upgrade/21.sql ;;
+        undo) sed -i 's/UPDATE file_imports SET excluded = 0 WHERE id = ?1/UPDATE file_imports SET excluded = 1 WHERE id = ?1/' src/storage/owner_undo.rs ;;
+        next) sed -i 's/UPDATE file_imports SET excluded = 1 WHERE id = ?1/UPDATE file_imports SET excluded = 1 WHERE id BETWEEN ?1 AND ?1 + 1/' src/storage/imports.rs ;;
+        match) sed -i 's/let transaction = match held {/let held = held.filter(|_| false);\n            let transaction = match held {/' src/storage/imports.rs ;;
+      esac; echo "== fault $m"; git diff --stat "$FIX" -- src | cat; build; "$bin" "$A" "$B" --test-threads 1 > g.log 2>&1; [ "$(ran g.log)" = 2 ] || bad=1
+      grep -E '\.\.\. (ok|FAILED)|panicked|^ *(left|right):|counts \[' g.log | cut -c1-260; [ "$m" != none ] || grep -q '2 passed' g.log || bad=1; done; exit $bad ;;
+  r4-simple) cp -r probe/r4 /tmp/r4; for code in 4b465b75335e4abc31800201b6077d8f4bcccdef 8afd563f87e01c1b6f2899ef106ec845f0c41109; do echo "== the code of $code"; source_of "$code"
+      git checkout --quiet 4b465b75335e4abc31800201b6077d8f4bcccdef -- $(git ls-tree -r --name-only 4b465b75335e4abc31800201b6077d8f4bcccdef src | grep "^src/storage/.*/tests.rs$"); cat /tmp/r4/simple.rs >> src/storage/imports/tests.rs; build
+      "$bin" probe_simple_doubled probe_lost --nocapture --test-threads 1 > s.log 2>&1; grep -E 'PROBE|panicked|^ *(left|right):' s.log | cut -c1-500; [ "$(ran s.log)" = 2 ] || die "not both ran"; done ;;
+  r4-*) export PROPTEST_DISABLE_FAILURE_PERSISTENCE=1; cp -r probe/r4 /tmp/r4; source_of 4b465b75335e4abc31800201b6077d8f4bcccdef
+    python3 /tmp/r4/counts.py || die "no place"; cat /tmp/r4/stored.rs >> src/storage/imports/tests.rs
+    [ "$1" = r4-fault ] && { python3 /tmp/r4/fault.py || die "no place for the fault"; }
+    git diff --stat 4b465b75335e4abc31800201b6077d8f4bcccdef -- src tests; build
+    stored() { "$bin" probe_counts_stored --nocapture > t.log 2>&1; grep -E 'PROBE|panicked|^test result' -A1 t.log | cut -c1-420; [ "$(ran t.log)" = 1 ] || die "the stored histories did not run"; }
+    prop4() { PROPTEST_RNG_SEED=$1 PROPTEST_CASES=$2 timeout 4500 "$bin" "$Q" --nocapture > "p$1.log" 2>&1; local c=$?; echo "SEED $1, $2 cases: exit $c, $(ran "p$1.log") test ran, $(grep -oE '(moved a link back in|before an undo in) .*' "p$1.log" | sort -u | tr '\n' ' ')"; [ "$c" = 0 ] || tr -s ' \n' ' ' < "p$1.log" | grep -oE '(Test failed|panicked).*' | cut -c1-1500; return "$c"; }
+    case "$1" in
+      r4-stored) stored; bad=0; grep -q 'PROBE stored: 0 of 20 fail' t.log || bad=1; for i in 1 2 3 4 5 6 7 8; do prop4 $((413000 + i)) 300 || bad=1; done; exit $bad ;;
+      r4-fault) export PROPTEST_MAX_SHRINK_ITERS=0; stored; grep -q 'PROBE stored: 0 of 20 fail' t.log && die "the fault stays green on the stored histories"; grep -q 'counted, where the live source' t.log || die "no count check was red"
+        prop4 612001 300 && die "the fault stays green on random orders"; grep -q 'counted, where the live source' p612001.log || die "another check was red"; exit 0 ;;
+      r4-random) for i in 1 2 3 4; do prop4 $((612000 + i)) 500 & done; bad=0; for j in $(jobs -p); do wait "$j" || bad=1; done; exit $bad ;;
+      *) die "no part $1" ;;
+    esac ;;
+  lookup) build ;;
+  *) die "no part $1" ;;
+esac

@@ -1,0 +1,54 @@
+
+/// No exclusion and no undo: a new purchase lands on the copy that kept the category of another one.
+#[test]
+fn probe_simple_doubled() {
+    let setup = setup();
+    let bank = setup.bank();
+    setup.sync(&bank, equal_purchases("acct-1", &["p-1", "p-2"]));
+    equal_rows(&setup, &bank, 1);
+    let key = agent_key(&setup.path);
+    agent_classify(&setup, key, TransactionId(2), 1);
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    println!("PROBE simple, p-1 removed: {:?}", each_copy(&setup));
+    setup.sync(&bank, equal_purchases("acct-1", &["p-3"]));
+    println!("PROBE simple, p-3 sent: {:?}", each_copy(&setup));
+}
+
+/// Read in the code only until now: the undo takes the category off its purchase after the new one got another by hand.
+#[test]
+fn probe_lost() {
+    let setup = setup();
+    let bank = setup.bank();
+    let [first, _] = [2, 1].map(|rows| equal_rows(&setup, &bank, rows));
+    setup.sync(&bank, equal_purchases("acct-1", &["p-1", "p-2"]));
+    let key = agent_key(&setup.path);
+    agent_classify(&setup, key, TransactionId(2), 1);
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    let excluded = setup.exclude(first).map(|(batch, _)| batch);
+    println!("PROBE lost, first file excluded: {:?} {:?}", excluded.is_ok(), each_copy(&setup));
+    let Ok(Some(exclusion)) = excluded else {
+        return;
+    };
+    setup.sync(&bank, equal_purchases("acct-1", &["p-3"]));
+    println!("PROBE lost, p-3 sent: {:?}", each_copy(&setup));
+    let batch = NewBatch {
+        actor: Actor::Agent(key),
+        operation: Operation::Correct,
+        now: now(),
+    };
+    setup
+        .database
+        .write(batch, Mode::Save, |journal| {
+            journal.correct_transaction(
+                TransactionId(2),
+                crate::storage::CategoryId(1),
+                crate::storage::CategoryId(2),
+            )
+        })
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    println!("PROBE lost, p-3 set by hand: {:?}", each_copy(&setup));
+    let undone = setup.undo_exclusion_leaving(exclusion);
+    println!("PROBE lost, exclusion undone: {undone:?} {:?}", each_copy(&setup));
+}

@@ -1,0 +1,204 @@
+
+thread_local! { static PRINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// Prints each transaction: identifier, counted, category, the batch that set it, and the live sources that link it.
+fn probe_state(conn: &rusqlite::Connection) {
+    if !PRINT.get() {
+        return;
+    }
+    let counted = counted_by_id(conn);
+    let mut line = String::new();
+    for (id, (category, set_by, _)) in &categories_on(conn) {
+        let mut statement = conn
+            .prepare("SELECT coalesce(source_identifier, 'file' || file_import_id), removed_at IS NULL FROM transaction_links WHERE transaction_id = ?1 AND (file_import_id IS NULL OR file_import_id IN (SELECT id FROM file_imports WHERE excluded = 0)) ORDER BY id")
+            .unwrap();
+        let sources: Vec<String> = statement
+            .query_map([id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|(_, live)| *live)
+            .map(|(name, _)| name)
+            .collect();
+        line.push_str(&format!(
+            " | {id}{} cat {category:?} by {:?} {sources:?}",
+            if counted.get(id).is_some_and(|c| c.1) { " COUNTED" } else { "" },
+            set_by.map(|b| b.0),
+        ));
+    }
+    println!("PROBE  {line}");
+}
+
+fn equal_files(rows: &[usize]) -> Vec<Step> {
+    rows.iter().map(|&count| Step::Import(vec![(0, 1); count])).collect()
+}
+
+#[test]
+fn probe_cat_trace() {
+    PRINT.set(true);
+    let sent = |count| Step::Sync(vec![(0, 1, false); count]);
+    use Step::{Classify, Correct, Exclude, Include, Remove};
+    let tail = |undo: usize, last: usize, early: bool| {
+        let mut steps = vec![Include(undo), Correct(0), sent(1), Include(last), Include(0)];
+        if early {
+            steps.remove(2);
+            steps.insert(0, sent(1));
+        }
+        steps
+    };
+    let cases = [
+        ("2020006", [equal_files(&[2, 1, 3]), vec![sent(2), Classify(2, false), Remove(0), Exclude(0), Exclude(1), Exclude(2)], tail(1, 0, false)].concat()),
+        ("2030009", [equal_files(&[3, 2, 1]), vec![sent(3), Classify(2, false), Remove(0), Exclude(0), Remove(2), Exclude(1), Exclude(2)], tail(2, 1, false)].concat()),
+        ("2015", [equal_files(&[3, 2, 1]), vec![sent(3), Classify(2, false), Remove(0), Exclude(0), Remove(2), Exclude(1), Exclude(2)], tail(1, 0, true)].concat()),
+    ];
+    for (name, steps) in cases {
+        println!("PROBE == {name} {}", format!("{steps:?}").replace("(0, 1)", "r").replace("(0, 1, false)", "s"));
+        let end = every_order(steps);
+        println!("PROBE == {name} {end:?}");
+    }
+    PRINT.set(false);
+}
+
+/// Runs `cases` on the machine's cores and prints the failing ones, the first few in full.
+fn probe_search(name: &str, cases: Vec<Vec<Step>>) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::new());
+    let total = cases.len();
+    let begin = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if at >= total || begin.elapsed().as_secs() > 1500 {
+                        break;
+                    }
+                    let steps = cases[at].clone();
+                    if let Err(error) = every_order(steps.clone()) {
+                        failed.lock().unwrap().push((steps.len(), format!("{error}"), format!("{steps:?}")));
+                    }
+                }
+            });
+        }
+    });
+    let done = next.load(std::sync::atomic::Ordering::Relaxed).min(total);
+    let mut failed = failed.into_inner().unwrap();
+    failed.sort();
+    println!("PROBE {name}: {done} of {total} cases ran, {} failed", failed.len());
+    for (_, error, steps) in failed.iter().take(6) {
+        println!("PROBE {name}: {error} <- {}", steps.replace("(0, 1, false)", "s").replace("(0, 1)", "r"));
+    }
+}
+
+/// Every order of `count` places.
+fn orders(count: usize) -> Vec<Vec<usize>> {
+    if count == 1 {
+        return vec![vec![0]];
+    }
+    let mut all = Vec::new();
+    for order in orders(count - 1) {
+        for at in 0..count {
+            let mut order = order.clone();
+            order.insert(at, count - 1);
+            all.push(order);
+        }
+    }
+    all
+}
+
+/// The failing shape with the files `rows`, with a correction at each place or with none.
+fn shapes(rows: &[usize], corrected: bool) -> Vec<Vec<Step>> {
+    let files = rows.len();
+    let most = *rows.iter().max().unwrap();
+    let mut all = Vec::new();
+    for reported in 2..=most {
+        for class in 0..most {
+            for removed in 1..reported {
+                for order in orders(files) {
+                    for undo in orders(files) {
+                        // The purchase is sent after each exclusion and each undo.
+                        for sent in 0..files {
+                            let places = if corrected { (0..files + 1).flat_map(|place| [(place, 0), (place, 1)]).collect() } else { vec![(99, 0)] };
+                            for (place, which) in places {
+                                let mut steps = equal_files(rows);
+                                steps.push(Step::Sync(vec![(0, 1, false); reported]));
+                                steps.push(Step::Classify(class, false));
+                                steps.extend((0..removed).map(Step::Remove));
+                                steps.extend(order.iter().map(|&file| Step::Exclude(file)));
+                                let mut open: Vec<usize> = order.clone();
+                                for at in 0..files {
+                                    if at == sent {
+                                        steps.push(Step::Sync(vec![(0, 1, false)]));
+                                    }
+                                    if at == place {
+                                        steps.push(Step::Correct(which));
+                                    }
+                                    let file = undo[at];
+                                    let index = open.iter().position(|&other| other == file).unwrap();
+                                    open.remove(index);
+                                    steps.push(Step::Include(index));
+                                }
+                                if place == files {
+                                    steps.push(Step::Correct(which));
+                                }
+                                all.push(steps);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    all
+}
+
+#[test]
+fn probe_cat_one() {
+    let cases = (2..5).flat_map(|rows| shapes(&[rows], true)).collect();
+    probe_search("one file", cases);
+}
+
+#[test]
+fn probe_cat_two() {
+    let rows = [[2, 1], [1, 2], [3, 2], [2, 3], [3, 1], [1, 3], [2, 2], [3, 3]];
+    let mut cases: Vec<_> = rows.iter().flat_map(|rows| shapes(rows, true)).collect();
+    cases.extend(rows.iter().flat_map(|rows| shapes(rows, false)));
+    probe_search("two files", cases);
+}
+
+#[test]
+fn probe_cat_three_no_correction() {
+    let cases = [[2, 1, 3], [3, 2, 1], [1, 2, 3], [2, 1, 2]].iter().flat_map(|rows| shapes(rows, false)).collect();
+    probe_search("three files, no correction", cases);
+}
+
+/// Fixed step lists that ask whether one classify ends on two counted purchases.
+#[test]
+fn probe_cat_day() {
+    use Step::{Classify, Exclude, Include, Remove, Replace};
+    PRINT.set(true);
+    let sent = |count| Step::Sync(vec![(0, 1, false); count]);
+    let pending = |count| Step::Sync(vec![(0, 1, true); count]);
+    let mut cases: Vec<(String, Vec<Step>)> = Vec::new();
+    cases.push(("A0 no file, resent later".to_owned(), vec![sent(1), Classify(0, false), Remove(0), sent(1)]));
+    for (which, gone) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let name = |what: &str| format!("{what}, classify {which}, remove {gone}");
+        cases.push((name("A1 one file of 1, two syncs"), vec![sent(2), equal_files(&[1]).remove(0), Classify(which, false), Remove(gone), sent(1)]));
+        cases.push((name("A2 one file of 2, two syncs"), vec![sent(2), equal_files(&[2]).remove(0), Classify(which, false), Remove(gone), sent(1)]));
+        cases.push((name("A3 one file of 1, same sync"), vec![sent(2), equal_files(&[1]).remove(0), Classify(which, false), pending(1), Replace(gone, 0)]));
+        cases.push((name("C1 files of 2 and 1, exclusion"), vec![equal_files(&[2]).remove(0), equal_files(&[1]).remove(0), sent(2), Classify(which, false), Remove(gone), Exclude(0), sent(1), Include(0)]));
+        cases.push((name("B1 one file of 2, exclusion"), vec![equal_files(&[2]).remove(0), sent(2), Classify(which, false), Remove(gone), Exclude(0), sent(1), Include(0)]));
+    }
+    for (kind, first) in [("pending classified", true), ("posted classified", false)] {
+        let start = || vec![sent(1), pending(1), equal_files(&[1]).remove(0), Classify(0, first)];
+        let named = |what: &str| format!("{what}, {kind}");
+        cases.push((named("P1 pending to posted, same sync"), [start(), vec![Replace(1, 0)]].concat()));
+        cases.push((named("P2 pending to posted, two syncs"), [start(), vec![Remove(1), sent(1)]].concat()));
+    }
+    cases.push(("D seed 413002".to_owned(), [equal_files(&[3, 2, 1]), vec![sent(3), Classify(2, false), Remove(0), Remove(1), Exclude(0), Exclude(1), sent(1), Include(0)]].concat()));
+    for (name, steps) in cases {
+        println!("PROBE == {name} {}", format!("{steps:?}").replace("(0, 1)", "r").replace("(0, 1, false)", "s").replace("(0, 1, true)", "pend"));
+        let end = every_order(steps);
+        println!("PROBE == end {}", format!("{end:?}").chars().take(260).collect::<String>());
+    }
+    PRINT.set(false);
+}

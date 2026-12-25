@@ -1,0 +1,21 @@
+ROW 1 file 500 in other: transaction 1 account 2 amount 500 counted true category None
+ROW 1 file 500 in other: total 500
+ROW 2 bank sends 500 in account, owner sets Rent: transaction 1 account 2 amount 500 counted true category None
+ROW 2 bank sends 500 in account, owner sets Rent: transaction 2 account 1 amount 500 counted true category Some(23)
+ROW 2 bank sends 500 in account, owner sets Rent: total 1000
+ROW 3 first feed corrected to other: transaction 1 account 2 amount 500 counted true category Some(23)
+ROW 3 first feed corrected to other: transaction 2 account 1 amount 500 counted false category Some(23)
+ROW 3 first feed corrected to other: total 500
+ROW 4 bank withdraws the purchase: transaction 1 account 2 amount 500 counted true category Some(23)
+ROW 4 bank withdraws the purchase: transaction 2 account 1 amount 500 counted false category Some(23)
+ROW 4 bank withdraws the purchase: total 500
+ROW 5 second connection feeds other with 700: transaction 1 account 2 amount 500 counted true category Some(23)
+ROW 5 second connection feeds other with 700: transaction 2 account 1 amount 500 counted false category Some(23)
+ROW 5 second connection feeds other with 700: transaction 3 account 2 amount 700 counted true category None
+ROW 5 second connection feeds other with 700: total 1200
+ROW 6 second feed corrected to a new account: transaction 1 account 2 amount 500 counted true category None
+ROW 6 second feed corrected to a new account: transaction 2 account 1 amount 500 counted false category Some(23)
+ROW 6 second feed corrected to a new account: transaction 3 account 3 amount 700 counted true category None
+ROW 6 second feed corrected to a new account: total 1200
+ROW 6 the first account is 1, other is 2, the new one is 3
+ROW 6 journal of the correction: (40, 1, Some("{\"category\":23,\"set_by\":{\"batch\":8}}"), None)

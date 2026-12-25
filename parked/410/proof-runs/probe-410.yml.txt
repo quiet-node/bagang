@@ -1,0 +1,41 @@
+name: Probe 410
+# Temporary: runs the planted faults of #410 on a throwaway branch that never becomes a pull request.
+on:
+  push:
+    branches: [probe/410-undo-order-2]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  probe:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [r5-guards]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install the pinned compiler
+        run: rustup toolchain install
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: none
+          restore-keys: ${{ runner.os }}-
+      - name: Run
+        env:
+          PART: ${{ matrix.part }}
+        run: bash probe/run.sh "$PART"
