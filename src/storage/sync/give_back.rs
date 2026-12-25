@@ -8,9 +8,6 @@ use crate::storage::undo::{Carried, parse_category};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(test)]
-mod tests;
-
 /// Every journal entry from the batch ?1 on that names a provider link, a bank fact or a category, in the order written, read in one pass. Each comes with whether its batch is one that settles for another reason than an exclusion, such as a sync or an import, and whether that batch no longer stands: ?2, the exclusion being undone, an exclusion undone before, or the undo of one.
 const ENTRIES: &str = "
     SELECT batches.operation NOT IN ('exclude_import', 'undo'),

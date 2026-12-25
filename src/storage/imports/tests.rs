@@ -5500,6 +5500,58 @@ fn the_undo_of_an_exclusion_gives_back_a_link_whose_copy_took_another_link_of_th
     assert_eq!(counted_state(&setup.path), before);
 }
 
+/// Three exclusions, each after a new file that counted all four copies again, move one link of the same feed each: `p-4` from the fourth copy to the first, `p-3` from the third to the fourth, and `p-2` from the second to the third. Then the bank sends `p-5`, which takes the second copy, so `p-2` cannot go back. Its copy is the one `p-3` would go back to, and the copy of `p-3` is the one `p-4` would go back to, so the undos leave all three where they are.
+#[test]
+fn the_undo_of_an_exclusion_leaves_every_link_whose_copy_a_link_that_stays_needs() {
+    let setup = setup();
+    let bank = setup.bank();
+    let later_feed_reports_one = |feed: &str| {
+        let sent = [1, 2, 3, 4].map(|purchase| format!("{feed}-{purchase}"));
+        let sent = sent.each_ref().map(String::as_str);
+        setup.start_feed(&bank, feed);
+        setup.sync(&bank, equal_purchases(feed, &sent));
+        setup.start_feed(&bank, "ended");
+        setup.provider_update(&bank, vec![], &sent[..3]);
+    };
+    let first = equal_rows(&setup, &bank, 4);
+    setup.sync(
+        &bank,
+        equal_purchases("acct-1", &["p-1", "p-2", "p-3", "p-4"]),
+    );
+    setup.start_feed(&bank, "ended");
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    later_feed_reports_one("r");
+    let mut exclusions = vec![accepted_exclusion(&setup, first)];
+    assert_eq!(setup.counted(), (3, 1350), "the feed reports three");
+    for feeds in [["s", "t"], ["u", "v"]] {
+        let file = equal_rows(&setup, &bank, 4);
+        feeds.map(later_feed_reports_one);
+        assert_eq!(setup.counted(), (4, 1800), "the new file reports four");
+        exclusions.push(accepted_exclusion(&setup, file));
+        assert_eq!(setup.counted(), (3, 1350), "the feed reports three");
+    }
+    setup.start_feed(&bank, "acct-1");
+    setup.sync(&bank, equal_purchases("acct-1", &["p-5"]));
+    let links = named(&[
+        (1, "p-4"),
+        (1, "r-4"),
+        (2, "p-5"),
+        (3, "p-2"),
+        (3, "u-4"),
+        (3, "v-4"),
+        (4, "p-3"),
+        (4, "s-4"),
+        (4, "t-4"),
+    ]);
+    assert_eq!(sorted_live_links(&setup), links);
+
+    while let Some(exclusion) = exclusions.pop() {
+        setup.undo_exclusion(exclusion).unwrap();
+        assert_eq!(sorted_live_links(&setup), links);
+        assert_eq!(setup.counted(), (4, 1800), "the feed reports four");
+    }
+}
+
 /// The bank changes the description or the authorized date of the purchase whose link the exclusion moved. The bank changed that purchase, so its link stays where the exclusion put it.
 #[test]
 fn the_undo_of_an_exclusion_leaves_the_link_of_a_purchase_with_any_bank_fact_changed_since() {
