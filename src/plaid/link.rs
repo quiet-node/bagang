@@ -120,6 +120,8 @@ struct WireSession {
     results: Option<WireResults>,
     on_success: Option<WireOnSuccess>,
     exit: Option<WireExit>,
+    /// The older field of an exit, which Plaid's documentation says some integrations get in place of `exit`.
+    on_exit: Option<WireExit>,
 }
 
 /// How a session ended with no success. Plaid leaves the error, or its fields, null when there was none.
@@ -133,18 +135,19 @@ struct WireResults {
     item_add_results: Option<Vec<WireSuccess>>,
 }
 
+/// A success. Plaid's documentation does not say whether the success of a repair holds a public token, so one without it is read too.
 #[derive(serde::Deserialize)]
 struct WireSuccess {
-    #[serde(deserialize_with = "read_secret")]
-    public_token: Secret,
+    #[serde(default, deserialize_with = "read_optional_secret")]
+    public_token: Option<Secret>,
     institution: Option<WireInstitution>,
 }
 
 /// The older shape of a success, which names the bank in its metadata.
 #[derive(serde::Deserialize)]
 struct WireOnSuccess {
-    #[serde(deserialize_with = "read_secret")]
-    public_token: Secret,
+    #[serde(default, deserialize_with = "read_optional_secret")]
+    public_token: Option<Secret>,
     metadata: Option<WireMetadata>,
 }
 
@@ -169,16 +172,19 @@ fn time(text: Option<&str>) -> Option<jiff::Timestamp> {
 }
 
 impl WireSession {
-    /// The public token of the session's first added connection, and the bank it is at. `results` is read before the older `on_success`, whose bank counts when it is about the same connection and `results` names none.
+    /// The public token of the session's first added connection that has one, and the bank it is at. `results` is read before the older `on_success`, whose bank counts when it is about the same connection and `results` names none.
     fn success(self) -> Option<(Secret, Option<String>)> {
         let added = self
             .results
             .and_then(|results| results.item_add_results)
-            .and_then(|added| added.into_iter().next())
-            .map(|added| (added.public_token, identifier(added.institution)));
-        let older = self.on_success.map(|success| {
+            .and_then(|added| {
+                added
+                    .into_iter()
+                    .find_map(|added| Some((added.public_token?, identifier(added.institution))))
+            });
+        let older = self.on_success.and_then(|success| {
             let institution = success.metadata.and_then(|metadata| metadata.institution);
-            (success.public_token, identifier(institution))
+            Some((success.public_token?, identifier(institution)))
         });
         match (added, older) {
             (Some((token, None)), Some((older, institution))) if token == older => {
@@ -278,13 +284,13 @@ impl PlaidClient {
         let mut open = Vec::new();
         // The error of the session that failed last, and when that session ended.
         let mut failure: Option<(Option<jiff::Timestamp>, WireError)> = None;
-        for session in response.link_sessions.unwrap_or_default() {
+        for mut session in response.link_sessions.unwrap_or_default() {
             let Some(finished_at) = &session.finished_at else {
                 open.push(time(session.started_at.as_deref()));
                 continue;
             };
             let ended = time(Some(finished_at));
-            if let Some(exit) = session.exit {
+            if let Some(exit) = session.exit.take().or_else(|| session.on_exit.take()) {
                 match exit.error.filter(|error| error.error_code.is_some()) {
                     Some(error) => {
                         if failure.as_ref().is_none_or(|(last, _)| *last <= ended) {

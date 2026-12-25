@@ -1,6 +1,7 @@
 use super::{ADDRESS_LIFETIME_SECONDS, SessionKind, SessionResult};
 use crate::plaid::tests::{
-    ACCESS_TOKEN, Reply, access_token, assert_no_secret, everything_printed, fixture, serve,
+    ACCESS_TOKEN, Reply, access_token, assert_no_secret, everything_printed, finished_session,
+    fixture, serve, successes_without_a_token,
 };
 use crate::secret::Secret;
 
@@ -162,7 +163,12 @@ async fn a_session_expires_with_its_link_token_if_that_is_before_the_hosted_addr
 }
 
 async fn result_of(name: &str) -> SessionResult {
-    let fake = serve(vec![Reply::ok(fixture(name))]).await;
+    result_in(fixture(name)).await
+}
+
+/// What the client reads in `answer`.
+async fn result_in(answer: String) -> SessionResult {
+    let fake = serve(vec![Reply::ok(answer)]).await;
     let link_token = Secret::new("link-token-placeholder-1".to_owned());
     let result = fake.client().session_result(&link_token).await.unwrap();
     let requests = fake.requests();
@@ -216,6 +222,80 @@ async fn a_finished_repair_session_has_no_public_token() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn a_success_with_no_public_token_is_finished_with_none() {
+    for (name, answer) in successes_without_a_token() {
+        let result = result_in(answer).await;
+        assert!(
+            matches!(
+                result,
+                SessionResult::Finished {
+                    public_token: None,
+                    ..
+                }
+            ),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_success_with_no_public_token_hides_no_token_beside_it() {
+    let token = "public-token-placeholder-1";
+    let connected: serde_json::Value =
+        serde_json::from_str(&fixture("link_token_get_connected.json")).unwrap();
+    let mut answers = Vec::new();
+    for (name, answer) in successes_without_a_token() {
+        let mut answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        answer["link_sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(connected["link_sessions"][0].clone());
+        answers.push((name, answer.to_string()));
+    }
+    answers.push((
+        "first of one list",
+        finished_session(serde_json::json!({
+            "results": {"item_add_results": [{"public_token": null}, {"public_token": token}]}
+        })),
+    ));
+    answers.push((
+        "results beside on_success",
+        finished_session(serde_json::json!({
+            "results": {"item_add_results": [{"public_token": null}]},
+            "on_success": {"public_token": token}
+        })),
+    ));
+    for (name, answer) in answers {
+        match result_in(answer).await {
+            SessionResult::Finished {
+                public_token: Some(public_token),
+                ..
+            } => assert_eq!(public_token.expose(), token, "{name}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_exit_in_the_older_field_is_read_as_one_in_the_newer() {
+    let left = serde_json::json!({"error": null, "metadata": null});
+    let error = serde_json::json!({"error": {"error_code": "INTERNAL_SERVER_ERROR"}});
+    for ended in [
+        serde_json::json!({"on_exit": left}),
+        serde_json::json!({"exit": null, "on_exit": left}),
+        serde_json::json!({"exit": left, "on_exit": error}),
+    ] {
+        let result = result_in(finished_session(ended.clone())).await;
+        assert!(
+            matches!(result, SessionResult::Exited),
+            "{ended}: {result:?}"
+        );
+    }
+    let result = result_in(finished_session(serde_json::json!({"on_exit": error}))).await;
+    assert!(matches!(result, SessionResult::Failed { .. }), "{result:?}");
 }
 
 #[tokio::test]

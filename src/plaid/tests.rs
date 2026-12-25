@@ -19,6 +19,50 @@ pub(crate) fn fixture(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
 }
 
+/// An answer of `/link/token/get` with one finished session that holds the fields of `ended` and no other sign of how it ended.
+pub(crate) fn finished_session(ended: serde_json::Value) -> String {
+    let mut answer: serde_json::Value =
+        serde_json::from_str(&fixture("link_token_get_repaired.json")).unwrap();
+    let session = answer["link_sessions"][0].as_object_mut().unwrap();
+    session.remove("results");
+    session.extend(ended.as_object().unwrap().clone());
+    answer.to_string()
+}
+
+/// Every way a finished session can report a success with no public token, each with its name.
+pub(crate) fn successes_without_a_token() -> Vec<(&'static str, String)> {
+    let bank = serde_json::json!({"institution_id": "institution-placeholder-1", "name": "Placeholder Bank"});
+    [
+        (
+            "results, null token",
+            serde_json::json!({"results": {"item_add_results": [{"public_token": null, "institution": bank}]}}),
+        ),
+        (
+            "results, no token",
+            serde_json::json!({"results": {"item_add_results": [{"institution": bank}]}}),
+        ),
+        (
+            "results, empty list",
+            serde_json::json!({"results": {"item_add_results": []}}),
+        ),
+        (
+            "results, null list",
+            serde_json::json!({"results": {"item_add_results": null}}),
+        ),
+        (
+            "on_success, null token",
+            serde_json::json!({"on_success": {"public_token": null, "metadata": {"institution": bank}}}),
+        ),
+        (
+            "on_success, no token",
+            serde_json::json!({"on_success": {"metadata": {"institution": bank}}}),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, ended)| (name, finished_session(ended)))
+    .collect()
+}
+
 /// One answer of the stand-in.
 pub(crate) struct Reply {
     status: u16,
