@@ -38,13 +38,13 @@ make_crate() {
   git update-ref refs/remotes/origin/main HEAD
 }
 
-# Runs a hook with the given JSON on stdin and keeps its exit code, stdout, and stderr. TMPDIR points at an empty folder, so a temporary folder the hook leaves behind shows.
 # drop_reason: takes the sentence that a pass cannot be skipped out of $out. Most cases set variables for their stand-ins that the stop hook does not know, and one has no timeout command, so a stop that passes says so. The cases about a pass on record look at that sentence.
 drop_reason() {
   out=$(printf '%s' "$out" | sed -e 's/Stop checks cannot be skipped on a repeat: the hook does not cover the variable [^ ]*\.//' -e 's/Stop checks cannot be skipped on a repeat: this system has no timeout command\.//')
   [ "$out" != $'{\n  "systemMessage": ""\n}' ] || out=
 }
 
+# Runs a hook with the given JSON on stdin and keeps its exit code, stdout, and stderr. TMPDIR points at an empty folder, so a temporary folder the hook leaves behind shows.
 run() {
   printf '%s' "$2" | TMPDIR="$hooktmp" bash "$here/$1" >"$work/out" 2>"$work/err"
   code=$?
@@ -1171,6 +1171,12 @@ check_tmp_empty "the stop hook leaves no temporary file behind"
 
 echo "-- a pass that is on record"
 make_crate b-passes
+real_sysroot=$(rustc --print sysroot)
+: >clippy.toml
+: >rust-toolchain.toml
+git add -A
+git -c user.name=t -c user.email=t@t.invalid commit -q --amend --no-edit
+git update-ref refs/remotes/origin/main HEAD
 bump
 # These cases build nothing. The stand-in for cargo notes each run and does what the file $own/does says; only `cargo metadata` is the real one. The other stand-ins make each part of the toolchain a file that a case can change. The hook runs from a copy, so a case can change the hook too.
 own="$work/own"
@@ -1181,31 +1187,29 @@ mkdir -p "$bin" "$here" "$own/home/.cargo" "$own/sysroot/bin" "$own/sysroot/lib"
 cp "$hooks_dir/stop-checks.sh" "$here/"
 : >"$own/sysroot/bin/cargo"
 : >"$own/sysroot/lib/librustc.so"
-echo "rustc 1" >"$own/version"
-real_sysroot=$(rustc --print sysroot)
 printf '#!/usr/bin/env bash\nown="%s"\n[ "$1" != metadata ] || RUSTC="%s/bin/rustc" exec "%s/bin/cargo" "$@"\necho "$*" >>"$own/runs"\n. "$own/does"\n' "$own" "$real_sysroot" "$real_sysroot" >"$bin/cargo"
-printf '#!/usr/bin/env bash\nown="%s"\ncase "$*" in -vV) cat "$own/version" ;; "--print sysroot") echo "$own/sysroot" ;; *) exit 1 ;; esac\n' "$own" >"$bin/rustc"
+printf '#!/usr/bin/env bash\nown="%s"\ncase "$*" in "--print sysroot") echo "$own/sysroot" ;; *) exit 1 ;; esac\n' "$own" >"$bin/rustc"
 printf '#!/bin/sh\n' | tee "$bin/cargo-clippy" >"$bin/cc"
 chmod +x "$bin"/*
 : >"$own/does"
 # The hook gives no key while a variable is set that it does not know, so these cases run with a few known ones only, whatever is set where this file runs.
 old_exports=$(export -p)
 while IFS= read -r v; do
-  case $v in PATH | HOME | XDG_RUNTIME_DIR | BAGANG_*) ;; *) export -n "${v?}" ;; esac
+  case $v in PATH | HOME | XDG_RUNTIME_DIR | BAGANG_CARGO_LOCK_WAIT | BAGANG_STOP_BUILD_LIMIT) ;; *) export -n "${v?}" ;; esac
 done < <(compgen -e)
 known_variables=1
 PATH="$bin:$PATH"
 unset CARGO_HOME
 HOME="$own/home"
 
-# stops <name> <n> [text]: the stop is allowed, cargo ran n times (2 is clippy and the tests, 0 is a skip), and the hook says the text. Without a text, a skip says when the state passed, and a run says nothing.
+# stops <name> <n> [text]: the stop is allowed, cargo ran n times (2 is clippy and the tests, 0 is a skip), and the hook says the text. Without a text, a skip says when the state passed, and a run says nothing, or that there was no lock.
 stops() {
   : >"$own/runs"
   run stop-checks.sh "$(stop false)"
   ran=$(wc -l <"$own/runs")
   [ "$code" -eq 0 ] && [ $((ran)) -eq "$2" ] && code=0 || code=1
   case "$out" in *'"decision"'*) code=1 ;; esac
-  want=${3-}
+  want=${3-$passed}
   [ "$2" -ne 0 ] || want=${3-"Stop checks skipped: the same state passed at 20"}
   check "$1: cargo runs $2 times" 0 stdout "$want"
 }
@@ -1215,12 +1219,13 @@ covered() {
   stops "$1" 2
   stops "$1, repeated" 0
 }
-# refused <name> <change> <undo> <reason>: with the change nothing is skipped, not even a repeat, and the hook says why. After the undo the earlier pass counts again.
+# refused <name> <change> <undo> <reason>: with the change nothing is skipped, not even a repeat, and the hook says why. After the undo a stop is skipped again, at the latest after one more run: a file that is put back has a new change time.
 refused() {
   eval "$2"
   stops "$1" 2 "$4"
   stops "$1, repeated" 2 "$4"
   eval "$3"
+  run stop-checks.sh "$(stop false)"
   stops "$1, undone" 0
 }
 # not_recorded <name> <what cargo does> [undo]: a run in which cargo does this leaves no pass behind.
@@ -1233,21 +1238,38 @@ not_recorded() {
   stops "$1: the next stop on the same state" 2
 }
 
-if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep -q GNU && command -v flock >/dev/null 2>&1; then
+if find --version 2>/dev/null | grep -q GNU; then
   printf '*.local\n' >>.git/info/exclude
-  git ls-files --stage >"$work/index.before"
+  # The index is up to date with files older than it, so git itself has no reason to write it again.
+  find . -path ./.git -prune -o -type f -exec touch -d '1 minute ago' {} +
+  git update-index -q --refresh
+  index() { sha256sum .git/index && stat -c '%z %i' .git/index; }
+  index >"$work/index.before"
   find .git/objects | sort >"$work/objects.before"
   stops "a first stop" 2
   stops "the same state" 0
-  git ls-files --stage | cmp -s - "$work/index.before" && find .git/objects | sort | cmp -s - "$work/objects.before" && code=0 || code=1
+  index | cmp -s - "$work/index.before" && find .git/objects | sort | cmp -s - "$work/objects.before" && code=0 || code=1
   out=
   err="git store compared"
   check "both stops: the index and the object store of git are unchanged" 0 stderr "compared"
-  touch src/a.rs
-  stops "a file with a new time and the same content" 0
+  # cargo decides from the time of a file whether it builds again.
+  covered "a file with a new time and the same content" 'touch src/a.rs'
+  covered "a file with an old time and the same content" 'touch -d "2 hours ago" src/a.rs'
   git -c user.name=t -c user.email=t@t.invalid commit -q -a -m change
   stops "the same files, committed" 0
-  CLAUDE_TEST=1 SHLVL=7 stops "other variables of the session" 0
+  CLAUDE_TEST=1 TERM_NEW=1 COLUMNS=1 SHLVL=7 stops "other variables of the session" 0
+  bump
+  echo 'env >>"$own/env"' >"$own/does"
+  CLAUDE_TEST=1 AI_AGENT=1 INVOCATION_ID=1 OLDPWD=/ SHLVL=7 TERM=1 TERM_NEW=1 COLUMNS=1 LINES=1 SSH_CLIENT=1 GIT_EDITOR=1 BUN_ENABLE_CRASH_REPORTING=1 BAGANG_CARGO_LOCK_WAIT=30 BAGANG_STOP_BUILD_LIMIT=90 stops "a run with variables of the session" 2
+  : >"$own/does"
+  seen=$(grep -E '^(CLAUDE|AI_AGENT|INVOCATION_ID|OLDPWD|SHLVL=[5-9]|TERM|COLUMNS|LINES|SSH_|GIT_|BUN_|BAGANG_)' "$own/env")
+  grep -q '^HOME=' "$own/env" && [ -z "$seen" ] && code=0 || code=1
+  out=
+  err="variables that reach the checks: $seen"
+  check "a run with variables of the session: they do not reach the checks" 0 stderr "variables that"
+  out=$(stop false | env CLAUDE-X=1 TMPDIR="$hooktmp" bash "$here/stop-checks.sh" 2>&1)
+  code=$?
+  check "a variable of the session with a name that the shell cannot remove: nothing is skipped" 0 stdout "the variable CLAUDE-X"
   run stop-checks.sh "$(stop true)"
   check "the same state, stop_hook_active true: the stop is allowed" 0 stdout "Stop checks skipped"
 
@@ -1266,7 +1288,7 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   covered "a changed file in it" 'echo 2 >docs/target/x'
 
   echo "-- environment"
-  for v in LANG TERM_NEW COLUMNS LINES BUN_ENABLE_CRASH_REPORTING; do
+  for v in LANG LC_NEW SHELL; do
     covered "$v is set" "export $v=1"
     covered "$v has another value" "export $v=2"
     covered "$v is gone" "unset $v"
@@ -1277,20 +1299,31 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   refused "a function is exported" 'cc() { :; } && export -f cc' 'unset -f cc' "the variable BASH_FUNC_cc"
 
   echo "-- toolchain"
-  covered "another version of rustc" 'echo "rustc 2" >"$own/version"'
   for p in cargo rustc cargo-clippy cc; do
     covered "another $p" 'printf "# other\n" >>"$bin/$p"'
   done
   covered "another program in the toolchain" 'echo 2 >"$own/sysroot/bin/cargo"'
   covered "another library in the toolchain" 'echo 2 >"$own/sysroot/lib/librustc.so"'
+  mkdir -p "$own/sysroot/lib/rustlib/x/lib"
+  covered "a library deeper in the toolchain" 'echo 1 >"$own/sysroot/lib/rustlib/x/lib/libstd.rlib"'
+  covered "that library changed" 'echo 2 >"$own/sysroot/lib/rustlib/x/lib/libstd.rlib"'
   covered "another version of the hook" 'printf "# other\n" >>"$here/stop-checks.sh"'
+  covered "the hook behind a symbolic link" 'mv "$here/stop-checks.sh" "$own/linked" && ln -s "$own/linked" "$here/stop-checks.sh"'
+  covered "another version of the hook behind the link" 'printf "# other\n" >>"$own/linked"'
+  covered "the hook without the link" 'mv "$own/linked" "$here/stop-checks.sh"'
 
   echo "-- outside the worktree"
+  # clippy and rustup take these files from a parent folder only when the repository has none.
   for f in clippy.toml .clippy.toml rust-toolchain.toml rust-toolchain; do
-    covered "$f in a parent folder" 'echo 1 >"$work/$f"'
-    covered "$f in a parent folder, changed" 'echo 2 >"$work/$f"'
-    covered "$f in a parent folder is gone" 'rm "$work/$f"'
+    echo 1 >"$work/$f"
+    stops "$f in a parent folder, which nothing reads" 0
+    rm "$work/$f"
   done
+  own_files="without its own clippy and toolchain files"
+  refused "no clippy file" 'mv clippy.toml "$work/kept.toml"' 'mv "$work/kept.toml" clippy.toml' "$own_files"
+  refused "no toolchain file" 'mv rust-toolchain.toml "$work/kept.toml"' 'mv "$work/kept.toml" rust-toolchain.toml' "$own_files"
+  covered "both files with their other names" 'mv clippy.toml .clippy.toml && mv rust-toolchain.toml rust-toolchain'
+  covered "both files with their usual names" 'mv .clippy.toml clippy.toml && mv rust-toolchain rust-toolchain.toml'
   for f in config config.toml; do
     refused "cargo $f in the worktree" 'mkdir .cargo && : >.cargo/$f' 'rm -r .cargo' "cargo configuration"
     refused "cargo $f in a parent folder" 'mkdir "$work/.cargo" && : >"$work/.cargo/$f"' 'rm -r "$work/.cargo"' "cargo configuration"
@@ -1300,8 +1333,6 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   refused "cargo config.toml in CARGO_HOME" ': >"$CARGO_HOME/config.toml"' 'rm "$CARGO_HOME/config.toml"' "cargo configuration"
   covered "CARGO_HOME is gone" 'unset CARGO_HOME'
   refused "neither HOME nor CARGO_HOME is set" 'unset HOME' 'export HOME="$own/home"' "neither CARGO_HOME nor HOME"
-  covered "two parent files, their content moved from one to the other" 'printf "a\nb\n" >"$work/.clippy.toml"; : >"$work/clippy.toml"; stops "two parent files" 2; printf "a\n" >"$work/clippy.toml"; printf "b\n" >"$work/.clippy.toml"'
-  covered "both are gone" 'rm "$work/clippy.toml" "$work/.clippy.toml"'
   cp Cargo.lock "$work/Cargo.lock.kept"
   cp Cargo.toml "$work/Cargo.toml.kept"
   packages="cannot list the packages"
@@ -1309,10 +1340,21 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   mkdir -p "$work/dep/src"
   : >"$work/dep/src/lib.rs"
   printf '[package]\nname = "dep"\nversion = "0.0.0"\n' >"$work/dep/Cargo.toml"
-  with_dep() { printf '\n[dependencies]\ndep = { path = "../dep" }\n' >>Cargo.toml && "$real_sysroot/bin/cargo" generate-lockfile --quiet --offline; }
+  with_dep() { printf '\n[dependencies]\ndep = { path = "%s" }\n' "${1:-../dep}" >>Cargo.toml && "$real_sysroot/bin/cargo" generate-lockfile --quiet --offline; }
   refused "a path dependency" with_dep "$kept" "$packages"
   refused "a path dependency, its header in Cargo.lock indented" 'with_dep && sed "s/^\[\[/  [[/" Cargo.lock >"$work/lock" && cp "$work/lock" Cargo.lock' "$kept" "$packages"
   refused "a source file of a target outside the folder" 'printf "\n[[test]]\nname = \"far\"\npath = \"../dep/src/lib.rs\"\n" >>Cargo.toml' "$kept" "$packages"
+  mkdir -p target
+  for d in target .git; do
+    cp -R "$work/dep" "$d/dep"
+    refused "a path dependency in $d" "with_dep $d/dep" "$kept" "$packages"
+    refused "a source file of a target in $d" 'printf "\n[[test]]\nname = \"far\"\npath = \"%s/dep/src/lib.rs\"\n" "$d" >>Cargo.toml' "$kept" "$packages"
+    rm -r "$d/dep"
+  done
+  git init -q "$work/dep"
+  git -C "$work/dep" add -A
+  git -C "$work/dep" -c user.name=t -c user.email=t@t.invalid commit -q -m dep
+  refused "a dependency from a git repository" 'printf "\n[dependencies]\ndep = { git = \"file://%s\" }\n" "$work/dep" >>Cargo.toml; RUSTC="$real_sysroot/bin/rustc" "$real_sysroot/bin/cargo" fetch --quiet' "$kept" "$packages"
   refused "no Cargo.lock" 'rm Cargo.lock' "$kept" "$packages"
   refused "a Cargo.lock that does not fit Cargo.toml" 'printf "\n[dependencies]\ndep = { path = \"../dep\" }\n" >>Cargo.toml' "$kept" "$packages"
   # The parent has a Cargo.lock that fits, so only the place of the workspace is left to refuse.
@@ -1325,18 +1367,18 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
 
   echo "-- the key cannot be computed"
   if [ "$(id -u)" -ne 0 ]; then
-    refused "a file that cannot be read" 'chmod u-r docs/x.local' 'chmod u+r docs/x.local' "cannot read"
+    refused "a folder that cannot be read" 'chmod u-rx docs/inner' 'chmod u+rx docs/inner' "cannot read"
   fi
-  for p in tar find sha256sum stat rustc; do
+  for p in find sha256sum sort env rustc; do
     mkdir -p "$own/broken-$p"
     # It gives its whole output and then fails.
     printf '#!/usr/bin/env bash\n"%s" "$@"\nexit 1\n' "$(command -v "$p")" >"$own/broken-$p/$p"
     chmod +x "$own/broken-$p/$p"
-    refused "$p fails" 'PATH="$own/broken-$p:$PATH"' 'PATH=${PATH#*:}' "cannot read"
+    refused "$p fails" 'PATH="$own/broken-$p:$PATH"' 'PATH=${PATH#*:}' "the hook cannot"
   done
   mkdir "$own/slow"
-  printf '#!/bin/sh\nsleep 20\n' >"$own/slow/tar"
-  chmod +x "$own/slow/tar"
+  printf '#!/bin/sh\nsleep 20\n' >"$own/slow/find"
+  chmod +x "$own/slow/find"
   cp "$here/stop-checks.sh" "$own/hook.kept"
   sed 's/^key_limit=.*/key_limit=1/' "$own/hook.kept" >"$here/stop-checks.sh"
   covered "a hook with a short limit for the key" :
@@ -1359,14 +1401,14 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   fi
   not_recorded "a file changed during the run" '[ "$1" != clippy ] || echo 1 >docs/during'
   not_recorded "a file changed and changed back during the run" 'case $1 in clippy) cp src/a.rs "$own/a.rs"; echo broken >>src/a.rs ;; test) cp "$own/a.rs" src/a.rs ;; esac'
-  echo 1 >"$work/clippy.toml"
-  not_recorded "a file in a parent folder changed and changed back during the run" 'case $1 in clippy) echo 2 >"$own/../clippy.toml" ;; test) echo 1 >"$own/../clippy.toml" ;; esac'
-  rm "$work/clippy.toml"
+  not_recorded "a file was touched during the run" '[ "$1" != clippy ] || touch src/b.rs'
   not_recorded "a file came and went during the run" 'case $1 in clippy) : >docs/short ;; test) rm docs/short ;; esac'
-  echo "rustc 2" >"$own/version"
-  not_recorded "the toolchain changed during the run, and stays so" 'echo "rustc 3" >"$own/version"'
-  echo "rustc 2" >"$own/version"
-  not_recorded "the toolchain changed during the run" 'echo "rustc 3" >"$own/version"' 'echo "rustc 2" >"$own/version"'
+  not_recorded "the toolchain changed during the run" '[ "$1" != clippy ] || echo 3 >"$own/sysroot/lib/librustc.so"'
+  not_recorded "the toolchain changed and changed back during the run" 'case $1 in clippy) echo 4 >"$own/sysroot/lib/librustc.so" ;; test) echo 3 >"$own/sysroot/lib/librustc.so" ;; esac'
+  bump
+  echo '[ "$1" != test ] || ln -s /etc/hostname docs/link' >"$own/does"
+  stops "something that the key does not cover came during the run, and the hook says so" 2 "docs/link"
+  rm docs/link
   bump
   rm -rf target
   echo 'mkdir -p target && : >target/out' >"$own/does"
@@ -1387,34 +1429,42 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   [ $(($(wc -l <"$own/runs"))) -eq 2 ] && code=0 || code=1
   check "the same files and record in another folder: the checks run" 0 stdout ""
 
-  echo "-- two stops, one lock"
-  bump
-  echo 'sleep 1' >"$own/does"
-  : >"$own/runs"
-  for i in 1 2; do
-    stop false | TMPDIR="$hooktmp" bash "$here/stop-checks.sh" >"$work/two$i" 2>&1 &
-  done
-  wait
-  [ $(($(wc -l <"$own/runs"))) -eq 2 ] && code=0 || code=1
-  out=$(cat "$work/two1" "$work/two2")
-  err=
-  check "two stops at once on the same state: the second skips what the first proved" 0 stdout "Stop checks skipped"
-  : >"$own/does"
-  hold 5
-  BAGANG_CARGO_LOCK_WAIT=1 stops "the lock is held, and the state passed" 0
-  wait "$holder"
-  bump
-  cp src/a.rs "$work/a.kept"
-  hold 5
-  { sleep 2; printf '// late\n' >>src/a.rs; } &
-  stops "a file changes during the wait for the lock" 2
-  wait
-  stops "the state after that wait" 0
-  cp "$work/a.kept" src/a.rs
-  stops "the state before that wait" 2
+  if command -v flock >/dev/null 2>&1; then
+    echo "-- two stops, one lock"
+    bump
+    hold 5
+    BAGANG_CARGO_LOCK_WAIT=1 run stop-checks.sh "$(stop false)"
+    check "the wait for the lock ran out: the stop is blocked" 0 stdout "another build held"
+    wait "$holder"
+    stops "the state of that stop" 2
+    bump
+    echo 'sleep 1' >"$own/does"
+    : >"$own/runs"
+    for i in 1 2; do
+      stop false | TMPDIR="$hooktmp" bash "$here/stop-checks.sh" >"$work/two$i" 2>&1 &
+    done
+    wait
+    [ $(($(wc -l <"$own/runs"))) -eq 2 ] && code=0 || code=1
+    out=$(cat "$work/two1" "$work/two2")
+    err=
+    check "two stops at once on the same state: the second skips what the first proved" 0 stdout "Stop checks skipped"
+    : >"$own/does"
+    hold 5
+    BAGANG_CARGO_LOCK_WAIT=1 stops "the lock is held, and the state passed" 0
+    wait "$holder"
+    bump
+    cp src/a.rs "$work/a.kept"
+    hold 5
+    { sleep 2; printf '// late\n' >>src/a.rs; } &
+    stops "a file changes during the wait for the lock" 2
+    wait
+    stops "the state after that wait" 0
+    cp "$work/a.kept" src/a.rs
+    stops "the state before that wait" 2
+  fi
 else
-  stops "no GNU tar, find or flock here" 2 "${passed:-Stop checks}"
-  stops "no GNU tar, find or flock here, repeated" 2 "${passed:-Stop checks}"
+  stops "no GNU find here" 2 "Stop checks cannot be skipped"
+  stops "no GNU find here, repeated" 2 "Stop checks cannot be skipped"
 fi
 eval "$old_exports"
 known_variables=
