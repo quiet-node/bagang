@@ -39,3 +39,4 @@ O['skip'] = O['closed'] + ('nopend',)
 O['slim'] = O['closed'] + ('without',)      # the three sentences of #375 left out
 O['short'] = tuple(x for x in O['closed'] if x not in ('passes', 'along', 'narrow_own')) + ('without', 'short')      # 329's short form of #412: main's sync, and a reader with one sentence
 for x in ('x-moment', 'x-tie', 'x-along', 'x-dumb', 'x-word', 'x-once', 'x-ownend', 'f-silent', 'f-less'): O[x] = O['closed'] + (x,)      # one piece of the rule left out, or a deliberate fault
+if os.environ.get('PLANT'): O = {k: v + (os.environ['PLANT'],) if k in ('base', 'closed', 'slim') else v for k, v in O.items()}      # a deliberate fault in the rule itself, to see the checkers go red

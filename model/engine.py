@@ -218,7 +218,7 @@ class E:
                         nobody = not held and (len(set(same)) > 1 or not SINGLE)
                     if not (STRICT and nobody) and not self.gone(said, l[1] == conn):
                         continue
-                elif l[1] != conn and self.conn[l[1]] is None or 'never' in self.o or 'before' in self.o and not self.ended_before(l[2]):
+                elif l[1] != conn and (self.conn[l[1]] is None or 'short' in self.o and self.conn[l[1]] >= self.now) or 'never' in self.o or 'before' in self.o and not self.ended_before(l[2]):
                     continue
                 r.append((1, i))
         r.sort()
@@ -227,7 +227,7 @@ class E:
     def gone(self, feed, own):
         c = self.conn[feed[0]]
         if c is not None and c < self.now:
-            return True
+            return 'f-keep' not in self.o      # the deliberate fault: a removed connection's report outlives the purchase
         if 'wide' in self.o or own and 'narrow_own' in self.o:
             return self.ended_before(feed)
         return own and 'narrow' in self.o
@@ -800,4 +800,5 @@ class E:
         for t, (a, amt) in enumerate(self.tx):
             if self.counted(t) and posted(amt):
                 s[a] += amt
+                if 'f-twice' in self.o and any(l[0] == t and self.conn[l[1]] is not None for l in self.links): s[a] += amt      # the deliberate fault: a purchase that a removed connection reported counts twice
         return s

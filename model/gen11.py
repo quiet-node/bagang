@@ -32,6 +32,16 @@ class Rec(E):
         E.remove(self, conn); self.say('remove', conn)
     def replace(self, old, new):
         a = self.account_of(old); E.replace(self, old, new); self.say('open', a, new[0], new[1]); self.state()
+    def can_correct(self, feed, to):
+        """A file's link keeps its transaction in its account, which this model does not know: whether another source reported in the account of a lone feed cannot be told in a history with a file elsewhere."""
+        h = self.hold[feed][-1]; files = {x.split()[1] for x in self.ops if x.startswith('import ')}
+        if to is None and files and str(h) not in files and all(o == feed or x[-1] != h for o, x in self.hold.items()): return False
+        return E.can_correct(self, feed, to)
+    def already_new(self):
+        """The feeds that are alone in an account in which no other source, a file included, ever reported: the answer "new" changes nothing there and adds no account."""
+        files = {x.split()[1] for x in self.ops if x.startswith('import ')}
+        return [f for f, x in sorted(self.hold.items()) if str(x[-1]) not in files and all(o == f or y[-1] != x[-1] for o, y in self.hold.items())
+                and not any(self.tx[l[0]][0] == x[-1] and l[2] != f for l in self.links)]
     def correct(self, feed, to):
         frm = self.hold[feed][-1]; r = E.correct(self, feed, to)
         self.say('correct', feed[0], feed[1], frm, 'new' if to is None else to); self.state(); return r
@@ -97,6 +107,11 @@ def walk(kind):
         if FILES and rnd.random() < .22 and len(w.files) < 3:
             a, n = rnd.randrange(len(w.eng['closed'].acc)), rnd.randint(1, 2)
             w = w.clone(); w.log.append('file with %d x 100 into account %d' % (n, a)); w.bring(a, n); continue
+        if rnd.random() < .12:
+            lone = w.eng['closed'].already_new()
+            if lone:
+                x = rnd.choice(lone); w = w.clone(); w.log.append('correct %s to new, which changes nothing' % x[1])
+                w.eng['closed'].say('correct', x[0], x[1], w.eng['closed'].hold[x][-1], 'new'); w.right(); STAT['new that changes nothing'] += 1; continue
         groups = {}
         for i, st in enumerate(enum8.steps(w, side, enum8.CONNS)):
             groups.setdefault(st[0].split()[0], []).append(i)

@@ -5,6 +5,7 @@ import itertools
 from engine import posted
 from engine import E
 
+import os
 class World:
     def __init__(self, optsets):
         self.eng = {k: E(o) for k, o in optsets.items()}
@@ -210,15 +211,95 @@ class World:
         return max([v for f, v in said.items() if f in now] or [0]), sum(said.values())
 
     def before_return(self, f, now):
-        """The standing amounts of `f` that it last said before another feed of its connection took its place, when `f` came back since.
+        """The standing amounts of `f` that it last said before another feed of its connection took its place, when `f` came back since,
+        also when its connection was removed after that.
         The feed between may have spoken of the same purchases: the messages allow both, so the lower limit leaves them out."""
-        if f not in self.listed_now(): return Counter()
         steps = sorted(u for u, fs in self.active.items() if any(g[0] == f[0] for g in fs))
         named = [u for u in steps if f in self.active[u]]
-        gap = [u for u in steps if named and u > named[0] and f not in self.active[u]]
+        gap = [u for u in steps if named and named[0] < u and (u < named[-1] or f in self.listed_now()) and f not in self.active[u]]      # a removal says nothing new
         if not gap: return Counter()
         last = {d: t for t, h, d, _ in self.msgs if h == f}
         return Counter(v for d, v in now.items() if v is not None and last[d] < gap[-1])
+    def mixed_up(self, hold, a, over):
+        """From the messages only: whether `over`, what account `a` counts above them, can be left over from purchases that look equal.
+        A removed connection can report one of two purchases that another connection reports with the same amount. No message says
+        which one, so its report may follow the wrong one, and nobody can end it any more. So `over` is explained only when it is made up of
+        amounts that identifiers joined by equal amounts were reported with: at most one for each report of the removed connection
+        that still stood at its end and for each time one of these identifiers was changed or withdrawn, and only when one
+        of the connections reported two of them side by side."""
+        live, said, now, feeds, side, turns = self.live_conns(), {}, {}, {}, set(), Counter()
+        for t, f, d, v in self.msgs:
+            k = (f[0], d); v = v if posted(v) else None
+            if now.get((f, d)) not in (None, v): turns[k] += 1
+            now[f, d] = v
+            if v is None: continue
+            said.setdefault(k, set()).add(v); feeds.setdefault(k, set()).add(f)
+            side |= {frozenset((k, (g[0], e))) for (g, e), m in now.items() if m is not None and g[0] == f[0] and e != d}
+        near = {k: {o for o in said if o[0] != k[0] and said[o] & said[k]} for k in said}
+        done, sums = set(), {0}
+        for k in sorted(said):
+            if k in done: continue
+            group, todo = {k}, [k]
+            while todo:
+                for o in near[todo.pop()] - group: group.add(o); todo.append(o)
+            done |= group
+            if not any(frozenset((x, y)) in side for x in group for y in group if x[0] == y[0] and x != y): continue
+            if not any(hold.get(f) == a for x in group for f in feeds[x]): continue
+            amounts = set().union(*(said[x] for x in group))
+            left = {0: 0}
+            for x in sorted(group):
+                if x[0] not in live and any(now[f, x[1]] is not None for f in feeds[x]):
+                    for u, n in list(left.items()):
+                        for m in amounts: left[u + m] = min(n + 1, left.get(u + m, 99))
+            most = sum(turns[x] for x in group)
+            left = {u for u, n in left.items() if n <= most}
+            sums = {u + m for u in sums for m in left}
+        return over in sums
+
+    def two_names(self, hold, a, over):
+        """From the messages only: whether `over`, what account `a` counts above them, comes from this: one feed once reported several identifiers side by side, which
+        are different purchases, and the connection never withdrew an old one, although it says fewer now under the identifiers of a younger feed."""
+        now, side = {}, Counter()
+        for t, f, d, v in self.msgs:
+            if v is None or not posted(v): now.pop((f, d), None)
+            else: now[f, d] = v
+            for g, n in Counter(g for g, _ in now).items(): side[g[0]] = max(side[g[0]], n)
+        first, end = {}, {}
+        for u in sorted(self.active):
+            for f in self.active[u]: first.setdefault(f, u); end[f] = u
+        # replaced: the bank went on listing accounts on this connection, and this identifier no more
+        replaced = {f for f in end if any(g[0] == f[0] and end[g] > end[f] for g in end)}
+        last = {(f, d): v for _, f, d, v in self.msgs}; sums = {0}
+        for m in {v for v in last.values() if v is not None and posted(v)}:
+            n = 0
+            for c in side:
+                said = {(f, d) for (f, d), v in last.items() if v == m and f[0] == c and hold.get(f) == a}
+                old = {d for f, d in said if f in replaced}; young = {d for f, d in said if any(g in replaced and hold.get(g) == a and first[g] < first[f] for g in first if g[0] == c)}
+                if old and young: n = max(n, min(side[c], len(old | young)) - 1)
+            sums |= {u + m * i for u in sums for i in range(n + 1)}
+        return over in sums - {0}
+
+    def brought_back(self, hold, a, over):
+        """From the messages only: whether `over`, what account `a` counts above them, can be old reports that a purchase brought back with it.
+        The connection withdrew a purchase under several identifiers and then sent it again under one of them, so the reports that
+        ended with it came back. Later it withdrew that identifier in an update that no longer listed its feed, or moved it to
+        another feed, which ends only this one report. So one other report whose own last word is a withdrawal may still be counted,
+        at the amount it had then or at one the connection said later, in the account of a feed that reported either identifier."""
+        words = {}
+        for t, f, d, v in self.msgs: words.setdefault((f, d), []).append((t, v if posted(v) else None))
+        free = {}
+        for (f, d), ws in words.items():
+            for (t0, v0), (t1, v1), (t2, v2) in zip(ws, ws[1:], ws[2:]):
+                if v0 is not None or v1 is None or v2 is not None: continue
+                if f in self.active.get(t2, ()) and not any(h != f and h[0] == f[0] and e == d and (t2, v1) in us for (h, e), us in words.items()): continue
+                later = {v for (h, _), us in words.items() if h[0] == f[0] for t, v in us if t > t2 and v is not None}
+                for (g, e), us in words.items():
+                    if (g, e) != (f, d) and g[0] == f[0] and us[-1][1] is None and us[-1][0] <= t2 and any(v == v1 for _, v in us) \
+                            and a in {hold.get(h) for h, x in words if x in (d, e)}: free.setdefault((g, e), set()).update({v1} | later)
+        sums = {0}
+        for ms in free.values(): sums |= {u + m for u in sums for m in ms}
+        return over in sums
+
     def told(self, hold):
         """The oracle: only the bank's messages and the owner's answers (hold: feed -> account), never which purchase is which.
         1. What a feed last said stands, and equal purchases of an account count as often as the feed that reports the most of them.

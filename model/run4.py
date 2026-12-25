@@ -39,6 +39,9 @@ def kind(w, k, what, v):
     if k == 'main' and 'base' in w.eng and isinstance(v, tuple):
         lo, up = w.told({f: h[-1] for f, h in next(iter(w.eng.values())).hold.items()}).get(v[0], (0, 0))
         if lo <= w.eng['base'].totals().get(v[0], 0) <= up: return 'the old sync only; the new one is right'
+    if 'WORSE' in what:
+        lo, up = w.told({f: h[-1] for f, h in es.hold.items()}).get(v[0], (0, 0)); x = v[2].get(v[0], 0)
+        return kind(w, k, 'account above the messages', (v[0], x, (lo, up))) if x > up else 'NOT EXPLAINED'
     if 'BELOW' in what or 'differs' in what or not isinstance(v, tuple): return 'NOT EXPLAINED'
     a, x, _ = v
     e = w.eng['closed'] if k == 'right' else w.eng[k]
@@ -65,6 +68,9 @@ def kind(w, k, what, v):
     here = {f[0] for f, h in es.hold.items() if h[-1] == a and f in listed}
     away = sum(e.tx[t][1] for t, ls in old if any(l[2] in gone and l[2][0] not in here for l in ls))
     if away and x - late - left - away <= up: return 'F: a replaced identifier the bank never withdrew, its successor is in another account'
+    if w.mixed_up({f: h[-1] for f, h in es.hold.items()}, a, x - up): return 'H: two equal purchases, and a removed connection of which nobody can say which one its report meant'
+    if w.brought_back({f: h[-1] for f, h in es.hold.items()}, a, x - up): return 'I: sent again after a withdrawal, it brought back an old report that the next withdrawal under a replaced identifier, or the next move, leaves'
+    if w.two_names({f: h[-1] for f, h in es.hold.items()}, a, x - up): return 'J: two identifiers one connection reported side by side are two purchases, and it never withdrew the old one'
     return 'NOT EXPLAINED'
 def bought(w, a):
     """What the real accounts behind account `a` really hold: two purchases that look equal are two here, which the messages alone cannot tell."""
@@ -78,12 +84,13 @@ def there(w):
     last = [x for x in w.log if x.startswith('correct ')]
     if not last or getattr(w, 'frm', None) is None: return None
     return 'correct %s to %d' % (last[-1].split()[1], w.frm)
+START = [x for x in os.environ.get('START', '').split('; ') if x]      # the steps every random history begins with
 def walks(seed, seconds, length):
     rnd = random.Random(seed); end = time.time() + seconds; T.MAXP = 3
     while time.time() < end:
         T.PENDING, T.BACK = rnd.choice((0, 0, 1)), rnd.choice((0, 1))
         focus = T.RETURN and rnd.random() < .4      # few kinds of steps, so that long chains of replacements and corrections occur
-        st = rnd.choice(['X', 'XY', 'XYZ', 'XYZ', 'Z']); T.CONNS = rnd.choice((1, 2, 2, 3)); w = c.start(st)
+        st = 'XYZ' if START else rnd.choice(['X', 'XY', 'XYZ', 'XYZ', 'Z']); T.CONNS = rnd.choice((1, 2, 2, 3)); w = c.start(st)
         for turn in range(rnd.randint(4, length)):
             groups = {}
             for i, (l, f) in enumerate(T.steps(w, True, T.CONNS)): groups.setdefault(l.split()[0], []).append(i)
@@ -93,6 +100,7 @@ def walks(seed, seconds, length):
             words = sorted(groups) + [g for g in ('move', 'replace', 'correct', 'connect') if g in groups]
             i = rnd.choice(groups['buy' if not turn and 'buy' in groups and rnd.random() < .7 else rnd.choice(words)])
             if back: i = next((i for i, (l, _) in enumerate(T.steps(w, True, T.CONNS)) if l == back), i)
+            if turn < len(START): i = next(i for i, (l, _) in enumerate(T.steps(w, True, T.CONNS)) if l == START[turn])
             label, f = next(itertools.islice(T.steps(w, True, T.CONNS), i, None))
             n = w.clone()
             frm = None
@@ -117,6 +125,7 @@ def named(path):
         if ok and want is not None:
             got = {a: v for a, v in w.eng['closed' if 'closed' in w.eng else 'base'].totals().items() if v}; HAND[fits(got, want)] += 1
             if not fits(got, want): WRONG.append((want, got, line))
+DUMP = os.environ.get('DUMP')      # prints every history in which this piece acts
 ACT = Counter()      # distinct histories in which a piece of the rule changed a decision
 SKIP, WRONG, HAND = [], [], Counter()
 def main():
@@ -137,6 +146,7 @@ def main():
         new = len(ids) > ACT['distinct']; ACT['distinct'] = len(ids)
         c.look(w, note)
         if new: ACT.update({x for e in w.eng.values() for x in e.acted})
+        if new and DUMP and any(DUMP in e.acted for e in w.eng.values()): print('ACTS', '; '.join(w.log))
     print(json.dumps({'mode': sys.argv[1:], 'refuse': c.T.__dict__.get('REFUSE') or os.environ.get('REFUSE', '1'), 'histories': n, 'distinct': len(ids), 'sec': round(time.time() - t0)}))
     print('held', json.dumps(held)); print('checked', json.dumps(c.CHK))
     print('acted in', json.dumps(ACT))
