@@ -1,4 +1,4 @@
-use super::{LostConnection, RestoreError, replace};
+use super::{LostConnection, NotReplaced, RestoreError, fold, identity, replace};
 use crate::plaid::Environment;
 use crate::storage::backup::{Kind, back_up, before_upgrade};
 use crate::storage::keys::Key;
@@ -10,6 +10,7 @@ use crate::storage::{
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
+use rusqlite::types::Value;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
@@ -232,6 +233,128 @@ fn the_new_file_is_never_paired_with_the_old_write_ahead_files() {
     assert_eq!(values, [42]);
 }
 
+/// The numbers in the table `t` of the database at `file`.
+fn numbers(file: &Path) -> Vec<i64> {
+    Connection::open(file)
+        .unwrap()
+        .prepare("SELECT x FROM t ORDER BY x")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A database at `file` that another program has open, with its changes only in the write-ahead file.
+fn open_elsewhere(file: &Path) -> Connection {
+    let other = Connection::open(file).unwrap();
+    other
+        .execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1), (2);",
+        )
+        .unwrap();
+    other
+}
+
+#[test]
+fn a_change_another_program_saves_just_before_a_replacement_that_fails_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(DATABASE_FILE);
+    let other = open_elsewhere(&file);
+    fold(&file).unwrap();
+    other.execute("INSERT INTO t VALUES (3)", []).unwrap();
+
+    replace(&file, &dir.path().join("missing")).unwrap_err();
+
+    assert_eq!(numbers(&file), [1, 2, 3]);
+}
+
+#[test]
+fn the_new_file_is_never_paired_with_write_ahead_files_another_program_has_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(DATABASE_FILE);
+    let _other = open_elsewhere(&file);
+    let prepared = dir.path().join("prepared");
+    Connection::open(&prepared)
+        .unwrap()
+        .execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (42);")
+        .unwrap();
+
+    replace(&file, &prepared).unwrap();
+
+    assert_eq!(names(dir.path()), [DATABASE_FILE]);
+    assert_eq!(numbers(&file), [42]);
+}
+
+/// A failed write of the kind `kind`.
+fn failed(kind: std::io::ErrorKind) -> StorageError {
+    StorageError::Internal(Box::new(std::io::Error::from(kind)))
+}
+
+#[tokio::test]
+async fn only_a_full_disk_at_the_rename_removes_the_backup_the_restore_made() {
+    use std::io::ErrorKind::{PermissionDenied, StorageFull};
+    let setup = Setup::new().await;
+    let database = setup.file();
+    let current = identity(&database).unwrap();
+    let other = identity(&setup.backup).unwrap();
+    let folder = setup.dir.path().join("made");
+    fs::create_dir(&folder).unwrap();
+    let (made, earlier) = (folder.join("new.db"), folder.join("earlier.db"));
+    fs::write(&earlier, "earlier").unwrap();
+    let after = |error: NotReplaced, current| {
+        fs::write(&made, "new").unwrap();
+        let error = setup.database.not_replaced(error, current, &made);
+        assert_eq!(fs::read(&earlier).unwrap(), b"earlier");
+        (error, made.exists())
+    };
+
+    let (error, stays) = after(NotReplaced::AtRename(failed(StorageFull)), current);
+    assert!(
+        matches!(&error, RestoreError::DiskFull { left: None, .. }),
+        "{error:?}"
+    );
+    assert!(!stays, "nothing was changed, so no new backup stays");
+
+    for (error, current) in [
+        (NotReplaced::BeforeRename(failed(StorageFull)), current),
+        // Another file is in the place of the database.
+        (NotReplaced::AtRename(failed(StorageFull)), other),
+    ] {
+        let (error, stays) = after(error, current);
+        assert!(
+            matches!(&error, RestoreError::DiskFull { left: Some(left), .. } if *left == made),
+            "{error:?}"
+        );
+        assert!(stays, "in doubt the new backup stays");
+    }
+
+    for error in [
+        NotReplaced::BeforeRename(failed(PermissionDenied)),
+        NotReplaced::AtRename(failed(PermissionDenied)),
+    ] {
+        let (error, stays) = after(error, current);
+        assert!(matches!(&error, RestoreError::Storage(_)), "{error:?}");
+        assert!(stays, "any other failure leaves the new backup");
+    }
+}
+
+#[tokio::test]
+async fn a_new_backup_that_cannot_be_removed_after_a_full_disk_is_named() {
+    let setup = Setup::new().await;
+    let current = identity(&setup.file()).unwrap();
+    // A folder in the place of the file: removing the file fails.
+    let made = setup.dir.path().join("made");
+    fs::create_dir(&made).unwrap();
+    let full = NotReplaced::AtRename(failed(std::io::ErrorKind::StorageFull));
+    let error = setup.database.not_replaced(full, current, &made);
+    assert!(
+        matches!(&error, RestoreError::DiskFull { left: Some(left), .. } if *left == made),
+        "{error:?}"
+    );
+}
+
 #[tokio::test]
 async fn the_backup_made_by_the_restore_holds_a_change_saved_just_before_it() {
     let setup = Setup::new().await;
@@ -260,6 +383,24 @@ async fn the_backup_made_by_the_restore_goes_to_the_data_folder_when_the_backups
         restored.before_restore.file.parent().unwrap(),
         setup.dir.path()
     );
+}
+
+#[tokio::test]
+async fn a_restore_that_cannot_remove_the_oldest_backup_made_by_a_restore_succeeds() {
+    let setup = Setup::new().await;
+    // A folder of that name, which is not removed as a file is.
+    let oldest = setup
+        .backups()
+        .join("bagang-before-restore-20240101T000000.000Z.db");
+    fs::create_dir_all(&oldest).unwrap();
+    for day in [2, 3] {
+        let name = format!("bagang-before-restore-2024010{day}T000000.000Z.db");
+        fs::write(setup.backups().join(name), "").unwrap();
+    }
+    let restored = setup.restore(&setup.backup).await.unwrap();
+    assert!(restored.before_restore.file.is_file());
+    assert_eq!(names(&setup.backups()).len(), 4);
+    assert!(oldest.is_dir());
 }
 
 #[tokio::test]
@@ -657,13 +798,18 @@ async fn a_copy_that_does_not_fit_is_a_failure_that_changes_nothing() {
     // Both are sparse, so they take no room themselves.
     let files = [
         // 8 TiB, more than the disk has free.
-        ("larger-than-the-disk", 1 << 31, "no room"),
-        // 256 MiB, more than the process started below may write to one file, which stops the copy as a disk that fills up meanwhile does.
-        ("larger-than-the-limit", 1 << 16, "File too large"),
+        ("larger-than-the-disk", 1 << 31, "disk_full", "no room"),
+        // 256 MiB, more than the process started below may write to one file. That limit stops the copy partway, and is not a full disk.
+        (
+            "larger-than-the-limit",
+            1 << 16,
+            "internal",
+            "File too large",
+        ),
     ];
     let Some(folder) = std::env::var_os(LARGE_FILES) else {
         let folder = tempfile::tempdir().unwrap();
-        for (name, pages, _) in files {
+        for (name, pages, ..) in files {
             let path = folder.path().join(name);
             fs::write(&path, header(pages, 1)).unwrap();
             let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -690,16 +836,22 @@ async fn a_copy_that_does_not_fit_is_a_failure_that_changes_nothing() {
     let setup = Setup::new().await;
     let (file, stored) = (setup.file(), keys(&setup.database).await);
     let (before, content) = (names(setup.dir.path()), fs::read(&file).unwrap());
-    for (name, _, expected) in files {
+    for (name, _, code, expected) in files {
         let large = Path::new(&folder).join(name);
         for failed in [
             setup.lost_connections(&large, None).await.map(|_| ()),
             setup.restore(&large).await.map(|_| ()),
         ] {
             let shown = format!("{failed:?}");
-            assert!(
-                matches!(failed, Err(RestoreError::Storage(_))) && shown.contains(expected),
-                "a full disk says nothing about the backup {name}: {shown}"
+            assert!(shown.contains(expected), "{name}: {shown}");
+            let answer = crate::ops::OpError::from(failed.unwrap_err());
+            assert_eq!(answer.code(), code, "{name}: {shown}");
+            assert_eq!(
+                answer
+                    .to_string()
+                    .contains(&*setup.dir.path().to_string_lossy()),
+                code == "disk_full",
+                "a full disk is named by its folder: {answer}"
             );
             assert_eq!(names(setup.dir.path()), before, "{name}");
         }
@@ -1018,6 +1170,300 @@ async fn a_backup_with_a_changed_or_missing_object_of_the_engine_is_refused_and_
     create_key(&setup.database, "after-refusal", 3)
         .await
         .unwrap();
+}
+
+/// Ways to leave a database without a batch identifier to give.
+const NO_BATCH_LEFT: [&str; 3] = [
+    "UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = 'batches'",
+    "UPDATE sqlite_sequence SET seq = 1e19 WHERE name = 'batches'",
+    // SQLite goes on from the highest identifier in the table when that is above the sequence.
+    "INSERT INTO batches (id, created_at, actor, operation) VALUES (9223372036854775807, 0, 'owner', 'create_key');
+     UPDATE sqlite_sequence SET seq = 1 WHERE name = 'batches'",
+];
+
+/// Runs `sql` on the database at `file`.
+fn damage(file: &Path, sql: &str) {
+    Connection::open(file).unwrap().execute_batch(sql).unwrap();
+}
+
+/// Leaves `left` batch identifiers to give in the database at `file`.
+fn leave_batches(file: &Path, left: i64) {
+    let seq = i64::MAX - left;
+    damage(
+        file,
+        &format!("UPDATE sqlite_sequence SET seq = {seq} WHERE name = 'batches'"),
+    );
+}
+
+/// Every row of every table of the database at `file`, without the statistics SQLite keeps for itself.
+fn content(file: &Path) -> Vec<(String, Vec<Vec<Value>>)> {
+    let conn = Connection::open(file).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_stat%' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    tables
+        .into_iter()
+        .map(|table| {
+            let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns = statement.column_count();
+            let rows = statement
+                .query_map([], |row| {
+                    (0..columns).map(|column| row.get(column)).collect()
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            (table, rows)
+        })
+        .collect()
+}
+
+/// Checks that a backup of the database as it is now, made after one more change, is restored.
+async fn assert_its_own_backup_is_restored(setup: &Setup, sql: &str) {
+    create_key(&setup.database, "after", 3).await.unwrap();
+    let own = setup.back_up_now("own", 4);
+    let restored = setup.restore(&own).await;
+    assert!(restored.is_ok(), "{sql}: {restored:?}");
+    create_key(&setup.database, "last", 5).await.unwrap();
+}
+
+/// Checks that a restore of `backup` fails for the lack of a batch identifier, not as a full disk, and changes nothing.
+async fn assert_no_batch_is_no_full_disk(setup: &Setup, backup: &Path, what: &str) {
+    let before = (content(&setup.file()), names(setup.dir.path()));
+    let restored = setup.restore(backup).await;
+    let Err(error) = restored else {
+        panic!("{what}: {restored:?}");
+    };
+    assert!(
+        matches!(&error, RestoreError::Storage(source) if !source.is_disk_full()),
+        "{what}: {error:?}"
+    );
+    assert!(
+        format!("{error:?}").contains("the restored copy has no batch identifier left"),
+        "{what}: {error:?}"
+    );
+    let after = (content(&setup.file()), names(setup.dir.path()));
+    assert_eq!(after, before, "{what}");
+    assert!(
+        !setup.backups().exists(),
+        "{what}: no backup is made before the failure"
+    );
+}
+
+#[tokio::test]
+async fn a_restore_with_no_batch_identifier_left_for_its_own_batch_changes_nothing_and_blames_no_full_disk()
+ {
+    for sql in NO_BATCH_LEFT {
+        for in_backup in [true, false] {
+            let setup = Setup::new().await;
+            // The restore writes a batch of its own for a key made after the backup.
+            create_key(&setup.database, "second", 2).await.unwrap();
+            let damaged = if in_backup {
+                setup.backup.clone()
+            } else {
+                setup.file()
+            };
+            damage(&damaged, sql);
+            assert_no_batch_is_no_full_disk(&setup, &setup.backup, &format!("{in_backup}: {sql}"))
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_step_without_a_batch_identifier_to_give_changes_nothing_and_blames_no_full_disk()
+ {
+    // With one left, the step that ends the duplicate marks takes it, and the restore's own batch finds none. With two left, the restore's own batch takes the last.
+    for left in 0..=2 {
+        let setup = Setup::new().await;
+        let older = setup.dir.path().join("older.db");
+        drop(testing::marked_folder(&older));
+        let backup = back_up(&older, &setup.dir.path().join("older"), Kind::Daily, at(1)).unwrap();
+        leave_batches(&backup, left);
+        assert_no_batch_is_no_full_disk(&setup, &backup, &format!("{left} left")).await;
+    }
+}
+
+#[tokio::test]
+async fn a_restore_whose_own_batch_takes_the_last_identifier_stops_and_the_database_still_saves_a_change()
+ {
+    for in_backup in [true, false] {
+        let setup = Setup::new().await;
+        // The restore writes a batch of its own for a key made after the backup.
+        create_key(&setup.database, "second", 2).await.unwrap();
+        let short = if in_backup {
+            setup.backup.clone()
+        } else {
+            setup.file()
+        };
+        leave_batches(&short, 1);
+        let what = format!("in the backup: {in_backup}");
+        assert_no_batch_is_no_full_disk(&setup, &setup.backup, &what).await;
+        create_key(&setup.database, "after", 3).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_restore_that_leaves_a_batch_identifier_works_and_one_more_change_is_saved() {
+    // The restore takes one identifier when it has a key to carry, and none when it has not.
+    for (key_to_carry, left) in [(true, 2), (false, 1)] {
+        for in_backup in [true, false] {
+            let setup = Setup::new().await;
+            if key_to_carry {
+                create_key(&setup.database, "second", 2).await.unwrap();
+            }
+            let short = if in_backup {
+                setup.backup.clone()
+            } else {
+                setup.file()
+            };
+            leave_batches(&short, left);
+            let what = format!("{left} left, in the backup: {in_backup}");
+            let restored = setup.restore(&setup.backup).await;
+            assert!(restored.is_ok(), "{what}: {restored:?}");
+            let change = create_key(&setup.database, "after", 3).await;
+            assert!(change.is_ok(), "{what}: {change:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_restore_with_no_key_to_carry_and_no_batch_identifier_left_changes_nothing_and_blames_no_full_disk()
+ {
+    // The restore opens its own batch before it knows whether the batch will hold a change.
+    for sql in NO_BATCH_LEFT {
+        let setup = Setup::new().await;
+        damage(&setup.backup, sql);
+        assert_no_batch_is_no_full_disk(&setup, &setup.backup, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn a_backup_with_a_high_or_unreadable_last_batch_identifier_is_restored_and_so_is_the_next_backup()
+ {
+    for sql in [
+        "UPDATE sqlite_sequence SET seq = 4611686018427387903 WHERE name = 'batches'",
+        "UPDATE sqlite_sequence SET seq = 9223372036854775797 WHERE name = 'batches'",
+        "UPDATE sqlite_sequence SET seq = 'many' WHERE name = 'batches'",
+        "UPDATE sqlite_sequence SET seq = NULL WHERE name = 'batches'",
+    ] {
+        let setup = Setup::new().await;
+        damage(&setup.backup, sql);
+        let restored = setup.restore(&setup.backup).await;
+        assert!(restored.is_ok(), "{sql}: {restored:?}");
+        assert_its_own_backup_is_restored(&setup, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn a_backup_whose_sequence_is_not_a_number_never_brings_a_used_batch_identifier_back() {
+    for seq in ["'many'", "NULL"] {
+        let setup = Setup::new().await;
+        damage(
+            &setup.backup,
+            &format!("UPDATE sqlite_sequence SET seq = {seq} WHERE name = 'batches'"),
+        );
+        for (name, minute) in [("second", 3), ("third", 4)] {
+            create_key(&setup.database, name, minute).await.unwrap();
+        }
+        let highest = || -> i64 {
+            Connection::open(setup.file())
+                .unwrap()
+                .query_row("SELECT max(id) FROM batches", [], |row| row.get(0))
+                .unwrap()
+        };
+        let used = highest();
+        let restored = setup.restore(&setup.backup).await;
+        assert!(restored.is_ok(), "{seq}: {restored:?}");
+        assert_eq!(highest(), used + 1, "{seq}: the restore's own batch");
+        create_key(&setup.database, "after", 5).await.unwrap();
+        assert_eq!(highest(), used + 2, "{seq}");
+    }
+}
+
+#[tokio::test]
+async fn the_upgrade_of_an_older_backup_never_gives_a_batch_identifier_the_replaced_database_used()
+{
+    let setup = Setup::new().await;
+    let older = setup.dir.path().join("older.db");
+    drop(testing::marked_folder(&older));
+    let backup = back_up(&older, &setup.dir.path().join("older"), Kind::Daily, at(1)).unwrap();
+    let in_backup = testing::batch_ids(&backup);
+    let names = [
+        "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+    ];
+    for (name, byte) in names.into_iter().zip(2..) {
+        create_key(&setup.database, name, byte).await.unwrap();
+    }
+    let used = *testing::batch_ids(&setup.file()).last().unwrap();
+    assert!(used > *in_backup.last().unwrap() + 1, "{used}");
+
+    setup.restore(&backup).await.unwrap();
+
+    let (kept, given): (Vec<_>, Vec<_>) = testing::batch_ids(&setup.file())
+        .into_iter()
+        .zip(testing::batches(&setup.file()))
+        .map(|(id, batch)| (id, batch.operation))
+        .partition(|(id, _)| in_backup.contains(id));
+    assert_eq!(kept.len(), in_backup.len());
+    assert_eq!(
+        given,
+        [
+            (used + 1, "end_duplicate_marks".to_owned()),
+            (used + 2, "restore".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_change_after_the_restore_of_the_oldest_schema_gets_a_batch_identifier_never_used_before()
+{
+    let setup = Setup::new().await;
+    for (name, byte) in [("second", 2), ("third", 3)] {
+        create_key(&setup.database, name, byte).await.unwrap();
+    }
+    let used = testing::batch_ids(&setup.file());
+    // It never gave a batch identifier, so SQLite keeps no sequence for it yet.
+    let oldest = setup.dir.path().join("oldest.db");
+    let mut conn = Connection::open(&oldest).unwrap();
+    upgrade::run(&mut conn, &upgrade::STEPS[..1]).unwrap();
+    drop(conn);
+    let backup = back_up(
+        &oldest,
+        &setup.dir.path().join("oldest"),
+        Kind::Daily,
+        at(1),
+    )
+    .unwrap();
+
+    setup.restore(&backup).await.unwrap();
+    create_key(&setup.database, "after", 4).await.unwrap();
+
+    let highest = *used.last().unwrap();
+    assert_eq!(
+        testing::batch_ids(&setup.file()),
+        [highest + 1, highest + 2],
+        "the restore's own batch and the change after it"
+    );
+}
+
+#[tokio::test]
+async fn a_restore_over_a_database_with_a_high_batch_identifier_leaves_one_whose_backups_are_restored()
+ {
+    for sql in [
+        "UPDATE sqlite_sequence SET seq = 4611686018427387904 WHERE name = 'batches'",
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (4611686018427387904, 0, 'owner', 'create_key')",
+    ] {
+        let setup = Setup::new().await;
+        damage(&setup.file(), sql);
+        let restored = setup.restore(&setup.backup).await;
+        assert!(restored.is_ok(), "{sql}: {restored:?}");
+        assert_its_own_backup_is_restored(&setup, sql).await;
+    }
 }
 
 #[tokio::test]

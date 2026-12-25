@@ -51,6 +51,11 @@ fn every_error() -> Vec<OpError> {
         OpError::BackupsUnreachable {
             folder: PathBuf::from("/Volumes/backup-disk"),
         },
+        OpError::DiskFull {
+            folder: PathBuf::from("/Volumes/backup-disk"),
+            left: None,
+            source: "full".into(),
+        },
         OpError::BackupInvalid {
             file: PathBuf::from("/tmp/notes.txt"),
             reason: "it is not a database",
@@ -259,6 +264,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::VersionMissing { .. }
             | OpError::VersionMismatch { .. }
             | OpError::BackupsUnreachable { .. }
+            | OpError::DiskFull { .. }
             | OpError::BackupInvalid { .. }
             | OpError::BackupNewer { .. }
             | OpError::BackupEnvironmentMismatch { .. }
@@ -380,6 +386,7 @@ fn codes_are_stable() {
             "connection_removed",
             "currency_not_usd",
             "database_newer",
+            "disk_full",
             "duplicate_of_itself",
             "exclusion_would_count_twice",
             "file_refused",
@@ -748,6 +755,78 @@ async fn a_backup_to_a_folder_that_cannot_be_reached_is_refused_with_its_code() 
 }
 
 #[test]
+fn a_full_disk_names_its_folder_and_what_to_do() {
+    let error = OpError::DiskFull {
+        folder: PathBuf::from("/Volumes/backup-disk"),
+        left: None,
+        source: "full".into(),
+    };
+    assert_eq!(
+        error.to_string(),
+        "there is not enough free space in /Volumes/backup-disk, so nothing was changed"
+    );
+    assert_eq!(
+        error.hint(),
+        "free space on the disk that holds this folder, then run the command again"
+    );
+}
+
+#[test]
+fn a_full_disk_names_the_backup_that_stays_and_never_says_nothing_was_changed_then() {
+    let folder = PathBuf::from("/data");
+    let left = Some(PathBuf::from("/data/backups/new.db"));
+    let full = || StorageError::Internal("no room".into());
+    for error in [
+        OpError::from(BackupError::DiskFull {
+            folder: folder.clone(),
+            left: left.clone(),
+            source: full(),
+        }),
+        OpError::from(RestoreError::DiskFull {
+            folder: folder.clone(),
+            left: left.clone(),
+            source: full(),
+        }),
+    ] {
+        assert_eq!(
+            error.to_string(),
+            "there is not enough free space in /data, so the command did not finish, and the backup it made stays: /data/backups/new.db"
+        );
+    }
+}
+
+#[test]
+fn a_full_disk_keeps_its_reason_for_the_log() {
+    let full = || StorageError::Internal("no room".into());
+    let folder = PathBuf::from("/data");
+    for error in [
+        OpError::from(BackupError::DiskFull {
+            folder: folder.clone(),
+            left: None,
+            source: full(),
+        }),
+        OpError::from(RestoreError::DiskFull {
+            folder: folder.clone(),
+            left: None,
+            source: full(),
+        }),
+        OpError::from(BackupError::Unreachable {
+            folder: folder.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::StorageFull, "no room"),
+        }),
+    ] {
+        let OpError::DiskFull { source, .. } = &error else {
+            panic!("{error:?}")
+        };
+        assert!(
+            crate::scheduler::sources(source.as_ref()).contains("no room"),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("no room"), "{error}");
+    }
+}
+
+#[test]
 fn a_backup_error_maps_to_its_code() {
     let code = |error: BackupError| OpError::from(error).code();
     assert_eq!(
@@ -756,6 +835,21 @@ fn a_backup_error_maps_to_its_code() {
             source: std::io::ErrorKind::NotFound.into(),
         }),
         "backups_unreachable"
+    );
+    assert_eq!(
+        code(BackupError::Unreachable {
+            folder: PathBuf::from("/x"),
+            source: std::io::ErrorKind::StorageFull.into(),
+        }),
+        "disk_full"
+    );
+    assert_eq!(
+        code(BackupError::DiskFull {
+            folder: PathBuf::from("/x"),
+            left: None,
+            source: StorageError::Internal("disk".into()),
+        }),
+        "disk_full"
     );
     assert_eq!(code(BackupError::CheckFailed), "internal");
     assert_eq!(
@@ -895,6 +989,14 @@ fn a_restore_error_maps_to_its_code() {
     assert_eq!(
         code(RestoreError::Backup(BackupError::CheckFailed)),
         "internal"
+    );
+    assert_eq!(
+        code(RestoreError::DiskFull {
+            folder: PathBuf::from("/x"),
+            left: None,
+            source: StorageError::Internal("disk".into()),
+        }),
+        "disk_full"
     );
     assert_eq!(
         code(RestoreError::Storage(StorageError::Internal("disk".into()))),
