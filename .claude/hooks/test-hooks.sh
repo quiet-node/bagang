@@ -1315,8 +1315,9 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   refused "a source file of a target outside the folder" 'printf "\n[[test]]\nname = \"far\"\npath = \"../dep/src/lib.rs\"\n" >>Cargo.toml' "$kept" "$packages"
   refused "no Cargo.lock" 'rm Cargo.lock' "$kept" "$packages"
   refused "a Cargo.lock that does not fit Cargo.toml" 'printf "\n[dependencies]\ndep = { path = \"../dep\" }\n" >>Cargo.toml' "$kept" "$packages"
-  refused "a workspace in a parent folder" 'printf "[workspace]\nmembers = [\"%s\"]\n" "${PWD##*/}" >"$work/Cargo.toml"' 'rm "$work/Cargo.toml"' "$packages"
-  refused "a workspace in a parent folder, its name with an escape" 'printf "[\"work\\\\u0073pace\"]\nmembers = [\"%s\"]\n" "${PWD##*/}" >"$work/Cargo.toml"' 'rm "$work/Cargo.toml"' "$packages"
+  # The parent has a Cargo.lock that fits, so only the place of the workspace is left to refuse.
+  refused "a workspace in a parent folder" 'printf "[workspace]\nmembers = [\"%s\"]\n" "${PWD##*/}" >"$work/Cargo.toml" && cp Cargo.lock "$work/Cargo.lock"' 'rm "$work/Cargo.toml" "$work/Cargo.lock"' "$packages"
+  refused "a workspace in a parent folder, its name with an escape" 'printf "[\"work\\\\u0073pace\"]\nmembers = [\"%s\"]\n" "${PWD##*/}" >"$work/Cargo.toml" && cp Cargo.lock "$work/Cargo.lock"' 'rm "$work/Cargo.toml" "$work/Cargo.lock"' "$packages"
   covered "a workspace of this folder alone" 'printf "\n[workspace]\n" >>Cargo.toml'
   covered "that workspace is gone" "$kept"
   refused "a symbolic link" 'ln -s /etc/hostname docs/link' 'rm docs/link' "docs/link"
