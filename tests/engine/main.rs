@@ -4,6 +4,8 @@ mod accounts;
 mod backup;
 mod bank;
 mod common;
+#[cfg(target_os = "linux")]
+mod disk_full;
 mod imports;
 mod keys;
 mod mcp;
