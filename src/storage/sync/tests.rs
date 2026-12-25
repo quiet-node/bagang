@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod correct;
+mod reachable;
 
 const TOKEN: &str = "sentinel-access-token";
 
