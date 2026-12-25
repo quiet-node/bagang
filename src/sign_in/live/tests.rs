@@ -4,7 +4,9 @@ use super::{FIRST_SYNC_TRIES, Live, POST_TRIES, Pace, report};
 use crate::key_file::PlaidKeys;
 use crate::plaid::Environment;
 use crate::plaid::sandbox::{Fail, Leg, OWNER_TRIAL};
-use crate::plaid::tests::{ACCESS_TOKEN, CLIENT_ID, Fake, Reply, Request, SECRET, fixture, serve};
+use crate::plaid::tests::{
+    ACCESS_TOKEN, CLIENT_ID, Fake, Reply, Request, SECRET, fixture, serve, serve_by_path,
+};
 use crate::secret::Secret;
 use crate::storage::testing::{add_account, add_connection, add_transaction, repair_times};
 use crate::storage::{HeldConnection, NewSignIn, SignIn, SignInKind};
@@ -263,26 +265,42 @@ async fn a_first_sync_goes_on_after_a_passing_refusal_and_passes() {
     assert_eq!(fake.requests().len(), 2);
 }
 
-/// Each connection a new owner tries first, against Plaid's answers to its connect, then `rest`: what the leg returns, and the requests it made.
-async fn trials(rest: impl Fn() -> Vec<Reply>) -> Vec<(Result<usize, Fail>, Vec<Request>)> {
+/// Each connection a new owner tries first, against Plaid's answers to its connect, then `sync` and `removal`: what the leg returns, and the requests it made. The server's watch reads the session once when it starts, at no fixed place among the other requests, so each path has its answer and those reads are left out.
+async fn trials(
+    sync: impl Fn() -> Reply,
+    removal: impl Fn() -> Reply,
+) -> Vec<(Result<usize, Fail>, Vec<Request>)> {
     let mut trials = Vec::new();
     for (_, login) in OWNER_TRIAL {
-        let mut replies = vec![
-            created(LATER),
-            Reply::ok(fixture("link_token_get_waiting.json")),
-            Reply::ok(r#"{"public_token": "public-sandbox-1", "request_id": "request-1"}"#),
-            Reply::ok(fixture("item_public_token_exchange.json")),
-            Reply::ok(fixture("accounts_get.json")),
-        ];
-        replies.extend(rest());
-        let fake = serve(replies).await;
-        // The watch waits longer than the test, as in the round trip, so it takes none of the answers.
+        let fake = serve_by_path(vec![
+            ("/link/token/create", created(LATER)),
+            (
+                "/link/token/get",
+                Reply::ok(fixture("link_token_get_waiting.json")),
+            ),
+            (
+                "/sandbox/public_token/create",
+                Reply::ok(r#"{"public_token": "public-sandbox-1", "request_id": "request-1"}"#),
+            ),
+            (
+                "/item/public_token/exchange",
+                Reply::ok(fixture("item_public_token_exchange.json")),
+            ),
+            ("/accounts/get", Reply::ok(fixture("accounts_get.json"))),
+            ("/transactions/sync", sync()),
+            ("/item/remove", removal()),
+        ])
+        .await;
+        // The watch waits longer than the test after its first read, as in the round trip.
         let pace = Pace {
             watch: Duration::from_secs(3600),
             ..FAST
         };
         let mut live = Live::with(fake.client(), pace, |_| {}).unwrap();
-        trials.push((live.trial(login).await, fake.requests()));
+        let refused = live.trial(login).await;
+        let mut requests = fake.requests();
+        requests.retain(|request| request.path != "/link/token/get");
+        trials.push((refused, requests));
     }
     trials
 }
@@ -290,12 +308,10 @@ async fn trials(rest: impl Fn() -> Vec<Reply>) -> Vec<(Result<usize, Fail>, Vec<
 #[tokio::test]
 async fn a_trial_connects_its_bank_counts_the_refused_amounts_and_removes_the_connection() {
     let bought = |id, amount| transaction(id, amount, false).replace("acc-1", "account-checking-1");
-    let trials = trials(|| {
-        vec![
-            page(&[bought("tx-1", "12.34"), bought("tx-2", "12.3456")], &[]),
-            Reply::ok(fixture("item_remove.json")),
-        ]
-    })
+    let trials = trials(
+        || page(&[bought("tx-1", "12.34"), bought("tx-2", "12.3456")], &[]),
+        || Reply::ok(fixture("item_remove.json")),
+    )
     .await;
     let mut banks = Vec::new();
     for (refused, requests) in trials {
@@ -305,7 +321,6 @@ async fn a_trial_connects_its_bank_counts_the_refused_amounts_and_removes_the_co
             paths,
             [
                 "/link/token/create",
-                "/link/token/get",
                 "/sandbox/public_token/create",
                 "/item/public_token/exchange",
                 "/accounts/get",
@@ -314,23 +329,21 @@ async fn a_trial_connects_its_bank_counts_the_refused_amounts_and_removes_the_co
             ]
         );
         assert_eq!(
-            requests[2].body["options"]["override_username"],
+            requests[1].body["options"]["override_username"],
             "user_good"
         );
         assert_eq!(
-            requests[6].body["access_token"],
+            requests[5].body["access_token"],
             "access-token-placeholder-1"
         );
-        banks.push(requests[2].body["institution_id"].clone());
+        banks.push(requests[1].body["institution_id"].clone());
     }
     assert_eq!(banks, ["ins_109508", "ins_127287"]);
 }
 
 #[tokio::test]
 async fn a_trial_whose_sync_is_refused_names_that_refusal_and_still_removes_the_connection() {
-    for (refused, requests) in
-        trials(|| vec![invalid(), Reply::ok(fixture("item_remove.json"))]).await
-    {
+    for (refused, requests) in trials(invalid, || Reply::ok(fixture("item_remove.json"))).await {
         assert_eq!(refused.unwrap_err().code(), "INVALID_FIELD");
         assert_eq!(requests.last().unwrap().path, "/item/remove");
     }
@@ -339,7 +352,7 @@ async fn a_trial_whose_sync_is_refused_names_that_refusal_and_still_removes_the_
 #[tokio::test]
 async fn a_trial_whose_connection_is_not_removed_fails() {
     let bought = transaction("tx-1", "12.34", false).replace("acc-1", "account-checking-1");
-    for (refused, _) in trials(|| vec![page(std::slice::from_ref(&bought), &[]), invalid()]).await {
+    for (refused, _) in trials(|| page(std::slice::from_ref(&bought), &[]), invalid).await {
         assert_eq!(refused.unwrap_err().code(), "INVALID_FIELD");
     }
 }
