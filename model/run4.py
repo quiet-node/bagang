@@ -133,7 +133,15 @@ def main():
     it = walks(int(args[0]), int(args[1]), int(args[2])) if mode == 'rnd' else c.walks(int(args[0]), int(args[1]), int(args[2])) if mode == 'old' else named(args[0]) if mode == 'set' else c.states(c.start(args[1]), True, int(args[0]), int(args[2]), int(args[3]))
     n, held, bad, short, ids = 0, Counter(), Counter(), {}, set()
     low, seen = set(), set()
+    pins = {}      # the rows known before the run: rule, kind of row and history, with every total
+    if os.environ.get('PINS'):
+        for line in open(os.environ['PINS']): x = json.loads(line); pins[(x['rule'], x['what'], '; '.join(x['log']))] = x['totals']
+    met, new_rows = set(), []
     def note(k, what, v, w):
+        if pins and ('BELOW' in what or kind(w, k, what, v) == 'NOT EXPLAINED'):
+            key = (k, what, '; '.join(w.log)); now = {r: {str(a): x for a, x in e.totals().items() if x} for r, e in w.eng.items()}
+            if pins.get(key) == now: met.add(key); return
+            if key not in new_rows: new_rows.append(key)
         q = (k, what, kind(w, k, what, v) + (', NOT ABOVE THE REAL PURCHASES' if 'above' in what and isinstance(v, tuple) and v[1] <= bought(w, v[0]) else '')); bad[q] += 1
         if 'BELOW' in what: low.add('; '.join(w.log))
         if os.environ.get('FOUND') and ('BELOW' in what or q[2] == 'NOT EXPLAINED') and (k, what, '; '.join(w.log)) not in seen:
@@ -153,6 +161,10 @@ def main():
     print('second checker', json.dumps(c.TWO))
     print('BELOW THE BANK', sum(v for q, v in bad.items() if 'BELOW' in q[1] and q[0] != 'main'), '| main', sum(v for q, v in bad.items() if 'BELOW' in q[1] and q[0] == 'main'), '| NOT EXPLAINED', sum(v for q, v in bad.items() if q[2] == 'NOT EXPLAINED'))
     print('HISTORIES BELOW', len(low))
+    if pins:
+        gone = sorted(set(pins) - met); print('PINNED', len(met), 'of', len(pins), '| NEW', len(new_rows), '| GONE', len(gone), '|')
+        for word, rows in (('NEW', new_rows), ('GONE', gone)):
+            for r in rows[:3]: print('  ', word, *r, sep=' | ')
     print('LOWER THAN THE REPLAY FROM THE START', sum(v for q, v in bad.items() if 'lower than' in q[1]))
     for q, v in sorted(bad.items()): print('  %-7s %-42s %-8d %s' % (q[0], q[1], v, q[2]))
     for q, (v, log) in sorted(short.items()): print('SHORTEST', q[0], '|', q[1], '|', q[2][:13], '|', v, '|', '; '.join(log))
