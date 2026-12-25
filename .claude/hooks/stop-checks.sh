@@ -51,7 +51,7 @@ build_limit=${BAGANG_STOP_BUILD_LIMIT:-1200}
 note=
 
 # The variables of a session and its terminal do not reach the checks, so a pass counts in the next session too.
-unset "${!CLAUDE@}" "${!TERM@}" "${!TMUX@}" "${!SSH_C@}" "${!XDG_SESSION_@}" AI_AGENT BAGANG_CARGO_LOCK_WAIT BAGANG_STOP_BUILD_LIMIT BROWSER BUN_ENABLE_CRASH_REPORTING COLORTERM COLUMNS COREPACK_ENABLE_AUTO_PIN DEBUGINFOD_URLS GIT_EDITOR INVOCATION_ID LINES NoDefaultCurrentDirectoryInExePath OLDPWD SSH_TTY
+unset "${!CLAUDE@}" "${!SSH_@}" "${!TERM@}" "${!TMUX@}" "${!XDG_SESSION_@}" AI_AGENT BAGANG_CARGO_LOCK_WAIT BAGANG_STOP_BUILD_LIMIT BROWSER BUN_ENABLE_CRASH_REPORTING COLORTERM COLUMNS COREPACK_ENABLE_AUTO_PIN DBUS_SESSION_BUS_ADDRESS DEBUGINFOD_URLS GIT_EDITOR INVOCATION_ID LINES NoDefaultCurrentDirectoryInExePath OLDPWD
 SHLVL=1
 
 # answer <message for the owner> [reason that sends the agent back]: prints the hook's decision, with the note in front of the message, and ends the hook.
@@ -116,17 +116,18 @@ tests=(test --locked)
 
 # state <commands>: prints a key for what the checks read, a hash that changes when any of it changes. When something unusual is there, or cannot be read, it prints the reason instead and fails, and the checks run.
 # Every file counts with its size, times, and inode. The system sets the change time (%C) at each write, so a file that was changed and changed back counts as changed, and no content is read. Files that git ignores or takes as unchanged count too; only .git and target are left out.
-# Not in the key: the sources that cargo downloaded, a source file that includes a path outside the repository, the programs and libraries of the system except cc, the umask and the limits of the process, a write through a memory map, whose time the system can set late, and the clock.
+# Nothing else is in the key, for example the sources that cargo downloaded, any other file outside the repository that a build or a test reads, the other programs and the libraries of the system, the umask and the limits of the process, a write through a memory map, whose time the system can set late, the network, and the clock.
+# What comes and goes outside the folder during the run is not noticed, such as a cargo configuration file, a Cargo.toml, or an override of rustup.
 state() (
   set -o pipefail
   no() { echo "$1" && exit 1; }
   # The content behind a link, and a whole worktree inside this one, are not covered.
   odd=$(find . \( -path ./.git -o -path ./target \) -prune -o \( -type l -o -path './.claude/worktrees/*' \) -print -quit)
   [ -z "$odd" ] || no "the hook does not cover $odd"
-  # Any other variable could name a program or a file that is not in the key. Bash sets the first four, the same way each time.
+  # Any other variable could name a program or a file that is not in the key. Bash sets the first three, the same way each time.
   while IFS= read -r -d '' v; do
     case ${v%%=*} in
-      _ | OLDPWD | PWD | SHLVL | CARGO_HOME | DBUS_SESSION_BUS_ADDRESS | HOME | LANG | LC_* | LOGNAME | PATH | RUSTUP_HOME | SHELL | SSH_AUTH_SOCK | TMPDIR | USER | XDG_DATA_DIRS | XDG_RUNTIME_DIR) ;;
+      _ | PWD | SHLVL | CARGO_HOME | HOME | LANG | LC_* | LOGNAME | PATH | RUSTUP_HOME | SHELL | TMPDIR | USER | XDG_DATA_DIRS | XDG_RUNTIME_DIR) ;;
       *) no "the hook does not cover the variable ${v%%=*}" ;;
     esac
   done < <(env -0)
@@ -144,9 +145,11 @@ state() (
   cargo metadata --format-version 1 --locked --offline | jq -e --arg d "$PWD" 'def inside: startswith($d + "/") and (contains("/../") or startswith($d + "/target/") or startswith($d + "/.git/") | not);
     .workspace_root == $d and all(.packages[]; if .source then .source | startswith("registry+https://") else all(.manifest_path, .targets[].src_path; inside) end)' >/dev/null ||
     no "cargo cannot list the packages from Cargo.lock without the network, or one of them is neither in this folder nor from a registry"
+  # Every place counts where cargo can find a program that it starts, and it looks in its own folder too.
+  IFS=$'\n' read -r -d '' -a programs < <(PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" type -aP cargo rustc rustdoc cargo-clippy clippy-driver cc)
   {
     printf '%s\0' "$@" "" && env -0 | LC_ALL=C sort -z &&
-      find -L "$0" "$(type -P cargo)" "$(type -P rustc)" "$(type -P cargo-clippy)" "$(type -P cc)" "$tools" -type f -printf '%p %s %T@ %C@ %i\0' | LC_ALL=C sort -z &&
+      find -L "$0" "$tools" "${programs[@]}" -type f -printf '%p %s %T@ %C@ %i\0' | LC_ALL=C sort -z &&
       find . \( -path ./.git -o -path ./target \) -prune -o -printf '%p %y %s %T@ %C@ %i\0' | LC_ALL=C sort -z
   } | sha256sum || no "the hook cannot read every file or the toolchain, or this system has no GNU find"
 )

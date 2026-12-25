@@ -1189,7 +1189,7 @@ cp "$hooks_dir/stop-checks.sh" "$here/"
 : >"$own/sysroot/lib/librustc.so"
 printf '#!/usr/bin/env bash\nown="%s"\n[ "$1" != metadata ] || [[ " $* " == *" --offline "* ]] || exit 1\n[ "$1" != metadata ] || RUSTC="%s/bin/rustc" exec "%s/bin/cargo" "$@"\necho "$*" >>"$own/runs"\n. "$own/does"\n' "$own" "$real_sysroot" "$real_sysroot" >"$bin/cargo"
 printf '#!/usr/bin/env bash\nown="%s"\ncase "$*" in "--print sysroot") echo "$own/sysroot" ;; *) exit 1 ;; esac\n' "$own" >"$bin/rustc"
-printf '#!/bin/sh\n' | tee "$bin/cargo-clippy" >"$bin/cc"
+printf '#!/bin/sh\n' | tee "$bin/rustdoc" "$bin/cargo-clippy" "$bin/clippy-driver" >"$bin/cc"
 chmod +x "$bin"/*
 : >"$own/does"
 # The hook gives no key while a variable is set that it does not know, so these cases run with a few known ones only, whatever is set where this file runs.
@@ -1238,7 +1238,8 @@ not_recorded() {
   stops "$1: the next stop on the same state" 2
 }
 
-if find --version 2>/dev/null | grep -q GNU; then
+# With GNU find the hook gives a key only when there is a timeout command, and the cases set times that only some versions of touch can read.
+if find --version 2>/dev/null | grep -q GNU && command -v timeout >/dev/null 2>&1 && touch -d '1 minute ago' "$own/does" 2>/dev/null; then
   printf '*.local\n' >>.git/info/exclude
   # The index is up to date with files older than it, so git itself has no reason to write it again.
   find . -path ./.git -prune -o -type f -exec touch -d '1 minute ago' {} +
@@ -1257,12 +1258,12 @@ if find --version 2>/dev/null | grep -q GNU; then
   covered "a file with an old time and the same content" 'touch -d "2 hours ago" src/a.rs'
   git -c user.name=t -c user.email=t@t.invalid commit -q -a -m change
   stops "the same files, committed" 0
-  CLAUDE_TEST=1 TERM_NEW=1 COLUMNS=1 SHLVL=7 stops "other variables of the session" 0
+  CLAUDE_TEST=1 TERM_NEW=1 COLUMNS=1 SHLVL=7 SSH_AUTH_SOCK=1 stops "other variables of the session" 0
   bump
   echo 'env >>"$own/env"' >"$own/does"
-  CLAUDE_TEST=1 AI_AGENT=1 INVOCATION_ID=1 OLDPWD=/ SHLVL=7 TERM=1 TERM_NEW=1 COLUMNS=1 LINES=1 SSH_CLIENT=1 GIT_EDITOR=1 BUN_ENABLE_CRASH_REPORTING=1 BAGANG_CARGO_LOCK_WAIT=30 BAGANG_STOP_BUILD_LIMIT=90 stops "a run with variables of the session" 2
+  CLAUDE_TEST=1 AI_AGENT=1 INVOCATION_ID=1 OLDPWD=/ SHLVL=7 TERM=1 TERM_NEW=1 COLUMNS=1 LINES=1 SSH_CLIENT=1 SSH_AUTH_SOCK=1 DBUS_SESSION_BUS_ADDRESS=1 GIT_EDITOR=1 BUN_ENABLE_CRASH_REPORTING=1 BAGANG_CARGO_LOCK_WAIT=30 BAGANG_STOP_BUILD_LIMIT=90 stops "a run with variables of the session" 2
   : >"$own/does"
-  seen=$(grep -E '^(CLAUDE|AI_AGENT|INVOCATION_ID|OLDPWD|SHLVL=[5-9]|TERM|COLUMNS|LINES|SSH_|GIT_|BUN_|BAGANG_)' "$own/env")
+  seen=$(grep -E '^(CLAUDE|AI_AGENT|INVOCATION_ID|OLDPWD|SHLVL=[5-9]|TERM|COLUMNS|LINES|SSH_|DBUS_|GIT_|BUN_|BAGANG_)' "$own/env")
   grep -q '^HOME=' "$own/env" && [ -z "$seen" ] && code=0 || code=1
   out=
   err="variables that reach the checks: $seen"
@@ -1299,9 +1300,13 @@ if find --version 2>/dev/null | grep -q GNU; then
   refused "a function is exported" 'cc() { :; } && export -f cc' 'unset -f cc' "the variable BASH_FUNC_cc"
 
   echo "-- toolchain"
-  for p in cargo rustc cargo-clippy cc; do
+  for p in cargo rustc rustdoc cargo-clippy clippy-driver cc; do
     covered "another $p" 'printf "# other\n" >>"$bin/$p"'
   done
+  # cargo looks there first when that folder is not on the PATH, and else in the order of the PATH.
+  covered "a cargo-clippy in the program folder of cargo" 'mkdir "$HOME/.cargo/bin" && cp "$bin/cargo-clippy" "$HOME/.cargo/bin/"'
+  covered "another one on the PATH beside it" 'printf "# other\n" >>"$bin/cargo-clippy"'
+  covered "it is gone" 'rm -r "$HOME/.cargo/bin"'
   covered "another program in the toolchain" 'echo 2 >"$own/sysroot/bin/cargo"'
   covered "another library in the toolchain" 'echo 2 >"$own/sysroot/lib/librustc.so"'
   mkdir -p "$own/sysroot/lib/rustlib/x/lib"
@@ -1330,6 +1335,7 @@ if find --version 2>/dev/null | grep -q GNU; then
     refused "cargo $f in the home folder" ': >"$HOME/.cargo/$f"' 'rm "$HOME/.cargo/$f"' "cargo configuration"
   done
   covered "CARGO_HOME is set" 'mkdir "$own/cargo"; export CARGO_HOME="$own/cargo"'
+  covered "a cargo-clippy in the program folder of CARGO_HOME" 'mkdir "$CARGO_HOME/bin" && cp "$bin/cargo-clippy" "$CARGO_HOME/bin/"'
   refused "cargo config.toml in CARGO_HOME" ': >"$CARGO_HOME/config.toml"' 'rm "$CARGO_HOME/config.toml"' "cargo configuration"
   covered "CARGO_HOME is gone" 'unset CARGO_HOME'
   refused "neither HOME nor CARGO_HOME is set" 'unset HOME' 'export HOME="$own/home"' "neither CARGO_HOME nor HOME"
@@ -1396,9 +1402,7 @@ if find --version 2>/dev/null | grep -q GNU; then
   echo "-- which run counts"
   not_recorded "clippy failed" '[ "$1" != clippy ]'
   not_recorded "the tests failed" '[ "$1" != test ]'
-  if command -v timeout >/dev/null 2>&1; then
-    not_recorded "the build limit ran out" '[ "$1" != test ] || kill -KILL $$'
-  fi
+  not_recorded "the build limit ran out" '[ "$1" != test ] || kill -KILL $$'
   not_recorded "a file changed during the run" '[ "$1" != clippy ] || echo 1 >docs/during'
   not_recorded "a file changed and changed back during the run" 'case $1 in clippy) cp src/a.rs "$own/a.rs"; echo broken >>src/a.rs ;; test) cp "$own/a.rs" src/a.rs ;; esac'
   not_recorded "a file was touched during the run" '[ "$1" != clippy ] || touch src/b.rs'
@@ -1427,7 +1431,7 @@ if find --version 2>/dev/null | grep -q GNU; then
   : >"$own/runs"
   run stop-checks.sh "$(stop false "$own/copy")"
   [ $(($(wc -l <"$own/runs"))) -eq 2 ] && code=0 || code=1
-  check "the same files and record in another folder: the checks run" 0 stdout ""
+  check "the same files and record in another folder: the checks run" 0 stdout "$passed"
 
   if command -v flock >/dev/null 2>&1; then
     echo "-- two stops, one lock"
@@ -1462,6 +1466,8 @@ if find --version 2>/dev/null | grep -q GNU; then
     cp "$work/a.kept" src/a.rs
     stops "the state before that wait" 2
   fi
+elif find --version 2>/dev/null | grep -q GNU; then
+  echo "skip  the cases of a pass on record: they need the commands timeout and touch of a Linux system"
 else
   stops "no GNU find here" 2 "Stop checks cannot be skipped"
   stops "no GNU find here, repeated" 2 "Stop checks cannot be skipped"
