@@ -1,0 +1,6 @@
+src/client.rs:299:5: replace bank -> anyhow::Result<ExitCode> with Ok(Default::default())
+src/storage/sync/correct.rs:211:65: replace < with <= in History::removed_before
+src/storage/sync/correct.rs:882:51: replace != with == in Journal<'_>::earlier
+src/storage/sync/correct.rs:918:38: replace || with && in Journal<'_>::move_categories
+src/storage/sync/correct.rs:922:57: replace || with && in Journal<'_>::move_categories
+src/storage/sync/correct.rs:934:47: replace || with && in Journal<'_>::move_categories

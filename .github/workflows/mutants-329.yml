@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        shard: [0, 1, 2, 3, 4, 5]
+        shard: [pins, guard, 0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,29 +33,65 @@ jobs:
           # A mutant can make a loop that fills the memory: the test process then aborts, and the mutant counts as caught.
           ulimit -v 6291456
           git diff 4b465b7 HEAD -- src ':(exclude)**/tests.rs' ':(exclude)**/tests/**' ':(exclude)src/storage/testing.rs' > "$RUNNER_TEMP/mutants.diff"
-          counts() {
-            for kind in caught missed timeout unviable; do echo "$1 $kind $(cat "mutants.out/$kind.txt" 2>/dev/null | wc -l)"; done
-            sed "s/^/$1 MISSED /" mutants.out/missed.txt; sed "s/^/$1 TIMEOUT /" mutants.out/timeout.txt
+          cat > "$RUNNER_TEMP/names.py" <<'PY'
+          import re, sys
+          for name in sys.stdin.read().splitlines():
+              print("--re=^" + re.sub(r"([\\.^$*+?{}\[\]|()&<>=!-])", lambda found: "\\x%02x" % ord(found[1]), name) + "$")
+          PY
+          # Runs the mutants named in the file $2 with the tests given after it, and is red unless each one gets a verdict.
+          try() {
+            pass=$1 names=$2 limit=$3; shift 3
+            want=$(wc -l < "$names"); [ "$want" = 0 ] && return 0
+            mapfile -t only < <(python3 "$RUNNER_TEMP/names.py" < "$names")
+            run=(cargo mutants --colors=never --in-diff "$RUNNER_TEMP/mutants.diff" --no-shuffle "${only[@]}" -o "$pass")
+            found=$("${run[@]}" --list | wc -l)
+            timeout "$limit" "${run[@]}" --caught --unviable --cargo-arg=--locked "$@"
+            echo "$pass exit $?"
+            done=0
+            for kind in caught missed timeout unviable; do
+              n=$(cat "$pass/mutants.out/$kind.txt" 2>/dev/null | wc -l); done=$((done + n)); echo "$pass $kind $n"
+            done
+            sed "s/^/$pass MISSED /" "$pass/mutants.out/missed.txt"; sed "s/^/$pass TIMEOUT /" "$pass/mutants.out/timeout.txt"
+            echo "$pass wanted $want found $found decided $done"
+            [ "$want" = "$found" ] && [ "$want" = "$done" ]
           }
-          common=(--caught --unviable --colors=never --cargo-arg=--locked --in-diff "$RUNNER_TEMP/mutants.diff" --no-shuffle --shard "$SHARD/6")
-          C=storage::sync::tests::correct
-          # The five tests that take over a minute run in the second pass only.
-          timeout 50m cargo mutants "${common[@]}" --timeout 240 -- --lib -- $C storage::accounts storage::sign_in storage::owner_undo storage::journal ops:: client:: server:: \
-            --skip $C::corrections_among_accounts --skip $C::corrections_of_accounts_listed --skip $C::corrections_of_three_connections \
-            --skip $C::every_kind_of_statement_reads --skip $C::no_order_of_corrections
-          echo "FIRST exit $?"
-          counts FIRST
-          if [ -s mutants.out/missed.txt ] || [ -s mutants.out/timeout.txt ]; then
-            timeout 28m cargo mutants "${common[@]}" --iterate --timeout 900
-            echo "SECOND exit $?"
-            counts SECOND
+          mkdir related every
+          # The judge itself: a baseline that fails and a pass that is cut off must both be red.
+          if [ "$SHARD" = guard ]; then
+            head -2 .github/trial/mutants-survived.txt > two.txt
+            red=0
+            try related two.txt 20m --timeout 240 -- --lib -- the_engine_counts_what_the_model_counts && { echo "GUARD a failed baseline passed"; red=1; }
+            try every two.txt 20s --timeout 240 -- --lib -- storage::sync::tests::correct::the_answer && { echo "GUARD a pass that was cut off passed"; red=1; }
+            echo "GUARD red=$red"; exit $red
           fi
-          grep -q "^" mutants.out/missed.txt mutants.out/timeout.txt && exit 1 || exit 0
+          awk -v s="$SHARD" 'NR % 6 == s' .github/trial/mutants-left.txt > left.txt
+          awk -v s="$SHARD" 'NR % 6 == s' .github/trial/mutants-survived.txt > again.txt
+          C=storage::sync::tests::correct
+          new=(a_purchase_keeps_its_own_category_on_a_copy a_purchase_changed_after_a_correction_returns a_correction_of_a_purchase_with_no_category)
+          skip=(); for name in "${new[@]}"; do skip+=(--skip "$C::$name"); done
+          # The new tests alone, on the real code and on each mutant that survived.
+          if [ "$SHARD" = pins ]; then
+            cargo test --locked --lib -- "${new[@]}" 2>&1 | tail -40
+            grep sync/correct.rs .github/trial/mutants-survived.txt | grep -v ':211:' > pins.txt
+            try related pins.txt 60m --timeout 240 -- --lib -- "${new[@]}"; red=$?
+            for log in related/mutants.out/log/*; do echo "PIN $log"; grep -aE "^test .*FAILED|left: |right: |panicked at src" "$log"; done
+            [ -s related/mutants.out/missed.txt ] && red=1
+            exit $red
+          fi
+          red=0
+          try related left.txt 35m --timeout 240 -- --lib -- $C storage::accounts storage::sign_in storage::owner_undo storage::journal ops:: client:: server:: \
+            --skip $C::corrections_among_accounts --skip $C::corrections_of_accounts_listed --skip $C::corrections_of_three_connections \
+            --skip $C::every_kind_of_statement_reads --skip $C::no_order_of_corrections "${skip[@]}" || red=1
+          cat related/mutants.out/missed.txt >> again.txt
+          # The test of the model reads its histories from a file that only the trial has.
+          try every again.txt 50m --timeout 900 -- -- --skip the_engine_counts_what_the_model_counts "${skip[@]}" || red=1
+          [ -s every/mutants.out/missed.txt ] && red=1
+          exit $red
       - name: Keep the verdicts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verdicts-${{ matrix.shard }}
           path: |
-            mutants.out*/*.txt
-            mutants.out*/outcomes.json
+            */mutants.out/*.txt
+            */mutants.out/outcomes.json

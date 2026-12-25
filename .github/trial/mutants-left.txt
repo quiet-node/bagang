@@ -1,0 +1,73 @@
+src/ops.rs:582:9: replace OpError::code -> &'static str with ""
+src/ops.rs:582:9: replace OpError::code -> &'static str with "xyzzy"
+src/ops.rs:668:9: replace OpError::hint -> Cow<'static, str> with Cow::Borrowed("")
+src/ops.rs:668:9: replace OpError::hint -> Cow<'static, str> with Cow::Owned("".to_owned())
+src/ops.rs:668:9: replace OpError::hint -> Cow<'static, str> with Cow::Borrowed("xyzzy")
+src/ops.rs:668:9: replace OpError::hint -> Cow<'static, str> with Cow::Owned("xyzzy".to_owned())
+src/ops.rs:964:9: replace <impl From<StorageError> for OpError>::from -> Self with Default::default()
+src/server.rs:350:5: replace http_status -> StatusCode with Default::default()
+src/ops/bank.rs:325:5: replace bank_accounts -> Result<BankAccounts, OpError> with Ok(Default::default())
+src/ops/bank.rs:340:5: replace correct_account -> Result<CorrectedAccount, OpError> with Ok(Default::default())
+src/server/owner.rs:30:5: replace router -> Router with Default::default()
+src/server/owner.rs:442:5: replace bank_accounts -> Response with Default::default()
+src/server/owner.rs:450:5: replace correct_account -> Response with Default::default()
+src/storage/accounts.rs:40:9: replace Account::stored -> rusqlite::Result<Self> with Ok(Default::default())
+src/storage/accounts.rs:63:9: replace Journal<'_>::give_bank_account -> Result<(), StorageError> with Ok(())
+src/storage/accounts.rs:84:9: replace Journal<'_>::set_feed -> Result<(), StorageError> with Ok(())
+src/storage/sync/correct.rs:217:9: replace History::held -> Option<i64> with Some(-1)
+src/storage/sync/correct.rs:229:9: replace History::link with ()
+src/storage/sync/correct.rs:251:9: replace History::transaction with ()
+src/storage/sync/correct.rs:279:9: replace History::is_word -> bool with true
+src/storage/sync/correct.rs:279:9: replace History::is_word -> bool with false
+src/storage/sync/correct.rs:281:13: replace && with || in History::is_word
+src/storage/sync/correct.rs:280:9: delete ! in History::is_word
+src/storage/sync/correct.rs:283:53: replace == with != in History::is_word
+src/storage/sync/correct.rs:288:9: replace History::close -> Result<(), StorageError> with Ok(())
+src/storage/sync/correct.rs:300:27: replace == with != in History::close
+src/storage/sync/correct.rs:304:27: replace != with == in History::close
+src/storage/sync/correct.rs:320:16: delete ! in History::close
+src/storage/sync/correct.rs:327:61: replace != with == in History::close
+src/storage/sync/correct.rs:342:9: replace History::close_correction with ()
+src/storage/sync/correct.rs:356:54: replace == with != in History::close_correction
+src/storage/sync/correct.rs:364:17: replace && with || in History::close_correction
+src/storage/sync/correct.rs:364:26: replace == with != in History::close_correction
+src/storage/sync/correct.rs:378:9: replace History::unsure -> Result<BTreeSet<AccountId>, StorageError> with Ok(BTreeSet::new())
+src/storage/sync/correct.rs:504:47: replace != with == in Reader<'_>::bank_accounts
+src/storage/sync/correct.rs:516:25: replace && with || in Reader<'_>::bank_accounts
+src/storage/sync/correct.rs:515:25: replace && with || in Reader<'_>::bank_accounts
+src/storage/sync/correct.rs:514:25: replace && with || in Reader<'_>::bank_accounts
+src/storage/sync/correct.rs:513:31: replace != with == in Reader<'_>::bank_accounts
+src/storage/sync/correct.rs:514:58: replace || with && in Reader<'_>::bank_accounts
+src/storage/sync/correct.rs:515:37: replace || with && in Reader<'_>::bank_accounts
+src/storage/sync/correct.rs:515:40: delete ! in Reader<'_>::bank_accounts
+src/storage/sync/correct.rs:516:28: delete ! in Reader<'_>::bank_accounts
+src/storage/sync/correct.rs:544:9: replace Journal<'_>::correct_account -> Result<Corrected, StorageError> with Ok(Default::default())
+src/storage/sync/correct.rs:710:69: replace == with != in Journal<'_>::replay
+src/storage/sync/correct.rs:735:9: replace Journal<'_>::end_with_removals -> Result<(), StorageError> with Ok(())
+src/storage/sync/correct.rs:750:9: replace Journal<'_>::say_again -> Result<(), StorageError> with Ok(())
+src/storage/sync/correct.rs:773:17: delete field account from struct Facts expression in Journal<'_>::say_again
+src/storage/sync/correct.rs:787:58: replace || with && in Journal<'_>::say_again
+src/storage/sync/correct.rs:787:73: replace > with == in Journal<'_>::say_again
+src/storage/sync/correct.rs:787:73: replace > with < in Journal<'_>::say_again
+src/storage/sync/correct.rs:787:73: replace > with >= in Journal<'_>::say_again
+src/storage/sync/correct.rs:822:9: replace Journal<'_>::earlier -> Result<Option<Held>, StorageError> with Ok(None)
+src/storage/sync/correct.rs:822:9: replace Journal<'_>::earlier -> Result<Option<Held>, StorageError> with Ok(Some(Default::default()))
+src/storage/sync/correct.rs:862:33: replace || with && in Journal<'_>::earlier
+src/storage/sync/correct.rs:862:60: replace && with || in Journal<'_>::earlier
+src/storage/sync/correct.rs:862:80: replace != with == in Journal<'_>::earlier
+src/storage/sync/correct.rs:869:49: replace && with || in Journal<'_>::earlier
+src/storage/sync/correct.rs:939:78: replace == with != in Journal<'_>::move_categories
+src/storage/sync/correct.rs:941:16: delete ! in Journal<'_>::move_categories
+src/storage/sync/correct.rs:954:9: replace Journal<'_>::end_report -> Result<Option<Purchase>, StorageError> with Ok(None)
+src/storage/sync/correct.rs:954:9: replace Journal<'_>::end_report -> Result<Option<Purchase>, StorageError> with Ok(Some(Default::default()))
+src/storage/sync/correct.rs:956:37: replace && with || in Journal<'_>::end_report
+src/storage/sync/correct.rs:969:9: replace Journal<'_>::reported_on -> Result<Option<TransactionId>, StorageError> with Ok(None)
+src/storage/sync/correct.rs:969:9: replace Journal<'_>::reported_on -> Result<Option<TransactionId>, StorageError> with Ok(Some(Default::default()))
+src/storage/sync/correct.rs:971:37: replace && with || in Journal<'_>::reported_on
+src/storage/sync/correct.rs:977:9: replace Journal<'_>::newest_link -> Result<i64, StorageError> with Ok(0)
+src/storage/sync/correct.rs:977:9: replace Journal<'_>::newest_link -> Result<i64, StorageError> with Ok(1)
+src/storage/sync/correct.rs:977:9: replace Journal<'_>::newest_link -> Result<i64, StorageError> with Ok(-1)
+src/storage/sync/correct.rs:987:5: replace history -> Result<History, StorageError> with Ok(Default::default())
+src/storage/sync/correct.rs:1036:18: replace != with == in history
+src/storage/sync/correct.rs:1051:45: replace && with || in history
+src/storage/sync/correct.rs:1051:48: delete ! in history
