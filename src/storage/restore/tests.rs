@@ -1194,52 +1194,72 @@ async fn assert_its_own_backup_is_restored(setup: &Setup, sql: &str) {
     create_key(&setup.database, "last", 5).await.unwrap();
 }
 
+/// Checks that a restore of `backup` fails for the lack of a batch identifier, not as a full disk, and changes nothing.
+async fn assert_no_batch_is_no_full_disk(setup: &Setup, backup: &Path, what: &str) {
+    let before = (keys(&setup.database).await.len(), names(setup.dir.path()));
+    let error = setup.restore(backup).await.unwrap_err();
+    assert!(
+        matches!(&error, RestoreError::Storage(source) if !source.is_disk_full()),
+        "{what}: {error:?}"
+    );
+    let after = (keys(&setup.database).await.len(), names(setup.dir.path()));
+    assert_eq!(after, before, "{what}");
+    assert!(
+        !setup.backups().exists(),
+        "{what}: no backup is made before the failure"
+    );
+}
+
 #[tokio::test]
-async fn a_backup_with_no_batch_identifier_left_is_refused_and_nothing_changes() {
+async fn a_restore_with_no_batch_identifier_left_for_its_own_batch_changes_nothing_and_blames_no_full_disk()
+ {
+    for sql in NO_BATCH_LEFT {
+        for in_backup in [true, false] {
+            let setup = Setup::new().await;
+            // The restore writes a batch of its own for a key made after the backup.
+            create_key(&setup.database, "second", 2).await.unwrap();
+            let damaged = if in_backup {
+                setup.backup.clone()
+            } else {
+                setup.file()
+            };
+            damage(&damaged, sql);
+            assert_no_batch_is_no_full_disk(&setup, &setup.backup, &format!("{in_backup}: {sql}"))
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_step_without_a_batch_identifier_to_give_changes_nothing_and_blames_no_full_disk()
+ {
+    // With one left, the step that ends the duplicate marks takes it, and the restore's own batch finds none.
+    for seq in ["9223372036854775807", "9223372036854775806"] {
+        let setup = Setup::new().await;
+        let older = setup.dir.path().join("older.db");
+        drop(testing::marked_folder(&older));
+        let backup = back_up(&older, &setup.dir.path().join("older"), Kind::Daily, at(1)).unwrap();
+        damage(
+            &backup,
+            &format!("UPDATE sqlite_sequence SET seq = {seq} WHERE name = 'batches'"),
+        );
+        assert_no_batch_is_no_full_disk(&setup, &backup, seq).await;
+    }
+}
+
+#[tokio::test]
+async fn a_restore_that_writes_no_batch_needs_no_batch_identifier() {
     for sql in NO_BATCH_LEFT {
         let setup = Setup::new().await;
         damage(&setup.backup, sql);
-        let refused = |error: &RestoreError| matches!(error, RestoreError::NotABackup { file, reason } if *file == setup.backup && *reason == "its batch identifiers leave no room for new ones");
-        let error = setup
-            .lost_connections(&setup.backup, None)
-            .await
-            .unwrap_err();
-        assert!(refused(&error), "{sql}: {error}");
-        let error = setup.restore(&setup.backup).await.unwrap_err();
-        assert!(refused(&error), "{sql}: {error}");
-        assert!(
-            !setup.backups().exists(),
-            "no backup is made before a refusal"
-        );
-        create_key(&setup.database, "after-refusal", 3)
-            .await
-            .unwrap();
+        let restored = setup.restore(&setup.backup).await;
+        assert!(restored.is_ok(), "{sql}: {restored:?}");
     }
 }
 
 #[tokio::test]
-async fn a_restore_over_a_database_with_no_batch_identifier_left_changes_nothing_and_blames_no_full_disk()
+async fn a_backup_with_a_high_or_unreadable_last_batch_identifier_is_restored_and_so_is_the_next_backup()
  {
-    for sql in NO_BATCH_LEFT {
-        let setup = Setup::new().await;
-        damage(&setup.file(), sql);
-        let before = (keys(&setup.database).await.len(), names(setup.dir.path()));
-        let error = setup.restore(&setup.backup).await.unwrap_err();
-        assert!(
-            matches!(&error, RestoreError::Storage(source) if !source.is_disk_full()),
-            "{sql}: {error:?}"
-        );
-        let after = (keys(&setup.database).await.len(), names(setup.dir.path()));
-        assert_eq!(after, before, "{sql}");
-        assert!(
-            !setup.backups().exists(),
-            "no backup is made before a refusal"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_backup_with_any_batch_identifier_left_is_restored_and_so_is_the_next_backup() {
     for sql in [
         "UPDATE sqlite_sequence SET seq = 4611686018427387903 WHERE name = 'batches'",
         "UPDATE sqlite_sequence SET seq = 9223372036854775797 WHERE name = 'batches'",

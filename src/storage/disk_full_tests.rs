@@ -3,7 +3,7 @@
 //! The tests that fill a disk mount a small one of their own (`SmallDisk`), which they do only on GitHub's Linux machine. They leave a little more room at each step until the command succeeds. That reaches the writes by SQLite and the check of the free space before the backup is copied; `tests/engine/disk_full.rs` fills the disk at each of the other writes.
 
 use super::backup::{Kind, back_up};
-use super::testing::{StoredBatch, batches, entry_values, key_hashes};
+use super::testing::{StoredBatch, batches, entry_values, key_hashes, marked_folder};
 use super::{
     Actor, DATABASE_FILE, Database, KeyKind, Mode, NewBatch, Opened, Operation, StorageError, open,
 };
@@ -342,6 +342,28 @@ async fn a_restore_on_a_full_data_disk_says_so() {
     let place = restore_on(&disk, elsewhere.path(), &start);
     let expected = [(OWN, NO_ROOM), (OWN, SQLITE_FULL)];
     place.fill(&disk, &start, Run::Restore, 0, &expected).await;
+}
+
+#[tokio::test]
+async fn a_restore_whose_upgrade_of_the_copy_fills_the_disk_says_so() {
+    let Some(disk) = SmallDisk::mount(16) else {
+        return;
+    };
+    let elsewhere = tempfile::tempdir().unwrap();
+    let older = elsewhere.path().join("older.db");
+    drop(marked_folder(&older));
+    let backup = back_up(&older, &elsewhere.path().join("older"), Kind::Daily, now()).unwrap();
+    let start = Start {
+        backup: fs::read(backup).unwrap(),
+        ..Start::new().await
+    };
+    let place = restore_on(&disk, elsewhere.path(), &start);
+    // The copy just fits at the second step, so the write refused then is the upgrade, the first one to the copy. It runs the step that ends the duplicate marks and writes a batch.
+    let least = (start.backup.len() - STEP) as u64;
+    let expected = [(OWN, NO_ROOM), (OWN, SQLITE_FULL)];
+    place
+        .fill(&disk, &start, Run::Restore, least, &expected)
+        .await;
 }
 
 #[tokio::test]
