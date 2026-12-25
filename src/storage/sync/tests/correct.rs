@@ -1459,11 +1459,3 @@ fn assert_every_link_is_journaled(setup: &Setup) {
         .unwrap();
     assert_eq!(differing, 0);
 }
-
-/// `transaction` while it is pending.
-fn waiting(transaction: Transaction) -> Transaction {
-    Transaction {
-        pending: true,
-        ..transaction
-    }
-}
