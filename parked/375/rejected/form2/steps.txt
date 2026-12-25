@@ -1,0 +1,24 @@
+HISTORY connect 1 listing {'X': 'P1', 'Y': 'P2', 'Z': 'P3'}; buy p 100 in Y; move p to X; replace P1 by P1n; buy q 100 in Z; move p to Y; replace P2 by P2n, keeps the identifiers; change p to 9; replace P3 by P3n; move q to Y
+    move q to Y | without {1: 109} | with {1: 209} | real sum 109
+HISTORY connect 1 listing {'X': 'P1', 'Y': 'P2', 'Z': 'P3'}; buy p 100 in Y; move p to X; replace P1 by P1n; buy q 100 in Z; move p to Y; replace P2 by P2n, keeps the identifiers; change p to 9; replace P3 by P3n; move q to Y; move p to Z
+    move q to Y | without {1: 109} | with {1: 209} | real sum 109
+    move p to Z | without {1: 100, 2: 9} | with {1: 200, 2: 9} | real sum 109
+HISTORY connect 1 listing {'X': 'P1', 'Y': 'P2', 'Z': 'P3'}; buy p 100 in Y; move p to X; replace P1 by P1n; buy q 100 in Z; move p to Y; replace P2 by P2n, keeps the identifiers; change p to 9; replace P3 by P3n; move q to Y; move p to Z; move q to X
+    move q to Y | without {1: 109} | with {1: 209} | real sum 109
+    move p to Z | without {1: 100, 2: 9} | with {1: 200, 2: 9} | real sum 109
+    move q to X | without {0: 100, 2: 9} | with {0: 100, 1: 100, 2: 9} | real sum 109
+HISTORY connect 1 listing {'X': 'P1', 'Y': 'P2', 'Z': 'P3'}; buy p 100 in Z; move p to X; move p to Y; replace P2 by P2n; move p to X; removed and sent in one update p; buy q 100 in Y; cancel q; replace P2n by P2nn; buy r 100 in Y; replace P3 by P3n; move r to X
+    move r to X | without {0: 100} | with {0: 200} | real sum 100
+HISTORY connect 1 listing {'X': 'P1', 'Y': 'P2', 'Z': 'P3'}; buy p 100 in Y; move p to X; replace P1 by P1n; buy q 100 in Z; move p to Y; replace P2 by P2n, keeps the identifiers; change p to 9; replace P3 by P3n; move q to Y; move p to Z; move q to X; move q to Z
+    move q to Y | without {1: 109} | with {1: 209} | real sum 109
+    move p to Z | without {1: 100, 2: 9} | with {1: 200, 2: 9} | real sum 109
+    move q to X | without {0: 100, 2: 9} | with {0: 100, 1: 100, 2: 9} | real sum 109
+    move q to Z | without {2: 109} | with {1: 100, 2: 109} | real sum 109
+histories 5 steps 11
+HISTORY connect 1 listing {'X': 'P1', 'Y': 'P2'}; buy p 100 in Y; move p to X; replace P1 by P1n; move p to Y; change p to 9; buy q 100 in X; correct P1 to new; move q to Y; correct P1 to 0
+    correct P1 to 0 | without {1: 109} | with {1: 209} | real sum 109
+HISTORY connect 1 listing {'X': 'P1', 'Y': 'P2'}; buy p 100 in Y; move p to X; replace P1 by P1n; move p to Y; change p to 9; buy q 100 in X; correct P1 to new; move q to Y; correct P1 to 0; cancel p under all its names, the old ones one update later
+    correct P1 to 0 | without {1: 109} | with {1: 209} | real sum 109
+HISTORY connect 1 listing {'X': 'P1', 'Y': 'P2'}; buy p 100 in Y; move p to X; replace P1 by P1n; move p to Y; change p to 9; buy q 100 in X; correct P1 to new; move q to Y; correct P1 to 0; cancel p under all its names, the old ones one update later; correct P2 to new
+    correct P1 to 0 | without {1: 109} | with {1: 209} | real sum 109
+histories 3 steps 3

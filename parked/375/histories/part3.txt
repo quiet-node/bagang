@@ -1,0 +1,2110 @@
+# named 0 start XYZ: buy p 100 in Z; move p to Y; buy q 100 in Z; move q to X; buy r 100 in X; correct P2 to new; correct P2 to 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 P2/P3.p/100
+= 0 100 0
+sync 1 P3/P3.q/100
+= 0 100 100
+sync 1 P1/P3.q/100
+= 100 100 0
+sync 1 P1/P1.r/100
+= 200 100 0
+correct 1 P2 1 new
+= 200 0 0 100
+correct 1 P2 3 1
+= 200 100 0 0
+
+# named 1 start XYZ: buy p 100 in X; move p to Y; buy q 100 in X; move q to Z; buy r 100 in Z; correct P2 to new; correct P2 to 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+sync 1 P2/P1.p/100
+= 0 100 0
+sync 1 P1/P1.q/100
+= 100 100 0
+sync 1 P3/P1.q/100
+= 0 100 100
+sync 1 P3/P3.r/100
+= 0 100 200
+correct 1 P2 1 new
+= 0 0 200 100
+correct 1 P2 3 1
+= 0 100 200 0
+
+# named 2 start X: buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; move p to Y; correct R2 to new
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+connection 2
+new 2 Q2
+open 0 2 R2
+= 100 0
+sync 2 Q2/Q2.p/100
+= 100 100
+name 2
+sync 2 R2/Q2.p/100
+= 100 0
+correct 2 R2 0 new
+= 100 0 100
+
+# named 3 start XY: buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; move p to Y; correct R2 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+remove 1
+connection 2
+new 2 Q2
+open 0 2 R2
+= 100 0 0
+sync 2 Q2/Q2.p/100
+= 100 0 100
+name 2
+sync 2 R2/Q2.p/100
+= 100 0 0
+correct 2 R2 0 1
+= 100 100 0
+
+# named 4 start XY: buy p 100 in Y; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': 0}; move p to X; remove 2; correct Q2 to new
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+remove 1
+connection 2
+open 1 2 Q2
+open 0 2 R2
+= 0 100
+sync 2 R2/R2.p/100
+= 100 100
+name 2
+sync 2 Q2/R2.p/100
+= 0 100
+remove 2
+correct 2 Q2 1 new
+= 0 100 100
+
+# named 5 start XY: buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; move p to Y; correct P1 to 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 100 0 0 0
+sync 2 Q2/Q2.p/100
+= 100 0 100 0
+name 2
+sync 2 R2/Q2.p/100
+= 100 0 0 100
+correct 1 P1 0 2
+= 0 0 0 100
+
+# named 6 start XYZ: buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; move p to Y; correct P1 to 3
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 100 0 0 0 0
+sync 2 Q2/Q2.p/100
+= 100 0 0 100 0
+name 2
+sync 2 R2/Q2.p/100
+= 100 0 0 0 100
+correct 1 P1 0 3
+= 0 0 0 0 100
+
+# 0 buy p 100 in X; buy q 100 in X; buy r 100 in X; remove 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+sync 1 P1/P1.r/100
+= 300
+remove 1
+
+# 1 buy p 100 in X; buy q 100 in X; remove 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+remove 1
+
+# 2 buy p 100 in X; buy q 100 in X; cancel p; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; remove 2
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+sync 1 -P1.p
+= 100
+remove 1
+connection 2
+new 2 Q2
+= 100 0
+sync 2 Q2/Q2.q/100
+= 100 100
+name 2
+remove 2
+
+# 3 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; remove 2; correct R2 to 0; correct R2 to 1; correct P1 to 2; correct Q2 to 2
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0
+name 2
+remove 2
+correct 2 R2 2 0
+= 0 0 0
+correct 2 R2 0 1
+= 0 0 0
+correct 1 P1 0 2
+= 0 0 0
+correct 2 Q2 1 2
+= 0 0 0
+
+# 4 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; correct Q2 to 0; correct P1 to 2; buy p 100 in X; buy q 100 in Y; move q to X; change q to 9
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0
+name 2
+correct 2 Q2 1 0
+= 0 0 0
+correct 1 P1 0 2
+= 0 0 0
+sync 2 Q2/Q2.p/100
+= 100 0 0
+sync 2 R2/R2.q/100
+= 100 0 100
+sync 2 Q2/R2.q/100
+= 200 0 0
+sync 2 Q2/R2.q/9
+= 109 0 0
+
+# 5 replace P1 by P1n; buy p 100 in X; cancel p; buy q 100 in X; correct P1 to new; buy r 100 in X; correct P1n to 1
+connection 1
+new 1 P1
+= 0
+name 1
+open 0 1 P1n
+= 0
+sync 1 P1n/P1n.p/100
+= 100
+sync 1 -P1n.p
+= 0
+sync 1 P1n/P1n.q/100
+= 100
+correct 1 P1 0 new
+= 100 0
+sync 1 P1n/P1n.r/100
+= 200 0
+correct 1 P1n 0 1
+= 0 200
+
+# 6 remove 1; correct P1 to 1; correct P2 to new; correct P1 to 0; correct P2 to 1; correct P2 to 2; correct P1 to 1; correct P2 to 0; correct P1 to 0
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+correct 1 P1 0 1
+= 0 0
+correct 1 P2 1 new
+= 0 0 0
+correct 1 P1 1 0
+= 0 0 0
+correct 1 P2 2 1
+= 0 0 0
+correct 1 P2 1 2
+= 0 0 0
+correct 1 P1 0 1
+= 0 0 0
+correct 1 P2 2 0
+= 0 0 0
+correct 1 P1 1 0
+= 0 0 0
+
+# 7 buy p 100 in X; change p to 9; replace P1 by P1n, withdraws the old ones; correct P1 to new; correct P1 to 0; cancel p; correct P1n to new; correct P1 to 3
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P1/P1.p/9
+= 9 0
+open 0 1 P1n
+= 9 0
+sync 1 -P1.p P1n/P1n.p/9
+= 9 0
+correct 1 P1 0 new
+= 9 0 0
+correct 1 P1 2 0
+= 9 0 0
+sync 1 -P1n.p
+= 0 0 0
+correct 1 P1n 0 new
+= 0 0 0 0
+correct 1 P1 0 3
+= 0 0 0 0
+
+# 8 remove 1; correct P2 to 0; connect 2 listing {'X': 'Q2'}, {'Q2': 1}; buy p 100 in X; cancel p; remove 2; correct P2 to new; correct P2 to 0
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+correct 1 P2 1 0
+= 0 0
+connection 2
+open 1 2 Q2
+= 0 0
+name 2
+sync 2 Q2/Q2.p/100
+= 0 100
+sync 2 -Q2.p
+= 0 0
+remove 2
+correct 1 P2 0 new
+= 0 0 0
+correct 1 P2 2 0
+= 0 0 0
+
+# 9 buy p 100 in X; move p to Y; move p to X; cancel p; replace P2 by P2n; correct P2n to new; correct P1 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P2/P1.p/100
+= 0 100
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 -P1.p
+= 0 0
+open 1 1 P2n
+= 0 0
+correct 1 P2n 1 new
+= 0 0 0
+correct 1 P1 0 1
+= 0 0 0
+
+# 10 remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 0}; buy p 100 in X; cancel p; correct Q2 to new; buy q 100 in X; buy r 100 in X; cancel q then r in one sync
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+open 0 2 Q2
+= 0 0
+name 2
+sync 2 Q2/Q2.p/100
+= 100 0
+sync 2 -Q2.p
+= 0 0
+correct 2 Q2 0 new
+= 0 0 0
+sync 2 Q2/Q2.q/100
+= 0 0 100
+sync 2 Q2/Q2.r/100
+= 0 0 200
+sync 2 -Q2.q -Q2.r
+= 0 0 0
+
+# 11 buy p 100 in X; cancel p; buy q 100 in Y; change q to 9; move q to X; buy r 100 in Y; move r to X; move r to Y; cancel r
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 -P1.p
+= 0 0
+sync 1 P2/P2.q/100
+= 0 100
+sync 1 P2/P2.q/9
+= 0 9
+sync 1 P1/P2.q/9
+= 9 0
+sync 1 P2/P2.r/100
+= 9 100
+sync 1 P1/P2.r/100
+= 109 0
+sync 1 P2/P2.r/100
+= 9 100
+sync 1 -P2.r
+= 9 0
+
+# 12 remove 1; correct P3 to 1; correct P1 to 1; correct P3 to new; correct P1 to 3
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+correct 1 P3 2 1
+= 0 0 0
+correct 1 P1 0 1
+= 0 0 0
+correct 1 P3 1 new
+= 0 0 0 0
+correct 1 P1 1 3
+= 0 0 0 0
+
+# 13 replace P1 by P1n; remove 1; correct P1n to 2; correct P1n to 0; correct P1n to 1; correct P1n to 2; correct P1n to 1; correct P1n to 2; correct P3 to 1; correct P2 to 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+open 0 1 P1n
+= 0 0 0
+remove 1
+correct 1 P1n 0 2
+= 0 0 0
+correct 1 P1n 2 0
+= 0 0 0
+correct 1 P1n 0 1
+= 0 0 0
+correct 1 P1n 1 2
+= 0 0 0
+correct 1 P1n 2 1
+= 0 0 0
+correct 1 P1n 1 2
+= 0 0 0
+correct 1 P3 2 1
+= 0 0 0
+correct 1 P2 1 2
+= 0 0 0
+
+# 14 buy p 100 in X; change p to 9; change p to 100; remove 1; correct P3 to 1; correct P3 to 0; connect 2 listing {'Y': 'R2'}, {'R2': 2}; buy q 100 in Y; correct P2 to 0; change q to 9
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+sync 1 P1/P1.p/9
+= 9 0 0
+sync 1 P1/P1.p/100
+= 100 0 0
+remove 1
+correct 1 P3 2 1
+= 100 0 0
+correct 1 P3 1 0
+= 100 0 0
+connection 2
+open 2 2 R2
+= 100 0 0
+name 2
+sync 2 R2/R2.q/100
+= 100 0 100
+correct 1 P2 1 0
+= 100 0 100
+sync 2 R2/R2.q/9
+= 100 0 9
+
+# 15 replace P3 by P3n; buy p 100 in Y; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 2}; correct Q2 to new; remove 2; correct P2 to 3; correct P3 to new
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+open 2 1 P3n
+= 0 0 0
+sync 1 P2/P2.p/100
+= 0 100 0
+remove 1
+connection 2
+open 2 2 Q2
+= 0 100 0
+name 2
+correct 2 Q2 2 new
+= 0 100 0 0
+remove 2
+correct 1 P2 1 3
+= 0 0 0 100
+correct 1 P3 2 new
+= 0 0 0 100 0
+
+# 16 remove 1; correct P3 to 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; buy p 100 in Y; buy q 100 in Y
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+correct 1 P3 2 1
+= 0 0 0
+connection 2
+open 0 2 R2
+= 0 0 0
+name 2
+sync 2 R2/R2.p/100
+= 100 0 0
+sync 2 R2/R2.q/100
+= 200 0 0
+
+# 17 remove 1; correct P3 to 1; correct P2 to 0; connect 2 listing {'X': 'Q2'}, {'Q2': None}; buy p 100 in X; remove 2; correct Q2 to 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 2, 'R3': 3}; replace Q3 by Q3n, withdraws the old ones
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+correct 1 P3 2 1
+= 0 0 0
+correct 1 P2 1 0
+= 0 0 0
+connection 2
+new 2 Q2
+= 0 0 0 0
+name 2
+sync 2 Q2/Q2.p/100
+= 0 0 0 100
+remove 2
+correct 2 Q2 3 2
+= 0 0 100 0
+connection 3
+open 2 3 Q3
+open 3 3 R3
+= 0 0 100 0
+sync 3 Q3/Q3.p/100
+= 0 0 100 0
+name 3
+open 2 3 Q3n
+= 0 0 100 0
+sync 3 -Q3.p Q3n/Q3n.p/100
+= 0 0 100 0
+
+# 18 remove 1
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+
+# 19 replace P1 by P1n; remove 1; correct P1n to new; correct P1 to 1; correct P1n to new; correct P1 to 2; correct P1n to 1
+connection 1
+new 1 P1
+= 0
+name 1
+open 0 1 P1n
+= 0
+remove 1
+correct 1 P1n 0 new
+= 0 0
+correct 1 P1 0 1
+= 0 0
+correct 1 P1n 1 new
+= 0 0 0
+correct 1 P1 1 2
+= 0 0 0
+correct 1 P1n 2 1
+= 0 0 0
+
+# 20 buy p 100 in X; cancel p; buy q 100 in X; cancel q; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': None}; remove 2; correct P1 to 1; correct P1 to new
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 -P1.p
+= 0
+sync 1 P1/P1.q/100
+= 100
+sync 1 -P1.q
+= 0
+remove 1
+connection 2
+new 2 R2
+= 0 0
+name 2
+remove 2
+correct 1 P1 0 1
+= 0 0
+correct 1 P1 1 new
+= 0 0 0
+
+# 21 buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; buy q 100 in Y; change p to 9; remove 2; correct R2 to 0
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+connection 2
+open 0 2 Q2
+new 2 R2
+= 100 0
+sync 2 Q2/Q2.p/100
+= 100 0
+name 2
+sync 2 R2/R2.q/100
+= 100 100
+sync 2 Q2/Q2.p/9
+= 9 100
+remove 2
+correct 2 R2 1 0
+= 109 0
+
+# 22 buy p 100 in X; replace P1 by P1n, cancels p, withdraws the old ones; buy q 100 in X; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': None}; connect 3 listing {'Y': 'R3'}, {'R3': 0} (2 without bank name); buy r 100 in Y (only 3 syncs); cancel r (only 2 syncs)
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+open 0 1 P1n
+= 100
+sync 1 -P1.p
+= 0
+sync 1 P1n/P1n.q/100
+= 100
+remove 1
+connection 2
+new 2 R2
+= 100 0
+connection 3
+open 0 3 R3
+= 100 0
+name 3
+sync 3 R3/R3.r/100
+= 100 0
+
+# 23 buy p 100 in X; cancel p; remove 1; correct P1 to 1; correct P2 to 0; correct P2 to 1; correct P2 to 0; correct P2 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 -P1.p
+= 0 0
+remove 1
+correct 1 P1 0 1
+= 0 0
+correct 1 P2 1 0
+= 0 0
+correct 1 P2 0 1
+= 0 0
+correct 1 P2 1 0
+= 0 0
+correct 1 P2 0 1
+= 0 0
+
+# 24 buy p 100 in Y; change p to 9; remove 1; correct P1 to 1; correct P1 to 0; correct P2 to 0; correct P1 to new; correct P1 to 1; correct P2 to 1; correct P1 to 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P2/P2.p/9
+= 0 9
+remove 1
+correct 1 P1 0 1
+= 0 9
+correct 1 P1 1 0
+= 0 9
+correct 1 P2 1 0
+= 9 0
+correct 1 P1 0 new
+= 9 0 0
+correct 1 P1 2 1
+= 9 0 0
+correct 1 P2 0 1
+= 0 9 0
+correct 1 P1 1 2
+= 0 9 0
+
+# 25 remove 1; correct P1 to 1; correct P1 to 0; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; buy p 100 in Y; buy q 100 in X; change p to 9; move p to X; buy r 100 in Y
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+correct 1 P1 0 1
+= 0 0
+correct 1 P1 1 0
+= 0 0
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0 0
+name 2
+sync 2 R2/R2.p/100
+= 0 0 0 100
+sync 2 Q2/Q2.q/100
+= 0 0 100 100
+sync 2 R2/R2.p/9
+= 0 0 100 9
+sync 2 Q2/R2.p/9
+= 0 0 109 0
+sync 2 R2/R2.r/100
+= 0 0 109 100
+
+# 26 replace P1 by P1n; correct P1n to new; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 0}; remove 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+open 0 1 P1n
+= 0 0
+correct 1 P1n 0 new
+= 0 0 0
+remove 1
+connection 2
+open 0 2 Q2
+= 0 0 0
+name 2
+remove 2
+
+# 27 buy p 100 in Y; buy q 100 in X; cancel p then q in one sync; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P1/P1.q/100
+= 100 100
+sync 1 -P2.p -P1.q
+= 0 0
+remove 1
+connection 2
+open 0 2 R2
+= 0 0
+name 2
+
+# 28 connect 2 listing {'Y': 'R2'}, {'R2': None} (2 without bank name); remove 1; correct P1 to 1; buy p 100 in Y; remove 2; correct P2 to 0; correct P1 to 0; correct R2 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+connection 2
+new 2 R2
+= 0 0 0
+remove 1
+name 2
+correct 1 P1 0 1
+= 0 0 0
+sync 2 R2/R2.p/100
+= 0 0 100
+remove 2
+correct 1 P2 1 0
+= 0 0 100
+correct 1 P1 1 0
+= 0 0 100
+correct 2 R2 2 1
+= 0 100 0
+
+# 29 remove 1; correct P1 to 2; correct P2 to 0; correct P3 to 1; correct P1 to 0; correct P1 to 1; correct P2 to 2; correct P1 to new; correct P1 to 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+correct 1 P1 0 2
+= 0 0 0
+correct 1 P2 1 0
+= 0 0 0
+correct 1 P3 2 1
+= 0 0 0
+correct 1 P1 2 0
+= 0 0 0
+correct 1 P1 0 1
+= 0 0 0
+correct 1 P2 0 2
+= 0 0 0
+correct 1 P1 1 new
+= 0 0 0 0
+correct 1 P1 3 1
+= 0 0 0 0
+
+# 30 remove 1; correct P3 to 1; correct P1 to 1; correct P1 to new; correct P2 to 2; correct P1 to 0; correct P2 to 3; correct P3 to 3; correct P2 to 0; correct P2 to 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+correct 1 P3 2 1
+= 0 0 0
+correct 1 P1 0 1
+= 0 0 0
+correct 1 P1 1 new
+= 0 0 0 0
+correct 1 P2 1 2
+= 0 0 0 0
+correct 1 P1 3 0
+= 0 0 0 0
+correct 1 P2 2 3
+= 0 0 0 0
+correct 1 P3 1 3
+= 0 0 0 0
+correct 1 P2 3 0
+= 0 0 0 0
+correct 1 P2 0 1
+= 0 0 0 0
+
+# 31 connect 2 listing {'X': 'Q2'}, {'Q2': None} (1 without bank name); buy p 100 in Y (only 2 syncs); move p to X (both sync); move p to Y (only 2 syncs); remove 1; buy q 100 in X
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+connection 2
+new 2 Q2
+= 0 0 0 0
+name 2
+sync 1 P1/P2.p/100
+= 100 0 0 0
+sync 2 Q2/Q2.p/100
+= 100 0 0 100
+sync 2 -Q2.p
+= 100 0 0 0
+remove 1
+sync 2 Q2/Q2.q/100
+= 100 0 0 100
+
+# 32 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; buy p 100 in Y; buy q 100 in Y; change p to 9
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0 0 0
+name 2
+sync 2 R2/R2.p/100
+= 0 0 0 100
+sync 2 R2/R2.q/100
+= 0 0 0 200
+sync 2 R2/R2.p/9
+= 0 0 0 109
+
+# 33 remove 1; correct P2 to 0; correct P1 to new; correct P1 to 2; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 2, 'R2': 3}
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+correct 1 P2 1 0
+= 0 0 0
+correct 1 P1 0 new
+= 0 0 0 0
+correct 1 P1 3 2
+= 0 0 0 0
+connection 2
+open 2 2 Q2
+open 3 2 R2
+= 0 0 0 0
+name 2
+
+# 34 replace P3 by P3n; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (2 without bank name); buy p 100 in Y (both sync); buy q 100 in X (both sync); buy r 100 in X (only 2 syncs); remove 2; cancel q then r in one sync; correct P3 to 0; remove 1; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 2, 'R3': 3}
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+open 2 1 P3n
+= 0 0 0
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0 0 0
+sync 1 P2/P2.p/100
+= 0 100 0 0 0
+sync 2 R2/R2.p/100
+= 0 100 0 0 100
+sync 1 P1/P1.q/100
+= 100 100 0 0 100
+sync 2 Q2/Q2.q/100
+= 100 100 0 100 100
+sync 2 Q2/Q2.r/100
+= 100 100 0 200 100
+remove 2
+sync 1 -P1.q
+= 0 100 0 200 100
+correct 1 P3 2 0
+= 0 100 0 200 100
+remove 1
+connection 3
+open 2 3 Q3
+open 3 3 R3
+= 0 100 0 200 100
+sync 3 R3/R3.p/100
+= 0 100 0 200 100
+name 3
+
+# 35 buy p 100 in X; buy q 100 in X; buy r 100 in X; change p to 9; change p to 100; remove 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+sync 1 P1/P1.r/100
+= 300
+sync 1 P1/P1.p/9
+= 209
+sync 1 P1/P1.p/100
+= 300
+remove 1
+
+# 36 replace P1 by P1n; correct P1n to new; buy p 100 in X; change p to 9; remove 1; correct P1 to 1
+connection 1
+new 1 P1
+= 0
+name 1
+open 0 1 P1n
+= 0
+correct 1 P1n 0 new
+= 0 0
+sync 1 P1n/P1n.p/100
+= 0 100
+sync 1 P1n/P1n.p/9
+= 0 9
+remove 1
+correct 1 P1 0 1
+= 0 9
+
+# 37 remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; correct P1 to 1; correct Q2 to 0; remove 2; correct Q2 to 1; correct Q2 to 0
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+new 2 Q2
+= 0 0
+name 2
+correct 1 P1 0 1
+= 0 0
+correct 2 Q2 1 0
+= 0 0
+remove 2
+correct 2 Q2 0 1
+= 0 0
+correct 2 Q2 1 0
+= 0 0
+
+# 38 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; correct Q2 to 0; buy p 100 in Y; buy q 100 in Y; correct P1 to 1; replace R2 by R2n, cancels q, withdraws the old ones, last first; change p to 9
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0
+name 2
+correct 2 Q2 1 0
+= 0 0 0
+sync 2 R2/R2.p/100
+= 0 0 100
+sync 2 R2/R2.q/100
+= 0 0 200
+correct 1 P1 0 1
+= 0 0 200
+open 2 2 R2n
+= 0 0 200
+sync 2 -R2.q -R2.p R2n/R2n.p/100
+= 0 0 100
+sync 2 R2n/R2n.p/9
+= 0 0 9
+
+# 39 buy p 100 in X; buy q 100 in X; change q to 9; cancel p then q in one sync; buy r 100 in X; cancel r
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+sync 1 P1/P1.q/9
+= 109
+sync 1 -P1.p -P1.q
+= 0
+sync 1 P1/P1.r/100
+= 100
+sync 1 -P1.r
+= 0
+
+# 40 remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; replace Q2 by Q2n; correct Q2 to new; remove 2; correct Q2 to 0; correct Q2 to new; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 2, 'R3': 3}
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+new 2 Q2
+= 0 0
+name 2
+open 1 2 Q2n
+= 0 0
+correct 2 Q2 1 new
+= 0 0 0
+remove 2
+correct 2 Q2 2 0
+= 0 0 0
+correct 2 Q2 0 new
+= 0 0 0 0
+connection 3
+open 2 3 Q3
+open 3 3 R3
+= 0 0 0 0
+name 3
+
+# 41 buy p 100 in Y; change p to 9; buy q 100 in X; buy r 100 in Y; move q to Y; cancel q then r in one sync; move p to X
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P2/P2.p/9
+= 0 9
+sync 1 P1/P1.q/100
+= 100 9
+sync 1 P2/P2.r/100
+= 100 109
+sync 1 P2/P1.q/100
+= 0 209
+sync 1 -P1.q -P2.r
+= 0 9
+sync 1 P1/P2.p/9
+= 9 0
+
+# 42 remove 1; correct P2 to 0; correct P1 to 1; correct P1 to 0; correct P2 to 1; correct P2 to 0; correct P2 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+correct 1 P2 1 0
+= 0 0
+correct 1 P1 0 1
+= 0 0
+correct 1 P1 1 0
+= 0 0
+correct 1 P2 0 1
+= 0 0
+correct 1 P2 1 0
+= 0 0
+correct 1 P2 0 1
+= 0 0
+
+# 43 buy p 100 in Y; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; remove 2; correct Q2 to 0; correct P2 to 2; correct P1 to 1; correct P1 to 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+remove 1
+connection 2
+new 2 Q2
+= 0 100 0
+name 2
+remove 2
+correct 2 Q2 2 0
+= 0 100 0
+correct 1 P2 1 2
+= 0 0 100
+correct 1 P1 0 1
+= 0 0 100
+correct 1 P1 1 2
+= 0 0 100
+
+# 44 remove 1; correct P2 to 0; correct P2 to 1; correct P1 to 1; correct P2 to new; correct P1 to 0; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 2, 'R2': 1}; correct P1 to 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+correct 1 P2 1 0
+= 0 0
+correct 1 P2 0 1
+= 0 0
+correct 1 P1 0 1
+= 0 0
+correct 1 P2 1 new
+= 0 0 0
+correct 1 P1 1 0
+= 0 0 0
+connection 2
+open 2 2 Q2
+open 1 2 R2
+= 0 0 0
+name 2
+correct 1 P1 0 2
+= 0 0 0
+
+# 45 remove 1; correct P2 to 0; correct P2 to new; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': 2}; buy p 100 in X; buy q 100 in X
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+correct 1 P2 1 0
+= 0 0
+correct 1 P2 0 new
+= 0 0 0
+connection 2
+open 1 2 Q2
+open 2 2 R2
+= 0 0 0
+name 2
+sync 2 Q2/Q2.p/100
+= 0 100 0
+sync 2 Q2/Q2.q/100
+= 0 200 0
+
+# 46 replace P1 by P1n; correct P1 to 1; correct P1 to new; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': 1}; correct P2 to 2; remove 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+open 0 1 P1n
+= 0 0
+correct 1 P1 0 1
+= 0 0
+correct 1 P1 1 new
+= 0 0 0
+remove 1
+connection 2
+open 0 2 Q2
+open 1 2 R2
+= 0 0 0
+name 2
+correct 1 P2 1 2
+= 0 0 0
+remove 2
+
+# 47 remove 1; correct P2 to 2; correct P3 to 0; correct P2 to 0; correct P2 to 2; correct P3 to 2; correct P3 to new; correct P2 to 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+correct 1 P2 1 2
+= 0 0 0
+correct 1 P3 2 0
+= 0 0 0
+correct 1 P2 2 0
+= 0 0 0
+correct 1 P2 0 2
+= 0 0 0
+correct 1 P3 0 2
+= 0 0 0
+correct 1 P3 2 new
+= 0 0 0 0
+correct 1 P2 2 1
+= 0 0 0 0
+
+# 48 buy p 100 in X; move p to Z; move p to Y; buy q 100 in X; correct P2 to new
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+sync 1 P3/P1.p/100
+= 0 0 100
+sync 1 P2/P1.p/100
+= 0 100 0
+sync 1 P1/P1.q/100
+= 100 100 0
+correct 1 P2 1 new
+= 100 0 0 100
+
+# 49 buy p 100 in X; cancel p; buy q 100 in Z; buy r 100 in Z; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; correct P2 to 0; correct P3 to 3
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+sync 1 -P1.p
+= 0 0 0
+sync 1 P3/P3.q/100
+= 0 0 100
+sync 1 P3/P3.r/100
+= 0 0 200
+remove 1
+connection 2
+new 2 Q2
+= 0 0 200 0
+name 2
+correct 1 P2 1 0
+= 0 0 200 0
+correct 1 P3 2 3
+= 0 0 0 200
+
+# 50 remove 1; correct P3 to 0; correct P1 to 2; connect 2 listing {'X': 'Q2'}, {'Q2': 1}; remove 2; correct P2 to new; correct Q2 to 0; correct P1 to 0; correct P3 to 1; correct P2 to 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+correct 1 P3 2 0
+= 0 0 0
+correct 1 P1 0 2
+= 0 0 0
+connection 2
+open 1 2 Q2
+= 0 0 0
+name 2
+remove 2
+correct 1 P2 1 new
+= 0 0 0 0
+correct 2 Q2 1 0
+= 0 0 0 0
+correct 1 P1 2 0
+= 0 0 0 0
+correct 1 P3 0 1
+= 0 0 0 0
+correct 1 P2 3 1
+= 0 0 0 0
+
+# 51 buy p 100 in Y; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; correct Q2 to 2; remove 2; connect 3 listing {'X': 'Q3'}, {'Q3': None}; buy q 100 in X; correct P1 to 3; change q to 9; correct P3 to 4
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100 0
+remove 1
+connection 2
+new 2 Q2
+= 0 100 0 0
+name 2
+correct 2 Q2 3 2
+= 0 100 0 0
+remove 2
+connection 3
+new 3 Q3
+= 0 100 0 0 0
+name 3
+sync 3 Q3/Q3.q/100
+= 0 100 0 0 100
+correct 1 P1 0 3
+= 0 100 0 0 100
+sync 3 Q3/Q3.q/9
+= 0 100 0 0 9
+correct 1 P3 2 4
+= 0 100 0 0 9
+
+# 52 remove 1; correct P3 to 1; correct P3 to 0; correct P2 to 0; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; buy p 100 in X
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+correct 1 P3 2 1
+= 0 0 0
+correct 1 P3 1 0
+= 0 0 0
+correct 1 P2 1 0
+= 0 0 0
+connection 2
+new 2 Q2
+open 0 2 R2
+= 0 0 0 0
+name 2
+sync 2 Q2/Q2.p/100
+= 0 0 0 100
+
+# 53 buy p 100 in X; cancel p; remove 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 -P1.p
+= 0
+remove 1
+
+# 54 connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (2 without bank name); buy p 100 in X (only 1 syncs); move p to Y (only 1 syncs); sync 2; remove 1; correct P1 to 1; cancel p; remove 2; correct P1 to 0
+connection 1
+new 1 P1
+= 0
+name 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0
+sync 1 P1/P1.p/100
+= 100 0 0
+sync 1 -P1.p
+= 0 0 0
+sync 2 R2/Q2.p/100
+= 0 0 100
+remove 1
+name 2
+correct 1 P1 0 1
+= 0 0 100
+sync 2 -Q2.p
+= 0 0 0
+remove 2
+correct 1 P1 1 0
+= 0 0 0
+
+# 55 buy p 100 in X; connect 2 listing {'Y': 'R2'}, {'R2': None} (1 without bank name); change p to 9 (only 2 syncs); buy q 100 in X (both sync); cancel q (only 2 syncs); cancel p (both sync); replace R2 by R2n; buy r 100 in X (only 2 syncs); remove 2; correct R2n to 0
+connection 1
+new 1 P1
+= 0
+sync 1 P1/P1.p/100
+= 100
+connection 2
+new 2 R2
+= 100 0
+name 2
+sync 1 P1/P1.p/9 P1/P1.q/100
+= 109 0
+sync 1 -P1.p -P1.q
+= 0 0
+open 1 2 R2n
+= 0 0
+remove 2
+name 1
+correct 2 R2n 1 0
+= 0 0
+
+# 56 buy p 100 in X; buy q 100 in X; buy r 100 in X; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; correct R2 to new
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+sync 1 P1/P1.r/100
+= 300
+remove 1
+connection 2
+open 0 2 R2
+= 300
+name 2
+correct 2 R2 0 new
+= 300 0
+
+# 57 buy p 100 in X; replace P1 by P1n, withdraws the old ones, last first; cancel p; remove 1; correct P1n to new; correct P1 to 1; correct P1 to new; correct P1 to 0
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+open 0 1 P1n
+= 100
+sync 1 -P1.p P1n/P1n.p/100
+= 100
+sync 1 -P1n.p
+= 0
+remove 1
+correct 1 P1n 0 new
+= 0 0
+correct 1 P1 0 1
+= 0 0
+correct 1 P1 1 new
+= 0 0 0
+correct 1 P1 2 0
+= 0 0 0
+
+# 58 buy p 100 in Y; buy q 100 in X; change p to 9; buy r 100 in Y; move q to Y; correct P2 to new; correct P2 to new; correct P2 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P1/P1.q/100
+= 100 100
+sync 1 P2/P2.p/9
+= 100 9
+sync 1 P2/P2.r/100
+= 100 109
+sync 1 P2/P1.q/100
+= 0 209
+correct 1 P2 1 new
+= 0 0 209
+correct 1 P2 2 new
+= 0 0 0 209
+correct 1 P2 3 1
+= 0 209 0 0
+
+# 59 buy p 100 in X; buy q 100 in X; buy r 100 in Y; remove 1; correct P2 to 0; correct P1 to new; correct P1 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P1/P1.q/100
+= 200 0
+sync 1 P2/P2.r/100
+= 200 100
+remove 1
+correct 1 P2 1 0
+= 200 0
+correct 1 P1 0 new
+= 100 0 200
+correct 1 P1 2 1
+= 100 200 0
+
+# 60 buy p 100 in Y; change p to 9; move p to X; move p to Y; correct P2 to new; replace P2 by P2n; cancel p; connect 2 listing {'X': 'Q2'}, {'Q2': 1} (2 without bank name); correct P2n to new
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P2/P2.p/9
+= 0 9
+sync 1 P1/P2.p/9
+= 9 0
+sync 1 P2/P2.p/9
+= 0 9
+correct 1 P2 1 new
+= 0 0 9
+open 2 1 P2n
+= 0 0 9
+sync 1 P2n/P2n.p/9
+= 0 0 9
+sync 1 -P2n.p
+= 0 0 0
+connection 2
+open 1 2 Q2
+= 0 0 0
+correct 1 P2n 2 new
+= 0 0 9 0
+
+# 61 buy p 100 in X; buy q 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; move q to Y; correct R2 to 0; correct R2 to 2; move q to X; change p to 9; correct R2 to 0
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 200 0 0
+sync 2 Q2/Q2.p/100 Q2/Q2.q/100
+= 200 200 0
+name 2
+sync 2 R2/Q2.q/100
+= 200 100 100
+correct 2 R2 2 0
+= 200 100 0
+correct 2 R2 0 2
+= 200 100 100
+sync 2 Q2/Q2.q/100
+= 200 200 0
+sync 2 Q2/Q2.p/9
+= 200 109 0
+correct 2 R2 2 0
+= 100 109 0
+
+# 62 buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; change p to 9; move p to Y; correct Q2 to 0; cancel p; remove 2; correct R2 to new
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 100 0 0
+sync 2 Q2/Q2.p/100
+= 100 100 0
+name 2
+sync 2 Q2/Q2.p/9
+= 100 9 0
+sync 2 R2/Q2.p/9
+= 100 0 9
+correct 2 Q2 1 0
+= 0 0 9
+sync 2 -Q2.p
+= 0 0 0
+remove 2
+correct 2 R2 2 new
+= 0 0 0 0
+
+# 63 replace P2 by P2n; buy p 100 in X; move p to Y; remove 1; correct P2n to new; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 2}; move p to X; remove 2; correct Q2 to 0
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+open 1 1 P2n
+= 0 0
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P2n/P1.p/100
+= 0 100
+remove 1
+correct 1 P2n 1 new
+= 0 0 100
+connection 2
+new 2 Q2
+open 2 2 R2
+= 0 0 100 0
+sync 2 R2/R2.p/100
+= 0 0 100 0
+name 2
+sync 2 Q2/R2.p/100
+= 0 0 0 100
+remove 2
+correct 2 Q2 3 0
+= 100 0 0 0
+
+# 64 buy p 100 in X; replace P1 by P1n; buy q 100 in Z; buy r 100 in Z; move p to Z; correct P3 to new; cancel r then p then q in one sync; correct P2 to 2; remove 1; correct P3 to 0
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+open 0 1 P1n
+= 100 0 0
+sync 1 P1n/P1n.p/100
+= 100 0 0
+sync 1 P3/P3.q/100
+= 100 0 100
+sync 1 P3/P3.r/100
+= 100 0 200
+sync 1 P3/P1n.p/100
+= 0 0 300
+correct 1 P3 2 new
+= 0 0 0 300
+sync 1 -P3.r -P1n.p -P3.q
+= 0 0 0 0
+correct 1 P2 1 2
+= 0 0 0 0
+remove 1
+correct 1 P3 3 0
+= 0 0 0 0
+
+# 65 buy p 100 in Y; change p to 9; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; move p to X; remove 2; correct P2 to 0; correct Q2 to 0; correct Q2 to 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P2/P2.p/9
+= 0 9
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 9 0 0
+sync 2 R2/R2.p/9
+= 0 9 0 9
+name 2
+sync 2 Q2/R2.p/9
+= 0 9 9 0
+remove 2
+correct 1 P2 1 0
+= 9 0 9 0
+correct 2 Q2 2 0
+= 9 0 0 0
+correct 2 Q2 0 2
+= 9 0 9 0
+
+# 66 buy p 100 in Y; move p to X; correct P1 to new; replace P1 by P1n; cancel p; remove 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P1/P2.p/100
+= 100 0
+correct 1 P1 0 new
+= 0 0 100
+open 2 1 P1n
+= 0 0 100
+sync 1 P1n/P1n.p/100
+= 0 0 100
+sync 1 -P1n.p
+= 0 0 0
+remove 1
+
+# 67 buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; move p to Y; move p to X; correct Q2 to new
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+connection 2
+new 2 Q2
+open 0 2 R2
+= 100 0
+sync 2 Q2/Q2.p/100
+= 100 100
+name 2
+sync 2 R2/Q2.p/100
+= 100 0
+sync 2 Q2/Q2.p/100
+= 0 100
+correct 2 Q2 1 new
+= 0 0 100
+
+# 68 buy p 100 in X; buy q 100 in X; cancel p; buy r 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; move r to Y; correct R2 to new
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+sync 1 -P1.p
+= 100
+sync 1 P1/P1.r/100
+= 200
+remove 1
+connection 2
+open 0 2 Q2
+new 2 R2
+= 200 0
+sync 2 Q2/Q2.q/100 Q2/Q2.r/100
+= 200 0
+name 2
+sync 2 R2/Q2.r/100
+= 100 100
+correct 2 R2 1 new
+= 100 0 100
+
+# 69 buy p 100 in Y; change p to 9; change p to 100; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': 2}; move p to X; cancel p; correct R2 to 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100 0
+sync 1 P2/P2.p/9
+= 0 9 0
+sync 1 P2/P2.p/100
+= 0 100 0
+remove 1
+connection 2
+open 0 2 Q2
+open 2 2 R2
+= 0 100 0
+sync 2 R2/R2.p/100
+= 0 100 100
+name 2
+sync 2 Q2/R2.p/100
+= 100 100 0
+sync 2 -R2.p
+= 0 100 0
+correct 2 R2 2 1
+= 0 0 0
+
+# 70 buy p 100 in Z; connect 2 listing {'X': 'Q2'}, {'Q2': None} (1 without bank name); buy q 100 in X (only 1 syncs); buy r 100 in Z (only 2 syncs); remove 2; move q to Z; change q to 9; correct Q2 to 0; replace P3 by P3n, withdraws the old ones, last first
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+sync 1 P3/P3.p/100
+= 0 0 100
+connection 2
+new 2 Q2
+= 0 0 100 0
+name 2
+sync 1 P1/P1.q/100
+= 100 0 100 0
+sync 2 Q2/Q2.q/100
+= 100 0 100 100
+remove 2
+name 1
+sync 1 P3/P1.q/100 P3/P3.r/100
+= 0 0 300 100
+sync 1 P3/P1.q/9
+= 0 0 209 100
+correct 2 Q2 3 0
+= 0 0 209 0
+open 2 1 P3n
+= 0 0 209 0
+sync 1 -P3.r -P3.p -P1.q P3n/P3n.p/100 P3n/P3n.q/9 P3n/P3n.r/100
+= 0 0 209 0
+
+# 71 buy p 100 in X; buy q 100 in X; buy r 100 in X; change p to 9; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 1}; move q to Y; correct Q2 to 0; change q to 9
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P1/P1.q/100
+= 200 0
+sync 1 P1/P1.r/100
+= 300 0
+sync 1 P1/P1.p/9
+= 209 0
+remove 1
+connection 2
+new 2 Q2
+open 1 2 R2
+= 209 0 0
+sync 2 Q2/Q2.p/9 Q2/Q2.q/100 Q2/Q2.r/100
+= 209 0 209
+name 2
+sync 2 R2/Q2.q/100
+= 209 100 109
+correct 2 Q2 2 0
+= 109 100 0
+sync 2 R2/Q2.q/9
+= 109 9 0
+
+# 72 buy p 100 in X; remove 1; correct P2 to 0; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 2, 'R2': 0}; move p to Y; correct P2 to new; replace R2 by R2n, cancels p, withdraws the old ones, last first; correct R2n to 1; correct R2 to new; remove 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+remove 1
+correct 1 P2 1 0
+= 100 0 0
+connection 2
+open 2 2 Q2
+open 0 2 R2
+= 100 0 0
+sync 2 Q2/Q2.p/100
+= 100 0 100
+name 2
+sync 2 R2/Q2.p/100
+= 100 0 0
+correct 1 P2 0 new
+= 100 0 0 0
+open 0 2 R2n
+= 100 0 0 0
+sync 2 -Q2.p
+= 0 0 0 0
+correct 2 R2n 0 1
+= 0 0 0 0
+correct 2 R2 0 new
+= 100 0 0 0 0
+remove 2
+
+# 73 buy p 100 in X; change p to 9; buy q 100 in X; move p to Z; connect 2 listing {'Y': 'R2'}, {'R2': None} (2 without bank name); move q to Y (only 1 syncs); correct P3 to new
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+sync 1 P1/P1.p/9
+= 9 0 0
+sync 1 P1/P1.q/100
+= 109 0 0
+sync 1 P3/P1.p/9
+= 100 0 9
+connection 2
+new 2 R2
+= 100 0 9 0
+sync 1 P2/P1.q/100
+= 0 100 9 0
+correct 1 P3 2 new
+= 0 100 0 0 9
+
+# 74 buy p 100 in Z; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 2, 'R2': 0}; buy q 100 in X; buy r 100 in X; move r to Y; move q to Y; correct P2 to 2; change q to 9
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+remove 1
+connection 2
+open 2 2 Q2
+open 0 2 R2
+= 0 0 100
+name 2
+sync 2 Q2/Q2.q/100
+= 0 0 100
+sync 2 Q2/Q2.r/100
+= 0 0 200
+sync 2 R2/Q2.r/100
+= 100 0 100
+sync 2 R2/Q2.q/100
+= 200 0 0
+correct 1 P2 1 2
+= 200 0 0
+sync 2 R2/Q2.q/9
+= 109 0 0
+
+# 75 buy p 100 in Y; buy q 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 1}; cancel q; move p to X; correct P1 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P1/P1.q/100
+= 100 100
+remove 1
+connection 2
+new 2 Q2
+open 1 2 R2
+= 100 100 0
+sync 2 Q2/Q2.q/100 R2/R2.p/100
+= 100 100 100
+name 2
+sync 2 -Q2.q
+= 100 100 0
+sync 2 Q2/R2.p/100
+= 100 0 100
+correct 1 P1 0 1
+= 0 0 100
+
+# 76 buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; correct R2 to new; move p to Y; correct P1 to 1; change p to 9; replace R2 by R2n
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+connection 2
+new 2 Q2
+open 0 2 R2
+= 100 0
+sync 2 Q2/Q2.p/100
+= 100 100
+name 2
+correct 2 R2 0 new
+= 100 100 0
+sync 2 R2/Q2.p/100
+= 100 0 100
+correct 1 P1 0 1
+= 0 0 100
+sync 2 R2/Q2.p/9
+= 0 0 9
+open 2 2 R2n
+= 0 0 9
+sync 2 R2n/R2n.p/9
+= 0 0 9
+
+# 77 buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; move p to Y; replace R2 by R2n, cancels p, withdraws the old ones, last first; correct R2 to 0; buy q 100 in Y; remove 2; correct R2 to 2
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 100 0 0
+sync 2 Q2/Q2.p/100
+= 100 100 0
+name 2
+sync 2 R2/Q2.p/100
+= 100 0 100
+open 2 2 R2n
+= 100 0 100
+sync 2 -Q2.p
+= 100 0 0
+correct 2 R2 2 0
+= 100 0 0
+sync 2 R2n/R2n.q/100
+= 100 0 100
+remove 2
+correct 2 R2 0 2
+= 100 0 100
+
+# 78 buy p 100 in Y; move p to Z; buy q 100 in Y; move q to X; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 1}; buy r 100 in Y; cancel r; correct P1 to 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100 0
+sync 1 P3/P2.p/100
+= 0 0 100
+sync 1 P2/P2.q/100
+= 0 100 100
+sync 1 P1/P2.q/100
+= 100 0 100
+remove 1
+connection 2
+open 1 2 R2
+= 100 0 100
+name 2
+sync 2 R2/R2.r/100
+= 100 100 100
+sync 2 -R2.r
+= 100 0 100
+correct 1 P1 0 2
+= 0 0 200
+
+# 79 buy p 100 in X; remove 1; correct P1 to 2; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': 2}; move p to Y; buy q 100 in X; move q to Y; correct R2 to new; buy r 100 in Y; remove 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0 0
+remove 1
+correct 1 P1 0 2
+= 0 0 100
+connection 2
+open 0 2 Q2
+open 2 2 R2
+= 0 0 100
+sync 2 Q2/Q2.p/100
+= 100 0 100
+name 2
+sync 2 R2/Q2.p/100
+= 0 0 100
+sync 2 Q2/Q2.q/100
+= 100 0 100
+sync 2 R2/Q2.q/100
+= 0 0 200
+correct 2 R2 2 new
+= 0 0 100 200
+sync 2 R2/R2.r/100
+= 0 0 100 300
+remove 2
+
+# 80 buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; move p to Y; remove 2; correct Q2 to 0; correct Q2 to new; correct R2 to new; correct P1 to 1; correct Q2 to 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 100 0 0
+sync 2 Q2/Q2.p/100
+= 100 100 0
+name 2
+sync 2 R2/Q2.p/100
+= 100 0 100
+remove 2
+correct 2 Q2 1 0
+= 0 0 100
+correct 2 Q2 0 new
+= 100 0 100 0
+correct 2 R2 2 new
+= 100 0 0 0 100
+correct 1 P1 0 1
+= 0 100 0 0 100
+correct 2 Q2 3 1
+= 0 0 0 0 100
+
+# 81 buy p 100 in Z; buy q 100 in Y; replace P2 by P2n; move q to Z; remove 1; correct P1 to 2; correct P3 to 1; correct P1 to new; correct P2n to 2; correct P3 to new
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 P2/P2.q/100
+= 0 100 100
+open 1 1 P2n
+= 0 100 100
+sync 1 P2n/P2n.q/100
+= 0 100 100
+sync 1 P3/P2n.q/100
+= 0 0 200
+remove 1
+correct 1 P1 0 2
+= 0 0 200
+correct 1 P3 2 1
+= 0 200 0
+correct 1 P1 2 new
+= 0 200 0 0
+correct 1 P2n 1 2
+= 0 200 0 0
+correct 1 P3 1 new
+= 0 100 0 0 200
+
+# 82 buy p 100 in Y; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': 2}; buy q 100 in X; buy r 100 in X; move p to X; correct Q2 to new; change q to 9; connect 3 listing {'X': 'Q3'}, {'Q3': None} (3 without bank name)
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100 0
+remove 1
+connection 2
+open 1 2 Q2
+open 2 2 R2
+= 0 100 0
+sync 2 R2/R2.p/100
+= 0 100 100
+name 2
+sync 2 Q2/Q2.q/100
+= 0 100 100
+sync 2 Q2/Q2.r/100
+= 0 200 100
+sync 2 Q2/R2.p/100
+= 0 300 0
+correct 2 Q2 1 new
+= 0 100 0 300
+sync 2 Q2/Q2.q/9
+= 0 100 0 209
+connection 3
+new 3 Q3
+= 0 100 0 209 0
+sync 3 Q3/Q3.p/100 Q3/Q3.q/9 Q3/Q3.r/100
+= 0 100 0 209 209

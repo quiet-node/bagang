@@ -1,0 +1,55 @@
+# today's case: the bank is removed and connected again, and sends a new equal purchase before the old one
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+= 100
+connection 2
+open 0 2 Q1
+name 2
+= 100
+sync 2 Q1/Q1.q/100
+= 100
+sync 2 Q1/Q1.p/100
+= 200
+
+# the same, both in one update
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+= 100
+connection 2
+open 0 2 Q1
+name 2
+= 100
+sync 2 Q1/Q1.q/100 Q1/Q1.p/100
+= 200
+
+# the same, repaired by the bank's file; then the bank cancels q: 200, compared with 100, until the import is excluded
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+= 100
+connection 2
+open 0 2 Q1
+name 2
+= 100
+sync 2 Q1/Q1.q/100
+= 100
+import 0 100 100
+= 200
+sync 2 Q1/Q1.p/100
+= 200
+sync 2 -Q1.q
+= 200

@@ -1,0 +1,142 @@
+--- a/engine.py	2026-12-24 23:43:14.478813653 +0000
++++ b/engine.py	2026-12-24 23:43:14.498189694 +0000
+@@ -31,6 +31,7 @@
+ RENEW = int(os.environ.get('RENEW', '0'))   # an identifier said again under a feed that came back is written down as a new report, for #375
+ OWNEND = int(os.environ.get('OWNEND', '1'))   # a replay writes down, like a sync, that the bank itself withdrew a report that had gone along before
+ TIE = int(os.environ.get('TIE', '1'))
++APART = int(os.environ.get('APART', '0'))   # 2: never pair two identifiers of one connection that were counted next to each other while both feeds were named
+ 
+ LIVE = None
+ 
+@@ -54,6 +55,7 @@
+         self.hold = {}    # feed -> accounts ever, last is now
+         self.since = {}   # feed -> (link, entry)
+         self.replaying = None
++        self.both = frozenset()   # for APART: pairs of identifiers
+         self.over = frozenset()   # pairs of feeds of one connection that accounts named at the same time
+ 
+     def clone(self):
+@@ -68,7 +70,7 @@
+         n.merged = self.merged; n.now = self.now; n.linked = dict(self.linked); n.ended = dict(self.ended); n.byold = set(self.byold)
+         n.hold = dict(self.hold)
+         n.since = dict(self.since)
+-        n.over = self.over
++        n.over = self.over; n.both = self.both
+         n.replaying = None
+         return n
+ 
+@@ -144,6 +146,7 @@
+ 
+     def link(self, feed, t, ident):
+         self.links.append((t, feed[0], feed, ident, None))
++        self.beside(len(self.links) - 1)
+         self.ev.append(('L', feed, ident, t))
+ 
+     def counted(self, t):
+@@ -280,14 +283,34 @@
+                 c[l[0]].append(i)
+         return c
+ 
+-    def matching(self, feed, older, facts):
++    def beside(self, i):
++        '''Notes the identifiers this connection reports next to the one of link `i`, each on its own transaction.'''
++        if not APART or self.replaying is not None: return
++        t, c, f, d, _ = self.links[i]
++        if not self.named(f): return
++        if not posted(self.tx[t][1]): return
++        self.both |= {(c, frozenset((d, l[3]))) for l in self.links if l[4] is None and l[1] == c and l[3] != d and l[0] != t and posted(self.tx[l[0]][1]) and self.named(l[2])}
++
++    def two(self, conn, a, b, feed):
++        '''Whether the connection reported `a` and `b`, the latter now under `feed`, as two purchases.'''
++        if a == b: return False
++        return (conn, frozenset((a, b))) in self.both
++
++    def refused(self, names, t):
++        '''Whether a copy holds a live report that one of `names` (connection, identifier, feed) says is another purchase.'''
++        if not APART or 'pairs' in self.o: return False
++        r = any(self.two(c, l[3], d, f) for l in self.links if l[0] == t and l[4] is None for c, d, f in names if l[1] == c)
++        if r: self.acted |= {'apart'}
++        return r
++
++    def matching(self, feed, older, facts, ident=None):
+         if not posted(facts[1]): return None      # a pending purchase matches nothing
+         feeds = {feed} | {self.links[i][2] for i in older}
+         conns = {f[0] for f in feeds}
+         best = None
+         for t, ls in self.copies(facts).items():
+             fs = {self.links[i][2] for i in ls}
+-            if fs & feeds:
++            if fs & feeds or self.refused([(feed[0], ident, feed)] + [(self.links[i][1], self.links[i][3], None) for i in older], t):
+                 continue
+             k = (not ls, any(f[0] in conns for f in fs), -len(ls), t)
+             if best is None or k < best[0]:
+@@ -302,6 +325,7 @@
+         if h[3] is not None:
+             t, c, f, d, _ = self.links[h[0]]
+             self.links[h[0]] = (t, c, f, d, None)
++            self.beside(h[0])
+             self.ev.append(('L', f, d, t))
+ 
+     def take(self, feed, ident, h, facts):
+@@ -319,7 +343,7 @@
+             self.link(l[2], t, l[3])
+ 
+     def put(self, feed, ident, older, facts):
+-        t = self.matching(feed, older, facts)
++        t = self.matching(feed, older, facts, ident)
+         if t is None:
+             self.tx.append(facts)
+             t = len(self.tx) - 1
+@@ -335,7 +359,7 @@
+         if h[3] is not None:
+             older = self.ended_with(feed, ident, left, h[3])
+             taken = self.has_live(feed, left) or any(self.has_live(self.links[i][2], left) for i in older)
+-            m = self.matching(feed, older, facts)
++            m = self.matching(feed, older, facts, ident)
+             elsewhere = m is not None and m != left and self.counted(m)
+             stays = not elsewhere and (alone or (same and not taken))
+         else:
+@@ -374,17 +398,22 @@
+                 return
+             least = min(c, key=lambda t: (len(c[t]), -t))
+             fs = {t: {self.links[i][2] for i in ls} for t, ls in c.items()}
++            names = lambda t: [(self.links[i][1], self.links[i][3], None) for i in c[t]]
+             best = None
+             for a in c:
+                 for b in c:
+-                    if a != b and not (fs[a] & fs[b]):
++                    if a != b and not (fs[a] & fs[b]) and not self.refused(names(a), b):
+                         k = (len(c[a]), -a, -len(c[b]), b)
+                         if best is None or k < best:
+                             best = k
++            free = lambda a: all(any(t != a and self.links[i][2] not in fs[t] and not self.refused([(self.links[i][1], self.links[i][3], None)], t) for t in c) for i in c[a])
++            if not best and APART and 'pairs' not in self.o:
++                least = next((a for a in sorted(c, key=lambda t: (len(c[t]), -t)) if free(a)), None)
++                if least is None: return
+             frm, last = (-best[1], best[3]) if best else (least, None)
+             for i in reversed(c[frm]):
+                 l = self.links[i]
+-                to = min((t for t in c if t != frm and l[2] not in fs[t]),
++                to = min((t for t in c if t != frm and l[2] not in fs[t] and not self.refused([(l[1], l[3], None)], t)),
+                          key=lambda t: (last is None or last != t, -len(c[t]), t))
+                 self.end(i)
+                 self.link(l[2], to, l[3])
+@@ -782,7 +811,7 @@
+         for t, i in rows:
+             if self.tx[t] == facts and not self.has_live(feed, t):
+                 return (i, True, t, None, self.tx[t])
+-        m = self.matching(feed, [], facts)
++        m = self.matching(feed, [], facts, ident)
+         if m is not None and self.counted(m):
+             return None
+         c = []
+--- a/cases412.py	2026-12-24 23:43:14.491958697 +0000
++++ b/cases412.py	2026-12-24 23:43:14.503705323 +0000
+@@ -34,6 +34,7 @@
+     O = {k: v + ('follow',) if k in ('closed', 'ref') else v for k, v in O.items()}
+ 
+ if int(os.environ.get('AGE', 0)): O = {k: v + ('age2',) if k in ('closed', 'ref', 'base') else v for k, v in O.items()}   # the age of a feed as #375 needs it, for identifiers that come back
++O['main'] = O['main'] + ('pairs',)      # main pairs as decision 2 says
+ O['skip'] = O['closed'] + ('nopend',)
+ 
+ O['slim'] = O['closed'] + ('without',)      # the three sentences of #375 left out

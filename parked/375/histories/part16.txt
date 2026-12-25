@@ -1,0 +1,63 @@
+# Back and forth between identifiers. H1 and H1b: the engine model without the refusal; with it both corrections are refused, because an identifier was replaced more than once, and the totals stay as before the first one. H2: 210 is wanted, because one identifier of the account sent both names, so they are two purchases (ADR-0006 decision 14); main counts 110.
+
+# H1 there and back, B an own account
+connection 1
+new 1 P1
+new 1 B1
+= 0 0
+sync 1 P1/n/500
+= 500 0
+open 0 1 P2
+sync 1 P2/n2/500
+= 500 0
+open 0 1 P3
+sync 1 P3/n3/500
+= 500 0
+open 0 1 P4
+sync 1 P4/n3/500
+= 500 0
+sync 1 -n3
+= 0 0
+sync 1 -n2
+= 0 0
+correct 1 P1 0 1
+= 0 500
+correct 1 P1 1 0
+= 0 0
+
+# H2 back to the first feed
+connection 1
+new 1 P1
+= 0
+sync 1 P1/a/100
+= 100
+open 0 1 P1n
+sync 1 P1n/b/100
+= 100
+open 0 1 P1
+sync 1 P1/b/110
+= 210
+
+# H1b there and back over a new account
+connection 1
+new 1 P1
+= 0
+sync 1 P1/n/500
+= 500
+open 0 1 P2
+sync 1 P2/n2/500
+= 500
+open 0 1 P3
+sync 1 P3/n3/500
+= 500
+open 0 1 P4
+sync 1 P4/n3/500
+= 500
+sync 1 -n3
+= 0
+sync 1 -n2
+= 0
+correct 1 P1 0 new
+= 0 500
+correct 1 P1 1 0
+= 0 0

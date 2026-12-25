@@ -1,0 +1,37 @@
+// To append to `src/storage/sync/tests/correct.rs` if the rule is ever built. Not compiled, not part of the draft.
+
+/// A purchase of 100.00 that a removed connection reported and that the bank's next connection reported too, whose identifier for the account the bank then replaced: AGAIN by THIRD.
+fn replaced_beside_a_removed_connection() -> (Setup, ConnectionId) {
+    let (setup, second) = connected_again(&[10_000]);
+    setup.continue_account(setup.account, second, AGAIN);
+    let sent = bought(AGAIN, "again", &[10_000]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 2);
+    setup.continue_account(setup.account, second, THIRD);
+    assert_eq!(setup.total(), 10_000);
+    (setup, second)
+}
+
+/// The danger of the code without the rule. The bank cancels the 100.00: it withdraws the only report it still has of it. Without the rule the removed connection's report keeps it, and the total stays 100.00.
+#[test]
+fn a_cancelled_purchase_goes_although_a_removed_connection_reported_it_too() {
+    let (setup, second) = replaced_beside_a_removed_connection();
+
+    let sent = update(vec![], vec![], &["again-0"], "d2");
+    setup.send(second, "item-2", sent, 3);
+
+    assert_eq!(setup.total(), 0);
+}
+
+/// The danger of the rule. The 100.00 did happen: the bank withdraws the report under the replaced identifier, and sends the purchase under the new one only days later. Until then the total is 100.00 too low; without the rule it is right all the time. A bank that never sends it again leaves the total too low for good.
+#[test]
+fn a_purchase_withdrawn_under_the_replaced_identifier_is_missing_until_the_new_one_sends_it() {
+    let (setup, second) = replaced_beside_a_removed_connection();
+
+    let sent = update(vec![], vec![], &["again-0"], "d2");
+    setup.send(second, "item-2", sent, 3);
+    assert_eq!(setup.total(), 0);
+
+    let sent = bought(THIRD, "third", &[10_000]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d3"), 4);
+    assert_eq!(setup.total(), 10_000);
+}

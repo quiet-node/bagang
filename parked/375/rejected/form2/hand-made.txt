@@ -1,0 +1,53 @@
+# 1 p before the replacement, q after it
+connection 1
+new 1 P1
+new 1 P3
+open 0 1 P1n
+sync 1 P1n/p/100
+open 0 1 P1nn
+sync 1 P3/q/100
+sync 1 P1nn/q/100
+= 200 0
+# 2 both reported while both feeds were named
+connection 1
+new 1 P1
+new 1 P3
+sync 1 P1/p/100 P3/q/100
+open 0 1 P1n
+sync 1 P1n/q/100
+= 200 0
+# 3 no q at all, the new identifier never names p
+connection 1
+new 1 P1
+sync 1 P1/p/100
+open 0 1 P1n
+= 100
+# 4 renamed purchase, wrong answer, put right
+connection 2
+new 2 Q1
+connection 1
+new 1 P1
+remove 2
+sync 1 P1/p/100
+open 0 1 P1n
+sync 1 P1n/r/100
+= 100 100
+correct 1 P1n 0 1
+= 0 100
+# 5 renamed purchases, two equal ones
+connection 1
+new 1 P1
+sync 1 P1/p/100 P1/q/100
+open 0 1 P1n
+sync 1 P1n/r/100 P1n/s/100
+= 200
+# 6 the amount changes under the new identifier and changes back
+connection 1
+new 1 P1
+sync 1 P1/p/100
+open 0 1 P1n
+sync 1 P1n/p2/100
+sync 1 P1n/p2/9
+= 9
+sync 1 P1n/p2/100
+= 100

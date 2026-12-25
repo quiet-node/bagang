@@ -1,0 +1,79 @@
+# J1 two equal purchases paired crosswise, two connections of one bank live at once, both purchases withdrawn (right 0; the engine may say 100; Bagang keeps one live connection per bank, so this needs a bank without an institution identifier)
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100 P1/P1.q/100
+= 200
+connection 2
+open 0 2 Q2
+sync 2 Q2/Q2.q/100
+= 200
+sync 1 -P1.p
+= 100
+remove 1
+= 100
+sync 2 -Q2.q
+= 0
+
+# J1b the same, but connection 1 is removed before connection 2 exists, and it never withdrew p: p stays, right 100 at the end
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100 P1/P1.q/100
+= 200
+remove 1
+connection 2
+open 0 2 Q2
+name 2
+sync 2 Q2/Q2.q/100
+= 200
+sync 2 -Q2.q
+= 100
+
+# J2 crosswise inside one connection, the old identifier of q is never withdrawn (real total 0 at the end; the messages alone allow 0 to 100, so 100 is no fault)
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100 P1/P1.q/100
+= 200
+open 0 1 P1n
+sync 1 P1n/P1n.q/100
+= 200
+sync 1 -P1.p
+= 100
+sync 1 -P1n.q
+= 0
+
+# J3 both identifiers withdrawn in two updates, the newer one first; it comes back and is withdrawn under a replaced identifier (right totals)
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+= 100
+open 0 1 P1n
+sync 1 P1n/P1n.p/100
+= 100
+sync 1 -P1n.p
+= 0
+sync 1 -P1.p
+= 0
+sync 1 P1n/P1n.p/100
+= 100
+open 0 1 P1nn
+sync 1 -P1n.p
+= 0
+
+# J4 an identifier of an account that was replaced comes back; the old transaction identifier is never withdrawn (real totals 100, then 0; the messages alone allow 100 to 200, then 0 to 100, so 200 and 100 are no fault)
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+= 100
+open 0 1 P1n
+sync 1 P1n/P1n.p/100
+= 100
+open 0 1 P1
+sync 1 P1/P1.p2/100
+= 100
+sync 1 -P1.p2
+= 0

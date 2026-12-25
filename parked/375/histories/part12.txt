@@ -1,0 +1,177 @@
+# LIMIT, replacement only: 100, compared with 200, until the bank sends the old purchase again
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+open 0 1 P1n
+= 100
+sync 1 P1n/P1n.q/100
+= 100
+sync 1 P1n/P1n.p/100
+= 200
+
+# LIMIT, replacement only: a file of the bank repairs it, and 200 stays when the bank sends the old purchase again
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+open 0 1 P1n
+= 100
+sync 1 P1n/P1n.q/100
+= 100
+import 0 100 100
+= 200
+sync 1 P1n/P1n.p/100
+= 200
+
+# LIMIT, replacement only: the price of the file: 200, compared with 100, until its import is excluded
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+open 0 1 P1n
+= 100
+sync 1 P1n/P1n.q/100
+= 100
+import 0 100 100
+= 200
+sync 1 P1n/P1n.p/100
+= 200
+sync 1 -P1n.q
+= 200
+
+# replacement only, both in one update: right at once
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+open 0 1 P1n
+= 100
+sync 1 P1n/P1n.q/100 P1n/P1n.p/100
+= 200
+
+# LIMIT, an identifier comes back: 100, compared with 200, until the bank sends the old purchase again
+connection 1
+new 1 P1
+= 0
+name 1
+open 0 1 P1n
+= 0
+sync 1 P1n/P1n.p/100
+= 100
+open 0 1 P1
+= 100
+sync 1 P1/P1.q/100
+= 100
+sync 1 P1/P1.p/100
+= 200
+
+# LIMIT, an identifier comes back: a file of the bank repairs it, and 200 stays when the bank sends the old purchase again
+connection 1
+new 1 P1
+= 0
+name 1
+open 0 1 P1n
+= 0
+sync 1 P1n/P1n.p/100
+= 100
+open 0 1 P1
+= 100
+sync 1 P1/P1.q/100
+= 100
+import 0 100 100
+= 200
+sync 1 P1/P1.p/100
+= 200
+
+# LIMIT, an identifier comes back: the price of the file: 200, compared with 100, until its import is excluded
+connection 1
+new 1 P1
+= 0
+name 1
+open 0 1 P1n
+= 0
+sync 1 P1n/P1n.p/100
+= 100
+open 0 1 P1
+= 100
+sync 1 P1/P1.q/100
+= 100
+import 0 100 100
+= 200
+sync 1 P1/P1.p/100
+= 200
+sync 1 -P1.q
+= 200
+
+# an identifier comes back, both in one update: right at once
+connection 1
+new 1 P1
+= 0
+name 1
+open 0 1 P1n
+= 0
+sync 1 P1n/P1n.p/100
+= 100
+open 0 1 P1
+= 100
+sync 1 P1/P1.q/100 P1/P1.p/100
+= 200
+
+# LIMIT, an identifier comes back after its two purchases were sent in the other order: 100, compared with 200, until the bank sends the old purchase again
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+open 0 1 P1n
+= 200
+sync 1 P1n/P1n.q/100 P1n/P1n.p/100
+= 200
+sync 1 -P1n.p
+= 100
+open 0 1 P1
+= 100
+sync 1 -P1.p
+= 100
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+
+# LIMIT, an identifier comes back after its two purchases were sent in the other order: a file of the bank repairs it
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+open 0 1 P1n
+= 200
+sync 1 P1n/P1n.q/100 P1n/P1n.p/100
+= 200
+sync 1 -P1n.p
+= 100
+open 0 1 P1
+= 100
+sync 1 -P1.p
+= 100
+sync 1 P1/P1.p/100
+= 100
+import 0 100 100
+= 200
+sync 1 P1/P1.q/100
+= 200

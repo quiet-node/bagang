@@ -1,0 +1,2525 @@
+# 0 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; buy p pending 100 in Y; posts anew with a tip p; buy q pending 100 in Y; correct P1 to new; posts q; correct P1 to 0; buy r 100 in Y; removed and sent in one update p
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+open 0 2 R2
+= 0
+name 2
+sync 2 R2/R2.p/9 R2/R2.p/100?
+= 0
+sync 2 -R2.p R2/R2.pn/250 R2/R2.pn/109~R2.p
+= 109
+sync 2 R2/R2.q/100?
+= 109
+correct 1 P1 0 new
+= 109 0
+sync 2 R2/R2.q/250 R2/R2.q/100
+= 209 0
+correct 1 P1 1 0
+= 209 0
+sync 2 R2/R2.r/100
+= 309 0
+sync 2 -R2.pn R2/R2.pn/109
+= 200 0
+
+# 1 buy p pending 100 in X; buy q 100 in X; posts anew p; removed and sent in one update p; pending again q; sent again p; posts anew q; buy r pending 100 in X
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100?
+= 0
+sync 1 P1/P1.q/100? P1/P1.q/100
+= 100
+sync 1 -P1.p P1/P1.pn/9 P1/P1.pn/100~P1.p
+= 200
+sync 1 -P1.pn P1/P1.pn/100
+= 100
+sync 1 P1/P1.q/100?
+= 0
+sync 1 P1/P1.pn/100? P1/P1.pn/100
+= 100
+sync 1 -P1.q P1/P1.qn/250 P1/P1.qn/100~P1.q
+= 200
+sync 1 P1/P1.r/100?
+= 200
+
+# 2 buy p pending 100 in X; removed and sent in one update p; buy q 100 in Y; removed and sent in one update q; sent again as pending p; move p to Y; sent again as pending q; posts p; removed and sent in one update p
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100?
+= 0 0
+sync 1 -P1.p P1/P1.p/9 P1/P1.p/100?
+= 0 0
+sync 1 P2/P2.q/9 P2/P2.q/100
+= 0 100
+sync 1 -P2.q P2/P2.q/100
+= 0 0
+sync 1 P1/P1.p/100?
+= 0 0
+sync 1 P2/P1.p/100?
+= 0 0
+sync 1 P2/P2.q/100?
+= 0 0
+sync 1 P2/P1.p/250 P2/P1.p/100
+= 0 100
+sync 1 -P1.p P2/P1.p/100
+= 0 0
+
+# 3 buy p pending 100 in Y; move p to X; posts anew p; move p to Z; move p to Y; buy q 100 in Z; pending again q; removed and sent in one update p
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100? P2/P2.p/100?
+= 0 0 0
+sync 1 P1/P2.p/100?
+= 0 0 0
+sync 1 P1/P2.pn/100
+= 100 0 0
+sync 1 P3/P2.pn/100
+= 0 0 100
+sync 1 -P2.p P2/P2.pn/100~P2.p
+= 0 100 0
+sync 1 P3/P3.q/250 P3/P3.q/100
+= 0 100 100
+sync 1 P3/P3.q/100?
+= 0 100 0
+sync 1 -P2.pn P2/P2.pn/100
+= 0 0 0
+
+# 4 buy p pending 100 in X; buy q 100 in X; connect 2 listing {'Y': 'R2'}, {'R2': None} (2 without bank name); buy r 100 in X (only 2 syncs); pending again q (only 2 syncs); removed and sent in one update p (only 2 syncs); sent again p (only 2 syncs)
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100? P1/P1.p/100?
+= 0
+sync 1 P1/P1.q/100
+= 100
+connection 2
+new 2 R2
+= 100 0
+
+# 5 buy p pending 100 in Y; cancel p; connect 2 listing {'Y': 'R2'}, {'R2': None} (1 without bank name); sent again as pending p (only 1 syncs); removed and sent in one update p (only 1 syncs); sent again p (only 1 syncs)
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+sync 1 P2/P2.p/100? P2/P2.p/100?
+= 0 0
+sync 1 -P2.p
+= 0 0
+connection 2
+new 2 R2
+= 0 0 0
+name 2
+sync 1 P2/P2.p/100?
+= 0 0 0
+sync 1 -P2.p P2/P2.p/100? P2/P2.p/100?
+= 0 0 0
+sync 1 P2/P2.p/9 P2/P2.p/100
+= 0 100 0
+
+# 6 buy p 100 in Z; removed and sent in one update p; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (2 without bank name); remove 1; remove 2; correct P2 to 4
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 -P3.p P3/P3.p/250 P3/P3.p/100
+= 0 0 0
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0 0 0
+remove 1
+name 2
+remove 2
+correct 1 P2 1 4
+= 0 0 0 0 0
+
+# 7 buy p pending 100 in X; posts anew with a tip p; move p to Y; removed and sent in one update p; remove 1; correct P2 to new; correct P3 to 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100?
+= 0 0 0
+sync 1 -P1.p P1/P1.pn/109~P1.p
+= 109 0 0
+sync 1 P2/P1.pn/100? P2/P1.pn/109
+= 0 109 0
+sync 1 -P1.pn P2/P1.pn/109
+= 0 0 0
+remove 1
+correct 1 P2 1 new
+= 0 0 0 0
+correct 1 P3 2 1
+= 0 0 0 0
+
+# 8 buy p 100 in X; cancel p; sent again p; pending again p; cancel p; sent again p; remove 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 -P1.p
+= 0
+sync 1 P1/P1.p/250 P1/P1.p/100
+= 100
+sync 1 P1/P1.p/100? P1/P1.p/100?
+= 0
+sync 1 -P1.p
+= 0
+sync 1 P1/P1.p/100
+= 100
+remove 1
+
+# 9 buy p pending 100 in Y; move p to X; removed and sent in one update p; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 0}; sent again p; buy q 100 in X; cancel q then p in one sync; correct P1 to new
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100?
+= 0 0
+sync 1 P1/P2.p/250 P1/P2.p/100?
+= 0 0
+sync 1 -P2.p P1/P2.p/100?
+= 0 0
+remove 1
+connection 2
+open 0 2 Q2
+= 0 0
+name 2
+sync 2 Q2/Q2.p/100? Q2/Q2.p/100
+= 100 0
+sync 2 Q2/Q2.q/100
+= 200 0
+sync 2 -Q2.q -Q2.p
+= 0 0
+correct 1 P1 0 new
+= 0 0 0
+
+# 10 buy p 100 in Y; removed and sent in one update p; remove 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/9 P2/P2.p/100
+= 0 100 0
+sync 1 -P2.p P2/P2.p/100
+= 0 0 0
+remove 1
+
+# 11 buy p 100 in X; cancel p; buy q 100 in X; pending again q; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (2 without bank name); sent again p (both sync); remove 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/9 P1/P1.p/100
+= 100
+sync 1 -P1.p
+= 0
+sync 1 P1/P1.q/100
+= 100
+sync 1 P1/P1.q/250 P1/P1.q/100?
+= 0
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0
+sync 2 Q2/Q2.q/100?
+= 0 0 0
+sync 1 P1/P1.p/100
+= 100 0 0
+sync 2 Q2/Q2.p/100
+= 100 100 0
+remove 1
+name 2
+
+# 12 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; correct R2 to new; buy p 100 in Y; removed and sent in one update p; remove 2; correct R2 to 1; correct R2 to 2; correct R2 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+open 0 2 R2
+= 0 0
+name 2
+correct 2 R2 0 new
+= 0 0 0
+sync 2 R2/R2.p/100
+= 0 0 100
+sync 2 -R2.p R2/R2.p/100
+= 0 0 0
+remove 2
+correct 2 R2 2 1
+= 0 0 0
+correct 2 R2 1 2
+= 0 0 0
+correct 2 R2 2 1
+= 0 0 0
+
+# 13 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 2, 'R2': 0}; buy p pending 100 in X; move p to Y; cancel p; sent again p; cancel p; sent again as pending p
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+connection 2
+open 2 2 Q2
+open 0 2 R2
+= 0 0 0
+name 2
+sync 2 Q2/Q2.p/100?
+= 0 0 0
+sync 2 R2/Q2.p/100?
+= 0 0 0
+sync 2 -Q2.p
+= 0 0 0
+sync 2 R2/Q2.p/100
+= 100 0 0
+sync 2 -Q2.p
+= 0 0 0
+sync 2 R2/Q2.p/100?
+= 0 0 0
+
+# 14 buy p 100 in X; pending again p; posts anew with a tip p; buy q 100 in X; removed and sent in one update p; remove 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.p/100?
+= 0
+sync 1 -P1.p P1/P1.pn/109~P1.p
+= 109
+sync 1 P1/P1.q/100
+= 209
+sync 1 -P1.pn P1/P1.pn/109
+= 100
+remove 1
+
+# 15 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; remove 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 0, 'R3': 1}; correct P1 to 2; buy p pending 100 in X; removed and sent in one update p; correct P2 to new; remove 3; correct Q2 to 4
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0 0
+name 2
+remove 2
+connection 3
+open 0 3 Q3
+open 1 3 R3
+= 0 0 0 0
+name 3
+correct 1 P1 0 2
+= 0 0 0 0
+sync 3 Q3/Q3.p/100?
+= 0 0 0 0
+sync 3 -Q3.p Q3/Q3.p/9 Q3/Q3.p/100?
+= 0 0 0 0
+correct 1 P2 1 new
+= 0 0 0 0 0
+remove 3
+correct 2 Q2 2 4
+= 0 0 0 0 0
+
+# 16 buy p 100 in Y; move p to X; removed and sent in one update p; correct P1 to new; remove 1; correct P1 to new; correct P1 to new; correct P2 to 3; correct P1 to 0
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P1/P2.p/100
+= 100 0
+sync 1 -P2.p P1/P2.p/100
+= 0 0
+correct 1 P1 0 new
+= 0 0 0
+remove 1
+correct 1 P1 2 new
+= 0 0 0 0
+correct 1 P1 3 new
+= 0 0 0 0 0
+correct 1 P2 1 3
+= 0 0 0 0 0
+correct 1 P1 4 0
+= 0 0 0 0 0
+
+# 17 buy p pending 100 in Y; buy q pending 100 in X; posts anew with a tip q; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (1 without bank name); buy r 100 in Y (both sync); removed and sent in one update q (only 1 syncs); remove 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+sync 1 P2/P2.p/100?
+= 0 0
+sync 1 P1/P1.q/100?
+= 0 0
+sync 1 -P1.q P1/P1.qn/250 P1/P1.qn/109~P1.q
+= 109 0
+connection 2
+new 2 Q2
+new 2 R2
+= 109 0 0 0
+sync 2 Q2/Q2.qn/109 R2/R2.p/100?
+= 109 0 109 0
+name 2
+sync 1 P2/P2.r/100
+= 109 100 109 0
+sync 2 R2/R2.r/100
+= 109 100 109 100
+sync 1 -P1.qn P1/P1.qn/9 P1/P1.qn/109
+= 0 100 109 100
+remove 1
+
+# 18 buy p 100 in X; cancel p; buy q pending 100 in Y; posts anew q; sent again p; cancel q; sent again as pending q; pending again p; cancel q then p in one sync
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/250 P1/P1.p/100
+= 100 0
+sync 1 -P1.p
+= 0 0
+sync 1 P2/P2.q/100?
+= 0 0
+sync 1 -P2.q P2/P2.qn/9 P2/P2.qn/100~P2.q
+= 0 100
+sync 1 P1/P1.p/100
+= 100 100
+sync 1 -P2.qn
+= 100 0
+sync 1 P2/P2.qn/250 P2/P2.qn/100?
+= 100 0
+sync 1 P1/P1.p/100?
+= 0 0
+sync 1 -P2.qn -P1.p
+= 0 0
+
+# 19 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; buy p pending 100 in X; buy q 100 in X; buy r 100 in X; removed and sent in one update q; remove 2; correct P1 to new; correct P2 to 0; correct P1 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0 0
+name 2
+sync 2 Q2/Q2.p/100?
+= 0 0 0
+sync 2 Q2/Q2.q/100
+= 100 0 0
+sync 2 Q2/Q2.r/250 Q2/Q2.r/100
+= 200 0 0
+sync 2 -Q2.q Q2/Q2.q/100? Q2/Q2.q/100
+= 100 0 0
+remove 2
+correct 1 P1 0 new
+= 100 0 0 0
+correct 1 P2 1 0
+= 100 0 0 0
+correct 1 P1 3 1
+= 100 0 0 0
+
+# 20 buy p 100 in Z; buy q 100 in Z; cancel p; move q to X; removed and sent in one update q
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 P3/P3.q/250 P3/P3.q/100
+= 0 0 200
+sync 1 -P3.p
+= 0 0 100
+sync 1 P1/P3.q/100
+= 100 0 0
+sync 1 -P3.q P1/P3.q/100
+= 0 0 0
+
+# 21 buy p pending 100 in Y; removed and sent in one update p; sent again as pending p; removed and sent in one update p; sent again as pending p; posts anew p
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100?
+= 0 0 0
+sync 1 -P2.p P2/P2.p/100?
+= 0 0 0
+sync 1 P2/P2.p/100?
+= 0 0 0
+sync 1 -P2.p P2/P2.p/100?
+= 0 0 0
+sync 1 P2/P2.p/100? P2/P2.p/100?
+= 0 0 0
+sync 1 -P2.p P2/P2.pn/100~P2.p
+= 0 100 0
+
+# 22 buy p 100 in Y; pending again p; removed and sent in one update p; buy q pending 100 in Y; sent again p; posts anew with a tip q; cancel p then q in one sync
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P2/P2.p/250 P2/P2.p/100?
+= 0 0
+sync 1 -P2.p P2/P2.p/100?
+= 0 0
+sync 1 P2/P2.q/100?
+= 0 0
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 -P2.q P2/P2.qn/250 P2/P2.qn/109~P2.q
+= 0 209
+sync 1 -P2.p -P2.qn
+= 0 0
+
+# 23 buy p 100 in Z; cancel p; connect 2 listing {'Y': 'R2'}, {'R2': None} (1 without bank name); buy q pending 100 in X (both sync); posts q (only 1 syncs); move q to Y (only 2 syncs); cancel q (only 2 syncs); sync 1; buy r 100 in Y (both sync); removed and sent in one update r (both sync)
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 -P3.p
+= 0 0 0
+connection 2
+new 2 R2
+= 0 0 0 0
+name 2
+sync 1 P1/P1.q/100?
+= 0 0 0 0
+sync 1 P1/P1.q/100
+= 100 0 0 0
+sync 2 R2/R2.q/250 R2/R2.q/100
+= 100 0 0 100
+sync 2 -R2.q
+= 100 0 0 0
+sync 1 -P1.q
+= 0 0 0 0
+sync 1 P2/P2.r/100
+= 0 100 0 0
+sync 2 R2/R2.r/100
+= 0 100 0 100
+sync 1 -P2.r P2/P2.r/250 P2/P2.r/100
+= 0 0 0 100
+sync 2 -R2.r R2/R2.r/100? R2/R2.r/100
+= 0 0 0 0
+
+# 24 remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 0}; buy p pending 100 in X; cancel p; sent again as pending p; remove 2; correct P1 to new; correct Q2 to 1; correct P1 to 0
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+open 0 2 Q2
+= 0
+name 2
+sync 2 Q2/Q2.p/100?
+= 0
+sync 2 -Q2.p
+= 0
+sync 2 Q2/Q2.p/100?
+= 0
+remove 2
+correct 1 P1 0 new
+= 0 0
+correct 2 Q2 0 1
+= 0 0
+correct 1 P1 1 0
+= 0 0
+
+# 25 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; remove 2; connect 3 listing {'Y': 'R3'}, {'R3': None}; correct P1 to 1; buy p pending 100 in Y; removed and sent in one update p; buy q pending 100 in Y; remove 3; correct R3 to new
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+open 0 2 R2
+= 0
+name 2
+remove 2
+connection 3
+new 3 R3
+= 0 0
+name 3
+correct 1 P1 0 1
+= 0 0
+sync 3 R3/R3.p/9 R3/R3.p/100?
+= 0 0
+sync 3 -R3.p R3/R3.p/100?
+= 0 0
+sync 3 R3/R3.q/100?
+= 0 0
+remove 3
+correct 3 R3 1 new
+= 0 0 0
+
+# 26 buy p 100 in X; buy q 100 in X; pending again q; pending again p; move q to Y; removed and sent in one update q; removed and sent in one update p; buy r pending 100 in Y; move r to X; posts r
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P1/P1.q/250 P1/P1.q/100
+= 200 0
+sync 1 P1/P1.q/100?
+= 100 0
+sync 1 P1/P1.p/9 P1/P1.p/100?
+= 0 0
+sync 1 P2/P1.q/100?
+= 0 0
+sync 1 -P1.q P2/P1.q/100?
+= 0 0
+sync 1 -P1.p P1/P1.p/100?
+= 0 0
+sync 1 P2/P2.r/100?
+= 0 0
+sync 1 P1/P2.r/100?
+= 0 0
+sync 1 P1/P2.r/100
+= 100 0
+
+# 27 buy p pending 100 in Y; removed and sent in one update p; buy q 100 in X; pending again q; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 2}; buy r 100 in X; removed and sent in one update q
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100?
+= 0 0 0
+sync 1 -P2.p P2/P2.p/100?
+= 0 0 0
+sync 1 P1/P1.q/100
+= 100 0 0
+sync 1 P1/P1.q/250 P1/P1.q/100?
+= 0 0 0
+remove 1
+connection 2
+new 2 Q2
+open 2 2 R2
+= 0 0 0 0
+sync 2 Q2/Q2.q/100?
+= 0 0 0 0
+name 2
+sync 2 Q2/Q2.r/100
+= 0 0 0 100
+sync 2 -Q2.q Q2/Q2.q/250 Q2/Q2.q/100?
+= 0 0 0 100
+
+# 28 connect 2 listing {'Y': 'R2'}, {'R2': None} (2 without bank name); remove 2; buy p 100 in Y; cancel p; sent again p; buy q 100 in Z
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+connection 2
+new 2 R2
+= 0 0 0 0
+remove 2
+sync 1 P2/P2.p/100? P2/P2.p/100
+= 0 100 0 0
+sync 1 -P2.p
+= 0 0 0 0
+sync 1 P2/P2.p/100
+= 0 100 0 0
+sync 1 P3/P3.q/100
+= 0 100 100 0
+
+# 29 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 1}; buy p 100 in Y; removed and sent in one update p; remove 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+open 1 2 R2
+= 0 0
+name 2
+sync 2 R2/R2.p/250 R2/R2.p/100
+= 0 100
+sync 2 -R2.p R2/R2.p/100
+= 0 0
+remove 2
+
+# 30 buy p pending 100 in X; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': None}; remove 2; correct P1 to 1; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': None, 'R3': 0}; removed and sent in one update p; buy q 100 in X
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100?
+= 0
+remove 1
+connection 2
+new 2 R2
+= 0 0
+name 2
+remove 2
+correct 1 P1 0 1
+= 0 0
+connection 3
+new 3 Q3
+open 0 3 R3
+= 0 0 0
+sync 3 Q3/Q3.p/100? Q3/Q3.p/100?
+= 0 0 0
+name 3
+sync 3 -Q3.p Q3/Q3.p/100?
+= 0 0 0
+sync 3 Q3/Q3.q/100
+= 0 0 100
+
+# 31 connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (1 without bank name); buy p 100 in Z (only 2 syncs); removed and sent in one update p (only 1 syncs); remove 2; correct Q2 to 0; sent again as pending p; posts p
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0 0 0
+name 2
+remove 2
+name 1
+correct 2 Q2 3 0
+= 0 0 0 0 0
+sync 1 P3/P3.p/100?
+= 0 0 0 0 0
+sync 1 P3/P3.p/9 P3/P3.p/100
+= 0 0 100 0 0
+
+# 32 buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; remove 2; correct P1 to 1; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 2, 'R3': 1}; removed and sent in one update p; buy q pending 100 in X; buy r 100 in X; posts anew q
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 100 0 0
+sync 2 Q2/Q2.p/9 Q2/Q2.p/100
+= 100 100 0
+name 2
+remove 2
+correct 1 P1 0 1
+= 0 100 0
+connection 3
+open 2 3 Q3
+open 1 3 R3
+= 0 100 0
+sync 3 Q3/Q3.p/9 Q3/Q3.p/100
+= 0 100 100
+name 3
+sync 3 -Q3.p Q3/Q3.p/100
+= 0 100 0
+sync 3 Q3/Q3.q/100?
+= 0 100 0
+sync 3 Q3/Q3.r/100
+= 0 100 100
+sync 3 -Q3.q Q3/Q3.qn/100~Q3.q
+= 0 100 200
+
+# 33 buy p 100 in Y; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 1}; cancel p; sent again p; move p to X; correct P2 to 2; correct Q2 to new; correct P2 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100
+remove 1
+connection 2
+new 2 Q2
+open 1 2 R2
+= 0 100 0
+sync 2 R2/R2.p/100
+= 0 100 0
+name 2
+sync 2 -R2.p
+= 0 0 0
+sync 2 R2/R2.p/100
+= 0 100 0
+sync 2 Q2/R2.p/100
+= 0 0 100
+correct 1 P2 1 2
+= 0 0 100
+correct 2 Q2 2 new
+= 0 0 100 100
+correct 1 P2 2 1
+= 0 0 0 100
+
+# 34 buy p pending 100 in Z; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; buy q 100 in Y; cancel q; remove 2; connect 3 listing {'Y': 'R3'}, {'R3': 3}; correct Q2 to 2; sent again as pending q
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/9 P3/P3.p/100?
+= 0 0 0
+remove 1
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0 0 0
+name 2
+sync 2 R2/R2.q/100? R2/R2.q/100
+= 0 0 0 100
+sync 2 -R2.q
+= 0 0 0 0
+remove 2
+connection 3
+open 3 3 R3
+= 0 0 0 0
+name 3
+correct 2 Q2 0 2
+= 0 0 0 0
+sync 3 R3/R3.q/100? R3/R3.q/100?
+= 0 0 0 0
+
+# 35 buy p pending 100 in X; removed and sent in one update p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': None, 'R3': None} (3 without bank name); sent again as pending p (only 3 syncs); sync 2; correct P1 to 1; remove 2; remove 3
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100?
+= 0
+sync 1 -P1.p P1/P1.p/9 P1/P1.p/100?
+= 0
+remove 1
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0
+name 2
+connection 3
+new 3 Q3
+new 3 R3
+= 0 0 0 0
+sync 3 Q3/Q3.p/100?
+= 0 0 0 0
+sync 2 Q2/Q2.p/100?
+= 0 0 0 0
+correct 1 P1 0 1
+= 0 0 0 0
+remove 2
+name 3
+remove 3
+
+# 36 buy p 100 in Y; buy q pending 100 in Y; buy r 100 in Z; move p to Z; removed and sent in one update q; pending again p; correct P3 to new
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/250 P2/P2.p/100
+= 0 100 0
+sync 1 P2/P2.q/100?
+= 0 100 0
+sync 1 P3/P3.r/100? P3/P3.r/100
+= 0 100 100
+sync 1 P3/P2.p/100
+= 0 0 200
+sync 1 -P2.q P2/P2.q/250 P2/P2.q/100?
+= 0 0 200
+sync 1 P3/P2.p/100?
+= 0 0 100
+correct 1 P3 2 new
+= 0 0 0 100
+
+# 37 buy p 100 in Z; removed and sent in one update p; buy q pending 100 in Y; posts anew with a tip q; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 1}; correct Q2 to new; remove 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/250 P3/P3.p/100
+= 0 0 100
+sync 1 -P3.p P3/P3.p/100? P3/P3.p/100
+= 0 0 0
+sync 1 P2/P2.q/100?
+= 0 0 0
+sync 1 -P2.q P2/P2.qn/109~P2.q
+= 0 109 0
+remove 1
+connection 2
+open 1 2 Q2
+= 0 109 0
+name 2
+correct 2 Q2 1 new
+= 0 109 0 0
+remove 2
+
+# 38 buy p 100 in X; cancel p; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; correct Q2 to 0; sent again p; cancel p
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 -P1.p
+= 0
+remove 1
+connection 2
+new 2 Q2
+= 0 0
+name 2
+correct 2 Q2 1 0
+= 0 0
+sync 2 Q2/Q2.p/100? Q2/Q2.p/100
+= 100 0
+sync 2 -Q2.p
+= 0 0
+
+# 39 buy p pending 100 in Z; move p to Y; cancel p; remove 1; correct P2 to new; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 3, 'R2': 1}; buy q 100 in X; sent again p; cancel p then q in one sync
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/9 P3/P3.p/100?
+= 0 0 0
+sync 1 P2/P3.p/100?
+= 0 0 0
+sync 1 -P3.p
+= 0 0 0
+remove 1
+correct 1 P2 1 new
+= 0 0 0 0
+connection 2
+open 3 2 Q2
+open 1 2 R2
+= 0 0 0 0
+name 2
+sync 2 Q2/Q2.q/100? Q2/Q2.q/100
+= 0 0 0 100
+sync 2 R2/R2.p/100
+= 0 100 0 100
+sync 2 -R2.p -Q2.q
+= 0 0 0 0
+
+# 40 connect 2 listing {'Y': 'R2'}, {'R2': None} (2 without bank name); buy p 100 in Y (both sync); pending again p (both sync); removed and sent in one update p (both sync); remove 1; remove 2; correct R2 to 1; correct P2 to new; correct R2 to 0; correct P2 to 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+connection 2
+new 2 R2
+= 0 0 0
+sync 1 P2/P2.p/100? P2/P2.p/100
+= 0 100 0
+sync 2 R2/R2.p/9 R2/R2.p/100
+= 0 100 100
+sync 1 P2/P2.p/100? P2/P2.p/100?
+= 0 0 100
+sync 2 R2/R2.p/100?
+= 0 0 0
+sync 1 -P2.p P2/P2.p/9 P2/P2.p/100?
+= 0 0 0
+sync 2 -R2.p R2/R2.p/250 R2/R2.p/100?
+= 0 0 0
+remove 1
+name 2
+remove 2
+correct 2 R2 2 1
+= 0 0 0
+correct 1 P2 1 new
+= 0 0 0 0
+correct 2 R2 1 0
+= 0 0 0 0
+correct 1 P2 3 1
+= 0 0 0 0
+
+# 41 connect 2 listing {'Y': 'R2'}, {'R2': None} (2 without bank name); remove 1; correct R2 to 1; correct R2 to 3; buy p pending 100 in Y; removed and sent in one update p; remove 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 3, 'R3': None}; remove 3
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+connection 2
+new 2 R2
+= 0 0 0 0
+remove 1
+name 2
+correct 2 R2 3 1
+= 0 0 0 0
+correct 2 R2 1 3
+= 0 0 0 0
+sync 2 R2/R2.p/100?
+= 0 0 0 0
+sync 2 -R2.p R2/R2.p/100? R2/R2.p/100?
+= 0 0 0 0
+remove 2
+connection 3
+open 3 3 Q3
+new 3 R3
+= 0 0 0 0 0
+name 3
+remove 3
+
+# 42 buy p 100 in X; removed and sent in one update p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; correct R2 to 0
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/9 P1/P1.p/100
+= 100
+sync 1 -P1.p P1/P1.p/100
+= 0
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0
+name 2
+correct 2 R2 2 0
+= 0 0 0
+
+# 43 buy p 100 in X; pending again p; cancel p; sent again as pending p; move p to Y; posts p; move p to X; removed and sent in one update p; correct P1 to new; buy q pending 100 in X
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P1/P1.p/100?
+= 0 0
+sync 1 -P1.p
+= 0 0
+sync 1 P1/P1.p/100?
+= 0 0
+sync 1 P2/P1.p/100?
+= 0 0
+sync 1 P2/P1.p/100
+= 0 100
+sync 1 P1/P1.p/250 P1/P1.p/100
+= 100 0
+sync 1 -P1.p P1/P1.p/100
+= 0 0
+correct 1 P1 0 new
+= 0 0 0
+sync 1 P1/P1.q/100?
+= 0 0 0
+
+# 44 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; buy p 100 in Y; correct P3 to 4; move p to X; removed and sent in one update p; buy q pending 100 in Y; move q to X; remove 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0 0 0
+name 2
+sync 2 R2/R2.p/100
+= 0 0 0 0 100
+correct 1 P3 2 4
+= 0 0 0 0 100
+sync 2 Q2/R2.p/100? Q2/R2.p/100
+= 0 0 0 100 0
+sync 2 -R2.p Q2/R2.p/100? Q2/R2.p/100
+= 0 0 0 0 0
+sync 2 R2/R2.q/9 R2/R2.q/100?
+= 0 0 0 0 0
+sync 2 Q2/R2.q/100?
+= 0 0 0 0 0
+remove 2
+
+# 45 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': None}; buy p pending 100 in Y; buy q 100 in Y; correct P1 to 1; correct R2 to 0; removed and sent in one update q; sent again as pending q
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+new 2 R2
+= 0 0
+name 2
+sync 2 R2/R2.p/250 R2/R2.p/100?
+= 0 0
+sync 2 R2/R2.q/100
+= 0 100
+correct 1 P1 0 1
+= 0 100
+correct 2 R2 1 0
+= 100 0
+sync 2 -R2.q R2/R2.q/100
+= 0 0
+sync 2 R2/R2.q/100?
+= 0 0
+
+# 46 buy p 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': None}; correct Q2 to new; removed and sent in one update p; sent again as pending p; buy q pending 100 in Y; posts anew with a tip q; removed and sent in one update p; remove 2
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100? P1/P1.p/100
+= 100 0
+remove 1
+connection 2
+open 1 2 Q2
+new 2 R2
+= 100 0 0
+sync 2 Q2/Q2.p/100
+= 100 100 0
+name 2
+correct 2 Q2 1 new
+= 100 0 0 100
+sync 2 -Q2.p Q2/Q2.p/250 Q2/Q2.p/100
+= 100 0 0 0
+sync 2 Q2/Q2.p/250 Q2/Q2.p/100?
+= 100 0 0 0
+sync 2 R2/R2.q/100?
+= 100 0 0 0
+sync 2 -R2.q R2/R2.qn/109~R2.q
+= 100 0 109 0
+sync 2 -Q2.p Q2/Q2.p/100?
+= 100 0 109 0
+remove 2
+
+# 47 buy p pending 100 in X; removed and sent in one update p; buy q pending 100 in X; buy r pending 100 in X; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; remove 2; correct P1 to new; connect 3 listing {'X': 'Q3'}, {'Q3': 0}
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/9 P1/P1.p/100?
+= 0
+sync 1 -P1.p P1/P1.p/100?
+= 0
+sync 1 P1/P1.q/100?
+= 0
+sync 1 P1/P1.r/100?
+= 0
+remove 1
+connection 2
+open 0 2 R2
+= 0
+name 2
+remove 2
+correct 1 P1 0 new
+= 0 0
+connection 3
+open 0 3 Q3
+= 0 0
+sync 3 Q3/Q3.q/9 Q3/Q3.q/100? Q3/Q3.r/100?
+= 0 0
+name 3
+
+# 48 buy p 100 in Z; removed and sent in one update p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': 1}; correct R2 to 2; remove 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 -P3.p P3/P3.p/100
+= 0 0 0
+remove 1
+connection 2
+open 0 2 Q2
+open 1 2 R2
+= 0 0 0
+name 2
+correct 2 R2 1 2
+= 0 0 0
+remove 2
+
+# 49 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 2, 'R2': 1}; buy p 100 in Y; buy q 100 in X; cancel q then p in one sync; buy r 100 in Y; move r to X; sent again q; correct P2 to new; remove 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+connection 2
+open 2 2 Q2
+open 1 2 R2
+= 0 0 0
+name 2
+sync 2 R2/R2.p/9 R2/R2.p/100
+= 0 100 0
+sync 2 Q2/Q2.q/100
+= 0 100 100
+sync 2 -Q2.q -R2.p
+= 0 0 0
+sync 2 R2/R2.r/100
+= 0 100 0
+sync 2 Q2/R2.r/100
+= 0 0 100
+sync 2 Q2/Q2.q/9 Q2/Q2.q/100
+= 0 0 200
+correct 1 P2 1 new
+= 0 0 200 0
+remove 2
+
+# 50 connect 2 listing {'X': 'Q2'}, {'Q2': None} (1 without bank name); buy p pending 100 in X (only 1 syncs); cancel p (only 1 syncs); sent again p (both sync); remove 2; buy q pending 100 in X; remove 1; correct P1 to 1; correct Q2 to 0
+connection 1
+new 1 P1
+= 0
+connection 2
+new 2 Q2
+= 0 0
+name 2
+sync 1 P1/P1.p/100?
+= 0 0
+sync 1 -P1.p
+= 0 0
+sync 1 P1/P1.p/100? P1/P1.p/100
+= 100 0
+sync 2 Q2/Q2.p/100? Q2/Q2.p/100
+= 100 100
+remove 2
+name 1
+sync 1 P1/P1.q/100?
+= 100 100
+remove 1
+correct 1 P1 0 1
+= 0 100
+correct 2 Q2 1 0
+= 100 100
+
+# 51 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; buy p 100 in Y; pending again p; buy q 100 in Y; buy r 100 in X; pending again r; removed and sent in one update q; posts r; correct P1 to new
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0 0
+name 2
+sync 2 R2/R2.p/250 R2/R2.p/100
+= 0 0 100
+sync 2 R2/R2.p/100?
+= 0 0 0
+sync 2 R2/R2.q/100
+= 0 0 100
+sync 2 Q2/Q2.r/100
+= 100 0 100
+sync 2 Q2/Q2.r/100?
+= 0 0 100
+sync 2 -R2.q R2/R2.q/100
+= 0 0 0
+sync 2 Q2/Q2.r/100
+= 100 0 0
+correct 1 P1 0 new
+= 100 0 0 0
+
+# 52 remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 0}; correct P1 to new; buy p pending 100 in X; correct Q2 to 1; posts anew with a tip p; pending again p; removed and sent in one update p; correct Q2 to new
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+open 0 2 Q2
+= 0
+name 2
+correct 1 P1 0 new
+= 0 0
+sync 2 Q2/Q2.p/100?
+= 0 0
+correct 2 Q2 0 1
+= 0 0
+sync 2 -Q2.p Q2/Q2.pn/250 Q2/Q2.pn/109~Q2.p
+= 0 109
+sync 2 Q2/Q2.pn/109?
+= 0 0
+sync 2 -Q2.pn Q2/Q2.pn/9 Q2/Q2.pn/109?
+= 0 0
+correct 2 Q2 1 new
+= 0 0 0
+
+# 53 buy p 100 in Y; removed and sent in one update p; sent again p; move p to X; correct P1 to new; correct P1 to 0; removed and sent in one update p
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/9 P2/P2.p/100
+= 0 100
+sync 1 -P2.p P2/P2.p/100
+= 0 0
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 P1/P2.p/100
+= 100 0
+correct 1 P1 0 new
+= 0 0 100
+correct 1 P1 2 0
+= 100 0 0
+sync 1 -P2.p P1/P2.p/100
+= 0 0 0
+
+# 54 buy p pending 100 in X; buy q pending 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; buy r pending 100 in X; removed and sent in one update q; correct R2 to 1; cancel r; correct P1 to 2; cancel p
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/9 P1/P1.p/100?
+= 0 0
+sync 1 P1/P1.q/9 P1/P1.q/100?
+= 0 0
+remove 1
+connection 2
+new 2 Q2
+open 0 2 R2
+= 0 0 0
+sync 2 Q2/Q2.p/100? Q2/Q2.q/100?
+= 0 0 0
+name 2
+sync 2 Q2/Q2.r/100?
+= 0 0 0
+sync 2 -Q2.q Q2/Q2.q/100?
+= 0 0 0
+correct 2 R2 0 1
+= 0 0 0
+sync 2 -Q2.r
+= 0 0 0
+correct 1 P1 0 2
+= 0 0 0
+sync 2 -Q2.p
+= 0 0 0
+
+# 55 buy p 100 in Y; buy q 100 in X; removed and sent in one update q; move p to X; sent again as pending q; connect 2 listing {'Y': 'R2'}, {'R2': None} (2 without bank name); remove 1; correct R2 to 0
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100 0
+sync 1 P1/P1.q/100
+= 100 100 0
+sync 1 -P1.q P1/P1.q/9 P1/P1.q/100
+= 0 100 0
+sync 1 P1/P2.p/100
+= 100 0 0
+sync 1 P1/P1.q/250 P1/P1.q/100?
+= 100 0 0
+connection 2
+new 2 R2
+= 100 0 0 0
+remove 1
+name 2
+correct 2 R2 3 0
+= 100 0 0 0
+
+# 56 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; buy p pending 100 in Y; buy q pending 100 in Y; cancel p then q in one sync; correct P1 to new; buy r pending 100 in Y; removed and sent in one update r; sent again r
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+open 0 2 R2
+= 0 0
+name 2
+sync 2 R2/R2.p/9 R2/R2.p/100?
+= 0 0
+sync 2 R2/R2.q/250 R2/R2.q/100?
+= 0 0
+sync 2 -R2.p -R2.q
+= 0 0
+correct 1 P1 0 new
+= 0 0 0
+sync 2 R2/R2.r/100? R2/R2.r/100?
+= 0 0 0
+sync 2 -R2.r R2/R2.r/100? R2/R2.r/100?
+= 0 0 0
+sync 2 R2/R2.r/100
+= 100 0 0
+
+# 57 buy p 100 in Y; move p to X; move p to Y; removed and sent in one update p; correct P2 to new; buy q 100 in X; pending again q
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100? P2/P2.p/100
+= 0 100
+sync 1 P1/P2.p/100
+= 100 0
+sync 1 P2/P2.p/100
+= 0 100
+sync 1 -P2.p P2/P2.p/100
+= 0 0
+correct 1 P2 1 new
+= 0 0 0
+sync 1 P1/P1.q/100
+= 100 0 0
+sync 1 P1/P1.q/100?
+= 0 0 0
+
+# 58 buy p pending 100 in X; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': None}; move p to Y; cancel p; sent again as pending p; remove 2; correct R2 to new; correct Q2 to 0
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100?
+= 0 0
+remove 1
+connection 2
+open 1 2 Q2
+new 2 R2
+= 0 0 0
+sync 2 Q2/Q2.p/100?
+= 0 0 0
+name 2
+sync 2 R2/Q2.p/9 R2/Q2.p/100?
+= 0 0 0
+sync 2 -Q2.p
+= 0 0 0
+sync 2 R2/Q2.p/100?
+= 0 0 0
+remove 2
+correct 2 R2 2 new
+= 0 0 0 0
+correct 2 Q2 1 0
+= 0 0 0 0
+
+# 59 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; buy p 100 in X; correct Q2 to 1; pending again p; move p to Y; removed and sent in one update p; remove 2; correct P2 to 3; correct R2 to new
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0 0 0
+name 2
+sync 2 Q2/Q2.p/250 Q2/Q2.p/100
+= 100 0 0 0
+correct 2 Q2 0 1
+= 0 100 0 0
+sync 2 Q2/Q2.p/250 Q2/Q2.p/100?
+= 0 0 0 0
+sync 2 R2/Q2.p/100?
+= 0 0 0 0
+sync 2 -Q2.p R2/Q2.p/100? R2/Q2.p/100?
+= 0 0 0 0
+remove 2
+correct 1 P2 1 3
+= 0 0 0 0
+correct 2 R2 3 new
+= 0 0 0 0 0
+
+# 60 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 1}; buy p pending 100 in Y; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 0, 'R3': None} (2 without bank name); posts p (both sync); removed and sent in one update p (only 3 syncs); correct P2 to 3; remove 3; correct Q3 to new
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+new 2 Q2
+open 1 2 R2
+= 0 0 0
+sync 2 R2/R2.p/100?
+= 0 0 0
+connection 3
+open 0 3 Q3
+new 3 R3
+= 0 0 0 0
+sync 3 R3/R3.p/100?
+= 0 0 0 0
+name 3
+sync 2 R2/R2.p/250 R2/R2.p/100
+= 0 100 0 0
+sync 3 R3/R3.p/100? R3/R3.p/100
+= 0 100 0 100
+sync 3 -R3.p R3/R3.p/100
+= 0 100 0 0
+correct 1 P2 1 3
+= 0 100 0 0
+remove 3
+name 2
+correct 3 Q3 0 new
+= 0 100 0 0 0
+
+# 61 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': None}; buy p 100 in Y; correct R2 to 0; removed and sent in one update p; correct R2 to 1; buy q 100 in Y
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+new 2 R2
+= 0 0
+name 2
+sync 2 R2/R2.p/250 R2/R2.p/100
+= 0 100
+correct 2 R2 1 0
+= 100 0
+sync 2 -R2.p R2/R2.p/100
+= 0 0
+correct 2 R2 0 1
+= 0 0
+sync 2 R2/R2.q/100
+= 0 100
+
+# 62 remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 1}; connect 3 listing {'X': 'Q3'}, {'Q3': None} (3 without bank name); buy p pending 100 in X (only 2 syncs); remove 2; removed and sent in one update p; buy q 100 in X; cancel q; correct Q2 to new; remove 3
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+open 1 2 Q2
+= 0 0
+name 2
+connection 3
+new 3 Q3
+= 0 0 0
+sync 2 Q2/Q2.p/9 Q2/Q2.p/100?
+= 0 0 0
+remove 2
+name 3
+sync 3 Q3/Q3.q/100
+= 0 0 100
+sync 3 -Q3.q
+= 0 0 0
+correct 2 Q2 1 new
+= 0 0 0 0
+remove 3
+
+# 63 buy p 100 in X; cancel p; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; correct Q2 to 0; sent again as pending p; remove 2
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/9 P1/P1.p/100
+= 100
+sync 1 -P1.p
+= 0
+remove 1
+connection 2
+new 2 Q2
+= 0 0
+name 2
+correct 2 Q2 1 0
+= 0 0
+sync 2 Q2/Q2.p/100?
+= 0 0
+remove 2
+
+# 64 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; correct P1 to new; buy p pending 100 in Y; posts anew with a tip p; removed and sent in one update p; correct R2 to 1; correct P2 to 0
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+open 0 2 R2
+= 0 0
+name 2
+correct 1 P1 0 new
+= 0 0 0
+sync 2 R2/R2.p/9 R2/R2.p/100?
+= 0 0 0
+sync 2 -R2.p R2/R2.pn/250 R2/R2.pn/109~R2.p
+= 109 0 0
+sync 2 -R2.pn R2/R2.pn/109
+= 0 0 0
+correct 2 R2 0 1
+= 0 0 0
+correct 1 P2 1 0
+= 0 0 0
+
+# 65 buy p 100 in Y; removed and sent in one update p; buy q pending 100 in Y; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 2}; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 0, 'R3': None} (2 without bank name); remove 2; correct Q3 to 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/9 P2/P2.p/100
+= 0 100 0
+sync 1 -P2.p P2/P2.p/100
+= 0 0 0
+sync 1 P2/P2.q/250 P2/P2.q/100?
+= 0 0 0
+remove 1
+connection 2
+open 2 2 Q2
+= 0 0 0
+connection 3
+open 0 3 Q3
+new 3 R3
+= 0 0 0 0
+sync 3 R3/R3.q/100?
+= 0 0 0 0
+name 3
+remove 2
+correct 3 Q3 0 1
+= 0 0 0 0
+
+# 66 buy p pending 100 in X; removed and sent in one update p; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; correct R2 to new; buy q 100 in Y
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100? P1/P1.p/100?
+= 0
+sync 1 -P1.p P1/P1.p/100?
+= 0
+remove 1
+connection 2
+open 0 2 R2
+= 0
+name 2
+correct 2 R2 0 new
+= 0 0
+sync 2 R2/R2.q/100
+= 0 100
+
+# 67 buy p pending 100 in X; move p to Y; cancel p; sent again p; buy q 100 in Z; move p to X; move q to X; remove 1; correct P1 to new
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100?
+= 0 0 0
+sync 1 P2/P1.p/100?
+= 0 0 0
+sync 1 -P1.p
+= 0 0 0
+sync 1 P2/P1.p/100
+= 0 100 0
+sync 1 P3/P3.q/100
+= 0 100 100
+sync 1 P1/P1.p/9 P1/P1.p/100
+= 100 0 100
+sync 1 P1/P3.q/100? P1/P3.q/100
+= 200 0 0
+remove 1
+correct 1 P1 0 new
+= 0 0 0 200
+
+# 68 buy p 100 in X; cancel p; buy q 100 in Y; move q to X; correct P1 to new; sent again p; move q to Z; buy r pending 100 in Z; pending again p; cancel r
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100? P1/P1.p/100
+= 100 0 0
+sync 1 -P1.p
+= 0 0 0
+sync 1 P2/P2.q/100
+= 0 100 0
+sync 1 P1/P2.q/100
+= 100 0 0
+correct 1 P1 0 new
+= 0 0 0 100
+sync 1 P1/P1.p/100
+= 0 0 0 200
+sync 1 P3/P2.q/100
+= 0 0 100 100
+sync 1 P3/P3.r/250 P3/P3.r/100?
+= 0 0 100 100
+sync 1 P1/P1.p/100?
+= 0 0 100 0
+sync 1 -P3.r
+= 0 0 100 0
+
+# 69 buy p pending 100 in X; buy q 100 in X; cancel p then q in one sync; sent again p; cancel p; buy r 100 in X; pending again r; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; correct P1 to 1
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100? P1/P1.p/100?
+= 0
+sync 1 P1/P1.q/100
+= 100
+sync 1 -P1.p -P1.q
+= 0
+sync 1 P1/P1.p/100
+= 100
+sync 1 -P1.p
+= 0
+sync 1 P1/P1.r/100
+= 100
+sync 1 P1/P1.r/100?
+= 0
+remove 1
+connection 2
+new 2 Q2
+open 0 2 R2
+= 0 0
+sync 2 Q2/Q2.r/100?
+= 0 0
+name 2
+correct 1 P1 0 1
+= 0 0
+
+# 70 buy p 100 in X; pending again p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; buy q pending 100 in Y; correct P1 to 1; correct P1 to 0; cancel q then p in one sync; buy r 100 in Y; removed and sent in one update r
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.p/100?
+= 0
+remove 1
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0
+sync 2 Q2/Q2.p/100?
+= 0 0
+name 2
+sync 2 R2/R2.q/100?
+= 0 0
+correct 1 P1 0 1
+= 0 0
+correct 1 P1 1 0
+= 0 0
+sync 2 -R2.q -Q2.p
+= 0 0
+sync 2 R2/R2.r/100
+= 0 100
+sync 2 -R2.r R2/R2.r/100
+= 0 0
+
+# 71 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}; buy p 100 in X; pending again p; buy q 100 in Y; cancel q; sent again as pending q; move p to Y; remove 2; correct P1 to new
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0 0
+name 2
+sync 2 Q2/Q2.p/9 Q2/Q2.p/100
+= 100 0 0
+sync 2 Q2/Q2.p/100?
+= 0 0 0
+sync 2 R2/R2.q/100
+= 0 0 100
+sync 2 -R2.q
+= 0 0 0
+sync 2 R2/R2.q/9 R2/R2.q/100?
+= 0 0 0
+sync 2 R2/Q2.p/100?
+= 0 0 0
+remove 2
+correct 1 P1 0 new
+= 0 0 0 0
+
+# 72 buy p 100 in Y; move p to Z; cancel p; sent again p; buy q pending 100 in Z; buy r 100 in Z; move p to X; move p to Z; move q to X; correct P1 to new
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100 0
+sync 1 P3/P2.p/100
+= 0 0 100
+sync 1 -P2.p
+= 0 0 0
+sync 1 P3/P2.p/100
+= 0 0 100
+sync 1 P3/P3.q/250 P3/P3.q/100?
+= 0 0 100
+sync 1 P3/P3.r/100
+= 0 0 200
+sync 1 P1/P2.p/100? P1/P2.p/100
+= 100 0 100
+sync 1 P3/P2.p/100
+= 0 0 200
+sync 1 P1/P3.q/100?
+= 0 0 200
+correct 1 P1 0 new
+= 0 0 200 0
+
+# 73 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 1, 'R2': None}; buy p 100 in Y; pending again p; move p to X; correct R2 to 2; correct R2 to 3; removed and sent in one update p; sent again as pending p
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+connection 2
+open 1 2 Q2
+new 2 R2
+= 0 0 0 0
+name 2
+sync 2 R2/R2.p/100
+= 0 0 0 100
+sync 2 R2/R2.p/9 R2/R2.p/100?
+= 0 0 0 0
+sync 2 Q2/R2.p/100?
+= 0 0 0 0
+correct 2 R2 3 2
+= 0 0 0 0
+correct 2 R2 2 3
+= 0 0 0 0
+sync 2 -R2.p Q2/R2.p/100?
+= 0 0 0 0
+sync 2 Q2/R2.p/100?
+= 0 0 0 0
+
+# 74 buy p pending 100 in Y; removed and sent in one update p; sent again p; pending again p; buy q pending 100 in Y; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 1}; correct Q2 to 0
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/250 P2/P2.p/100?
+= 0 0
+sync 1 -P2.p P2/P2.p/100?
+= 0 0
+sync 1 P2/P2.p/250 P2/P2.p/100
+= 0 100
+sync 1 P2/P2.p/100?
+= 0 0
+sync 1 P2/P2.q/100? P2/P2.q/100?
+= 0 0
+remove 1
+connection 2
+open 1 2 Q2
+= 0 0
+name 2
+correct 2 Q2 1 0
+= 0 0
+
+# 75 buy p 100 in X; move p to Y; move p to X; pending again p; correct P1 to new; posts p; cancel p; sent again p; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 0, 'R2': None}
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/9 P1/P1.p/100
+= 100 0
+sync 1 P2/P1.p/100
+= 0 100
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P1/P1.p/250 P1/P1.p/100?
+= 0 0
+correct 1 P1 0 new
+= 0 0 0
+sync 1 P1/P1.p/100
+= 0 0 100
+sync 1 -P1.p
+= 0 0 0
+sync 1 P1/P1.p/100
+= 0 0 100
+remove 1
+connection 2
+open 0 2 Q2
+new 2 R2
+= 0 0 100 0
+sync 2 Q2/Q2.p/250 Q2/Q2.p/100
+= 100 0 100 0
+name 2
+
+# 76 remove 1; connect 2 listing {'Y': 'R2'}, {'R2': None}; buy p 100 in Y; pending again p; correct R2 to 0; cancel p; sent again as pending p
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+new 2 R2
+= 0 0
+name 2
+sync 2 R2/R2.p/100? R2/R2.p/100
+= 0 100
+sync 2 R2/R2.p/9 R2/R2.p/100?
+= 0 0
+correct 2 R2 1 0
+= 0 0
+sync 2 -R2.p
+= 0 0
+sync 2 R2/R2.p/100?
+= 0 0
+
+# 77 buy p 100 in X; cancel p; sent again p; move p to Y; move p to X; buy q 100 in Y; correct P1 to new; buy r 100 in Y; remove 1; correct P1 to 0
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 -P1.p
+= 0 0
+sync 1 P1/P1.p/250 P1/P1.p/100
+= 100 0
+sync 1 P2/P1.p/9 P2/P1.p/100
+= 0 100
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P2/P2.q/9 P2/P2.q/100
+= 100 100
+correct 1 P1 0 new
+= 0 100 100
+sync 1 P2/P2.r/100? P2/P2.r/100
+= 0 200 100
+remove 1
+correct 1 P1 2 0
+= 100 200 0
+
+# 78 remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; buy p 100 in X; buy q 100 in X; removed and sent in one update p; pending again q; remove 2; correct Q2 to 0; connect 3 listing {'Y': 'R3'}, {'R3': 0}; remove 3
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+remove 1
+connection 2
+new 2 Q2
+= 0 0 0
+name 2
+sync 2 Q2/Q2.p/250 Q2/Q2.p/100
+= 0 0 100
+sync 2 Q2/Q2.q/9 Q2/Q2.q/100
+= 0 0 200
+sync 2 -Q2.p Q2/Q2.p/100
+= 0 0 100
+sync 2 Q2/Q2.q/100? Q2/Q2.q/100?
+= 0 0 0
+remove 2
+correct 2 Q2 2 0
+= 0 0 0
+connection 3
+open 0 3 R3
+= 0 0 0
+name 3
+remove 3
+
+# 79 buy p pending 100 in Y; buy q pending 100 in X; move p to X; posts p; posts anew with a tip q; move p to Y; removed and sent in one update q; correct P2 to new; move p to X
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P2/P2.p/100?
+= 0 0
+sync 1 P1/P1.q/250 P1/P1.q/100?
+= 0 0
+sync 1 P1/P2.p/100?
+= 0 0
+sync 1 P1/P2.p/100
+= 100 0
+sync 1 -P1.q P1/P1.qn/9 P1/P1.qn/109~P1.q
+= 209 0
+sync 1 P2/P2.p/100
+= 109 100
+sync 1 -P1.qn P1/P1.qn/109
+= 0 100
+correct 1 P2 1 new
+= 0 0 100
+sync 1 P1/P2.p/100? P1/P2.p/100
+= 100 0 0
+
+# 80 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None}; buy p 100 in Y; pending again p; move p to X; move p to Y; correct P1 to 2; buy q pending 100 in X; removed and sent in one update q
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0
+name 2
+sync 2 R2/R2.p/100? R2/R2.p/100
+= 0 0 100
+sync 2 R2/R2.p/9 R2/R2.p/100?
+= 0 0 0
+sync 2 Q2/R2.p/100?
+= 0 0 0
+sync 2 R2/R2.p/100?
+= 0 0 0
+correct 1 P1 0 2
+= 0 0 0
+sync 2 Q2/Q2.q/9 Q2/Q2.q/100?
+= 0 0 0
+sync 2 -Q2.q Q2/Q2.q/100?
+= 0 0 0
+
+# 81 buy p pending 100 in Y; removed and sent in one update p; buy q 100 in Z; pending again q; remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': 2, 'R2': None}; remove 2; correct Q2 to new; correct P1 to 4
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100?
+= 0 0 0
+sync 1 -P2.p P2/P2.p/250 P2/P2.p/100?
+= 0 0 0
+sync 1 P3/P3.q/9 P3/P3.q/100
+= 0 0 100
+sync 1 P3/P3.q/100?
+= 0 0 0
+remove 1
+connection 2
+open 2 2 Q2
+new 2 R2
+= 0 0 0 0
+name 2
+remove 2
+correct 2 Q2 2 new
+= 0 0 0 0 0
+correct 1 P1 0 4
+= 0 0 0 0 0
+
+# 82 buy p 100 in Z; buy q 100 in Z; cancel q; move p to X; move p to Z; sent again q; correct P3 to new; removed and sent in one update q
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100? P3/P3.p/100
+= 0 0 100
+sync 1 P3/P3.q/100
+= 0 0 200
+sync 1 -P3.q
+= 0 0 100
+sync 1 P1/P3.p/100
+= 100 0 0
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 P3/P3.q/100
+= 0 0 200
+correct 1 P3 2 new
+= 0 0 0 200
+sync 1 -P3.q P3/P3.q/100
+= 0 0 0 100
+
+# 83 remove 1; connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': 0}; correct R2 to new; buy p 100 in Y; pending again p; correct R2 to 0; removed and sent in one update p; remove 2; correct R2 to 2; correct Q2 to 0
+connection 1
+new 1 P1
+= 0
+name 1
+remove 1
+connection 2
+new 2 Q2
+open 0 2 R2
+= 0 0
+name 2
+correct 2 R2 0 new
+= 0 0 0
+sync 2 R2/R2.p/100
+= 0 0 100
+sync 2 R2/R2.p/100?
+= 0 0 0
+correct 2 R2 2 0
+= 0 0 0
+sync 2 -R2.p R2/R2.p/100?
+= 0 0 0
+remove 2
+correct 2 R2 0 2
+= 0 0 0
+correct 2 Q2 1 0
+= 0 0 0
+
+# 84 remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 1}; correct Q2 to 2; buy p 100 in X; buy q 100 in X; buy r 100 in X; pending again p; correct Q2 to 0; pending again q; removed and sent in one update r
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+connection 2
+open 1 2 Q2
+= 0 0 0
+name 2
+correct 2 Q2 1 2
+= 0 0 0
+sync 2 Q2/Q2.p/100
+= 0 0 100
+sync 2 Q2/Q2.q/9 Q2/Q2.q/100
+= 0 0 200
+sync 2 Q2/Q2.r/100
+= 0 0 300
+sync 2 Q2/Q2.p/9 Q2/Q2.p/100?
+= 0 0 200
+correct 2 Q2 2 0
+= 200 0 0
+sync 2 Q2/Q2.q/100?
+= 100 0 0
+sync 2 -Q2.r Q2/Q2.r/100
+= 0 0 0
+
+# 85 buy p 100 in X; cancel p; sent again as pending p; posts p; pending again p; move p to Y; buy q 100 in X; correct P2 to new; removed and sent in one update p
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100? P1/P1.p/100
+= 100 0
+sync 1 -P1.p
+= 0 0
+sync 1 P1/P1.p/100?
+= 0 0
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P1/P1.p/100?
+= 0 0
+sync 1 P2/P1.p/100?
+= 0 0
+sync 1 P1/P1.q/100
+= 100 0
+correct 1 P2 1 new
+= 100 0 0
+sync 1 -P1.p P2/P1.p/100?
+= 100 0 0
+
+# 86 buy p pending 100 in X; posts anew p; pending again p; move p to Y; correct P2 to new; buy q pending 100 in X; cancel p; move q to Y; sent again p; remove 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100?
+= 0 0
+sync 1 -P1.p P1/P1.pn/100~P1.p
+= 100 0
+sync 1 P1/P1.pn/100?
+= 0 0
+sync 1 P2/P1.pn/100?
+= 0 0
+correct 1 P2 1 new
+= 0 0 0
+sync 1 P1/P1.q/100?
+= 0 0 0
+sync 1 -P1.pn
+= 0 0 0
+sync 1 P2/P1.q/9 P2/P1.q/100?
+= 0 0 0
+sync 1 P2/P1.pn/100
+= 0 0 100
+remove 1
+
+# 87 buy p 100 in X; pending again p; buy q 100 in X; buy r 100 in X; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; removed and sent in one update r; correct P1 to 1; sent again as pending r; remove 2
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.p/9 P1/P1.p/100?
+= 0
+sync 1 P1/P1.q/100
+= 100
+sync 1 P1/P1.r/100
+= 200
+remove 1
+connection 2
+new 2 Q2
+= 200 0
+sync 2 Q2/Q2.p/100? Q2/Q2.q/250 Q2/Q2.q/100 Q2/Q2.r/100
+= 200 200
+name 2
+sync 2 -Q2.r Q2/Q2.r/100
+= 200 100
+correct 1 P1 0 1
+= 0 100
+sync 2 Q2/Q2.r/100?
+= 0 100
+remove 2
+
+# 88 connect 2 listing {'Y': 'R2'}, {'R2': None} (1 without bank name); buy p pending 100 in X (only 1 syncs); buy q 100 in Z (both sync); removed and sent in one update q (only 2 syncs); sent again as pending q (only 2 syncs); move q to Y (only 2 syncs); sync 1; cancel q then p in one sync (only 2 syncs); remove 2; correct R2 to 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+connection 2
+new 2 R2
+= 0 0 0 0
+name 2
+sync 1 P1/P1.p/9 P1/P1.p/100?
+= 0 0 0 0
+sync 1 P3/P3.q/100
+= 0 0 100 0
+sync 2 R2/R2.q/9 R2/R2.q/100?
+= 0 0 100 0
+sync 1 P2/P3.q/250 P2/P3.q/100?
+= 0 0 0 0
+sync 2 -R2.q
+= 0 0 0 0
+remove 2
+name 1
+correct 2 R2 3 2
+= 0 0 0 0
+
+# 89 connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (2 without bank name); remove 1; buy p 100 in X; removed and sent in one update p; sent again p; pending again p; remove 2; correct Q2 to 0; correct Q2 to 1; correct R2 to 0
+connection 1
+new 1 P1
+= 0
+name 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0
+remove 1
+name 2
+sync 2 Q2/Q2.p/9 Q2/Q2.p/100
+= 0 100 0
+sync 2 -Q2.p Q2/Q2.p/250 Q2/Q2.p/100
+= 0 0 0
+sync 2 Q2/Q2.p/9 Q2/Q2.p/100
+= 0 100 0
+sync 2 Q2/Q2.p/250 Q2/Q2.p/100?
+= 0 0 0
+remove 2
+correct 2 Q2 1 0
+= 0 0 0
+correct 2 Q2 0 1
+= 0 0 0
+correct 2 R2 2 0
+= 0 0 0
+
+# 90 buy p 100 in Y; pending again p; move p to Z; posts anew with a tip p; cancel p; sent again as pending p; remove 1; correct P3 to new
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/250 P2/P2.p/100
+= 0 100 0
+sync 1 P2/P2.p/100?
+= 0 0 0
+sync 1 P3/P2.p/100?
+= 0 0 0
+sync 1 P3/P2.pn/109
+= 0 0 109
+sync 1 -P2.pn
+= 0 0 0
+sync 1 P3/P2.pn/100?
+= 0 0 0
+remove 1
+correct 1 P3 2 new
+= 0 0 0 0
+
+# 91 buy p 100 in X; pending again p; buy q pending 100 in X; buy r 100 in X; remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': None}; correct Q2 to 0; removed and sent in one update q
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.p/250 P1/P1.p/100?
+= 0
+sync 1 P1/P1.q/100?
+= 0
+sync 1 P1/P1.r/250 P1/P1.r/100
+= 100
+remove 1
+connection 2
+new 2 Q2
+= 100 0
+sync 2 Q2/Q2.p/100? Q2/Q2.q/9 Q2/Q2.q/100? Q2/Q2.r/9 Q2/Q2.r/100
+= 100 100
+name 2
+correct 2 Q2 1 0
+= 100 0
+sync 2 -Q2.q Q2/Q2.q/100? Q2/Q2.q/100?
+= 100 0
+
+# 92 connect 2 listing {'X': 'Q2', 'Y': 'R2'}, {'Q2': None, 'R2': None} (2 without bank name); remove 2; buy p 100 in X; move p to Y; move p to X; removed and sent in one update p; buy q 100 in Y; pending again q; correct P1 to new
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+connection 2
+new 2 Q2
+new 2 R2
+= 0 0 0 0
+remove 2
+sync 1 P1/P1.p/100? P1/P1.p/100
+= 100 0 0 0
+sync 1 P2/P1.p/100
+= 0 100 0 0
+sync 1 P1/P1.p/9 P1/P1.p/100
+= 100 0 0 0
+sync 1 -P1.p P1/P1.p/100
+= 0 0 0 0
+sync 1 P2/P2.q/100
+= 0 100 0 0
+sync 1 P2/P2.q/100?
+= 0 0 0 0
+correct 1 P1 0 new
+= 0 0 0 0 0
+
+# 93 buy p 100 in Z; removed and sent in one update p; buy q 100 in Y; move q to Z; cancel q; sent again q; correct P3 to new; pending again q
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 -P3.p P3/P3.p/100
+= 0 0 0
+sync 1 P2/P2.q/100
+= 0 100 0
+sync 1 P3/P2.q/100
+= 0 0 100
+sync 1 -P2.q
+= 0 0 0
+sync 1 P3/P2.q/9 P3/P2.q/100
+= 0 0 100
+correct 1 P3 2 new
+= 0 0 0 100
+sync 1 P3/P2.q/100?
+= 0 0 0 0
+
+# 94 buy p 100 in X; move p to Y; move p to X; removed and sent in one update p; buy q 100 in Y; move q to X; sent again as pending p; correct P1 to new; correct P1 to 0; remove 1
+connection 1
+new 1 P1
+new 1 P2
+= 0 0
+name 1
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 P2/P1.p/100
+= 0 100
+sync 1 P1/P1.p/100
+= 100 0
+sync 1 -P1.p P1/P1.p/100
+= 0 0
+sync 1 P2/P2.q/100
+= 0 100
+sync 1 P1/P2.q/100
+= 100 0
+sync 1 P1/P1.p/250 P1/P1.p/100?
+= 100 0
+correct 1 P1 0 new
+= 0 0 100
+correct 1 P1 2 0
+= 100 0 0
+remove 1
+
+# 95 buy p 100 in X; move p to Y; pending again p; correct P2 to new; buy q 100 in Z; posts anew p; removed and sent in one update p; sent again p; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P1/P1.p/100? P1/P1.p/100
+= 100 0 0
+sync 1 P2/P1.p/100
+= 0 100 0
+sync 1 P2/P1.p/250 P2/P1.p/100?
+= 0 0 0
+correct 1 P2 1 new
+= 0 0 0 0
+sync 1 P3/P3.q/100
+= 0 0 100 0
+sync 1 P2/P1.pn/100? P2/P1.pn/100
+= 0 0 100 100
+sync 1 -P1.pn P2/P1.pn/9 P2/P1.pn/100
+= 0 0 100 0
+sync 1 P2/P1.pn/100
+= 0 0 100 100
+remove 1
+connection 2
+open 0 2 R2
+= 0 0 100 100
+sync 2 R2/R2.pn/100? R2/R2.pn/100
+= 100 0 100 100
+name 2
+
+# 96 remove 1; connect 2 listing {'X': 'Q2'}, {'Q2': 1}; buy p 100 in X; pending again p; correct P2 to new; removed and sent in one update p; remove 2; connect 3 listing {'X': 'Q3', 'Y': 'R3'}, {'Q3': 3, 'R3': 2}; remove 3; correct Q3 to 0
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+remove 1
+connection 2
+open 1 2 Q2
+= 0 0 0
+name 2
+sync 2 Q2/Q2.p/100
+= 0 100 0
+sync 2 Q2/Q2.p/100?
+= 0 0 0
+correct 1 P2 1 new
+= 0 0 0 0
+sync 2 -Q2.p Q2/Q2.p/250 Q2/Q2.p/100?
+= 0 0 0 0
+remove 2
+connection 3
+open 3 3 Q3
+open 2 3 R3
+= 0 0 0 0
+name 3
+remove 3
+correct 3 Q3 3 0
+= 0 0 0 0
+
+# 97 buy p 100 in X; removed and sent in one update p; buy q pending 100 in X; cancel q; buy r 100 in X; pending again r; remove 1; connect 2 listing {'Y': 'R2'}, {'R2': 0}; remove 2; correct P1 to new
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 -P1.p P1/P1.p/100
+= 0
+sync 1 P1/P1.q/100?
+= 0
+sync 1 -P1.q
+= 0
+sync 1 P1/P1.r/100
+= 100
+sync 1 P1/P1.r/9 P1/P1.r/100?
+= 0
+remove 1
+connection 2
+open 0 2 R2
+= 0
+name 2
+remove 2
+correct 1 P1 0 new
+= 0 0
+
+# 98 buy p 100 in Y; pending again p; move p to Z; correct P3 to new; posts anew with a tip p; cancel p; sent again as pending p; remove 1
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100 0
+sync 1 P2/P2.p/100? P2/P2.p/100?
+= 0 0 0
+sync 1 P3/P2.p/100?
+= 0 0 0
+correct 1 P3 2 new
+= 0 0 0 0
+sync 1 P3/P2.pn/109
+= 0 0 0 109
+sync 1 -P2.pn
+= 0 0 0 0
+sync 1 P3/P2.pn/100?
+= 0 0 0 0
+remove 1
+
+# 99 buy p 100 in Z; move p to Y; move p to Z; correct P3 to new; correct P3 to 2; buy q pending 100 in X; removed and sent in one update p; sent again p
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100? P3/P3.p/100
+= 0 0 100
+sync 1 P2/P3.p/250 P2/P3.p/100
+= 0 100 0
+sync 1 P3/P3.p/9 P3/P3.p/100
+= 0 0 100
+correct 1 P3 2 new
+= 0 0 0 100
+correct 1 P3 3 2
+= 0 0 100 0
+sync 1 P1/P1.q/100?
+= 0 0 100 0
+sync 1 -P3.p P3/P3.p/100
+= 0 0 0 0
+sync 1 P3/P3.p/100
+= 0 0 100 0

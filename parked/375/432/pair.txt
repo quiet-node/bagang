@@ -1,0 +1,33 @@
+# P1 one purchase: p under A, An replaces A, A3 is listed for the first time, the same purchase comes as q in A3, p is never withdrawn; connection 2 moves it to account 1
+connection 1
+new 1 A
+sync 1 A/p/500
+open 0 1 An
+new 1 A3
+sync 1 A3/q/500
+= 0 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 C/r/500
+= 0 500
+sync 2 B/r/500
+= 500 0
+
+# P2 the same messages as P1; two purchases: q was bought in A3 after the change, r is q, and connection 2 moves it to account 1 beside p
+connection 1
+new 1 A
+sync 1 A/p/500
+open 0 1 An
+new 1 A3
+sync 1 A3/q/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 C/r/500
+= 500 500
+sync 2 B/r/500
+= 1000 0
