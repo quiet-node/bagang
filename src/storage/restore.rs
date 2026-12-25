@@ -729,11 +729,15 @@ fn prepare(
     upgrade_and_carry(&mut conn, carried, now, steps).map_err(|error| {
         // SQLite also calls the disk full when no batch identifier is left to give.
         if error.is_disk_full() && last_batch(&conn).is_ok_and(|last| last == i64::MAX) {
-            StorageError::Internal("the restored copy has no batch identifier left".into())
+            no_batch_left()
         } else {
             error
         }
     })
+}
+
+fn no_batch_left() -> StorageError {
+    StorageError::Internal("the restored copy has no batch identifier left".into())
 }
 
 /// The writes of [`prepare`] to the restored copy on `conn`.
@@ -743,12 +747,7 @@ fn upgrade_and_carry(
     now: Timestamp,
     steps: &[upgrade::Step],
 ) -> Result<(), StorageError> {
-    if let upgrade::Outcome::Newer(newer) = upgrade::run(conn, steps)? {
-        return Err(StorageError::Internal(
-            format!("the backup is newer: {newer}").into(),
-        ));
-    }
-    // A batch identifier is never given twice (ADR-0003 decision 4, readiness finding S3).
+    // A batch identifier is never given twice (ADR-0003 decision 4, readiness finding S3), so this comes before the upgrade, a step of which can write a batch.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
         "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'batches' AND coalesce(CAST(seq AS INTEGER), 0) < ?1",
@@ -759,6 +758,13 @@ fn upgrade_and_carry(
          WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'batches')",
         params![carried.last_batch],
     )?;
+    tx.commit()?;
+    if let upgrade::Outcome::Newer(newer) = upgrade::run(conn, steps)? {
+        return Err(StorageError::Internal(
+            format!("the backup is newer: {newer}").into(),
+        ));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if holds_table(&tx, "sign_in_sessions")? {
         tx.execute(
             "UPDATE sign_in_sessions SET state = 'cancelled', settled = 2, ended_at = ?1, access_token = NULL, provider_item = NULL
@@ -803,6 +809,10 @@ fn upgrade_and_carry(
             .iter()
             .try_for_each(|key| journal.carry_key(key))
     })?;
+    // When that batch took the last identifier, the restored database could save no change.
+    if last_batch(conn)? == i64::MAX {
+        return Err(no_batch_left());
+    }
     conn.pragma_update(None, "journal_mode", "DELETE")?;
     Ok(())
 }
