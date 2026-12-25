@@ -436,7 +436,7 @@ fn stated_length(file: &Path, from: &fs::File) -> Result<u64, RestoreError> {
     Ok(length)
 }
 
-/// Refuses the file named `file`, read at `read`, a copy of it, when it is not a backup this engine made: one that cannot be read as a database, one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, one that fails its check, and one whose batch identifiers leave no room for new ones. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked `read` on.
+/// Refuses the file named `file`, read at `read`, a copy of it, when it is not a backup this engine made: one that cannot be read as a database, one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, and one that fails its check. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked `read` on.
 fn check_backup(
     file: &Path,
     read: &Path,
@@ -468,9 +468,6 @@ fn check_backup(
     }
     if !passes_quick_check(&conn).map_err(|_| refuse("it failed its check"))? {
         return Err(refuse("it failed its check"));
-    }
-    if last_batch(&conn)? == i64::MAX {
-        return Err(refuse("its batch identifiers leave no room for new ones"));
     }
     Ok(conn)
 }
@@ -729,7 +726,24 @@ fn prepare(
     steps: &[upgrade::Step],
 ) -> Result<(), StorageError> {
     let mut conn = connection::open(file, Role::Writer)?;
-    if let upgrade::Outcome::Newer(newer) = upgrade::run(&mut conn, steps)? {
+    upgrade_and_carry(&mut conn, carried, now, steps).map_err(|error| {
+        // SQLite also calls the disk full when no batch identifier is left to give.
+        if error.is_disk_full() && last_batch(&conn).is_ok_and(|last| last == i64::MAX) {
+            StorageError::Internal("the restored copy has no batch identifier left".into())
+        } else {
+            error
+        }
+    })
+}
+
+/// The writes of [`prepare`] to the restored copy on `conn`.
+fn upgrade_and_carry(
+    conn: &mut Connection,
+    carried: &Carried,
+    now: Timestamp,
+    steps: &[upgrade::Step],
+) -> Result<(), StorageError> {
+    if let upgrade::Outcome::Newer(newer) = upgrade::run(conn, steps)? {
         return Err(StorageError::Internal(
             format!("the backup is newer: {newer}").into(),
         ));
@@ -745,12 +759,6 @@ fn prepare(
          WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'batches')",
         params![carried.last_batch],
     )?;
-    // The backup had one left when it was checked, so the replaced database gave the last.
-    if last_batch(&tx)? == i64::MAX {
-        return Err(StorageError::Internal(
-            "the current database has no batch identifier left".into(),
-        ));
-    }
     if holds_table(&tx, "sign_in_sessions")? {
         tx.execute(
             "UPDATE sign_in_sessions SET state = 'cancelled', settled = 2, ended_at = ?1, access_token = NULL, provider_item = NULL
@@ -789,7 +797,7 @@ fn prepare(
         operation: Operation::Restore,
         now,
     };
-    journal::write_batch(&mut conn, &batch, Mode::Save, |journal| {
+    journal::write_batch(conn, &batch, Mode::Save, |journal| {
         carried
             .keys
             .iter()
