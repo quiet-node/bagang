@@ -469,21 +469,19 @@ fn check_backup(
     if !passes_quick_check(&conn).map_err(|_| refuse("it failed its check"))? {
         return Err(refuse("it failed its check"));
     }
-    if !has_room_for_batches(&conn)? {
+    if last_batch(&conn)? == i64::MAX {
         return Err(refuse("its batch identifiers leave no room for new ones"));
     }
     Ok(conn)
 }
 
-/// The highest batch identifier accepted in a backup. No engine comes near it, and as many identifiers are left above it.
-const HIGHEST_BATCH: i64 = i64::MAX / 2;
-
-/// Whether the database on `conn` can go on giving batch identifiers. SQLite gives the one after the higher of the sequence and the highest in the table, and calls the disk full when there is none.
-fn has_room_for_batches(conn: &Connection) -> Result<bool, StorageError> {
+/// The highest batch identifier given in the database on `conn`, as SQLite finds it: the higher of the sequence, read as a whole number, and the highest in the table. After `i64::MAX` none is left, and SQLite then calls the disk full.
+fn last_batch(conn: &Connection) -> Result<i64, StorageError> {
     Ok(conn.query_row(
-        "SELECT NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'batches' AND (typeof(seq) <> 'integer' OR seq > ?1))
-             AND NOT EXISTS (SELECT 1 FROM batches WHERE id > ?1)",
-        params![HIGHEST_BATCH],
+        "SELECT max(
+             coalesce((SELECT CAST(seq AS INTEGER) FROM sqlite_sequence WHERE name = 'batches'), 0),
+             coalesce((SELECT max(id) FROM batches), 0))",
+        [],
         |row| row.get(0),
     )?)
 }
@@ -681,13 +679,7 @@ fn carried(path: &Path) -> Result<Carried, StorageError> {
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let last_batch = conn.query_row(
-        "SELECT max(
-             coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'batches'), 0),
-             coalesce((SELECT max(id) FROM batches), 0))",
-        [],
-        |row| row.get(0),
-    )?;
+    let last_batch = last_batch(&conn)?;
     let open_sign_in = if holds_table(&conn, "sign_in_sessions")? {
         conn.query_row(
             "SELECT id FROM sign_in_sessions WHERE state IN ('waiting', 'answering')",
@@ -745,7 +737,7 @@ fn prepare(
     // A batch identifier is never given twice (ADR-0003 decision 4, readiness finding S3).
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
-        "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'batches' AND seq < ?1",
+        "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'batches' AND coalesce(CAST(seq AS INTEGER), 0) < ?1",
         params![carried.last_batch],
     )?;
     tx.execute(
@@ -753,6 +745,12 @@ fn prepare(
          WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'batches')",
         params![carried.last_batch],
     )?;
+    // The backup had one left when it was checked, so the replaced database gave the last.
+    if last_batch(&tx)? == i64::MAX {
+        return Err(StorageError::Internal(
+            "the current database has no batch identifier left".into(),
+        ));
+    }
     if holds_table(&tx, "sign_in_sessions")? {
         tx.execute(
             "UPDATE sign_in_sessions SET state = 'cancelled', settled = 2, ended_at = ?1, access_token = NULL, provider_item = NULL
