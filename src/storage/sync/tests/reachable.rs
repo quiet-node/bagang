@@ -131,6 +131,8 @@ fn acts() -> impl Strategy<Value = Vec<Act>> {
 
 /// A posted purchase the bank reports or reported: the bank's account and the amount.
 type Posted = (usize, i64);
+/// A stored account's number and an amount.
+type Place = (i64, i64);
 
 /// A connection as its messages describe it.
 /// A purchase as it was before a bank said something else of it: its identifier, its account and amount, and the connections that were removed by then.
@@ -145,13 +147,11 @@ struct Bank {
     holders: [AccountId; 2],
     /// What it reports now under each identifier. A pending purchase is `None`.
     words: BTreeMap<String, Option<Posted>>,
-    /// Each posted purchase it once reported and then withdrew, moved or changed.
-    left: Vec<Posted>,
-    /// Each posted purchase that got another amount: its identifier, what it was before, and the connections that were removed by then.
-    changed: Vec<Left>,
-    /// Each posted purchase it withdrew, as in `changed`.
+    /// Each posted purchase it once reported and then withdrew, moved or changed: its identifier, what it was before, and the connections that were removed by then.
+    left: Vec<Left>,
+    /// Each posted purchase it withdrew, as in `left`.
     withdrawn: BTreeMap<String, Left>,
-    /// Each posted purchase that moved to the other account under its identifier with the same amount, in one update or by a withdrawal and a new report, as in `changed`.
+    /// Each posted purchase that moved to the other account under its identifier with the same amount, in one update or by a withdrawal and a new report, as in `left`.
     returned: Vec<Left>,
     /// How often each purchase got a new identifier.
     renamed: [usize; PURCHASES.len()],
@@ -179,7 +179,7 @@ struct World {
     corrected: bool,
     done: Vec<(&'static str, bool)>,
     counts: Counts,
-    /// Whether a purchase counted beside the ones a removed connection reported because another connection changed its amount, and because it withdrew it and reported it again in another account.
+    /// Whether a purchase counted beside the ones a removed connection reported because another connection changed its amount, and because it reported it again in another account.
     beside: [bool; 2],
     /// The counted rows after each act.
     trace: String,
@@ -332,7 +332,6 @@ impl World {
             holders: [connected.accounts[0], connected.accounts[1]],
             words: BTreeMap::new(),
             left: Vec::new(),
-            changed: Vec::new(),
             withdrawn: BTreeMap::new(),
             returned: Vec::new(),
             renamed: [0; PURCHASES.len()],
@@ -418,8 +417,9 @@ impl World {
             );
             let mut leave = |now: Option<Posted>| {
                 let before = bank.words.remove(&known).flatten();
+                let left = before.filter(|before| Some(*before) != now);
                 bank.left
-                    .extend(before.filter(|before| Some(*before) != now));
+                    .extend(left.map(|left| (known.clone(), left, removed.clone())));
             };
             match word {
                 Word::Report(_, side, amount, pending) => {
@@ -440,12 +440,6 @@ impl World {
                         pending,
                         ..sent_by(&feed(at, side), &known, amount)
                     });
-                    if let (Some(old), Some(new)) = (before, posted)
-                        && old.0 == new.0
-                        && old.1 != new.1
-                    {
-                        bank.changed.push((known.clone(), old, removed.clone()));
-                    }
                     let gone = before.map(|old| (known.clone(), old, removed.clone()));
                     if let Some(gone) = gone.or(bank.withdrawn.remove(&known))
                         && let Some(new) = posted
@@ -760,7 +754,7 @@ impl World {
                         other
                             .left
                             .iter()
-                            .filter(|posted| here(other, posted))
+                            .filter(|(_, posted, _)| here(other, posted))
                             .count()
                     })
                     .sum();
@@ -779,39 +773,63 @@ impl World {
             .count()
     }
 
-    /// How many purchases that the removed connection `at` reported as `before`, an account and an amount, can be the ones another connection reports as `now` since the removal, by its list `told`. Each of them is counted as `now` only, so the `counted` ones of `before` must leave room for it.
-    fn told_anew(
-        &self,
-        at: usize,
-        told: fn(&Bank) -> &Vec<Left>,
-        [before, now]: [(AccountId, i64); 2],
-        counted: usize,
-    ) -> usize {
-        let others = || {
-            let banks = self.banks.iter().enumerate();
-            banks
-                .filter(move |(other, _)| *other != at)
-                .map(|(_, bank)| bank)
-        };
-        let anew: usize = others()
-            .map(|other| {
-                let here = |posted: &Posted| (other.holders[posted.0], posted.1);
-                let words = other.words.iter().filter(|(name, posted)| {
-                    posted.as_ref().map(here) == Some(now)
-                        && told(other).iter().any(|(told, old, removed)| {
-                            told == *name && here(old) == before && removed.contains(&at)
-                        })
+    /// The purchases another connection reports as `now`, an account and an amount, that it reported as something else after the connection `at` was removed: how often it reports `now`, and what each of these purchases was before.
+    fn told_anew(&self, at: usize, now: (AccountId, i64)) -> Vec<(usize, Vec<BTreeSet<Place>>)> {
+        let banks = self.banks.iter().enumerate();
+        banks
+            .filter(|(other, _)| *other != at)
+            .map(|(_, other)| {
+                let here = |posted: &Posted| (other.holders[posted.0].0, posted.1);
+                let words = other
+                    .words
+                    .iter()
+                    .filter(|(_, posted)| posted.as_ref().map(here) == Some((now.0.0, now.1)));
+                let before = words.map(|(name, _)| {
+                    let left = other.left.iter();
+                    left.filter(|(left, _, removed)| left == name && removed.contains(&at))
+                        .map(|(_, old, _)| here(old))
+                        .collect()
                 });
-                words.count()
+                let before: Vec<_> = before.collect();
+                (before.len(), before)
             })
-            .sum();
+            .collect()
+    }
+
+    /// How many purchases can count as `now` beside the ones the removed connection `at` reported there. Another connection's purchase was one that `at` reported elsewhere, and then became equal to another one of `at`: both are there. The other one is not there twice when that connection reports it too.
+    fn room_beside(&self, at: usize, now: (AccountId, i64)) -> usize {
+        let equal = Self::reported_by(&self.banks[at], now.0, now.1);
+        let joined = |(account, amount): &Place| {
+            (*account, *amount) != (now.0.0, now.1)
+                && Self::reported_by(&self.banks[at], AccountId(*account), *amount) > 0
+        };
+        let rooms = self.told_anew(at, now).into_iter().map(|(all, before)| {
+            let became = before
+                .iter()
+                .filter(|before| before.iter().any(joined))
+                .count();
+            became.min(equal.saturating_sub(all - became))
+        });
+        rooms.sum::<usize>().min(equal)
+    }
+
+    /// How many purchases that the removed connection `at` reported as `before` can be the ones another connection reports as `now` since the removal. Each of them is counted as `now` only, so the `counted` ones of `before` must leave room for it.
+    fn free(&self, at: usize, [before, now]: [(AccountId, i64); 2], counted: usize) -> usize {
+        let anew: usize = self
+            .told_anew(at, now)
+            .iter()
+            .flat_map(|(_, words)| words)
+            .filter(|words| words.contains(&(before.0.0, before.1)))
+            .count();
         let files = self
             .files
             .iter()
             .filter(|file| file.excluded.is_none() && file.account == before.0)
             .map(|file| file.amounts.iter().filter(|one| **one == before.1).count());
-        let elsewhere = others()
-            .map(|other| Self::reported_by(other, before.0, before.1))
+        let others = self.banks.iter().enumerate();
+        let elsewhere = others
+            .filter(|(other, _)| *other != at)
+            .map(|(_, other)| Self::reported_by(other, before.0, before.1))
             .chain(files)
             .max()
             .unwrap_or(0);
@@ -824,7 +842,7 @@ impl World {
         anew.min(room)
     }
 
-    /// What the counted `rows` say that the messages do not allow, and how many purchases count beside the ones a removed connection reported, because another connection changed their amount and because it withdrew them and reported them again in another account.
+    /// What the counted `rows` say that the messages do not allow, and how many purchases count beside the ones a removed connection reported, because another connection changed their amount and because it reported them again in another account.
     fn judge(&self, rows: &[(i64, i64)]) -> (Vec<String>, [usize; 2]) {
         const AMOUNTS: [i64; 4] = [500, 510, 600, 610];
         let count = |(account, amount): (AccountId, i64)| {
@@ -844,41 +862,33 @@ impl World {
                 let counted = count(now);
                 let mut over = counted.saturating_sub(most);
                 if over > 0 {
-                    let changed = AMOUNTS
-                        .into_iter()
-                        .filter(|old| *old != amount)
-                        .map(|old| (0, (*account, old)));
-                    let returned = self
+                    // The amount changed, or only the account did.
+                    let sources: Vec<(usize, (AccountId, i64))> = self
                         .accounts
                         .iter()
-                        .filter(|other| *other != account)
-                        .map(|other| (1, (*other, amount)));
-                    let sources: Vec<(usize, (AccountId, i64))> = changed.chain(returned).collect();
+                        .flat_map(|other| AMOUNTS.map(|old| (*other, old)))
+                        .filter(|before| *before != now)
+                        .map(|before| (usize::from(before.1 == amount), before))
+                        .collect();
                     let removed = (0..self.banks.len()).filter(|at| !self.banks[*at].live);
-                    let best = removed
+                    let (_, best, mut beside_it) = removed
                         .map(|at| {
                             let room = |(shape, before): &(usize, (AccountId, i64))| {
-                                let told: fn(&Bank) -> &Vec<Left> = if *shape == 0 {
-                                    |bank| &bank.changed
-                                } else {
-                                    |bank| &bank.returned
-                                };
-                                let free = self.told_anew(at, told, [*before, now], count(*before));
-                                let pairs = if *shape == 0 {
-                                    free
-                                } else {
-                                    Self::reported_by(&self.banks[at], now.0, now.1)
-                                };
+                                let free = self.free(at, [*before, now], count(*before));
                                 let from = (at, before.0.0, before.1);
                                 let taken = used.get(&from).copied().unwrap_or(0);
-                                (*shape, from, free.min(pairs).saturating_sub(taken))
+                                (*shape, from, free.saturating_sub(taken))
                             };
-                            sources.iter().map(room).collect::<Vec<_>>()
+                            let rooms: Vec<_> = sources.iter().map(room).collect();
+                            let all: usize = rooms.iter().map(|room| room.2).sum();
+                            let most = self.room_beside(at, now);
+                            (all.min(most), rooms, most)
                         })
-                        .max_by_key(|rooms| rooms.iter().map(|room| room.2).sum::<usize>())
+                        .max_by_key(|(all, ..)| *all)
                         .unwrap_or_default();
                     for (shape, from, free) in best {
-                        let taken = free.min(over);
+                        let taken = free.min(over).min(beside_it);
+                        beside_it -= taken;
                         *used.entry(from).or_default() += taken;
                         beside[shape] += taken;
                         if shape == 0 {
@@ -1003,7 +1013,7 @@ impl World {
     }
 }
 
-/// Why a purchase can count beside the ones a removed connection reported: its amount changed, or it was withdrawn and came back in another account.
+/// Why a purchase can count beside the ones a removed connection reported: its amount changed, or only its account did.
 const BESIDE: [&str; 2] = ["changed", "returned"];
 
 /// Runs a history and checks it after each act: what it counted and traced, with the first act that left a wrong total and whether a correction came before it.
@@ -1100,6 +1110,132 @@ fn a_purchase_whose_amount_a_new_connection_changed_counts_once() {
         wrong,
         ["account 1 counts 2 of 510, the messages allow 1 to 1"]
     );
+}
+
+/// A removed connection reported two purchases, and the new connection reports one of them, which then changes until it equals the other one: directly, after a withdrawal, after a time in another account, or because the removed connection had moved the other one. The purchase keeps its identifier, so it is the one it was before; the other one is still there, and both count.
+#[test]
+fn a_changed_purchase_counts_beside_the_other_one_of_a_removed_connection_that_it_now_equals() {
+    let connect = |answers| Act::Connect {
+        named: true,
+        answers,
+        again: false,
+    };
+    let sync = |words| Act::Sync(0, words);
+    let report = |purchase, side, amount| Word::Report(purchase, side, amount, false);
+    let one = |purchase, side, amount| sync(vec![report(purchase, side, amount)]);
+    let histories = [
+        // The new connection only changes the amount.
+        (
+            vec![
+                connect([0, 3]),
+                sync(vec![report(0, 1, 0), report(3, 1, 0)]),
+                Act::Remove(5),
+                connect([1, 2]),
+                one(1, 0, 0),
+                one(1, 0, 1),
+            ],
+            [(2, 600), (2, 600)],
+        ),
+        // It withdraws the purchase between.
+        (
+            vec![
+                connect([0, 3]),
+                sync(vec![report(0, 1, 0), report(3, 1, 0)]),
+                Act::Remove(5),
+                connect([1, 2]),
+                one(1, 0, 0),
+                sync(vec![Word::Withdraw(1)]),
+                one(1, 0, 1),
+            ],
+            [(2, 600), (2, 600)],
+        ),
+        // It reports the purchase in the other account between.
+        (
+            vec![
+                connect([1, 5]),
+                one(2, 0, 1),
+                one(1, 0, 1),
+                Act::Remove(7),
+                connect([0, 4]),
+                one(1, 0, 0),
+                one(1, 1, 0),
+                one(1, 0, 1),
+            ],
+            [(1, 600), (1, 600)],
+        ),
+        (
+            vec![
+                connect([4, 0]),
+                sync(vec![report(1, 0, 1), report(3, 0, 1)]),
+                Act::Remove(0),
+                connect([5, 0]),
+                one(3, 1, 1),
+                one(3, 0, 1),
+                one(3, 1, 0),
+            ],
+            [(1, 600), (1, 600)],
+        ),
+        // The removed connection had moved the purchase that stays.
+        (
+            vec![
+                connect([4, 3]),
+                sync(vec![report(0, 1, 0), report(3, 1, 0)]),
+                one(0, 0, 0),
+                Act::Remove(3),
+                connect([1, 0]),
+                one(1, 0, 1),
+                one(1, 1, 0),
+            ],
+            [(1, 500), (1, 500)],
+        ),
+    ];
+    for (at, (acts, right)) in histories.into_iter().enumerate() {
+        let (world, wrong) = run(acts);
+
+        assert_eq!((at, wrong), (at, None));
+        assert_eq!((at, world.rows()), (at, right.to_vec()));
+        assert_eq!((at, world.beside), (at, [true, false]));
+        // A third one is one too many.
+        let [(account, amount), _] = right;
+        assert_eq!(
+            world.judge(&[(account, amount); 3]).0,
+            [format!(
+                "account {account} counts 3 of {amount}, the messages allow 1 to 2"
+            )]
+        );
+    }
+}
+
+/// The new connection also reports the purchase that the changed one now equals. Then the two it reports are all there are.
+#[test]
+fn a_changed_purchase_that_equals_another_one_its_connection_reports_makes_two() {
+    let connect = |answers| Act::Connect {
+        named: true,
+        answers,
+        again: false,
+    };
+    let report = |purchase, amount| Word::Report(purchase, 0, amount, false);
+    let (world, wrong) = run(vec![
+        connect([5, 5]),
+        Act::Sync(0, vec![report(2, 0), report(3, 0)]),
+        Act::Remove(0),
+        connect([0, 5]),
+        Act::Sync(0, vec![report(1, 0), report(3, 0)]),
+        Act::Sync(0, vec![report(1, 1)]),
+    ]);
+
+    assert_eq!(wrong, None);
+    assert_eq!(world.beside, [false, false]);
+    let account = world.accounts[0].0;
+    assert_eq!(world.rows(), [(account, 600), (account, 600)]);
+    for counted in [3, 4] {
+        assert_eq!(
+            world.judge(&vec![(account, 600); counted]).0,
+            [format!(
+                "account 1 counts {counted} of 600, the messages allow 2 to 2"
+            )]
+        );
+    }
 }
 
 /// The other case: the removed connection itself had moved one of two equal purchases to the other account, and the new connection reports the one that stayed there too, by a withdrawal and a new report or in one update. The removed connection had both under one identifier each, so both count, in the account they are in now.
