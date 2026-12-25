@@ -65,6 +65,7 @@ use crate::storage::{
     ImportId, Job, KeyId, KeyKind, NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup,
     SignInId, SignInKind, SignInState, StorageError, TransactionId, named_connections,
 };
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 /// The engine's own version, which the tool states in `Bagang-Version` and the server checks (ADR-0016 decision 13).
@@ -646,8 +647,8 @@ impl OpError {
     }
 
     /// How to correct the error.
-    pub(crate) fn hint(&self) -> &'static str {
-        match self {
+    pub(crate) fn hint(&self) -> Cow<'static, str> {
+        let fixed = match self {
             Self::Internal(_) => {
                 "try again; if it fails again, read the engine's log in the logs folder of the data folder"
             }
@@ -769,16 +770,28 @@ impl OpError {
                 "run bagang bank connect and open the address it shows; to give up before you finish at the bank, run bagang bank cancel <id>"
             }
             Self::SignInWaiting {
-                stands: Some(OpenSignIn::Waiting(SignInKind::Repair(_))),
+                stands: Some(OpenSignIn::Waiting(SignInKind::Repair(ConnectionId(id)))),
                 ..
             } => {
-                "it is a repair: run bagang bank repair <connection> again and open the address it shows; to give up before you finish at the bank, run bagang bank cancel <id>"
+                return Cow::Owned(format!(
+                    "it is a repair: run bagang bank repair {id} again and open the address it shows; to give up before you finish at the bank, run bagang bank cancel <id>"
+                ));
             }
             Self::SignInWaiting {
-                stands: Some(OpenSignIn::Expired),
+                stands: Some(OpenSignIn::Expired(kind)),
                 ..
             } => {
-                "its address no longer works; if you did not finish at the bank, run bagang bank cancel <id>; if you finished at the bank, do not cancel it: the server asks Plaid for the result until about 6 hours after the address expired, but only while the Plaid keys are stored (bagang bank keys); look with bagang sync-status --owner, which shows the needs_repair, error and consent_warning of each bank connection, before you run bagang bank connect or bagang bank repair <connection> again"
+                let look = match kind {
+                    SignInKind::Connect => Cow::Borrowed(
+                        "a new bank that is connected is listed there, with no time in removed_at; run bagang bank connect again only if the look shows that this sign-in did not work",
+                    ),
+                    SignInKind::Repair(ConnectionId(id)) => Cow::Owned(format!(
+                        "the repair of connection {id} has not worked while needs_repair is true for it, or while the error or consent_warning you repaired it for is still there after the next read; run bagang bank repair {id} again only if the look shows that it did not work"
+                    )),
+                };
+                return Cow::Owned(format!(
+                    "its address no longer works; if you did not finish at the bank, run bagang bank cancel <id>; if you finished at the bank, do not cancel it: the server asks Plaid for the result until about 6 hours after the address expired, but only while the Plaid keys are stored (bagang bank keys); look with bagang sync-status --owner: {look}"
+                ));
             }
             Self::SignInWaiting {
                 stands: Some(OpenSignIn::Answering),
@@ -915,7 +928,8 @@ impl OpError {
             Self::CategoryHoldsMerge { .. } => {
                 "nothing changed; the owner undoes the merge first, with bagang undo <merge batch> --owner, and then this can be sent again"
             }
-        }
+        };
+        Cow::Borrowed(fixed)
     }
 }
 

@@ -265,10 +265,14 @@ async fn a_restore_that_loses_a_connection_the_request_does_not_accept_is_refuse
     );
 }
 
-/// Stores a waiting connect sign-in whose address stops working at `expires_at`.
-async fn open_sign_in(fixture: &Fixture, expires_at: jiff::Timestamp) -> storage::SignInId {
+/// Stores a waiting sign-in of `kind` whose address stops working at `expires_at`.
+async fn open_sign_in(
+    fixture: &Fixture,
+    kind: storage::SignInKind,
+    expires_at: jiff::Timestamp,
+) -> storage::SignInId {
     let new = storage::NewSignIn {
-        kind: storage::SignInKind::Connect,
+        kind,
         link_token: Secret::new("sentinel-link-token".to_owned()),
         url: Secret::new("https://hosted.plaid.example/link/1".to_owned()),
         expires_at,
@@ -279,21 +283,21 @@ async fn open_sign_in(fixture: &Fixture, expires_at: jiff::Timestamp) -> storage
 }
 
 /// The hint of the check and of the restore, both refused by the open sign-in.
-async fn refused_hints(fixture: &Fixture) -> [&'static str; 2] {
+async fn refused_hints(fixture: &Fixture) -> [String; 2] {
     let errors = [
         fixture.check(Caller::Owner).await.unwrap_err(),
         fixture.restore().await.unwrap_err(),
     ];
     errors.map(|error| {
         assert_eq!(error.code(), "sign_in_waiting");
-        error.hint()
+        error.hint().to_string()
     })
 }
 
 #[tokio::test]
 async fn a_restore_refused_by_an_open_sign_in_says_what_can_be_done_in_its_state() {
     let fixture = setup().await;
-    let id = open_sign_in(&fixture, at(61)).await;
+    let id = open_sign_in(&fixture, storage::SignInKind::Connect, at(61)).await;
     for hint in refused_hints(&fixture).await {
         assert!(hint.contains("open the address it shows"), "{hint}");
         assert!(!hint.contains("bagang bank repair"), "{hint}");
@@ -312,16 +316,42 @@ async fn a_restore_refused_by_an_open_sign_in_says_what_can_be_done_in_its_state
 }
 
 #[tokio::test]
-async fn a_restore_refused_by_a_sign_in_whose_address_expired_says_not_to_cancel_a_finished_one() {
+async fn a_restore_refused_by_an_open_repair_names_the_connection_it_repairs() {
     let fixture = setup().await;
-    open_sign_in(&fixture, at(60)).await;
+    open_sign_in(&fixture, storage::SignInKind::Repair(fixture.later), at(61)).await;
+    let repairs = format!("run bagang bank repair {} again", fixture.later.0);
     for hint in refused_hints(&fixture).await {
-        assert!(hint.contains("its address no longer works"), "{hint}");
-        assert!(
-            hint.contains("if you finished at the bank, do not cancel it"),
-            "{hint}"
-        );
-        assert!(!hint.contains("open the address"), "{hint}");
-        assert!(!hint.contains("same command"), "{hint}");
+        assert!(hint.contains(&repairs), "{hint}");
+        assert!(hint.contains("open the address it shows"), "{hint}");
+        assert!(!hint.contains("bagang bank connect"), "{hint}");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_refused_by_a_sign_in_whose_address_expired_names_only_the_command_of_its_kind() {
+    let repairs = "bagang bank repair";
+    let connects = "bagang bank connect";
+    for repair in [false, true] {
+        let fixture = setup().await;
+        let later = fixture.later;
+        let (kind, again, never) = if repair {
+            let again = format!("run {repairs} {} again only if", later.0);
+            (storage::SignInKind::Repair(later), again, connects)
+        } else {
+            let again = format!("run {connects} again only if");
+            (storage::SignInKind::Connect, again, repairs)
+        };
+        open_sign_in(&fixture, kind, at(60)).await;
+        for hint in refused_hints(&fixture).await {
+            assert!(hint.contains("its address no longer works"), "{hint}");
+            assert!(
+                hint.contains("if you finished at the bank, do not cancel it"),
+                "{hint}"
+            );
+            assert!(!hint.contains("open the address"), "{hint}");
+            assert!(!hint.contains("same command"), "{hint}");
+            assert!(hint.contains(&again), "{hint}");
+            assert!(!hint.contains(never), "{hint}");
+        }
     }
 }
