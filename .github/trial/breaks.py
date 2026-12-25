@@ -20,6 +20,11 @@ BREAKS = {
     # A withdrawal said again ends the report of a connection that was still there.
     "live": (SYNC, "then.is_none_or(|removed| removed.contains(&link.connection))", "then.is_none_or(|removed| removed.contains(&link.connection) || !removed.contains(&link.connection))"),
     # A planted fault: while a correction repeats an old sync, a connection counts as removed when it is removed now.
+    # The correction carries no category along: a planted fault, not a rule.
+    "category": (CORRECT, "self.put_category(joined, held, category, Some(TransactionId(*left)))?;", "let _ = (held, category);"),
+    # The category comes to the purchase after the right one, and with the correction as its setter: planted faults too.
+    "wrong": (CORRECT, "self.put_category(joined, held, category, Some(TransactionId(*left)))?;", "self.put_category(TransactionId(joined.0 + 1), held, category, Some(TransactionId(*left)))?;"),
+    "setter": (CORRECT, "self.put_category(joined, held, category, Some(TransactionId(*left)))?;", "self.put_category(joined, held, category.map(|(id, _)| (id, crate::storage::rules::Setter::Batch(self.batch))), None)?;"),
     "now": (CORRECT, "self.removed_then = Some(removed);", "self.removed_then = Some(history.removed_before(i64::MAX));"),
     # The test of the known fault (#432) without its waiver.
     "waived": (REACHABLE, "equal, ) { right.pop();", "equal && !equal, ) { right.pop();"),

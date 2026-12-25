@@ -116,7 +116,8 @@ def every_order(test, cases, limit=9000):
     code, text = run("fin", ["storage::imports::tests::" + test, "--exact", "--nocapture"], {"PROPTEST_CASES": str(cases)})
     met = re.findall(r"^CORRECTION (\S+) feeds (\d+) newest (\S+) live (\S+)", text, re.M)
     print(f"{len(met)} corrections:", {" ".join(key): met.count(key) for key in sorted(set(met))})
-    print("\n".join(line for line in text.split("\n") if not line.startswith("CORRECTION "))[-limit:])
+    print("a category was kept by a purchase that never stopped counting:", len(set(re.findall(r"CORRECTION .*\nKEPT", text))), "kinds,", len(re.findall(r"^CORRECTION .*\nKEPT", text, re.M)), "corrections")
+    print("\n".join(line for line in text.split("\n") if not line.startswith(("CORRECTION ", "KEPT ")))[-limit:])
     if code or "1 passed" not in text:
         fail(f"{test}: exit {code}")
 
@@ -147,6 +148,32 @@ def twins():
         print(f"== half {part}", text, sep="\n")
         if "histories 24," not in text:
             fail(f"half {part}: 24 histories did not run")
+
+
+FIXED = C + "a_purchase_a_file_still_reports_keeps_its_category_through_a_change_and_the_change_back"
+
+
+def fixed_category():
+    """The one history that was red passes, and each planted fault turns it red: no category, the wrong purchase, another setter."""
+    _, done, _ = results("fin", [FIXED], more=["--exact"])
+    print("fin", done)
+    if done.get(FIXED) != "ok":
+        fail("the fixed test should pass")
+    for variant in ("category", "wrong", "setter"):
+        _, done, said = results(variant, [FIXED], more=["--exact"])
+        print(variant, done.get(FIXED), said.get(FIXED, "")[:1200])
+        if done.get(FIXED) != "FAILED":
+            fail(f"{variant}: the fixed test does not notice it")
+
+
+def category():
+    """A planted fault: a correction that carries no category along must turn the property tests of every order red at the check of the categories."""
+    for test in ("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", "feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once"):
+        code, text = run("category", ["storage::imports::tests::" + test, "--exact", "--nocapture"], {"PROPTEST_CASES": "10000", "PROPTEST_MAX_SHRINK_ITERS": "300"})
+        said = [line for line in text.split("\n") if re.search(r"minimal failing|Test failed|successes|test result", line)]
+        print(f"== {test[:20]}: exit {code}", *(line[:900] for line in said[:4]), sep="\n  ", flush=True)
+        if "started being counted with no category" not in text:
+            fail(f"{test} does not notice a lost category")
 
 
 def bites():
@@ -520,6 +547,8 @@ JOBS = {
     "bites": bites,
     "replaced": replaced,
     "rows": rows,
+    "category": category,
+    "fixed-category": fixed_category,
     "twins": twins,
     **{f"order-{at}": lambda: every_order("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", 10000) for at in range(4)},
     **{f"equal-{at}": lambda: every_order("feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once", 10000) for at in (0, 1)},

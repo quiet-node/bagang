@@ -2772,6 +2772,69 @@ fn accounts_linked_by_two_moved_purchases_keep_their_totals_after_a_correction()
 }
 
 #[test]
+fn a_purchase_a_file_still_reports_keeps_its_category_through_a_change_and_the_change_back() {
+    let setup = setup();
+    // Each purchase as its account, whether it counts, and the batch that gave it its category.
+    let stored = || -> Vec<_> {
+        let rows = transactions(&setup.path).into_iter();
+        rows.map(|row| {
+            (
+                row.account,
+                row.counted,
+                row.category_set_by.zip(row.category),
+            )
+        })
+        .collect()
+    };
+    let old = setup.account;
+    setup.import_into(old, &[100, 100]);
+    assert_eq!(stored(), [(old, true, None); 2]);
+    setup.import_into(old, &[100]);
+    assert_eq!(stored(), [(old, true, None); 2]);
+    let send = |prefix, amounts: &[i64], minute| {
+        let sent = update(bought(FIRST_FEED, prefix, amounts), vec![], &[], prefix);
+        setup.send(setup.connection, "item-1", sent, minute);
+    };
+    send("two", &[100, 100], 1);
+    assert_eq!(stored(), [(old, true, None); 2]);
+    send("one", &[100], 2);
+    assert_eq!(stored(), [(old, true, None); 3]);
+
+    let category = add_spending_category(&setup.path, "Coffee");
+    let classified = setup.counted(old, 100)[0];
+    setup.categorize(classified, category);
+    let set = stored()[0].2;
+    assert_eq!(set.map(|(_, category)| category), Some(category));
+    let before = [(old, true, set), (old, true, None), (old, true, None)];
+    assert_eq!(stored(), before);
+    setup.exclude(ImportId(1));
+    assert_eq!(stored(), before);
+    assert_eq!(setup.total(), 300);
+
+    // The second file still reports the classified purchase, so it counts in both accounts, with its category.
+    let (_, new) = setup
+        .correct(setup.connection, FIRST_FEED, old, None)
+        .unwrap();
+    let corrected = [
+        (old, true, set),
+        (old, false, None),
+        (new, true, None),
+        (new, true, set),
+        (new, true, None),
+    ];
+    assert_eq!(stored(), corrected);
+    assert_eq!((setup.total_of(old), setup.total_of(new)), (100, 300));
+
+    // Each purchase is where it was, and the one the file kept counted has its bank report and its category.
+    setup
+        .correct(setup.connection, FIRST_FEED, new, Some(old))
+        .unwrap();
+    assert_eq!(stored()[..3], before);
+    assert_eq!(stored()[3..], [(new, false, set), (new, false, None)]);
+    assert_eq!((setup.total_of(old), setup.total_of(new)), (300, 0));
+}
+
+#[test]
 fn an_account_said_again_with_a_corrected_one_keeps_its_categories_exclusions_and_undo() {
     let (setup, second, [other, card, new]) = moved_twice();
     let apart = add_account(&setup.path, second, "account-apart");

@@ -7917,7 +7917,9 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                 | Step::Include(_)
                 | Step::Modify(..)
         );
-        let links_before = provider_links_on(&conn).len();
+        let correcting = matches!(step, Step::CorrectAccount(_));
+        let reports_before = provider_links_on(&conn);
+        let links_before = reports_before.len();
         let categories_before = categories_on(&conn);
         let counted_before = counted_by_id(&conn);
         // What the sources report and the owner's steps stand for before this step, for the hint of a refusal.
@@ -8393,6 +8395,23 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                 })
                 .count()
         };
+        // A correction can bring a report back to a transaction a file kept counted, with the category it has there. So what a correction stops counting has lost nothing when each report that was live on it now stands on a counted transaction with the same category.
+        let kept_by_a_correction = |other: &i64, held: &Held| {
+            let mut reports = reports_before
+                .iter()
+                .filter(|(transaction, _, live)| *live && transaction == other)
+                .peekable();
+            correcting
+                && reports.peek().is_some()
+                && reports.all(|(_, identifier, _)| {
+                    links.iter().any(|(now, name, live)| {
+                        *live
+                            && name == identifier
+                            && counted_after[now].1
+                            && categories_after[now] == *held
+                    })
+                })
+        };
         for (transaction, (key, counted)) in &counted_after {
             if *counted && !counts_before(transaction) && categories_after[transaction].0.is_none()
             {
@@ -8403,6 +8422,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                         && !counted_after[*other].1
                         && held.0.is_some()
                         && with(key, held, false) > with(key, held, true)
+                        && !kept_by_a_correction(other, held)
                 });
                 prop_assert!(
                     lost.is_none(),
