@@ -64,7 +64,7 @@ pub(crate) use sync::{
     Applied, ConnectionId, ConnectionToken, LinkId, PolledConnection, RefusalId, SyncFailure,
     TransactionId,
 };
-pub(crate) use sync_status::AccountStatus;
+pub(crate) use sync_status::{AccountStatus, LoadingConnection, Notices, StoppedConnection};
 #[cfg(test)]
 pub(crate) use undo::RULE_CHANGED;
 pub(crate) use upgrade::SCHEMA_VERSION;
@@ -72,6 +72,7 @@ pub(crate) use upgrade::SCHEMA_VERSION;
 use connection::Role;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The database file inside the data folder.
 pub(crate) const DATABASE_FILE: &str = "bagang.db";
@@ -247,13 +248,6 @@ pub(crate) enum StorageError {
         transaction: TransactionId,
         of: TransactionId,
     },
-    /// The owner's exclusion of `import` would leave `transaction`, which a live source reports, counted nowhere: it is marked as a duplicate of `of`, and the transaction its marks lead to would no longer be counted (ADR-0006 decision 15).
-    #[error("excluding the import would leave a purchase a live source reports counted nowhere")]
-    ExclusionLeavesUncounted {
-        import: ImportId,
-        transaction: TransactionId,
-        of: TransactionId,
-    },
     /// The owner's exclusion of `import` would leave a purchase counted, on `transactions`, more often than the live source that reports the most of its copies (ADR-0006 decision 17).
     #[error("excluding the import would count a purchase more often than a live source reports it")]
     ExclusionWouldCountTwice {
@@ -328,7 +322,7 @@ pub(crate) struct Database {
     /// The database file.
     path: PathBuf,
     /// Held while a backup or a restore runs, so one runs at a time.
-    maintenance: tokio::sync::Mutex<()>,
+    maintenance: Arc<tokio::sync::Mutex<()>>,
     /// Held while Plaid keys are checked and stored, a connect is started, or a restore runs: see [`Database::environment_turn`].
     environment: tokio::sync::Mutex<()>,
     /// Set while the database is newer than this engine knows and no connection is open.
@@ -381,7 +375,7 @@ fn open_with(path: &Path, steps: &'static [upgrade::Step]) -> Result<Opened, Sto
         readers: worker::Worker::start("bagang-reader", readers)?,
         writer: worker::Worker::start("bagang-writer", vec![writer])?,
         path: path.to_path_buf(),
-        maintenance: tokio::sync::Mutex::new(()),
+        maintenance: Arc::new(tokio::sync::Mutex::new(())),
         environment: tokio::sync::Mutex::new(()),
         newer: std::sync::Mutex::new(None),
         steps,

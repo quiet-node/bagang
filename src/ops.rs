@@ -8,7 +8,6 @@ mod categories_and_rules;
 mod category_requests;
 mod classify;
 mod correct;
-mod duplicates;
 mod find;
 mod history;
 mod imports;
@@ -27,9 +26,9 @@ pub(crate) use accounts::{
 };
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use bank::{
-    AnswerSignInRequest, ConnectBankRequest, RemoveConnectionRequest, RepairConnectionRequest,
-    Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in, connect_bank,
-    remove_connection, repair_connection, settle, sign_in,
+    AnswerSignInRequest, ConnectBankRequest, OpenSignIn, RemoveConnectionRequest,
+    RepairConnectionRequest, Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in,
+    connect_bank, remove_connection, repair_connection, settle, sign_in,
 };
 pub(crate) use categories::{Change, EditCategoriesRequest, HeldRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
@@ -41,9 +40,6 @@ pub(crate) use category_requests::{
 pub(crate) use classify::Classification;
 pub(crate) use classify::{ClassifyRequest, classify};
 pub(crate) use correct::{CorrectRequest, Correction, correct};
-pub(crate) use duplicates::{
-    MarkDuplicateRequest, SeparatePurchasesRequest, mark_duplicate, separate_purchases,
-};
 pub(crate) use find::{FindRequest, find_transactions, parse_day};
 pub(crate) use history::{HistoryRequest, history, parse_cursor, parse_time};
 pub(crate) use imports::{
@@ -67,8 +63,9 @@ use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
     BackupError, BatchId, CategoryId, CategoryRequestId, ConnectionId, CountedTwice, Database,
     ImportId, Job, KeyId, KeyKind, NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup,
-    SignInId, SignInState, StorageError, TransactionId, named_connections,
+    SignInId, SignInKind, SignInState, StorageError, TransactionId, named_connections,
 };
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 /// The engine's own version, which the tool states in `Bagang-Version` and the server checks (ADR-0016 decision 13).
@@ -102,7 +99,7 @@ pub(crate) struct Agent {
 const PAGE: usize = 50;
 
 /// The storage thread dropped the reply: it ended, which only a panic does.
-fn gone(error: tokio::sync::oneshot::error::RecvError) -> OpError {
+pub(crate) fn gone(error: tokio::sync::oneshot::error::RecvError) -> OpError {
     OpError::Internal(Box::new(error))
 }
 
@@ -416,7 +413,11 @@ pub(crate) enum OpError {
     PlaidKeysMissing,
     /// A bank sign-in is open: one runs at a time, and a restore waits for it (ADR-0017 decision 15).
     #[error("bank sign-in {} is open and waits for its result or the owner's answers", id.0)]
-    SignInWaiting { id: SignInId },
+    SignInWaiting {
+        id: SignInId,
+        /// Where it stands, which decides the hint. `None` when it is no longer open or could not be read.
+        stands: Option<OpenSignIn>,
+    },
     /// No bank sign-in has this identifier.
     #[error("no bank sign-in has this identifier")]
     SignInNotFound,
@@ -487,13 +488,6 @@ pub(crate) enum OpError {
     #[error("undoing batch {} would mark transaction {} again as a duplicate of transaction {}, which is not counted", batch.0, transaction.0, of.0)]
     UndoKeptNotCounted {
         batch: BatchId,
-        transaction: TransactionId,
-        of: TransactionId,
-    },
-    /// The owner's exclusion of an import would leave a transaction a live source reports counted nowhere, since the transaction its duplicate mark leads to would no longer be counted (ADR-0006 decision 15).
-    #[error("excluding import {} would leave transaction {}, which a live source reports, counted nowhere: it is marked as a duplicate of transaction {}, whose purchase would no longer be counted", import.0, transaction.0, of.0)]
-    ExclusionLeavesUncounted {
-        import: ImportId,
         transaction: TransactionId,
         of: TransactionId,
     },
@@ -640,7 +634,6 @@ impl OpError {
             Self::NotSeparable { .. } => "not_separable",
             Self::SeparationWouldCountTwice { .. } => "separation_would_count_twice",
             Self::UndoKeptNotCounted { .. } => "undo_kept_not_counted",
-            Self::ExclusionLeavesUncounted { .. } => "exclusion_leaves_uncounted",
             Self::ExclusionWouldCountTwice { .. } => "exclusion_would_count_twice",
             Self::RuleNotFound { .. } => "rule_not_found",
             Self::CategoryDiffers { .. } => "category_differs",
@@ -654,8 +647,8 @@ impl OpError {
     }
 
     /// How to correct the error.
-    pub(crate) fn hint(&self) -> &'static str {
-        match self {
+    pub(crate) fn hint(&self) -> Cow<'static, str> {
+        let fixed = match self {
             Self::Internal(_) => {
                 "try again; if it fails again, read the engine's log in the logs folder of the data folder"
             }
@@ -770,20 +763,75 @@ impl OpError {
                 "enter keys of that environment, or keep the other environment's data in a data folder of its own, named by BAGANG_DATA_DIR"
             }
             Self::PlaidKeysMissing => "enter the Plaid keys first: bagang bank keys",
-            Self::SignInWaiting { .. } => {
-                "finish the sign-in, answer its questions with bagang bank connect, or cancel it with bagang bank cancel <id>"
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Waiting(SignInKind::Connect)),
+                ..
+            } => {
+                "run bagang bank connect and open the address it shows; to give up before you finish at the bank, run bagang bank cancel <id>"
+            }
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Waiting(SignInKind::Repair(ConnectionId(id)))),
+                ..
+            } => {
+                return Cow::Owned(format!(
+                    "it is a repair: run bagang bank repair {id} again and open the address it shows; to give up before you finish at the bank, run bagang bank cancel <id>"
+                ));
+            }
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Expired(kind)),
+                ..
+            } => {
+                let look = match kind {
+                    SignInKind::Connect => Cow::Borrowed(
+                        "a new bank that is connected is listed there, with no time in removed_at; run bagang bank connect again only if the look shows that this sign-in did not work",
+                    ),
+                    SignInKind::Repair(ConnectionId(id)) => Cow::Owned(format!(
+                        "the repair of connection {id} has not worked while needs_repair is true for it, or while the error or consent_warning you repaired it for is still there after the next read; run bagang bank repair {id} again only if the look shows that it did not work"
+                    )),
+                };
+                return Cow::Owned(format!(
+                    "its address no longer works; if you did not finish at the bank, run bagang bank cancel <id>; if you finished at the bank, do not cancel it: the server asks Plaid for the result until about 6 hours after the address expired, but only while the Plaid keys are stored (bagang bank keys); look with bagang sync-status --owner: {look}"
+                ));
+            }
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Answering),
+                ..
+            }
+            | Self::SignInNotWaiting {
+                state: SignInState::Answering,
+                ..
+            } => {
+                "Plaid has made its connection, so it cannot be cancelled: run bagang bank connect to finish it, and answer any question it asks about a closed account"
+            }
+            Self::SignInWaiting { stands: None, .. } => {
+                "look first with bagang sync-status --owner, which shows the banks that are connected; then try the refused command again"
             }
             Self::SignInNotFound => {
-                "run bagang bank connect to start a sign-in or see the open one"
+                "check the number, and look with bagang sync-status --owner, which shows the banks that are connected, before you run bagang bank connect"
             }
-            Self::SignInNotWaiting { .. } => {
-                "run bagang bank connect to see the open sign-in, or start a new one"
+            Self::SignInNotWaiting {
+                state: SignInState::Waiting,
+                ..
+            } => {
+                "it has no questions to answer now: run the command that started it again (bagang bank connect, or bagang bank repair <connection>) to see where it stands"
+            }
+            Self::SignInNotWaiting {
+                state: SignInState::Finished,
+                ..
+            } => {
+                "this sign-in worked: look with bagang sync-status --owner, and do not connect the bank again unless removed_at holds a time there"
+            }
+            Self::SignInNotWaiting {
+                state: SignInState::Cancelled | SignInState::Expired,
+                ..
+            } => {
+                "it is over, with nothing left to answer or cancel; look with bagang sync-status --owner, which shows the banks that are connected, before you run bagang bank connect or bagang bank repair <connection> again"
             }
             Self::SignInAnswersInvalid => {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
             }
             Self::BankAlreadyConnected { .. } => {
-                "to sign in again or to share one more account, run bagang bank repair <connection>; if the repair fails, run bagang bank remove <connection> and then bagang bank connect"
+                "to sign in again, run bagang bank repair <connection>; if the repair fails, or to share one more account, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay"
             }
             Self::ConnectionNotFound => {
                 "name a bank connection by the identifier bagang sync-status --owner shows for it"
@@ -802,7 +850,7 @@ impl OpError {
                 cause: CountedTwice::Copies,
                 ..
             } => {
-                "nothing changed; the transactions named are counted copies of one purchase, more than any live source reports once the import is included again: exclude the other import that reports one of them, then undo again; when no other import reports one of them, mark one copy the import reports as a duplicate of a copy named of the same amount and posted date that another live source reports, then undo again, and repeat only while the undo is refused"
+                "nothing changed; the transactions named are counted copies of one purchase, more than any live source reports once the import is included again: exclude another import that reports one of them, then undo again; when no other import reports one of them, the import stays excluded"
             }
             Self::UndoWouldCountTwice {
                 cause: CountedTwice::Reported,
@@ -855,11 +903,8 @@ impl OpError {
             Self::UndoKeptNotCounted { .. } => {
                 "nothing changed; undoing the separation would mark the first transaction named again as a duplicate of the second, which is not counted now, so the separation stays. While a later duplicate mark made the second transaction a duplicate, undo each later mark first with bagang undo <batch> --owner, newest first, then undo again; while its import is excluded, undo that exclusion first, then undo again. While bank link moves made after the mark took its link and no live source links it, the way back is a new mark: when the first transaction is one purchase with the transaction the separation named with --from, or with another counted transaction that holds that purchase now, mark it with bagang duplicate <first> --of <transaction>, which the owner can undo"
             }
-            Self::ExclusionLeavesUncounted { .. } => {
-                "nothing changed, and the import stays live; undo the duplicate mark of the first transaction named with bagang undo <batch> --owner first, bagang history shows its batch, then exclude the import again. When that undo is refused, follow its hint, but mark nothing more when it says that the transactions named already count the marked transaction's row. When the mark stays and the exclusion is refused again for the same transaction, stop: these steps do not exclude the import, it stays live, and no purchase is lost. A mark undone on the way can be made again only while the transaction it was a duplicate of is counted; when it is not, mark the transaction as a duplicate of the counted copy of its purchase instead"
-            }
             Self::ExclusionWouldCountTwice { .. } => {
-                "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: mark one copy named as a duplicate of another copy named, with bagang duplicate <copy> --of <other>, which the owner can undo, then exclude the import again"
+                "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: exclude another import that reports one of them first, then exclude this import again; when no other import reports one of them, or each of those exclusions is refused too, the import stays live and the count stays as it is"
             }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {
@@ -883,7 +928,8 @@ impl OpError {
             Self::CategoryHoldsMerge { .. } => {
                 "nothing changed; the owner undoes the merge first, with bagang undo <merge batch> --owner, and then this can be sent again"
             }
-        }
+        };
+        Cow::Borrowed(fixed)
     }
 }
 
@@ -988,15 +1034,6 @@ impl From<StorageError> for OpError {
                 transaction,
                 of,
             },
-            StorageError::ExclusionLeavesUncounted {
-                import,
-                transaction,
-                of,
-            } => Self::ExclusionLeavesUncounted {
-                import,
-                transaction,
-                of,
-            },
             StorageError::ExclusionWouldCountTwice {
                 import,
                 transactions,
@@ -1029,7 +1066,7 @@ impl From<RestoreError> for OpError {
             RestoreError::NotABackup { file, reason } => Self::BackupInvalid { file, reason },
             RestoreError::Newer { found, known } => Self::BackupNewer { found, known },
             RestoreError::Backup(error) => error.into(),
-            RestoreError::SignInWaiting { id } => Self::SignInWaiting { id },
+            RestoreError::SignInWaiting { id } => Self::SignInWaiting { id, stands: None },
             RestoreError::EnvironmentMismatch { backup, keys } => {
                 Self::BackupEnvironmentMismatch { backup, keys }
             }

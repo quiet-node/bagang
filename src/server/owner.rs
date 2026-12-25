@@ -49,8 +49,6 @@ pub(super) fn router(database: Arc<Database>, facts: Facts) -> Router {
         .route("/owner/remove_connection", post(remove_connection))
         .route("/owner/import_csv", post(import_csv))
         .route("/owner/exclude_import", post(exclude_import))
-        .route("/owner/mark_duplicate", post(mark_duplicate))
-        .route("/owner/separate_purchases", post(separate_purchases))
         .route(
             "/owner/list_category_requests",
             post(list_category_requests),
@@ -111,11 +109,21 @@ async fn backup(
     answer(result)
 }
 
-async fn accounts_and_sync_status(State(database): State<Arc<Database>>, body: Bytes) -> Response {
+async fn accounts_and_sync_status(
+    State(database): State<Arc<Database>>,
+    Extension(facts): Extension<Arc<Facts>>,
+    body: Bytes,
+) -> Response {
     let result = match request(&body) {
         Ok(request) => {
-            ops::accounts_and_sync_status(&database, Caller::Owner, request, jiff::Timestamp::now())
-                .await
+            ops::accounts_and_sync_status(
+                &database,
+                Caller::Owner,
+                request,
+                facts.bank.client().is_some(),
+                jiff::Timestamp::now(),
+            )
+            .await
         }
         Err(error) => Err(error),
     };
@@ -160,7 +168,10 @@ async fn check_restore(
     body: Bytes,
 ) -> Response {
     let result = match request(&body) {
-        Ok(request) => ops::check_restore(&database, Caller::Owner, request, &facts.data_dir).await,
+        Ok(request) => {
+            let now = jiff::Timestamp::now();
+            ops::check_restore(&database, Caller::Owner, request, &facts.data_dir, now).await
+        }
         Err(error) => Err(error),
     };
     answer(result)
@@ -370,26 +381,6 @@ async fn exclude_import(State(database): State<Arc<Database>>, body: Bytes) -> R
     let result = match request(&body) {
         Ok(request) => {
             ops::exclude_import(&database, Caller::Owner, request, jiff::Timestamp::now()).await
-        }
-        Err(error) => Err(error),
-    };
-    answer(result)
-}
-
-async fn mark_duplicate(State(database): State<Arc<Database>>, body: Bytes) -> Response {
-    let result = match request(&body) {
-        Ok(request) => {
-            ops::mark_duplicate(&database, Caller::Owner, request, jiff::Timestamp::now()).await
-        }
-        Err(error) => Err(error),
-    };
-    answer(result)
-}
-
-async fn separate_purchases(State(database): State<Arc<Database>>, body: Bytes) -> Response {
-    let result = match request(&body) {
-        Ok(request) => {
-            ops::separate_purchases(&database, Caller::Owner, request, jiff::Timestamp::now()).await
         }
         Err(error) => Err(error),
     };

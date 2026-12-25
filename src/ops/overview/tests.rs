@@ -1,12 +1,16 @@
 use super::{Overview, OverviewRequest, overview};
+use crate::bank_text::BankText;
 use crate::money::Cents;
-use crate::ops::{Agent, Caller, OpError, PAGE};
+use crate::ops::{Agent, Caller, OpError, PAGE, SyncStatusRequest, accounts_and_sync_status};
+use crate::plaid::{Changes, History, PlaidError, Skipped, Transaction};
+use crate::secret::Secret;
 use crate::storage::testing::{
-    add_account, add_connection, add_spending_category, add_transaction, classify,
+    CONNECTED_AT, add_account, add_connection, add_spending_category, add_transaction, classify,
+    connection,
 };
 use crate::storage::{
-    self, AccountId, CategoryId, CategorySpending, DATABASE_FILE, Database, KeyId, KeyKind, Line,
-    Opened,
+    self, AccountId, CategoryId, CategorySpending, ConnectionId, DATABASE_FILE, Database, KeyId,
+    KeyKind, Line, NewSignIn, Opened, RepairEnd, SignInKind,
 };
 use std::path::PathBuf;
 
@@ -22,6 +26,8 @@ struct Setup {
     _dir: tempfile::TempDir,
     path: PathBuf,
     database: Database,
+    /// The connection of the item `item-1`, whose history is not complete.
+    bank: ConnectionId,
     account: AccountId,
 }
 
@@ -31,14 +37,75 @@ fn setup() -> Setup {
     let Opened::Ready(database) = storage::open(&path).unwrap() else {
         panic!("a new database is never newer");
     };
-    let connection = add_connection(&path, "item-1", "sentinel-access-token");
-    let account = add_account(&path, connection, "checking");
+    let bank = add_connection(&path, "item-1", "sentinel-access-token");
+    let account = add_account(&path, bank, "checking");
     Setup {
         _dir: dir,
         path,
         database,
+        bank,
         account,
     }
+}
+
+fn at(hours: i64) -> jiff::Timestamp {
+    jiff::Timestamp::from_millisecond(CONNECTED_AT).unwrap()
+        + jiff::SignedDuration::from_hours(hours)
+}
+
+/// A posted purchase of `cents` on 2026-03-02 in the account `checking`.
+fn purchase(id: &str, cents: i64) -> Transaction {
+    Transaction {
+        transaction_id: id.to_owned(),
+        account_id: "checking".to_owned(),
+        amount: Cents::new(cents),
+        date: "2026-03-02".parse().unwrap(),
+        authorized_date: None,
+        description: BankText::new("SENTINEL BANK TEXT".to_owned()),
+        pending: false,
+        pending_transaction_id: None,
+    }
+}
+
+/// The notice for a load that still runs.
+fn running(bank: ConnectionId) -> serde_json::Value {
+    serde_json::json!({
+        "connection": bank.0,
+        "last_sync_failed": false,
+        "warning": "This bank is still sending its history, so the totals can still be too low. Say so when you give them.",
+    })
+}
+
+/// The notice for a load whose last sync failed.
+fn failed(bank: ConnectionId) -> serde_json::Value {
+    serde_json::json!({
+        "connection": bank.0,
+        "last_sync_failed": true,
+        "warning": "This bank has not sent its whole history and its last sync failed, so the totals can be too low until a sync succeeds and the history is complete. Say so when you give them. Accounts and sync status shows the error.",
+    })
+}
+
+const NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and the totals can be too low. Say so when you give them. The owner stores the keys with bagang bank keys.";
+const SIGN_IN: &str = "This bank needs the owner to sign in again, so it is not read and the totals can be too low. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
+const OLD: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low. Say so when you give them. Accounts and sync status shows any error.";
+const STOPPED: [&str; 3] = [NO_KEYS, SIGN_IN, OLD];
+
+/// The notice for a bank that has its whole history, last synced at `last_ok_at`, and is no longer read.
+fn stopped(bank: ConnectionId, last_ok_at: jiff::Timestamp, warning: &str) -> serde_json::Value {
+    serde_json::json!({
+        "connection": bank.0,
+        "last_ok_at": last_ok_at.to_string(),
+        "warning": warning,
+    })
+}
+
+/// The notice for a bank that is still loading and is not read.
+fn stuck(bank: ConnectionId, last_sync_failed: bool, warning: &str) -> serde_json::Value {
+    serde_json::json!({
+        "connection": bank.0,
+        "last_sync_failed": last_sync_failed,
+        "warning": warning,
+    })
 }
 
 fn march(cursor: Option<CategoryId>) -> OverviewRequest {
@@ -70,6 +137,174 @@ impl Setup {
             classify(&self.path, id, category);
         }
     }
+
+    /// Applies one successful sync of `bank`, stored for the item `item`, that adds `added` and reports `history`.
+    async fn sync(
+        &self,
+        bank: ConnectionId,
+        item: &str,
+        added: Vec<Transaction>,
+        history: History,
+    ) {
+        self.sync_at(bank, item, added, history, at(1)).await;
+    }
+
+    /// [`Self::sync`] at the time `now`.
+    async fn sync_at(
+        &self,
+        bank: ConnectionId,
+        item: &str,
+        added: Vec<Transaction>,
+        history: History,
+        now: jiff::Timestamp,
+    ) {
+        let from = connection(&self.path, bank).cursor;
+        let changes = Changes {
+            added,
+            modified: Vec::new(),
+            removed: Vec::new(),
+            skipped: Skipped::default(),
+            refused: Vec::new(),
+            cursor: format!("{from}+"),
+            history,
+        };
+        self.database
+            .apply_changes(bank, item.to_owned(), from, changes, now)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Records a failed sync of `bank`.
+    async fn fail(&self, bank: ConnectionId) {
+        self.database
+            .record_sync_error(bank, "SENTINEL SYNC ERROR".to_owned(), at(2))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Records that `bank` needs a new sign-in.
+    async fn need_sign_in(&self, bank: ConnectionId) {
+        self.database
+            .record_repair_needed(bank, PlaidError::LoginRequired.to_string(), at(2))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Repairs `bank` with a finished sign-in.
+    async fn sign_in_again(&self, bank: ConnectionId) {
+        let repair = NewSignIn {
+            kind: SignInKind::Repair(bank),
+            link_token: Secret::new("sentinel-link-token".to_owned()),
+            url: Secret::new("https://example.test/sign-in".to_owned()),
+            expires_at: at(3),
+            now: at(2),
+        };
+        let (session, _) = self.database.start_sign_in(repair).await.unwrap().unwrap();
+        let ended = self
+            .database
+            .finish_repair(session.id, at(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended, RepairEnd::Finished);
+    }
+
+    /// The overview's two notices at the time `now`, `still_loading` first, after a check that sync status gives each connection of an account the same reason.
+    async fn notices(&self, keys_stored: bool, now: jiff::Timestamp) -> [serde_json::Value; 2] {
+        let read = overview(
+            &self.database,
+            agent(KeyKind::ReadOnly),
+            march(None),
+            keys_stored,
+            now,
+        )
+        .await
+        .unwrap();
+        let read = serde_json::to_value(&read).unwrap();
+        assert!(!read.to_string().contains("SENTINEL"), "{read}");
+        let status = accounts_and_sync_status(
+            &self.database,
+            agent(KeyKind::ReadOnly),
+            SyncStatusRequest::default(),
+            keys_stored,
+            now,
+        )
+        .await
+        .unwrap();
+        let status = serde_json::to_value(&status).unwrap();
+        let notices = [read["still_loading"].clone(), read["not_updating"].clone()];
+        for account in status["accounts"].as_array().unwrap() {
+            let connection = &account["connection"];
+            let named = notices
+                .iter()
+                .flat_map(|notice| notice.as_array().unwrap())
+                .filter(|named| named["connection"] == connection["id"])
+                .map(|named| &named["warning"])
+                .find(|warning| STOPPED.iter().any(|stopped| **warning == **stopped));
+            assert_eq!(
+                named.unwrap_or(&serde_json::Value::Null),
+                &connection["not_updating_warning"],
+                "{status}"
+            );
+        }
+        notices
+    }
+
+    async fn remove(&self, bank: ConnectionId) {
+        self.database
+            .remove_gone_connection(bank, at(3))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The overview of March 2026 as an agent receives it.
+    async fn march(&self) -> serde_json::Value {
+        let read = overview(
+            &self.database,
+            agent(KeyKind::ReadOnly),
+            march(None),
+            true,
+            at(4),
+        )
+        .await
+        .unwrap();
+        serde_json::to_value(&read).unwrap()
+    }
+
+    /// The overview's notice, after a check that sync status names the same connections as still importing, and as failed those that show an error.
+    async fn still_loading(&self) -> serde_json::Value {
+        let notice = self.march().await["still_loading"].clone();
+        let status = accounts_and_sync_status(
+            &self.database,
+            agent(KeyKind::ReadOnly),
+            SyncStatusRequest::default(),
+            true,
+            at(4),
+        )
+        .await
+        .unwrap();
+        let status = serde_json::to_value(&status).unwrap();
+        let importing: Vec<serde_json::Value> = status["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|account| &account["connection"])
+            .filter(|connection| connection["initial_import_running"] == true)
+            .map(|connection| serde_json::json!([connection["id"], !connection["error"].is_null()]))
+            .collect();
+        let noticed: Vec<serde_json::Value> = notice
+            .as_array()
+            .unwrap_or_else(|| panic!("no notice field: {notice}"))
+            .iter()
+            .map(|bank| serde_json::json!([bank["connection"], bank["last_sync_failed"]]))
+            .collect();
+        assert_eq!(noticed, importing);
+        notice
+    }
 }
 
 #[tokio::test]
@@ -77,14 +312,14 @@ async fn a_read_only_or_full_key_reads_the_overview_and_a_sorter_key_or_the_owne
     let setup = setup();
     setup.spend("2026-03-02", Some(1));
     for kind in [KeyKind::ReadOnly, KeyKind::Full] {
-        let read = overview(&setup.database, agent(kind), march(None))
+        let read = overview(&setup.database, agent(kind), march(None), true, at(4))
             .await
             .unwrap();
         assert_eq!(read.spending.len(), 1, "{kind:?}");
     }
     for caller in [agent(KeyKind::Sorter), Caller::Owner] {
         assert!(matches!(
-            overview(&setup.database, caller, march(None)).await,
+            overview(&setup.database, caller, march(None), true, at(4)).await,
             Err(OpError::NotAllowed)
         ));
     }
@@ -104,9 +339,15 @@ async fn the_answer_holds_every_line_and_no_bank_text() {
         "SENTINEL BANK TEXT",
         "pending",
     );
-    let read = overview(&setup.database, agent(KeyKind::ReadOnly), march(None))
-        .await
-        .unwrap();
+    let read = overview(
+        &setup.database,
+        agent(KeyKind::ReadOnly),
+        march(None),
+        true,
+        at(4),
+    )
+    .await
+    .unwrap();
     let json = serde_json::to_value(&read).unwrap();
     assert_eq!(
         json,
@@ -118,6 +359,8 @@ async fn the_answer_holds_every_line_and_no_bank_text() {
             "transfers": {"total": 1234, "count": 1},
             "pending": {"total": 1234, "count": 1},
             "uncategorized": {"total": 1234, "count": 1},
+            "still_loading": [running(setup.bank)],
+            "not_updating": [],
         })
     );
     assert!(!json.to_string().contains("SENTINEL"));
@@ -133,15 +376,27 @@ async fn spending_is_listed_50_categories_a_page_with_a_cursor_and_the_same_line
         made.push(category);
     }
     setup.spend("2026-03-11", None);
-    let first = overview(&setup.database, agent(KeyKind::Full), march(None))
-        .await
-        .unwrap();
+    let first = overview(
+        &setup.database,
+        agent(KeyKind::Full),
+        march(None),
+        true,
+        at(4),
+    )
+    .await
+    .unwrap();
     assert_eq!(first.spending.len(), PAGE);
     assert_eq!(first.total, (PAGE + 10) as u64);
     assert_eq!(first.cursor, Some(CategoryId(made[PAGE])));
-    let second = overview(&setup.database, agent(KeyKind::Full), march(first.cursor))
-        .await
-        .unwrap();
+    let second = overview(
+        &setup.database,
+        agent(KeyKind::Full),
+        march(first.cursor),
+        true,
+        at(4),
+    )
+    .await
+    .unwrap();
     let ids: Vec<i64> = first
         .spending
         .iter()
@@ -159,6 +414,8 @@ async fn spending_is_listed_50_categories_a_page_with_a_cursor_and_the_same_line
             transfers: line(0, 0),
             pending: line(0, 0),
             uncategorized: line(1234, 1),
+            still_loading: first.still_loading.clone(),
+            not_updating: Vec::new(),
         }
     );
     assert_eq!(
@@ -169,6 +426,174 @@ async fn spending_is_listed_50_categories_a_page_with_a_cursor_and_the_same_line
             total: Cents::new(1234),
         }
     );
+}
+
+#[tokio::test]
+async fn the_notice_stands_from_the_connect_until_the_sync_that_completes_the_history() {
+    let setup = setup();
+    assert_eq!(
+        setup.still_loading().await,
+        serde_json::json!([running(setup.bank)]),
+        "before the first sync"
+    );
+    setup
+        .sync(
+            setup.bank,
+            "item-1",
+            vec![purchase("t-1", 1100)],
+            History::Loading,
+        )
+        .await;
+    let partial = setup.march().await;
+    assert_eq!(
+        partial["uncategorized"],
+        serde_json::json!({"total": 1100, "count": 1})
+    );
+    assert_eq!(
+        setup.still_loading().await,
+        serde_json::json!([running(setup.bank)]),
+        "after a sync that leaves the history incomplete"
+    );
+    setup
+        .sync(
+            setup.bank,
+            "item-1",
+            vec![purchase("t-2", 600)],
+            History::Complete,
+        )
+        .await;
+    let complete = setup.march().await;
+    assert_eq!(
+        complete["uncategorized"],
+        serde_json::json!({"total": 1700, "count": 2})
+    );
+    assert_eq!(setup.still_loading().await, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn a_connection_that_has_no_account_yet_is_in_the_notice() {
+    let setup = setup();
+    let new = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    assert_eq!(
+        setup.march().await["still_loading"],
+        serde_json::json!([running(setup.bank), running(new)])
+    );
+}
+
+#[tokio::test]
+async fn a_load_whose_last_sync_failed_is_told_apart_until_a_sync_succeeds() {
+    let setup = setup();
+    setup.fail(setup.bank).await;
+    assert_eq!(
+        setup.still_loading().await,
+        serde_json::json!([failed(setup.bank)]),
+        "the first sync failed"
+    );
+    assert!(!setup.march().await.to_string().contains("SENTINEL"));
+    setup
+        .sync(setup.bank, "item-1", Vec::new(), History::Loading)
+        .await;
+    assert_eq!(
+        setup.still_loading().await,
+        serde_json::json!([running(setup.bank)])
+    );
+    setup.fail(setup.bank).await;
+    assert_eq!(
+        setup.still_loading().await,
+        serde_json::json!([failed(setup.bank)]),
+        "a later sync failed"
+    );
+    setup
+        .sync(setup.bank, "item-1", Vec::new(), History::Complete)
+        .await;
+    assert_eq!(setup.still_loading().await, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn a_load_stopped_by_an_expired_sign_in_runs_again_after_the_repair() {
+    let setup = setup();
+    setup.need_sign_in(setup.bank).await;
+    assert_eq!(
+        setup.still_loading().await,
+        serde_json::json!([stuck(setup.bank, true, SIGN_IN)])
+    );
+    setup.sign_in_again(setup.bank).await;
+    assert_eq!(
+        setup.still_loading().await,
+        serde_json::json!([running(setup.bank)])
+    );
+}
+
+#[tokio::test]
+async fn a_failed_sync_after_the_history_is_complete_gives_no_notice() {
+    let setup = setup();
+    setup
+        .sync(setup.bank, "item-1", Vec::new(), History::Complete)
+        .await;
+    setup.fail(setup.bank).await;
+    assert_eq!(setup.still_loading().await, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn a_removed_connection_gives_no_notice_whether_its_load_ran_or_failed() {
+    let setup = setup();
+    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    add_account(&setup.path, second, "savings");
+    setup.fail(second).await;
+    assert_eq!(
+        setup.still_loading().await,
+        serde_json::json!([running(setup.bank), failed(second)])
+    );
+    setup.remove(setup.bank).await;
+    assert_eq!(
+        setup.still_loading().await,
+        serde_json::json!([failed(second)])
+    );
+    setup.remove(second).await;
+    assert_eq!(setup.still_loading().await, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn of_two_banks_only_the_one_still_loading_is_named() {
+    let setup = setup();
+    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    add_account(&setup.path, second, "savings");
+    setup
+        .sync(setup.bank, "item-1", Vec::new(), History::Complete)
+        .await;
+    assert_eq!(
+        setup.still_loading().await,
+        serde_json::json!([running(second)])
+    );
+}
+
+#[tokio::test]
+async fn every_page_of_a_long_overview_carries_the_notice() {
+    let setup = setup();
+    for number in 0..=PAGE {
+        let category = add_spending_category(&setup.path, &format!("Category {number}"));
+        setup.spend("2026-03-10", Some(category));
+    }
+    let first = setup.march().await;
+    let cursor = first["cursor"].as_i64().map(CategoryId);
+    assert!(cursor.is_some(), "{first}");
+    let second = overview(
+        &setup.database,
+        agent(KeyKind::ReadOnly),
+        march(cursor),
+        true,
+        at(4),
+    )
+    .await
+    .unwrap();
+    let second = serde_json::to_value(&second).unwrap();
+    assert_eq!(second["spending"].as_array().unwrap().len(), 1);
+    for page in [first, second] {
+        assert_eq!(
+            page["still_loading"],
+            serde_json::json!([running(setup.bank)])
+        );
+    }
 }
 
 #[test]
@@ -192,4 +617,240 @@ fn a_request_names_both_days_of_the_period_as_yyyy_mm_dd() {
     ] {
         assert!(read(refused.clone()).is_err(), "{refused}");
     }
+}
+
+#[tokio::test]
+async fn a_bank_is_named_once_its_last_successful_sync_is_more_than_24_hours_old() {
+    let setup = setup();
+    setup
+        .sync(setup.bank, "item-1", Vec::new(), History::Complete)
+        .await;
+    let none = serde_json::json!([]);
+    for hours in [23, 24] {
+        assert_eq!(
+            setup.notices(true, at(1 + hours)).await,
+            [none.clone(), none.clone()],
+            "{hours} hours after the sync"
+        );
+    }
+    // No error is stored, as when the failure itself could not be stored.
+    let old = serde_json::json!([stopped(setup.bank, at(1), OLD)]);
+    assert_eq!(
+        setup.notices(true, at(1 + 25)).await,
+        [none.clone(), old.clone()]
+    );
+    setup.fail(setup.bank).await;
+    assert_eq!(
+        setup.notices(true, at(1 + 23)).await,
+        [none.clone(), none.clone()],
+        "a failure within 24 hours of a successful sync"
+    );
+    assert_eq!(setup.notices(true, at(1 + 25)).await, [none.clone(), old]);
+    setup
+        .sync_at(setup.bank, "item-1", Vec::new(), History::Complete, at(26))
+        .await;
+    assert_eq!(setup.notices(true, at(27)).await, [none.clone(), none]);
+}
+
+#[tokio::test]
+async fn a_bank_last_synced_more_than_24_hours_ahead_of_the_clock_is_named() {
+    let setup = setup();
+    setup
+        .sync(setup.bank, "item-1", Vec::new(), History::Complete)
+        .await;
+    let none = serde_json::json!([]);
+    assert_eq!(
+        setup.notices(true, at(1 - 23)).await,
+        [none.clone(), none.clone()]
+    );
+    assert_eq!(
+        setup.notices(true, at(1 - 25)).await,
+        [none, serde_json::json!([stopped(setup.bank, at(1), OLD)])]
+    );
+}
+
+#[tokio::test]
+async fn a_bank_that_needs_a_new_sign_in_is_named_at_once_until_the_repair() {
+    let setup = setup();
+    setup
+        .sync(setup.bank, "item-1", Vec::new(), History::Complete)
+        .await;
+    setup.need_sign_in(setup.bank).await;
+    let none = serde_json::json!([]);
+    let sign_in = serde_json::json!([stopped(setup.bank, at(1), SIGN_IN)]);
+    for hours in [2, 50] {
+        assert_eq!(
+            setup.notices(true, at(hours)).await,
+            [none.clone(), sign_in.clone()],
+            "at hour {hours}"
+        );
+    }
+    setup.sign_in_again(setup.bank).await;
+    assert_eq!(setup.notices(true, at(4)).await, [none.clone(), none]);
+}
+
+#[tokio::test]
+async fn while_no_keys_are_stored_every_live_bank_is_named_at_once() {
+    let setup = setup();
+    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    add_account(&setup.path, second, "savings");
+    let loading = add_connection(&setup.path, "item-3", "sentinel-access-token-3");
+    add_account(&setup.path, loading, "card");
+    for (bank, item) in [(setup.bank, "item-1"), (second, "item-2")] {
+        setup.sync(bank, item, Vec::new(), History::Complete).await;
+    }
+    setup.need_sign_in(second).await;
+    assert_eq!(
+        setup.notices(false, at(1)).await,
+        [
+            serde_json::json!([stuck(loading, false, NO_KEYS)]),
+            serde_json::json!([
+                stopped(setup.bank, at(1), NO_KEYS),
+                stopped(second, at(1), NO_KEYS)
+            ]),
+        ]
+    );
+    assert_eq!(
+        setup.notices(true, at(1)).await,
+        [
+            serde_json::json!([running(loading)]),
+            serde_json::json!([stopped(second, at(1), SIGN_IN)]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_removed_bank_is_never_named_as_not_updating() {
+    let setup = setup();
+    setup
+        .sync(setup.bank, "item-1", Vec::new(), History::Complete)
+        .await;
+    setup.need_sign_in(setup.bank).await;
+    setup.remove(setup.bank).await;
+    let none = serde_json::json!([]);
+    for keys_stored in [true, false] {
+        assert_eq!(
+            setup.notices(keys_stored, at(100)).await,
+            [none.clone(), none.clone()],
+            "keys stored: {keys_stored}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn of_two_banks_only_the_one_no_longer_read_is_named() {
+    let setup = setup();
+    let current = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    add_account(&setup.path, current, "savings");
+    setup
+        .sync(setup.bank, "item-1", Vec::new(), History::Complete)
+        .await;
+    setup
+        .sync_at(current, "item-2", Vec::new(), History::Complete, at(25))
+        .await;
+    assert_eq!(
+        setup.notices(true, at(26)).await,
+        [
+            serde_json::json!([]),
+            serde_json::json!([stopped(setup.bank, at(1), OLD)])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_load_that_is_stuck_says_why_in_the_one_notice_it_has() {
+    let setup = setup();
+    let none = serde_json::json!([]);
+    assert_eq!(
+        setup.notices(true, at(24)).await,
+        [serde_json::json!([running(setup.bank)]), none.clone()],
+        "24 hours after the connect, before the first sync"
+    );
+    assert_eq!(
+        setup.notices(true, at(25)).await,
+        [
+            serde_json::json!([stuck(setup.bank, false, OLD)]),
+            none.clone()
+        ],
+        "25 hours after the connect, before the first sync"
+    );
+    setup
+        .sync(setup.bank, "item-1", Vec::new(), History::Loading)
+        .await;
+    assert_eq!(
+        setup.notices(true, at(25)).await,
+        [serde_json::json!([running(setup.bank)]), none.clone()],
+        "24 hours after a sync"
+    );
+    setup.fail(setup.bank).await;
+    assert_eq!(
+        setup.notices(true, at(25)).await,
+        [serde_json::json!([failed(setup.bank)]), none.clone()],
+        "24 hours after a sync, and a failure since"
+    );
+    assert_eq!(
+        setup.notices(true, at(26)).await,
+        [
+            serde_json::json!([stuck(setup.bank, true, OLD)]),
+            none.clone()
+        ],
+        "25 hours after a sync, and a failure since"
+    );
+    setup.need_sign_in(setup.bank).await;
+    assert_eq!(
+        setup.notices(true, at(26)).await,
+        [
+            serde_json::json!([stuck(setup.bank, true, SIGN_IN)]),
+            none.clone()
+        ]
+    );
+    assert_eq!(
+        setup.notices(false, at(26)).await,
+        [serde_json::json!([stuck(setup.bank, true, NO_KEYS)]), none]
+    );
+}
+
+#[tokio::test]
+async fn every_page_names_the_bank_no_longer_read_and_the_totals_are_as_without_the_notice() {
+    let setup = setup();
+    for number in 0..=PAGE {
+        let category = add_spending_category(&setup.path, &format!("Category {number}"));
+        setup.spend("2026-03-10", Some(category));
+    }
+    setup
+        .sync(
+            setup.bank,
+            "item-1",
+            vec![purchase("t-1", 1100)],
+            History::Complete,
+        )
+        .await;
+    let mut cursor = None;
+    for lines in [PAGE, 1] {
+        let mut pages = Vec::new();
+        for now in [at(4), at(30)] {
+            let page = overview(
+                &setup.database,
+                agent(KeyKind::ReadOnly),
+                march(cursor),
+                true,
+                now,
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.spending.len(), lines);
+            pages.push(page);
+        }
+        let mut current = serde_json::to_value(&pages[0]).unwrap();
+        let old = serde_json::to_value(&pages[1]).unwrap();
+        assert_eq!(current["not_updating"], serde_json::json!([]));
+        assert_eq!(
+            old["not_updating"],
+            serde_json::json!([stopped(setup.bank, at(1), OLD)])
+        );
+        current["not_updating"] = old["not_updating"].clone();
+        assert_eq!(current, old);
+        cursor = pages[1].cursor;
+    }
+    assert_eq!(cursor, None);
 }

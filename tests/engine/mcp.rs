@@ -1,6 +1,7 @@
 //! Runs the MCP path of `bagang serve`, `/mcp`, with clients in the style of the 2025-11-25 and 2026-07-28 revisions: the guards before rmcp, the two tools, the envelope as a tool result, and the refusal log (ADR-0012, ADR-0025 decision 7).
 
 use crate::common::{Folders, Server, create_key, logs, stdout};
+use crate::seed;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -289,7 +290,7 @@ fn call_2026_with(
     post(server, &headers, &body.to_string())
 }
 
-fn tool_2026(server: &Server, key: &str, tool: &str, arguments: Value) -> (Value, bool) {
+pub fn tool_2026(server: &Server, key: &str, tool: &str, arguments: Value) -> (Value, bool) {
     let answer = call_2026(
         server,
         key,
@@ -875,9 +876,37 @@ fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
             "{field}: {tool}"
         );
     }
+    let description = tool["description"].as_str().unwrap();
+    for words in [
+        "`still_loading`",
+        "while it is not empty the totals can still be too low, so always pass that on with the totals.",
+        "`not_updating`",
+        "While it is not empty the totals can be too low, so always pass that on with the totals too.",
+    ] {
+        assert!(description.contains(words), "{words}: {description}");
+    }
+    let bank: i64 = seed::bank(&folders, Some("Test Bank"), false)
+        .parse()
+        .unwrap();
     let period = json!({"from": "2026-03-01", "to": "2026-03-31"});
     let (read, is_error) = client.call("overview", period.clone());
     assert!(!is_error, "{read}");
+    assert_eq!(read["data"]["still_loading"][0]["connection"], bank);
+    assert_eq!(read["data"]["not_updating"], json!([]));
+    seed::synced(&folders, &bank.to_string());
+    let (stopped, is_error) = client.call("overview", period.clone());
+    assert!(!is_error, "{stopped}");
+    assert_eq!(stopped["data"]["still_loading"], json!([]));
+    let notice = &stopped["data"]["not_updating"][0];
+    assert_eq!(notice["connection"], bank, "{stopped}");
+    let warning = notice["warning"].as_str().unwrap();
+    assert!(warning.contains("No Plaid keys are stored"), "{warning}");
+    let (status, is_error) = client.call("accounts_and_sync_status", json!({}));
+    assert!(!is_error, "{status}");
+    assert_eq!(
+        status["data"]["accounts"][0]["connection"]["not_updating_warning"],
+        warning
+    );
     assert_eq!(read["data"]["spending"], json!([]));
     assert_eq!(read["data"]["pending"], json!({"total": 0, "count": 0}));
     let (refused, is_error) = tool_2026(&server, &sorter, "overview", period);

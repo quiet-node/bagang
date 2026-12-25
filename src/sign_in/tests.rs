@@ -1748,7 +1748,7 @@ async fn a_restore_started_while_a_repair_starts_waits_for_its_sign_in() {
     let started = started.unwrap();
     let refused = restored.unwrap_err();
     assert!(
-        matches!(refused, OpError::SignInWaiting { id } if id == started.id),
+        matches!(refused, OpError::SignInWaiting { id, .. } if id == started.id),
         "{refused}"
     );
 }
@@ -1791,7 +1791,7 @@ async fn a_connect_that_waited_past_the_expiry_of_the_open_address_returns_no_ad
     assert_eq!(stored.unwrap(), Environment::Production);
     let refused = started.unwrap_err();
     assert!(
-        matches!(refused, OpError::SignInWaiting { id } if id == open.id),
+        matches!(refused, OpError::SignInWaiting { id, .. } if id == open.id),
         "{refused}"
     );
 }
@@ -2652,4 +2652,343 @@ async fn an_empty_bank_identifier_in_plaids_accounts_is_none() {
     setup.until(&[("finished", false)]).await;
     watcher.stop().await;
     assert_eq!(institutions(&setup), [None]);
+}
+
+fn failed_at_plaid() -> Reply {
+    Reply::ok(fixture("link_token_get_failed.json"))
+}
+
+/// Plaid's answer with the sessions of each fixture `link_token_get_<name>.json`, in order. Each session starts at its minute after ten o'clock, and one that ended did so 4 minutes later.
+fn sessions(named: &[(&str, u32)]) -> Reply {
+    let mut all = Vec::new();
+    for (name, minute) in named {
+        let answer: serde_json::Value =
+            serde_json::from_str(&fixture(&format!("link_token_get_{name}.json"))).unwrap();
+        for mut session in answer["link_sessions"].as_array().unwrap().clone() {
+            session["started_at"] = format!("2026-12-08T10:{minute:02}:00Z").into();
+            if !session["finished_at"].is_null() {
+                session["finished_at"] = format!("2026-12-08T10:{:02}:00Z", minute + 4).into();
+            }
+            all.push(session);
+        }
+    }
+    Reply::ok(serde_json::json!({ "link_sessions": all }).to_string())
+}
+
+/// The answer of the `sign_in` operation about `session`, as a client receives it.
+async fn answer(setup: &Setup, session: &SignIn) -> serde_json::Value {
+    let view = sign_in(
+        &setup.database,
+        Caller::Owner,
+        SignInRequest { id: session.id },
+        &Bank::new(None),
+        jiff::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+    serde_json::to_value(view).unwrap()
+}
+
+#[tokio::test]
+async fn a_connect_or_repair_that_fails_at_plaid_ends_after_one_call_and_keeps_only_the_error_code()
+{
+    let (captured, _guard) = capture();
+    for repair in [false, true] {
+        let setup = setup();
+        // Only the first answer can end the sign-in: a waiting one never does.
+        let fake = serve(vec![failed_at_plaid(), waiting(), waiting(), waiting()]).await;
+        let watcher = setup.watcher(&fake);
+        let session = if repair {
+            let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+            setup.repairing(connection, LATER).await
+        } else {
+            setup.stored(LATER).await
+        };
+        watcher.resume().await;
+        setup.until(&[("cancelled", false)]).await;
+        if repair {
+            // A repair still watched would be asked about again by now.
+            tokio::time::sleep(EVERY * 10).await;
+            assert_eq!(fake.received(), 1);
+        }
+        watcher.stop().await;
+        let answer = answer(&setup, &session).await;
+        assert_eq!(answer["state"], "cancelled");
+        assert_eq!(answer["error_code"], "INSTITUTION_DOWN");
+        assert!(!answer.to_string().contains("-message"), "{answer}");
+        for file in std::fs::read_dir(setup.path.parent().unwrap()).unwrap() {
+            let stored = std::fs::read(file.unwrap().path()).unwrap();
+            assert!(!String::from_utf8_lossy(&stored).contains("-message"));
+        }
+    }
+    let logged = captured.text();
+    assert!(logged.contains("INSTITUTION_DOWN"), "{logged}");
+    for secret in ["sentinel", "-message", "hosted.plaid.example"] {
+        assert!(!logged.contains(secret), "{logged}");
+    }
+}
+
+/// Ends the stored connect `session` by a failure at Plaid, and stops the server that saw it.
+async fn fail_at_plaid(setup: &Setup, session: SignIn) {
+    let id = session.id;
+    let fake = serve(vec![failed_at_plaid(), waiting(), waiting(), waiting()]).await;
+    let watcher = setup.watcher(&fake);
+    watcher.watch(session);
+    for _ in 0..1000 {
+        let stored = setup.database.read(move |reader| reader.sign_in(id)).await;
+        if stored.unwrap().unwrap().unwrap().state != storage::SignInState::Waiting {
+            watcher.stop().await;
+            return;
+        }
+        tokio::time::sleep(EVERY).await;
+    }
+    panic!("a failure at Plaid ends the sign-in");
+}
+
+/// Waits until one cancelled connect is settled and no connection is left to remove at Plaid, for at most 10 seconds.
+async fn until_settled(setup: &Setup) {
+    for _ in 0..1000 {
+        if settled(&setup.path) == 1 && to_remove(&setup.path).is_empty() {
+            return;
+        }
+        tokio::time::sleep(EVERY).await;
+    }
+    panic!("the cancelled connect is settled");
+}
+
+#[tokio::test]
+async fn a_connect_finished_after_it_failed_at_plaid_is_removed_there_also_after_a_start() {
+    let setup = setup();
+    let session = setup.stored(LATER).await;
+    fail_at_plaid(&setup, session).await;
+    let fake = serve_by_path(cancelled_replies()).await;
+    let watcher = setup.watcher(&fake);
+    watcher.resume().await;
+    until_settled(&setup).await;
+    watcher.stop().await;
+    assert_eq!(
+        paths(fake),
+        [
+            "/link/token/get",
+            "/item/public_token/exchange",
+            "/item/remove"
+        ]
+    );
+    assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+    assert_eq!(live_connections(&setup), 0);
+    setup.asks_nothing_after_a_start().await;
+}
+
+#[tokio::test]
+async fn a_connect_finished_after_it_failed_at_plaid_leaves_a_new_one_at_its_bank_alone() {
+    for late_one_first in [true, false] {
+        let setup = setup();
+        let first = setup.stored(LATER).await;
+        fail_at_plaid(&setup, first).await;
+        let second = setup.stored_as(SECOND_LINK_TOKEN, LATER).await;
+        // Each is asked about at its own stand-in, which answers one request at a time.
+        let late_fake = serve_by_path(cancelled_replies()).await;
+        let new_fake = serve(vec![connected(), exchanged_second(), accounts_second()]).await;
+        let late = setup.watcher(&late_fake);
+        let new = setup.watcher(&new_fake);
+        let failed = setup
+            .database
+            .read(|reader| reader.cancelled_connects(EXPIRED.parse().unwrap()))
+            .await
+            .unwrap()
+            .unwrap()
+            .remove(0);
+        if late_one_first {
+            late.watch(failed);
+            until_settled(&setup).await;
+            new.watch(second);
+        } else {
+            new.watch(second);
+            setup
+                .until(&[("cancelled", false), ("finished", false)])
+                .await;
+            late.watch(failed);
+            until_settled(&setup).await;
+        }
+        setup
+            .until(&[("cancelled", false), ("finished", false)])
+            .await;
+        late.stop().await;
+        new.stop().await;
+        assert_eq!(live_connections(&setup), 1, "{late_one_first}");
+        assert_eq!(exchanges(new_fake), 1, "{late_one_first}");
+        // At a bank that is connected by then, no sign-in is ever exchanged.
+        assert_eq!(exchanges(late_fake), usize::from(late_one_first));
+    }
+}
+
+/// [`failed_at_plaid`] with the error code `code`.
+fn failed_with(code: &serde_json::Value) -> Reply {
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fixture("link_token_get_failed.json")).unwrap();
+    body["link_sessions"][0]["exit"]["error"]["error_code"] = code.clone();
+    Reply::ok(body.to_string())
+}
+
+#[tokio::test]
+async fn a_sign_in_that_fails_at_plaid_with_an_unreadable_code_ends_without_one() {
+    let setup = setup();
+    let fake = serve(vec![
+        failed_with(&serde_json::json!("placeholder text, not a code")),
+        waiting(),
+        waiting(),
+        waiting(),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(LATER).await;
+    watcher.resume().await;
+    setup.until(&[("cancelled", false)]).await;
+    watcher.stop().await;
+    let answer = answer(&setup, &session).await;
+    assert_eq!(answer.get("error_code"), Some(&serde_json::Value::Null));
+}
+
+#[tokio::test]
+async fn an_exit_whose_error_names_no_code_keeps_waiting() {
+    let setup = setup();
+    let fake = serve(vec![
+        failed_with(&serde_json::Value::Null),
+        connected(),
+        exchanged(),
+        accounts(),
+    ])
+    .await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(LATER).await;
+    watcher.resume().await;
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+}
+
+#[tokio::test]
+async fn a_success_after_a_failure_at_plaid_is_stored() {
+    for order in [
+        [("failed", 1), ("connected", 6)],
+        [("connected", 6), ("failed", 1)],
+    ] {
+        let setup = setup();
+        let fake = serve(vec![sessions(&order), exchanged(), accounts()]).await;
+        let watcher = setup.watcher(&fake);
+        setup.stored(LATER).await;
+        watcher.resume().await;
+        setup.until(&[("finished", false)]).await;
+        watcher.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_repair_that_succeeds_after_a_failure_at_plaid_is_finished() {
+    for order in [
+        [("failed", 1), ("repaired", 6)],
+        [("repaired", 6), ("failed", 1)],
+    ] {
+        let setup = setup();
+        let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+        let fake = serve(vec![sessions(&order)]).await;
+        let watcher = setup.watcher(&fake);
+        setup.repairing(connection, LATER).await;
+        watcher.resume().await;
+        setup.until(&[("finished", false)]).await;
+        watcher.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failure_at_plaid_ends_a_sign_in_beside_sessions_that_are_not_a_new_try() {
+    let abandoned = ("waiting", 1);
+    for order in [
+        vec![abandoned, ("failed", 6)],
+        vec![("failed", 6), abandoned],
+        vec![("failed", 1), ("waiting", 6), ("failed", 11)],
+        vec![("failed", 11), ("waiting", 6), ("failed", 1)],
+        vec![("exited", 1), ("failed", 6)],
+        vec![("failed", 6), ("exited", 1)],
+        vec![("failed", 1), ("exited", 6)],
+        vec![("exited", 6), ("failed", 1)],
+    ] {
+        let setup = setup();
+        let fake = serve(vec![sessions(&order), waiting(), waiting(), waiting()]).await;
+        let watcher = setup.watcher(&fake);
+        let session = setup.stored(LATER).await;
+        watcher.resume().await;
+        setup.until(&[("cancelled", false)]).await;
+        watcher.stop().await;
+        let answer = answer(&setup, &session).await;
+        assert_eq!(answer["error_code"], "INSTITUTION_DOWN", "{order:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_failure_at_plaid_does_not_end_a_sign_in_the_owner_is_trying_again() {
+    for order in [
+        [("failed", 1), ("waiting", 6)],
+        [("waiting", 6), ("failed", 1)],
+    ] {
+        let setup = setup();
+        let fake = serve(vec![sessions(&order), connected(), exchanged(), accounts()]).await;
+        let watcher = setup.watcher(&fake);
+        setup.stored(LATER).await;
+        watcher.resume().await;
+        setup.until(&[("finished", false)]).await;
+        watcher.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_connect_that_failed_at_plaid_is_still_asked_about() {
+    let setup = setup();
+    let fake = serve(vec![failed_at_plaid(), connected(), exchanged(), removed()]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(LATER).await;
+    setup.cancel(&session).await;
+    watcher.watch(session);
+    calls(&fake, 4).await;
+    watcher.stop().await;
+    assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+    assert_eq!(paths(fake)[3], "/item/remove");
+}
+
+#[tokio::test]
+async fn a_cancelled_connect_that_failed_at_plaid_is_settled_once_its_address_expired() {
+    let setup = setup();
+    // The replies after the first are served only if the sign-in were still watched.
+    let fake = serve(vec![failed_at_plaid(), waiting(), waiting()]).await;
+    let watcher = setup.watcher(&fake);
+    let session = setup.stored(&from_now(-1000)).await;
+    setup.cancel(&session).await;
+    watcher.watch(session);
+    until_settled(&setup).await;
+    tokio::time::sleep(EVERY * 10).await;
+    watcher.stop().await;
+    assert_eq!(paths(fake), ["/link/token/get"]);
+}
+
+#[tokio::test]
+async fn a_failure_at_plaid_read_too_late_changes_no_sign_in() {
+    for replaced in [false, true] {
+        let setup = setup();
+        let slow = failed_at_plaid().after(Duration::from_millis(500));
+        let fake = serve(vec![slow]).await;
+        let watcher = setup.watcher(&fake);
+        let session = setup.stored(LATER).await;
+        watcher.resume().await;
+        calls(&fake, 1).await;
+        let state = if replaced {
+            setup.replace_sign_in();
+            "waiting"
+        } else {
+            setup.cancel(&session).await;
+            "cancelled"
+        };
+        watcher.stop().await;
+        assert_eq!(sign_ins(&setup.path), [(state.to_owned(), false)]);
+        let answer = answer(&setup, &session).await;
+        assert!(answer["error_code"].is_null(), "{answer}");
+    }
 }

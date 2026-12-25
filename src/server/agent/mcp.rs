@@ -12,6 +12,7 @@ use crate::ops::{
     EditCategoriesRequest, FindRequest, HeldRequest, HistoryRequest, OpError, OverviewRequest,
     SyncStatusRequest, UndoRequest, WorkQueueRequest,
 };
+use crate::plaid::Bank;
 use crate::server::{ErrorBody, Failure, INTERNAL_ANSWER, Success, answer};
 use crate::storage::{CategoryRequestId, Database, KeyId, RequestState};
 use axum::Router;
@@ -54,12 +55,17 @@ macro_rules! account_text_statement {
 }
 
 /// The router of the MCP path: the body limit, then the time limit, then rmcp. A session of the 2025-11-25 revision ends after rmcp's default idle limit of 300 seconds.
-pub(super) fn router(database: Arc<Database>, limit: Duration) -> Router {
-    router_with(database, limit, SessionConfig::DEFAULT_KEEP_ALIVE)
+pub(super) fn router(database: Arc<Database>, bank: Arc<Bank>, limit: Duration) -> Router {
+    router_with(database, bank, limit, SessionConfig::DEFAULT_KEEP_ALIVE)
 }
 
 /// [`router`] with sessions that end after `keep_alive` without an event. While a question waits in a session, the engine pings the client every third of `keep_alive`; each ping is an event, so the session lives on while the client answers (ADR-0009).
-fn router_with(database: Arc<Database>, limit: Duration, keep_alive: Duration) -> Router {
+fn router_with(
+    database: Arc<Database>,
+    bank: Arc<Bank>,
+    limit: Duration,
+    keep_alive: Duration,
+) -> Router {
     let config = StreamableHttpServerConfig::default().enforce_origin_validation();
     let mut manager = LocalSessionManager::default();
     manager.session_config.keep_alive = Some(keep_alive);
@@ -71,6 +77,7 @@ fn router_with(database: Arc<Database>, limit: Duration, keep_alive: Duration) -
         move || {
             Ok(Tools {
                 database: Arc::clone(&database),
+                bank: Arc::clone(&bank),
                 limit,
                 beat: keep_alive / 3,
                 asked: Arc::clone(&asked),
@@ -219,6 +226,8 @@ impl<T: JsonSchema> JsonSchema for Arguments<T> {
 #[derive(Clone)]
 struct Tools {
     database: Arc<Database>,
+    /// The client of the stored Plaid keys, if any.
+    bank: Arc<Bank>,
     limit: Duration,
     /// How often the engine pings a 2025-11-25 client while a question waits in its session.
     beat: Duration,
@@ -399,7 +408,7 @@ impl Tools {
     /// Overview (ADR-0025 decision 1).
     #[tool(
         name = "overview",
-        description = "Where the money went in a period of posted dates, from and to (YYYY-MM-DD, both included). Spending per spending category, 50 categories a page with a cursor and a total, and on every page income (total), transfers, pending, and uncategorized (each a total and a count). Amounts are cents; positive is money that left the account, so a refund reduces its category and money received, such as a salary, is negative. Every line leaves out a transaction that is marked as a duplicate and one that no source still reports; the pending line counts the pending transactions that remain, and every other line counts the posted ones that remain. Needs a read-only or full key."
+        description = "Where the money went in a period of posted dates, from and to (YYYY-MM-DD, both included). Spending per spending category, 50 categories a page with a cursor and a total, and on every page income (total), transfers, pending, and uncategorized (each a total and a count). Amounts are cents; positive is money that left the account, so a refund reduces its category and money received, such as a salary, is negative. Every line leaves out a transaction that no source still reports; the pending line counts the pending transactions that remain, and every other line counts the posted ones that remain. `still_loading`, on every page, names each bank connection that has not sent its whole history yet, whether its last sync failed, and a warning: while it is not empty the totals can still be too low, so always pass that on with the totals. `not_updating`, on every page, names each other bank connection that is no longer read, with its last successful sync and a warning that says why: no Plaid keys are stored, the bank needs a new sign-in, or no sync has succeeded in the last 24 hours. While it is not empty the totals can be too low, so always pass that on with the totals too. Needs a read-only or full key."
     )]
     async fn overview(
         &self,
@@ -407,8 +416,16 @@ impl Tools {
         Parameters(Arguments(request)): Parameters<Arguments<OverviewRequest>>,
     ) -> Result<CallToolResult, ErrorData> {
         let database = Arc::clone(&self.database);
+        let keys_stored = self.bank.client().is_some();
         self.run(&parts, async move |caller| {
-            ops::overview(&database, caller, request?).await
+            ops::overview(
+                &database,
+                caller,
+                request?,
+                keys_stored,
+                jiff::Timestamp::now(),
+            )
+            .await
         })
         .await
     }
@@ -417,7 +434,7 @@ impl Tools {
     #[tool(
         name = "accounts_and_sync_status",
         description = concat!(
-            "List each account, 50 a page with a cursor and a total, with whether it is closed and, for an account from a bank connection, its last successful update, any error, whether it needs the owner to sign in again (`needs_repair`), when its consent ends and a warning when that is within 14 days (`consent_expires_at`, `consent_warning`), and whether its initial import is still running. Also counts the bank transactions refused and not counted, per connection and reason, each count with a warning that totals can be lower than the bank reports, and gives the time of the last backup and the last backup failure. Needs a read-only or full key. ",
+            "List each account, 50 a page with a cursor and a total, with whether it is closed and, for an account from a bank connection, its last successful update, any error, whether it needs the owner to sign in again (`needs_repair`), a warning when the bank is no longer read and why, so that totals can be too low (`not_updating_warning`), when its consent ends and a warning when that is within 14 days (`consent_expires_at`, `consent_warning`), and whether its initial import is still running. Also counts the bank transactions refused and not counted, per connection and reason, each count with a warning that totals can be lower than the bank reports, and gives the time of the last backup and the last backup failure. Needs a read-only or full key. ",
             account_text_statement!()
         )
     )]
@@ -427,8 +444,16 @@ impl Tools {
         Parameters(Arguments(request)): Parameters<Arguments<SyncStatusRequest>>,
     ) -> Result<CallToolResult, ErrorData> {
         let database = Arc::clone(&self.database);
+        let keys_stored = self.bank.client().is_some();
         self.run(&parts, async move |caller| {
-            ops::accounts_and_sync_status(&database, caller, request?, jiff::Timestamp::now()).await
+            ops::accounts_and_sync_status(
+                &database,
+                caller,
+                request?,
+                keys_stored,
+                jiff::Timestamp::now(),
+            )
+            .await
         })
         .await
     }

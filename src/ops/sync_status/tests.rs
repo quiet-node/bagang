@@ -9,7 +9,7 @@ use crate::plaid::{
     Changes, History, List, PlaidError, Refusal, Refused, Removed, Skipped, Transaction,
 };
 use crate::secret::Secret;
-use crate::storage::testing::{add_account, add_connection, connection};
+use crate::storage::testing::{CONNECTED_AT, add_account, add_connection, connection};
 use crate::storage::{
     self, AccountId, ConnectionId, DATABASE_FILE, Database, KeyId, KeyKind, NewSignIn, Opened,
     RepairEnd, SignInKind,
@@ -17,7 +17,7 @@ use crate::storage::{
 use std::path::PathBuf;
 
 fn now() -> jiff::Timestamp {
-    jiff::Timestamp::from_millisecond(1_765_000_000_000).unwrap()
+    jiff::Timestamp::from_millisecond(CONNECTED_AT).unwrap()
 }
 
 fn later(hours: i64) -> jiff::Timestamp {
@@ -53,9 +53,15 @@ fn setup() -> Setup {
 
 impl Setup {
     async fn status(&self, request: SyncStatusRequest) -> SyncStatus {
-        accounts_and_sync_status(&self.database, agent(KeyKind::ReadOnly), request, now())
-            .await
-            .unwrap()
+        accounts_and_sync_status(
+            &self.database,
+            agent(KeyKind::ReadOnly),
+            request,
+            true,
+            now(),
+        )
+        .await
+        .unwrap()
     }
 
     /// The status of the account `id`, on the first page.
@@ -242,6 +248,7 @@ async fn a_connected_account_shows_its_last_update_and_whether_its_initial_impor
             "error": null,
             "initial_import_running": true,
             "needs_repair": false,
+            "not_updating_warning": null,
             "consent_expires_at": null,
             "consent_warning": null,
             "removed_at": null,
@@ -600,6 +607,7 @@ async fn a_sorter_key_is_refused_and_a_read_only_key_a_full_key_and_the_owner_re
         &s.database,
         agent(KeyKind::Sorter),
         SyncStatusRequest::default(),
+        true,
         now(),
     )
     .await;
@@ -608,6 +616,7 @@ async fn a_sorter_key_is_refused_and_a_read_only_key_a_full_key_and_the_owner_re
         &s.database,
         Caller::Owner,
         SyncStatusRequest::default(),
+        true,
         now(),
     )
     .await
@@ -618,6 +627,7 @@ async fn a_sorter_key_is_refused_and_a_read_only_key_a_full_key_and_the_owner_re
             &s.database,
             agent(kind),
             SyncStatusRequest::default(),
+            true,
             now(),
         )
         .await
@@ -707,5 +717,32 @@ async fn a_removed_connection_gives_no_consent_warning() {
     assert_eq!(
         removed["connection"]["consent_warning"],
         serde_json::Value::Null
+    );
+}
+
+/// A purchase refused because its account is not one of the connection's accounts is counted like any other open refusal (ADR-0023 decision 36, ADR-0025 decision 27). The refusals are written straight into the database, so this does not depend on when a sync refuses for that reason.
+#[tokio::test]
+async fn an_open_refusal_for_an_unknown_account_is_counted_with_its_reason() {
+    let s = setup();
+    let link = add_connection(&s.path, "item-1", "sentinel-access-token");
+    let conn = rusqlite::Connection::open(&s.path).unwrap();
+    conn.execute(
+        "INSERT INTO batches (created_at, actor, operation) VALUES (1, 'engine', 'provider_sync')",
+        [],
+    )
+    .unwrap();
+    let batch = conn.last_insert_rowid();
+    for identifier in ["t-1", "t-2"] {
+        conn.execute(
+            "INSERT INTO refused_transactions (provider_connection_id, source_identifier, provider_account, amount_text,
+                     posted_date, reason, refused_batch_id)
+             VALUES (?1, ?2, 'savings', '12.34', '2026-12-01', 'unknown_account', ?3)",
+            rusqlite::params![link.0, identifier, batch],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        s.refused_counts().await,
+        [(link.0, "unknown_account".to_owned(), 2)]
     );
 }

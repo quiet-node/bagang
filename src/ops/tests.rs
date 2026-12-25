@@ -11,11 +11,8 @@ use super::{
 };
 use super::{CorrectRequest, Correction, correct};
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
-use super::{
-    MarkDuplicateRequest, OwnerUndoRequest, SeparatePurchasesRequest, UndoRequest, mark_duplicate,
-    owner_undo, separate_purchases, undo,
-};
 use super::{OverviewRequest, overview};
+use super::{OwnerUndoRequest, UndoRequest, owner_undo, undo};
 use crate::import::csv::{CsvError, Problem, Unreadable};
 use crate::money::ParseAmountError;
 use crate::plaid::{Environment, PlaidCode};
@@ -130,7 +127,10 @@ fn every_error() -> Vec<OpError> {
             held: Environment::Sandbox,
         },
         OpError::PlaidKeysMissing,
-        OpError::SignInWaiting { id: SignInId(1) },
+        OpError::SignInWaiting {
+            id: SignInId(1),
+            stands: None,
+        },
         OpError::SignInNotFound,
         OpError::SignInNotWaiting {
             id: SignInId(1),
@@ -207,11 +207,6 @@ fn every_error() -> Vec<OpError> {
         },
         OpError::UndoKeptNotCounted {
             batch: BatchId(3),
-            transaction: TransactionId(5),
-            of: TransactionId(4),
-        },
-        OpError::ExclusionLeavesUncounted {
-            import: crate::storage::ImportId(2),
             transaction: TransactionId(5),
             of: TransactionId(4),
         },
@@ -317,7 +312,6 @@ fn every_error() -> Vec<OpError> {
             | OpError::NotSeparable { .. }
             | OpError::SeparationWouldCountTwice { .. }
             | OpError::UndoKeptNotCounted { .. }
-            | OpError::ExclusionLeavesUncounted { .. }
             | OpError::ExclusionWouldCountTwice { .. } => {}
             OpError::RuleNotFound { .. } | OpError::CategoryDiffers { .. } => {}
             OpError::CategoryKindsDiffer { .. }
@@ -387,7 +381,6 @@ fn codes_are_stable() {
             "currency_not_usd",
             "database_newer",
             "duplicate_of_itself",
-            "exclusion_leaves_uncounted",
             "exclusion_would_count_twice",
             "file_refused",
             "file_unreadable",
@@ -537,14 +530,6 @@ fn a_storage_error_maps_to_its_code() {
         "undo_kept_not_counted"
     );
     assert_eq!(
-        code(StorageError::ExclusionLeavesUncounted {
-            import: crate::storage::ImportId(2),
-            transaction: TransactionId(5),
-            of: TransactionId(4),
-        }),
-        "exclusion_leaves_uncounted"
-    );
-    assert_eq!(
         code(StorageError::ExclusionWouldCountTwice {
             import: crate::storage::ImportId(2),
             transactions: vec![TransactionId(1), TransactionId(3)],
@@ -559,14 +544,17 @@ fn a_storage_error_maps_to_its_code() {
         .to_string(),
         "excluding import 2 would count one purchase more often than a live source reports it, on transactions 1, 3"
     );
-    assert!(
-        OpError::ExclusionWouldCountTwice {
-            import: crate::storage::ImportId(2),
-            transactions: vec![TransactionId(1), TransactionId(3)],
-        }
-        .hint()
-        .contains("bagang duplicate <copy> --of <other>, which the owner can undo, then exclude the import again")
-    );
+    let hint = OpError::ExclusionWouldCountTwice {
+        import: crate::storage::ImportId(2),
+        transactions: vec![TransactionId(1), TransactionId(3)],
+    }
+    .hint();
+    for said in [
+        "exclude another import that reports one of them first, then exclude this import again",
+        "when no other import reports one of them, or each of those exclusions is refused too, the import stays live and the count stays as it is",
+    ] {
+        assert!(hint.contains(said), "{hint}");
+    }
     let separation = OpError::from(StorageError::SeparationWouldCountTwice {
         transaction: TransactionId(1),
         from: TransactionId(3),
@@ -892,6 +880,12 @@ fn a_restore_error_maps_to_its_code() {
         code(RestoreError::SignInWaiting { id: SignInId(4) }),
         "sign_in_waiting"
     );
+    let unread = OpError::from(RestoreError::SignInWaiting { id: SignInId(4) }).hint();
+    assert!(
+        unread.starts_with("look first with bagang sync-status --owner"),
+        "{unread}"
+    );
+    assert!(!unread.contains("same command"), "{unread}");
     assert_eq!(
         code(RestoreError::LosesConnections {
             connections: vec![ConnectionId(4)],
@@ -994,8 +988,6 @@ const TABLE: &[(&str, [bool; 4])] = &[
     ("answer_in_client", [false, false, true, false]),
     ("correct", [false, false, true, false]),
     ("owner_undo", [false, false, false, true]),
-    ("mark_duplicate", [false, false, false, true]),
-    ("separate_purchases", [false, false, false, true]),
 ];
 
 /// Stores a waiting connect sign-in, and holds a connection in it when `answering`.
@@ -1117,6 +1109,7 @@ async fn run(
                     lose_connections: Vec::new(),
                 },
                 data_dir(backups),
+                now,
             )
             .await
             .map(drop)
@@ -1225,35 +1218,6 @@ async fn run(
                 .await
                 .map(drop)
         }
-        "mark_duplicate" => {
-            let kept = queued(database).await;
-            let copy = queued(database).await;
-            let request = MarkDuplicateRequest {
-                transaction: copy,
-                of: kept,
-            };
-            mark_duplicate(database, caller, request, now)
-                .await
-                .map(drop)
-        }
-        "separate_purchases" => {
-            let kept = queued(database).await;
-            let copy = queued(database).await;
-            let request = MarkDuplicateRequest {
-                transaction: copy,
-                of: kept,
-            };
-            mark_duplicate(database, Caller::Owner, request, now)
-                .await
-                .unwrap();
-            let request = SeparatePurchasesRequest {
-                transaction: copy,
-                from: kept,
-            };
-            separate_purchases(database, caller, request, now)
-                .await
-                .map(drop)
-        }
         "close_account" => {
             let request = CreateAccountRequest {
                 name: format!("Closed by {}", caller_name(&caller)),
@@ -1279,12 +1243,15 @@ async fn run(
                 to: "2026-03-31".parse().unwrap(),
                 cursor: None,
             };
-            overview(database, caller, request).await.map(drop)
+            overview(database, caller, request, true, jiff::Timestamp::now())
+                .await
+                .map(drop)
         }
         "accounts_and_sync_status" => accounts_and_sync_status(
             database,
             caller,
             SyncStatusRequest::default(),
+            true,
             jiff::Timestamp::now(),
         )
         .await
@@ -1709,4 +1676,16 @@ async fn each_caller_may_run_exactly_what_the_authorization_table_allows() {
             }
         }
     }
+}
+
+#[test]
+fn the_hint_of_a_bank_already_connected_shares_one_more_account_by_remove_then_connect() {
+    let hint = OpError::BankAlreadyConnected {
+        connection: ConnectionId(1),
+    }
+    .hint();
+    assert_eq!(
+        hint,
+        "to sign in again, run bagang bank repair <connection>; if the repair fails, or to share one more account, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay"
+    );
 }

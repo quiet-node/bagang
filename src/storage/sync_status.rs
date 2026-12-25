@@ -24,12 +24,88 @@ pub(crate) struct ConnectionStatus {
     pub(crate) initial_import_running: bool,
     /// Whether the owner must sign in to the bank again before the connection can update (ADR-0013 decision 6). A removed connection is no longer polled or repaired, so it never needs repair.
     pub(crate) needs_repair: bool,
+    /// In words, why the connection is no longer read, so totals can be too low. The overview gives the same warning, in its notice of a load while the history is not complete. A removed connection has none.
+    pub(crate) not_updating_warning: Option<&'static str>,
     /// When the bank's consent for the connection ends, for a bank whose consent expires (ADR-0013 decision 6).
     pub(crate) consent_expires_at: Option<Timestamp>,
     /// In words, that the consent ends within [`CONSENT_WARNING_DAYS`] days or has ended, and that the owner signs in again before then. A removed connection has none.
     pub(crate) consent_warning: Option<String>,
     /// When the connection was removed.
     pub(crate) removed_at: Option<Timestamp>,
+}
+
+/// A connection that is not removed and whose provider has not yet sent the whole history, so totals can be too low (ADR-0004 decision 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct LoadingConnection {
+    pub(crate) connection: ConnectionId,
+    /// Whether the last sync failed, so the load is stopped until a sync succeeds. Otherwise it still runs, waits for its first sync, or is stopped for the reason the warning gives.
+    pub(crate) last_sync_failed: bool,
+    /// What that means for the totals, in words that hold no text of the bank.
+    pub(crate) warning: &'static str,
+}
+
+/// A connection that is not removed, has its whole history, and is no longer read, so totals can be too low (ADR-0004 decision 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct StoppedConnection {
+    pub(crate) connection: ConnectionId,
+    /// The time of the last successful update.
+    pub(crate) last_ok_at: Option<Timestamp>,
+    /// Why it is not read and what that means for the totals, in words that hold no text of the bank.
+    pub(crate) warning: &'static str,
+}
+
+/// The connections the overview names beside its totals. A connection is in one list at most.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Notices {
+    pub(crate) still_loading: Vec<LoadingConnection>,
+    pub(crate) not_updating: Vec<StoppedConnection>,
+}
+
+/// The warning for a load that still runs.
+const LOADING: &str = "This bank is still sending its history, so the totals can still be too low. Say so when you give them.";
+
+/// The warning for a load whose last sync failed.
+const LOAD_FAILED: &str = "This bank has not sent its whole history and its last sync failed, so the totals can be too low until a sync succeeds and the history is complete. Say so when you give them. Accounts and sync status shows the error.";
+
+/// The warning for a connection while no Plaid keys are stored.
+const NO_KEYS: &str = "No Plaid keys are stored, so this bank is not read and the totals can be too low. Say so when you give them. The owner stores the keys with bagang bank keys.";
+
+/// The warning for a connection that needs a new sign-in.
+const SIGN_IN_NEEDED: &str = "This bank needs the owner to sign in again, so it is not read and the totals can be too low. Say so when you give them. The owner signs in again with bagang bank repair and the number of the connection.";
+
+/// The warning for a connection whose last successful sync is further away than [`CURRENT_FOR`].
+const NOT_SYNCED: &str = "This bank has had no successful sync in the last 24 hours, so the totals can be too low. Say so when you give them. Accounts and sync status shows any error.";
+
+/// How long a connection counts as read after a successful sync.
+const CURRENT_FOR: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
+
+/// Why a connection is no longer read at `now`, or `None` when it is. `since` is its last successful sync, or the time it was made before the first one. It is judged by its age and not by a stored error, which can be missing when the failure could not be stored. A time further ahead of `now` than [`CURRENT_FOR`] means the clock was set back, so its age is unknown and it counts as old.
+fn stopped(
+    keys_stored: bool,
+    needs_repair: bool,
+    since: Timestamp,
+    now: Timestamp,
+) -> Option<&'static str> {
+    if !keys_stored {
+        Some(NO_KEYS)
+    } else if needs_repair {
+        Some(SIGN_IN_NEEDED)
+    } else if now.duration_since(since).abs() > CURRENT_FOR {
+        Some(NOT_SYNCED)
+    } else {
+        None
+    }
+}
+
+/// The state of a connection that is not removed, as the overview and sync status both judge it.
+struct LiveConnection {
+    id: ConnectionId,
+    loading: bool,
+    last_sync_failed: bool,
+    needs_repair: bool,
+    last_ok_at: Option<Timestamp>,
+    /// Why the connection is no longer read, if it is not.
+    stopped: Option<&'static str>,
 }
 
 /// How many days before its end the status warns about a connection's consent: twice the 7 days of notice Plaid gives, so an owner away for a week still has time to repair.
@@ -62,9 +138,7 @@ struct RawStatus {
     connection: Option<i64>,
     last_ok_at: Option<i64>,
     error: Option<String>,
-    history_complete: Option<bool>,
     removed_at: Option<i64>,
-    needs_repair: bool,
     consent_expires_at: Option<i64>,
 }
 
@@ -81,17 +155,20 @@ impl RawStatus {
             connection: row.get(5)?,
             last_ok_at: row.get(6)?,
             error: row.get(7)?,
-            history_complete: row.get(8)?,
-            removed_at: row.get(9)?,
-            needs_repair: row.get(10)?,
-            consent_expires_at: row.get(11)?,
+            removed_at: row.get(8)?,
+            consent_expires_at: row.get(9)?,
         })
     }
 
-    fn into_status(self, now: Timestamp) -> Result<AccountStatus, StorageError> {
+    fn into_status(
+        self,
+        live: &[LiveConnection],
+        now: Timestamp,
+    ) -> Result<AccountStatus, StorageError> {
         let connection = match self.connection {
             None => None,
             Some(id) => {
+                let live = live.iter().find(|live| live.id.0 == id);
                 let removed_at = time(self.removed_at)?;
                 let consent_expires_at = time(self.consent_expires_at)?;
                 let consent_warning = consent_expires_at
@@ -101,9 +178,9 @@ impl RawStatus {
                     id: ConnectionId(id),
                     last_ok_at: time(self.last_ok_at)?,
                     error: self.error,
-                    initial_import_running: self.history_complete != Some(true)
-                        && removed_at.is_none(),
-                    needs_repair: self.needs_repair,
+                    initial_import_running: live.is_some_and(|live| live.loading),
+                    needs_repair: live.is_some_and(|live| live.needs_repair),
+                    not_updating_warning: live.and_then(|live| live.stopped),
                     consent_expires_at,
                     consent_warning,
                     removed_at,
@@ -118,18 +195,102 @@ impl RawStatus {
 }
 
 impl Reader<'_> {
-    /// At most `limit` accounts (consent warnings judged at `now`) with the state of their connections, closed ones included, in the order made, starting at the account `from` when given.
+    /// Every connection that is not removed, in the order made, judged at `now` and by whether Plaid keys are stored. The overview's notices and the state in sync status both come from here, so they cannot disagree.
+    fn live_connections(
+        &self,
+        keys_stored: bool,
+        now: Timestamp,
+    ) -> Result<Vec<LiveConnection>, StorageError> {
+        let mut statement = self.conn.prepare(
+            "SELECT provider_connections.id, history_complete, last_error IS NOT NULL, repair_needed_at IS NOT NULL,
+                    last_ok_at, batches.created_at
+             FROM provider_connections JOIN batches ON batches.id = provider_connections.created_batch_id
+             WHERE removed_at IS NULL ORDER BY provider_connections.id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut live = Vec::new();
+        while let Some(row) = rows.next()? {
+            let complete: bool = row.get(1)?;
+            let needs_repair = row.get(3)?;
+            let last_ok_at = time(row.get(4)?)?;
+            let made_at = Timestamp::from_millisecond(row.get(5)?)
+                .map_err(|error| StorageError::Internal(Box::new(error)))?;
+            live.push(LiveConnection {
+                id: ConnectionId(row.get(0)?),
+                loading: !complete,
+                last_sync_failed: row.get(2)?,
+                needs_repair,
+                last_ok_at,
+                stopped: stopped(
+                    keys_stored,
+                    needs_repair,
+                    last_ok_at.unwrap_or(made_at),
+                    now,
+                ),
+            });
+        }
+        Ok(live)
+    }
+
+    /// How many connections are not removed.
+    pub(crate) fn live_connection_count(&self) -> Result<i64, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM provider_connections WHERE removed_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The connections the overview names beside its totals, judged as [`Reader::live_connections`] judges them.
+    pub(super) fn notices(
+        &self,
+        keys_stored: bool,
+        now: Timestamp,
+    ) -> Result<Notices, StorageError> {
+        let live = self.live_connections(keys_stored, now)?;
+        Ok(Notices {
+            still_loading: live
+                .iter()
+                .filter(|live| live.loading)
+                .map(|live| LoadingConnection {
+                    connection: live.id,
+                    last_sync_failed: live.last_sync_failed,
+                    warning: live.stopped.unwrap_or(if live.last_sync_failed {
+                        LOAD_FAILED
+                    } else {
+                        LOADING
+                    }),
+                })
+                .collect(),
+            not_updating: live
+                .iter()
+                .filter(|live| !live.loading)
+                .filter_map(|live| {
+                    live.stopped.map(|warning| StoppedConnection {
+                        connection: live.id,
+                        last_ok_at: live.last_ok_at,
+                        warning,
+                    })
+                })
+                .collect(),
+        })
+    }
+
+    /// At most `limit` accounts (warnings judged at `now` and by whether Plaid keys are stored) with the state of their connections, closed ones included, in the order made, starting at the account `from` when given.
     pub(crate) fn account_statuses(
         &self,
         from: Option<AccountId>,
         limit: usize,
+        keys_stored: bool,
         now: Timestamp,
     ) -> Result<Vec<AccountStatus>, StorageError> {
-        let mut statement = self.conn.prepare(
+        // One read transaction, so an account's import and the rest of its state are from the same moment.
+        let snapshot = self.conn.unchecked_transaction()?;
+        let live = self.live_connections(keys_stored, now)?;
+        let mut statement = snapshot.prepare(
             "SELECT accounts.id, accounts.name, accounts.institution, accounts.last_four, accounts.closed,
                     provider_connections.id, provider_connections.last_ok_at, provider_connections.last_error,
-                    provider_connections.history_complete, provider_connections.removed_at,
-                    provider_connections.repair_needed_at IS NOT NULL AND provider_connections.removed_at IS NULL,
+                    provider_connections.removed_at,
                     provider_connections.consent_expires_at
              FROM accounts LEFT JOIN provider_connections ON provider_connections.id = accounts.provider_connection_id
              WHERE accounts.id >= ?1 ORDER BY accounts.id LIMIT ?2",
@@ -138,7 +299,7 @@ impl Reader<'_> {
         let limit =
             i64::try_from(limit).map_err(|error| StorageError::Internal(Box::new(error)))?;
         let rows = statement.query_map(params![from, limit], RawStatus::read)?;
-        rows.map(|row| row.map_err(StorageError::from)?.into_status(now))
+        rows.map(|row| row.map_err(StorageError::from)?.into_status(&live, now))
             .collect()
     }
 }

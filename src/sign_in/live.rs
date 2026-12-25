@@ -1,14 +1,15 @@
 //! The live Sandbox runs (ADR-0013 decision 4): the engine's own Plaid client, sign-in steps, and sync against Plaid's Sandbox.
 //!
-//! Both tests are ignored by default. `sandbox_round_trip`, which the Sandbox workflow runs and so may the owner, covers what runs with no person present: connecting, a first sync, a pending transaction that posts, and a repair after the Sandbox resets the login. Finishing a session on Plaid's hosted page needs a person, so its connect takes the public token from the Sandbox, and its repair ends once the session is made. `sandbox_by_hand`, which only the owner runs, finishes one sign-in and one repair on the hosted page: it shows each page's address on the standard error as `OPEN <address>`, as the connect and repair commands do, and the server's own watch of sign-ins finishes each session once the owner signs in.
+//! Both tests are ignored by default. `sandbox_round_trip`, which the Sandbox workflow runs and so may the owner, covers what runs with no person present: connecting, a first sync, a pending transaction that posts, a sync after a restore, and a repair after the Sandbox resets the login. Finishing a session on Plaid's hosted page needs a person, so its connect takes the public token from the Sandbox, and its repair ends once the session is made. `sandbox_by_hand`, which only the owner runs, finishes one sign-in and one repair on the hosted page: it shows each page's address on the standard error as `OPEN <address>`, as the connect and repair commands do, and the server's own watch of sign-ins finishes each session once the owner signs in.
 //!
 //! Each run reads the keys only through the key file of the data folder that `BAGANG_DATA_DIR` names, and refuses keys of any environment but the Sandbox. Its database lives in a temporary folder, so it writes nothing to the data folder. It prints one line per leg, `LEG <name> ok` or `LEG <name> fail <CODE>`, and nothing else of meaning, so no line prints a token, a key, an identifier, an amount, or bank text. The engine refuses an amount with more than two decimal places (ADR-0023 decision 24), so a first sync that refuses only amounts with a digit other than `0` past their cents passes and also prints how many, as `LEG refused_sub_cent ok N_<count>`. One that skips a transaction for any other cause fails, and prints how many it skipped and each cause with its count, found again in Plaid's answers and named by fixed words only. Plaid's answers are kept in memory for that, and written, scrubbed, into the folder `BAGANG_SANDBOX_RECORD_DIR` names, which must hold nothing: by the round trip only when it names one, and by the by-hand run always, which refuses to start without one or away from a terminal. Whatever failed, the Sandbox connection a run made is removed at its end.
 
 use super::{Claim, SignIns, Watch, store};
 use crate::key_file::PlaidKeys;
 use crate::ops::{
-    Agent, Caller, ConnectBankRequest, RepairConnectionRequest, SyncStatusRequest,
-    accounts_and_sync_status, connect_bank, repair_connection, settle,
+    Agent, BackupRequest, Caller, ConnectBankRequest, RepairConnectionRequest, RestoreRequest,
+    SyncStatusRequest, accounts_and_sync_status, backup, connect_bank, repair_connection, restore,
+    settle,
 };
 use crate::plaid::sandbox::{
     Fail, Held, Leg, Recorder, accounted, by_hand_setup, empty, first_sync_lines, line, open_line,
@@ -25,7 +26,7 @@ use crate::storage::{
 };
 use crate::sync::{Outcome, sync};
 use jiff::{SignedDuration, Timestamp};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,7 +40,7 @@ const RECORD_DIR: &str = "BAGANG_SANDBOX_RECORD_DIR";
 struct Pace {
     /// Between the watch's checks of a sign-in, and between the test's reads of where the sign-in stands.
     watch: Duration,
-    /// Between the tries of a first sync.
+    /// Between the tries of a first sync, and of the sync after a restore.
     first_sync: Duration,
     /// Between a refresh and the sync after it, inside Plaid's limit of 2 refreshes a minute for one connection.
     post: Duration,
@@ -58,7 +59,7 @@ const BY_HAND: Pace = Pace {
     ..ROUND_TRIP
 };
 
-/// The first sync is tried this many times: 3 minutes at most at the round trip's pace.
+/// The first sync, and the sync after a restore, are tried this many times: 3 minutes at most at the round trip's pace.
 const FIRST_SYNC_TRIES: u32 = 18;
 
 /// A refresh and a sync are tried this many times.
@@ -93,11 +94,12 @@ async fn sandbox_round_trip() {
     };
     print(first_sync_lines(&synced));
     passed &= synced.is_ok();
-    let posted = match (&connected, &synced) {
-        (Ok(connection), Ok(_)) => live.pending_posts(*connection).await,
-        _ => skipped(),
+    let (posted, restored) = match (&connected, &synced) {
+        (Ok(connection), Ok(_)) => live.post_then_restore(*connection).await,
+        _ => (skipped(), skipped()),
     };
     passed &= report(Leg::PendingPosts, &posted);
+    passed &= report(Leg::Restore, &restored);
     let repaired = match &connected {
         Ok(connection) => live.repair(*connection).await,
         Err(_) => skipped(),
@@ -167,6 +169,25 @@ fn vetted(synced: &Synced) -> Result<usize, Fail> {
         .inspect_err(|_| print(unreadable_lines(count, &synced.held.causes)))
 }
 
+/// Compares what is counted after a restore with what was counted `before` it, each as sorted identifiers with their amounts. The codes say which way it is wrong and name nothing.
+fn counted_once(before: &[(String, i64)], after: &[(String, i64)]) -> Result<(), Fail> {
+    if before == after {
+        return Ok(());
+    }
+    let still: BTreeSet<&String> = after.iter().map(|(identifier, _)| identifier).collect();
+    let code = if before
+        .iter()
+        .any(|(identifier, _)| !still.contains(identifier))
+    {
+        "PURCHASE_LOST"
+    } else if after.len() > before.len() {
+        "COUNTED_TWICE"
+    } else {
+        "AMOUNT_CHANGED"
+    };
+    Err(Fail::new(code))
+}
+
 /// One sync's report, and what Plaid's pages for it held.
 struct Synced {
     applied: Applied,
@@ -177,7 +198,7 @@ struct Synced {
 
 /// One run's engine: a new database in a temporary folder, the Sandbox client, the answers it receives, and the server's watch of sign-ins.
 struct Live {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     path: PathBuf,
     database: Arc<Database>,
     bank: Arc<Bank>,
@@ -219,7 +240,7 @@ impl Live {
         let client = bank.client().ok_or_else(|| Fail::new("NO_CLIENT"))?;
         let sign_ins = SignIns::new(Arc::clone(&database), Arc::clone(&bank), pace.watch);
         Ok(Self {
-            _dir: dir,
+            dir,
             path,
             database,
             bank,
@@ -425,6 +446,113 @@ impl Live {
         Err(ended)
     }
 
+    /// The pending post and the restore, the two legs this method runs after a first sync, in their order, and the result of each; the repair leg runs after them, from the round trip itself. The backup is made before anything posts, so its bookmark is older than what the first of them stores. When nothing posted since the backup, a restore of it proves nothing, so the second is skipped.
+    async fn post_then_restore(
+        &self,
+        connection: ConnectionId,
+    ) -> (Result<(), Fail>, Result<(), Fail>) {
+        let backed_up = self.back_up().await;
+        let posted = self.pending_posts(connection).await;
+        let restored = match (&posted, backed_up) {
+            (Err(_), _) => skipped(),
+            (Ok(()), Err(fail)) => Err(fail),
+            (Ok(()), Ok(file)) => self.sync_after_restore(connection, file).await,
+        };
+        (posted, restored)
+    }
+
+    /// The folder of the run's backups, inside its temporary folder.
+    fn backups(&self) -> PathBuf {
+        self.dir.path().join("backups")
+    }
+
+    /// The real `backup` of the database as it is now, for a later restore. Returns its file.
+    async fn back_up(&self) -> Result<PathBuf, Fail> {
+        let made = backup(
+            &self.database,
+            Caller::Owner,
+            BackupRequest {},
+            &self.backups(),
+            Timestamp::now(),
+        )
+        .await?;
+        Ok(made.file)
+    }
+
+    /// Each counted transaction, as the identifier its live link gives it and its amount, sorted. One counted under two identifiers is in the list twice.
+    fn counted(&self) -> Vec<(String, i64)> {
+        let amounts: BTreeMap<TransactionId, i64> = transactions(&self.path)
+            .into_iter()
+            .filter(|transaction| transaction.counted)
+            .map(|transaction| (transaction.id, transaction.amount))
+            .collect();
+        let mut counted: Vec<(String, i64)> = links(&self.path)
+            .into_iter()
+            .filter(|link| !link.removed)
+            .filter_map(|link| {
+                let amount = amounts.get(&link.transaction)?;
+                Some((link.identifier, *amount))
+            })
+            .collect();
+        counted.sort();
+        counted
+    }
+
+    /// The identifier of each pending transaction a live link still reports.
+    fn pending(&self) -> BTreeSet<String> {
+        let pending: BTreeSet<TransactionId> = transactions(&self.path)
+            .into_iter()
+            .filter(|transaction| transaction.state == "pending")
+            .map(|transaction| transaction.id)
+            .collect();
+        links(&self.path)
+            .into_iter()
+            .filter(|link| !link.removed && pending.contains(&link.transaction))
+            .map(|link| link.identifier)
+            .collect()
+    }
+
+    /// A sync after a restore: the real `restore` puts back `file`, the backup made before the last leg, and its older bookmark. The poll's own sync then runs until one changes nothing, 18 times at most, and what is counted must be what was counted just before the restore: the same identifiers with the same amounts, so the same total. Plaid can add purchases meanwhile, so an identifier the engine had not linked before the restore is left out, and so is one that was still pending. A purchase Plaid sends under a new identifier is a new one here, since two real purchases can be equal in everything else. Every identifier counted just before the restore must still count after it with the same amount, even when Plaid sends that purchase again under a new identifier; one that no longer counts fails the leg. So a purchase counted a second time under an identifier never seen before is not detected. Each transaction a sync skips as unreadable must be refused for a sub-cent amount, as in the first sync. A refusal Plaid marks as passing uses up a try, and is the failure printed when it ends the last one; any other failure ends the leg at once.
+    async fn sync_after_restore(
+        &self,
+        connection: ConnectionId,
+        file: PathBuf,
+    ) -> Result<(), Fail> {
+        let before = self.counted();
+        let known = &self.linked(connection) - &self.pending();
+        let request = RestoreRequest {
+            file,
+            lose_connections: Vec::new(),
+        };
+        restore(
+            &self.database,
+            Caller::Owner,
+            request,
+            self.dir.path(),
+            &self.backups(),
+            Timestamp::now(),
+        )
+        .await?;
+        let mut ended = Fail::new("CHANGES_LEFT");
+        for _ in 0..FIRST_SYNC_TRIES {
+            match self.sync_once(connection).await {
+                Ok(synced) => {
+                    vetted(&synced)?;
+                    if synced.applied.batch.is_none() {
+                        let mut after = self.counted();
+                        after.retain(|(identifier, _)| known.contains(identifier));
+                        return counted_once(&before, &after);
+                    }
+                    ended = Fail::new("CHANGES_LEFT");
+                }
+                Err(fail) if fail.is_passing() => ended = fail,
+                Err(fail) => return Err(fail),
+            }
+            tokio::time::sleep(self.pace.first_sync).await;
+        }
+        Err(ended)
+    }
+
     /// Repair: the repair is forced, and the real `repair_connection` makes a hosted session from the stored token.
     async fn repair(&self, connection: ConnectionId) -> Result<(), Fail> {
         self.force_repair(connection).await?;
@@ -486,6 +614,7 @@ impl Live {
             &self.database,
             reader,
             SyncStatusRequest::default(),
+            true,
             jiff::Timestamp::now(),
         )
         .await?;

@@ -4,6 +4,7 @@ use crate::common::{
     Folders, Server, VERSION, create_key, http, owner, post, set_mode, status, stderr, stdout,
     wait_until,
 };
+use crate::seed;
 use std::fs;
 use std::path::PathBuf;
 
@@ -72,6 +73,11 @@ fn a_newer_database_serves_only_status_and_restore_until_a_backup_is_restored() 
     let folders = Folders::new();
     let server = Server::start(&folders);
     let key = create_key(&folders, "kept", "full");
+    // A backup made before the daily one is recorded restores a database that names none, and the scheduler makes the next only at its next check, up to a minute later.
+    assert!(wait_until(
+        || status(&folders)["backups"]["last_backup_at"].is_string()
+    ));
+    let last_backup_at = status(&folders)["backups"]["last_backup_at"].clone();
     let file = backup(&folders);
     assert_eq!(server.stop().code(), Some(0));
     let path = folders.data.join("bagang.db");
@@ -129,9 +135,10 @@ fn a_newer_database_serves_only_status_and_restore_until_a_backup_is_restored() 
     assert!(status(&folders)["database_newer"].is_null());
     assert!(folders.run(&["key", "list"]).status.success());
     assert_eq!(agent_request(&server, &key).status, 404);
-    assert!(wait_until(
-        || status(&folders)["backups"]["last_backup_at"].is_string()
-    ));
+    assert_eq!(
+        status(&folders)["backups"]["last_backup_at"],
+        last_backup_at
+    );
 }
 
 #[test]
@@ -205,4 +212,45 @@ fn the_yes_flag_restores_a_backup_that_loses_no_connection_and_asks_nothing() {
         !stderr(&output).contains("provider connections"),
         "{output:?}"
     );
+}
+
+#[test]
+fn a_restore_warns_of_missing_plaid_keys_only_when_the_backup_holds_a_live_bank_connection() {
+    for removed in [false, true] {
+        let folders = Folders::new();
+        let _server = Server::start(&folders);
+        seed::bank(&folders, Some("Tartan Bank"), removed);
+        let file = backup(&folders);
+        let output = folders.run(&["restore", "--yes", file.to_str().unwrap()]);
+        assert!(output.status.success(), "{output:?}");
+        let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        let warning = &answer["data"]["bank_keys_warning"];
+        assert_eq!(warning.is_null(), removed, "{output:?}");
+        if !removed {
+            assert_eq!(
+                warning,
+                "No Plaid keys are stored, so the bank connections of the restored database are not read. Store the keys with bagang bank keys."
+            );
+        }
+    }
+}
+
+#[test]
+fn a_restore_warns_of_missing_plaid_keys_by_the_restored_database_and_not_by_the_replaced_one() {
+    let folders = Folders::new();
+    let _server = Server::start(&folders);
+    let without_bank = backup(&folders);
+    seed::bank(&folders, Some("Tartan Bank"), false);
+    let with_bank = backup(&folders);
+    // Each restore replaces a database of the other kind.
+    for (file, warns) in [(without_bank, false), (with_bank, true)] {
+        let output = folders.run(&["restore", "--yes", file.to_str().unwrap()]);
+        assert!(output.status.success(), "{output:?}");
+        let answer: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(
+            answer["data"]["bank_keys_warning"].is_string(),
+            warns,
+            "{output:?}"
+        );
+    }
 }

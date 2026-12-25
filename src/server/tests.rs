@@ -319,14 +319,6 @@ async fn each_code_has_its_status() {
             StatusCode::CONFLICT,
         ),
         (
-            OpError::ExclusionLeavesUncounted {
-                import: crate::storage::ImportId(2),
-                transaction: TransactionId(5),
-                of: TransactionId(4),
-            },
-            StatusCode::CONFLICT,
-        ),
-        (
             OpError::ExclusionWouldCountTwice {
                 import: crate::storage::ImportId(2),
                 transactions: vec![TransactionId(1), TransactionId(3)],
@@ -472,7 +464,12 @@ async fn no_refusal_on_the_rule_path_carries_the_merchant_text_in_its_answer_or_
     // The router writes the log line of a refusal, so the last one is sent through it too.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = super::agent::router(address, std::sync::Arc::new(database), super::TIME_LIMIT);
+    let router = super::agent::router(
+        address,
+        std::sync::Arc::new(database),
+        std::sync::Arc::default(),
+        super::TIME_LIMIT,
+    );
     let serving = tokio::spawn(async move { axum::serve(listener, router).await });
     let answered = reqwest::Client::new()
         .post(format!("http://{address}/op/classify"))

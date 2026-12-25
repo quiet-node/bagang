@@ -4,7 +4,7 @@
 
 use super::{Caller, OpError, gone, owner_only};
 use crate::bank_text::invisible;
-use crate::plaid::{Bank, PlaidClient, PlaidError, SessionKind};
+use crate::plaid::{Bank, PlaidClient, PlaidCode, PlaidError, SessionKind};
 use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::{
@@ -95,11 +95,14 @@ impl From<SignIn> for SignInStarted {
 pub(crate) struct SignInView {
     pub(crate) id: SignInId,
     pub(crate) state: SignInState,
-    #[serde(serialize_with = "crate::secret::send")]
-    pub(crate) url: Secret,
+    /// The address the owner opens to sign in, while the sign-in waits for it. An ended sign-in never shows it: a sign-in finished there is not kept.
+    #[serde(serialize_with = "crate::secret::send_optional")]
+    pub(crate) url: Option<Secret>,
     pub(crate) expires_at: Timestamp,
     pub(crate) questions: Vec<Question>,
     pub(crate) connection: Option<ConnectionId>,
+    /// Plaid's error code, when the sign-in ended because it failed at Plaid.
+    pub(crate) error_code: Option<PlaidCode>,
 }
 
 /// One account the new connection supplies, and the closed accounts of the same institution with the same last four digits. Each one with matches needs an answer.
@@ -164,11 +167,37 @@ pub(crate) async fn connect_bank(
 
 /// The open sign-in a command for `kind` resumes at `now`: one of the same kind, never another sign-in, and never one still waiting whose address expired, as its address no longer works.
 fn resumed(open: SignIn, kind: SignInKind, now: Timestamp) -> Result<SignInStarted, OpError> {
-    let expired = open.state == SignInState::Waiting && open.expires_at <= now;
-    if open.kind == kind && !expired {
+    let stands = OpenSignIn::of(&open, now);
+    if open.kind == kind && !matches!(stands, Some(OpenSignIn::Expired(_))) {
         Ok(open.into())
     } else {
-        Err(OpError::SignInWaiting { id: open.id })
+        Err(OpError::SignInWaiting {
+            id: open.id,
+            stands,
+        })
+    }
+}
+
+/// Where an open sign-in stands, which decides what the owner can do with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenSignIn {
+    /// It waits for the owner at its address, which the command of its kind shows again.
+    Waiting(SignInKind),
+    /// It waits for its result at Plaid, and its address no longer works.
+    Expired(SignInKind),
+    /// It holds a connection made at Plaid and waits for the owner's answers.
+    Answering,
+}
+
+impl OpenSignIn {
+    /// Where `session` stands at `now`, or `None` when it is no longer open.
+    pub(super) fn of(session: &SignIn, now: Timestamp) -> Option<Self> {
+        match session.state {
+            SignInState::Waiting if session.expires_at <= now => Some(Self::Expired(session.kind)),
+            SignInState::Waiting => Some(Self::Waiting(session.kind)),
+            SignInState::Answering => Some(Self::Answering),
+            SignInState::Finished | SignInState::Cancelled | SignInState::Expired => None,
+        }
     }
 }
 
@@ -288,13 +317,14 @@ pub(crate) async fn sign_in(
     Ok(SignInView {
         id: session.id,
         state: session.state,
-        url: session.url,
+        url: (session.state == SignInState::Waiting).then_some(session.url),
         expires_at: session.expires_at,
         questions: asked,
         connection: match session.kind {
             SignInKind::Connect => session.connection,
             SignInKind::Repair(_) => None,
         },
+        error_code: session.error_code,
     })
 }
 

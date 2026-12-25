@@ -334,6 +334,20 @@ fn history_lists_the_changes_of_a_time_range_on_the_command_line_and_over_http()
 }
 
 #[test]
+fn the_overview_help_says_which_banks_each_notice_names() {
+    let output = Folders::new().run(&["overview", "--help"]);
+    assert!(output.status.success(), "{output:?}");
+    let help = stdout(&output);
+    for said in [
+        "While a bank is still loading its history, still_loading names its connection",
+        "When a connected bank whose history is complete is no longer read, not_updating names its connection",
+        "A bank that is still loading stays in still_loading when it is no longer read, and its warning then says why.",
+    ] {
+        assert!(help.contains(said), "{said}: {help}");
+    }
+}
+
+#[test]
 fn the_history_help_says_from_is_included_and_to_excluded() {
     let output = Folders::new().run(&["history", "--help"]);
     assert!(output.status.success(), "{output:?}");
@@ -1020,6 +1034,67 @@ fn the_overview_answers_a_read_only_or_full_key_and_a_sorter_s_refusal_is_logged
     );
     for secret in [full.as_str(), read_only.as_str(), sorter.as_str()] {
         assert!(!log.contains(secret), "the log holds {secret}: {log}");
+    }
+}
+
+#[test]
+fn the_overview_names_a_bank_that_is_still_loading_and_not_a_removed_one() {
+    let e = engine();
+    let period = ["overview", "--from", "2026-03-01", "--to", "2026-03-31"];
+    let still_loading = || {
+        let output = agent(&e.folders, &e.read_only, &period);
+        assert!(output.status.success(), "{output:?}");
+        printed(&output)["data"]["still_loading"].clone()
+    };
+    seed::bank(&e.folders, Some("Test Bank"), true);
+    assert_eq!(still_loading(), serde_json::json!([]));
+    let bank: i64 = seed::bank(&e.folders, Some("Test Bank"), false)
+        .parse()
+        .unwrap();
+    let notice = still_loading();
+    assert_eq!(notice.as_array().map(Vec::len), Some(1), "{notice}");
+    assert_eq!(notice[0]["connection"], bank);
+    assert_eq!(notice[0]["last_sync_failed"], false);
+    let warning = notice[0]["warning"].as_str().unwrap();
+    // This server has no Plaid keys, so the load does not run.
+    assert!(warning.contains("No Plaid keys are stored"), "{warning}");
+}
+
+#[test]
+fn the_overview_and_sync_status_name_a_bank_that_is_not_read_as_no_plaid_keys_are_stored() {
+    let e = engine();
+    let removed = seed::bank(&e.folders, Some("SENTINEL BANK"), true);
+    seed::synced(&e.folders, &removed);
+    let bank = seed::bank(&e.folders, Some("SENTINEL BANK"), false);
+    seed::synced(&e.folders, &bank);
+    let period = ["overview", "--from", "2026-03-01", "--to", "2026-03-31"];
+    let read = agent(&e.folders, &e.read_only, &period);
+    assert!(read.status.success(), "{read:?}");
+    assert!(!stdout(&read).contains("SENTINEL"), "{read:?}");
+    let data = &printed(&read)["data"];
+    assert_eq!(data["still_loading"], serde_json::json!([]));
+    let named = data["not_updating"].as_array().unwrap();
+    assert_eq!(named.len(), 1, "{data}");
+    assert_eq!(named[0]["connection"].to_string(), bank);
+    let warning = named[0]["warning"].as_str().unwrap();
+    for words in ["No Plaid keys are stored", "too low", "bagang bank keys"] {
+        assert!(warning.contains(words), "{words}: {warning}");
+    }
+
+    let of_agent = printed(&agent(&e.folders, &e.read_only, &["sync-status"]));
+    let of_owner = printed(&e.folders.run(&["sync-status", "--owner"]));
+    for status in [of_agent, of_owner] {
+        let accounts = status["data"]["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 4, "{status}");
+        for account in accounts {
+            let connection = &account["connection"];
+            let expected = if connection["id"] == bank.parse::<i64>().unwrap() {
+                Value::from(warning)
+            } else {
+                Value::Null
+            };
+            assert_eq!(connection["not_updating_warning"], expected, "{status}");
+        }
     }
 }
 

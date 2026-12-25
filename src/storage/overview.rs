@@ -1,7 +1,8 @@
 //! The overview's totals (ADR-0025 decisions 1 and 4, ADR-0004 decision 8): for a period of posted dates, spending per category, income, transfers, and uncategorized over the counted set, and the pending line over the pending transactions that meet the rest of its predicate.
 
-use super::{CategoryId, CategoryKind, Reader, StorageError};
+use super::{CategoryId, CategoryKind, Notices, Reader, StorageError};
 use crate::money::Cents;
+use jiff::Timestamp;
 use jiff::civil::Date;
 use rusqlite::params;
 use std::collections::BTreeMap;
@@ -54,6 +55,18 @@ fn add(total: Cents, amount: Cents) -> Result<Cents, StorageError> {
 }
 
 impl Reader<'_> {
+    /// The overview's lines and the connections whose state can leave them too low, judged at `now` and by whether Plaid keys are stored, read in one transaction: a load that completes during the read never leaves its earlier, lower totals without the notice.
+    pub(crate) fn overview_and_notices(
+        &self,
+        from: Date,
+        to: Date,
+        keys_stored: bool,
+        now: Timestamp,
+    ) -> Result<(Totals, Notices), StorageError> {
+        let _snapshot = self.conn.unchecked_transaction()?;
+        Ok((self.overview(from, to)?, self.notices(keys_stored, now)?))
+    }
+
     /// The overview's lines for the transactions posted from `from` to `to`, both included. Spending, income, transfers, and uncategorized read `counted_transactions`, and pending reads `live_pending_transactions`, both built on the one predicate (ADR-0023 decision 29). A transaction goes to a line by the kind of its category, never by the sign of its amount, so a refund reduces its category.
     pub(crate) fn overview(&self, from: Date, to: Date) -> Result<Totals, StorageError> {
         let (from, to) = (from.to_string(), to.to_string());

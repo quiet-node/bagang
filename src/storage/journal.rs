@@ -63,9 +63,16 @@ pub(crate) enum Operation {
     DeclineCategoryRequest,
     /// An agent's correction of a category already set (ADR-0004 decisions 4 and 11).
     Correct,
-    /// The owner's batch that marks one transaction as a duplicate of another (ADR-0006 decision 9). The owner undo command undoes it.
+    /// The owner's batch that marks one transaction as a duplicate of another. No command makes one since the upgrade step that ends every mark, and the owner undo command refuses it (ADR-0006 decision 9).
     MarkDuplicate,
-    /// The owner's batch that ends a duplicate mark on the owner's word that the marked transaction and the transaction the mark leads to through bank link moves are two purchases (ADR-0006 decision 9). The owner undo command undoes it.
+    /// The owner's batch that ends a duplicate mark on the owner's word that the marked transaction and the transaction the mark leads to through bank link moves are two purchases. No command makes one since the upgrade step that ends every mark, and the owner undo command refuses it (ADR-0006 decision 9).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "called by tests only until #371 removes the duplicate mark from storage"
+        )
+    )]
     SeparatePurchases,
 }
 
@@ -278,7 +285,7 @@ pub(super) fn write_batch_keeping<T, E: From<StorageError>>(
     Ok((id, value))
 }
 
-/// In test builds, before a write commits, a debug assertion that no purchase is counted more often than the live source that reports the most of its copies reports it (ADR-0006 decisions 6 and 13), by [`super::owner_undo::COUNTED_BEYOND_REPORTED`] over every counted transaction. A schema of an older release, written by an upgrade test before the counted view exists, has nothing to check.
+/// In test builds, before a write commits, a debug assertion that no purchase is counted more often than the live source that reports the most of its copies reports it (ADR-0006 decisions 6 and 11), by [`super::owner_undo::COUNTED_BEYOND_REPORTED`] over every counted transaction. A schema of an older release, written by an upgrade test before the counted view exists, has nothing to check.
 #[cfg(test)]
 fn assert_counted_once(tx: &Transaction<'_>) -> Result<(), StorageError> {
     let current: bool = tx.query_row(
