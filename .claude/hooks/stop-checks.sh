@@ -3,6 +3,7 @@
 # Guard against an endless loop: when the agent is already continuing because of a stop hook (`stop_hook_active`), a failure is reported to the owner and the agent is allowed to stop.
 # One build at a time: the checks run under the lock file the builders take by hand around their own cargo commands, `flock "$XDG_RUNTIME_DIR/bagang-cargo.lock" <command>`.
 # The wait for the lock is bounded, and so is the build where the system has the `timeout` command. Together they are shorter than the hook's timeout in settings.json: at that timeout Claude Code cancels the hook, discards its output and lets the stop pass. A check that did not run or did not end within these limits is reported, never passed.
+# A state that already passed is not checked again: see `state`.
 # The hook fails closed: when a check failed or did not run and the hook ends without writing its decision, `finish` blocks the stop.
 
 # These settings can come from the environment. The first three change how git reads the paths below, and could hide a change; the fourth only lets more paths match. With -e bash could end the hook before it reports a failure. With -k bash does not give an argument such as message=... to `local`, and the decision would be empty.
@@ -31,8 +32,10 @@ fi
 # The text must go to both outputs. Standard error is the reason the agent gets. Without text on standard output, Claude Code takes an error such as "No such file" on standard error, which a broken jq or mktemp prints, for a missing hook script and lets the stop pass in spite of exit status 2 (hooks documentation, and tried with Claude Code 2.1.358).
 open=1
 log=
+start=
 finish() {
   [ -z "$log" ] || rm -f "$log"
+  [ -z "$start" ] || rm -f "$start"
   [ "$open" -eq 1 ] || return
   local text="The stop checks failed or did not run, and the stop hook could not write its decision: check that jq works. Unless git refuses this repository, run \`cargo clippy --all-targets --locked -- -D warnings\` and \`cargo test --locked\` yourself, under the build lock, and fix what fails. A reviewer or the verifier never changes the branch and reports this failure as a finding instead (ADR-0027 decision 1)."
   echo "$text"
@@ -105,6 +108,73 @@ done <<EOF
 $changed
 EOF
 [ "$full" -eq 0 ] || set --
+clippy=(clippy --all-targets --locked -- -D warnings)
+tests=(test --locked)
+[ $# -eq 0 ] || tests+=(-- "$@")
+
+# state: prints a key for everything the checks read, a hash that changes when any of it changes. When something is there that the key does not cover, or cannot be read, it prints the reason instead and fails, and the checks run.
+# The files are read from the disk, not from git, so ignored files and files that git takes as unchanged count too. Only .git and target are left out. Nothing is written.
+# Not in the key: the sources that cargo downloaded, a source file that includes a path outside the repository, the programs and libraries of the system except cc, and the clock.
+state() (
+  set -o pipefail
+  no() { echo "$1" && exit 1; }
+  dir=$(pwd -P) && self=$dir || no "the hook cannot read its folder"
+  # The content behind a link, and a whole worktree inside this one, are not covered.
+  odd=$(find . \( -path ./.git -o -path ./target \) -prune -o \( -type l -o -path './.claude/worktrees/*' \) -print -quit) || no "the hook cannot read every folder"
+  [ -z "$odd" ] || no "the hook does not cover $odd"
+  # Every variable counts, except those that differ between sessions and do not reach the checks. A variable that names a program or a file for cargo is not covered, because its content could change.
+  vars=()
+  while IFS= read -r -d '' v; do
+    case ${v%%=*} in
+      CLAUDE* | AI_AGENT | INVOCATION_ID | SHLVL | PWD | OLDPWD | _ | BAGANG_CARGO_LOCK_WAIT | BAGANG_STOP_BUILD_LIMIT) continue ;;
+      # CARGO_LOG only filters the messages of cargo. The two folders are covered by the toolchain and the cargo configuration below.
+      CARGO_HOME | RUSTUP_HOME | CARGO_LOG) ;;
+      *RUSTC* | *RUSTDOC* | CARGO_*LINKER | CARGO_*RUNNER | CARGO_*TARGET_DIR | CLIPPY_CONF_DIR | LD_PRELOAD) no "the hook does not cover the variable ${v%%=*}" ;;
+      CARGO_* | RUST* | CLIPPY_*) case ${v#*=} in */* | *@*) no "the hook does not cover the variable ${v%%=*}" ;; esac ;;
+    esac
+    vars+=("$v")
+  done < <(env -0)
+  [ ${#vars[@]} -gt 0 ] || no "the hook cannot read the environment"
+  # cargo, clippy and rustup also look for their files in every parent folder.
+  above=()
+  while :; do
+    for f in "$dir/.cargo/config" "$dir/.cargo/config.toml"; do [ ! -e "$f" ] || no "the hook does not cover the cargo configuration $f"; done
+    [ -n "$dir" ] || break
+    dir=${dir%/*}
+    for f in Cargo.toml clippy.toml .clippy.toml rust-toolchain.toml rust-toolchain; do [ ! -f "$dir/$f" ] || above+=("$dir/$f"); done
+  done
+  for f in "${CARGO_HOME:-$HOME/.cargo}"/config{,.toml}; do [ ! -e "$f" ] || no "the hook does not cover the cargo configuration $f"; done
+  grep -q workspace Cargo.toml "${above[@]}"
+  [ $? -eq 1 ] || no "the hook does not cover a cargo workspace"
+  # In Cargo.lock only this crate and path dependencies have no source.
+  awk '/^\[\[/ { n++ } /^\[\[patch/ { n++ } /^source = / { n-- } END { exit n != 1 }' Cargo.lock || no "the hook does not cover a path dependency in Cargo.lock"
+  # Without the variable rustup could install a toolchain here.
+  tools=$(RUSTUP_AUTO_INSTALL=0 rustc --print sysroot) && version=$(RUSTUP_AUTO_INSTALL=0 rustc -vV) || no "the hook cannot read the version of rustc"
+  {
+    printf '%s\0' "$self" "${clippy[@]}" "${tests[@]}" "" "$version" "" "${above[@]}" "" &&
+      cat -- "$0" "${above[@]}" &&
+      printf '%s\0' "${vars[@]}" | LC_ALL=C sort -z &&
+      stat -Lc '%n %s %y %z %i' -- "$(type -P cargo)" "$(type -P rustc)" "$(type -P cargo-clippy)" "$(type -P cc)" "$tools"/bin/* "$tools"/lib/* &&
+      env -u TAR_OPTIONS tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --anchored --exclude=./.git --exclude=./target -cf - .
+  } | sha256sum || no "the hook cannot read every file or the toolchain"
+)
+
+# skip_if_passed: ends the hook when the last pass on record is for exactly this state. The record lies in the git folder of this worktree, so a pass never counts in another one.
+record=$(git rev-parse --absolute-git-dir)/bagang-stop-pass
+skip_if_passed() {
+  local passed_key= passed_at=
+  key= unkeyed=
+  if key=$(state 2>/dev/null); then
+    key=${key%% *}
+  else
+    unkeyed="Stop checks cannot be skipped on a repeat: ${key##*$'\n'}. "
+    key=
+  fi
+  { IFS=' ' read -r passed_key passed_at <"$record"; } 2>/dev/null
+  [ -n "$key" ] && [ "$key" = "$passed_key" ] || return
+  open=0
+  answer "Stop checks skipped: the same state passed at $passed_at."
+}
 
 # This file holds the output of the checks. Read through a pipe, that output would keep the hook waiting for every process that a check leaves behind. The path is given in full, because mktemp on macOS does not use TMPDIR by itself.
 log=$(mktemp "${TMPDIR:-/tmp}/bagang-stop.XXXXXX") || not_run "no temporary file can be made in ${TMPDIR:-/tmp}" "Stopping again does not run them until one can."
@@ -112,6 +182,8 @@ log=$(mktemp "${TMPDIR:-/tmp}/bagang-stop.XXXXXX") || not_run "no temporary file
 case "$wait_limit$build_limit" in
   *[!0-9]*) not_run "BAGANG_CARGO_LOCK_WAIT and BAGANG_STOP_BUILD_LIMIT must be whole numbers of seconds" "Stopping again does not run them until they are." ;;
 esac
+
+skip_if_passed
 
 # The system makes the runtime folder for this user alone (mode 700), so no other account can reach the lock file and the hook checks nothing about it. Opening it for reading and writing never waits, not even when it is a named pipe.
 if ! command -v flock >/dev/null 2>&1; then
@@ -129,6 +201,13 @@ else
     *) not_run "flock failed on $lock" "Stopping again does not run them until \`flock \"$lock\" true\` works." ;;
   esac
 fi
+
+# While this hook waited, another one may have proved this state, or a file may have changed.
+# A file that changes after $start is made gives no record, not even when it is changed back. cargo would make the target folder after it.
+[ -z "$key" ] || mkdir -p target 2>/dev/null
+start=$(mktemp "${TMPDIR:-/tmp}/bagang-stop.XXXXXX" 2>/dev/null)
+skip_if_passed
+note+=$unkeyed
 
 # check <cargo arguments>: runs cargo in what is left of the build limit. It writes no incremental files, which took a third of a build folder.
 # `timeout` keeps the lock's file descriptor and cargo does not: a build that outlives a cancelled hook still holds the lock, and a process that outlives cargo does not.
@@ -156,12 +235,13 @@ End of its output." ;;
   esac
 }
 
-check clippy --all-targets --locked -- -D warnings
-if [ $# -gt 0 ]; then
-  check test --locked -- "$@"
-else
-  check test --locked
-fi
+check "${clippy[@]}"
+check "${tests[@]}"
 open=0
+# Both checks passed. The pass is recorded only when nothing changed during the run.
+if [ -n "$key" ] && [ -n "$start" ] && now=$(state 2>/dev/null) && [ "${now%% *}" = "$key" ] &&
+  touched=$(find . \( -path ./.git -o -path ./target \) -prune -o -cnewer "$start" -print -quit 2>/dev/null) && [ -z "$touched" ]; then
+  { printf '%s %s\n' "$key" "$(date '+%F %T %Z')" >"$record.$$" && mv -f "$record.$$" "$record"; } 2>/dev/null
+fi
 [ -z "$note" ] || answer ""
 exit 0
