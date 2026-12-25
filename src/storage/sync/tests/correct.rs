@@ -592,16 +592,199 @@ fn a_category_set_meanwhile_stays_with_its_purchase_unless_the_older_one_has_its
 #[test]
 fn a_category_set_after_a_correction_comes_along_with_the_change_back() {
     let (setup, second) = wrong_continued();
+    // The first connection reported the purchase of 4.50 too, so the correction gives it another transaction.
     let (_, new) = setup.correct(second, AGAIN, setup.account, None).unwrap();
     let category = add_spending_category(&setup.path, "Coffee");
-    setup.categorize(setup.counted(new, 499_550)[0], category);
+    setup.categorize(setup.counted(new, 450)[0], category);
 
     setup
         .correct(second, AGAIN, new, Some(setup.account))
         .unwrap();
 
-    assert_eq!(setup.category(setup.account, 499_550), Some(category));
+    assert_eq!(setup.category(setup.account, 450), Some(category));
     assert_eq!(setup.total(), 2_499_550);
+}
+
+#[test]
+fn a_purchase_keeps_its_own_category_on_a_copy_an_earlier_correction_gave_another() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
+    let (earlier, later) = (
+        add_spending_category(&setup.path, "Rent"),
+        add_spending_category(&setup.path, "Hobbies"),
+    );
+    let sent = bought(FIRST_FEED, "one", &[500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    setup.remove(setup.connection, 1);
+    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    setup.continue_account(setup.account, second, AGAIN);
+    let sent = bought(AGAIN, "again", &[500]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 2);
+    setup.categorize(setup.counted(setup.account, 500)[0], earlier);
+    // Two connections reported the purchase, so the correction gives the second one a copy.
+    setup
+        .correct(second, AGAIN, setup.account, Some(other))
+        .unwrap();
+    let copy = setup.counted(other, 500);
+    assert_eq!(setup.category(other, 500), Some(earlier));
+    setup
+        .correct(second, AGAIN, other, Some(setup.account))
+        .unwrap();
+    setup.remove(second, 3);
+    let third = add_connection(&setup.path, "item-3", "sentinel-access-token-3");
+    setup.continue_account(setup.account, third, "account-third");
+    let sent = bought("account-third", "third", &[500]);
+    setup.send(third, "item-3", update(sent, vec![], &[], "e1"), 4);
+    setup.categorize(setup.counted(setup.account, 500)[0], later);
+
+    setup
+        .correct(third, "account-third", setup.account, Some(other))
+        .unwrap();
+
+    assert_eq!(setup.counted(other, 500), copy);
+    assert_eq!(setup.category(other, 500), Some(later));
+    assert_eq!(setup.category(setup.account, 500), Some(later));
+    assert_eq!(setup.total(), 1_000);
+}
+
+#[test]
+fn a_purchase_the_first_connection_withdrew_counts_once_through_a_change_and_the_change_back() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
+    let (earlier, later) = (
+        add_spending_category(&setup.path, "Rent"),
+        add_spending_category(&setup.path, "Hobbies"),
+    );
+    let sent = bought(FIRST_FEED, "one", &[500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    setup.categorize(setup.counted(setup.account, 500)[0], earlier);
+    for (from, to) in [(setup.account, other), (other, setup.account)] {
+        setup
+            .correct(setup.connection, FIRST_FEED, from, Some(to))
+            .unwrap();
+    }
+    setup.apply(update(vec![], vec![], &["one-0"], "c2"), 1);
+    assert_eq!(setup.total(), 0);
+    setup.remove(setup.connection, 2);
+    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    setup.continue_account(setup.account, second, AGAIN);
+    let sent = bought(AGAIN, "again", &[500]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 3);
+    setup.categorize(setup.counted(setup.account, 500)[0], later);
+
+    // Only the second connection still reports the purchase, so it counts in the account of that connection alone (ADR-0023 decision 29).
+    for (from, to) in [(setup.account, other), (other, setup.account)] {
+        let (batch, _) = setup.correct(second, AGAIN, from, Some(to)).unwrap();
+        assert_eq!(setup.counted(to, 500).len(), 1);
+        assert_eq!(setup.counted(from, 500).len(), 0);
+        assert_eq!((setup.total_of(to), setup.total_of(from)), (500, 0));
+        assert_eq!(setup.total(), 500);
+        assert_eq!(setup.category(to, 500), Some(later));
+        setup.refuses_to_undo(batch.unwrap());
+    }
+}
+
+#[test]
+fn a_purchase_one_connection_reported_keeps_its_transaction_and_the_category_set_last() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
+    let (first, last) = (
+        add_spending_category(&setup.path, "Rent"),
+        add_spending_category(&setup.path, "Hobbies"),
+    );
+    let sent = bought(FIRST_FEED, "one", &[500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    let purchase = setup.counted(setup.account, 500);
+    setup.categorize(purchase[0], first);
+    setup
+        .correct(setup.connection, FIRST_FEED, setup.account, Some(other))
+        .unwrap();
+    assert_eq!(setup.counted(other, 500), purchase);
+    assert_eq!(setup.category(other, 500), Some(first));
+    let changed = bought(FIRST_FEED, "one", &[600]);
+    setup.apply(update(vec![], changed, &[], "c2"), 1);
+    setup.categorize(purchase[0], last);
+
+    setup
+        .correct(setup.connection, FIRST_FEED, other, Some(setup.account))
+        .unwrap();
+
+    assert_eq!(setup.counted(setup.account, 600), purchase);
+    assert_eq!(setup.category(setup.account, 600), Some(last));
+    assert_eq!(setup.total(), 600);
+}
+
+#[test]
+fn a_purchase_changed_since_returns_to_the_transaction_it_had_in_the_account() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
+    setup.import_into_any(other, &[500]);
+    let category = add_spending_category(&setup.path, "Rent");
+    let sent = bought(FIRST_FEED, "one", &[500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    let changed = bought(FIRST_FEED, "one", &[600]);
+    setup.apply(update(vec![], changed, &[], "c2"), 1);
+    let first = setup.counted(setup.account, 600);
+    setup.categorize(first[0], category);
+    // The purchase joins the file's copy in the other account and leaves it with the change, so it has a second transaction there.
+    setup
+        .correct(setup.connection, FIRST_FEED, setup.account, Some(other))
+        .unwrap();
+    assert_ne!(setup.counted(other, 600), first);
+    assert_eq!((setup.total_of(other), setup.total()), (1_100, 1_100));
+
+    setup
+        .correct(setup.connection, FIRST_FEED, other, Some(setup.account))
+        .unwrap();
+
+    assert_eq!(setup.counted(setup.account, 600), first);
+    assert_eq!(setup.category(setup.account, 600), Some(category));
+    assert_eq!(setup.total_of(setup.account), 600);
+    assert_eq!((setup.total_of(other), setup.total()), (500, 1_100));
+}
+
+#[test]
+fn a_correction_of_a_purchase_with_no_category_journals_no_category() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    let sent = bought(FIRST_FEED, "one", &[500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    let first = setup.counted(setup.account, 500);
+    setup.apply(update(vec![], vec![], &["one-0"], "c2"), 1);
+    setup.remove(setup.connection, 2);
+    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    setup.continue_account(setup.account, second, AGAIN);
+    let sent = bought(AGAIN, "again", &[500]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 3);
+    assert_eq!(setup.counted(setup.account, 500), first);
+
+    let (batch, new) = setup.correct(second, AGAIN, setup.account, None).unwrap();
+
+    // The purchase has another transaction now, and the one it left counts no longer.
+    assert_eq!(setup.counted(new, 500).len(), 1);
+    assert_ne!(setup.counted(new, 500), first);
+    assert_eq!(
+        (setup.total_of(new), setup.total_of(setup.account)),
+        (500, 0)
+    );
+    assert_eq!(setup.category(new, 500), None);
+    let entries: i64 = setup
+        .raw()
+        .query_row(
+            "SELECT count(*) FROM journal_entries WHERE batch_id = ?1 AND field = 'category'",
+            [batch.unwrap().0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(entries, 0);
 }
 
 #[test]
@@ -1893,21 +2076,21 @@ fn the_answer_names_another_account_that_reported_the_same_purchase() {
 }
 
 #[test]
-fn the_answer_names_a_third_account_that_reported_the_purchase_with_another_amount() {
-    let (setup, other) = repaired(&[500]);
-    let third = add_closed_account(&setup.path, "Third", "First Bank", "3333");
-    setup.leave_by_an_earlier_connection(third, setup.connection, "account-savings");
-    let changed = bought(NEW_FEED, "one", &[600]);
-    setup.apply(update(changed, vec![], &[], "c2"), 1);
+fn the_answer_names_an_account_the_bank_moved_a_purchase_from_with_another_amount() {
+    let setup = setup();
     let bank = setup.connection;
-    setup
-        .correct(bank, NEW_FEED, setup.account, Some(other))
-        .unwrap();
+    let card = add_account(&setup.path, bank, SAVINGS);
+    let sent = bought(FIRST_FEED, "one", &[500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    let moved = bought(SAVINGS, "one", &[600]);
+    setup.apply(update(moved, vec![], &[], "c2"), 1);
+    assert_eq!((setup.total(), setup.total_of(card)), (600, 600));
 
-    let (_, corrected) = setup.corrected(bank, NEW_FEED, other, Some(third)).unwrap();
+    let (_, corrected) = setup.corrected(bank, SAVINGS, card, None).unwrap();
 
     assert_eq!(ids(&corrected.unsure), [setup.account]);
-    assert_eq!((setup.total(), setup.total_of(third)), (600, 600));
+    let new = corrected.account;
+    assert_eq!((setup.total(), setup.total_of(new)), (600, 600));
 }
 
 #[test]
