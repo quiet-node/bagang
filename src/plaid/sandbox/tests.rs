@@ -1,8 +1,8 @@
 //! Offline tests of the Sandbox helpers: the scrubber, the recorder, the Sandbox-only calls, the key check, the by-hand run's checks before it starts, and the lines a run prints. No test here calls the network or reads a real key.
 
 use super::{
-    Fail, Leg, RecordError, Recorder, accounted, by_hand_setup, count_code, empty,
-    first_sync_lines, is_sub_cent, line, open_line, sandbox_keys, scrub, sub_cent_refusals,
+    DYNAMIC, Fail, Leg, RecordError, Recorder, accounted, by_hand_setup, count_code, counted_line,
+    empty, first_sync_lines, is_sub_cent, line, open_line, sandbox_keys, scrub, sub_cent_refusals,
     unreadable_cause, unreadable_lines,
 };
 use crate::key_file::{self, PlaidKeys};
@@ -505,7 +505,7 @@ async fn the_sandbox_calls_send_what_plaid_documents_and_read_the_answer() {
     ])
     .await;
     let client = fake.client();
-    let public_token = client.sandbox_public_token().await.unwrap();
+    let public_token = client.sandbox_public_token(DYNAMIC).await.unwrap();
     assert_eq!(public_token.expose(), "public-sandbox-77ab");
     assert_eq!(format!("{public_token:?}"), "[redacted]");
     client.sandbox_reset_login(&access_token()).await.unwrap();
@@ -742,6 +742,8 @@ fn every_leg_line_is_one_the_workflow_prints() {
         Leg::UnreadableCause,
         Leg::UnreadableCauseCount,
         Leg::RefusedSubCent,
+        Leg::TrialBank,
+        Leg::TrialOauthBank,
         Leg::Remove,
         Leg::Record,
     ];
@@ -769,6 +771,8 @@ fn every_leg_line_is_one_the_workflow_prints() {
             "LEG unreadable_cause ok",
             "LEG unreadable_cause_count ok",
             "LEG refused_sub_cent ok",
+            "LEG trial_bank ok",
+            "LEG trial_oauth_bank ok",
             "LEG remove ok",
             "LEG record ok"
         ]
@@ -1035,6 +1039,19 @@ fn only_sub_cent_refusals_pass_and_the_first_sync_prints_how_many() {
         first_sync_lines(&Err(Fail::new("UNREADABLE_MISSING_NAME"))),
         ["LEG first_sync fail UNREADABLE_MISSING_NAME"]
     );
+    // A trial's one line says that it refused nothing, too.
+    for (refused, expected) in [
+        (Ok(0), "LEG trial_bank ok N_0"),
+        (Ok(35), "LEG trial_bank ok N_35"),
+        (
+            Err(Fail::new("UNREADABLE_MISSING_NAME")),
+            "LEG trial_bank fail UNREADABLE_MISSING_NAME",
+        ),
+    ] {
+        let line = counted_line(Leg::TrialBank, &refused);
+        assert_eq!(line, expected);
+        assert!(printable(&line), "{line}");
+    }
 }
 
 #[test]
