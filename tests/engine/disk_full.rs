@@ -6,7 +6,8 @@ use crate::common::{
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -63,8 +64,7 @@ impl Disk {
     }
 }
 
-/// What the owner would lose: every row of every table, and every backup by its path.
-#[derive(Debug, PartialEq)]
+/// What the owner would lose: every row of every table that holds the owner's records, and every backup by its path.
 struct Held {
     rows: BTreeMap<String, Vec<Vec<Value>>>,
     backups: BTreeMap<PathBuf, Vec<u8>>,
@@ -77,7 +77,11 @@ fn held(folders: &Folders) -> Held {
     )
     .unwrap();
     let tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+        // The engine records each run of a job in `scheduled_jobs`, a failed backup too, and SQLite keeps statistics in tables of its own.
+        .prepare(
+            "SELECT name FROM sqlite_schema
+             WHERE type = 'table' AND name <> 'scheduled_jobs' AND name NOT GLOB 'sqlite_*'",
+        )
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -110,6 +114,17 @@ fn held(folders: &Folders) -> Held {
         rows: rows.collect(),
         backups,
     }
+}
+
+/// Checks that `after` holds what `before` held, and names each table or backup that changed.
+#[track_caller]
+fn assert_same<K: Ord + Debug, V: PartialEq>(after: &BTreeMap<K, V>, before: &BTreeMap<K, V>) {
+    let changed: BTreeSet<&K> = after
+        .keys()
+        .chain(before.keys())
+        .filter(|key| after.get(key) != before.get(key))
+        .collect();
+    assert!(changed.is_empty(), "changed: {changed:?}");
 }
 
 /// The names of the backups that three earlier restores made, as many as are kept.
@@ -245,7 +260,8 @@ fn refuses(operation: &str, fault: Fault) {
             .backups
             .retain(|path, _| before.backups.contains_key(path) || !is_before_restore(path));
     }
-    assert_eq!(after, before);
+    assert_same(&after.rows, &before.rows);
+    assert_same(&after.backups, &before.backups);
     setup.assert_serves();
     setup.disk.free();
 
@@ -384,8 +400,7 @@ fn a_restore_refused_at_its_last_step_keeps_the_changes_in_the_write_ahead_file(
     });
     let answer = ask(&setup.folders, "restore", &setup.file());
     reading.join().unwrap();
-    let after = held(&setup.folders);
-    assert_eq!(after.rows, before.rows, "{answer:?}");
+    assert_same(&held(&setup.folders).rows, &before.rows);
     assert_disk_full(&answer, &setup.folders.data);
     setup.assert_serves();
     setup.disk.free();
@@ -422,7 +437,7 @@ fn a_restore_ended_at_its_last_step_keeps_the_changes_in_the_write_ahead_file() 
     disk.free();
 
     let _server = Server::start(&folders);
-    assert_eq!(held(&folders).rows, before.rows);
+    assert_same(&held(&folders).rows, &before.rows);
 }
 
 #[test]
@@ -432,7 +447,9 @@ fn a_restore_is_refused_while_another_program_holds_changes_in_the_write_ahead_f
     let before = held(&setup.folders);
     let answer = ask(&setup.folders, "restore", &setup.file());
     assert_eq!(answer.status, 500, "{answer:?}");
-    assert_eq!(held(&setup.folders), before);
+    let after = held(&setup.folders);
+    assert_same(&after.rows, &before.rows);
+    assert_same(&after.backups, &before.backups);
     setup.assert_serves();
     assert!(
         logs(&setup.folders).contains("another program is using the database"),
