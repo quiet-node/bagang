@@ -1,6 +1,6 @@
 //! Restore (ADR-0017 decision 15, ADR-0007 decision 10): replace the database with a checked backup made by the engine, safely.
 //!
-//! The steps, in order: copy the backup to a temporary file in the data folder and check the copy, so the file put in place is the file checked; stop every connection thread after the jobs already queued, so no change reported as saved is lost; move the changes still in the write-ahead file into the database file; upgrade the copy, and carry forward what a restore must never undo (removed keys, used key names, batch identifiers); back up the current database; remove the old write-ahead files; rename the temporary file over the database and sync the folder; remove the oldest backups made by earlier restores; open the write connection before the readers. Jobs submitted meanwhile wait in the queues and run on the restored database.
+//! The steps, in order: copy the backup to a temporary file in the data folder and check the copy, so the file put in place is the file checked; stop every connection thread after the jobs already queued, so no change reported as saved is lost; move the changes still in the write-ahead file into the database file; upgrade the copy, and carry forward what a restore must never undo (removed keys, used key names, batch identifiers); back up the current database; move any change saved since into the database file; remove the old write-ahead files; rename the temporary file over the database and sync the folder; remove the oldest backups made by earlier restores; open the write connection before the readers. Jobs submitted meanwhile wait in the queues and run on the restored database.
 
 use super::backup::{
     BackupError, Kind, Temporary, passes_quick_check, prune, safety_backup, sync_folder,
@@ -304,6 +304,7 @@ impl Database {
                 connections: unaccepted,
             });
         }
+        // `replace` does this again. Done here first, a full disk or another program refuses the restore before it makes a backup.
         fold(&self.path).map_err(|error| self.not_written(error))?;
         prepare(&prepared.0, &carried, now, self.steps).map_err(|error| self.not_written(error))?;
         fs::File::open(&prepared.0)
@@ -762,7 +763,7 @@ fn prepare(
     Ok(())
 }
 
-/// Moves every change still in the write-ahead file of the database at `database` into the database file. The last connection to close does so too, but goes on without it when the disk is full or another program is using the database, and `replace` removes the write-ahead file before it can know that its rename succeeds.
+/// Moves every change still in the write-ahead file of the database at `database` into the database file. The last connection to close does so too, but goes on without it when the disk is full or another program is using the database.
 fn fold(database: &Path) -> Result<(), StorageError> {
     let conn = connection::open(database, Role::Writer)?;
     let (busy, written, moved): (i64, i64, i64) =
@@ -777,8 +778,9 @@ fn fold(database: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Puts the prepared file `prepared` in place of the database at `database`, which holds every change of its write-ahead file since `fold`: removes the write-ahead files first, so the new file is never paired with them, and renames.
+/// Puts the prepared file `prepared` in place of the database at `database`: moves the changes of the write-ahead file into the database, as another program may have saved some since the restore began and the rename may fail; removes the write-ahead files, so the new file is never paired with them; and renames.
 pub(super) fn replace(database: &Path, prepared: &Path) -> Result<(), StorageError> {
+    fold(database)?;
     for suffix in ["-wal", "-shm"] {
         let mut name = database.as_os_str().to_owned();
         name.push(suffix);

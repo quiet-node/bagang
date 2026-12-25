@@ -1,4 +1,4 @@
-use super::{LostConnection, RestoreError, replace};
+use super::{LostConnection, RestoreError, fold, replace};
 use crate::plaid::Environment;
 use crate::storage::backup::{Kind, back_up, before_upgrade};
 use crate::storage::keys::Key;
@@ -230,6 +230,60 @@ fn the_new_file_is_never_paired_with_the_old_write_ahead_files() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(values, [42]);
+}
+
+/// The numbers in the table `t` of the database at `file`.
+fn numbers(file: &Path) -> Vec<i64> {
+    Connection::open(file)
+        .unwrap()
+        .prepare("SELECT x FROM t ORDER BY x")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A database at `file` that another program has open, with its changes only in the write-ahead file.
+fn open_elsewhere(file: &Path) -> Connection {
+    let other = Connection::open(file).unwrap();
+    other
+        .execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1), (2);",
+        )
+        .unwrap();
+    other
+}
+
+#[test]
+fn a_change_another_program_saves_just_before_a_replacement_that_fails_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(DATABASE_FILE);
+    let other = open_elsewhere(&file);
+    fold(&file).unwrap();
+    other.execute("INSERT INTO t VALUES (3)", []).unwrap();
+
+    replace(&file, &dir.path().join("missing")).unwrap_err();
+
+    assert_eq!(numbers(&file), [1, 2, 3]);
+}
+
+#[test]
+fn the_new_file_is_never_paired_with_write_ahead_files_another_program_has_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(DATABASE_FILE);
+    let _other = open_elsewhere(&file);
+    let prepared = dir.path().join("prepared");
+    Connection::open(&prepared)
+        .unwrap()
+        .execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (42);")
+        .unwrap();
+
+    replace(&file, &prepared).unwrap();
+
+    assert_eq!(names(dir.path()), [DATABASE_FILE]);
+    assert_eq!(numbers(&file), [42]);
 }
 
 #[tokio::test]
