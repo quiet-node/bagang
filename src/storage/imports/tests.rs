@@ -2,7 +2,7 @@ use super::{Format, ImportId, Imported, ImportedRow};
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::storage::testing::{
-    StoredFileLink, batches, entries, file_imports, file_links, transactions,
+    StoredFileLink, batches, entries, file_imports, file_links, transactions, transactions_on,
 };
 use crate::storage::{
     AccountId, Actor, Applied, DATABASE_FILE, Database, Mode, NewBatch, Opened, Operation,
@@ -1587,7 +1587,11 @@ fn a_sync_links_the_copy_a_live_source_still_reports_before_an_older_one() {
 
 /// Each provider link as (transaction, identifier, live), in the order stored.
 fn provider_links(path: &Path) -> Vec<(i64, String, bool)> {
-    let conn = rusqlite::Connection::open(path).unwrap();
+    provider_links_on(&rusqlite::Connection::open(path).unwrap())
+}
+
+/// [`provider_links`], read on `conn`.
+fn provider_links_on(conn: &rusqlite::Connection) -> Vec<(i64, String, bool)> {
     let mut statement = conn
         .prepare(
             "SELECT transaction_id, source_identifier, removed_at IS NULL FROM transaction_links
@@ -6296,7 +6300,12 @@ type Held = (
 
 /// Each transaction's category and what set it, by its identifier.
 fn categories(path: &Path) -> std::collections::BTreeMap<i64, Held> {
-    transactions(path)
+    categories_on(&rusqlite::Connection::open(path).unwrap())
+}
+
+/// [`categories`], read on `conn`.
+fn categories_on(conn: &rusqlite::Connection) -> std::collections::BTreeMap<i64, Held> {
+    transactions_on(conn)
         .into_iter()
         .map(|stored| {
             (
@@ -6312,8 +6321,7 @@ fn categories(path: &Path) -> std::collections::BTreeMap<i64, Held> {
 }
 
 /// The transactions of the work queue, only the pending ones when `pending`, in the order stored.
-fn work_queue(path: &Path, pending: bool) -> Vec<i64> {
-    let conn = rusqlite::Connection::open(path).unwrap();
+fn work_queue(conn: &rusqlite::Connection, pending: bool) -> Vec<i64> {
     let mut statement = conn
         .prepare(
             "SELECT work_queue.id FROM work_queue JOIN transactions ON transactions.id = work_queue.id
@@ -6328,8 +6336,10 @@ fn work_queue(path: &Path, pending: bool) -> Vec<i64> {
 }
 
 /// Each posted transaction, by its identifier, with its (amount, day) and whether it is counted.
-fn counted_by_id(path: &Path) -> std::collections::BTreeMap<i64, ((i64, u8), bool)> {
-    transactions(path)
+fn counted_by_id(
+    conn: &rusqlite::Connection,
+) -> std::collections::BTreeMap<i64, ((i64, u8), bool)> {
+    transactions_on(conn)
         .into_iter()
         .filter(|stored| stored.state == "posted")
         .map(|stored| {
@@ -6438,8 +6448,9 @@ fn agent_undo(
 }
 
 /// Each batch whose undo stands: undone by a batch whose own undo does not stand.
-fn standing_undone(path: &Path) -> std::collections::BTreeSet<crate::storage::BatchId> {
-    let conn = rusqlite::Connection::open(path).unwrap();
+fn standing_undone(
+    conn: &rusqlite::Connection,
+) -> std::collections::BTreeSet<crate::storage::BatchId> {
     let mut statement = conn
         .prepare("SELECT id, undone_by_batch_id FROM batches ORDER BY id DESC")
         .unwrap();
@@ -6460,12 +6471,11 @@ fn standing_undone(path: &Path) -> std::collections::BTreeSet<crate::storage::Ba
 
 /// The links of `transaction` that belong to anything but the purchase that `connection` reports under `identifier`: those of a file import, excluded or not, or of another provider connection, whatever the state of its link, and the live ones of `connection` under another identifier.
 fn other_source_links(
-    path: &Path,
+    conn: &rusqlite::Connection,
     transaction: i64,
     connection: crate::storage::ConnectionId,
     identifier: &str,
 ) -> std::collections::BTreeSet<i64> {
-    let conn = rusqlite::Connection::open(path).unwrap();
     let mut statement = conn
         .prepare(
             "SELECT id FROM transaction_links
@@ -6485,10 +6495,12 @@ fn other_source_links(
 
 /// The one count a query of the database returns.
 fn count(path: &Path, sql: &str) -> i64 {
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .query_row(sql, [], |row| row.get(0))
-        .unwrap()
+    count_on(&rusqlite::Connection::open(path).unwrap(), sql)
+}
+
+/// [`count`], read on `conn`.
+fn count_on(conn: &rusqlite::Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
 /// A source of the property test: a provider's feed by its connection and the provider's identifier for the account, or a file import by its identifier.
@@ -6597,18 +6609,21 @@ impl Model {
 }
 
 /// Checks that the count at `path` holds, for each amount and day, exactly as many transactions as the live source in `model` that reports the most of them, by [`expected_counts`]: no purchase is counted more often than a live source reports it, and none is left out (#212). `after` names the step, for a failure. Each live source also has live links to exactly as many transactions of each amount and day as it reports.
-fn check_counts(path: &Path, model: &Model, after: &str) -> Result<(), TestCaseError> {
+fn check_counts(
+    conn: &rusqlite::Connection,
+    model: &Model,
+    after: &str,
+) -> Result<(), TestCaseError> {
     let expected = expected_counts(&model.reports);
-    let conn = rusqlite::Connection::open(path).unwrap();
     let mut reports = model.reports.clone();
     reports.retain(|_, counts| !counts.is_empty());
     prop_assert_eq!(
-        linked_counts(&conn),
+        linked_counts(conn),
         reports,
         "each live source has a live link to as many transactions as it reports, {}",
         after
     );
-    let counted = counted_counts(&conn);
+    let counted = counted_counts(conn);
     let keys: std::collections::BTreeSet<_> =
         expected.keys().chain(counted.keys()).copied().collect();
     for key in keys {
@@ -6628,13 +6643,13 @@ fn check_counts(path: &Path, model: &Model, after: &str) -> Result<(), TestCaseE
 
 /// Checks the count at `path` against bounds that hold whichever equal purchase the engine takes a report to be of, so they need no link to be right: for each amount and day, at least as many transactions are counted as the account's feed, or a live import, itself reports, and at most as many as all sources report together; and no more transactions are counted than there are reports. `feed` is what the account's feed reports, and `older` holds, for each posted purchase of an earlier feed that the provider did not remove by its own identifier, every (amount, day) its report can stand at. No source has two live links to one transaction. `after` names the step, for a failure.
 fn check_bounds(
-    path: &Path,
+    conn: &rusqlite::Connection,
     feed: &Counts,
     older: &[&std::collections::BTreeSet<(i64, u8)>],
     imports: &[Import],
     after: &str,
 ) -> Result<(), TestCaseError> {
-    let counted = counted_counts(&rusqlite::Connection::open(path).unwrap());
+    let counted = counted_counts(conn);
     let live: Vec<&Counts> = std::iter::once(feed)
         .chain(
             imports
@@ -6677,8 +6692,8 @@ fn check_bounds(
         after
     );
     prop_assert_eq!(
-        count(
-            path,
+        count_on(
+            conn,
             "SELECT count(*) FROM (
                  SELECT 1 FROM live_transaction_links
                  GROUP BY transaction_id, provider_connection_id, provider_account, file_import_id HAVING count(*) > 1
@@ -6909,7 +6924,7 @@ fn follow_hint(
     follow(&database, &copy, &mut model, refused, error, 0)?;
     drop(database);
     check_counts(
-        &copy,
+        &rusqlite::Connection::open(&copy).unwrap(),
         &model,
         &format!("{after}, once the hint of its refusal is followed"),
     )
@@ -6923,26 +6938,31 @@ type CountedState = (
 
 /// What the undo of an exclusion must give back: every transaction, with its category, and every live link. The links that ended stay as history.
 fn counted_state(path: &Path) -> CountedState {
-    let mut links = provider_links(path);
-    links.retain(|link| link.2);
-    links.sort();
-    (transactions(path), links)
+    counted_state_on(&rusqlite::Connection::open(path).unwrap())
 }
 
-/// Undoes `exclusions`, the last batches, each with the state before it, on copies of the database at `path`. Undone newest first, each gives back the state before it. Undone in any order that [`undo_orders`] lists, they give back the state before all of them.
+/// [`counted_state`], read on `conn`.
+fn counted_state_on(conn: &rusqlite::Connection) -> CountedState {
+    let mut links = provider_links_on(conn);
+    links.retain(|link| link.2);
+    links.sort();
+    (transactions_on(conn), links)
+}
+
+/// Undoes `exclusions`, the last batches, each with the state before it, on copies of the database `conn` is open on. Undone newest first, each gives back the state before it. Undone in any other order that [`undo_orders`] lists, they give back the state before all of them.
 fn undo_gives_back(
-    path: &Path,
+    conn: &rusqlite::Connection,
     exclusions: &[(crate::storage::BatchId, CountedState)],
 ) -> Result<(), TestCaseError> {
     let newest_first: Vec<_> = exclusions.iter().rev().collect();
-    undone_in_order(path, &newest_first, |undone| Some(&newest_first[undone].1))?;
-    if exclusions.len() > 1 {
-        for order in undo_orders(exclusions.len()) {
-            let order: Vec<_> = order.into_iter().map(|place| &exclusions[place]).collect();
-            undone_in_order(path, &order, |undone| {
-                (undone + 1 == exclusions.len()).then_some(&exclusions[0].1)
-            })?;
-        }
+    undone_in_order(conn, &newest_first, |undone| Some(&newest_first[undone].1))?;
+    let mut other_orders = undo_orders(exclusions.len());
+    other_orders.retain(|order| !order.iter().rev().copied().eq(0..exclusions.len()));
+    for order in other_orders {
+        let order: Vec<_> = order.into_iter().map(|place| &exclusions[place]).collect();
+        undone_in_order(conn, &order, |undone| {
+            (undone + 1 == exclusions.len()).then_some(&exclusions[0].1)
+        })?;
     }
     Ok(())
 }
@@ -6968,34 +6988,29 @@ fn undo_orders(count: usize) -> Vec<Vec<usize>> {
     })
 }
 
-/// Undoes the exclusions of `order` one after another on a copy of the database at `path`, and checks after each, given its place, that the copy holds the state `expected` names, if any.
+/// Undoes the exclusions of `order` one after another on a copy of the database `conn` is open on, and checks after each, given its place, that the copy holds the state `expected` names, if any.
 fn undone_in_order<'state>(
-    path: &Path,
+    conn: &rusqlite::Connection,
     order: &[&(crate::storage::BatchId, CountedState)],
     expected: impl Fn(usize) -> Option<&'state CountedState>,
 ) -> Result<(), TestCaseError> {
     let dir = tempfile::tempdir().unwrap();
     let copy = dir.path().join(DATABASE_FILE);
-    rusqlite::Connection::open(path)
-        .unwrap()
-        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+    conn.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
         .unwrap();
-    let Opened::Ready(database) = open(&copy).unwrap() else {
-        panic!("a copy is never newer");
-    };
+    let mut copy =
+        crate::storage::connection::open(&copy, crate::storage::connection::Role::Writer).unwrap();
     for (undone, (exclusion, _)) in order.iter().enumerate() {
-        let exclusion = *exclusion;
-        let (_, answer) = database
-            .write(owner(Operation::Undo), Mode::Save, move |journal| {
-                journal.owner_undo(exclusion)
+        let batch = owner(Operation::Undo);
+        let (_, answer) =
+            crate::storage::journal::write_batch(&mut copy, &batch, Mode::Save, |journal| {
+                journal.owner_undo(*exclusion)
             })
-            .blocking_recv()
-            .unwrap()
             .map_err(|error| TestCaseError::fail(format!("the undo was refused: {error:?}")))?;
         if let Some(expected) = expected(undone) {
             prop_assert!(answer.left.is_empty(), "{:?}", answer.left);
             prop_assert_eq!(
-                &counted_state(&copy),
+                &counted_state_on(&copy),
                 expected,
                 "the undo of exclusions gives back every category and every live link"
             );
@@ -7675,8 +7690,7 @@ fn sent_from(
 }
 
 /// The identifiers of the older reports of the purchase that `feed` links live under `identifier`: the live links to its transaction from a removed connection, or from an ended feed of the same connection. A removal by `feed` ends them too, and a correction takes them along (ADR-0006 decision 14, ADR-0013 decision 13).
-fn older_reports(path: &Path, feed: &TestFeed, identifier: &str) -> Vec<String> {
-    let conn = rusqlite::Connection::open(path).unwrap();
+fn older_reports(conn: &rusqlite::Connection, feed: &TestFeed, identifier: &str) -> Vec<String> {
     let mut statement = conn
         .prepare(
             "SELECT old.source_identifier FROM transaction_links AS own
@@ -7719,6 +7733,8 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
     let setup = setup();
     let mut bank = setup.bank();
     let key = agent_key(&setup.path);
+    // Every look at the data between the steps: opening a connection reads the whole schema again.
+    let conn = rusqlite::Connection::open(&setup.path).unwrap();
     let mut provided: Vec<Provided> = Vec::new();
     // The number of the account's feed, the newest one.
     let mut current = 0;
@@ -7755,9 +7771,9 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                 | Step::Include(_)
                 | Step::Modify(..)
         );
-        let links_before = provider_links(&setup.path).len();
-        let categories_before = categories(&setup.path);
-        let counted_before = counted_by_id(&setup.path);
+        let links_before = provider_links_on(&conn).len();
+        let categories_before = categories_on(&conn);
+        let counted_before = counted_by_id(&conn);
         // What the sources report and the owner's steps stand for before this step, for the hint of a refusal.
         if !matches!(step, Step::Exclude(_)) {
             standing.clear();
@@ -7797,7 +7813,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                     let removed = provided[place].0.clone();
                     // An ended feed's removal ends only its own report.
                     if provided[place].3 && provided[place].4 == current {
-                        let ended = older_reports(&setup.path, &feeds[current], &removed);
+                        let ended = older_reports(&conn, &feeds[current], &removed);
                         set_reported(&mut provided, &ended, false);
                         ended_along.insert(place, ended);
                     }
@@ -7834,7 +7850,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                     let place = reported[removed % reported.len()];
                     let old = provided[place].0.clone();
                     let key = provided[place].1;
-                    let ended = older_reports(&setup.path, &feeds[current], &old);
+                    let ended = older_reports(&conn, &feeds[current], &old);
                     provided[place].3 = false;
                     let id = format!("p-{}", provided.len());
                     provided.push((id.clone(), key, true, true, current));
@@ -7861,7 +7877,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                 if !imports.is_empty() {
                     let place = chosen % imports.len();
                     let import = &mut imports[place];
-                    let before = counted_state(&setup.path);
+                    let before = counted_state_on(&conn);
                     let links = live_provider_links(&setup);
                     // The rows of equal purchases of every file match the same copies first, so the provider's links can always settle and no exclusion is refused (ADR-0006 decision 17).
                     let excluded = setup.exclude(import.0).map_err(|error| {
@@ -7869,7 +7885,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                     })?;
                     if let (Some(batch), true) = excluded {
                         standing.push((batch, before));
-                        undo_gives_back(&setup.path, &standing)?;
+                        undo_gives_back(&conn, &standing)?;
                         // Each undo just gave back the links as they were before the exclusion.
                         moved_back |= live_provider_links(&setup) != links;
                         exclusions.push((batch, place));
@@ -7918,22 +7934,21 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                         .filter(|_| !others.is_empty())
                         .map(|removed| others[removed % others.len()]);
                     let identifier = provided[place].0.clone();
-                    let older = older_reports(&setup.path, &feeds[current], &identifier);
-                    let held = provider_links(&setup.path)
+                    let older = older_reports(&conn, &feeds[current], &identifier);
+                    let held = provider_links_on(&conn)
                         .into_iter()
                         .find(|link| link.1 == identifier && link.2)
                         .unwrap()
                         .0;
                     let others_links =
-                        other_source_links(&setup.path, held, bank.connection, &identifier);
+                        other_source_links(&conn, held, bank.connection, &identifier);
                     let removed_ids: Vec<String> = removed
                         .iter()
                         .map(|removed| provided[*removed].0.clone())
                         .collect();
                     let removed_refs: Vec<&str> = removed_ids.iter().map(String::as_str).collect();
                     if let Some(removed) = removed {
-                        let ended =
-                            older_reports(&setup.path, &feeds[current], &provided[removed].0);
+                        let ended = older_reports(&conn, &feeds[current], &provided[removed].0);
                         set_reported(&mut provided, &ended, false);
                         ended_along.insert(removed, ended);
                         provided[removed].3 = false;
@@ -7964,7 +7979,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                 }
             }
             Step::Correct(chosen) => {
-                let held: Vec<(i64, i64)> = categories(&setup.path)
+                let held: Vec<(i64, i64)> = categories_on(&conn)
                     .into_iter()
                     .filter_map(|(transaction, (category, _, _))| {
                         category.map(|category| (transaction, category))
@@ -7996,7 +8011,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                 }
             }
             Step::Classify(chosen, pending) => {
-                let queue = work_queue(&setup.path, pending);
+                let queue = work_queue(&conn, pending);
                 if !queue.is_empty() {
                     let transaction = TransactionId(queue[chosen % queue.len()]);
                     classified.push(agent_classify(&setup, key, transaction, 1));
@@ -8049,10 +8064,9 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
             .map(|transaction| transaction.1)
             .collect();
         let mut pending_line = Counts::new();
-        for transaction in transactions(path(&setup)) {
+        for transaction in transactions_on(&conn) {
             let day: u8 = transaction.posted_date[8..].parse().unwrap();
-            let live: bool = rusqlite::Connection::open(&setup.path)
-                .unwrap()
+            let live: bool = conn
                 .query_row(
                     "SELECT EXISTS (SELECT 1 FROM live_pending_transactions WHERE id = ?1)",
                     [transaction.id.0],
@@ -8070,8 +8084,8 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
             tally(&pending_reported),
             "the pending line holds the pending transactions a connection not removed reports"
         );
-        let categories_after = categories(&setup.path);
-        let counted_after = counted_by_id(&setup.path);
+        let categories_after = categories_on(&conn);
+        let counted_after = counted_by_id(&conn);
         if let Some((names, held, others_links)) = &corrected {
             // A correction rewrites only a transaction no other source links, whatever the state of that link (ADR-0006 decision 14). A link this update ended does not hold it back, and one it made joined the purchase at its new facts.
             for (transaction, (key, _)) in &counted_after {
@@ -8085,7 +8099,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                         "only the corrected purchase is rewritten"
                     );
                     prop_assert!(
-                        other_source_links(&setup.path, *transaction, bank.connection, &names[0])
+                        other_source_links(&conn, *transaction, bank.connection, &names[0])
                             .is_disjoint(others_links),
                         "{} was rewritten while another source links it",
                         transaction
@@ -8093,7 +8107,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                 }
             }
         }
-        let links = provider_links(&setup.path);
+        let links = provider_links_on(&conn);
         for (place, (transaction, identifier, live)) in links.iter().enumerate().skip(links_before)
         {
             // A live link the step added under an identifier another transaction held before it is a moved link.
@@ -8130,7 +8144,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
                 );
             }
         }
-        let undone = standing_undone(&setup.path);
+        let undone = standing_undone(&conn);
         for (transaction, (_, set_by, _)) in &categories_after {
             prop_assert!(
                 !set_by.is_some_and(|batch| undone.contains(&batch)),
@@ -8175,7 +8189,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
             }
         }
         check_counts(
-            &setup.path,
+            &conn,
             &Model::of(&provided, &feeds, &imports, &exclusions),
             &format!("after step {done}"),
         )?;
@@ -8193,7 +8207,7 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
             .map(|place| &can_stand_at[place])
             .collect();
         check_bounds(
-            &setup.path,
+            &conn,
             &tally(&feed),
             &older,
             &imports,
@@ -8201,8 +8215,8 @@ fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
         )?;
     }
     prop_assert_eq!(
-            count(
-                &setup.path,
+            count_on(
+                &conn,
                 "SELECT count(*) FROM transaction_links JOIN transactions ON transactions.id = transaction_id
                  WHERE state = 'pending' AND file_import_id IS NOT NULL",
             ),
