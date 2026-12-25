@@ -50,7 +50,7 @@ jobs:
             exit 1
           fi
 
-  # No release while a money-loss ticket is open (ADR-0026 decision 29). The build jobs need this one, so nothing is built or published until every such ticket is closed. The workflow runs from the tagged commit, so the script is the one the tag holds.
+  # No release while a money-loss ticket is open (ADR-0026 decision 29). The build jobs need this one, so nothing is built or published until every such ticket is closed, except the ones the script accepts by number. The workflow runs from the tagged commit, so the script is the one the tag holds.
   money-loss:
     name: no open money-loss ticket
     runs-on: ubuntu-latest
