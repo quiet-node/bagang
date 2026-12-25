@@ -3,7 +3,10 @@
 //! The scaling tests are ignored until they have run stable in CI (`cargo test -- --ignored`). The harness test at the end runs every scenario at a small size on each default test run, so the harness cannot rot while they are ignored.
 
 use super::journal::write_batch;
-use super::testing::{add_account, add_connection, add_rule, journal_feed};
+use super::testing::{
+    add_account, add_closed_account, add_connection, add_rule, earlier_connection, journal_feed,
+    name_as,
+};
 use super::upgrade;
 use super::{
     AccountId, Actor, BatchId, CategoryId, Format, ImportedRow, KeyId, Mode, NewBatch, Operation,
@@ -369,15 +372,6 @@ fn correction_along_a_chain(size: usize, budget: u64) -> Outcome {
             account
         })
         .collect();
-    let new = add_account(&bench.path, bank, "account-new");
-    bench
-        .conn
-        .execute(
-            "UPDATE accounts SET closed = 1, provider_connection_id = NULL, provider_account = NULL WHERE id = ?1",
-            [new.0],
-        )
-        .unwrap();
-    journal_feed(&bench.path, new, bank, "account-new");
     bench
         .conn
         .execute(
@@ -385,6 +379,14 @@ fn correction_along_a_chain(size: usize, budget: u64) -> Outcome {
             [],
         )
         .unwrap();
+    let new = add_closed_account(&bench.path, "New", "First Bank", "2222");
+    let earlier = earlier_connection(&bench.path, new, "account-new");
+    database
+        .remove_connection(earlier, now())
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    name_as(&bench.path, earlier, bank);
     for moves in [false, true] {
         let sent = import_rows(size)
             .into_iter()

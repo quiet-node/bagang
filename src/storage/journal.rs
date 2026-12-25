@@ -1,9 +1,10 @@
 //! The change journal (ADR-0003): every change is written with its journal entry, in one transaction, inside a batch.
 
 use super::rules::RuleId;
-use super::sync::{ConnectionId, LinkId, RefusalId, Silent, TransactionId};
+use super::sync::{ConnectionId, LinkId, RefusalId, TransactionId};
 use super::{AccountId, CategoryId, CategoryRequestId, ImportId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use std::collections::BTreeSet;
 
 /// A batch identifier. It only grows, and is never reused (ADR-0003 decision 4).
 #[derive(
@@ -202,8 +203,8 @@ pub(crate) struct Journal<'t> {
     pub(super) now: i64,
     entries: usize,
     settled: bool,
-    /// While a correction says again what a feed said, the feeds nobody spoke for at that moment; `None` in every other batch, where the stored records tell.
-    pub(super) silent: Option<Silent>,
+    /// While a correction says a sync again, the connections that were removed by then; `None` in every other batch, where the stored records tell.
+    pub(super) removed_then: Option<BTreeSet<ConnectionId>>,
 }
 
 impl Journal<'_> {
@@ -336,7 +337,7 @@ fn open_batch<'t>(tx: &'t Transaction<'t>, batch: &NewBatch) -> Result<Journal<'
         now,
         entries: 0,
         settled: false,
-        silent: None,
+        removed_then: None,
     })
 }
 
