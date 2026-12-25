@@ -126,6 +126,8 @@ fn acts() -> impl Strategy<Value = Vec<Act>> {
     prop_oneof![every, two].prop_map(|(connect, first, acts)| [vec![connect, first], acts].concat())
 }
 
+/// A stored account: whether it is closed, and the connection and the bank account it names.
+type Stored = (AccountId, bool, Option<(i64, String)>);
 /// A posted purchase the bank reports or reported: the bank's account and the amount.
 type Posted = (usize, i64);
 /// A stored account's number and an amount.
@@ -351,7 +353,7 @@ impl World {
     }
 
     /// Every stored account: whether it is closed, and the connection and bank account its row names.
-    fn stored(&self) -> Vec<(AccountId, bool, Option<(i64, String)>)> {
+    fn stored(&self) -> Vec<Stored> {
         let conn = Connection::open(&self.setup.path).unwrap();
         let mut statement = conn
             .prepare("SELECT id, closed, provider_connection_id, provider_account FROM accounts")
@@ -1236,7 +1238,7 @@ fn an_equal_purchase_that_a_new_connection_moves_after_the_other_one_counts_besi
         again: false,
     };
     let report = |purchase, side| Word::Report(purchase, side, 0, false);
-    let before = vec![
+    let before = [
         connect([5, 5]),
         Act::Sync(0, vec![report(0, 0), report(2, 0)]),
         Act::Sync(0, vec![report(2, 1)]),
@@ -1285,7 +1287,7 @@ fn two_purchases_of_a_removed_connection_stay_two_when_a_new_connection_moves_on
     };
     let report = |purchase, side| Act::Sync(0, vec![Word::Report(purchase, side, 0, false)]);
     for (other, amount) in [(2, 500), (3, 600)] {
-        let before = vec![
+        let before = [
             connect([5, 5]),
             report(0, 0),
             report(other, 1),
