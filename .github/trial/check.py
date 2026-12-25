@@ -232,6 +232,17 @@ def removed_then(at):
         fail(f"{file}: no history sees the planted fault")
 
 
+def look():
+    """The shortened red seed, its two neighbours and the histories session 375 asked for: the rows written in the file, on main and on the new code."""
+    for variant in ("main", "fin"):
+        for part, count in (("0", 4), ("1", 4)):
+            _, text = run(variant, ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": part, "MODEL_HISTORIES": "kit/look.txt", "MODEL_ALIAS": "1", "MODEL_STEPS": "1"})
+            print(f"== {variant} half {part}", text[:9000], sep="\n")
+            found = re.search(r"histories (\d+), totals compared (\d+), different (\d+)", text)
+            if not found or (int(found[1]), int(found[3])) != (count, 0):
+                fail(f"look on {variant}, half {part}: {found and found[0]}")
+
+
 def against_main(halves, files=None):
     """Every history up to its first correction gives the same totals on main and on the new code after each step."""
     differences = set()
@@ -363,6 +374,7 @@ JOBS = {
     "model": model,
     **{f"rule-{name}": lambda name=name: rule(name) for name in RULES},
     **{f"then-{at}": lambda at=at: removed_then(at) for at in range(6)},
+    "look": look,
     "red-now-waiver": lambda: [red("now", RULES["live"]), green([WAIVER]), red("waived", {WAIVER: "right: [(2, 500), (2, 500)]"})],
     "red-twice": twice,
     "red-stays": lambda: red("stays", {RETURNED: RED_STAYS}),

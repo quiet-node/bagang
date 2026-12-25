@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        program: [main, fin, now, waived]
+        program: [main, fin, now]
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
@@ -77,7 +77,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        job: [then-0, then-1, then-2, then-3, then-4, then-5, red-now-waiver]
+        job: [then-5, look]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

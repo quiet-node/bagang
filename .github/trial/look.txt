@@ -1,0 +1,179 @@
+# seed 5001124 shortened: the removed connection reported two purchases, the new one changes amount and account of one in one update
+connection 1
+new 1 X
+new 1 Y
+name 1
+sync 1 Y/p0/500 Y/p3/600
+= 0 1100
+sync 1 X/p0/500
+= 500 600
+remove 1
+= 500 600
+connection 2
+name 2
+open 1 2 X2
+open 0 2 Y2
+sync 2 X2/c1/600
+= 500 600
+sync 2 Y2/c1/500
+= 1000 0
+
+# the same, but the removed connection never moved its purchase
+connection 1
+new 1 X
+new 1 Y
+name 1
+sync 1 X/p0/500 Y/p3/600
+= 500 600
+remove 1
+= 500 600
+connection 2
+name 2
+open 1 2 X2
+open 0 2 Y2
+sync 2 X2/c1/600
+= 500 600
+sync 2 Y2/c1/500
+= 500 0
+
+# the red case of the run for #433: only the amount changes, in one account
+connection 1
+new 1 X
+name 1
+sync 1 X/a/500 X/b/600
+= 1100
+remove 1
+= 1100
+connection 2
+name 2
+open 0 2 X2
+sync 2 X2/c/500
+= 1100
+sync 2 X2/c/600
+= 1200
+
+# q first, P1 comes back, p again, then q too
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+open 0 1 P1n
+= 200
+sync 1 P1n/P1n.q/100 P1n/P1n.p/100
+= 200
+sync 1 -P1n.p
+= 100
+open 0 1 P1
+= 100
+sync 1 -P1.p
+= 100
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+sync 1 -P1n.q
+= 200
+
+# p first, P1 comes back, p again, then q too
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+open 0 1 P1n
+= 200
+sync 1 P1n/P1n.p/100 P1n/P1n.q/100
+= 200
+sync 1 -P1n.p
+= 100
+open 0 1 P1
+= 100
+sync 1 -P1.p
+= 100
+sync 1 P1/P1.p/100
+= 200
+sync 1 P1/P1.q/100
+= 200
+sync 1 -P1n.q
+= 200
+
+# q first, nothing cancelled
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+open 0 1 P1n
+= 200
+sync 1 P1n/P1n.q/100 P1n/P1n.p/100
+= 200
+open 0 1 P1
+= 200
+sync 1 P1/P1.p/100
+= 200
+sync 1 P1/P1.q/100
+= 200
+sync 1 -P1n.q -P1n.p
+= 200
+
+# q first, P1 comes back with p and q in one update
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+open 0 1 P1n
+= 200
+sync 1 P1n/P1n.q/100 P1n/P1n.p/100
+= 200
+sync 1 -P1n.p
+= 100
+open 0 1 P1
+= 100
+sync 1 P1/P1.p/100 P1/P1.q/100 -P1n.q
+= 200
+
+# q first, still 100: the bank is removed and connected again
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+sync 1 P1/P1.q/100
+= 200
+open 0 1 P1n
+= 200
+sync 1 P1n/P1n.q/100 P1n/P1n.p/100
+= 200
+sync 1 -P1n.p
+= 100
+open 0 1 P1
+= 100
+sync 1 -P1.p
+= 100
+sync 1 P1/P1.p/100
+= 100
+remove 1
+= 100
+connection 2
+open 0 2 Q2
+= 100
+sync 2 Q2/Q2.p/100 Q2/Q2.q/100
+= 200
+name 2
+sync 2 Q2/Q2.p/100
+= 200
