@@ -49,7 +49,7 @@ pub(crate) enum SessionResult {
     Failed { code: Option<PlaidCode> },
     /// A session finished with success.
     Finished {
-        /// The token to exchange, which a connect session gives and a repair session does not.
+        /// The token to exchange, when Plaid's success holds one. A connect needs it; a repair may come with or without one and never exchanges it.
         public_token: Option<Secret>,
         /// Plaid's identifier for the bank signed in to, when it names one.
         institution_id: Option<String>,

@@ -869,6 +869,7 @@ async fn a_repair_finishes_on_the_server_with_no_exchange_and_keeps_the_token() 
 async fn a_repair_plaid_reports_finished_with_no_public_token_is_finished() {
     let mut ended = Vec::new();
     for (name, answer) in successes_without_a_token() {
+        let (captured, _guard) = capture();
         let setup = setup();
         let connection = setup.broken_connection().await;
         let fake = serve_by_path(vec![("/link/token/get", Reply::ok(answer))]).await;
@@ -898,6 +899,13 @@ async fn a_repair_plaid_reports_finished_with_no_public_token_is_finished() {
             needed.is_some(),
             repaired.is_some(),
         ));
+        let logged = captured.text();
+        assert!(
+            logged.contains("a bank connection was repaired"),
+            "{name}: {logged}"
+        );
+        assert!(!logged.contains("sentinel"), "{name}: {logged}");
+        assert!(!logged.contains("Placeholder Bank"), "{name}: {logged}");
     }
     let expected: Vec<_> = successes_without_a_token()
         .into_iter()
@@ -908,13 +916,15 @@ async fn a_repair_plaid_reports_finished_with_no_public_token_is_finished() {
 
 #[tokio::test]
 async fn a_repair_the_owner_left_is_never_finished() {
-    let left = serde_json::json!({"error": null, "metadata": null});
+    let bank = serde_json::json!({"institution_id": "institution-placeholder-1", "name": "Placeholder Bank"});
+    let left = serde_json::json!({"error": null, "metadata": {"institution": bank}});
     for ended in [
         serde_json::json!({"exit": left}),
         serde_json::json!({"on_exit": left}),
         serde_json::json!({"exit": left, "results": {"item_add_results": []}}),
         serde_json::json!({"on_exit": left, "results": {"item_add_results": []}}),
     ] {
+        let (captured, _guard) = capture();
         let setup = setup();
         let connection = setup.broken_connection().await;
         let answer = Reply::ok(finished_session(ended.clone()));
@@ -931,6 +941,52 @@ async fn a_repair_the_owner_left_is_never_finished() {
         );
         let (needed, repaired) = repair_times(&setup.path, connection);
         assert!(needed.is_some() && repaired.is_none(), "{ended}");
+        let logged = captured.text();
+        // The engine writes no line about a sign-in that waits; the HTTP client's own lines show that the log is captured.
+        assert!(logged.contains("hyper_util"), "{ended}: {logged}");
+        assert!(!logged.contains("sentinel"), "{ended}: {logged}");
+        assert!(!logged.contains("Placeholder Bank"), "{ended}: {logged}");
+    }
+}
+
+#[tokio::test]
+async fn a_connect_plaid_reports_both_finished_and_left_is_stored_once() {
+    let bank = serde_json::json!({"institution_id": "institution-placeholder-1", "name": "Placeholder Bank"});
+    for exit in ["exit", "on_exit"] {
+        let (captured, _guard) = capture();
+        let setup = setup();
+        let mut ended = serde_json::json!({
+            "results": {"item_add_results": [{"public_token": PUBLIC_TOKEN, "institution": bank}]}
+        });
+        ended[exit] = serde_json::json!({"error": null, "metadata": null});
+        let fake = serve_by_path(vec![
+            ("/link/token/get", Reply::ok(finished_session(ended))),
+            ("/item/public_token/exchange", exchanged()),
+            ("/accounts/get", accounts()),
+        ])
+        .await;
+        let watcher = setup.watcher(&fake);
+        setup.stored(LATER).await;
+        watcher.resume().await;
+        setup.until(&[("finished", false)]).await;
+        watcher.stop().await;
+        assert_eq!(
+            paths(fake),
+            [
+                "/link/token/get",
+                "/item/public_token/exchange",
+                "/accounts/get"
+            ],
+            "{exit}"
+        );
+        assert_eq!(live_connections(&setup), 1, "{exit}");
+        let logged = captured.text();
+        assert!(
+            logged.contains("a bank connection was stored"),
+            "{exit}: {logged}"
+        );
+        assert!(!logged.contains("sentinel"), "{exit}: {logged}");
+        assert!(!logged.contains("Placeholder Bank"), "{exit}: {logged}");
     }
 }
 
