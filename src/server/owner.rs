@@ -170,7 +170,10 @@ async fn check_restore(
     body: Bytes,
 ) -> Response {
     let result = match request(&body) {
-        Ok(request) => ops::check_restore(&database, Caller::Owner, request, &facts.data_dir).await,
+        Ok(request) => {
+            let now = jiff::Timestamp::now();
+            ops::check_restore(&database, Caller::Owner, request, &facts.data_dir, now).await
+        }
         Err(error) => Err(error),
     };
     answer(result)

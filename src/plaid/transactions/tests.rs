@@ -545,3 +545,35 @@ proptest! {
         prop_assert_eq!(read_amount(&text), Err(Skipped { not_usd: 0, unreadable: 1 }));
     }
 }
+
+/// Each page of an update can hold corrections of purchases the bookmark is about to move past, so those of a later page are kept too: otherwise the purchase would keep its old amount for good.
+#[tokio::test]
+async fn an_accepted_correction_on_every_page_of_an_update_is_kept() {
+    let fake = serve(vec![
+        Reply::ok(page_of(&[], &[("m-1", "3.00")], "cursor-2", true)),
+        Reply::ok(page_of(&[], &[("m-2", "5.25")], "cursor-3", false)),
+    ])
+    .await;
+    let changes = fake
+        .client()
+        .fetch_changes(&access_token(), "cursor-1")
+        .await
+        .unwrap();
+    let corrected: Vec<(&str, i64)> = changes
+        .modified
+        .iter()
+        .map(|t| (t.transaction_id.as_str(), t.amount.count()))
+        .collect();
+    assert_eq!(corrected, [("m-1", 300), ("m-2", 525)]);
+    assert_eq!(changes.cursor, "cursor-3");
+}
+
+#[test]
+fn a_description_is_read_with_its_spaces_and_control_characters_as_sent() {
+    let text = "  CAFE   12\t\u{1b}[31m SHOP  ";
+    let body =
+        page_with("12.34", r#""USD""#).replace(r#""SHOP""#, &serde_json::json!(text).to_string());
+    let page = read_page(body.as_bytes()).unwrap();
+    assert_eq!(page.added.len(), 1);
+    assert_eq!(page.added[0].description.as_received(), text);
+}

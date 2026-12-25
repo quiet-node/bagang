@@ -1,8 +1,11 @@
 use super::{DataFolderError, KEY_FILE, prepare};
 use crate::storage::DATABASE_FILE;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Each permission bit that lets an account other than the owner's open a file or folder.
 const OTHER_ACCOUNT_BITS: [u32; 6] = [0o040, 0o020, 0o010, 0o004, 0o002, 0o001];
@@ -102,4 +105,57 @@ fn a_data_folder_path_that_is_a_file_is_refused() {
     let data = root.path().join("data");
     fs::write(&data, "").unwrap();
     assert!(matches!(prepare(&data), Err(DataFolderError::Io { .. })));
+}
+
+/// Runs the command that `error` prints with `sh`, from the folder `from`.
+fn run_printed_command(error: &DataFolderError, from: &Path) {
+    let message = error.to_string();
+    let (_, command) = message.split_once(": run ").unwrap();
+    let status = Command::new("sh")
+        .args(["-c", command])
+        .current_dir(from)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{command}");
+}
+
+#[test]
+fn the_printed_command_changes_exactly_the_folder_it_names() {
+    let root = tempfile::tempdir().unwrap();
+    let names = ["owner's \"bank\" $HOME data", "owner's", "owners", "data"];
+    for name in names {
+        fs::create_dir(root.path().join(name)).unwrap();
+        set_mode(&root.path().join(name), 0o755);
+    }
+    let error = prepare(&root.path().join(names[0])).unwrap_err();
+    run_printed_command(&error, root.path());
+    let modes = names.map(|name| mode(&root.path().join(name)));
+    assert_eq!(modes, [0o700, 0o755, 0o755, 0o755]);
+}
+
+#[test]
+fn the_printed_command_reads_a_leading_dash_as_part_of_the_path() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("-R data");
+    fs::create_dir(&data).unwrap();
+    set_mode(&data, 0o755);
+    let error = DataFolderError::Exposed {
+        path: PathBuf::from("-R data"),
+        mode: 0o755,
+        fix: 0o700,
+    };
+    run_printed_command(&error, root.path());
+    assert_eq!(mode(&data), 0o700);
+}
+
+#[test]
+fn a_path_that_is_not_utf_8_gets_the_mode_to_set_and_no_command() {
+    let error = DataFolderError::Exposed {
+        path: PathBuf::from(OsStr::from_bytes(b"bank-\xff")),
+        mode: 0o755,
+        fix: 0o700,
+    };
+    let message = error.to_string();
+    assert!(message.contains("set its mode to 700"), "{message}");
+    assert!(!message.contains("chmod"), "{message}");
 }
