@@ -17,8 +17,8 @@ else
     exit 1
   fi
   mapfile -t names < report/part.txt
-  # The log goes to the screen while the tests run, so a part that is cut off still shows when each test ended and which long ones had not.
-  PROPTEST_CASES=10000 cargo test --locked -- --color never --exact "${names[@]}" 2>&1 | tee report/test.log || rc=$?
+  # A failed test program does not stop the later ones, so every test of the part has a result. The log goes to the screen while the tests run, so a part that is cut off still shows when each test ended and which long ones had not.
+  PROPTEST_CASES=10000 cargo test --locked --no-fail-fast -- --color never --exact "${names[@]}" 2>&1 | tee report/test.log || rc=$?
 fi
 if [ "$rc" -eq 0 ]; then
   ran="$(awk '/^running [0-9]+ tests?$/ { sum += $2 } END { print sum + 0 }' report/test.log)"

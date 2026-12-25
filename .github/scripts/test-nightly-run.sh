@@ -15,14 +15,19 @@ if [ "$*" = "test --locked -- --list" ]; then
   exit 0
 fi
 echo "PROPTEST_CASES=$PROPTEST_CASES args=$*" > "$CALLED"
+fail_fast=yes
 # The names after --exact, one on each line, as the script passed them.
-while [ "$1" != "--exact" ]; do shift; done
+while [ "$1" != "--exact" ]; do
+  if [ "$1" = "--no-fail-fast" ]; then fail_fast=no; fi
+  shift
+done
 shift
 printf '%s\n' "$@" > "$CALLED.names"
-# Like cargo test, each test program runs the names it holds; $SKIP is a test it leaves out.
+# Like cargo test, each test program runs the names it holds, and without --no-fail-fast a failed program is the last one; $SKIP is a test it leaves out.
 for program in "$LIST" "$LIST2"; do
   [ -n "$program" ] || continue
   echo "running $(sed -n 's/: test$//p' "$program" | grep -vxF -- "${SKIP:-no test has this name}" | grep -cxFf "$CALLED.names") tests"
+  if [ "$FIXTURE_RC" -ne 0 ] && [ "$fail_fast" = yes ]; then break; fi
 done
 cat "$FIXTURE"
 exit "$FIXTURE_RC"
@@ -82,7 +87,7 @@ PART=0 PARTS=1 LIST="$work/three.list" LIST2='' SKIP=''
 printf 'test result: ok. 3 passed\n' > "$work/pass.log"
 run_case pass "$work/pass.log" 0
 expect "a passing run exits 0" "$rc" 0
-expect "the suite runs at 10,000 cases" "$(cat "$dir/called")" "PROPTEST_CASES=10000 args=test --locked -- --color never --exact a::one a::three a::two"
+expect "the suite runs at 10,000 cases" "$(cat "$dir/called")" "PROPTEST_CASES=10000 args=test --locked --no-fail-fast -- --color never --exact a::one a::three a::two"
 expect "a passing run writes no body" "$([ -f "$dir/report/body.md" ] && echo body || echo none)" none
 
 # Every listed test runs in exactly one part, whatever the number of parts and of tests: the names the parts pass to cargo, put together, are the list. A documentation test, whose name holds spaces, and a name that two test programs share are in the list too.
@@ -132,6 +137,13 @@ PART=0 PARTS=1 LIST="$work/three.list" SKIP=a::two
 run_case skipped "$work/pass.log" 0
 expect "a part that left a test out fails" "$rc" 1
 SKIP=''
+
+# A failure in one test program does not stop the later ones of the part.
+LIST="$work/lib.list" LIST2="$work/engine.list"
+run_case later "$work/pass.log" 101
+expect "a failure keeps the exit code" "$rc" 101
+expect "both test programs ran" "$(grep -cE '^running [0-9]+ tests$' "$dir/report/test.log")" 2
+LIST="$work/three.list" LIST2=''
 
 # A property failure gives a complete body with the failing test, its input, and the seed, and keeps the test's exit code.
 failing_log storage::overview::tests::the_total_is_right 'Test failed: wrong total; minimal failing input: v = [0, 0]' > "$work/prop.log"
