@@ -39,16 +39,18 @@ make_crate() {
 }
 
 # Runs a hook with the given JSON on stdin and keeps its exit code, stdout, and stderr. TMPDIR points at an empty folder, so a temporary folder the hook leaves behind shows.
+# drop_reason: takes the sentence that a pass cannot be skipped out of $out. Most cases set variables for their stand-ins that the stop hook does not know, and one has no timeout command, so a stop that passes says so. The cases about a pass on record look at that sentence.
+drop_reason() {
+  out=$(printf '%s' "$out" | sed -e 's/Stop checks cannot be skipped on a repeat: the hook does not cover the variable [^ ]*\.//' -e 's/Stop checks cannot be skipped on a repeat: this system has no timeout command\.//')
+  [ "$out" != $'{\n  "systemMessage": ""\n}' ] || out=
+}
+
 run() {
   printf '%s' "$2" | TMPDIR="$hooktmp" bash "$here/$1" >"$work/out" 2>"$work/err"
   code=$?
   out=$(cat "$work/out")
   err=$(cat "$work/err")
-  # Most cases set variables for their stand-ins that the stop hook does not know, so a stop that passes says that it cannot be skipped. That one sentence is taken out here, and the cases about a pass on record look at it.
-  if [ -z "${known_variables-}" ]; then
-    out=$(printf '%s' "$out" | sed 's/Stop checks cannot be skipped on a repeat: the hook does not cover the variable [^ ]*\.//')
-    [ "$out" != $'{\n  "systemMessage": ""\n}' ] || out=
-  fi
+  [ -n "${known_variables-}" ] || drop_reason
 }
 
 check_tmp_empty() {
@@ -697,6 +699,7 @@ if command -v flock >/dev/null 2>&1; then
   out=$(stop false | ${limit60[@]+"${limit60[@]}"} bash "$here/stop-checks.sh" 2>"$work/err")
   code=$?
   err=$(cat "$work/err")
+  drop_reason
   check "a named pipe at the lock path: the hook does not hang" 0 stdout ""
   expect_runs "a named pipe at the lock path: the checks run" test 1
   rm -f "$lock"
@@ -739,13 +742,13 @@ if command -v timeout >/dev/null 2>&1; then
   case "$out" in *'"decision"'*) echo "FAIL  stop_hook_active true still blocks at the build limit" && failures=$((failures + 1)) ;; esac
   CARGO_SLOW=
 
-  # clippy uses 4 of the 100 seconds, so the tests get at most 96. This stand-in for timeout notes the limit it gets, and ends the tests after 2 seconds.
+  # clippy uses 4 of the 100 seconds, so the tests get at most 96. This stand-in for timeout notes the limit it gets, and ends the tests after 2 seconds. The time limit of the key, the only one for bash, is not a part of this.
   BAGANG_STOP_BUILD_LIMIT=100
   FAKE='case $1 in clippy) sleep 4 ;; *) echo the test that hangs; sleep 60 ;; esac'
   real_timeout=$(command -v timeout)
   export real_timeout
   mkdir -p "$work/notes"
-  printf '#!/usr/bin/env bash\necho "$3" >>"$work/limits"\necho "$1 $2" >>"$work/kills"\n[ "$(wc -l <"$work/limits")" -eq 1 ] || set -- "$1" "$2" 2 "${@:4}"\nexec "$real_timeout" "$@"\n' >"$work/notes/timeout"
+  printf '#!/usr/bin/env bash\n[ "$4" != bash ] || exec "$real_timeout" "$@"\necho "$3" >>"$work/limits"\necho "$1 $2" >>"$work/kills"\n[ "$(wc -l <"$work/limits")" -eq 1 ] || set -- "$1" "$2" 2 "${@:4}"\nexec "$real_timeout" "$@"\n' >"$work/notes/timeout"
   chmod +x "$work/notes/timeout"
   PATH="$work/notes:$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "clippy and the tests together pass the limit: the stop is blocked" 0 stdout '"decision": "block"'
@@ -1359,6 +1362,8 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   not_recorded "a file in a parent folder changed and changed back during the run" 'case $1 in clippy) echo 2 >"$own/../clippy.toml" ;; test) echo 1 >"$own/../clippy.toml" ;; esac'
   rm "$work/clippy.toml"
   not_recorded "a file came and went during the run" 'case $1 in clippy) : >docs/short ;; test) rm docs/short ;; esac'
+  echo "rustc 2" >"$own/version"
+  not_recorded "the toolchain changed during the run, and stays so" 'echo "rustc 3" >"$own/version"'
   echo "rustc 2" >"$own/version"
   not_recorded "the toolchain changed during the run" 'echo "rustc 3" >"$own/version"' 'echo "rustc 2" >"$own/version"'
   bump
