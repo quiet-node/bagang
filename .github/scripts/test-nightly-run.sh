@@ -131,11 +131,14 @@ echo 'storage::tests::a_new_one' >> "$work/every.txt"
 sort -o "$work/every.txt" "$work/every.txt"
 expect "a new test runs in exactly one part" "$(in_exactly_one 8)" ''
 
-# The workflow gives the script the number of each part and of all parts, so the parts above are the ones that run. Any other wiring fails here: a part left out or added, a number written by hand, or a failure that stops the other parts.
+# The workflow gives the script the number of each part and of all parts, so the parts above are the ones that run. These two checks compare the strategy of the job and the lines that start the script: a part excluded or added in the matrix, a number written by hand, or a failure that stops the other parts fails here. They do not read the other keys of the job and its steps.
 expect "the workflow runs a plain list of parts" "$(sed -n '/^    strategy:$/,/^    steps:$/p' "$workflow" | sed -E 's/\[1(, [0-9]+)+\]/[1, ...]/')" "$(printf '    strategy:\n      fail-fast: false\n      matrix:\n        part: [1, ...]\n    steps:')"
 expect "the workflow numbers the parts from GitHub" "$(grep -B 4 -F 'nightly-run.sh' "$workflow" | grep -vE '^ *#' | tail -n 4)" "$(printf '        env:\n          PART: ${{ strategy.job-index }}\n          PARTS: ${{ strategy.job-total }}\n        run: bash .github/scripts/nightly-run.sh')"
 # A failed part is reported even when a person cancels the run afterwards. A cut-off part is reported too, but not one that a person cancelled.
 expect "the workflow reports failed and cut-off parts only" "$(grep -A 9 '^  report:$' "$workflow" | grep '^    if: ')" "    if: \${{ always() && (needs.properties.result == 'failure' || (needs.properties.result == 'cancelled' && !cancelled())) }}"
+# The report of each part has its own artifact, and the report job fetches them all into one folder each, so no part's report or money-loss file replaces another's.
+expect "the workflow keeps the report of each part" "$(sed -n '/^      - name: Keep the report$/,/^$/p' "$workflow" | sed 's/upload-artifact@.*/upload-artifact/')" "$(printf '      - name: Keep the report\n        if: failure()\n        uses: actions/upload-artifact\n        with:\n          name: report-${{ strategy.job-index }}\n          path: report/\n          if-no-files-found: ignore')"
+expect "the workflow fetches the report of every part" "$(sed -n '/^      - name: Fetch the reports$/,/^      - name: Open/p' "$workflow" | sed 's/download-artifact@.*/download-artifact/')" "$(printf '      - name: Fetch the reports\n        continue-on-error: true\n        uses: actions/download-artifact\n        with:\n          pattern: report-*\n          path: report/\n      - name: Open or extend the issue')"
 
 # Neighbours in the list go to different parts: with 16 tests in 8 parts, a part holds two that stand 8 places apart.
 PARTS=8 PART=1 LIST2=''
@@ -182,7 +185,26 @@ sed -i '/FAILED/d' "$work/cut.log"
 run_case cut-green "$work/cut.log" 0
 expect "a cut-off part with no failed test fails" "$rc" 124
 expect "a cut-off part with no failed test is no money loss" "$([ -f "$dir/report/money-loss" ] && echo yes || echo no)" no
+# Each test program is judged by itself: a plain failure whose program printed its reason is no money loss, although a later program was cut off. However many lines the failures take, the test that had not ended stays in the report.
+{
+  failing_log a::one 'assertion failed'
+  for _ in $(seq 1 90); do echo "thread 'a::one' panicked at src/x.rs:1:1:"; done
+  printf 'running 1 test\ntest a::two has been running for over 60 seconds\n'
+} > "$work/cut-later.log"
+run_case cut-later "$work/cut-later.log" 0
+expect "a part whose later program is cut off fails" "$rc" 124
+expect "a plain failure before the cut is no money loss" "$([ -f "$dir/report/money-loss" ] && echo yes || echo no)" no
+expect "a long report still names the test that had not ended" "$(body_has 'a::two had not ended')" yes
 HANG=''
+
+# A test program that dies before its summary (for example for want of memory) leaves a failed test without a reason, so it counts as a money loss, whatever the later programs print.
+printf 'running 2 tests\ntest a::one has been running for over 60 seconds\ntest a::three ... FAILED\nerror: test failed (signal: 9, SIGKILL: kill)\nrunning 1 test\ntest a::two ... ok\ntest result: ok. 1 passed\n' > "$work/died.log"
+run_case died "$work/died.log" 101
+expect "a part whose program died keeps the exit code" "$rc" 101
+expect "a failed test of a program that died is a money loss" "$([ -f "$dir/report/money-loss" ] && echo yes || echo no)" yes
+expect "the body names the failed test of a program that died" "$(body_has 'test a::three ... FAILED')" yes
+expect "the body names the test that was running when its program died" "$(body_has 'a::one had not ended')" yes
+expect "the body does not name a test of the later program" "$(body_has 'a::two')" no
 
 # A property failure gives a complete body with the failing test, its input, and the seed, and keeps the test's exit code.
 failing_log storage::overview::tests::the_total_is_right 'Test failed: wrong total; minimal failing input: v = [0, 0]' > "$work/prop.log"

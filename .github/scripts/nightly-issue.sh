@@ -5,7 +5,7 @@ set -eo pipefail
 title="Nightly property run failed"
 mkdir -p report
 find report -name body.md | sort > body-files.txt
-# GitHub refuses an issue text of more than 65,536 characters, so the reports share 60,000 evenly and no part drops out.
+# GitHub refuses an issue text of more than 65,536 characters, so each report gets an equal share of 60,000 and no part drops out. One share more than there are reports is counted, so that no report at all does not divide by zero; one report alone gets 30,000.
 share=$((60000 / ($(wc -l < body-files.txt) + 1)))
 while IFS= read -r file; do
   if [ "$(wc -c < "$file")" -le "$share" ]; then

@@ -22,7 +22,7 @@ else
     PROPTEST_CASES=10000 timeout 310m cargo test --locked --no-fail-fast -- --color never --exact "${names[@]}" 2>&1 | tee report/test.log || rc=$?
     ran="$(awk '/^running [0-9]+ tests?$/ { sum += $2 } END { print sum + 0 }' report/test.log)"
     if [ "$rc" -eq 124 ]; then
-      reason="was cut off by its time limit. A failed test below has no reason, because the tests print it only at the end."
+      reason="was cut off by its time limit."
     elif [ "$rc" -eq 0 ] && [ "$ran" -ne "${#names[@]}" ]; then
       rc=1
       reason="holds ${#names[@]} tests and ran $ran."
@@ -35,19 +35,33 @@ fi
 # The number is the one in the name of the job: the matrix counts from 1.
 reason="Part $((PART + 1)) of $PARTS $reason"
 echo "::error::$reason"
-# A failed property is what proptest reports with a minimal failing input: a property over money, counts, matching, or the journal. A plain test failure, a build failure, or a time-out is not one, so it gets no label. In a part that was cut off, the log ends before the reason of a failed test, so any failed test there gets the label. The log is searched as a file, so no pipe closes early under pipefail.
-if grep -q 'minimal failing input' report/test.log || { [ "$rc" -eq 124 ] && grep -qE '^test .* \.\.\. FAILED$' report/test.log; }; then
+# A test program prints the reasons of its failed tests only in its summary. For each program that ended without one (cut off, or killed), this lists the failed tests and the long ones that had not ended.
+awk '
+  function flush() { for (name in open) print open[name]; split("", open) }
+  /^running [0-9]+ tests?$/ { flush() }
+  /^test result: / { split("", open) }
+  /^test .* has been running for over / { open[$2] = $2 " had not ended" }
+  /^test .* \.\.\. / { delete open[$2] }
+  /^test .* \.\.\. FAILED$/ { open[$2] = $0 }
+  END { flush() }
+' report/test.log | LC_ALL=C sort > report/no-summary.txt
+# A failed property is what proptest reports with a minimal failing input: a property over money, counts, matching, or the journal. A plain test failure, a build failure, or a time-out is not one, so it gets no label. A failed test without a reason may be one, so it gets the label. The logs are searched as files, so no pipe closes early under pipefail.
+if grep -q 'minimal failing input' report/test.log || grep -q 'FAILED$' report/no-summary.txt; then
   touch report/money-loss
 fi
 # Each step reads a file, never a pipe that closes early, so a large log cannot make a step fail under pipefail.
 grep -E '^---- |panicked at|Test failed|minimal failing input|^failures:|^    [A-Za-z0-9_:]+$' report/test.log > report/failed.txt || true
-if [ "$rc" -eq 124 ]; then
-  grep -E '^test .* \.\.\. FAILED$' report/test.log >> report/failed.txt || true
-  awk '/^test .* has been running for over/ { long[$2] } /^test .* \.\.\. / { ended[$2] } END { for (name in long) if (!(name in ended)) print name " had not ended" }' report/test.log | LC_ALL=C sort >> report/failed.txt
-fi
 {
   echo "$reason"
   echo
+  if [ -s report/no-summary.txt ]; then
+    echo "Tests of a test program that ended before it printed its summary, so a failure here has no reason:"
+    echo
+    echo '```text'
+    cat report/no-summary.txt
+    echo '```'
+    echo
+  fi
   echo "Failing tests and their minimal failing steps:"
   echo
   echo '```text'
