@@ -1129,6 +1129,35 @@ fn the_other_accounts_that_may_be_wrong_are_named_without_control_characters() {
 }
 
 #[test]
+fn an_answer_is_printed_with_control_and_invisible_characters_as_json_escapes() {
+    for (text, printed) in [
+        ("\u{9b}2J", r#""\u009b2J""#),
+        ("Travel\u{202e} card", r#""Travel\u202e card""#),
+        ("\u{7f}", r#""\u007f""#),
+        ("\u{e0049}", r#""\udb40\udc49""#),
+        ("\\\u{9b}", r#""\\\u009b""#),
+        ("\u{1b}[2J\n", r#""\u001b[2J\n""#),
+        ("Café 日本 \"🏦\"", r#""Café 日本 \"🏦\"""#),
+    ] {
+        let body = serde_json::json!(text).to_string();
+        assert_eq!(super::escaped(&body), printed, "{text:?}");
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn an_answer_printed_keeps_its_value_and_holds_only_shown_characters(
+        name in proptest::prelude::any::<String>(),
+        hidden in "[\\x7f-\\x9f\u{200b}-\u{202e}\u{2066}-\u{2069}\u{feff}\u{e0020}-\u{e007f}\\\\\"]{0,8}",
+    ) {
+        let body = serde_json::json!({name.clone(): hidden.clone(), "data": [name, hidden]});
+        let printed = super::escaped(&body.to_string());
+        proptest::prop_assert!(printed.chars().all(crate::bank_text::shown), "{:?}", printed);
+        proptest::prop_assert_eq!(serde_json::from_str::<serde_json::Value>(&printed).unwrap(), body);
+    }
+}
+
+#[test]
 fn names_are_shown_without_characters_that_hide_or_reorder_text() {
     let listed = LISTED
         .replace("Travel card", "Travel\u{202e} card")
@@ -1200,6 +1229,7 @@ async fn bank_accounts_names_the_accounts_that_may_be_wrong_after_the_correction
 
     let prompts = String::from_utf8(prompts).unwrap();
     assert_eq!(code, std::process::ExitCode::SUCCESS, "{prompts}");
+    assert!(super::UNSURE.starts_with("These accounts may have reported "));
     let expected = "account 5, Third card ending in 5555 at Placeholder Bank";
     assert!(
         prompts.ends_with(&format!("{}: {expected}\n", super::UNSURE)),

@@ -491,6 +491,7 @@ fn exclude(size: usize, budget: u64) -> Outcome {
             Mode::Save,
             |journal| journal.exclude_import(import),
         )
+        .inspect(|(_, excluded)| assert!(*excluded))
     })
 }
 
@@ -526,6 +527,7 @@ fn undo_exclusion(rows: usize, entries: usize, budget: u64) -> Outcome {
             Mode::Save,
             |journal| journal.owner_undo(target),
         )
+        .inspect(|(_, undone)| assert_eq!((undone.restored, undone.left.len()), (1, 0)))
     })
 }
 
@@ -545,6 +547,24 @@ fn sweeping_the_queue_scales_linearly_with_the_queue() {
 #[ignore = "advisory until stable"]
 fn the_overview_scales_linearly_with_the_transactions_in_range() {
     assert_scales("overview", 10_000, overview);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn excluding_an_import_scales_linearly_with_its_rows() {
+    assert_scales("exclude_import", 1_000, exclude);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn undoing_an_exclusion_scales_linearly_with_the_rows_of_its_import() {
+    assert_scales("undo of exclude_import", 1_000, include);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn undoing_an_old_exclusion_scales_linearly_with_the_journal_written_since() {
+    assert_scales("undo of an old exclude_import", 1_000, include_later);
 }
 
 #[test]
