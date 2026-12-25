@@ -170,7 +170,7 @@ def survivors():
     """Each change that the mutation job made and no test noticed turns its new test red."""
     tests = {
         "place": C + "a_category_set_after_a_correction_comes_along_with_the_change_back",
-        "third-account": C + "the_answer_names_a_third_account_that_reported_the_purchase_with_another_amount",
+        "third-account": C + "the_answer_names_an_account_the_bank_moved_a_purchase_from_with_another_amount",
     }
     green([C])
     for variant, test in tests.items():

@@ -592,15 +592,16 @@ fn a_category_set_meanwhile_stays_with_its_purchase_unless_the_older_one_has_its
 #[test]
 fn a_category_set_after_a_correction_comes_along_with_the_change_back() {
     let (setup, second) = wrong_continued();
+    // The first connection reported the purchase of 4.50 too, so the correction gives it another transaction.
     let (_, new) = setup.correct(second, AGAIN, setup.account, None).unwrap();
     let category = add_spending_category(&setup.path, "Coffee");
-    setup.categorize(setup.counted(new, 499_550)[0], category);
+    setup.categorize(setup.counted(new, 450)[0], category);
 
     setup
         .correct(second, AGAIN, new, Some(setup.account))
         .unwrap();
 
-    assert_eq!(setup.category(setup.account, 499_550), Some(category));
+    assert_eq!(setup.category(setup.account, 450), Some(category));
     assert_eq!(setup.total(), 2_499_550);
 }
 
@@ -1893,21 +1894,21 @@ fn the_answer_names_another_account_that_reported_the_same_purchase() {
 }
 
 #[test]
-fn the_answer_names_a_third_account_that_reported_the_purchase_with_another_amount() {
-    let (setup, other) = repaired(&[500]);
-    let third = add_closed_account(&setup.path, "Third", "First Bank", "3333");
-    setup.leave_by_an_earlier_connection(third, setup.connection, "account-savings");
-    let changed = bought(NEW_FEED, "one", &[600]);
-    setup.apply(update(changed, vec![], &[], "c2"), 1);
+fn the_answer_names_an_account_the_bank_moved_a_purchase_from_with_another_amount() {
+    let setup = setup();
     let bank = setup.connection;
-    setup
-        .correct(bank, NEW_FEED, setup.account, Some(other))
-        .unwrap();
+    let card = add_account(&setup.path, bank, SAVINGS);
+    let sent = bought(FIRST_FEED, "one", &[500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    let moved = bought(SAVINGS, "one", &[600]);
+    setup.apply(update(moved, vec![], &[], "c2"), 1);
+    assert_eq!((setup.total(), setup.total_of(card)), (600, 600));
 
-    let (_, corrected) = setup.corrected(bank, NEW_FEED, other, Some(third)).unwrap();
+    let (_, corrected) = setup.corrected(bank, SAVINGS, card, None).unwrap();
 
     assert_eq!(ids(&corrected.unsure), [setup.account]);
-    assert_eq!((setup.total(), setup.total_of(third)), (600, 600));
+    let new = corrected.account;
+    assert_eq!((setup.total(), setup.total_of(new)), (600, 600));
 }
 
 #[test]

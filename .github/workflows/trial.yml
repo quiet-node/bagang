@@ -35,7 +35,7 @@ jobs:
           case "$PROGRAM" in
             fin) ;;
             # The code of main with pull request 413, of the pull request as pushed, or the long form, with only the temporary tests of this branch.
-            main) git checkout --detach c386cca ;;
+            main) git checkout --detach bbb4add9 ;;
             pr) git checkout --detach origin/feat/329-correct-bank-account ;;
             long) git checkout --detach a06e5bf ;;
             # The final code without one of its rules.

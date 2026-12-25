@@ -2,7 +2,7 @@ use super::{Format, ImportId, Imported, ImportedRow};
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::storage::testing::{
-    StoredFileLink, batches, entries, file_imports, file_links, transactions, transactions_on,
+    StoredFileLink, StoredTransaction, batches, entries, file_imports, file_links, transactions,
 };
 use crate::storage::{
     AccountId, Actor, Applied, DATABASE_FILE, Database, Mode, NewBatch, Opened, Operation,
@@ -3991,7 +3991,7 @@ fn undoing_an_exclusion_stays_refused_after_the_provider_corrects_or_removes_its
 
 /// Every transaction, every provider link, and the count of journal entries and batches.
 type Snapshot = (
-    Vec<crate::storage::testing::StoredTransaction>,
+    Vec<StoredTransaction>,
     Vec<(i64, String, bool)>,
     usize,
     usize,
@@ -6315,6 +6315,38 @@ type Held = (
     Option<crate::storage::RuleId>,
 );
 
+/// What [`transactions`] reads, read on `conn`.
+fn transactions_on(conn: &rusqlite::Connection) -> Vec<StoredTransaction> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, account_id, amount, posted_date, authorized_date, description, state, replaced_pending_id,
+                    category_id, category_set_by_batch_id, category_set_by_rule_id,
+                    EXISTS (SELECT 1 FROM counted_transactions WHERE counted_transactions.id = transactions.id)
+             FROM transactions ORDER BY id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok(StoredTransaction {
+                id: TransactionId(row.get(0)?),
+                account: AccountId(row.get(1)?),
+                amount: row.get(2)?,
+                posted_date: row.get(3)?,
+                authorized_date: row.get(4)?,
+                description: row.get(5)?,
+                state: row.get(6)?,
+                replaced_pending: row.get::<_, Option<i64>>(7)?.map(TransactionId),
+                category: row.get(8)?,
+                category_set_by: row.get::<_, Option<i64>>(9)?.map(crate::storage::BatchId),
+                category_set_by_rule: row.get::<_, Option<i64>>(10)?.map(crate::storage::RuleId),
+                counted: row.get(11)?,
+            })
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 /// Each transaction's category and what set it, by its identifier.
 fn categories(path: &Path) -> std::collections::BTreeMap<i64, Held> {
     categories_on(&rusqlite::Connection::open(path).unwrap())
@@ -6980,10 +7012,7 @@ fn follow_hint(
 }
 
 /// The transactions with their categories, and the provider's live links, as [`counted_state`] reads them.
-type CountedState = (
-    Vec<crate::storage::testing::StoredTransaction>,
-    Vec<(i64, String, bool)>,
-);
+type CountedState = (Vec<StoredTransaction>, Vec<(i64, String, bool)>);
 
 /// What the undo of an exclusion must give back: every transaction, with its category, and every live link. The links that ended stay as history.
 fn counted_state(path: &Path) -> CountedState {
