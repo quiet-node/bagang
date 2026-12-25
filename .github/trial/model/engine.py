@@ -201,7 +201,7 @@ class E:
     def reports_of(self, conn, ident, decided):
         r = []
         for i, l in enumerate(self.links):
-            if l[4] is not None:
+            if l[4] is not None or l[1] == 'file':
                 continue
             mine = l[1] == conn and l[3] == ident
             if mine:
@@ -464,7 +464,7 @@ class E:
     def history(self):
         first = {}
         for i, l in enumerate(self.links):
-            first.setdefault(l[2], i + 1)
+            if l[1] != 'file': first.setdefault(l[2], i + 1)
         feeds = sorted(first, key=lambda f: (self.conn[f[0]] is None, self.conn[f[0]] or 0, f[0], first[f]))
         pos = {f: i for i, f in enumerate(feeds)}
         age2 = 'age2' in self.o
@@ -700,7 +700,7 @@ class E:
                 self.merged |= {'any'}
                 if any(len({acct.get(s[1], self.hold[s[1]][-1]) for s in said if (s[0], s[1][0], s[2]) == k}) > 1 for k in key): self.merged |= {'its feeds in two accounts'}
                 txs = {l[0] for l in self.links if (l[1], l[3]) in {(c, d) for _, c, d in key}}; amounts = {self.tx[t][1] for t in txs}
-                if any(l[0] not in txs and self.tx[l[0]][1] in amounts and self.gone(l[2], True) and l[2] in fs for l in self.links): self.merged |= {'an equal purchase of the silent feed'}
+                if any(l[0] not in txs and self.tx[l[0]][1] in amounts and l[2] in fs and self.gone(l[2], True) for l in self.links): self.merged |= {'an equal purchase of the silent feed'}
                 if any(s[3] is not None and s[0] in {k[0] for k in key} for s in said): self.merged |= {'a new report in the same update'}
             if kept != said: self.acted |= {'once'}
             if ONCE and 'x-once' not in self.o: said = kept

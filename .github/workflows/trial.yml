@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        program: [main, fin, now, long, third, twice, stays, more]
+        program: [fin, lose-last, add-last]
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
@@ -77,7 +77,7 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        job: [five, red-third, comeback, red-twice, red-stays, red-more, seeds, then-5, then-4, reach-40, reach-46, reach-47, reach-main-50, reach-43, reach-41, reach-44, reach-main-51, then-0, then-1, then-2, then-3]
+        job: [model-last, red-lose-last, red-add-last]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -57,6 +57,49 @@ BREAKS = {
             self.put(feed, &format!("{identifier}-most"), &[], reported, applied)?;
         }
         if !same"""),
+    # A purchase of the newest account is lost, or counted twice.
+    "lose-last": (SYNC, """let transaction = if let Some(matched) = self.matching(feed, older, reported)? {
+            applied.linked += 1;
+            self.link(feed, matched, identifier)?;
+            matched
+        } else {
+            applied.added += 1;
+            self.add(feed, identifier, reported)?
+        };
+        self.link_again(older, transaction)?;""", """let transaction = if let Some(matched) = self.matching(feed, older, reported)? {
+            applied.linked += 1;
+            self.link(feed, matched, identifier)?;
+            matched
+        } else {
+            applied.added += 1;
+            self.add(feed, identifier, reported)?
+        };
+        self.link_again(older, transaction)?;
+        let last: i64 = self.tx.query_row("SELECT max(id) FROM accounts", [], |row| row.get(0))?;
+        if reported.account == last {
+            self.tx.execute("UPDATE transaction_links SET removed_at = ?1 WHERE transaction_id = ?2 AND provider_connection_id = ?3", params![self.now, transaction.0, feed.connection.0])?;
+        }"""),
+    "add-last": (SYNC, """let transaction = if let Some(matched) = self.matching(feed, older, reported)? {
+            applied.linked += 1;
+            self.link(feed, matched, identifier)?;
+            matched
+        } else {
+            applied.added += 1;
+            self.add(feed, identifier, reported)?
+        };
+        self.link_again(older, transaction)?;""", """let transaction = if let Some(matched) = self.matching(feed, older, reported)? {
+            applied.linked += 1;
+            self.link(feed, matched, identifier)?;
+            matched
+        } else {
+            applied.added += 1;
+            self.add(feed, identifier, reported)?
+        };
+        self.link_again(older, transaction)?;
+        let last: i64 = self.tx.query_row("SELECT max(id) FROM accounts", [], |row| row.get(0))?;
+        if reported.account == last && !identifier.ends_with("-more") {
+            self.put(feed, &format!("{identifier}-more"), &[], reported, applied)?;
+        }"""),
 }
 file, old, new = BREAKS[sys.argv[1]]
 text = open(file).read()

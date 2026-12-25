@@ -157,6 +157,55 @@ def model():
         fail("the model and the new code differ")
 
 
+MODEL = {"FOLLOW": "1", "SWAP": "3", "ALL": "1", "PENDING": "0", "CHANGE": "1", "REFUSE": "2", "RETURN": "1", "MAXREP": "0", "ONCE": "0", "WORD1": "0", "OWNEND": "0", "COUNT": "1"}
+
+
+def model_lists(variant, path, env=None):
+    """How many histories ran and differ, with the first different line of each: the totals of the program and those of the file."""
+    ran = different = 0
+    firsts, whole = [], ""
+    for part in "01":
+        _, text = run(variant, ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": part, "MODEL_HISTORIES": path, **(env or {})})
+        found = re.search(r"histories (\d+), totals compared (\d+), different (\d+)", text)
+        if not found:
+            fail(f"{variant} {path}: no result")
+        ran, different, whole = ran + int(found[1]), different + int(found[3]), whole + text
+        firsts += [[[int(n) for n in side.split(",")] for side in pair] for pair in re.findall(r"line \d+: engine \[([-\d, ]+)\], model \[([-\d, ]+)\]", text)]
+    return ran, different, firsts, whole
+
+
+def model_last():
+    """The three histories whose last account the model did not list, with the right list and with the old one, then new random ones with the corrected model."""
+    ran, different, _, whole = model_lists("fin", "kit/last-account.txt", {"MODEL_STEPS": "1"})
+    print(whole[:12000])
+    print(f"fin, the right lists: histories {ran}, different {different}")
+    if ran != 3 or different:
+        fail("one of the three histories is still different")
+    text = open("kit/last-account.txt").read()
+    open("old-lists.txt", "w").write(re.sub(r"(?m)^(= (?:\d+ ){4})0$", lambda m: m[1].rstrip(), text))
+    ran, different, firsts, _ = model_lists("fin", "old-lists.txt")
+    print(f"fin, the old lists without the last account: histories {ran}, different {different}", firsts)
+    if different != 3:
+        fail("a missing empty account at the end must stay a difference")
+    done = subprocess.run([sys.executable, "real.py", os.path.abspath("bin/tb_fin"), "9533", "1500", "12"], cwd="kit/model", env={**os.environ, **MODEL})
+    if done.returncode:
+        fail("the model and the new code differ")
+
+
+def red_last(variant):
+    """A purchase lost from, or added to, the newest account: the random histories must show it there."""
+    subprocess.run([sys.executable, "gen11.py", "777", "last.txt", "3000", "300", "12"], cwd="kit/model", env={**os.environ, **MODEL}, check=True)
+    ran, different, firsts, _ = model_lists("fin", "kit/model/last.txt")
+    print(f"fin: histories {ran}, different {different}")
+    if different or ran < 2000:
+        fail("the real code must be right on these histories")
+    ran, different, firsts, _ = model_lists(variant, "kit/model/last.txt")
+    less = [pair for pair in firsts if len(pair[0]) == len(pair[1]) > 1 and pair[0][:-1] == pair[1][:-1] and pair[0][-1] != pair[1][-1]]
+    print(f"{variant}: histories {ran}, different {different}, first difference only in the last one of several accounts {len(less)}", less[:5])
+    if len(less) < 100:
+        fail("the fault in the last account was not seen there")
+
+
 def red_random(variant, name, env, word):
     """The random test must fail on a total, with a history that holds `word`."""
     _, done, said = results(variant, [name], env={"PROPTEST_CASES": "600", **env}, more=["--exact"])
@@ -458,6 +507,9 @@ JOBS = {
     "red-stays": lambda: red("stays", {RETURNED: RED_STAYS}),
     "red-more": lambda: red("more", {RETURNED: RED_MORE}),
     "missing-program": missing_program,
+    "model-last": model_last,
+    "red-lose-last": lambda: red_last("lose-last"),
+    "red-add-last": lambda: red_last("add-last"),
 }
 JOBS[sys.argv[1]]()
 print("NOT PROVEN" if bad else "PROVEN", sys.argv[1])

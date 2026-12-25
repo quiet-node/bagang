@@ -1,0 +1,76 @@
+# 1099 file with 2 x 100 into account 2; file with 2 x 100 into account 0; buy p 100 in Z; move p to Y; file with 2 x 100 into account 1; change p to 9; remove 1; correct P2 to new; correct P2 to 1; correct P1 to 3; correct P1 to new, which changes nothing
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+import 2 100 100
+= 0 0 200
+import 0 100 100
+= 200 0 200
+sync 1 P3/P3.p/100
+= 200 0 200
+sync 1 P2/P3.p/100
+= 200 100 200
+import 1 100 100
+= 200 200 200
+sync 1 P2/P3.p/9
+= 200 209 200
+remove 1
+= 200 209 200
+correct 1 P2 1 new
+correct 1 P2 3 1
+correct 1 P1 0 3
+correct 1 P1 3 new
+= 200 209 200 0 0
+
+# 253 buy p 100 in Z; buy q 100 in Y; move p to X; remove 1; file with 1 x 100 into account 0; correct P1 to new; correct P2 to 0; correct P3 to 1; correct P3 to new, which changes nothing; correct P1 to 2
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P3/P3.p/100
+= 0 0 100
+sync 1 P2/P2.q/100
+= 0 100 100
+sync 1 P1/P3.p/100
+= 100 100 0
+remove 1
+= 100 100 0
+import 0 100
+= 100 100 0
+correct 1 P1 0 new
+correct 1 P2 1 0
+correct 1 P3 2 1
+correct 1 P3 1 new
+= 100 0 0 100 0
+correct 1 P1 3 2
+= 100 0 100 0 0
+
+# 1478 buy p 100 in Y; file with 2 x 100 into account 2; buy q 100 in Y; move p to X; file with 2 x 100 into account 0; remove 1; correct P1 to new; correct P2 to 0; correct P3 to 1; correct P3 to new, which changes nothing
+connection 1
+new 1 P1
+new 1 P2
+new 1 P3
+= 0 0 0
+name 1
+sync 1 P2/P2.p/100
+= 0 100 0
+import 2 100 100
+= 0 100 200
+sync 1 P2/P2.q/100
+= 0 200 200
+sync 1 P1/P2.p/100
+= 100 100 200
+import 0 100 100
+= 200 100 200
+remove 1
+= 200 100 200
+correct 1 P1 0 new
+correct 1 P2 1 0
+correct 1 P3 2 1
+correct 1 P3 1 new
+= 200 0 200 100 0
