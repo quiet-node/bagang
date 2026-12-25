@@ -22,7 +22,10 @@ class P(c.W):
         at = [r for r, g in self.lists[conn].items() if g == cur]
         if at:
             self.seen2.append(['replace', conn, cur[1], f]); return c.World.replace(self, conn, at[0], f)
-        raise AssertionError('a second feed of a connection named later')
+        if a is not None: raise AssertionError('an open account gets a second feed later')
+        self.k += 1; self.lists[conn]['r%d' % self.k] = (conn, f); self.real[(conn, f)] = 'r%d' % self.k      # the bank lists one more account
+        for e in self.eng.values(): e.begin('connect'); e.new_account((conn, f)); e.finish()
+        self.note_beside()
     def line(self, t):
         op, conn = t[0], t[1] if len(t) > 1 else None
         if op == 'sync':

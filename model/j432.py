@@ -1,17 +1,17 @@
 """#432: which rule keeps two purchases of one removed connection apart when a new connection moves one of them.
 usage: JOIN=2 j432.py rnd <seed> <seconds> <length> | set <file>      (PART=1: the bank sends only part of its news in about half of the updates)
 reported = the real purchases, each once: the last connection that spoke of one decides, with the last amount it sent, or none when it withdrew it.
-Rules: main; base (the rule of #375); join1 (a removed connection is one source); join2 (the same, but two names of one purchase stay one)."""
+Rules: main; base (the rule of #375); join1 (a removed connection is one source); join2 (the same, but two names of one purchase stay one, by the age of the feeds); join3 (one purchase only when one stored transaction had a link of each)."""
 import sys, os, collections, itertools, run4 as r, cov_chk as c
 from engine import PEND
 if os.environ.get('PART'):
     a, sys.argv = sys.argv, ['cback2.py', '0', '0', '4']; import cback2; sys.argv = a
-NAMES = ('main', 'base', 'join1', 'join2'); start = c.start
+NAMES = ('main', 'base', 'join1', 'join2', 'join3'); start = c.start
 def begin(st):
     w = start(st)
     for n in NAMES[2:]:
-        w.eng[n] = w.eng['base'].clone(); w.eng[n].o = frozenset(w.eng['base'].o - {'join1', 'join2'} | {n})
-    w.eng['base'].o = frozenset(w.eng['base'].o - {'join1', 'join2'})
+        w.eng[n] = w.eng['base'].clone(); w.eng[n].o = frozenset(w.eng['base'].o - {'join1', 'join2', 'join3'} | {n})
+    w.eng['base'].o = frozenset(w.eng['base'].o - {'join1', 'join2', 'join3'})
     return w
 c.start = begin
 def reported(w):

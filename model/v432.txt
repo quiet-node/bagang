@@ -1,0 +1,171 @@
+# V1 the identifier of p changed before the removal, old withdrawn and new sent in one update
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+sync 1 A/p2/500 -p
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# V2 the same, new first, old withdrawn in the next update
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+sync 1 -p
+= 0 500
+sync 1 A/p2/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# V3 p was pending, then posted under a new identifier
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500?
+sync 1 A2/q/500
+sync 1 A/p2/500~A.p -p
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# V4 q was in A first and moved to A2 under a new identifier, withdrawn and sent in one update
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A/q/500
+= 1000 0
+sync 1 A2/q2/500 -q
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# V5 A got a new identifier and the bank sent p again as p2, without withdrawing p; q is another purchase
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+open 0 1 An
+sync 1 An/p2/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# V6 one purchase only: A got a new identifier, and p came again as p2 in the other account, p never withdrawn; connection 2 names it once in each
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+open 0 1 An
+sync 1 A2/p2/500
+= 0 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 C/r/500
+= 0 500
+sync 2 B/r/500
+= 500 0
+
+# V7 one purchase only, account 2 is new after the change: p under A, An replaces A, A3 is listed for the first time, p comes as p2 in A3
+connection 1
+new 1 A
+sync 1 A/p/500
+open 0 1 An
+new 1 A3
+sync 1 A3/p2/500
+= 0 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 C/r/500
+= 0 500
+sync 2 B/r/500
+= 500 0
+
+# V8 two purchases, the shape of V7: q was bought in A3 after the change, and both are real
+connection 1
+new 1 A
+sync 1 A/p/500
+open 0 1 An
+new 1 A3
+sync 1 A3/q/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# V9 case 1, then connection 2 sends q too
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+sync 2 C/r/500
+= 0 1000
+sync 2 C/s/500
+= 0 1000
+
+# V10 case 1, then r moves back
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+sync 2 C/r/500
+= 0 1000
+sync 2 B/r/500
+= 500 500

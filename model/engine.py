@@ -26,7 +26,7 @@ def show(amt):
 REFUSE = int(os.environ.get('REFUSE', '1'))
 DUMB = int(os.environ.get('DUMB', '0'))
 MOMENT = int(os.environ.get('MOMENT', '0'))
-JOIN_ON = frozenset(('join1', 'join2'))
+JOIN_ON = frozenset(('join1', 'join2', 'join3'))
 ALONG = int(os.environ.get('ALONG', '1'))
 WORD1 = int(os.environ.get('WORD1', '1'))   # a withdrawal is a live feed's word only when that feed's account holds the transaction
 RENEW = int(os.environ.get('RENEW', '0'))   # an identifier said again under a feed that came back is written down as a new report, for #375
@@ -306,6 +306,8 @@ class E:
         """#432: whether two identifiers of one removed connection are two purchases."""
         if d == e: return False
         fs, gs = [{l[2] for l in self.links if l[1] == c and l[3] == x} for x in (d, e)]
+        if 'join3' in self.o:      # one purchase only when the stored links say so: one transaction had a link of each
+            return not {l[0] for l in self.links if l[1] == c and l[3] == d} & {l[0] for l in self.links if l[1] == c and l[3] == e}
         if any(frozenset((f, g)) in self.side for f in fs for g in gs): return True
         return not ('join2' in self.o and (self.named_earlier(c, d, e, None) or self.named_earlier(c, e, d, None)))
 

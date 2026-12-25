@@ -21,6 +21,13 @@ case $1 in
   # #432: three rules on the same histories, with a bank that gives a new connection a short past
   j432)    j() { local n=$1 seed=$2 len=$3; shift 3; start "$n" JOIN=2 PART=1 NOCORR=1 "$@" python3 j432.py rnd "$seed" "$S" "$len"; }
            j j432_1 10081 10 MAXREP=0 RIGHT=1; j j432_2 10082 12 MAXREP=0; j j432_3 10083 10 MAXREP=9 RIGHT=1; j j432_4 10084 12 MAXREP=9 ;;
+  # the second judge: it adds up the real purchases. The same seeds and settings as the sets above, then a bank that sends only a part.
+  judge2*) k() { local n=$1 seed=$2 len=$3; shift 3; echo "$n $(env JOIN=2 "$@" python3 judge2.py same "$seed" 2000 "$len")"; start "$n" JOIN=2 "$@" python3 judge2.py rnd "$seed" "$S" "$len"; }
+           case $1 in
+             judge2)     k j2_a 10011 14 $A; k j2_a2 10021 12 MAXREP=0 SLIM=1; k j2_b 10031 14 $B; k j2_c 10041 14 $C ;;
+             judge2b)    k j2_c2 10051 14 $C RIGHT=1 WORD1=0; k j2_d 10061 11 $D; k j2_d3 10063 14 $D; k j2_dback 10064 14 $D RETURN=2 ;;
+             judge2part) Q="PART=1 NOCORR=1 RIGHT=1"; k j2_p1 10091 10 $Q MAXREP=0; k j2_p2 10092 12 $Q MAXREP=0; k j2_p3 10093 10 $Q MAXREP=9; k j2_p4 10094 12 $Q MAXREP=9 ;;
+           esac ;;
   fixed)   go short1 10071 14 MAXREP=0 SHORT=1; go short2 10072 12 MAXREP=0 SHORT=1
            start set env MAXREP=9 RETURN=2 PINS=pins.jsonl python3 run4.py set set_new.txt
            start fault_twelfth env MAXREP=9 RETURN=2 PINS=pins.jsonl python3 run4.py set set_twelfth.txt
@@ -33,7 +40,9 @@ case $1 in
 esac
 for p in "${pids[@]}"; do wait "$p"; done
 for n in "${names[@]}"; do echo "##### $n"; cat "out_$n.txt"; done
-[ "$1" = j432 ] && exit 0      # counts only, no verdict
+case $1 in j432|judge2*)      # counts only, no verdict; a set without counts is red
+  for n in "${names[@]}"; do grep -q ' judged' "out_$n.txt" || { echo "NO RESULT $n"; exit 1; }; done; exit 0 ;;
+esac
 echo "##### verdicts"; bad=0
 for n in "${names[@]}"; do
   l=$(grep -h '^BELOW THE BANK' "out_$n.txt" | tail -1); d=$(grep -h '^DISTINCT' "out_$n.txt" | tail -1)
