@@ -19,9 +19,14 @@ env:
 
 jobs:
   properties:
-    name: properties
+    name: properties (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 330
+    # Every part runs to its end: a failure in one never hides what another would find. The script reads the number of parts from GitHub, so this list is the only place that sets it.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,21 +41,25 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      # The whole suite runs, so a new property test is covered with no list to keep: only a property test reads PROPTEST_CASES. The script sets the case count and writes the report on a failure.
-      - name: Run the tests with PROPTEST_CASES=10000
+      # The parts together run the whole suite, so a new property test is covered with no list to keep: only a property test reads PROPTEST_CASES. The script picks this part's tests, sets the case count and writes the report on a failure.
+      - name: Run this part's tests with PROPTEST_CASES=10000
+        env:
+          PART: ${{ strategy.job-index }}
+          PARTS: ${{ strategy.job-total }}
         run: bash .github/scripts/nightly-run.sh
       - name: Keep the report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: report
+          name: report-${{ strategy.job-index }}
           path: report/
           if-no-files-found: ignore
 
   report:
     name: report
     needs: properties
-    if: ${{ always() && needs.properties.result == 'failure' }}
+    # A part that reaches its time limit ends as cancelled, not as a failure, and is reported too. A run that a person cancelled is not.
+    if: ${{ always() && (needs.properties.result == 'failure' || (needs.properties.result == 'cancelled' && !cancelled())) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -60,11 +69,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fetch the report
+      - name: Fetch the reports
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: report
+          pattern: report-*
           path: report/
       - name: Open or extend the issue
         shell: bash

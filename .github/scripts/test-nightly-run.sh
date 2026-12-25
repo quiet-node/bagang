@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests .github/scripts/nightly-run.sh against a stand-in `cargo` that prints a canned test log. Run: bash .github/scripts/test-nightly-run.sh
+# Tests .github/scripts/nightly-run.sh and nightly-issue.sh against a stand-in `cargo` and a stand-in `gh`. Run: bash .github/scripts/test-nightly-run.sh
 
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -9,7 +9,21 @@ failures=0
 mkdir -p "$work/bin"
 cat > "$work/bin/cargo" <<'SHIM'
 #!/usr/bin/env bash
+if [ "$*" = "test --locked -- --list" ]; then
+  [ -n "$LIST" ] || { cat "$FIXTURE" >&2; exit "$FIXTURE_RC"; }
+  cat "$LIST" ${LIST2:+"$LIST2"}
+  exit 0
+fi
 echo "PROPTEST_CASES=$PROPTEST_CASES args=$*" > "$CALLED"
+# The names after --exact, one on each line, as the script passed them.
+while [ "$1" != "--exact" ]; do shift; done
+shift
+printf '%s\n' "$@" > "$CALLED.names"
+# Like cargo test, each test program runs the names it holds; $SKIP is a test it leaves out.
+for program in "$LIST" "$LIST2"; do
+  [ -n "$program" ] || continue
+  echo "running $(sed -n 's/: test$//p' "$program" | grep -vxF -- "${SKIP:-no test has this name}" | grep -cxFf "$CALLED.names") tests"
+done
 cat "$FIXTURE"
 exit "$FIXTURE_RC"
 SHIM
@@ -40,14 +54,14 @@ failing_log() {
   printf 'running 1 test\ntest %s ... FAILED\n\nfailures:\n\n---- %s stdout ----\n\nthread %s panicked at src/x.rs:1:1:\n%s\n\nfailures:\n    %s\n\ntest result: FAILED. 0 passed; 1 failed\n' "$1" "$1" "'$1'" "$2" "$1"
 }
 
-# run_case <name> <log file> <exit code> [seeds]: runs the script in a fresh folder with the stand-in cargo and sets rc and dir. With a fourth argument the folder holds a proptest-regressions file with that seed line, as after a property failure; without it the folder is missing, as after a plain test failure.
+# run_case <name> <log file> <exit code> [seeds]: runs the script in a fresh folder with the stand-in cargo and sets rc and dir. PART, PARTS, LIST, LIST2 and SKIP set the part and what the stand-in cargo holds. With a fourth argument the folder holds a proptest-regressions file with that seed line, as after a property failure; without it the folder is missing, as after a plain test failure.
 run_case() {
   dir=$(mktemp -d "$work/case.XXXXXX")
   if [ -n "$4" ]; then
     mkdir -p "$dir/proptest-regressions"
     echo "$4" > "$dir/proptest-regressions/x.txt"
   fi
-  CALLED="$dir/called" FIXTURE="$2" FIXTURE_RC="$3" PATH="$work/bin:$PATH" bash -c "cd '$dir' && bash -eo pipefail '$here/nightly-run.sh'" >/dev/null 2>&1
+  CALLED="$dir/called" FIXTURE="$2" FIXTURE_RC="$3" PART="$PART" PARTS="$PARTS" LIST="$LIST" LIST2="$LIST2" SKIP="$SKIP" PATH="$work/bin:$PATH" bash -c "cd '$dir' && bash -eo pipefail '$here/nightly-run.sh'" >/dev/null 2>&1
   rc=$?
 }
 
@@ -61,12 +75,63 @@ expect() {
 body_has() { grep -qF -- "$1" "$dir/report/body.md" 2>/dev/null && echo yes || echo no; }
 body_closed() { [ "$(tail -n 1 "$dir/report/body.md" 2>/dev/null)" = '```' ] && echo closed || echo cut; }
 
+printf 'a::one: test\na::two: test\na::three: test\n\n3 tests, 0 benchmarks\n' > "$work/three.list"
+PART=0 PARTS=1 LIST="$work/three.list" LIST2='' SKIP=''
+
 # A passing run exits 0, runs the suite at 10,000 cases, and writes no report body.
 printf 'test result: ok. 3 passed\n' > "$work/pass.log"
 run_case pass "$work/pass.log" 0
 expect "a passing run exits 0" "$rc" 0
-expect "the suite runs at 10,000 cases" "$(cat "$dir/called")" "PROPTEST_CASES=10000 args=test --locked -- --color never"
+expect "the suite runs at 10,000 cases" "$(cat "$dir/called")" "PROPTEST_CASES=10000 args=test --locked -- --color never --exact a::one a::three a::two"
 expect "a passing run writes no body" "$([ -f "$dir/report/body.md" ] && echo body || echo none)" none
+
+# Every listed test runs in exactly one part, whatever the number of parts and of tests: the names the parts pass to cargo, put together, are the list. A documentation test, whose name holds spaces, and a name that two test programs share are in the list too.
+{
+  for n in $(seq 1 40); do echo "storage::tests::case_$n: test"; done
+  echo "src/money.rs - money::parse (line 12): test"
+  echo "main_starts: test"
+  printf '\n42 tests, 0 benchmarks\n'
+} > "$work/lib.list"
+printf 'bank::connects: test\nmain_starts: test\n\n2 tests, 0 benchmarks\n' > "$work/engine.list"
+sed -n 's/: test$//p' "$work/lib.list" "$work/engine.list" | sort -u > "$work/every.txt"
+# in_exactly_one <parts>: runs that many parts and prints each test that no part ran and each that two parts ran.
+in_exactly_one() {
+  PARTS=$1
+  : > "$work/ran.txt"
+  for PART in $(seq 0 $((PARTS - 1))); do
+    run_case split "$work/pass.log" 0
+    [ "$rc" -eq 0 ] || echo "part $PART exits $rc"
+    sort -u "$dir/called.names" >> "$work/ran.txt"
+  done
+  sort "$work/ran.txt" | diff "$work/every.txt" - | grep '^[<>]'
+}
+LIST="$work/lib.list" LIST2="$work/engine.list"
+for parts in 1 3 8; do
+  expect "every test runs in exactly one of $parts parts" "$(in_exactly_one "$parts")" ''
+done
+echo 'storage::tests::a_new_one: test' >> "$work/lib.list"
+echo 'storage::tests::a_new_one' >> "$work/every.txt"
+sort -o "$work/every.txt" "$work/every.txt"
+expect "a new test runs in exactly one part" "$(in_exactly_one 8)" ''
+
+# Neighbours in the list go to different parts.
+PARTS=8 PART=0 LIST2=''
+printf 'm::a: test\nm::b: test\nm::c: test\nm::d: test\nm::e: test\nm::f: test\nm::g: test\nm::h: test\n' > "$work/eight.list"
+LIST="$work/eight.list"
+run_case neighbours "$work/pass.log" 0
+expect "eight neighbours go to eight parts" "$(wc -l < "$dir/called.names" | tr -d ' ')" 1
+
+# A part that holds no test fails, and does not run the whole suite.
+PARTS=9 PART=0
+run_case empty "$work/pass.log" 0
+expect "a part with no test fails" "$rc" 1
+expect "a part with no test runs nothing" "$([ -f "$dir/called" ] && echo ran || echo nothing)" nothing
+
+# A passing part that ran fewer tests than it holds fails.
+PART=0 PARTS=1 LIST="$work/three.list" SKIP=a::two
+run_case skipped "$work/pass.log" 0
+expect "a part that left a test out fails" "$rc" 1
+SKIP=''
 
 # A property failure gives a complete body with the failing test, its input, and the seed, and keeps the test's exit code.
 failing_log storage::overview::tests::the_total_is_right 'Test failed: wrong total; minimal failing input: v = [0, 0]' > "$work/prop.log"
@@ -106,15 +171,19 @@ expect "a plain test failure is not marked" "$(has_marker)" unmarked
 run_case large "$work/large.log" 101
 expect "a failing property in a large log is marked" "$(has_marker)" marked
 echo 'error: could not compile the package' > "$work/build.log"
+LIST=''
 run_case build "$work/build.log" 101
+expect "a build failure keeps the exit code" "$rc" 101
+expect "a build failure gives a complete body" "$(body_closed)" closed
 expect "a build failure is not marked" "$(has_marker)" unmarked
 
 # run_issue <name> <marker: yes|no> <issues json> <events json>: runs nightly-issue.sh in a fresh folder with the stand-in gh and sets rc, dir; the gh calls are in $dir/gh.log.
 run_issue() {
   dir=$(mktemp -d "$work/issue.XXXXXX")
-  mkdir "$dir/report"
-  echo body > "$dir/report/body.md"
-  [ "$2" = yes ] && touch "$dir/report/money-loss"
+  mkdir -p "$dir/report/report-0" "$dir/report/report-5"
+  echo "body of part 0" > "$dir/report/report-0/body.md"
+  echo "body of part 5" > "$dir/report/report-5/body.md"
+  [ "$2" = yes ] && touch "$dir/report/report-5/money-loss"
   echo "$3" > "$dir/issues.json"
   echo "$4" > "$dir/events-fixture.json"
   (cd "$dir" && GHLOG="$dir/gh.log" ISSUES="$dir/issues.json" EVENTS="$dir/events-fixture.json" GH_TOKEN=x OWNER=quiet-node REPO=o/r RUN_URL=u COMMIT=c PATH="$work/bin:$PATH" bash -eo pipefail "$here/nightly-issue.sh" >/dev/null 2>&1)
@@ -133,6 +202,7 @@ run_issue new-prop yes "$none" "$nothing"
 expect "a failed property opens a labeled issue" "$(calls 'issue create.*--label money-loss')" 1
 expect "a new issue has the exact title" "$(calls 'issue create .*--title Nightly property run failed --body-file')" 1
 expect "a new issue says no agent acts on it" "$(calls 'No agent acts on this issue until the owner adopts it')" 1
+expect "a new issue holds the report of every part" "$(calls '^body of part [05]$')" 2
 run_issue new-plain no "$none" "$nothing"
 expect "a plain failure opens an unlabeled issue" "$(calls 'issue create')" 1
 expect "a plain failure opens no labeled issue" "$(calls 'money-loss')" 0
@@ -156,6 +226,23 @@ run_issue other-title yes "$othertitle" "$nothing"
 expect "an open issue with another title gets no comment" "$(calls 'issue comment')" 0
 expect "an open issue with another title gets no label" "$(calls 'issue edit')" 0
 expect "the report opens its own issue beside another title" "$(calls 'issue create')" 1
+
+# A run that wrote no report, as after a time-out, still opens an issue. A very long report is cut to what GitHub takes.
+dir=$(mktemp -d "$work/issue.XXXXXX")
+issue_in_dir() {
+  (cd "$dir" && GHLOG="$dir/gh.log" ISSUES="$work/none.json" GH_TOKEN=x OWNER=quiet-node REPO=o/r RUN_URL=u COMMIT=c PATH="$work/bin:$PATH" bash -eo pipefail "$here/nightly-issue.sh" >/dev/null 2>&1)
+  rc=$?
+}
+echo "$none" > "$work/none.json"
+issue_in_dir
+expect "a run without a report exits 0" "$rc" 0
+expect "a run without a report opens an issue" "$(calls 'issue create')" 1
+dir=$(mktemp -d "$work/issue.XXXXXX")
+mkdir -p "$dir/report/report-1"
+for _ in $(seq 1 3000); do echo "a line of a very long report of a part"; done > "$dir/report/report-1/body.md"
+issue_in_dir
+expect "a very long report opens an issue" "$(calls 'issue create')" 1
+expect "a very long report is cut" "$([ "$(wc -c < "$dir/issue.md")" -lt 65536 ] && echo cut || echo long)" cut
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures nightly-run test(s) failed." >&2
