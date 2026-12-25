@@ -1415,15 +1415,21 @@ async fn removing_the_connection_of_an_open_repair_ends_it_and_a_connect_opens_a
         .await
         .unwrap()
         .unwrap();
-    let error = setup.cancel(id).await.unwrap_err();
+    let fake = serve(vec![]).await;
+    let bank = bank_of(&fake);
+    let view = setup.view(&bank, id).await.unwrap();
+    assert_eq!(view.state, SignInState::Cancelled);
+    let cancelled = setup.cancel(id).await.unwrap();
+    assert_eq!(cancelled.state, SignInState::Cancelled);
+    let error = setup.answer(&bank, id, vec![]).await.unwrap_err();
     assert_eq!(error.code(), "sign_in_not_waiting");
     let hint = error.hint();
     assert!(looks_before_connecting(hint), "{hint}");
     assert!(!hint.contains("only if it is not there"), "{hint}");
     assert!(setup.connection_status().await["removed_at"].is_string());
-    let fake = serve(vec![]).await;
-    let error = setup.repair(&bank_of(&fake), connection).await.unwrap_err();
+    let error = setup.repair(&bank, connection).await.unwrap_err();
     assert_eq!(error.code(), "connection_removed");
+    assert!(fake.requests().is_empty());
     setup.opens(SignInKind::Connect).await;
 }
 
