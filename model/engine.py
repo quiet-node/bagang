@@ -26,6 +26,7 @@ def show(amt):
 REFUSE = int(os.environ.get('REFUSE', '1'))
 DUMB = int(os.environ.get('DUMB', '0'))
 MOMENT = int(os.environ.get('MOMENT', '0'))
+JOIN_ON = frozenset(('join1', 'join2'))
 ALONG = int(os.environ.get('ALONG', '1'))
 WORD1 = int(os.environ.get('WORD1', '1'))   # a withdrawal is a live feed's word only when that feed's account holds the transaction
 RENEW = int(os.environ.get('RENEW', '0'))   # an identifier said again under a feed that came back is written down as a new report, for #375
@@ -54,6 +55,7 @@ class E:
         self.hold = {}    # feed -> accounts ever, last is now
         self.since = {}   # feed -> (link, entry)
         self.replaying = None
+        self.side = frozenset()   # #432: the same pairs, kept only for the trial rule
         self.over = frozenset()   # pairs of feeds of one connection that accounts named at the same time
 
     def clone(self):
@@ -68,7 +70,7 @@ class E:
         n.merged = self.merged; n.now = self.now; n.linked = dict(self.linked); n.ended = dict(self.ended); n.byold = set(self.byold)
         n.hold = dict(self.hold)
         n.since = dict(self.since)
-        n.over = self.over
+        n.over = self.over; n.side = self.side
         n.replaying = None
         return n
 
@@ -95,6 +97,9 @@ class E:
         self.note()
 
     def note(self):
+        if os.environ.get('JOIN'):
+            fs = [a[0] for a in self.acc if a[0]]
+            self.side |= {frozenset((f, g)) for f in fs for g in fs if f != g and f[0] == g[0]}
         if 'overlap' in self.o:
             fs = [a[0] for a in self.acc if a[0]]
             self.over |= {frozenset((f, g)) for f in fs for g in fs if f != g and f[0] == g[0]}
@@ -289,10 +294,37 @@ class E:
             fs = {self.links[i][2] for i in ls}
             if fs & feeds:
                 continue
+            if JOIN_ON & self.o and self.two_purchases(older, ls):
+                self.acted |= {'join'}
+                continue
             k = (not ls, any(f[0] in conns for f in fs), -len(ls), t)
             if best is None or k < best[0]:
                 best = (k, t)
         return best[1] if best else None
+
+    def names_apart(self, c, d, e):
+        """#432: whether two identifiers of one removed connection are two purchases."""
+        if d == e: return False
+        fs, gs = [{l[2] for l in self.links if l[1] == c and l[3] == x} for x in (d, e)]
+        if any(frozenset((f, g)) in self.side for f in fs for g in gs): return True
+        return not ('join2' in self.o and (self.named_earlier(c, d, e, None) or self.named_earlier(c, e, d, None)))
+
+    def two_purchases(self, some, others):
+        for i in some:
+            c, d = self.links[i][1], self.links[i][3]
+            if self.conn[c] is not None and any(self.links[j][1] == c and self.names_apart(c, d, self.links[j][3]) for j in others):
+                return True
+        return False
+
+    def purchases_of(self, c, conn):
+        """How many of the copies `c` a removed connection reports as purchases of their own."""
+        groups = []
+        for ls in c.values():
+            ids = {self.links[i][3] for i in ls if self.links[i][1] == conn}
+            if not ids: continue
+            same = [g for g in groups if any(not self.names_apart(conn, a, b) for a in g for b in ids)]
+            groups = [g for g in groups if g not in same] + [set().union(ids, *same)]
+        return len(groups)
 
     # ---- writes
     def update(self, h, facts):
@@ -370,21 +402,33 @@ class E:
             for ls in c.values():
                 for f in {self.links[i][2] for i in ls}:
                     n[f] += 1
-            if len(c) <= max(n.values()):
+            join = bool(JOIN_ON & self.o)
+            most = max(n.values())
+            if join:
+                more = max([self.purchases_of(c, k) for k in {self.links[i][1] for ls in c.values() for i in ls} if self.conn[k] is not None], default=0)
+                if len(c) > most and len(c) <= more: self.acted |= {'join settle'}
+                most = max(most, more)
+            if len(c) <= most:
                 return
             least = min(c, key=lambda t: (len(c[t]), -t))
             fs = {t: {self.links[i][2] for i in ls} for t, ls in c.items()}
             best = None
             for a in c:
                 for b in c:
-                    if a != b and not (fs[a] & fs[b]):
+                    if a != b and not (fs[a] & fs[b]) and not (join and self.two_purchases(c[a], c[b])):
                         k = (len(c[a]), -a, -len(c[b]), b)
                         if best is None or k < best:
                             best = k
             frm, last = (-best[1], best[3]) if best else (least, None)
             for i in reversed(c[frm]):
                 l = self.links[i]
-                to = min((t for t in c if t != frm and l[2] not in fs[t]),
+                free = [t for t in c if t != frm and l[2] not in fs[t]]
+                if join:
+                    apart = [t for t in free if not self.two_purchases([i], c[t])]
+                    self.acted |= {'join picked' if len(apart) < len(free) else 'join free'}
+                    if not apart: self.acted |= {'join FORCED'}
+                    free = apart or free
+                to = min(free,
                          key=lambda t: (last is None or last != t, -len(c[t]), t))
                 self.end(i)
                 self.link(l[2], to, l[3])

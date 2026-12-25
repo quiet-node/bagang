@@ -1,0 +1,52 @@
+# case 1
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 -r
+= 0 500
+sync 2 C/r/500
+= 0 500
+
+# case 2
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 500
+
+# control: q in A first, moved by 1 itself
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A/q/500
+= 1000 0
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 -r
+= 0 500
+sync 2 C/r/500
+= 0 1000

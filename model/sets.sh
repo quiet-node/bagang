@@ -18,6 +18,9 @@ case $1 in
   faults)  for k in 1 2; do go fault_piece_$k 1006$k 11 $D COUNT=0 FOUND=0 "VARIANTS=x-once x-word x-tie x-along"; done
            go fault_refusal_twice 10061 11 MAXREP=9 TWICE=0 COUNT=0 FOUND=0
            go fault_refusal_beside 10061 11 $D REFUSE=1 COUNT=0 FOUND=0 ;;
+  # #432: three rules on the same histories, with a bank that gives a new connection a short past
+  j432)    j() { local n=$1 seed=$2 len=$3; shift 3; start "$n" JOIN=2 PART=1 NOCORR=1 "$@" python3 j432.py rnd "$seed" "$S" "$len"; }
+           j j432_1 10081 10 MAXREP=0 RIGHT=1; j j432_2 10082 12 MAXREP=0; j j432_3 10083 10 MAXREP=9 RIGHT=1; j j432_4 10084 12 MAXREP=9 ;;
   fixed)   go short1 10071 14 MAXREP=0 SHORT=1; go short2 10072 12 MAXREP=0 SHORT=1
            start set env MAXREP=9 RETURN=2 PINS=pins.jsonl python3 run4.py set set_new.txt
            start fault_twelfth env MAXREP=9 RETURN=2 PINS=pins.jsonl python3 run4.py set set_twelfth.txt
@@ -30,6 +33,7 @@ case $1 in
 esac
 for p in "${pids[@]}"; do wait "$p"; done
 for n in "${names[@]}"; do echo "##### $n"; cat "out_$n.txt"; done
+[ "$1" = j432 ] && exit 0      # counts only, no verdict
 echo "##### verdicts"; bad=0
 for n in "${names[@]}"; do
   l=$(grep -h '^BELOW THE BANK' "out_$n.txt" | tail -1); d=$(grep -h '^DISTINCT' "out_$n.txt" | tail -1)
