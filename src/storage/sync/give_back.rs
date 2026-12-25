@@ -149,7 +149,7 @@ impl Journal<'_> {
         Ok(settled)
     }
 
-    /// Moves the link of each purchase that `import` reports, or an equal one, back to the transaction it was on before the exclusions `settled` starts at (ADR-0006 decision 17). A link stays when the bank changed its purchase since, when only an exclusion that still stands moved it, or when its feed reports that transaction again. Returns the transactions whose purchases have to be settled then.
+    /// Moves the link of each purchase that `import` reports, or an equal one, back to the transaction it was on before the exclusions `settled` starts at (ADR-0006 decision 17). A link stays when the bank changed its purchase since, when only an exclusion that still stands moved it, when its feed reports that transaction again, or when another link of its feed was on that transaction too. Returns the transactions whose purchases have to be settled then.
     ///
     /// A link moves back as every link moves, by a new link, so the newest link of an identifier always joins the transaction that holds its purchase.
     pub(in crate::storage) fn move_links_back(
@@ -167,8 +167,13 @@ impl Journal<'_> {
                     .is_some_and(|on| copies.contains(on))
         });
         let mut taken = Vec::new();
+        let mut destinations = BTreeSet::new();
         for (reported, moves) in &settled.links {
             let (connection, account, _) = reported;
+            if !destinations.insert((*connection, account, moves.transactions[0])) {
+                taken.push(reported.clone());
+                continue;
+            }
             let held: Option<String> = self
                 .tx
                 .query_row(

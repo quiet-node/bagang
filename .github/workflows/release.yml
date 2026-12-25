@@ -50,9 +50,9 @@ jobs:
             exit 1
           fi
 
-  # No release while a money-loss ticket is open (ADR-0026 decision 29). The build jobs need this one, so nothing is built or published until every such ticket is closed. The workflow runs from the tagged commit, so the script is the one the tag holds.
+  # No release while a money-loss ticket that is not accepted for a release is open (ADR-0026 decision 29). The build jobs need this one, so nothing is built or published until every such ticket is closed. The script names the accepted tickets by number. The workflow runs from the tagged commit, so the script is the one the tag holds.
   money-loss:
-    name: no open money-loss ticket
+    name: no open money-loss ticket that is not accepted
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -65,7 +65,7 @@ jobs:
           persist-credentials: false
       - name: Test the money-loss check
         run: python3 .github/scripts/test_money_loss.py
-      - name: Refuse a release while a money-loss ticket is open
+      - name: Refuse a release while a money-loss ticket that is not accepted is open
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

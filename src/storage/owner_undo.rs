@@ -251,7 +251,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Settles each purchase of `reached`, the transactions that the import `target` excluded reports or whose links that exclusion moved, once its undo made the import live again (ADR-0006 decision 13). When one is still counted more often than the live source that reports the most of its copies, as [`Self::counted_beyond_reported`] counts them, the undo is refused with its counted copies, and the caller's error rolls the whole batch back.
+    /// Settles each purchase of `reached`, the transactions that the import `target` excluded links, once its undo made the import live again (ADR-0006 decision 13). A purchase covers every equal copy, so also each one whose links that exclusion moved. When one is still counted more often than the live source that reports the most of its copies, as [`Self::counted_beyond_reported`] counts them, the undo is refused with its counted copies, and the caller's error rolls the whole batch back.
     fn counts_again(
         &mut self,
         target: BatchId,
