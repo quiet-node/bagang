@@ -3,7 +3,7 @@
 //! The tests that fill a disk mount a small one of their own (`SmallDisk`), which they do only on GitHub's Linux machine. They leave a little more room at each step, so that every write in turn is the one that finds the disk full, until the command succeeds.
 
 use super::backup::{Kind, back_up};
-use super::testing::{StoredBatch, add_rule, batches, entry_values, key_hashes};
+use super::testing::{StoredBatch, batches, entry_values, key_hashes};
 use super::{
     Actor, DATABASE_FILE, Database, KeyKind, Mode, NewBatch, Opened, Operation, StorageError, open,
 };
@@ -60,7 +60,7 @@ async fn create_keys(database: &Database, name: &'static str, count: u32) {
         .unwrap();
 }
 
-/// The files each step starts from: a database whose newest changes are still in its write-ahead file, as a running server leaves it, and a backup made before those changes. A restore carries the keys over to the restored database but not the rule, whose text is long enough that the backup made first needs more room than every write before it.
+/// The files each step starts from: a database whose newest changes are still in its write-ahead file, as a running server leaves it, and a backup made before those changes.
 struct Start {
     database: Vec<u8>,
     write_ahead: Vec<u8>,
@@ -75,7 +75,6 @@ impl Start {
         create_keys(&database, "first", 1).await;
         let backup = back_up(&file, &dir.path().join("backups"), Kind::Daily, now()).unwrap();
         create_keys(&database, "later", 300).await;
-        add_rule(&file, &"x".repeat(50_000), 1);
         let start = Self {
             database: fs::read(&file).unwrap(),
             write_ahead: fs::read(dir.path().join(format!("{DATABASE_FILE}-wal"))).unwrap(),
@@ -83,6 +82,22 @@ impl Start {
         };
         close(&database);
         start
+    }
+
+    /// The same files after the server stopped, which moves the changes in the write-ahead file into the database.
+    fn stopped(self) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(DATABASE_FILE);
+        let write_ahead = dir.path().join(format!("{DATABASE_FILE}-wal"));
+        fs::write(&file, &self.database).unwrap();
+        fs::write(&write_ahead, &self.write_ahead).unwrap();
+        close(&ready(&file));
+        assert!(!write_ahead.exists());
+        Self {
+            database: fs::read(&file).unwrap(),
+            write_ahead: Vec::new(),
+            backup: self.backup,
+        }
     }
 }
 
@@ -185,12 +200,19 @@ impl Place {
         .unwrap();
     }
 
-    /// Runs the command from `start` with nothing free on `disk`, then with one block more at a time until it succeeds. Each refusal must be a full disk, name the full folder, and leave everything as it was, and the command must succeed once there is room. Each entry of `expected` names one write by the start of its error and a text in it, and at least one refusal must have both, so that write was the one refused.
-    async fn fill(&self, disk: &SmallDisk, start: &Start, run: Run, expected: &[(&str, &str)]) {
+    /// Runs the command from `start` with `least` bytes free on `disk`, then with one block more at a time until it succeeds. Each refusal must be a full disk, name the full folder, and leave everything as it was, and the command must succeed once there is room. Each entry of `expected` names one write by the start of its error and a text in it, and at least one refusal must have both, so that write was the one refused.
+    async fn fill(
+        &self,
+        disk: &SmallDisk,
+        start: &Start,
+        run: Run,
+        least: u64,
+        expected: &[(&str, &str)],
+    ) {
         // For each code and error: how many steps it refused, with the first and the last room it was seen at.
         let mut refused: BTreeMap<(&str, String), (u32, u64, u64)> = BTreeMap::new();
         let mut wrong = Vec::new();
-        for free in (0..).step_by(STEP) {
+        for free in (least..).step_by(STEP) {
             disk.clear();
             self.lay(start);
             let database = ready(&self.file());
@@ -275,7 +297,7 @@ async fn a_backup_on_a_full_disk_says_so_at_every_write() {
     };
     let start = Start::new().await;
     place
-        .fill(&disk, &start, Run::Backup, &[(OWN, SQLITE_FULL)])
+        .fill(&disk, &start, Run::Backup, 0, &[(OWN, SQLITE_FULL)])
         .await;
 }
 
@@ -294,40 +316,58 @@ async fn the_check_before_a_restore_on_a_full_disk_says_so() {
     };
     fs::write(&place.backup, &start.backup).unwrap();
     place
-        .fill(&disk, &start, Run::Check, &[(OWN, NO_ROOM)])
+        .fill(&disk, &start, Run::Check, 0, &[(OWN, NO_ROOM)])
+        .await;
+}
+
+/// A restore whose data folder is on `disk`. Its backups folder cannot be reached, so the backup made first goes to the data folder too, which is then the full one.
+fn restore_on(disk: &SmallDisk, elsewhere: &Path, start: &Start) -> Place {
+    let place = Place {
+        data: disk.path().join("data"),
+        backups: elsewhere.join("missing/backups"),
+        backup: elsewhere.join("restored.db"),
+        full: disk.path().join("data"),
+    };
+    fs::write(&place.backup, &start.backup).unwrap();
+    place
+}
+
+#[tokio::test]
+async fn a_restore_on_a_full_data_disk_says_so_at_every_write() {
+    let Some(disk) = SmallDisk::mount(16) else {
+        return;
+    };
+    let start = Start::new().await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let place = restore_on(&disk, elsewhere.path(), &start);
+    let expected = [(OWN, NO_ROOM), (OWN, SQLITE_FULL)];
+    place.fill(&disk, &start, Run::Restore, 0, &expected).await;
+}
+
+#[tokio::test]
+async fn the_backup_a_restore_makes_first_says_so_on_a_full_data_disk() {
+    let Some(disk) = SmallDisk::mount(16) else {
+        return;
+    };
+    // No write-ahead file is left to move into the database, which would need more room than this backup and then give it back.
+    let start = Start::new().await.stopped();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let place = restore_on(&disk, elsewhere.path(), &start);
+    // One step before the check of the free space lets the copy through. It leaves room for this backup, and the keys carried over to the copy then take some of it.
+    let least = (start.backup.len() + start.database.len() - STEP) as u64;
+    let expected = [(OWN, NO_ROOM), (FIRST_BACKUP, SQLITE_FULL)];
+    place
+        .fill(&disk, &start, Run::Restore, least, &expected)
         .await;
 }
 
 #[tokio::test]
-async fn a_restore_on_a_full_data_disk_says_so_at_every_write_also_of_the_backup_made_first() {
-    let Some(disk) = SmallDisk::mount(16) else {
-        return;
-    };
-    let start = Start::new().await;
-    let elsewhere = tempfile::tempdir().unwrap();
-    let place = Place {
-        data: disk.path().join("data"),
-        // It cannot be reached, so the backup made first goes to the data folder, which is then the full one.
-        backups: elsewhere.path().join("missing/backups"),
-        backup: elsewhere.path().join("restored.db"),
-        full: disk.path().join("data"),
-    };
-    fs::write(&place.backup, &start.backup).unwrap();
-    let expected = [
-        (OWN, NO_ROOM),
-        (OWN, SQLITE_FULL),
-        (FIRST_BACKUP, SQLITE_FULL),
-    ];
-    place.fill(&disk, &start, Run::Restore, &expected).await;
-}
-
-#[tokio::test]
 async fn a_restore_with_a_full_backups_disk_names_the_backups_folder() {
-    let Some(disk) = SmallDisk::mount(16) else {
+    // The data folder has a small disk of its own, which never fills up and answers faster than the machine's disk.
+    let (Some(disk), Some(elsewhere)) = (SmallDisk::mount(16), SmallDisk::mount(16)) else {
         return;
     };
     let start = Start::new().await;
-    let elsewhere = tempfile::tempdir().unwrap();
     let place = Place {
         data: elsewhere.path().join("data"),
         backups: disk.path().join("backups"),
@@ -336,7 +376,13 @@ async fn a_restore_with_a_full_backups_disk_names_the_backups_folder() {
     };
     fs::write(&place.backup, &start.backup).unwrap();
     place
-        .fill(&disk, &start, Run::Restore, &[(FIRST_BACKUP, SQLITE_FULL)])
+        .fill(
+            &disk,
+            &start,
+            Run::Restore,
+            0,
+            &[(FIRST_BACKUP, SQLITE_FULL)],
+        )
         .await;
 }
 
