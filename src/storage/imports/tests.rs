@@ -7113,7 +7113,7 @@ fn every_order_carries_no_category_from_a_copy_another_live_source_keeps_counted
 }
 
 #[test]
-fn every_order_counts_the_categorized_copy_when_a_purchase_is_sent_again_after_each_copy_were_removed()
+fn every_order_counts_the_categorized_copy_when_a_purchase_is_sent_again_after_both_copies_were_removed()
  {
     every_order(vec![
         Step::Sync(vec![(0, 1, false), (0, 1, false)]),
