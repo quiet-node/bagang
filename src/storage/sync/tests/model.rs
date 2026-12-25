@@ -89,6 +89,8 @@ fn replay_of_the_model(history: &str) -> Result<usize, String> {
     };
     let mut connections: BTreeMap<&str, ConnectionId> = BTreeMap::new();
     let mut accounts: Vec<AccountId> = Vec::new();
+    let mut last_import: Option<ImportId> = None;
+    let mut exclusion: Option<BatchId> = None;
     let mut sent: BTreeSet<&str> = BTreeSet::new();
     let mut compared = 0;
     for (step, line) in history.lines().enumerate() {
@@ -215,14 +217,33 @@ fn replay_of_the_model(history: &str) -> Result<usize, String> {
                 };
                 let opened = closed(0, 1);
                 let file = format!("file-{step}.csv");
-                setup
+                let (_, imported) = setup
                     .owner(Operation::ImportFile, move |journal| {
                         journal.import_file(account, &file, Format::Csv, &rows)
                     })
                     .map_err(|error| format!("line {step}: {line}: {error:?}"))?;
+                last_import = Some(imported.import);
                 if opened == 1 {
                     closed(1, 0);
                 }
+            }
+            // The owner excludes the file taken in last, and takes that back with an undo.
+            "exclude" => {
+                let import = last_import.unwrap();
+                let (batch, _) = setup
+                    .owner(Operation::ExcludeImport, move |journal| {
+                        journal.exclude_import(import)
+                    })
+                    .map_err(|error| format!("line {step}: {line}: {error:?}"))?;
+                exclusion = batch;
+            }
+            "include" => {
+                let batch = exclusion.take().unwrap();
+                setup
+                    .owner(Operation::Undo, move |journal| {
+                        journal.owner_undo(batch).map(|_| ())
+                    })
+                    .map_err(|error| format!("line {step}: {line}: {error:?}"))?;
             }
             "=" => {
                 let rows = transactions(&path);

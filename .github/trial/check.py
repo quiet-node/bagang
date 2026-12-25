@@ -327,16 +327,16 @@ def comeback():
     """What session 375 asked for: three files without a correction on both programs, and one correction the new code must refuse."""
     wrong = False
     for variant in ("main", "fin"):
-        for file, count in (("again", 3), ("comeback", 5), ("comeback2", 10)):
+        for file, count in (("exclude", 2), ("withdrawal", 3), ("again", 3), ("comeback", 5), ("comeback2", 10)):
             ran = totals = different = 0
             for part in "01":
-                _, text = run(variant, ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": part, "MODEL_HISTORIES": f"kit/{file}.txt", **({"MODEL_STEPS": "1"} if file == "again" else {})})
+                _, text = run(variant, ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": part, "MODEL_HISTORIES": f"kit/{file}.txt", **({"MODEL_STEPS": "1"} if file in ("again", "exclude", "withdrawal") else {})})
                 found = re.search(r"histories (\d+), totals compared (\d+), different (\d+)", text)
                 if not found:
                     fail(f"{variant} {file}: no result")
                 ran, totals, different = ran + int(found[1]), totals + int(found[2]), different + int(found[3])
-                if int(found[3]) or file == "again":
-                    print(text[:9000])
+                if int(found[3]) or file in ("exclude", "withdrawal"):
+                    print(text[:20000])
             print(f"{variant} {file}: histories {ran}, totals compared {totals}, different {different}")
             if ran != count:
                 fail(f"{variant} {file}: {ran} of {count} histories ran")

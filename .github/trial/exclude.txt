@@ -1,0 +1,53 @@
+# the owner excludes the file after the bank cancelled q, and takes the exclusion back
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+= 100
+connection 2
+open 0 2 Q1
+name 2
+= 100
+sync 2 Q1/Q1.q/100
+= 100
+import 0 100 100
+= 200
+sync 2 Q1/Q1.p/100
+= 200
+sync 2 -Q1.q
+= 200
+exclude
+= 100
+include
+= 200
+
+# the owner excludes the file before the bank sends the old purchase again: 100 until it does
+connection 1
+new 1 P1
+= 0
+name 1
+sync 1 P1/P1.p/100
+= 100
+remove 1
+= 100
+connection 2
+open 0 2 Q1
+name 2
+= 100
+sync 2 Q1/Q1.q/100
+= 100
+import 0 100 100
+= 200
+exclude
+= 100
+sync 2 Q1/Q1.p/100
+= 200
+include
+= 200
+sync 2 -Q1.q
+= 200
+exclude
+= 100
