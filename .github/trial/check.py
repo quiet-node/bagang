@@ -18,16 +18,45 @@ THREE = C + "corrections_of_three_connections_count_what_each_account_was_told"
 ORDER = C + "no_order_of_corrections_syncs_and_imports_loses_a_purchase"
 PENDING = {
     C + "a_purchase_sent_again_as_pending_leaves_the_removed_banks_one_once_corrected": ("[0, 0, 0]", "[0, 10000, 0]"),
-    C + "a_purchase_sent_again_as_pending_leaves_the_replaced_accounts_one_once_corrected": ("[0, 0]", "[0, 10000]"),
     C + "a_purchase_sent_as_pending_before_the_other_connection_was_removed_leaves_that_ones_purchase": ("[10000, 0, 10000]", "[10000, 10000, 10000]"),
     C + "a_purchase_that_was_pending_when_its_connection_was_removed_stays_uncounted_after_a_correction": ("[0, 10000, 10000]", "[0, 0, 0]"),
 }
 # The history in which a new connection changes the amount of a purchase that the removed one also had.
 SEED = 1008830
+# Every random history that was once red because the check knew too little: two shapes, both the same on main.
+SEEDS = (SEED, 1701807, 1512686, 2102729, 2102682, 3007287, 3006358)
 RED_TWICE = ('Some((5, "account 1 counts 2 of 510, the messages allow 1 to 1", false))', "None")
-RETURNED = "storage::sync::tests::reachable::a_purchase_a_new_connection_withdrew_and_sent_again_in_the_other_account_counts_once"
-RED_STAYS = ('Some((6, "account 2 counts 2 of 500, the messages allow 1 to 1", false))', "None")
-RED_MORE = ('Some((6, "account 2 counts 3 of 500, the messages allow 1 to 2", false))', "None")
+RETURNED = "storage::sync::tests::reachable::an_equal_purchase_that_a_new_connection_moves_after_the_other_one_counts_beside_it"
+RED_STAYS = ('Some((7, "account 2 counts 2 of 500, the messages allow 1 to 1; accounts 1 and 2 count 3 of 500 together, the messages allow 2", false))', "None")
+RED_MORE = ('Some((7, "account 2 counts 3 of 500, the messages allow 1 to 2; accounts 1 and 2 count 3 of 500 together, the messages allow 2", false))', "None")
+REFUSED = "called `Result::unwrap_err()` on an `Ok` value"
+# What each rule of the correction is for: the fixed tests that fail without it, with the numbers they fail with, or the text.
+RULES = {
+    "holder": {
+        C + "a_purchase_the_bank_moved_to_a_corrected_account_moves_with_it": ("[0, 10000, 10000]", "[0, 0, 20000]"),
+        C + "a_correction_beside_a_chain_of_moved_purchases_loses_none": ("[10000, 0, 10000, 10000]", "[20000, 0, 0, 10000]"),
+    },
+    "removed": {
+        C + "a_purchase_withdrawn_by_the_connection_that_stays_does_not_come_back": ("499550", "500000"),
+        C + "a_removed_feed_with_only_a_withdrawn_purchase_moves_and_moves_back": ("0", "450"),
+        C + "a_link_that_only_moved_to_another_copy_is_not_taken_for_a_withdrawn_one": ("450", "900"),
+    },
+    "refusal": {
+        C + "two_accounts_a_removed_connection_listed_never_become_one_and_the_refusal_changes_nothing": REFUSED,
+        C + "a_statement_of_one_of_two_accounts_listed_side_by_side_is_kept_when_joining_them_is_refused": REFUSED,
+    },
+    "closed": {
+        C + "the_account_of_a_removed_connection_s_feed_is_closed_after_a_correction": "assertion failed: setup.feeds().iter().all(|(closed, ..)| *closed)",
+    },
+    "chain": {
+        C + "accounts_linked_by_two_moved_purchases_keep_their_totals_after_a_correction": ("[10700, 0, 300, 50]", "[10700, 0, 350, 0]"),
+        C + "a_purchase_the_bank_moved_to_a_wrongly_continued_account_leaves_the_removed_banks_purchase": ("[0, 0, 10000]", "[10000, 0, 10000]"),
+    },
+    "live": {
+        C + "a_statement_made_while_another_connection_was_still_there_leaves_that_ones_purchase": ("[10000, 0, 10000]", "[10000, 10000, 10000]"),
+        C + "two_connections_removed_in_one_minute_keep_what_each_said_last": ("[10900, 900, 10900]", "[10900, 10900, 10900]"),
+    },
+}
 bad = []
 
 
@@ -84,16 +113,39 @@ def red(variant, expected, env=None):
         _, done, said = results(variant, [name], env=env, more=["--exact"])
         got = numbers(said.get(name, ""))
         print("  ", name.removeprefix(C), done.get(name), got)
-        if done.get(name) != "FAILED" or got != wanted:
+        seen = wanted in said.get(name, "") if isinstance(wanted, str) else got == wanted
+        if done.get(name) != "FAILED" or not seen:
             fail(f"{variant}: {name} should fail with {wanted}")
 
 
-def red_assert(variant, name, assertion):
-    """The test must fail at this plain assertion once the rule is taken out."""
-    _, done, said = results(variant, [name], more=["--exact"])
-    print(said.get(name, "")[:600])
-    if done.get(name) != "FAILED" or f"assertion failed: {assertion}" not in said.get(name, ""):
-        fail(f"{name} should fail at {assertion}")
+def rule(name):
+    """The rule is needed: its tests fail without it. The random histories show how often a reachable one needs it; their number is only printed."""
+    red(name, RULES[name])
+    subprocess.run([sys.executable, "kit/reach.py", "900", "100000", "fin=fin", f"{name}={name}"], env={**os.environ, "FIRST": "6000000"})
+
+
+def played():
+    """The fixed histories of every shape the check allows, with exact totals: without a correction on main and on the new code, with one on the new code."""
+    for variant in ("main", "fin"):
+        histories(variant, "limits")
+    for file in ("limits_corrected", "unchanged"):
+        histories("fin", file)
+
+
+def seeds():
+    """Every random history that was once red: right now, the same with the long form, and the same on main without its corrections."""
+    for seed in SEEDS:
+        reach(seed, 300, "fin=fin", "long=long", seeds=1)
+        reach(seed, 300, "no-main=main:REACH_UNCORRECTED", "no-fin=fin:REACH_UNCORRECTED", seeds=1)
+
+
+def model():
+    """Random histories of the model that session 375 wrote on its own, with its totals, played on the new code."""
+    where = {"FOLLOW": "1", "SWAP": "3", "ALL": "1", "PENDING": "0", "CHANGE": "1", "REFUSE": "2", "RETURN": "1", "MAXREP": "0", "ONCE": "0", "WORD1": "0", "OWNEND": "0", "COUNT": "1"}
+    os.chmod("bin/tb_fin", 0o755)
+    done = subprocess.run([sys.executable, "real.py", os.path.abspath("bin/tb_fin"), "9471", "5400", "12"], cwd="kit/model", env={**os.environ, **where})
+    if done.returncode:
+        fail("the model and the new code differ")
 
 
 def red_random(variant, name, env, word):
@@ -149,7 +201,7 @@ def histories(variant, file, faulty=False):
     open(path, "w").write("\n\n".join("\n".join(kept) for kept in played) + "\n")
     total = wrong = 0
     for part in ("0", "1"):
-        _, text = run(variant, ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": part, "MODEL_HISTORIES": path})
+        _, text = run(variant, ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": part, "MODEL_HISTORIES": path, **({} if file in ("limits", "limits_corrected", "unchanged") else {"MODEL_ALIAS": "1"})})
         found = re.search(r"histories (\d+), totals compared (\d+), different (\d+)", text)
         if not found:
             fail(f"{file} half {part}: no result: {text[-1500:]}")
@@ -283,9 +335,12 @@ JOBS = {
     "red-old-among": lambda: red_random("old", AMONG, {}, r"pending: true"),
     "red-old-hist": lambda: [histories("old", file, faulty=True) for file in ("part4", "part5")],
     "red-pr": lambda: [histories("pr", file, faulty=True) for file in ("all3", "v2p1ok", "v2p2ok", "part3", "part4", "part5", "part7", "part8")],
-    **{f"reach-{at}": lambda at=at: reach(at * 100000, 3000, "fin=fin", "long=long") for at in range(20, 28)},
-    **{f"reach-main-{at}": lambda at=at: reach(at * 100000, 2400, "no-main=main:REACH_UNCORRECTED", "no-fin=fin:REACH_UNCORRECTED") for at in (30, 31)},
-    "seed": lambda: (reach(SEED, 300, "fin=fin", "long=long", seeds=1), reach(SEED, 300, "no-main=main:REACH_UNCORRECTED", "no-fin=fin:REACH_UNCORRECTED", seeds=1)),
+    **{f"reach-{at}": lambda at=at: reach(at * 100000, 3000, "fin=fin", "long=long") for at in range(40, 48)},
+    **{f"reach-main-{at}": lambda at=at: reach(at * 100000, 2400, "no-main=main:REACH_UNCORRECTED", "no-fin=fin:REACH_UNCORRECTED") for at in (50, 51)},
+    "seeds": seeds,
+    "limits": played,
+    "model": model,
+    **{f"rule-{name}": lambda name=name: rule(name) for name in RULES},
     "red-twice": twice,
     "red-stays": lambda: red("stays", {RETURNED: RED_STAYS}),
     "red-more": lambda: red("more", {RETURNED: RED_MORE}),

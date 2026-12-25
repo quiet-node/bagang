@@ -183,8 +183,11 @@ fn replay_of_the_model(history: &str) -> Result<usize, String> {
                         journal.correct_account(connection, &feed, from, to)
                     })
                     .map_err(|error| format!("line {step}: {line}: {error:?}"))?;
-                // An answer that changes nothing names the account the bank account already has.
-                if to.is_none() && !accounts.contains(&corrected.1.account) {
+                // An answer that changes nothing names the account the bank account already has. The recorded histories count it as a place of its own.
+                if to.is_none()
+                    && (std::env::var("MODEL_ALIAS").is_ok()
+                        || !accounts.contains(&corrected.1.account))
+                {
                     accounts.push(corrected.1.account);
                 }
             }

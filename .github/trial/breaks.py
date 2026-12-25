@@ -19,7 +19,15 @@ BREAKS = {
     # A withdrawal said again ends the report of a connection that was still there.
     "live": (SYNC, "then.is_none_or(|removed| removed.contains(&link.connection))", "then.is_none_or(|removed| removed.contains(&link.connection) || !removed.contains(&link.connection))"),
     # A planted fault: when a new connection changes the amount of a purchase, the removed connection's report of the old amount stays.
-    "twice": (SYNC, "for link in &older { self.end(link.link)?; } older.retain(", "for link in &older { if link.connection == feed.connection { self.end(link.link)?; } } older.retain("),
+    "twice": (SYNC, "let transaction = self.put(feed, identifier, &older, reported, applied)?; if !same", """let transaction = self.put(feed, identifier, &older, reported, applied)?;
+        if held.removed_at.is_none() && held.facts.account == reported.account {
+            for link in &older {
+                if link.connection != feed.connection {
+                    self.link(link.feed(), left, &format!("{}-stays", link.identifier))?;
+                }
+            }
+        }
+        if !same"""),
     # A planted fault: a purchase that was withdrawn and comes back in another account also stays, by the removed connection's report, where it was.
     "stays": (SYNC, "let transaction = self.put(feed, identifier, &older, reported, applied)?; if !same", """let transaction = self.put(feed, identifier, &older, reported, applied)?;
         if held.removed_at.is_some() && held.facts.account != reported.account {

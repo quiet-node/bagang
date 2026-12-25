@@ -77,7 +77,7 @@ jobs:
       fail-fast: false
       max-parallel: 14
       matrix:
-        job: [fixed, random-listed, random-among, random-three, hist-old, hist-new, hist-judge, main-pairs, against-main, cost-1000, cost-10000, same-0, same-1, red-old-fixed, red-old-listed, red-old-among, red-old-hist, red-pr, reach-20, reach-21, reach-22, reach-23, reach-24, reach-25, reach-26, reach-27, reach-main-30, reach-main-31, seed, red-twice, red-stays, red-more, missing-program]
+        job: [fixed, random-listed, random-among, random-three, hist-old, hist-new, hist-judge, main-pairs, against-main, cost-1000, cost-10000, same-0, same-1, red-old-fixed, red-old-listed, red-old-among, red-old-hist, red-pr, reach-40, reach-41, reach-42, reach-43, reach-44, reach-45, reach-46, reach-47, reach-main-50, reach-main-51, seeds, limits, model, rule-holder, rule-removed, rule-refusal, rule-closed, rule-chain, rule-live, red-twice, red-stays, red-more, missing-program]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
