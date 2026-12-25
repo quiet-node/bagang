@@ -37,7 +37,8 @@ that builds the call, a proc macro of a dependency, or a build script declared i
 check does not know. Review covers those, and a test that is removed outright; cargo-deny
 keeps every dependency to crates.io, with a known license and no open advisory.
 
-`open` fails while any issue is open with the label `money-loss`, and names each one.
+`open` fails while any issue is open with the label `money-loss`, and names each one, except
+the issues in `ACCEPTED_FOR_RELEASE`: it prints the open ones of those and lets them pass.
 The release workflow runs it before anything is built (ADR-0026 decision 29).
 
 The working directory is the repository root. Both ask GitHub through the `gh` program found
@@ -58,6 +59,9 @@ import sys
 import tomllib
 
 LABEL = "money-loss"
+# By the owner's decision in chat on 2026-12-25, the work on removing a bank and connecting it again
+# comes after the first real bank, so these open tickets do not stop a release (ADR-0026 decision 29).
+ACCEPTED_FOR_RELEASE = frozenset({311, 432, 436})
 HELPER = "src/testing.rs"
 HELPER_TESTS = "src/testing/tests.rs"
 HELPER_TESTS_SHA256 = "234f4d77f5557455a42711dcdc652dfd0d481e7e9da687c7b76741ebfac447d2"
@@ -393,7 +397,7 @@ def check_exemptions():
 
 
 def check_open():
-    """Return the failure lines for every open money-loss issue."""
+    """Return the failure lines for every open money-loss issue that is not accepted for a release."""
     code, out, err = gh("issue", "list", "--label", LABEL, "--state", "open", "--limit", "1000", "--json", "number")
     if code != 0:
         raise CannotRun(f"gh issue list failed: {err.strip()}")
@@ -401,10 +405,14 @@ def check_open():
         numbers = sorted(issue["number"] for issue in json.loads(out))
     except (ValueError, KeyError, TypeError):
         raise CannotRun(f"gh issue list gave an answer that is not a list of issues: {out.strip()}")
-    if numbers:
-        listed = ", ".join(f"#{number}" for number in numbers)
-        return [f"No release while a money-loss issue is open: {listed}."]
-    print(f"No issue with the label {LABEL} is open.")
+    if not numbers:
+        print(f"No issue with the label {LABEL} is open.")
+    accepted = ", ".join(f"#{number}" for number in numbers if number in ACCEPTED_FOR_RELEASE)
+    refused = ", ".join(f"#{number}" for number in numbers if number not in ACCEPTED_FOR_RELEASE)
+    if accepted:
+        print(f"Accepted for a release (ADR-0026 decision 29): {accepted}.")
+    if refused:
+        return [f"No release while a money-loss issue is open: {refused}."]
     return []
 
 

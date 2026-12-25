@@ -3,7 +3,7 @@
 use super::categories::fold;
 use super::category_requests::MERGED;
 use super::journal::{BatchId, Journal, Operation, Record};
-use super::sync::TransactionId;
+use super::sync::{Settled, TransactionId};
 use super::undo::{Change, Undone, change, one_more};
 use super::{AccountId, CategoryId, CountedTwice, ImportId, StorageError};
 use rusqlite::{OptionalExtension, params};
@@ -205,7 +205,7 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Undoes `target`, a batch that excluded an import, closed an account, marked a duplicate, or separated two purchases. The undo of a separation is refused while the transaction its mark keeps is not counted: the mark would keep a purchase nothing counts, such as two transactions each marked as a duplicate of the other.
+    /// Undoes `target`, a batch that excluded an import, closed an account, marked a duplicate, or separated two purchases. The undo of a separation is refused while the transaction its mark keeps is not counted: the mark would keep a purchase nothing counts, such as two transactions each marked as a duplicate of the other. The undo of an exclusion also gives back what the exclusion changed on the purchases the import reports: their links first, then, once each purchase is settled, their categories (ADR-0006 decision 17).
     fn undo_flags(&mut self, target: BatchId) -> Result<Undone, StorageError> {
         let mut undone = Undone::default();
         for flag in self.flags(target)? {
@@ -213,9 +213,18 @@ impl Journal<'_> {
                 undone.left.push(flag.record().0);
                 continue;
             }
+            // Read before the import is live again, because it depends on which transactions count without it.
+            let mut settled = match flag {
+                Flag::Excluded(_) => self.settled_since(target)?,
+                _ => Settled::default(),
+            };
             self.clear(&flag)?;
             match flag {
-                Flag::Excluded(import) => self.counts_again(target, import)?,
+                Flag::Excluded(import) => {
+                    let reached = self.move_links_back(import, &mut settled)?;
+                    self.counts_again(target, reached)?;
+                    self.take_back_carried(target, &settled.carried, &mut undone)?;
+                }
                 Flag::Duplicate { transaction, of } => {
                     self.counted_once(target, transaction, of)?;
                     if let Some((transactions, cause)) = self.counted_too_often(transaction, of)? {
@@ -242,10 +251,14 @@ impl Journal<'_> {
         Ok(undone)
     }
 
-    /// Settles each purchase `import` reports, once the undo of `target`, its exclusion, made it live again (ADR-0006 decision 13). When one is still counted more often than the live source that reports the most of its copies, as [`Self::counted_beyond_reported`] counts them, the undo is refused with its counted copies, and the caller's error rolls the whole batch back.
-    fn counts_again(&mut self, target: BatchId, import: ImportId) -> Result<(), StorageError> {
-        self.settle_import(import)?;
-        let transactions = self.counted_beyond_reported(&self.reached_by(import)?)?;
+    /// Settles each purchase of `reached`, the transactions that the import `target` excluded links, once its undo made the import live again (ADR-0006 decision 13). A purchase covers every equal copy, so also each one whose links that exclusion moved. When one is still counted more often than the live source that reports the most of its copies, as [`Self::counted_beyond_reported`] counts them, the undo is refused with its counted copies, and the caller's error rolls the whole batch back.
+    fn counts_again(
+        &mut self,
+        target: BatchId,
+        reached: Vec<TransactionId>,
+    ) -> Result<(), StorageError> {
+        self.settle_reached(reached.clone())?;
+        let transactions = self.counted_beyond_reported(&reached)?;
         if transactions.is_empty() {
             return Ok(());
         }
@@ -577,10 +590,11 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Every journal entry of `batch`, in the order written. Each must set an import's `excluded` or an account's `closed` from false to true, mark a transaction that was marked as no duplicate, or end a transaction's mark.
+    /// Every journal entry of `batch`, in the order written. Each must set an import's `excluded` or an account's `closed` from false to true, mark a transaction that was marked as no duplicate, or end a transaction's mark. The links and categories that an exclusion settled after it set the import excluded are no flags of their own, and are left out.
     fn flags(&self, batch: BatchId) -> Result<Vec<Flag>, StorageError> {
         let mut statement = self.tx.prepare(
-            "SELECT file_import_id, account_id, transaction_id, field, old_value, new_value
+            "SELECT file_import_id, account_id, transaction_id, field, old_value, new_value,
+                 transaction_link_id
              FROM journal_entries WHERE batch_id = ?1 ORDER BY id",
         )?;
         let rows = statement.query_map(params![batch.0], |row| {
@@ -591,39 +605,46 @@ impl Journal<'_> {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
             ))
         })?;
-        rows.map(|row| {
-            let (import, account, transaction, field, old, new) = row?;
+        let mut flags = Vec::new();
+        for row in rows {
+            let (import, account, transaction, field, old, new, link) = row?;
+            let settled =
+                link.is_some() || (transaction.is_some() && field.as_deref() == Some("category"));
+            if settled && matches!(flags.last(), Some(Flag::Excluded(_))) {
+                continue;
+            }
             let set = old.as_deref() == Some("false") && new.as_deref() == Some("true");
             let id = |value: Option<&str>| value.and_then(|of| of.parse().ok()).map(TransactionId);
             let marked = old.is_none().then(|| id(new.as_deref())).flatten();
             let ended = new.is_none().then(|| id(old.as_deref())).flatten();
-            match (import, account, transaction, field.as_deref(), marked, ended) {
+            flags.push(match (import, account, transaction, field.as_deref(), marked, ended) {
                 (Some(import), None, None, Some("excluded"), _, _) if set => {
-                    Ok(Flag::Excluded(ImportId(import)))
+                    Flag::Excluded(ImportId(import))
                 }
                 (None, Some(account), None, Some("closed"), _, _) if set => {
-                    Ok(Flag::Closed(AccountId(account)))
+                    Flag::Closed(AccountId(account))
                 }
                 (None, None, Some(transaction), Some("duplicate_of"), Some(of), None) => {
-                    Ok(Flag::Duplicate {
+                    Flag::Duplicate {
                         transaction: TransactionId(transaction),
                         of,
-                    })
+                    }
                 }
                 (None, None, Some(transaction), Some("duplicate_of"), None, Some(of)) => {
-                    Ok(Flag::Separated {
+                    Flag::Separated {
                         transaction: TransactionId(transaction),
                         of,
-                    })
+                    }
                 }
-                _ => Err(StorageError::Internal(
+                _ => return Err(StorageError::Internal(
                     "the batch holds a journal entry that excluding an import, closing an account, marking a duplicate, or separating two purchases never writes".into(),
                 )),
-            }
-        })
-        .collect()
+            });
+        }
+        Ok(flags)
     }
 
     /// Whether a batch after `target` wrote an entry on the record and field of `flag`. A value changed and changed back since still counts as changed, so a record closed again by a removed connection is never reopened.

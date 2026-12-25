@@ -8,6 +8,8 @@ mod categories;
 mod category_requests;
 mod connection;
 mod correct;
+#[cfg(test)]
+mod disk_full_tests;
 mod duplicates;
 mod find;
 mod history;
@@ -283,13 +285,29 @@ pub(crate) enum StorageError {
     BankAccountChanged,
 }
 
+impl StorageError {
+    /// Whether this failure is a write that found no room left on its disk, as the operating system or SQLite reports it. Any other failed write is not, such as one over a size limit or without permission.
+    fn is_disk_full(&self) -> bool {
+        let Self::Internal(source) = self else {
+            return false;
+        };
+        let full = Some(rusqlite::ErrorCode::DiskFull);
+        source
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::StorageFull)
+            || source
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(|error| error.sqlite_error_code() == full)
+    }
+}
+
 impl From<rusqlite::Error> for StorageError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Internal(Box::new(error))
     }
 }
 
-/// A database whose schema version is above the newest this engine knows. It is never opened for writing and never upgraded (ADR-0017 decision 10).
+/// A database whose schema version is above the newest this engine knows. It is never upgraded (ADR-0017 decision 10), and only a restore that replaces it opens it for writing, to move the changes in its write-ahead file into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
     "the database is at schema version {found}, newer than version {known}, the newest this engine knows; install the newer engine, or restore the backup made before the upgrade"

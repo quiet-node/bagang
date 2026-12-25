@@ -428,6 +428,7 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::TimedOut | OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {
             StatusCode::SERVICE_UNAVAILABLE
         }
+        OpError::DiskFull { .. } => StatusCode::INSUFFICIENT_STORAGE,
     }
 }
 
@@ -456,7 +457,7 @@ struct ErrorBody {
 #[derive(Clone, Copy, Debug)]
 struct Refused(&'static str);
 
-/// Writes an operation's result as the response envelope. An internal error's source is logged and never sent. A refusal's response carries [`Refused`].
+/// Writes an operation's result as the response envelope. The source of an internal error and of a full disk is logged and never sent. A refusal's response carries [`Refused`].
 fn answer<T: serde::Serialize>(result: Result<T, OpError>) -> Response {
     let mut refused = None;
     let (status, body) = match result {
@@ -467,6 +468,10 @@ fn answer<T: serde::Serialize>(result: Result<T, OpError>) -> Response {
         Err(error) => {
             match &error {
                 OpError::Internal(source) => tracing::error!(reason = %source, "internal error"),
+                OpError::DiskFull { source, .. } => {
+                    tracing::error!(reason = %scheduler::sources(source.as_ref()), "the disk is full");
+                    refused = Some(Refused(error.code()));
+                }
                 _ => refused = Some(Refused(error.code())),
             }
             let body = Failure {

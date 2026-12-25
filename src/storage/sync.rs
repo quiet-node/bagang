@@ -1412,28 +1412,46 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Settles each purchase that `import` reports, as [`Self::settle_copies`] does.
+    /// Settles each purchase that `import` reports, as [`Self::settle_copies`] does, one copy of each purchase in every round. A round looks for the purchases counted too often once for all of them, because that search reads every link, so the work grows with the number of different purchases in the import and not with its square. Equal purchases share the rounds: the work grows with the square of how often one purchase repeats.
     pub(super) fn settle_import(&mut self, import: super::ImportId) -> Result<(), StorageError> {
-        let purchases = {
-            let mut statement = self.tx.prepare(
-                "SELECT DISTINCT account_id, amount, posted_date
-                 FROM transaction_links JOIN transactions ON transactions.id = transaction_links.transaction_id
-                 WHERE file_import_id = ?1
-                 ORDER BY account_id, amount, posted_date",
-            )?;
-            let rows = statement.query_map(params![import.0], |row| {
-                Ok(Purchase {
-                    account: row.get(0)?,
-                    amount: row.get(1)?,
-                    posted_date: row.get(2)?,
-                })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        for purchase in &purchases {
-            self.settle_copies(purchase)?;
+        let reached = self.reached_by(import)?;
+        self.settle_reached(reached)
+    }
+
+    /// Settles each purchase that one of the transactions `beyond` holds, as [`Self::settle_import`] does.
+    pub(super) fn settle_reached(
+        &mut self,
+        mut beyond: Vec<TransactionId>,
+    ) -> Result<(), StorageError> {
+        loop {
+            beyond = self.counted_beyond_reported(&beyond)?;
+            let mut settled = false;
+            for purchase in &self.purchases_of(&beyond)? {
+                settled |= self.settle_copy(purchase)?;
+            }
+            if !settled {
+                return Ok(());
+            }
         }
-        Ok(())
+    }
+
+    /// The purchases of `transactions`, each once.
+    fn purchases_of(&self, transactions: &[TransactionId]) -> Result<Vec<Purchase>, StorageError> {
+        let identifiers =
+            serde_json::Value::from_iter(transactions.iter().map(|transaction| transaction.0));
+        let mut statement = self.tx.prepare(
+            "SELECT DISTINCT account_id, amount, posted_date
+             FROM transactions WHERE id IN (SELECT value FROM json_each(?1))
+             ORDER BY account_id, amount, posted_date",
+        )?;
+        let rows = statement.query_map(params![identifiers.to_string()], |row| {
+            Ok(Purchase {
+                account: row.get(0)?,
+                amount: row.get(1)?,
+                posted_date: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Settles `purchase` after a change of what its sources report: while more of its copies are counted than the live source that reports the most of them reports (ADR-0006 decision 6), the feeds' links to one copy move to others that those feeds do not report, so that copy is no longer counted. Two copies that no feed reports both are joined; when there are none, the links of the least reported copy are shared out. A file's link never moves, so a copy that a file reports stays, and its feeds' links move away from it only while a copy without a file is left to remove.
@@ -1441,72 +1459,85 @@ impl Journal<'_> {
     /// The category of a copy no longer counted goes to the copy that took its links or, when that one holds another category, to an equal copy that holds none (ADR-0006 decision 11).
     fn settle_copies(&mut self, purchase: &Purchase) -> Result<(), StorageError> {
         loop {
-            let mut copies = self.copies(purchase)?;
-            copies.retain(|copy| copy.live() > 0);
-            let removable = copies.iter().filter(|copy| copy.files == 0).count();
-            let Some(least) = copies
+            let copies = self.copies(purchase)?;
+            let Some(removable) = copies
                 .iter()
-                .filter(|copy| copy.files == 0)
-                .min_by_key(|copy| (copy.live(), Reverse(copy.transaction)))
+                .find(|copy| copy.files == 0 && copy.live() > 0)
             else {
                 return Ok(());
             };
             if self
-                .counted_beyond_reported(&[least.transaction])?
+                .counted_beyond_reported(&[removable.transaction])?
                 .is_empty()
+                || !self.settle_copy(purchase)?
             {
                 return Ok(());
             }
-            let joined = copies
+        }
+    }
+
+    /// Moves the feeds' links of one copy of `purchase`, which is counted too often, as [`Self::settle_copies`] describes. Returns false, with nothing changed, when a file reports every copy.
+    fn settle_copy(&mut self, purchase: &Purchase) -> Result<bool, StorageError> {
+        let mut copies = self.copies(purchase)?;
+        copies.retain(|copy| copy.live() > 0);
+        let removable = copies.iter().filter(|copy| copy.files == 0).count();
+        let Some(least) = copies
+            .iter()
+            .filter(|copy| copy.files == 0)
+            .min_by_key(|copy| (copy.live(), Reverse(copy.transaction)))
+        else {
+            return Ok(false);
+        };
+        let joined = copies
+            .iter()
+            .flat_map(|from| copies.iter().map(move |to| (from, to)))
+            .filter(|(from, to)| {
+                from.transaction != to.transaction
+                    && !from.feeds.is_empty()
+                    && !from.feeds.iter().any(|link| to.reported_by(link.feed()))
+                    && (from.files == 0 || to.files > 0 || removable > 1)
+            })
+            .min_by_key(|(from, to)| {
+                (
+                    from.files > 0,
+                    from.live(),
+                    Reverse(from.transaction),
+                    Reverse(to.live()),
+                    to.transaction,
+                )
+            });
+        let from = joined.map_or(least, |(from, _)| from);
+        let mut last = joined.map(|(_, to)| to);
+        for link in from.feeds.iter().rev() {
+            let to = copies
                 .iter()
-                .flat_map(|from| copies.iter().map(move |to| (from, to)))
-                .filter(|(from, to)| {
-                    from.transaction != to.transaction
-                        && !from.feeds.is_empty()
-                        && !from.feeds.iter().any(|link| to.reported_by(link.feed()))
-                        && (from.files == 0 || to.files > 0 || removable > 1)
-                })
-                .min_by_key(|(from, to)| {
+                .filter(|to| to.transaction != from.transaction && !to.reported_by(link.feed()))
+                .min_by_key(|to| {
                     (
-                        from.files > 0,
-                        from.live(),
-                        Reverse(from.transaction),
+                        last.is_none_or(|last| last.transaction != to.transaction),
+                        Reverse(to.feeds.len()),
                         Reverse(to.live()),
                         to.transaction,
                     )
-                });
-            let from = joined.map_or(least, |(from, _)| from);
-            let mut last = joined.map(|(_, to)| to);
-            for link in from.feeds.iter().rev() {
-                let to = copies
-                    .iter()
-                    .filter(|to| to.transaction != from.transaction && !to.reported_by(link.feed()))
-                    .min_by_key(|to| {
-                        (
-                            last.is_none_or(|last| last.transaction != to.transaction),
-                            Reverse(to.feeds.len()),
-                            Reverse(to.live()),
-                            to.transaction,
-                        )
-                    })
-                    .ok_or_else(|| {
-                        StorageError::Internal("no copy can take a link that has to move".into())
-                    })?;
-                self.end(link.link)?;
-                self.link(link.feed(), to.transaction, &link.identifier)?;
-                last = Some(to);
-            }
-            let kept = copies
-                .iter()
-                .find(|copy| copy.transaction != from.transaction && copy.category.is_none());
-            if let (0, Some(last)) = (from.files, last)
-                && last.category != from.category
-                && let Some(to) = Some(last).filter(|last| last.category.is_none()).or(kept)
-            {
-                let category = self.category_of(from.transaction)?;
-                self.carry(from.transaction, category, to.transaction)?;
-            }
+                })
+                .ok_or_else(|| {
+                    StorageError::Internal("no copy can take a link that has to move".into())
+                })?;
+            self.end(link.link)?;
+            self.link(link.feed(), to.transaction, &link.identifier)?;
+            last = Some(to);
         }
+        let kept = copies
+            .iter()
+            .find(|copy| copy.transaction != from.transaction && copy.category.is_none());
+        if let (0, Some(last)) = (from.files, last)
+            && last.category != from.category
+            && let Some(to) = Some(last).filter(|last| last.category.is_none()).or(kept)
+        {
+            let category = self.category_of(from.transaction)?;
+            self.carry(from.transaction, category, to.transaction)?;
+        }
+        Ok(true)
     }
 
     /// Marks `link` removed at this update's time, and journals it.
@@ -1669,5 +1700,7 @@ impl Journal<'_> {
     }
 }
 
+mod give_back;
+pub(super) use give_back::Settled;
 #[cfg(test)]
 mod tests;

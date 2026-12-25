@@ -67,7 +67,7 @@ use crate::storage::{
     SignInId, SignInKind, SignInState, StorageError, TransactionId, named_connections,
 };
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The engine's own version, which the tool states in `Bagang-Version` and the server checks (ADR-0016 decision 13).
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -281,6 +281,14 @@ pub(crate) enum OpError {
     /// The backups folder cannot be reached, so no backup was made (ADR-0017 decision 14).
     #[error("the backups folder {} cannot be reached", folder.display())]
     BackupsUnreachable { folder: PathBuf },
+    /// The disk that holds `folder` is too full for a backup, the check before a restore, or a restore. `left` is the new backup when it stays; with none, nothing was changed. The source is kept for the log.
+    #[error("there is not enough free space in {}, so {}", folder.display(), what_stays(left.as_deref()))]
+    DiskFull {
+        folder: PathBuf,
+        left: Option<PathBuf>,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// The file named for a restore is not a backup made by this engine (ADR-0017 decision 5).
     #[error("{} is not a backup made by this engine: {reason}", file.display())]
     BackupInvalid { file: PathBuf, reason: &'static str },
@@ -595,6 +603,7 @@ impl OpError {
             Self::VersionMissing { .. } => "version_missing",
             Self::VersionMismatch { .. } => "version_mismatch",
             Self::BackupsUnreachable { .. } => "backups_unreachable",
+            Self::DiskFull { .. } => "disk_full",
             Self::BackupInvalid { .. } => "backup_invalid",
             Self::BackupNewer { .. } => "backup_newer",
             Self::BackupEnvironmentMismatch { .. } => "backup_environment_mismatch",
@@ -696,6 +705,9 @@ impl OpError {
             Self::VersionMismatch { .. } => RESTART,
             Self::BackupsUnreachable { .. } => {
                 "attach the disk that holds the backups folder, or name another folder as backups_folder in settings.json"
+            }
+            Self::DiskFull { .. } => {
+                "free space on the disk that holds this folder, then run the command again"
             }
             Self::BackupInvalid { .. } => {
                 "name a backup file the engine made, by its full path: one in the backups folder"
@@ -930,7 +942,7 @@ impl OpError {
                 "nothing changed; undoing the separation would mark the first transaction named again as a duplicate of the second, which is not counted now, so the separation stays. While a later duplicate mark made the second transaction a duplicate, undo each later mark first with bagang undo <batch> --owner, newest first, then undo again; while its import is excluded, undo that exclusion first, then undo again. While bank link moves made after the mark took its link and no live source links it, the way back is a new mark: when the first transaction is one purchase with the transaction the separation named with --from, or with another counted transaction that holds that purchase now, mark it with bagang duplicate <first> --of <transaction>, which the owner can undo"
             }
             Self::ExclusionWouldCountTwice { .. } => {
-                "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: exclude another import that reports one of them first, then exclude this import again; when no other import reports one of them, or each of those exclusions is refused too, the import stays live and the count stays as it is"
+                "nothing changed, and the import stays live; the transactions named are counted copies of one purchase, of its amount and posted date, more than any live source would report once the import is excluded: exclude another import that reports one of them first, then exclude this import again; when each of those exclusions is refused too, the import stays live and the count stays as it is"
             }
             Self::RuleNotFound { .. } => "list the categories and rules to find a rule in force",
             Self::CategoryDiffers { .. } => {
@@ -1079,10 +1091,40 @@ impl From<StorageError> for OpError {
     }
 }
 
+/// What a command stopped by a full disk left behind, for its message: `left`, the new backup, or nothing.
+fn what_stays(left: Option<&Path>) -> String {
+    match left {
+        None => "nothing was changed".to_owned(),
+        Some(file) => format!(
+            "the command did not finish, and the backup it made stays: {}",
+            file.display()
+        ),
+    }
+}
+
 impl From<BackupError> for OpError {
     fn from(error: BackupError) -> Self {
         match error {
+            // A folder or file that cannot be created for want of room.
+            BackupError::Unreachable { folder, source }
+                if source.kind() == std::io::ErrorKind::StorageFull =>
+            {
+                Self::DiskFull {
+                    folder,
+                    left: None,
+                    source: Box::new(source),
+                }
+            }
             BackupError::Unreachable { folder, .. } => Self::BackupsUnreachable { folder },
+            BackupError::DiskFull {
+                folder,
+                left,
+                source,
+            } => Self::DiskFull {
+                folder,
+                left,
+                source: Box::new(source),
+            },
             BackupError::Storage(error) => error.into(),
             BackupError::CheckFailed => Self::Internal(Box::new(error)),
         }
@@ -1102,6 +1144,15 @@ impl From<RestoreError> for OpError {
             RestoreError::LosesConnections { connections } => {
                 Self::RestoreLosesConnections { connections }
             }
+            RestoreError::DiskFull {
+                folder,
+                left,
+                source,
+            } => Self::DiskFull {
+                folder,
+                left,
+                source: Box::new(source),
+            },
             RestoreError::Storage(error) => error.into(),
         }
     }

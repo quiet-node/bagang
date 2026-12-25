@@ -9,8 +9,8 @@ use super::testing::{
 };
 use super::upgrade;
 use super::{
-    AccountId, Actor, BatchId, CategoryId, Format, ImportedRow, KeyId, Mode, NewBatch, Operation,
-    Reader, StorageError, TransactionId, connection, imports,
+    AccountId, Actor, BatchId, CategoryId, Format, ImportId, ImportedRow, KeyId, Mode, NewBatch,
+    Operation, Reader, StorageError, TransactionId, connection, imports,
 };
 use crate::bank_text::BankText;
 use crate::money::Cents;
@@ -119,6 +119,31 @@ impl Bench {
             .execute(
                 "INSERT INTO transaction_links (transaction_id, file_import_id) SELECT id, ?1 FROM transactions",
                 params![import],
+            )
+            .unwrap();
+    }
+
+    /// Writes `count` journal entries, in batches of ten, on the transactions 1 to 8 and their links.
+    fn seed_later_entries(&self, count: usize) {
+        self.conn
+            .execute(
+                "WITH RECURSIVE numbers (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < ?1)
+                 INSERT INTO batches (id, created_at, actor, operation)
+                 SELECT (SELECT max(id) FROM batches) + n, 4, 'engine', 'provider_sync' FROM numbers",
+                params![i64::try_from(count.div_ceil(10)).unwrap()],
+            )
+            .unwrap();
+        self.conn
+            .execute(
+                "WITH RECURSIVE numbers (n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM numbers WHERE n + 1 < ?1)
+                 INSERT INTO journal_entries (batch_id, transaction_id, transaction_link_id, field, new_value)
+                 SELECT (SELECT max(id) FROM batches) - n / 10,
+                        CASE WHEN n % 3 < 2 THEN 1 + n % 8 END,
+                        CASE WHEN n % 3 = 2 THEN (SELECT id FROM transaction_links WHERE source_identifier = 'p-' || (1 + n % 8)) END,
+                        CASE n % 3 WHEN 0 THEN 'category' WHEN 1 THEN 'description' ELSE 'removed_at' END,
+                        CASE n % 3 WHEN 0 THEN NULL WHEN 1 THEN '\"SHOP\"' ELSE '4' END
+                 FROM numbers",
+                params![i64::try_from(count).unwrap()],
             )
             .unwrap();
     }
@@ -437,6 +462,73 @@ fn correction_along_a_chain(size: usize, budget: u64) -> Outcome {
     })
 }
 
+/// Seeds `size` transactions that one import reports, each reported by one provider account too. Every 10th is one of two copies of a purchase that import reports, and a second import and the provider each report another of the two, so excluding the first import, which is returned, moves the provider's link.
+fn seed_shared(bench: &Bench, size: usize) -> ImportId {
+    bench.seed(size, 0, false);
+    bench
+        .conn
+        .execute_batch(
+            "INSERT INTO batches (created_at, actor, operation) VALUES (3, 'owner', 'connect_bank');
+             INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id) VALUES ('sandbox', 'item-1', 'token', last_insert_rowid());
+             INSERT INTO file_imports (account_id, file_name, format, imported_at) SELECT account_id, 'later.csv', 'csv', 2 FROM file_imports;
+             UPDATE transactions SET amount = amount - 1, posted_date = (SELECT posted_date FROM transactions AS other WHERE other.id = transactions.id - 1) WHERE id % 10 = 0;
+             INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier)
+             SELECT id, 1, 'acct-1', 'p-' || id FROM transactions WHERE id % 10 <> 9;
+             INSERT INTO transaction_links (transaction_id, file_import_id) SELECT id, 2 FROM transactions WHERE id % 10 = 9;",
+        )
+        .unwrap();
+    ImportId(1)
+}
+
+/// `exclude_import` of an import of `size` rows, each reported by a provider too.
+fn exclude(size: usize, budget: u64) -> Outcome {
+    let mut bench = Bench::new();
+    let import = seed_shared(&bench, size);
+    bench.count(budget, |conn| {
+        write_batch(
+            conn,
+            &batch(Actor::Owner, Operation::ExcludeImport),
+            Mode::Save,
+            |journal| journal.exclude_import(import),
+        )
+    })
+}
+
+/// `owner_undo` of the exclusion of an import of `size` rows.
+fn include(size: usize, budget: u64) -> Outcome {
+    undo_exclusion(size, 0, budget)
+}
+
+/// `owner_undo` of the exclusion of an import of 100 rows, with `size` journal entries written since: a third each are a category, a bank fact and the end of a feed's link, all of purchases whose link the exclusion left.
+fn include_later(size: usize, budget: u64) -> Outcome {
+    undo_exclusion(100, size, budget)
+}
+
+/// `owner_undo` of the exclusion of an import of `rows` rows, with `entries` journal entries written since.
+fn undo_exclusion(rows: usize, entries: usize, budget: u64) -> Outcome {
+    let mut bench = Bench::new();
+    let import = seed_shared(&bench, rows);
+    let (made, _) = write_batch(
+        &mut bench.conn,
+        &batch(Actor::Owner, Operation::ExcludeImport),
+        Mode::Save,
+        |journal| journal.exclude_import(import),
+    )
+    .unwrap();
+    let target: BatchId = made.unwrap();
+    if entries > 0 {
+        bench.seed_later_entries(entries);
+    }
+    bench.count(budget, |conn| {
+        write_batch(
+            conn,
+            &batch(Actor::Owner, Operation::Undo),
+            Mode::Save,
+            |journal| journal.owner_undo(target),
+        )
+    })
+}
+
 #[test]
 #[ignore = "advisory until stable"]
 fn importing_a_file_scales_linearly_with_the_rows_held_and_imported() {
@@ -526,6 +618,9 @@ fn every_scenario_counts_steps_at_a_small_size_and_stops_over_budget() {
         ("correction", correction),
         ("correction beside a file", correction_beside_a_file),
         ("correction along a chain", correction_along_a_chain),
+        ("exclude", exclude),
+        ("include", include),
+        ("include_later", include_later),
     ] {
         let Outcome::Steps(steps) = run(20, u64::MAX) else {
             panic!("{what}: stopped without a budget");
