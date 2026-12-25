@@ -990,8 +990,8 @@ fn the_undo_of_a_mark_between_two_purchases_the_provider_reports_is_refused_when
 // The owner's separation of two purchases a duplicate mark joined through bank link moves made after it (ADR-0006 decision 9, #184, option C).
 
 /// What a refusal tells the owner to do.
-fn hint(error: StorageError) -> &'static str {
-    crate::ops::OpError::from(error).hint()
+fn hint(error: StorageError) -> String {
+    crate::ops::OpError::from(error).hint().to_string()
 }
 
 /// What the owner's separation and its undo change: the state, the journal entries, and the batches.
