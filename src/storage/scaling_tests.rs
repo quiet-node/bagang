@@ -375,6 +375,24 @@ fn the_overview_scales_linearly_with_the_transactions_in_range() {
 
 #[test]
 #[ignore = "advisory until stable"]
+fn excluding_an_import_scales_linearly_with_its_rows() {
+    assert_scales("exclude_import", 1_000, exclude);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn undoing_an_exclusion_scales_linearly_with_the_rows_of_its_import() {
+    assert_scales("undo of exclude_import", 1_000, include);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
+fn undoing_an_old_exclusion_scales_linearly_with_the_journal_written_since() {
+    assert_scales("undo of an old exclude_import", 1_000, include_later);
+}
+
+#[test]
+#[ignore = "advisory until stable"]
 fn an_undo_scales_linearly_with_the_changes_of_its_batch() {
     assert_scales("undo", 1_000, undo);
 }
