@@ -129,7 +129,7 @@ state() (
     case ${v%%=*} in
       # These differ between sessions and do not reach the checks.
       CLAUDE* | AI_AGENT | INVOCATION_ID | SHLVL | PWD | OLDPWD | _ | BAGANG_CARGO_LOCK_WAIT | BAGANG_STOP_BUILD_LIMIT) ;;
-      BROWSER | CARGO_HOME | COLORTERM | COLUMNS | COREPACK_ENABLE_AUTO_PIN | DBUS_SESSION_BUS_ADDRESS | DEBUGINFOD_URLS | GIT_EDITOR | HOME | LANG | LC_* | LINES | LOGNAME | NoDefaultCurrentDirectoryInExePath | PATH | RUSTUP_HOME | SHELL | SSH_* | TERM | TERM_* | TMPDIR | TMUX | TMUX_PANE | USER | XDG_DATA_DIRS | XDG_RUNTIME_DIR | XDG_SESSION_*) vars+=("$v") ;;
+      BROWSER | BUN_ENABLE_CRASH_REPORTING | CARGO_HOME | COLORTERM | COLUMNS | COREPACK_ENABLE_AUTO_PIN | DBUS_SESSION_BUS_ADDRESS | DEBUGINFOD_URLS | GIT_EDITOR | HOME | LANG | LC_* | LINES | LOGNAME | NoDefaultCurrentDirectoryInExePath | PATH | RUSTUP_HOME | SHELL | SSH_* | TERM | TERM_* | TMPDIR | TMUX | TMUX_PANE | USER | XDG_DATA_DIRS | XDG_RUNTIME_DIR | XDG_SESSION_*) vars+=("$v") ;;
       *) no "the hook does not cover the variable ${v%%=*}" ;;
     esac
   done < <(env -0)

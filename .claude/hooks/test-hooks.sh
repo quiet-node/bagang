@@ -1266,7 +1266,7 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   covered "a changed file in it" 'echo 2 >docs/target/x'
 
   echo "-- environment"
-  for v in LANG TERM_NEW COLUMNS LINES; do
+  for v in LANG TERM_NEW COLUMNS LINES BUN_ENABLE_CRASH_REPORTING; do
     covered "$v is set" "export $v=1"
     covered "$v has another value" "export $v=2"
     covered "$v is gone" "unset $v"
