@@ -1460,18 +1460,28 @@ async fn a_command_refused_by_a_sign_in_whose_address_expired_names_only_the_com
     let other = add_connection(&setup.path, "item-other", "sentinel-other-token");
     let (connects, repairs) = ("bagang bank connect", "bagang bank repair");
     let repairs_other = format!("{repairs} {}", other.0);
+    let repair_result = format!(
+        "the repair of connection {} has not worked while needs_repair is true for it, or while the error or consent_warning you repaired it for is still there after the next read",
+        other.0
+    );
     for (kind, command, never, results) in [
         (
             SignInKind::Connect,
             connects,
             repairs,
-            &["is listed there", "removed_at"][..],
+            [
+                "a new bank that is connected is listed there, with no time in removed_at",
+                "run bagang bank connect again only if the look shows that this sign-in did not work",
+            ],
         ),
         (
             SignInKind::Repair(other),
             &*repairs_other,
             connects,
-            &["needs_repair is true", "error", "consent_warning"][..],
+            [
+                &*repair_result,
+                "again only if the look shows that it did not work",
+            ],
         ),
     ] {
         let id = setup.waiting(kind, now()).await;
