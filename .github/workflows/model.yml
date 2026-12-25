@@ -6,11 +6,11 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: model-375-slim
+  group: model-375-judge2
   cancel-in-progress: false
 env: { FOLLOW: "1", SWAP: "3", ALL: "1", PENDING: "0", CHANGE: "1", REFUSE: "2", RETURN: "1", FOUND: "1", COUNT: "1", ONCE: "2", WORD1: "1", OWNEND: "0", PYTHONDONTWRITEBYTECODE: "1" }
 jobs:
-  # At most three jobs at once: other work comes before this run.
+  # At most two jobs at once, beside the three of the run before.
   play:
     name: fixed histories on the engine of main
     runs-on: ubuntu-24.04
@@ -18,15 +18,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - working-directory: model
+        run: bash r3.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tb_main
           path: bin
           run-id: 51698751243
           github-token: ${{ github.token }}
-      - run: |
+      - if: always()
+        run: |
           set -uo pipefail; chmod +x bin/*; ls -l bin; bad=0
-          for f in withdrawal i432_today v432_today; do for part in 0 1; do
+          for f in withdrawal i432_today v432_today v432_today2; do for part in 0 1; do
             echo "##### $f, part $part: today's totals, every step compared"
             MODEL_PART=$part MODEL_HISTORIES="$PWD/model/$f.txt" bin/tb_main the_engine_counts_what_the_model_counts --nocapture || bad=1
           done; done
@@ -41,7 +44,7 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix:
         part: [judge2part, judge2, judge2b]
     env: { PART: "${{ matrix.part }}" }

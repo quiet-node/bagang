@@ -1,0 +1,314 @@
+# case 1
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 -r
+= 0 500
+sync 2 C/r/500
+= 0 1000
+
+# case 2
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# control: q in A first, moved by 1 itself
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A/q/500
+= 1000 0
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 -r
+= 0 500
+sync 2 C/r/500
+= 0 1000
+
+# V1 the identifier of p changed before the removal, old withdrawn and new sent in one update
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+sync 1 A/p2/500 -p
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# V2 the same, new first, old withdrawn in the next update
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+sync 1 -p
+= 0 500
+sync 1 A/p2/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# V3 p was pending, then posted under a new identifier
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500?
+sync 1 A2/q/500
+sync 1 A/p2/500~A.p -p
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# V4 q was in A first and moved to A2 under a new identifier, withdrawn and sent in one update
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A/q/500
+= 1000 0
+sync 1 A2/q2/500 -q
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# V5 A got a new identifier and the bank sent p again as p2, without withdrawing p; q is another purchase
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+open 0 1 An
+sync 1 An/p2/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# V9 case 1, then connection 2 sends q too
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+sync 2 C/r/500
+= 0 1000
+sync 2 C/s/500
+= 0 1000
+
+# V10 case 1, then r moves back
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+sync 2 C/r/500
+= 0 1000
+sync 2 B/r/500
+= 500 500
+
+# control: case 1 with q at 6.00
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/600
+= 500 600
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 600
+sync 2 -r
+= 0 600
+sync 2 C/r/500
+= 0 1100
+
+# control: case 2 with q at 6.00
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/600
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+sync 2 C/r/500
+= 0 1100
+
+# C1 the owner corrects the second connection's B, which first got a new account, then r moves to C
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+sync 1 A/p2/500 -p
+remove 1
+connection 2
+new 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500 500
+correct 2 B 2 0
+= 500 500 0
+sync 2 C/r/500
+= 0 1000 0
+
+# C2 r moved to C, which first got a new account, then the owner corrects C
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+sync 1 A/p2/500 -p
+remove 1
+connection 2
+open 0 2 B
+new 2 C
+sync 2 B/r/500
+sync 2 C/r/500
+= 0 500 500
+correct 2 C 2 1
+= 0 1000 0
+
+# C3 one purchase under two account identifiers of the removed connection, taken apart by a wrong correction and put back after the removal
+connection 1
+new 1 A
+sync 1 A/p/500
+open 0 1 An
+sync 1 An/pn/500
+= 500
+correct 1 A 0 new
+remove 1
+correct 1 A 1 0
+= 500 0
+
+# W1 p cancelled, q new and equal takes the stored purchase of p, q moves to A2, p comes back: two purchases
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 -p
+sync 1 A/q/500
+= 500 0
+sync 1 A2/q/500
+= 0 500
+sync 1 A/p/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# W2 the same, p comes back before q moves
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 -p
+sync 1 A/q/500
+sync 1 A/p/500
+= 1000 0
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# W3 p cancelled, q new and equal takes the stored purchase of p, q goes and comes in A2 in two updates, p comes back: two purchases
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 -p
+sync 1 A/q/500
+sync 1 -q
+sync 1 A2/q/500
+= 0 500
+sync 1 A/p/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000

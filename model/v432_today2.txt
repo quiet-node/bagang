@@ -1,0 +1,174 @@
+# V5 A got a new identifier and the bank sent p again as p2, without withdrawing p; q is another purchase
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 A2/q/500
+open 0 1 An
+sync 1 An/p2/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 500
+
+# W1 p cancelled, q new and equal takes the stored purchase of p, q moves to A2, p comes back: two purchases
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 -p
+sync 1 A/q/500
+= 500 0
+sync 1 A2/q/500
+= 0 500
+sync 1 A/p/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# W2 the same, p comes back before q moves
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 -p
+sync 1 A/q/500
+sync 1 A/p/500
+= 1000 0
+sync 1 A2/q/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# W3 p cancelled, q new and equal takes the stored purchase of p, q goes and comes in A2 in two updates, p comes back: two purchases
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+sync 1 -p
+sync 1 A/q/500
+sync 1 -q
+sync 1 A2/q/500
+= 0 500
+sync 1 A/p/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 1000
+
+# P1 one purchase: p under A, An replaces A, A3 is listed for the first time, the same purchase comes as q in A3, p is never withdrawn; connection 2 moves it to account 1
+connection 1
+new 1 A
+sync 1 A/p/500
+open 0 1 An
+new 1 A3
+sync 1 A3/q/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 C/r/500
+= 500 500
+sync 2 B/r/500
+= 500 0
+
+# P2 the same messages as P1; two purchases: q was bought in A3 after the change, r is q, and connection 2 moves it to account 1 beside p
+connection 1
+new 1 A
+sync 1 A/p/500
+open 0 1 An
+new 1 A3
+sync 1 A3/q/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 C/r/500
+= 500 500
+sync 2 B/r/500
+= 500 0
+
+# X1 one stored purchase had p, then q; the account identifier changed in between and came back; q moved, p came back: two purchases
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+open 0 1 An
+sync 1 -p
+= 0 0
+sync 1 An/q/500
+= 500 0
+open 0 1 A
+sync 1 A2/q/500
+= 0 500
+sync 1 A/p/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 500
+
+# X2 q new and equal is taken for p after the account identifier changed; the old identifier came back; q moved, p sent again: two purchases
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+open 0 1 An
+sync 1 An/q/500
+open 0 1 A
+sync 1 A2/q/500
+sync 1 A/p/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 B/r/500
+= 500 500
+sync 2 C/r/500
+= 0 500
+
+# V6 one purchase only: A got a new identifier, and p came again as p2 in the other account, p never withdrawn; connection 2 names it once in each
+connection 1
+new 1 A
+new 1 A2
+sync 1 A/p/500
+open 0 1 An
+sync 1 A2/p2/500
+= 500 500
+remove 1
+connection 2
+open 0 2 B
+open 1 2 C
+sync 2 C/r/500
+= 500 500
+sync 2 B/r/500
+= 500 0
