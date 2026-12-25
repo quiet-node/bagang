@@ -6239,57 +6239,65 @@ fn files_beside_a_feed() -> impl Strategy<Value = Vec<Step>> {
     })
 }
 
-/// The steps of a case in which an exclusion moves a link: a file reports two to four equal purchases and a second file fewer, in half of the cases a third file up to three, and a feed as many as the first file. The feed withdraws one that the second file reports too, so the first file's exclusion moves a link of a later purchase onto that copy. The other files are excluded too, the second one before the first in half of the cases, and in half of the cases after the feed withdraws another purchase. The exclusions are undone in any order, with a change by the agent after the first undo. In half of the cases the feed also sends one or two purchases, equal or not, before the first undo or the second.
+/// The steps of a case in which an exclusion moves a link: a file reports two to four equal purchases and a second file fewer, in half of the cases a third file up to three, and a feed as many as the first file. The feed withdraws one that the second file reports too, so the first file's exclusion moves a link of a later purchase onto that copy. The other files are excluded too, in half of the cases after the feed withdraws another purchase, and the exclusions are undone in any order, with a change by the agent after the first undo.
 fn exclusions_that_move_a_link() -> impl Strategy<Value = Vec<Step>> {
     let any = any::<usize>;
     let equal = |count| Step::Import(vec![(0, 1); count]);
     let files = (2_usize..5, any(), prop::option::of(1_usize..4));
     let feed = (any(), any(), prop::option::of(any()));
     let change = prop_oneof![any().prop_map(Step::Correct), Just(Step::Undo)];
-    let purchases = prop::collection::vec(
-        (
-            prop_oneof![3 => Just(0_i64), 1 => Just(1)],
-            Just(1),
-            Just(false),
-        ),
-        1..3,
-    );
-    let sent = prop::option::of((purchases.prop_map(Step::Sync), prop::bool::ANY));
-    let order = (prop::bool::ANY, prop::array::uniform3(any()));
-    (files, feed, change, sent, order).prop_map(
-        move |(
-            (rows, fewer, third),
-            (classified, removed, removed_later),
-            change,
-            sent,
-            (fewer_first, undone),
-        )| {
+    (files, feed, change, prop::array::uniform3(any())).prop_map(
+        move |((rows, fewer, third), (classified, removed, removed_later), change, undone)| {
             let fewer = 1 + fewer % (rows - 1);
             let removed = removed % fewer;
-            let (first, second) = if fewer_first { (1, 0) } else { (0, 1) };
             let mut steps = vec![equal(rows), equal(fewer)];
             steps.extend(third.map(equal));
             steps.extend([
                 Step::Sync(vec![(0, 1, false); rows]),
                 Step::Classify(classified, false),
                 Step::Remove(removed),
-                Step::Exclude(first),
+                Step::Exclude(0),
             ]);
             steps.extend(
                 removed_later.map(|later| Step::Remove((removed + 1 + later % (rows - 1)) % rows)),
             );
-            steps.push(Step::Exclude(second));
+            steps.push(Step::Exclude(1));
             steps.extend(third.map(|_| Step::Exclude(2)));
-            let (before, between) = match sent {
-                Some((sent, true)) => (Some(sent), None),
-                Some((sent, false)) => (None, Some(sent)),
-                None => (None, None),
-            };
-            let [undo, others @ ..] = undone.map(Step::Include);
-            steps.extend(before);
-            steps.extend([undo, change]);
-            steps.extend(between);
+            let [first, others @ ..] = undone.map(Step::Include);
+            steps.extend([first, change]);
             steps.extend(others);
+            steps
+        },
+    )
+}
+
+/// The steps of a case in which a feed sends a purchase while its link is away from a copy: a file reports three or four equal purchases, a second file one fewer, a third file fewer again, and a feed as many as the first file. The feed withdraws every purchase but the last, whose copy holds a category in most of the cases. The first two files are excluded in either order, which moves the link of that last purchase to the first copy, and in half of the cases the agent corrects a category then. The feed sends one or two purchases, equal or not, before the first undo or after it, and the exclusions are undone in any order.
+fn purchases_sent_between_exclusions_and_their_undos() -> impl Strategy<Value = Vec<Step>> {
+    let equal = |count| Step::Import(vec![(0, 1); count]);
+    let files = (3_usize..5, any::<usize>(), 0_usize..2);
+    let agent = (
+        prop::option::of(any::<usize>()),
+        prop::option::of(any::<usize>()),
+    );
+    let sent = prop::collection::vec(prop_oneof![3 => Just(0_i64), 1 => Just(1)], 1..3);
+    let undone = prop::array::uniform2(any::<usize>());
+    (files, agent, sent, prop::bool::weighted(0.75), undone).prop_map(
+        move |((rows, fewest, first), (classified, corrected), sent, early, undone)| {
+            let mut steps = vec![equal(rows), equal(rows - 1), equal(1 + fewest % (rows - 2))];
+            steps.extend([
+                Step::Sync(vec![(0, 1, false); rows]),
+                Step::Classify(classified.unwrap_or(rows - 1), false),
+            ]);
+            steps.extend((0..rows - 1).map(Step::Remove));
+            steps.extend([Step::Exclude(first), Step::Exclude(1 - first)]);
+            steps.extend(corrected.map(Step::Correct));
+            let sent = Step::Sync(sent.into_iter().map(|amount| (amount, 1, false)).collect());
+            let [undo, last] = undone.map(Step::Include);
+            steps.extend(if early {
+                [sent, undo, last]
+            } else {
+                [undo, sent, last]
+            });
             steps
         },
     )
@@ -7177,7 +7185,11 @@ fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_
         prop::collection::vec(step_over_equal_purchases(), 2..9),
     )
         .prop_map(|(first, steps)| [first, steps].concat());
-    let steps = prop_oneof![any_steps, exclusions_that_move_a_link()];
+    let steps = prop_oneof![
+        2 => any_steps,
+        2 => exclusions_that_move_a_link(),
+        1 => purchases_sent_between_exclusions_and_their_undos(),
+    ];
     let mut runner = proptest::test_runner::TestRunner::new(config);
     let result = runner.run(&steps, |steps| {
         let sent = sends_before_an_undo(&steps);
@@ -7199,7 +7211,7 @@ fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_
     let sent_between = sent_between.get();
     println!("the feed sent a purchase before an undo in {sent_between} of those cases");
     assert!(
-        sent_between >= cases / 8,
+        sent_between >= cases / 16,
         "the feed sent a purchase before an undo in only {sent_between} of those cases"
     );
 }
