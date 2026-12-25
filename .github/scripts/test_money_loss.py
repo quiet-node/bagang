@@ -23,6 +23,10 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+# A cached copy of the check names the helper, and the exemptions check refuses any such file.
+sys.dont_write_bytecode = True
+import money_loss
+
 CHECK = Path(__file__).resolve().with_name("money_loss.py")
 ROOT = CHECK.parents[2]
 HELPER = (ROOT / "src/testing.rs").read_bytes()
@@ -290,6 +294,8 @@ def main():
     for name, args in [("no arguments", []), ("unknown command", ["frobnicate"]), ("open with an extra argument", ["open", "src"]), ("exemptions with a folder", ["exemptions", "src"])]:
         cases.append((f"usage: {name}", args, {}, {"issues": ISSUES}, 2, ["could not run"]))
 
+    pinned = money_loss.ACCEPTED_FOR_RELEASE == {int(number) for number in ACCEPTED}
+    print(f"{'ok' if pinned else 'FAIL':4} the tickets accepted for a release are exactly {', '.join(ACCEPTED)}")
     failures = 0
     with tempfile.TemporaryDirectory() as parent:
         template = make_template(parent)
@@ -302,7 +308,7 @@ def main():
                     failures += 1
                     print(output)
     print(f"{len(cases) - failures} of {len(cases)} cases passed.")
-    return 1 if failures else 0
+    return 1 if failures or not pinned else 0
 
 
 if __name__ == "__main__":
