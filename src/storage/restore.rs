@@ -777,7 +777,7 @@ fn fold(database: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Puts the prepared file `prepared` in place of the database at `database`, whose write-ahead file `fold` emptied: removes the write-ahead files first, so the new file is never paired with them, and renames.
+/// Puts the prepared file `prepared` in place of the database at `database`, which holds every change of its write-ahead file since `fold`: removes the write-ahead files first, so the new file is never paired with them, and renames.
 pub(super) fn replace(database: &Path, prepared: &Path) -> Result<(), StorageError> {
     for suffix in ["-wal", "-shm"] {
         let mut name = database.as_os_str().to_owned();
