@@ -1178,7 +1178,7 @@ git add -A
 git -c user.name=t -c user.email=t@t.invalid commit -q --amend --no-edit
 git update-ref refs/remotes/origin/main HEAD
 bump
-# These cases build nothing. The stand-in for cargo notes each run and does what the file $own/does says; only `cargo metadata` is the real one. The other stand-ins make each part of the toolchain a file that a case can change. The hook runs from a copy, so a case can change the hook too.
+# These cases build nothing. The stand-in for cargo notes each run and does what the file $own/does says; only `cargo metadata` is the real one, and it fails when it could use the network. The other stand-ins make each part of the toolchain a file that a case can change. The hook runs from a copy, so a case can change the hook too.
 own="$work/own"
 bin="$own/bin"
 hooks_dir=$here
@@ -1187,7 +1187,7 @@ mkdir -p "$bin" "$here" "$own/home/.cargo" "$own/sysroot/bin" "$own/sysroot/lib"
 cp "$hooks_dir/stop-checks.sh" "$here/"
 : >"$own/sysroot/bin/cargo"
 : >"$own/sysroot/lib/librustc.so"
-printf '#!/usr/bin/env bash\nown="%s"\n[ "$1" != metadata ] || RUSTC="%s/bin/rustc" exec "%s/bin/cargo" "$@"\necho "$*" >>"$own/runs"\n. "$own/does"\n' "$own" "$real_sysroot" "$real_sysroot" >"$bin/cargo"
+printf '#!/usr/bin/env bash\nown="%s"\n[ "$1" != metadata ] || [[ " $* " == *" --offline "* ]] || exit 1\n[ "$1" != metadata ] || RUSTC="%s/bin/rustc" exec "%s/bin/cargo" "$@"\necho "$*" >>"$own/runs"\n. "$own/does"\n' "$own" "$real_sysroot" "$real_sysroot" >"$bin/cargo"
 printf '#!/usr/bin/env bash\nown="%s"\ncase "$*" in "--print sysroot") echo "$own/sysroot" ;; *) exit 1 ;; esac\n' "$own" >"$bin/rustc"
 printf '#!/bin/sh\n' | tee "$bin/cargo-clippy" >"$bin/cc"
 chmod +x "$bin"/*

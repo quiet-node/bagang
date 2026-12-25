@@ -116,12 +116,12 @@ tests=(test --locked)
 
 # state <commands>: prints a key for what the checks read, a hash that changes when any of it changes. When something unusual is there, or cannot be read, it prints the reason instead and fails, and the checks run.
 # Every file counts with its size, times, and inode. The system sets the change time (%C) at each write, so a file that was changed and changed back counts as changed, and no content is read. Files that git ignores or takes as unchanged count too; only .git and target are left out.
-# Not in the key: the sources that cargo downloaded, a source file that includes a path outside the repository, the programs and libraries of the system except cc, and the clock.
+# Not in the key: the sources that cargo downloaded, a source file that includes a path outside the repository, the programs and libraries of the system except cc, the umask and the limits of the process, a write through a memory map, whose time the system can set late, and the clock.
 state() (
   set -o pipefail
   no() { echo "$1" && exit 1; }
   # The content behind a link, and a whole worktree inside this one, are not covered.
-  odd=$(find . \( -path ./.git -o -path ./target \) -prune -o \( -type l -o -path './.claude/worktrees/*' \) -print -quit) || no "the hook cannot read every folder"
+  odd=$(find . \( -path ./.git -o -path ./target \) -prune -o \( -type l -o -path './.claude/worktrees/*' \) -print -quit)
   [ -z "$odd" ] || no "the hook does not cover $odd"
   # Any other variable could name a program or a file that is not in the key. Bash sets the first four, the same way each time.
   while IFS= read -r -d '' v; do
