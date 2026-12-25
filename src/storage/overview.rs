@@ -55,7 +55,7 @@ fn add(total: Cents, amount: Cents) -> Result<Cents, StorageError> {
 }
 
 impl Reader<'_> {
-    /// The overview's lines and the connections whose state can leave them too low, judged at `now` and by whether Plaid keys are stored, read in one transaction: a load that completes during the read never leaves its earlier, lower totals without the notice.
+    /// The overview's lines and what can leave them too low: the connections by their state, judged at `now` and by whether Plaid keys are stored, and the refused transactions. All are read in one transaction: a load that completes, or a refusal that is resolved, during the read never leaves its earlier, lower totals without the notice.
     pub(crate) fn overview_and_notices(
         &self,
         from: Date,

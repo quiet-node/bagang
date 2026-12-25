@@ -1,10 +1,10 @@
-//! Overview (ADR-0025 decisions 1 and 4, ADR-0004 decision 8): for a period of posted dates, spending per category, 50 categories a page, beside income, transfers, pending, and uncategorized. It names each bank that is still loading its history or is no longer read, because the totals can then be too low. It carries no bank text. Each read is a line in the log (ADR-0003 decision 7).
+//! Overview (ADR-0025 decisions 1 and 4, ADR-0004 decision 8): for a period of posted dates, spending per category, 50 categories a page, beside income, transfers, pending, and uncategorized. It names each bank that is still loading its history or is no longer read, and counts the refused bank transactions, because the totals can then be too low. It carries no bank text. Each read is a line in the log (ADR-0003 decision 7).
 
 use super::{Caller, OpError, PAGE, gone};
 use crate::money::Cents;
 use crate::storage::{
     CategoryId, CategorySpending, Database, KeyKind, Line, LoadingConnection, Notices,
-    StoppedConnection,
+    RefusedCount, StoppedConnection,
 };
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -33,7 +33,7 @@ fn day<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Date, D::Err
     super::parse_day(&text).map_err(serde::de::Error::custom)
 }
 
-/// The answer of `overview`: one page of spending per category, the cursor of the next page if there is one, how many categories the whole list holds (ADR-0025 decision 10), the four other lines, the connections still loading their history, and those that have it and are no longer read; the lines and the connections are the same on every page.
+/// The answer of `overview`: one page of spending per category, the cursor of the next page if there is one, how many categories the whole list holds (ADR-0025 decision 10), the four other lines, the connections still loading their history, those that have it and are no longer read, and the refused bank transactions still open, counted per connection and reason as accounts and sync status counts them (ADR-0004 decision 8). Everything but the spending and its cursor is the same on every page, and the refused transactions are the same for every period.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Overview {
     pub(crate) spending: Vec<CategorySpending>,
@@ -45,6 +45,7 @@ pub(crate) struct Overview {
     pub(crate) uncategorized: Line,
     pub(crate) still_loading: Vec<LoadingConnection>,
     pub(crate) not_updating: Vec<StoppedConnection>,
+    pub(crate) refused: Vec<RefusedCount>,
 }
 
 /// The overview of the period. A read-only or full key may read it; a sorter key and the owner are refused (ADR-0025 decision 1). The connections are judged at `now` and by whether Plaid keys are stored.
@@ -80,6 +81,7 @@ pub(crate) async fn overview(
     let Notices {
         still_loading,
         not_updating,
+        refused,
     } = notices;
     tracing::info!(agent = %agent.name, op = "overview", count = spending.len(), "read");
     Ok(Overview {
@@ -92,6 +94,7 @@ pub(crate) async fn overview(
         uncategorized: totals.uncategorized,
         still_loading,
         not_updating,
+        refused,
     })
 }
 

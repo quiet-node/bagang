@@ -342,6 +342,7 @@ fn the_overview_help_says_which_banks_each_notice_names() {
         "While a bank is still loading its history, still_loading names its connection",
         "When a connected bank whose history is complete is no longer read, not_updating names its connection",
         "A bank that is still loading stays in still_loading when it is no longer read, and its warning then says why.",
+        "While bank transactions are refused and not counted, refused gives their number per connection and reason",
     ] {
         assert!(help.contains(said), "{said}: {help}");
     }
@@ -1096,6 +1097,32 @@ fn the_overview_and_sync_status_name_a_bank_that_is_not_read_as_no_plaid_keys_ar
             assert_eq!(connection["not_updating_warning"], expected, "{status}");
         }
     }
+}
+
+#[test]
+fn the_overview_lists_the_refused_transactions_as_sync_status_does() {
+    let e = engine();
+    let bank = seed::bank(&e.folders, Some("Test Bank"), false);
+    seed::refusal(&e.folders, &bank);
+    let period = ["overview", "--from", "2026-03-01", "--to", "2026-03-31"];
+    let read = agent(&e.folders, &e.read_only, &period);
+    assert!(read.status.success(), "{read:?}");
+    assert!(!stdout(&read).contains("SENTINEL"), "{read:?}");
+    let refused = &printed(&read)["data"]["refused"];
+    assert_eq!(refused.as_array().map(Vec::len), Some(1), "{refused}");
+    assert_eq!(refused[0]["connection"].to_string(), bank);
+    assert_eq!(refused[0]["reason"], "unknown_account");
+    assert_eq!(refused[0]["count"], 1);
+    let warning = refused[0]["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("totals can be lower than the bank reports"),
+        "{warning}"
+    );
+    let status = printed(&agent(&e.folders, &e.read_only, &["sync-status"]));
+    assert_eq!(&status["data"]["refused"], refused);
+    let sorter = agent(&e.folders, &e.sorter, &period);
+    assert!(!sorter.status.success(), "{sorter:?}");
+    assert!(!stdout(&sorter).contains("unknown_account"), "{sorter:?}");
 }
 
 #[test]

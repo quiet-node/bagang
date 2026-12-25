@@ -22,6 +22,7 @@
 - **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the bank, through Plaid, is the one source of truth, so the owner's duplicate mark and its separation are removed, with their refusals, and find no longer returns the transaction a transaction duplicates (decisions 1, 3, 4, 20 and 24) ([#371](https://github.com/quiet-node/bagang/issues/371))
 - **Amended:** 2026-12-23, the overview names each bank that is still loading its history and warns that the totals can still be too low (decision 1) ([#400](https://github.com/quiet-node/bagang/issues/400))
 - **Amended:** 2026-12-24, by the owner's decision in chat on 2026-12-24 the overview names each connected bank that is no longer read and warns that the totals can be too low, accounts and sync status carries the same warning, and a restore says when the Plaid keys are missing (decisions 1, 3 and 27) ([#415](https://github.com/quiet-node/bagang/issues/415))
+- **Amended:** 2026-12-25, the overview also lists the refused bank transactions that are not counted, per connection and reason, with the warning of accounts and sync status (decision 1) ([#452](https://github.com/quiet-node/bagang/issues/452))
 
 ## Context
 
@@ -39,7 +40,7 @@ This record lists every operation once and sets the rules that hold for all of t
 
    | Operation | What it does | Read-only key | Sorter key | Full key |
    |---|---|---|---|---|
-   | Overview | For a period: spending per category, income, transfers (total and count), pending (total and count), and uncategorized (total and count). On every page, each connected bank whose history is not complete, by the identifier of its connection, with whether its last sync failed and a warning that the totals can still be too low. Also on every page, each connected bank with a complete history that is no longer read, by the identifier of its connection, with its last successful sync and a warning that says why and that the totals can be too low ([ADR-0004](0004-rule-based-classification.md) decision 8). | Yes | No | Yes |
+   | Overview | For a period: spending per category, income, transfers (total and count), pending (total and count), and uncategorized (total and count). On every page, each connected bank whose history is not complete, by the identifier of its connection, with whether its last sync failed and a warning that the totals can still be too low. Also on every page, each connected bank with a complete history that is no longer read, by the identifier of its connection, with its last successful sync and a warning that says why and that the totals can be too low. Also on every page, the refused transactions still open, as accounts and sync status lists them: a count per connection and reason, removed connections included, with a warning that the totals can be lower than the bank reports ([ADR-0004](0004-rule-based-classification.md) decision 8). | Yes | No | Yes |
    | Find transactions | Search and list transactions. | Yes | No | Yes |
    | Work queue | Transactions that have no category and have at least one live link ([ADR-0023](0023-data-model-and-money-rules.md) decision 29). | Yes | Yes | Yes |
    | Categories and rules | Lists categories and rules, explains a transaction's category, and shows the state of category requests. | Yes | Lists only; cannot explain a transaction's category | Yes |

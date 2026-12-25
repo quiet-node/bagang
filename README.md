@@ -227,7 +227,7 @@ You see your newest purchases, at most 50, each with its date, its `amount` in c
 bagang overview --from 2026-12-01 --to 2026-12-31
 ```
 
-These totals can be too low while `still_loading` or `not_updating` names a bank. The `warning` there says why. Purchases that are not in US dollars are never counted.
+These totals can be too low while `still_loading` or `not_updating` names a bank, or while `refused` counts transactions that Bagang could not take in. The `warning` there says why. Purchases that are not in US dollars are never counted.
 
 To set up your agent, see [For agents](#for-agents). `bagang key list` lists the keys without showing them, and `bagang key remove 1` stops the key with the `id` 1. A restore on a new machine can make a removed key work again: see [Restore a backup](docs/owner-guide.md#restore-a-backup).
 

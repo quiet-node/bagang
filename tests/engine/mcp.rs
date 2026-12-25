@@ -882,6 +882,8 @@ fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
         "while it is not empty the totals can still be too low, so always pass that on with the totals.",
         "`not_updating`",
         "While it is not empty the totals can be too low, so always pass that on with the totals too.",
+        "`refused`",
+        "While it is not empty the totals can be lower than the bank reports, so always pass that on with the totals as well.",
     ] {
         assert!(description.contains(words), "{words}: {description}");
     }
@@ -909,6 +911,15 @@ fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
     );
     assert_eq!(read["data"]["spending"], json!([]));
     assert_eq!(read["data"]["pending"], json!({"total": 0, "count": 0}));
+    assert_eq!(read["data"]["refused"], json!([]));
+    seed::refusal(&folders, &bank.to_string());
+    let (short, is_error) = client.call("overview", period.clone());
+    assert!(!is_error, "{short}");
+    assert_eq!(short["data"]["refused"][0]["connection"], bank, "{short}");
+    assert_eq!(short["data"]["refused"][0]["count"], 1, "{short}");
+    let (status, is_error) = client.call("accounts_and_sync_status", json!({}));
+    assert!(!is_error, "{status}");
+    assert_eq!(status["data"]["refused"], short["data"]["refused"]);
     let (refused, is_error) = tool_2026(&server, &sorter, "overview", period);
     assert!(is_error);
     assert_eq!(refused["error"]["code"], "not_allowed");
