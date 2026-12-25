@@ -16,8 +16,9 @@ jobs:
     timeout-minutes: 40
     strategy:
       fail-fast: false
+      max-parallel: 6
       matrix:
-        program: [main, fin]
+        program: [fin, now, holder, removed, refusal, closed, chain, live]
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
@@ -47,6 +48,7 @@ jobs:
           case "$PROGRAM" in
             main | pr) printf 'mod model;\nmod trace;\nmod reachable;\n' >> src/storage/sync/tests.rs ;;
           esac
+          if [ "$PROGRAM" != main ]; then python3 "$RUNNER_TEMP/kit/count.py"; fi
           git diff --stat HEAD
           git log -1 --oneline
         env:
@@ -77,7 +79,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        job: [order-0, order-1, equal-0, equal-1, fixed, hist-old, hist-new, hist-judge, against-main, reach-main-50, reach-main-51, random-listed, random-among, random-three, model, same-0, limits, look, then-0, then-1, then-2, then-3, then-4, then-5]
+        job: [order-0, order-1, order-2, order-3, equal-0, equal-1, bites, then-0, then-1, then-2, then-3, then-4, then-5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

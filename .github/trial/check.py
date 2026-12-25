@@ -114,9 +114,21 @@ def green(filters, skip=(), env=None):
 def every_order(test, cases, limit=9000):
     """The property test of every operation in every order, with corrections among the steps. A failure prints its shortest steps in full."""
     code, text = run("fin", ["storage::imports::tests::" + test, "--exact", "--nocapture"], {"PROPTEST_CASES": str(cases)})
-    print(text[-limit:])
+    met = re.findall(r"^CORRECTION (\S+) feeds (\d+) newest (\S+) live (\S+)", text, re.M)
+    print(f"{len(met)} corrections:", {" ".join(key): met.count(key) for key in sorted(set(met))})
+    print("\n".join(line for line in text.split("\n") if not line.startswith("CORRECTION "))[-limit:])
     if code or "1 passed" not in text:
         fail(f"{test}: exit {code}")
+
+
+def bites():
+    """What the property test of every order says when the correction misses one of its rules. Only printed: a rule can need a history this test does not make."""
+    tests = ("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", "feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once")
+    for name in ("holder", "removed", "refusal", "closed", "chain", "live", "now"):
+        for test in tests:
+            code, text = run(name, ["storage::imports::tests::" + test, "--exact", "--nocapture"], {"PROPTEST_CASES": "3000", "PROPTEST_MAX_SHRINK_ITERS": "300"})
+            said = [line for line in text.split("\n") if re.search(r"minimal failing|Test failed|successes|test result", line)]
+            print(f"== without {name}, {test[:20]}: exit {code}", *(line[:900] for line in said[:4]), sep="\n  ", flush=True)
 
 
 def numbers(text):
@@ -477,8 +489,9 @@ def cost(size):
 
 
 JOBS = {
-    **{f"order-{at}": lambda: every_order("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", 1500) for at in (0, 1)},
-    **{f"equal-{at}": lambda: every_order("feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once", 1000) for at in (0, 1)},
+    "bites": bites,
+    **{f"order-{at}": lambda: every_order("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", 10000) for at in range(4)},
+    **{f"equal-{at}": lambda: every_order("feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once", 10000) for at in (0, 1)},
     "fixed": lambda: (
         green(["storage::sync::tests"], [*LOOK, *RANDOM]),
         [green([group]) for group in ("storage::owner_undo", "storage::undo", "storage::imports", "storage::duplicates", "storage::journal", "storage::sign_in", "storage::accounts", "client", "ops::", "server")],
