@@ -59,8 +59,8 @@ jobs:
   report:
     name: report
     needs: properties
-    # A part that the time limit of its job stops ends as cancelled, not as a failure, and is reported too. A run that a person cancelled is reported only when a part had failed before, because a real failure must not get lost.
-    if: ${{ always() && (needs.properties.result == 'failure' || (needs.properties.result == 'cancelled' && !cancelled())) }}
+    # A part that the time limit of its job stops ends as cancelled, not as a failure, and is reported too. A run that a person cancels is not reported: whoever cancels it has it open, and it does not count as green.
+    if: ${{ !cancelled() && (needs.properties.result == 'failure' || needs.properties.result == 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

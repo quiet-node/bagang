@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Opens or extends the one issue "Nightly property run failed" from the reports that the parts of nightly-run.sh wrote (anywhere under report/, because a single report lies in report/ itself and several have a folder each: body.md, and money-loss when a property failed). Run from the repository root by the report job of .github/workflows/nightly-properties.yml with GH_TOKEN, OWNER, REPO, RUN_URL and COMMIT set. The report is test output, so it goes into the issue only through a file, never into a command line.
+# Opens or extends the one issue "Nightly property run failed" from the reports that the parts of nightly-run.sh wrote (anywhere under report/, because a single report lies in report/ itself and several have a folder each: body.md, and money-loss when a property failed or a test failed without a reason). Run from the repository root by the report job of .github/workflows/nightly-properties.yml with GH_TOKEN, OWNER, REPO, RUN_URL and COMMIT set. The report is test output, so it goes into the issue only through a file, never into a command line.
 set -eo pipefail
 
 title="Nightly property run failed"

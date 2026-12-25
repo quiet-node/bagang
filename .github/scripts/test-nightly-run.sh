@@ -131,12 +131,12 @@ echo 'storage::tests::a_new_one' >> "$work/every.txt"
 sort -o "$work/every.txt" "$work/every.txt"
 expect "a new test runs in exactly one part" "$(in_exactly_one 8)" ''
 
-# The workflow gives the script the number of each part and of all parts, so the parts above are the ones that run. These two checks compare the strategy of the job and the lines that start the script: a part excluded or added in the matrix, a number written by hand, or a failure that stops the other parts fails here. They do not read the other keys of the job and its steps.
+# The workflow gives the script the number of each part and of all parts, so the parts above are the ones that run. These two checks compare the strategy of the job and the lines that start the script: a part excluded or included through another key of the matrix, a number written by hand, or a failure that stops the other parts fails here. The list of parts may change in length. They do not read the other keys of the job and its steps.
 expect "the workflow runs a plain list of parts" "$(sed -n '/^    strategy:$/,/^    steps:$/p' "$workflow" | sed -E 's/\[1(, [0-9]+)+\]/[1, ...]/')" "$(printf '    strategy:\n      fail-fast: false\n      matrix:\n        part: [1, ...]\n    steps:')"
 expect "the workflow numbers the parts from GitHub" "$(grep -B 4 -F 'nightly-run.sh' "$workflow" | grep -vE '^ *#' | tail -n 4)" "$(printf '        env:\n          PART: ${{ strategy.job-index }}\n          PARTS: ${{ strategy.job-total }}\n        run: bash .github/scripts/nightly-run.sh')"
-# A failed part is reported even when a person cancels the run afterwards. A cut-off part is reported too, but not one that a person cancelled.
-expect "the workflow reports failed and cut-off parts only" "$(grep -A 9 '^  report:$' "$workflow" | grep '^    if: ')" "    if: \${{ always() && (needs.properties.result == 'failure' || (needs.properties.result == 'cancelled' && !cancelled())) }}"
-# The report of each part has its own artifact, and the report job fetches them all into one folder each, so no part's report or money-loss file replaces another's.
+# A failed part is reported, and so is one that the time limit of its job stopped: its result is cancelled, but the run is not. A run that a person cancels is not reported.
+expect "the workflow reports failed and cut-off parts only" "$(grep -A 9 '^  report:$' "$workflow" | grep '^    if: ')" "    if: \${{ !cancelled() && (needs.properties.result == 'failure' || needs.properties.result == 'cancelled') }}"
+# The report of each part has its own artifact. The report job fetches several into a folder each, and a single one into report/ itself, so no part's report or money-loss file replaces another's.
 expect "the workflow keeps the report of each part" "$(sed -n '/^      - name: Keep the report$/,/^$/p' "$workflow" | sed 's/upload-artifact@.*/upload-artifact/')" "$(printf '      - name: Keep the report\n        if: failure()\n        uses: actions/upload-artifact\n        with:\n          name: report-${{ strategy.job-index }}\n          path: report/\n          if-no-files-found: ignore')"
 expect "the workflow fetches the report of every part" "$(sed -n '/^      - name: Fetch the reports$/,/^      - name: Open/p' "$workflow" | sed 's/download-artifact@.*/download-artifact/')" "$(printf '      - name: Fetch the reports\n        continue-on-error: true\n        uses: actions/download-artifact\n        with:\n          pattern: report-*\n          path: report/\n      - name: Open or extend the issue')"
 
@@ -205,6 +205,14 @@ expect "a failed test of a program that died is a money loss" "$([ -f "$dir/repo
 expect "the body names the failed test of a program that died" "$(body_has 'test a::three ... FAILED')" yes
 expect "the body names the test that was running when its program died" "$(body_has 'a::one had not ended')" yes
 expect "the body does not name a test of the later program" "$(body_has 'a::two')" no
+
+# Two documentation tests of one file differ only after the first space of their names, so each is judged by its whole name. cargo test prints how a test is run (` - should panic`) after the name when the test ends, but not while it is running.
+printf 'running 5 tests\ntest src/x.rs - a (line 1) ... FAILED\ntest src/x.rs - b (line 9) ... ok\ntest src/x.rs - c (line 20) has been running for over 60 seconds\ntest src/x.rs - d (line 30) has been running for over 60 seconds\ntest src/x.rs - d (line 30) - compile fail ... ok\ntest a::one has been running for over 60 seconds\ntest a::one - should panic ... ok\n' > "$work/names.log"
+run_case names "$work/names.log" 101
+expect "the body names the failed documentation test" "$(body_has 'test src/x.rs - a (line 1) ... FAILED')" yes
+expect "a failed documentation test without a reason is a money loss" "$([ -f "$dir/report/money-loss" ] && echo yes || echo no)" yes
+expect "the body names the documentation test that had not ended" "$(body_has 'src/x.rs - c (line 20) had not ended')" yes
+expect "the body names no test that ended as unfinished" "$(grep -c 'had not ended' "$dir/report/body.md")" 1
 
 # A property failure gives a complete body with the failing test, its input, and the seed, and keeps the test's exit code.
 failing_log storage::overview::tests::the_total_is_right 'Test failed: wrong total; minimal failing input: v = [0, 0]' > "$work/prop.log"

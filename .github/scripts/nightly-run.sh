@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One part of the nightly property run: runs every PARTS-th test of the whole suite, beginning at PART (0 to PARTS - 1), with PROPTEST_CASES=10000. The parts 0 to PARTS - 1 together run every test once. On every failure it writes report/body.md (what went wrong with the part, the failing tests, their minimal failing steps, and the seeds proptest saved) and exits with the test run's code, or with 1 when the part held or ran the wrong tests. It also writes the empty file report/money-loss when a property test failed, which is the run's only labeling decision (nightly-issue.sh reads it). Run from the repository root by .github/workflows/nightly-properties.yml.
+# One part of the nightly property run: runs every PARTS-th test of the whole suite, beginning at PART (0 to PARTS - 1), with PROPTEST_CASES=10000. The parts 0 to PARTS - 1 together run every test once. On every failure it writes report/body.md (what went wrong with the part, the failing tests, their minimal failing steps, and the seeds proptest saved) and exits with the test run's code, or with 1 when the part held or ran the wrong tests. It also writes the empty file report/money-loss when a property test failed, or when a test failed in a program that ended before it gave the reason, which is the run's only labeling decision (nightly-issue.sh reads it). Run from the repository root by .github/workflows/nightly-properties.yml.
 set -eo pipefail
 
 : "${PART:?}" "${PARTS:?}"
@@ -35,14 +35,21 @@ fi
 # The number is the one in the name of the job: the matrix counts from 1.
 reason="Part $((PART + 1)) of $PARTS $reason"
 echo "::error::$reason"
-# A test program prints the reasons of its failed tests only in its summary. For each program that ended without one (cut off, or killed), this lists the failed tests and the long ones that had not ended.
+# A test program prints the reasons of its failed tests only in its summary. For each program that ended without one (cut off, or killed), this lists the failed tests and the long ones that had not ended. A test is known by its whole name, because the name of a documentation test holds spaces. The way it is run stands behind the name only on the line that ends it.
 awk '
   function flush() { for (name in open) print open[name]; split("", open) }
+  function name_before(rest,  name) {
+    name = $0
+    sub(/^test /, "", name)
+    sub(rest, "", name)
+    sub(/ - (should panic|compile fail|compile)$/, "", name)
+    return name
+  }
   /^running [0-9]+ tests?$/ { flush() }
   /^test result: / { split("", open) }
-  /^test .* has been running for over / { open[$2] = $2 " had not ended" }
-  /^test .* \.\.\. / { delete open[$2] }
-  /^test .* \.\.\. FAILED$/ { open[$2] = $0 }
+  /^test .* has been running for over / { name = name_before(" has been running for over .*"); open[name] = name " had not ended" }
+  /^test .* \.\.\. / { delete open[name_before(" [.][.][.] .*")] }
+  /^test .* \.\.\. FAILED$/ { open[name_before(" [.][.][.] .*")] = $0 }
   END { flush() }
 ' report/test.log | LC_ALL=C sort > report/no-summary.txt
 # A failed property is what proptest reports with a minimal failing input: a property over money, counts, matching, or the journal. A plain test failure, a build failure, or a time-out is not one, so it gets no label. A failed test without a reason may be one, so it gets the label. The logs are searched as files, so no pipe closes early under pipefail.
