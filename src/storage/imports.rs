@@ -144,7 +144,7 @@ impl Journal<'_> {
         })
     }
 
-    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false. The exclusion is refused, and nothing changes, with [`StorageError::ExclusionWouldCountTwice`], when it would leave a purchase of a transaction the import links counted more often than the live source that reports the most of its copies (ADR-0006 decision 17).
+    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false. Each purchase the import reports is then settled, so a feed's link can move to another copy. When a purchase of a transaction the import links is still counted more often than the live source that reports the most of its copies, the exclusion is refused with [`StorageError::ExclusionWouldCountTwice`], and the caller's error rolls the whole batch back (ADR-0006 decision 17).
     pub(crate) fn exclude_import(&mut self, import: ImportId) -> Result<bool, StorageError> {
         let excluded: bool = self
             .tx
@@ -163,6 +163,13 @@ impl Journal<'_> {
             "UPDATE file_imports SET excluded = 1 WHERE id = ?1",
             params![import.0],
         )?;
+        self.record(
+            Record::FileImport(import),
+            Some("excluded"),
+            Some(&json!(false)),
+            Some(&json!(true)),
+        )?;
+        self.settle_import(import)?;
         let transactions = self.counted_beyond_reported(&reached)?;
         if !transactions.is_empty() {
             return Err(StorageError::ExclusionWouldCountTwice {
@@ -170,12 +177,6 @@ impl Journal<'_> {
                 transactions,
             });
         }
-        self.record(
-            Record::FileImport(import),
-            Some("excluded"),
-            Some(&json!(false)),
-            Some(&json!(true)),
-        )?;
         Ok(true)
     }
 

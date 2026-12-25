@@ -111,6 +111,14 @@ def green(filters, skip=(), env=None):
         fail(f"{filters}: {len(said)} failed, exit {code}")
 
 
+def every_order(test, cases, limit=9000):
+    """The property test of every operation in every order, with corrections among the steps. A failure prints its shortest steps in full."""
+    code, text = run("fin", ["storage::imports::tests::" + test, "--exact", "--nocapture"], {"PROPTEST_CASES": str(cases)})
+    print(text[-limit:])
+    if code or "1 passed" not in text:
+        fail(f"{test}: exit {code}")
+
+
 def numbers(text):
     found = re.search(r"left: (.*)\n\s*right: (.*)", text)
     return found.groups() if found else (None, None)
@@ -469,6 +477,8 @@ def cost(size):
 
 
 JOBS = {
+    **{f"order-{at}": lambda: every_order("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", 1500) for at in (0, 1)},
+    **{f"equal-{at}": lambda: every_order("feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once", 1000) for at in (0, 1)},
     "fixed": lambda: (
         green(["storage::sync::tests"], [*LOOK, *RANDOM]),
         [green([group]) for group in ("storage::owner_undo", "storage::undo", "storage::imports", "storage::duplicates", "storage::journal", "storage::sign_in", "storage::accounts", "client", "ops::", "server")],

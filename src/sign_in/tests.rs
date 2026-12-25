@@ -1748,7 +1748,7 @@ async fn a_restore_started_while_a_repair_starts_waits_for_its_sign_in() {
     let started = started.unwrap();
     let refused = restored.unwrap_err();
     assert!(
-        matches!(refused, OpError::SignInWaiting { id } if id == started.id),
+        matches!(refused, OpError::SignInWaiting { id, .. } if id == started.id),
         "{refused}"
     );
 }
@@ -1791,7 +1791,7 @@ async fn a_connect_that_waited_past_the_expiry_of_the_open_address_returns_no_ad
     assert_eq!(stored.unwrap(), Environment::Production);
     let refused = started.unwrap_err();
     assert!(
-        matches!(refused, OpError::SignInWaiting { id } if id == open.id),
+        matches!(refused, OpError::SignInWaiting { id, .. } if id == open.id),
         "{refused}"
     );
 }

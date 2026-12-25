@@ -73,6 +73,11 @@ fn a_newer_database_serves_only_status_and_restore_until_a_backup_is_restored() 
     let folders = Folders::new();
     let server = Server::start(&folders);
     let key = create_key(&folders, "kept", "full");
+    // A backup made before the daily one is recorded restores a database that names none, and the scheduler makes the next only at its next check, up to a minute later.
+    assert!(wait_until(
+        || status(&folders)["backups"]["last_backup_at"].is_string()
+    ));
+    let last_backup_at = status(&folders)["backups"]["last_backup_at"].clone();
     let file = backup(&folders);
     assert_eq!(server.stop().code(), Some(0));
     let path = folders.data.join("bagang.db");
@@ -130,9 +135,10 @@ fn a_newer_database_serves_only_status_and_restore_until_a_backup_is_restored() 
     assert!(status(&folders)["database_newer"].is_null());
     assert!(folders.run(&["key", "list"]).status.success());
     assert_eq!(agent_request(&server, &key).status, 404);
-    assert!(wait_until(
-        || status(&folders)["backups"]["last_backup_at"].is_string()
-    ));
+    assert_eq!(
+        status(&folders)["backups"]["last_backup_at"],
+        last_backup_at
+    );
 }
 
 #[test]

@@ -199,11 +199,37 @@ pub(crate) async fn connect_bank(
 
 /// The open sign-in a command for `kind` resumes at `now`: one of the same kind, never another sign-in, and never one still waiting whose address expired, as its address no longer works.
 fn resumed(open: SignIn, kind: SignInKind, now: Timestamp) -> Result<SignInStarted, OpError> {
-    let expired = open.state == SignInState::Waiting && open.expires_at <= now;
-    if open.kind == kind && !expired {
+    let stands = OpenSignIn::of(&open, now);
+    if open.kind == kind && !matches!(stands, Some(OpenSignIn::Expired(_))) {
         Ok(open.into())
     } else {
-        Err(OpError::SignInWaiting { id: open.id })
+        Err(OpError::SignInWaiting {
+            id: open.id,
+            stands,
+        })
+    }
+}
+
+/// Where an open sign-in stands, which decides what the owner can do with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenSignIn {
+    /// It waits for the owner at its address, which the command of its kind shows again.
+    Waiting(SignInKind),
+    /// It waits for its result at Plaid, and its address no longer works.
+    Expired(SignInKind),
+    /// It holds a connection made at Plaid and waits for the owner's answers.
+    Answering,
+}
+
+impl OpenSignIn {
+    /// Where `session` stands at `now`, or `None` when it is no longer open.
+    pub(super) fn of(session: &SignIn, now: Timestamp) -> Option<Self> {
+        match session.state {
+            SignInState::Waiting if session.expires_at <= now => Some(Self::Expired(session.kind)),
+            SignInState::Waiting => Some(Self::Waiting(session.kind)),
+            SignInState::Answering => Some(Self::Answering),
+            SignInState::Finished | SignInState::Cancelled | SignInState::Expired => None,
+        }
     }
 }
 
