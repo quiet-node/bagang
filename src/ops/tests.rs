@@ -53,6 +53,8 @@ fn every_error() -> Vec<OpError> {
         },
         OpError::DiskFull {
             folder: PathBuf::from("/Volumes/backup-disk"),
+            left: None,
+            source: "full".into(),
         },
         OpError::BackupInvalid {
             file: PathBuf::from("/tmp/notes.txt"),
@@ -756,6 +758,8 @@ async fn a_backup_to_a_folder_that_cannot_be_reached_is_refused_with_its_code() 
 fn a_full_disk_names_its_folder_and_what_to_do() {
     let error = OpError::DiskFull {
         folder: PathBuf::from("/Volumes/backup-disk"),
+        left: None,
+        source: "full".into(),
     };
     assert_eq!(
         error.to_string(),
@@ -765,6 +769,61 @@ fn a_full_disk_names_its_folder_and_what_to_do() {
         error.hint(),
         "free space on the disk that holds this folder, then run the command again"
     );
+}
+
+#[test]
+fn a_full_disk_names_the_backup_that_stays_and_never_says_nothing_was_changed_then() {
+    let folder = PathBuf::from("/data");
+    let left = Some(PathBuf::from("/data/backups/new.db"));
+    let full = || StorageError::Internal("no room".into());
+    for error in [
+        OpError::from(BackupError::DiskFull {
+            folder: folder.clone(),
+            left: left.clone(),
+            source: full(),
+        }),
+        OpError::from(RestoreError::DiskFull {
+            folder: folder.clone(),
+            left: left.clone(),
+            source: full(),
+        }),
+    ] {
+        assert_eq!(
+            error.to_string(),
+            "there is not enough free space in /data, so the command did not finish, and the backup it made stays: /data/backups/new.db"
+        );
+    }
+}
+
+#[test]
+fn a_full_disk_keeps_its_reason_for_the_log() {
+    let full = || StorageError::Internal("no room".into());
+    let folder = PathBuf::from("/data");
+    for error in [
+        OpError::from(BackupError::DiskFull {
+            folder: folder.clone(),
+            left: None,
+            source: full(),
+        }),
+        OpError::from(RestoreError::DiskFull {
+            folder: folder.clone(),
+            left: None,
+            source: full(),
+        }),
+        OpError::from(BackupError::Unreachable {
+            folder: folder.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::StorageFull, "no room"),
+        }),
+    ] {
+        let OpError::DiskFull { source, .. } = &error else {
+            panic!("{error:?}")
+        };
+        assert!(
+            crate::scheduler::sources(source.as_ref()).contains("no room"),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("no room"), "{error}");
+    }
 }
 
 #[test]
@@ -787,6 +846,7 @@ fn a_backup_error_maps_to_its_code() {
     assert_eq!(
         code(BackupError::DiskFull {
             folder: PathBuf::from("/x"),
+            left: None,
             source: StorageError::Internal("disk".into()),
         }),
         "disk_full"
@@ -933,6 +993,7 @@ fn a_restore_error_maps_to_its_code() {
     assert_eq!(
         code(RestoreError::DiskFull {
             folder: PathBuf::from("/x"),
+            left: None,
             source: StorageError::Internal("disk".into()),
         }),
         "disk_full"

@@ -3,7 +3,7 @@
 //! The steps, in order: copy the backup to a temporary file in the data folder and check the copy, so the file put in place is the file checked; stop every connection thread after the jobs already queued, so no change reported as saved is lost; move the changes still in the write-ahead file into the database file; upgrade the copy, and carry forward what a restore must never undo (removed keys, used key names, batch identifiers); back up the current database; move any change saved since into the database file; remove the old write-ahead files; rename the temporary file over the database and sync the folder; remove the oldest backups made by earlier restores; open the write connection before the readers. Jobs submitted meanwhile wait in the queues and run on the restored database.
 
 use super::backup::{
-    BackupError, Kind, Temporary, passes_quick_check, prune, safety_backup, sync_folder,
+    BackupError, Kind, Temporary, passes_quick_check, prune, safety_backup, sync_folder, withdraw,
 };
 use super::connection::{self, Role};
 use super::journal::{self, Actor, Mode, NewBatch, Operation};
@@ -42,8 +42,8 @@ pub(crate) enum RestoreError {
         "the backup is at schema version {found}, newer than version {known}, the newest this engine knows; install the newer engine to restore it"
     )]
     Newer { found: u32, known: u32 },
-    /// The backup of the current database, made before the restore, failed, so nothing was changed.
-    #[error("the backup of the current database failed, so nothing was changed: {0}")]
+    /// The backup of the current database, made before the restore, failed, so the database was not replaced.
+    #[error("the backup of the current database failed, so the database was not replaced: {0}")]
     Backup(#[from] BackupError),
     /// A bank sign-in is open, so its token could be written into a database about to be replaced (ADR-0017 decision 15).
     #[error("bank sign-in {} is open; finish or cancel it before a restore", id.0)]
@@ -64,10 +64,11 @@ pub(crate) enum RestoreError {
         named_connections(connections)
     )]
     LosesConnections { connections: Vec<ConnectionId> },
-    /// The disk that holds the data folder, `folder`, has no room for the restore, so nothing was changed. A full disk that stops the backup made first is [`BackupError::DiskFull`].
+    /// The disk that holds the data folder, `folder`, has no room for the restore. `left` is the backup made first when it stays; with none, nothing was changed. A full disk that stops that backup is [`BackupError::DiskFull`], or [`BackupError::Unreachable`] with a source of the kind `StorageFull` when its folder or file cannot be created.
     #[error("there is not enough free space in {}", folder.display())]
     DiskFull {
         folder: PathBuf,
+        left: Option<PathBuf>,
         #[source]
         source: StorageError,
     },
@@ -214,10 +215,29 @@ impl Database {
         match self.path.parent() {
             Some(folder) if source.is_disk_full() => RestoreError::DiskFull {
                 folder: folder.to_path_buf(),
+                left: None,
                 source,
             },
             _ => source.into(),
         }
+    }
+
+    /// The failure `error` of [`replace`], after the backup `made` was made. A full disk at the rename changed nothing when the database is still the file `current` names, so `made` is removed then. After any other failure `made` stays, and a full disk names it.
+    fn not_replaced(&self, error: NotReplaced, current: (u64, u64), made: &Path) -> RestoreError {
+        let (at_rename, source) = match error {
+            NotReplaced::BeforeRename(source) => (false, source),
+            NotReplaced::AtRename(source) => (true, source),
+        };
+        let mut error = self.not_written(source);
+        if let RestoreError::DiskFull { left, .. } = &mut error {
+            let unchanged = at_rename && identity(&self.path).is_ok_and(|file| file == current);
+            *left = if unchanged {
+                withdraw(made)
+            } else {
+                Some(made.to_path_buf())
+            };
+        }
+        error
     }
 
     /// Checks the backup at `backup` by reading `read`, a copy of it, and refuses one holding a provider connection, one still to be removed at Plaid, or a cancelled bank sign-in that may still make one, of another environment than `keys`, that of the stored Plaid keys. With no keys stored, it compares with what the restore carries over instead, so one database never holds both environments. A cancelled bank sign-in may still make a connection when its address expires after `since`; with none given, no cancelled one is compared. Returns a read-only connection to `read`.
@@ -310,8 +330,10 @@ impl Database {
         fs::File::open(&prepared.0)
             .and_then(|file| file.sync_all())
             .map_err(|error| self.not_written(StorageError::Internal(Box::new(error))))?;
+        let current = identity(&self.path).map_err(internal)?;
         let before_restore = safety_backup(&self.path, backups, data, Kind::BeforeRestore, now)?;
-        replace(&self.path, &prepared.0).map_err(|error| self.not_written(error))?;
+        replace(&self.path, &prepared.0)
+            .map_err(|error| self.not_replaced(error, current, &before_restore.file))?;
         // The restored database is in place by now, so a failure here is not a disk that stopped the restore.
         sync_folder(data)?;
         prune(&before_restore.file, Kind::BeforeRestore);
@@ -414,7 +436,7 @@ fn stated_length(file: &Path, from: &fs::File) -> Result<u64, RestoreError> {
     Ok(length)
 }
 
-/// Refuses the file named `file`, read at `read`, a copy of it, when it is not a backup this engine made: one that cannot be read as a database, one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, and one that fails its check. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked `read` on.
+/// Refuses the file named `file`, read at `read`, a copy of it, when it is not a backup this engine made: one that cannot be read as a database, one with no schema, one made by an engine newer than the upgrade steps `steps` reach, one whose schema is not the schema `steps` make for its version, one that fails its check, and one whose batch identifiers leave no room for new ones. The schema is untrusted while it is read, so nothing in it runs, and it is compared before the check reads any table. Returns the read-only connection it checked `read` on.
 fn check_backup(
     file: &Path,
     read: &Path,
@@ -447,7 +469,23 @@ fn check_backup(
     if !passes_quick_check(&conn).map_err(|_| refuse("it failed its check"))? {
         return Err(refuse("it failed its check"));
     }
+    if !has_room_for_batches(&conn)? {
+        return Err(refuse("its batch identifiers leave no room for new ones"));
+    }
     Ok(conn)
+}
+
+/// The highest batch identifier accepted in a backup. No engine comes near it, and as many identifiers are left above it.
+const HIGHEST_BATCH: i64 = i64::MAX / 2;
+
+/// Whether the database on `conn` can go on giving batch identifiers. SQLite gives the one after the higher of the sequence and the highest in the table, and calls the disk full when there is none.
+fn has_room_for_batches(conn: &Connection) -> Result<bool, StorageError> {
+    Ok(conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'batches' AND (typeof(seq) <> 'integer' OR seq > ?1))
+             AND NOT EXISTS (SELECT 1 FROM batches WHERE id > ?1)",
+        params![HIGHEST_BATCH],
+        |row| row.get(0),
+    )?)
 }
 
 /// One object of a schema as `sqlite_schema` records it: its type, name, table, and SQL text, which SQLite leaves empty for the index of a key or unique constraint.
@@ -778,19 +816,37 @@ fn fold(database: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// The device and the number of the file at `path`, which tell it from any other file put in its place.
+fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    fs::metadata(path).map(|file| (file.dev(), file.ino()))
+}
+
+/// Why [`replace`] did not put the prepared file in place.
+#[derive(Debug)]
+pub(super) enum NotReplaced {
+    /// A step before the rename failed, so the rename was not tried.
+    BeforeRename(StorageError),
+    /// The rename failed.
+    AtRename(StorageError),
+}
+
 /// Puts the prepared file `prepared` in place of the database at `database`: moves the changes of the write-ahead file into the database, as another program may have saved some since the restore began and the rename may fail; removes the write-ahead files, so the new file is never paired with them; and renames.
-pub(super) fn replace(database: &Path, prepared: &Path) -> Result<(), StorageError> {
-    fold(database)?;
+pub(super) fn replace(database: &Path, prepared: &Path) -> Result<(), NotReplaced> {
+    fold(database).map_err(NotReplaced::BeforeRename)?;
     for suffix in ["-wal", "-shm"] {
         let mut name = database.as_os_str().to_owned();
         name.push(suffix);
         match fs::remove_file(PathBuf::from(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(StorageError::Internal(Box::new(error))),
+            Err(error) => {
+                let error = StorageError::Internal(Box::new(error));
+                return Err(NotReplaced::BeforeRename(error));
+            }
         }
     }
-    fs::rename(prepared, database).map_err(|error| StorageError::Internal(Box::new(error)))
+    fs::rename(prepared, database)
+        .map_err(|error| NotReplaced::AtRename(StorageError::Internal(Box::new(error))))
 }
 
 fn internal(error: std::io::Error) -> RestoreError {

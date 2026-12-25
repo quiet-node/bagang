@@ -1,4 +1,4 @@
-use super::{LostConnection, RestoreError, fold, replace};
+use super::{LostConnection, NotReplaced, RestoreError, fold, identity, replace};
 use crate::plaid::Environment;
 use crate::storage::backup::{Kind, back_up, before_upgrade};
 use crate::storage::keys::Key;
@@ -284,6 +284,74 @@ fn the_new_file_is_never_paired_with_write_ahead_files_another_program_has_open(
 
     assert_eq!(names(dir.path()), [DATABASE_FILE]);
     assert_eq!(numbers(&file), [42]);
+}
+
+/// A failed write of the kind `kind`.
+fn failed(kind: std::io::ErrorKind) -> StorageError {
+    StorageError::Internal(Box::new(std::io::Error::from(kind)))
+}
+
+#[tokio::test]
+async fn only_a_full_disk_at_the_rename_removes_the_backup_the_restore_made() {
+    use std::io::ErrorKind::{PermissionDenied, StorageFull};
+    let setup = Setup::new().await;
+    let database = setup.file();
+    let current = identity(&database).unwrap();
+    let other = identity(&setup.backup).unwrap();
+    let folder = setup.dir.path().join("made");
+    fs::create_dir(&folder).unwrap();
+    let (made, earlier) = (folder.join("new.db"), folder.join("earlier.db"));
+    fs::write(&earlier, "earlier").unwrap();
+    let after = |error: NotReplaced, current| {
+        fs::write(&made, "new").unwrap();
+        let error = setup.database.not_replaced(error, current, &made);
+        assert_eq!(fs::read(&earlier).unwrap(), b"earlier");
+        (error, made.exists())
+    };
+
+    let (error, stays) = after(NotReplaced::AtRename(failed(StorageFull)), current);
+    assert!(
+        matches!(&error, RestoreError::DiskFull { left: None, .. }),
+        "{error:?}"
+    );
+    assert!(!stays, "nothing was changed, so no new backup stays");
+
+    for (error, current) in [
+        (NotReplaced::BeforeRename(failed(StorageFull)), current),
+        // Another file is in the place of the database.
+        (NotReplaced::AtRename(failed(StorageFull)), other),
+    ] {
+        let (error, stays) = after(error, current);
+        assert!(
+            matches!(&error, RestoreError::DiskFull { left: Some(left), .. } if *left == made),
+            "{error:?}"
+        );
+        assert!(stays, "in doubt the new backup stays");
+    }
+
+    for error in [
+        NotReplaced::BeforeRename(failed(PermissionDenied)),
+        NotReplaced::AtRename(failed(PermissionDenied)),
+    ] {
+        let (error, stays) = after(error, current);
+        assert!(matches!(&error, RestoreError::Storage(_)), "{error:?}");
+        assert!(stays, "any other failure leaves the new backup");
+    }
+}
+
+#[tokio::test]
+async fn a_new_backup_that_cannot_be_removed_after_a_full_disk_is_named() {
+    let setup = Setup::new().await;
+    let current = identity(&setup.file()).unwrap();
+    // A folder in the place of the file: removing the file fails.
+    let made = setup.dir.path().join("made");
+    fs::create_dir(&made).unwrap();
+    let full = NotReplaced::AtRename(failed(std::io::ErrorKind::StorageFull));
+    let error = setup.database.not_replaced(full, current, &made);
+    assert!(
+        matches!(&error, RestoreError::DiskFull { left: Some(left), .. } if *left == made),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]

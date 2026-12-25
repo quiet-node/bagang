@@ -68,10 +68,11 @@ pub(crate) enum BackupError {
         #[source]
         source: std::io::Error,
     },
-    /// The disk that holds `folder` filled up, so no backup was made.
+    /// The disk that holds `folder` filled up, so no backup was made. `left` is the new file when it was in place already and could not be removed again.
     #[error("there is not enough free space in {}", folder.display())]
     DiskFull {
         folder: PathBuf,
+        left: Option<PathBuf>,
         #[source]
         source: StorageError,
     },
@@ -118,6 +119,7 @@ fn write(
         if source.is_disk_full() {
             BackupError::DiskFull {
                 folder: folder.to_path_buf(),
+                left: None,
                 source,
             }
         } else {
@@ -137,9 +139,22 @@ fn write(
         .and_then(|copy| copy.sync_all())
         .and_then(|()| fs::rename(&temporary.0, &file))
         .map_err(|error| not_written(StorageError::Internal(Box::new(error))))?;
-    // The backup is in place by now, so a failure here is not a disk that stopped it.
-    sync_folder(folder)?;
+    // The backup is in place by now, but not surely on disk. A full disk made no backup here either, so the file is removed again.
+    sync_folder(folder).map_err(|source| {
+        let mut error = not_written(source);
+        if let BackupError::DiskFull { left, .. } = &mut error {
+            *left = withdraw(&file);
+        }
+        error
+    })?;
     Ok(file)
+}
+
+/// Removes `made`, the backup just made for a command that a full disk stopped. Returns its path when it cannot be removed, and logs why.
+pub(super) fn withdraw(made: &Path) -> Option<PathBuf> {
+    let error = fs::remove_file(made).err()?;
+    tracing::warn!(reason = %error, "the backup made by a command that a full disk stopped could not be removed");
+    Some(made.to_path_buf())
 }
 
 /// Makes the backup before an upgrade from `from` to `to`: in the backups folder, or in the data folder when the backups folder cannot be reached.
@@ -156,7 +171,7 @@ pub(crate) fn before_upgrade(
     Ok(made)
 }
 
-/// Makes a backup of `kind` before the database changes: in the backups folder, or in the data folder when the backups folder cannot be reached (ADR-0017 decision 9). A backups folder on a full disk stops a restore, which can wait until there is room; an upgrade goes on with the data folder. It removes no earlier backup: the caller does, once the change is made.
+/// Makes a backup of `kind` before the database changes: in the backups folder, or in the data folder when the backups folder cannot be reached (ADR-0017 decision 9). A backups folder on a full disk stops a restore, which can wait until there is room. An upgrade goes on with the data folder when the disk has no room to create the backups folder or a file in it, and stops when the copy cannot be written. It removes no earlier backup: the caller does, once the change is made.
 pub(super) fn safety_backup(
     database: &Path,
     backups: &Path,

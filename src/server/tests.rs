@@ -214,6 +214,8 @@ async fn each_code_has_its_status() {
         (
             OpError::DiskFull {
                 folder: "/Volumes/backup-disk".into(),
+                left: None,
+                source: "full".into(),
             },
             StatusCode::INSUFFICIENT_STORAGE,
         ),

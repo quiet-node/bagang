@@ -66,7 +66,7 @@ use crate::storage::{
     SignInId, SignInKind, SignInState, StorageError, TransactionId, named_connections,
 };
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The engine's own version, which the tool states in `Bagang-Version` and the server checks (ADR-0016 decision 13).
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -280,9 +280,14 @@ pub(crate) enum OpError {
     /// The backups folder cannot be reached, so no backup was made (ADR-0017 decision 14).
     #[error("the backups folder {} cannot be reached", folder.display())]
     BackupsUnreachable { folder: PathBuf },
-    /// The disk that holds `folder` is too full for a backup, the check before a restore, or a restore.
-    #[error("there is not enough free space in {}, so nothing was changed", folder.display())]
-    DiskFull { folder: PathBuf },
+    /// The disk that holds `folder` is too full for a backup, the check before a restore, or a restore. `left` is the new backup when it stays; with none, nothing was changed. The source is kept for the log.
+    #[error("there is not enough free space in {}, so {}", folder.display(), what_stays(left.as_deref()))]
+    DiskFull {
+        folder: PathBuf,
+        left: Option<PathBuf>,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// The file named for a restore is not a backup made by this engine (ADR-0017 decision 5).
     #[error("{} is not a backup made by this engine: {reason}", file.display())]
     BackupInvalid { file: PathBuf, reason: &'static str },
@@ -1057,6 +1062,17 @@ impl From<StorageError> for OpError {
     }
 }
 
+/// What a command stopped by a full disk left behind, for its message: `left`, the new backup, or nothing.
+fn what_stays(left: Option<&Path>) -> String {
+    match left {
+        None => "nothing was changed".to_owned(),
+        Some(file) => format!(
+            "the command did not finish, and the backup it made stays: {}",
+            file.display()
+        ),
+    }
+}
+
 impl From<BackupError> for OpError {
     fn from(error: BackupError) -> Self {
         match error {
@@ -1064,10 +1080,22 @@ impl From<BackupError> for OpError {
             BackupError::Unreachable { folder, source }
                 if source.kind() == std::io::ErrorKind::StorageFull =>
             {
-                Self::DiskFull { folder }
+                Self::DiskFull {
+                    folder,
+                    left: None,
+                    source: Box::new(source),
+                }
             }
             BackupError::Unreachable { folder, .. } => Self::BackupsUnreachable { folder },
-            BackupError::DiskFull { folder, .. } => Self::DiskFull { folder },
+            BackupError::DiskFull {
+                folder,
+                left,
+                source,
+            } => Self::DiskFull {
+                folder,
+                left,
+                source: Box::new(source),
+            },
             BackupError::Storage(error) => error.into(),
             BackupError::CheckFailed => Self::Internal(Box::new(error)),
         }
@@ -1087,7 +1115,15 @@ impl From<RestoreError> for OpError {
             RestoreError::LosesConnections { connections } => {
                 Self::RestoreLosesConnections { connections }
             }
-            RestoreError::DiskFull { folder, .. } => Self::DiskFull { folder },
+            RestoreError::DiskFull {
+                folder,
+                left,
+                source,
+            } => Self::DiskFull {
+                folder,
+                left,
+                source: Box::new(source),
+            },
             RestoreError::Storage(error) => error.into(),
         }
     }
