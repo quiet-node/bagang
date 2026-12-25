@@ -363,8 +363,8 @@ fn write_unsure(unsure: Vec<StoredAccount>, prompts: &mut impl Write) -> std::io
     writeln!(prompts, "{UNSURE}: {}", unsure.join("; "))
 }
 
-/// What `bagang bank accounts` says before the other accounts that shared a purchase with the corrected one.
-const UNSURE: &str = "These accounts reported some of the same purchases. If the bank's account of one of them is wrong too, the total can be too high until you correct it with this command";
+/// What `bagang bank accounts` says before the other accounts that may have reported a purchase of the corrected one.
+const UNSURE: &str = "These accounts may have reported some of the same purchases. If the bank's account of one of them is wrong too, the total can be too high until you correct it with this command";
 
 /// One account of a bank, as `bagang bank accounts` reads it.
 #[derive(serde::Deserialize)]
@@ -472,9 +472,14 @@ impl Answered {
         self.body["error"]["code"].as_str()
     }
 
-    /// Prints the body on standard output and returns the exit code for it.
+    /// Prints the body on standard output, as [`escaped`] writes it.
+    fn print_body(&self) {
+        println!("{}", escaped(&self.body.to_string()));
+    }
+
+    /// Prints the body and returns the exit code for it.
     fn print(&self) -> ExitCode {
-        println!("{}", self.body);
+        self.print_body();
         if self.ok {
             ExitCode::SUCCESS
         } else {
@@ -665,7 +670,7 @@ async fn follow(
             "finished" => return Ok(answered.print()),
             "expired" => {
                 eprintln!("{}", expired_notice(resume, connects));
-                println!("{}", answered.body);
+                answered.print_body();
                 return Ok(ExitCode::from(ENGINE_ERROR));
             }
             _ => {
@@ -673,7 +678,7 @@ async fn follow(
                     "{}",
                     cancelled_notice(view.error_code.as_deref(), resume, connects)
                 );
-                println!("{}", answered.body);
+                answered.print_body();
                 return Ok(ExitCode::from(ENGINE_ERROR));
             }
         }
@@ -760,6 +765,21 @@ fn cancelled_notice(code: Option<&str>, resume: &str, connects: bool) -> String 
 /// Text from the engine shown on the terminal, without control and invisible characters, so a name cannot move the cursor, change the terminal, or read as another one.
 fn shown(text: &str) -> String {
     text.chars().filter(|c| bank_text::shown(*c)).collect()
+}
+
+/// `json`, the text of an answer, with each control and invisible character as its JSON escape. The value stays the same, and text from a bank cannot move the cursor, change the terminal, or read as other text.
+fn escaped(json: &str) -> String {
+    let mut line = String::with_capacity(json.len());
+    for c in json.chars() {
+        if bank_text::shown(c) {
+            line.push(c);
+            continue;
+        }
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            line.push_str(&format!("\\u{unit:04x}"));
+        }
+    }
+    line
 }
 
 /// Asks on `prompts`, for each new account with closed matches, whether it is one of them, and reads the answers from `input`, a line each. One match is answered y or n; several are answered by number, or n for a new account. A question is asked again until its answer is one of those.
@@ -1327,7 +1347,7 @@ async fn owner_command(
 /// Prints the answer's body and returns 0 on ok and 1 on an engine error.
 async fn print_answer(response: reqwest::Response) -> anyhow::Result<ExitCode> {
     let ok = response.status().is_success();
-    println!("{}", response.text().await?);
+    println!("{}", escaped(&response.text().await?));
     Ok(if ok {
         ExitCode::SUCCESS
     } else {

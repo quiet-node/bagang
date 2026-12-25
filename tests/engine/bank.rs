@@ -4,7 +4,7 @@ use crate::common::{
     Folders, Server, VERSION, create_key, http, logs, owner, post, stderr, stdout,
 };
 use crate::seed;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Output, Stdio};
 
 /// Runs `bagang bank keys` with `answers` on its standard input.
@@ -226,6 +226,74 @@ fn a_command_on_a_connection_that_does_not_exist_is_refused_with_its_code() {
         assert!(
             stdout(&help).contains("sync-status --owner"),
             "{command}: {help:?}"
+        );
+    }
+}
+
+/// Answers the next owner commands on the socket of `folders` in place of the engine, each with the next body of `answers`.
+fn answer_with(folders: &Folders, answers: &[String]) -> std::thread::JoinHandle<()> {
+    let listener = std::os::unix::net::UnixListener::bind(folders.socket()).unwrap();
+    let answers = answers.to_vec();
+    std::thread::spawn(move || {
+        for body in answers {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                let mut part = [0; 1024];
+                let read = stream.read(&mut part).unwrap();
+                assert_ne!(read, 0, "the request ends before its body");
+                request.extend_from_slice(&part[..read]);
+            }
+            let length = body.len();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+    })
+}
+
+#[test]
+fn text_from_a_bank_cannot_control_the_terminal_through_a_printed_answer() {
+    let hidden = "Card\u{9b}2J\u{202e}\u{e0049}";
+    let account = serde_json::json!({"id": 1, "name": "Card", "institution": null, "last_four": null, "closed": false});
+    let accounts = serde_json::json!({"ok": true, "data": {"accounts": [{
+        "connection": 1, "provider_account": hidden, "ended": false, "name": hidden, "last_four": hidden,
+        "account": account, "choices": [],
+    }]}});
+    let started = serde_json::json!({"ok": true, "data": {"id": 1, "url": "https://hosted.plaid.example/link/placeholder-1", "expires_at": "2099-01-01T00:00:00Z"}});
+    let ended = |state: &str| serde_json::json!({"ok": true, "data": {"state": state, "questions": [], "error_code": hidden}});
+    for (args, answers) in [
+        (&["status"][..], vec![accounts.clone()]),
+        (&["bank", "accounts", "1"], vec![accounts]),
+        (
+            &["bank", "repair", "1"],
+            vec![started.clone(), ended("expired")],
+        ),
+        (&["bank", "repair", "1"], vec![started, ended("cancelled")]),
+    ] {
+        let folders = Folders::new();
+        let bodies: Vec<String> = answers.iter().map(ToString::to_string).collect();
+        let engine = answer_with(&folders, &bodies);
+        let output = folders.run(args);
+        engine.join().unwrap();
+        let printed = stdout(&output);
+        assert!(
+            printed
+                .trim_end()
+                .chars()
+                .all(|c| c.is_ascii_graphic() || c == ' '),
+            "{args:?}: {printed:?}"
+        );
+        let answer: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(Some(&answer), answers.last(), "{args:?}");
+        let errors = stderr(&output);
+        assert!(
+            errors
+                .chars()
+                .all(|c| c.is_ascii_graphic() || c == ' ' || c == '\n'),
+            "{args:?}: {errors:?}"
         );
     }
 }

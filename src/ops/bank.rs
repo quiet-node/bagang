@@ -59,7 +59,7 @@ pub(crate) struct BankAccounts {
     pub(crate) accounts: Vec<BankAccount>,
 }
 
-/// The request of `correct_account`: an account of `bank_accounts`, by its connection and the provider's identifier, the stored account it belongs to, and the one it belongs to instead. Without `to`, that is a new account.
+/// The request of `correct_account`: an account of `bank_accounts`, by its connection and the provider's identifier, the stored account it belongs to, and the one it belongs to instead. Without `to`, that is a new account. When no other account of a bank belongs to `from` and no other source ever reported a transaction of it, `from` is that new account already, and nothing changes.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CorrectAccountRequest {
@@ -69,7 +69,7 @@ pub(crate) struct CorrectAccountRequest {
     pub(crate) to: Option<AccountId>,
 }
 
-/// The answer of `correct_account`: the stored account the bank's account belongs to now, the other accounts that reported one of its purchases, and the batch, or none when it belonged there already and nothing changed. While the bank's account behind one of `unsure` belongs to the wrong stored account too, a total can be too high.
+/// The answer of `correct_account`: the stored account the bank's account belongs to now, the other accounts that may have reported one of its purchases, and the batch, or none when nothing changed, because it belonged there already. While the bank's account behind one of `unsure` belongs to the wrong stored account too, a total can be too high.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct CorrectedAccount {
     pub(crate) account: AccountId,
