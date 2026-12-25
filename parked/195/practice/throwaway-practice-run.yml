@@ -1,0 +1,89 @@
+name: Throwaway practice run (#195)
+
+# Temporary: this file lives only on a throwaway branch and is deleted with it. One made-up bank, answered by a script on the same machine. No secret, read permission only.
+on:
+  push:
+    branches: [throwaway/195-practice-run]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: throwaway-practice-run
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  SOURCE_SHA: e0b21dfe85151dac81db71260cb162441cf87ada
+
+jobs:
+  linux:
+    name: One bank, and the trial page (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          persist-credentials: false
+      - name: Build the program as a development build
+        id: build
+        working-directory: source
+        run: rustup toolchain install && cargo build --locked
+      - name: How long this machine looks for its own name
+        run: python3 -I -c 'import socket, time; start = time.time(); name = socket.getfqdn("127.0.0.1"); print("TIME name lookup", round(time.time() - start, 3), "s", name)'
+      - name: One bank, from the first sign-in to its removal
+        run: bash .github/practice/bank.sh "$PWD/source/target/debug/bagang" "$PWD/source/tests/fixtures/plaid" "$PWD/handover"
+      - name: Keep the backup for the other machine
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backup
+          path: handover
+          retention-days: 1
+          if-no-files-found: error
+      - name: Install zsh
+        if: ${{ !cancelled() }}
+        run: sudo apt-get install -y zsh
+      - name: The trial page, word for word, in zsh
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+        run: python3 .github/practice/trial.py "$PWD/source/target/debug/bagang" "$PWD/source/tests/fixtures/plaid"
+
+  mac:
+    name: One bank, the other machine's backup, and the trial page (macOS)
+    needs: linux
+    if: ${{ !cancelled() }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          persist-credentials: false
+      - name: Build the program as a development build
+        id: build
+        working-directory: source
+        run: rustup toolchain install && cargo build --locked
+      - name: How long this machine looks for its own name
+        run: python3 -I -c 'import socket, time; start = time.time(); name = socket.getfqdn("127.0.0.1"); print("TIME name lookup", round(time.time() - start, 3), "s", name)'
+      - name: One bank, from the first sign-in to its removal
+        run: bash .github/practice/bank.sh "$PWD/source/target/debug/bagang" "$PWD/source/tests/fixtures/plaid" "$PWD/handover"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: backup
+          path: other-machine
+      - name: The backup of the Linux machine, with a bank in it, on this machine
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+        run: bash .github/practice/new_machine.sh "$PWD/source/target/debug/bagang" "$PWD/source/tests/fixtures/plaid" "$PWD/other-machine"
+      - name: The trial page, word for word, in zsh
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+        run: python3 .github/practice/trial.py "$PWD/source/target/debug/bagang" "$PWD/source/tests/fixtures/plaid"

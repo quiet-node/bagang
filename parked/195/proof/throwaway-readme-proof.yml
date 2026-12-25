@@ -1,0 +1,212 @@
+name: Throwaway README proof (#195)
+
+# Temporary: this file lives only on a throwaway branch and is deleted with it. It proves the README on new machines, with made-up data, no secret and no Plaid key.
+on:
+  push:
+    branches: [throwaway/195-readme-proof]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: throwaway-readme-proof
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  MAIN_SHA: 9b6b4f2b0c7bc97b5dd5ec3de5e74b4ceaf5e02c
+
+jobs:
+  readme:
+    name: README with the release (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.23.0
+          package-manager-cache: false
+      - name: Install Claude Code, the agent of the README's example
+        run: |
+          npm install --prefix "$RUNNER_TEMP/claude" --no-audit --no-fund @anthropic-ai/claude-code@2.1.358
+          echo "CLAUDE_BIN=$RUNNER_TEMP/claude/node_modules/.bin/claude" >> "$GITHUB_ENV"
+      - name: Give the Linux runner's account the login session every owner has
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          for _ in $(seq 20); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 0.5; done
+      - name: Run
+        run: |
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin:$(dirname "$(command -v node)")" bash .github/proof/readme.sh
+
+  build:
+    name: main as a development build (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.MAIN_SHA }}
+          path: main-source
+          persist-credentials: false
+      - name: Build main as a development build
+        working-directory: main-source
+        run: rustup toolchain install && cargo build --locked && mkdir ../main-build && cp target/debug/bagang ../main-build/bagang
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: main-linux
+          path: main-build
+          retention-days: 1
+          if-no-files-found: error
+
+  upgrade:
+    name: upgrades and the way back (Linux)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: main-linux
+          path: main-build
+      - name: Give the Linux runner's account the login session every owner has
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          for _ in $(seq 20); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 0.5; done
+      - name: Run
+        run: |
+          chmod 755 main-build/bagang
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin" bash .github/proof/upgrade.sh "$PWD/main-build/bagang"
+
+  main:
+    name: README with main (Linux)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: main-linux
+          path: main-build
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.23.0
+          package-manager-cache: false
+      - name: Install Claude Code, the agent of the README's example
+        run: |
+          npm install --prefix "$RUNNER_TEMP/claude" --no-audit --no-fund @anthropic-ai/claude-code@2.1.358
+          echo "CLAUDE_BIN=$RUNNER_TEMP/claude/node_modules/.bin/claude" >> "$GITHUB_ENV"
+      - name: Give the Linux runner's account the login session every owner has
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          for _ in $(seq 20); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 0.5; done
+      - name: Run
+        run: |
+          chmod 755 main-build/bagang
+          mkdir backup-out
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin:$(dirname "$(command -v node)")" bash .github/proof/main.sh "$PWD/main-build/bagang" "$PWD/backup-out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backup-linux
+          path: backup-out
+          retention-days: 1
+          if-no-files-found: error
+
+  macos:
+    name: all parts (macOS)
+    needs: [readme, main]
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.MAIN_SHA }}
+          path: main-source
+          persist-credentials: false
+      - name: Build main as a development build
+        working-directory: main-source
+        run: rustup toolchain install && cargo build --locked && mkdir ../main-build && cp target/debug/bagang ../main-build/bagang
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.23.0
+          package-manager-cache: false
+      - name: Install Claude Code, the agent of the README's example
+        run: |
+          npm install --prefix "$RUNNER_TEMP/claude" --no-audit --no-fund @anthropic-ai/claude-code@2.1.358
+          echo "CLAUDE_BIN=$RUNNER_TEMP/claude/node_modules/.bin/claude" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: backup-linux
+          path: backup-in
+      - name: README with the release
+        run: |
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin:$(dirname "$(command -v node)")" bash .github/proof/readme.sh
+      - name: Make the machine new again
+        if: ${{ !cancelled() }}
+        run: bash .github/proof/clean.sh
+      - name: Upgrades and the way back
+        if: ${{ !cancelled() }}
+        run: |
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin" bash .github/proof/upgrade.sh "$PWD/main-build/bagang"
+      - name: Make the machine new again
+        if: ${{ !cancelled() }}
+        run: bash .github/proof/clean.sh
+      - name: README with main
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir backup-out
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin:$(dirname "$(command -v node)")" bash .github/proof/main.sh "$PWD/main-build/bagang" "$PWD/backup-out"
+      - name: Make the machine new again
+        if: ${{ !cancelled() }}
+        run: bash .github/proof/clean.sh
+      - name: Restore the Linux backup
+        if: ${{ !cancelled() }}
+        run: |
+          bash .github/proof/restore.sh "$PWD/main-build/bagang" "$PWD/backup-in"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backup-macos
+          path: backup-out
+          retention-days: 1
+          if-no-files-found: error
+
+  restore:
+    name: restore a macOS backup (Linux)
+    needs: [build, macos]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: main-linux
+          path: main-build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: backup-macos
+          path: backup-in
+      - name: Run
+        run: |
+          chmod 755 main-build/bagang
+          bash .github/proof/restore.sh "$PWD/main-build/bagang" "$PWD/backup-in"
