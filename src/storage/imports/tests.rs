@@ -7757,6 +7757,41 @@ fn every_order_corrects_a_purchase_to_equal_one_that_only_a_removed_connection_r
     .unwrap();
 }
 
+/// A purchase of $5.00 and one of $6.00, the bank connected again, and the first reported again: the bank corrects that one to $6.00. The identifier the new connection keeps is the first purchase, now changed, and the other one is still there, so both stay counted (ADR-0006 decision 6). They stay two when the new connection then reports the other one itself.
+#[test]
+fn a_purchase_corrected_to_equal_another_of_the_removed_connection_leaves_both_counted() {
+    let setup = setup();
+    let bank = setup.bank();
+    let sent = |identifier: &str, amount| provider(identifier, amount, "2026-12-01", "SHOP", false);
+    setup.sync(&bank, vec![sent("p-0", 500), sent("p-1", 600)]);
+    assert_eq!(setup.counted(), (2, 1100));
+    let bank = setup.reconnect(&bank, "item-2");
+    setup.sync(&bank, vec![sent("p-2", 500)]);
+    assert_eq!(setup.counted(), (2, 1100), "p-2 is the purchase of p-0");
+
+    setup.provider_changes(&bank, vec![], vec![sent("p-2", 600)], &[]);
+    assert_eq!(
+        setup.counted(),
+        (2, 1200),
+        "p-2 changed, p-1 is still there"
+    );
+
+    setup.sync(&bank, vec![sent("p-3", 600)]);
+    assert_eq!(setup.counted(), (2, 1200), "p-3 is the purchase of p-1");
+}
+
+/// Both connections report the same two purchases, and the bank corrects one to equal the other: each connection then reports two equal purchases, and two are counted (ADR-0006 decision 6).
+#[test]
+fn every_order_corrects_a_purchase_to_equal_one_that_both_connections_report() {
+    every_order(vec![
+        Step::Sync(vec![(0, 1, false), (1, 2, false)]),
+        Step::Reconnect,
+        Step::Sync(vec![(0, 1, false), (1, 2, false)]),
+        Step::Modify(0, (1, 2), None),
+    ])
+    .unwrap();
+}
+
 /// The bank corrects one purchase to equal two others that only the removed connection reports: that connection then reports three equal purchases, and all three stay counted (ADR-0006 decision 14).
 #[test]
 fn every_order_corrects_a_purchase_to_equal_two_that_only_a_removed_connection_reports() {
