@@ -298,7 +298,7 @@ impl From<rusqlite::Error> for StorageError {
     }
 }
 
-/// A database whose schema version is above the newest this engine knows. It is never opened for writing and never upgraded (ADR-0017 decision 10).
+/// A database whose schema version is above the newest this engine knows. It is never upgraded (ADR-0017 decision 10), and only a restore that replaces it opens it for writing, to move the changes in its write-ahead file into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
     "the database is at schema version {found}, newer than version {known}, the newest this engine knows; install the newer engine, or restore the backup made before the upgrade"

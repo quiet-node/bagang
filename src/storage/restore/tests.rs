@@ -263,6 +263,24 @@ async fn the_backup_made_by_the_restore_goes_to_the_data_folder_when_the_backups
 }
 
 #[tokio::test]
+async fn a_restore_that_cannot_remove_the_oldest_backup_made_by_a_restore_succeeds() {
+    let setup = Setup::new().await;
+    // A folder of that name, which is not removed as a file is.
+    let oldest = setup
+        .backups()
+        .join("bagang-before-restore-20240101T000000.000Z.db");
+    fs::create_dir_all(&oldest).unwrap();
+    for day in [2, 3] {
+        let name = format!("bagang-before-restore-2024010{day}T000000.000Z.db");
+        fs::write(setup.backups().join(name), "").unwrap();
+    }
+    let restored = setup.restore(&setup.backup).await.unwrap();
+    assert!(restored.before_restore.file.is_file());
+    assert_eq!(names(&setup.backups()).len(), 4);
+    assert!(oldest.is_dir());
+}
+
+#[tokio::test]
 async fn a_key_removed_after_the_backup_stays_removed() {
     let setup = Setup::new().await;
     remove_key(&setup.database, setup.first, 30).await;
@@ -658,7 +676,7 @@ async fn a_copy_that_does_not_fit_is_a_failure_that_changes_nothing() {
     let files = [
         // 8 TiB, more than the disk has free.
         ("larger-than-the-disk", 1 << 31, "disk_full", "no room"),
-        // 256 MiB, more than the process started below may write to one file, which stops the copy as a disk that fills up meanwhile does.
+        // 256 MiB, more than the process started below may write to one file. That limit stops the copy partway, and is not a full disk.
         (
             "larger-than-the-limit",
             1 << 16,

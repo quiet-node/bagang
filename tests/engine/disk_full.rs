@@ -77,7 +77,7 @@ fn held(folders: &Folders) -> Held {
     )
     .unwrap();
     let tables: Vec<String> = conn
-        // The engine records each run of a job in `scheduled_jobs`, a failed backup too, and SQLite keeps statistics in tables of its own.
+        // Two kinds of table are left out, as neither holds a record of the owner and both change when a backup or restore is refused: the engine records each run of a job in `scheduled_jobs`, a failed backup too, and SQLite renews its statistics in the `sqlite_*` tables when the database is opened again.
         .prepare(
             "SELECT name FROM sqlite_schema
              WHERE type = 'table' AND name <> 'scheduled_jobs' AND name NOT GLOB 'sqlite_*'",

@@ -126,7 +126,9 @@ What a restore does:
 - An agent key you had removed stays removed, but only when you restore over the database in which you removed it. **On a new machine, after a lost disk, or in an empty data folder, a key you removed after the backup works again.** Anyone who still has that key can use it. Look for it in `active_keys` and remove it again.
 - Your stored Plaid keys stay as they are.
 
-A restore needs free space for a copy of the backup file and for a new backup of your database. When there is not enough, it answers `disk_full`, names the full folder, and changes nothing. Free space there, then run the restore again.
+A restore needs free space for a copy of the backup file and for a new backup of your database. When there is not enough, it answers `disk_full`, names the full folder, and changes nothing: your database and every earlier backup stay as they were. Free space there, then run the restore again.
+
+Close any other program that has the database open, such as a database viewer, before you restore. While one is reading it, the restore may be refused, and the log names the reason.
 
 A restore is refused with `sign_in_waiting` while a bank sign-in is open. The message says what to do; [When a sign-in does not finish](#when-a-sign-in-does-not-finish) says more.
 

@@ -1,6 +1,6 @@
 //! A backup, the check before a restore, and a restore on a disk that is full (issue #392).
 //!
-//! The tests that fill a disk mount a small one of their own (`SmallDisk`), which they do only on GitHub's Linux machine. They leave a little more room at each step, so that every write in turn is the one that finds the disk full, until the command succeeds.
+//! The tests that fill a disk mount a small one of their own (`SmallDisk`), which they do only on GitHub's Linux machine. They leave a little more room at each step until the command succeeds. That reaches the writes by SQLite and the check of the free space before the backup is copied; `tests/engine/disk_full.rs` fills the disk at each of the other writes.
 
 use super::backup::{Kind, back_up};
 use super::testing::{StoredBatch, batches, entry_values, key_hashes};
@@ -284,7 +284,7 @@ const NO_ROOM: &str = "no room";
 const SQLITE_FULL: &str = "database or disk is full";
 
 #[tokio::test]
-async fn a_backup_on_a_full_disk_says_so_at_every_write() {
+async fn a_backup_on_a_full_disk_says_so() {
     let Some(disk) = SmallDisk::mount(16) else {
         return;
     };
@@ -333,7 +333,7 @@ fn restore_on(disk: &SmallDisk, elsewhere: &Path, start: &Start) -> Place {
 }
 
 #[tokio::test]
-async fn a_restore_on_a_full_data_disk_says_so_at_every_write() {
+async fn a_restore_on_a_full_data_disk_says_so() {
     let Some(disk) = SmallDisk::mount(16) else {
         return;
     };

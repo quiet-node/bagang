@@ -1,8 +1,10 @@
 //! Restore (ADR-0017 decision 15, ADR-0007 decision 10): replace the database with a checked backup made by the engine, safely.
 //!
-//! The steps, in order: copy the backup to a temporary file in the data folder and check the copy, so the file put in place is the file checked; stop every connection thread after the jobs already queued, so no change reported as saved is lost; upgrade the copy, and carry forward what a restore must never undo (removed keys, used key names, batch identifiers); back up the current database; remove the old write-ahead files; rename the temporary file over the database and sync the folder; open the write connection before the readers. Jobs submitted meanwhile wait in the queues and run on the restored database.
+//! The steps, in order: copy the backup to a temporary file in the data folder and check the copy, so the file put in place is the file checked; stop every connection thread after the jobs already queued, so no change reported as saved is lost; move the changes still in the write-ahead file into the database file; upgrade the copy, and carry forward what a restore must never undo (removed keys, used key names, batch identifiers); back up the current database; remove the old write-ahead files; rename the temporary file over the database and sync the folder; remove the oldest backups made by earlier restores; open the write connection before the readers. Jobs submitted meanwhile wait in the queues and run on the restored database.
 
-use super::backup::{BackupError, Kind, Temporary, passes_quick_check, safety_backup, sync_folder};
+use super::backup::{
+    BackupError, Kind, Temporary, passes_quick_check, prune, safety_backup, sync_folder,
+};
 use super::connection::{self, Role};
 use super::journal::{self, Actor, Mode, NewBatch, Operation};
 use super::keys::CarriedKey;
@@ -269,7 +271,7 @@ impl Database {
         replaced.map(|before_restore| Restored { before_restore })
     }
 
-    /// Prepares the checked copy `prepared` of the backup, read on `checked`, backs up the current database, and puts the copy in place. Until the rename, a failure leaves the current database as it was, and a failure before the backup removes no earlier backup.
+    /// Prepares the checked copy `prepared` of the backup, read on `checked`, backs up the current database, and puts the copy in place. Until the rename, a failure leaves every change of the current database and every earlier backup.
     ///
     /// A database that was serving, `was_ready`, is refused while a bank sign-in in it is open. A database newer than this engine runs no sign-in, so it has none to wait for. Then the restore is refused when it would lose a provider connection that the backup on `checked` lacks and `accepted` does not name; read here, with every connection stopped, no connection can be made after it.
     fn replace_with(
@@ -302,13 +304,16 @@ impl Database {
                 connections: unaccepted,
             });
         }
+        fold(&self.path).map_err(|error| self.not_written(error))?;
         prepare(&prepared.0, &carried, now, self.steps).map_err(|error| self.not_written(error))?;
         fs::File::open(&prepared.0)
             .and_then(|file| file.sync_all())
             .map_err(|error| self.not_written(StorageError::Internal(Box::new(error))))?;
-        // Last before the rename: the backup's own prune may remove the oldest earlier backup, which can be the file just restored, already copied.
         let before_restore = safety_backup(&self.path, backups, data, Kind::BeforeRestore, now)?;
-        replace(&self.path, &prepared.0)?;
+        replace(&self.path, &prepared.0).map_err(|error| self.not_written(error))?;
+        // The restored database is in place by now, so a failure here is not a disk that stopped the restore.
+        sync_folder(data)?;
+        prune(&before_restore.file, Kind::BeforeRestore);
         Ok(before_restore)
     }
 
@@ -757,7 +762,22 @@ fn prepare(
     Ok(())
 }
 
-/// Puts the prepared file `prepared` in place of the database at `database`: removes the database's write-ahead files first, so the new file is never paired with them, renames, and syncs the folder.
+/// Moves every change still in the write-ahead file of the database at `database` into the database file. The last connection to close does so too, but goes on without it when the disk is full or another program is using the database, and `replace` removes the write-ahead file before it can know that its rename succeeds.
+fn fold(database: &Path) -> Result<(), StorageError> {
+    let conn = connection::open(database, Role::Writer)?;
+    let (busy, written, moved): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    if busy != 0 || written != moved {
+        return Err(StorageError::Internal(
+            "another program is using the database, so the changes in its write-ahead file cannot be moved into it".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Puts the prepared file `prepared` in place of the database at `database`, whose write-ahead file `fold` emptied: removes the write-ahead files first, so the new file is never paired with them, and renames.
 pub(super) fn replace(database: &Path, prepared: &Path) -> Result<(), StorageError> {
     for suffix in ["-wal", "-shm"] {
         let mut name = database.as_os_str().to_owned();
@@ -768,14 +788,7 @@ pub(super) fn replace(database: &Path, prepared: &Path) -> Result<(), StorageErr
             Err(error) => return Err(StorageError::Internal(Box::new(error))),
         }
     }
-    fs::rename(prepared, database).map_err(|error| StorageError::Internal(Box::new(error)))?;
-    let folder = database
-        .parent()
-        .ok_or_else(|| StorageError::Internal("the database file has no folder".into()))?;
-    sync_folder(folder).map_err(|error| match error {
-        BackupError::Storage(error) => error,
-        other => StorageError::Internal(Box::new(other)),
-    })
+    fs::rename(prepared, database).map_err(|error| StorageError::Internal(Box::new(error)))
 }
 
 fn internal(error: std::io::Error) -> RestoreError {

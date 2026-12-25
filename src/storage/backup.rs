@@ -98,6 +98,18 @@ pub(crate) fn back_up(
     kind: Kind,
     now: Timestamp,
 ) -> Result<PathBuf, BackupError> {
+    let made = write(database, folder, kind, now)?;
+    prune(&made, kind);
+    Ok(made)
+}
+
+/// Makes the backup as `back_up` does, and removes no earlier one.
+fn write(
+    database: &Path,
+    folder: &Path,
+    kind: Kind,
+    now: Timestamp,
+) -> Result<PathBuf, BackupError> {
     let unreachable = |source| BackupError::Unreachable {
         folder: folder.to_path_buf(),
         source,
@@ -117,8 +129,7 @@ pub(crate) fn back_up(
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(unreachable(error)),
     }
-    let name = kind.file_name(now);
-    let file = folder.join(&name);
+    let file = folder.join(kind.file_name(now));
     let temporary = Temporary::create(&file).map_err(unreachable)?;
     copy(database, &temporary.0).map_err(not_written)?;
     check(&temporary.0)?;
@@ -128,7 +139,6 @@ pub(crate) fn back_up(
         .map_err(|error| not_written(StorageError::Internal(Box::new(error))))?;
     // The backup is in place by now, so a failure here is not a disk that stopped it.
     sync_folder(folder)?;
-    prune(folder, kind, &name);
     Ok(file)
 }
 
@@ -140,16 +150,13 @@ pub(crate) fn before_upgrade(
     (from, to): (u32, u32),
     now: Timestamp,
 ) -> Result<SafetyBackup, BackupError> {
-    safety_backup(
-        database,
-        backups,
-        data,
-        Kind::BeforeUpgrade { from, to },
-        now,
-    )
+    let kind = Kind::BeforeUpgrade { from, to };
+    let made = safety_backup(database, backups, data, kind, now)?;
+    prune(&made.file, kind);
+    Ok(made)
 }
 
-/// Makes a backup of `kind` before the database changes: in the backups folder, or in the data folder when the backups folder cannot be reached (ADR-0017 decision 9).
+/// Makes a backup of `kind` before the database changes: in the backups folder, or in the data folder when the backups folder cannot be reached (ADR-0017 decision 9). A backups folder on a full disk stops a restore, which can wait until there is room; an upgrade goes on with the data folder. It removes no earlier backup: the caller does, once the change is made.
 pub(super) fn safety_backup(
     database: &Path,
     backups: &Path,
@@ -157,13 +164,15 @@ pub(super) fn safety_backup(
     kind: Kind,
     now: Timestamp,
 ) -> Result<SafetyBackup, BackupError> {
-    match back_up(database, backups, kind, now) {
+    match write(database, backups, kind, now) {
         Ok(file) => Ok(SafetyBackup {
             file,
             in_data_folder: false,
         }),
-        Err(BackupError::Unreachable { .. }) => {
-            let file = back_up(database, data, kind, now)?;
+        Err(BackupError::Unreachable { source, .. })
+            if kind != Kind::BeforeRestore || source.kind() != ErrorKind::StorageFull =>
+        {
+            let file = write(database, data, kind, now)?;
             tracing::warn!(
                 "the backups folder cannot be reached, so the backup before the change is in the data folder"
             );
@@ -265,15 +274,15 @@ pub(super) fn passes_quick_check(conn: &Connection) -> Result<bool, StorageError
 }
 
 /// Syncs `folder`, so a rename in it is on disk.
-pub(super) fn sync_folder(folder: &Path) -> Result<(), BackupError> {
+pub(super) fn sync_folder(folder: &Path) -> Result<(), StorageError> {
     fs::File::open(folder)
         .and_then(|folder| folder.sync_all())
-        .map_err(internal)
+        .map_err(|error| StorageError::Internal(Box::new(error)))
 }
 
-/// Removes the oldest backups of `kind` in `folder` beyond the number kept, never the backup just made, named `made`, even when a clock set back gives it the oldest name. A failure is logged: the new backup is made either way.
-fn prune(folder: &Path, kind: Kind, made: &str) {
-    let names = fs::read_dir(folder).and_then(|entries| {
+/// Removes the oldest backups of `kind` beyond the number kept from the folder of `made`, the backup just made, and never that one, even when a clock set back gives it the oldest name. A failure is logged: the new backup is made either way.
+pub(super) fn prune(made: &Path, kind: Kind) {
+    let names = fs::read_dir(made.with_file_name("")).and_then(|entries| {
         entries
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<Result<Vec<_>, _>>()
@@ -291,15 +300,12 @@ fn prune(folder: &Path, kind: Kind, made: &str) {
     };
     names.sort_unstable();
     let extra = names.len().saturating_sub(kind.kept());
-    for name in names.iter().filter(|name| *name != made).take(extra) {
-        if let Err(error) = fs::remove_file(folder.join(name)) {
+    let earlier = names.iter().map(|name| made.with_file_name(name));
+    for old in earlier.filter(|old| old != made).take(extra) {
+        if let Err(error) = fs::remove_file(old) {
             tracing::warn!(reason = %error, "an old backup could not be removed");
         }
     }
-}
-
-fn internal(error: std::io::Error) -> BackupError {
-    BackupError::Storage(StorageError::Internal(Box::new(error)))
 }
 
 impl Database {
