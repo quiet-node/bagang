@@ -1449,6 +1449,8 @@ async fn a_connect_finished_after_its_address_expired_shows_where_its_hint_says_
     for field in ["needs_repair", "error", "consent_warning"] {
         assert!(shown.get(field).is_some(), "{field}: {shown}");
     }
+    assert_eq!(shown["removed_at"], serde_json::Value::Null, "{shown}");
+    assert!(shown.get("removed_at").is_some(), "{shown}");
 }
 
 #[tokio::test]
@@ -1457,11 +1459,11 @@ async fn a_command_refused_by_a_sign_in_whose_address_expired_names_only_the_com
     let connection = add_connection(&setup.path, "item-old", "sentinel-old-token");
     let other = add_connection(&setup.path, "item-other", "sentinel-other-token");
     let (connects, repairs) = ("bagang bank connect", "bagang bank repair");
-    let repairs_other = format!("run bagang bank repair {} again only if", other.0);
-    for (kind, again, never, results) in [
+    let repairs_other = format!("{repairs} {}", other.0);
+    for (kind, command, never, results) in [
         (
             SignInKind::Connect,
-            "run bagang bank connect again only if",
+            connects,
             repairs,
             &["is listed there", "removed_at"][..],
         ),
@@ -1488,7 +1490,11 @@ async fn a_command_refused_by_a_sign_in_whose_address_expired_names_only_the_com
             for result in results {
                 assert!(hint.contains(result), "{result}: {hint}");
             }
-            assert!(looks_before(&hint, again), "{hint}");
+            assert!(looks_before(&hint, command), "{hint}");
+            assert!(
+                hint.contains(&format!("run {command} again only if")),
+                "{hint}"
+            );
         }
         setup.cancel(id).await.unwrap();
         let opened = setup.opens(kind).await;
