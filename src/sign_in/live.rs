@@ -1,8 +1,8 @@
 //! The live Sandbox runs (ADR-0013 decision 4): the engine's own Plaid client, sign-in steps, and sync against Plaid's Sandbox.
 //!
-//! Both tests are ignored by default. `sandbox_round_trip`, which the Sandbox workflow runs and so may the owner, covers what runs with no person present: connecting, a first sync, a pending transaction that posts, a sync after a restore, and a repair after the Sandbox resets the login. Finishing a session on Plaid's hosted page needs a person, so its connect takes the public token from the Sandbox, and its repair ends once the session is made. `sandbox_by_hand`, which only the owner runs, finishes one sign-in and one repair on the hosted page: it shows each page's address on the standard error as `OPEN <address>`, as the connect and repair commands do, and the server's own watch of sign-ins finishes each session once the owner signs in.
+//! Both tests are ignored by default. `sandbox_round_trip`, which the Sandbox workflow runs and so may the owner, covers what runs with no person present: connecting, a first sync, a pending transaction that posts, a sync after a restore, and a repair after the Sandbox resets the login; then, each in an engine of its own, a connect, a first sync, and the removal of the two connections a new owner tries first. Finishing a session on Plaid's hosted page needs a person, so its connect takes the public token from the Sandbox, and its repair ends once the session is made. `sandbox_by_hand`, which only the owner runs, finishes one sign-in and one repair on the hosted page: it shows each page's address on the standard error as `OPEN <address>`, as the connect and repair commands do, and the server's own watch of sign-ins finishes each session once the owner signs in.
 //!
-//! Each run reads the keys only through the key file of the data folder that `BAGANG_DATA_DIR` names, and refuses keys of any environment but the Sandbox. Its database lives in a temporary folder, so it writes nothing to the data folder. It prints one line per leg, `LEG <name> ok` or `LEG <name> fail <CODE>`, and nothing else of meaning, so no line prints a token, a key, an identifier, an amount, or bank text. The engine refuses an amount with more than two decimal places (ADR-0023 decision 24), so a first sync that refuses only amounts with a digit other than `0` past their cents passes and also prints how many, as `LEG refused_sub_cent ok N_<count>`. One that skips a transaction for any other cause fails, and prints how many it skipped and each cause with its count, found again in Plaid's answers and named by fixed words only. Plaid's answers are kept in memory for that, and written, scrubbed, into the folder `BAGANG_SANDBOX_RECORD_DIR` names, which must hold nothing: by the round trip only when it names one, and by the by-hand run always, which refuses to start without one or away from a terminal. Whatever failed, the Sandbox connection a run made is removed at its end.
+//! Each run reads the keys only through the key file of the data folder that `BAGANG_DATA_DIR` names, and refuses keys of any environment but the Sandbox. Its database lives in a temporary folder, so it writes nothing to the data folder. It prints one line per leg, `LEG <name> ok` or `LEG <name> fail <CODE>`, and nothing else of meaning, so no line prints a token, a key, an identifier, an amount, or bank text. The engine refuses an amount with more than two decimal places (ADR-0023 decision 24), so a first sync that refuses only amounts with a digit other than `0` past their cents passes and also prints how many, as `LEG refused_sub_cent ok N_<count>`, or, for a connection a new owner tries first, on its one line, `LEG trial_bank ok N_<count>` or `LEG trial_oauth_bank ok N_<count>`. One that skips a transaction for any other cause fails, and prints how many it skipped and each cause with its count, found again in Plaid's answers and named by fixed words only. Plaid's answers are kept in memory for that, and written, scrubbed, into the folder `BAGANG_SANDBOX_RECORD_DIR` names, which must hold nothing: by the round trip only when it names one, and by the by-hand run always, which refuses to start without one or away from a terminal. Whatever failed, the Sandbox connection a run made is removed at its end.
 
 use super::{Claim, SignIns, Watch, store};
 use crate::key_file::PlaidKeys;
@@ -12,8 +12,9 @@ use crate::ops::{
     settle,
 };
 use crate::plaid::sandbox::{
-    Fail, Held, Leg, Recorder, accounted, by_hand_setup, empty, first_sync_lines, line, open_line,
-    sandbox_keys, sub_cent_refusals, unreadable_lines,
+    DYNAMIC, Fail, Held, Leg, OWNER_TRIAL, Recorder, TestLogin, accounted, by_hand_setup,
+    counted_line, empty, first_sync_lines, line, open_line, sandbox_keys, sub_cent_refusals,
+    unreadable_lines,
 };
 use crate::plaid::{
     Bank, ConnectionState, Environment, History, PlaidClient, SessionResult, Skipped,
@@ -86,7 +87,7 @@ async fn sandbox_round_trip() {
     };
 
     let mut passed = true;
-    let connected = live.connect().await;
+    let connected = live.connect(DYNAMIC).await;
     passed &= report(Leg::Connect, &connected);
     let synced = match &connected {
         Ok(connection) => live.first_sync(*connection).await,
@@ -106,6 +107,14 @@ async fn sandbox_round_trip() {
     };
     passed &= report(Leg::Repair, &repaired);
     passed &= live.end(record.as_deref(), &keys).await;
+    for (leg, login) in OWNER_TRIAL {
+        let refused = match Live::start(&keys, ROUND_TRIP) {
+            Ok(mut live) => live.trial(login).await,
+            Err(fail) => Err(fail),
+        };
+        print([counted_line(leg, &refused)]);
+        passed &= refused.is_ok();
+    }
     assert!(passed, "a leg of the Sandbox round trip failed");
 }
 
@@ -255,7 +264,7 @@ impl Live {
     }
 
     /// Connect: the real `connect_bank` makes a hosted sign-in session, which reads as waiting. The Sandbox then gives the public token a person's sign-in would, and the server's own exchange, store, and settle finish the connect.
-    async fn connect(&mut self) -> Result<ConnectionId, Fail> {
+    async fn connect(&mut self, login: TestLogin) -> Result<ConnectionId, Fail> {
         let started = connect_bank(
             &self.database,
             Caller::Owner,
@@ -272,7 +281,7 @@ impl Live {
         ) {
             return Err(Fail::new("SESSION_NOT_WAITING"));
         }
-        let public_token = self.client.sandbox_public_token().await?;
+        let public_token = self.client.sandbox_public_token(login).await?;
         let connection = self.client.exchange(&public_token).await?;
         self.access_token = Some(connection.access_token.clone());
         let held = HeldConnection {
@@ -680,16 +689,30 @@ impl Live {
         }
     }
 
-    /// Ends a run whatever failed: stops the server's watch, removes the Sandbox connection, and writes the scrubbed recording to `record` when it names a folder. Returns whether each step passed.
-    async fn end(&self, record: Option<&Path>, keys: &PlaidKeys) -> bool {
+    /// What a new owner does first, as `login`: a connect, a first sync, and the removal of the connection, which is tried whatever failed before it. Returns how many transactions the sync refused for a sub-cent amount, or why the first step that failed did.
+    async fn trial(&mut self, login: TestLogin) -> Result<usize, Fail> {
+        let refused = match self.connect(login).await {
+            Ok(connection) => self.first_sync(connection).await,
+            Err(fail) => Err(fail),
+        };
+        let removed = self.remove().await.unwrap_or(Ok(()));
+        refused.and_then(|refused| removed.map(|()| refused))
+    }
+
+    /// Stops the server's watch and removes the run's Sandbox connection. Nothing when the run made none.
+    async fn remove(&self) -> Option<Result<(), Fail>> {
         self.sign_ins.stop().await;
-        let mut passed = true;
-        let removed = match self.token().await {
+        match self.token().await {
             Ok(None) => None,
             Ok(Some(token)) => Some(self.client.remove(&token).await.map_err(Fail::from)),
             Err(fail) => Some(Err(fail)),
-        };
-        if let Some(removed) = removed {
+        }
+    }
+
+    /// Ends a run whatever failed: stops the server's watch, removes the Sandbox connection, and writes the scrubbed recording to `record` when it names a folder. Returns whether each step passed.
+    async fn end(&self, record: Option<&Path>, keys: &PlaidKeys) -> bool {
+        let mut passed = true;
+        if let Some(removed) = self.remove().await {
             passed &= report(Leg::Remove, &removed);
         }
         if let Some(dir) = record {
