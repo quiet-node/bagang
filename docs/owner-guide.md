@@ -93,7 +93,7 @@ Backups already made stay in the old folder: move them yourself if you want to.
 
 **When the disk is not connected,** `bagang backup` answers `backups_unreachable`. The daily backup fails too, and is tried again every 15 minutes. `bagang status` shows the last failure in `last_failure`, and it stays there after a later backup works: compare its time with `last_backup_at`.
 
-**When the disk is full,** `bagang backup` answers `disk_full` and names the folder that has no room. No backup was made, and your database and earlier backups are unchanged. Free space on that disk, then run the command again.
+**When the disk is full,** `bagang backup` answers `disk_full` and names the folder that has no room. No backup was made, and your database and earlier backups are unchanged. If the message names a new backup that stays, the disk filled up at the last moment and that file may not be complete: delete it. Free space on that disk, then run the command again.
 
 ## Which backups are kept
 
@@ -126,7 +126,7 @@ What a restore does:
 - An agent key you had removed stays removed, but only when you restore over the database in which you removed it. **On a new machine, after a lost disk, or in an empty data folder, a key you removed after the backup works again.** Anyone who still has that key can use it. Look for it in `active_keys` and remove it again.
 - Your stored Plaid keys stay as they are.
 
-A restore needs free space for a copy of the backup file and for a new backup of your database. When there is not enough, it answers `disk_full`, names the full folder, and changes nothing: your database and every earlier backup stay as they were. Free space there, then run the restore again.
+A restore needs free space for a copy of the backup file and for a new backup of your database. When there is not enough, it answers `disk_full`, names the full folder, and changes nothing: your database and every earlier backup stay as they were. If the message names a new backup that stays, that is the backup of your database this restore made first. Free space there, then run the restore again.
 
 Close any other program that has the database open, such as a database viewer, before you restore. While one is reading it, the restore may be refused, and the log names the reason.
 
