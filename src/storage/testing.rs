@@ -373,11 +373,7 @@ pub(crate) struct StoredTransaction {
 
 /// Every transaction, in the order stored.
 pub(crate) fn transactions(path: &Path) -> Vec<StoredTransaction> {
-    transactions_on(&Connection::open(path).unwrap())
-}
-
-/// [`transactions`], read on `conn`.
-pub(crate) fn transactions_on(conn: &Connection) -> Vec<StoredTransaction> {
+    let conn = Connection::open(path).unwrap();
     let mut statement = conn
         .prepare(
             "SELECT id, account_id, amount, posted_date, authorized_date, description, state, replaced_pending_id,
