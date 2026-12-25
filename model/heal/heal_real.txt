@@ -1,0 +1,160 @@
+L1 cancel q, then the bank sends p | sync 1 P1/P1.p/100 | 100
+L1 cancel q, then the bank sends p | remove 1 | 100
+L1 cancel q, then the bank sends p | sync 2 Q1/Q1.q/100 | 200
+L1 cancel q, then the bank sends p | sync 2 -Q1.q | 100
+L1 cancel q, then the bank sends p | sync 2 Q1/Q1.p/100 | 100
+L2 change q, cancel q, then the bank sends p | sync 1 P1/P1.p/100 | 100
+L2 change q, cancel q, then the bank sends p | remove 1 | 100
+L2 change q, cancel q, then the bank sends p | sync 2 Q1/Q1.q/100 | 200
+L2 change q, cancel q, then the bank sends p | sync 2 Q1/Q1.q/9 | 109
+L2 change q, cancel q, then the bank sends p | sync 2 -Q1.q | 100
+L2 change q, cancel q, then the bank sends p | sync 2 Q1/Q1.p/100 | 100
+L3 change q, the bank sends p, cancel q | sync 1 P1/P1.p/100 | 100
+L3 change q, the bank sends p, cancel q | remove 1 | 100
+L3 change q, the bank sends p, cancel q | sync 2 Q1/Q1.q/100 | 200
+L3 change q, the bank sends p, cancel q | sync 2 Q1/Q1.q/9 | 109
+L3 change q, the bank sends p, cancel q | sync 2 Q1/Q1.p/100 | 109
+L3 change q, the bank sends p, cancel q | sync 2 -Q1.q | 100
+L4 change q, cancel q, file with p, then the bank sends p | sync 1 P1/P1.p/100 | 100
+L4 change q, cancel q, file with p, then the bank sends p | remove 1 | 100
+L4 change q, cancel q, file with p, then the bank sends p | sync 2 Q1/Q1.q/100 | 200
+L4 change q, cancel q, file with p, then the bank sends p | sync 2 Q1/Q1.q/9 | 109
+L4 change q, cancel q, file with p, then the bank sends p | sync 2 -Q1.q | 100
+L4 change q, cancel q, file with p, then the bank sends p | import 0 100 | 100
+L4 change q, cancel q, file with p, then the bank sends p | sync 2 Q1/Q1.p/100 | 100
+L5 change q, file with p and q, cancel q, then the bank sends p | sync 1 P1/P1.p/100 | 100
+L5 change q, file with p and q, cancel q, then the bank sends p | remove 1 | 100
+L5 change q, file with p and q, cancel q, then the bank sends p | sync 2 Q1/Q1.q/100 | 200
+L5 change q, file with p and q, cancel q, then the bank sends p | sync 2 Q1/Q1.q/9 | 109
+L5 change q, file with p and q, cancel q, then the bank sends p | import 0 100 9 | 109
+L5 change q, file with p and q, cancel q, then the bank sends p | sync 2 -Q1.q | 100
+L5 change q, file with p and q, cancel q, then the bank sends p | sync 2 Q1/Q1.p/100 | 100
+L6 file with p and q, change q, cancel q, then the bank sends p | sync 1 P1/P1.p/100 | 100
+L6 file with p and q, change q, cancel q, then the bank sends p | remove 1 | 100
+L6 file with p and q, change q, cancel q, then the bank sends p | sync 2 Q1/Q1.q/100 | 200
+L6 file with p and q, change q, cancel q, then the bank sends p | import 0 100 100 | 200
+L6 file with p and q, change q, cancel q, then the bank sends p | sync 2 Q1/Q1.q/9 | 109
+L6 file with p and q, change q, cancel q, then the bank sends p | sync 2 -Q1.q | 100
+L6 file with p and q, change q, cancel q, then the bank sends p | sync 2 Q1/Q1.p/100 | 100
+L7 cancel q, file with p, then the bank sends p | sync 1 P1/P1.p/100 | 100
+L7 cancel q, file with p, then the bank sends p | remove 1 | 100
+L7 cancel q, file with p, then the bank sends p | sync 2 Q1/Q1.q/100 | 200
+L7 cancel q, file with p, then the bank sends p | sync 2 -Q1.q | 100
+L7 cancel q, file with p, then the bank sends p | import 0 100 | 100
+L7 cancel q, file with p, then the bank sends p | sync 2 Q1/Q1.p/100 | 100
+L8 change q, cancel q, file with p, the bank sends p, then cancels p | sync 1 P1/P1.p/100 | 100
+L8 change q, cancel q, file with p, the bank sends p, then cancels p | remove 1 | 100
+L8 change q, cancel q, file with p, the bank sends p, then cancels p | sync 2 Q1/Q1.q/100 | 200
+L8 change q, cancel q, file with p, the bank sends p, then cancels p | sync 2 Q1/Q1.q/9 | 109
+L8 change q, cancel q, file with p, the bank sends p, then cancels p | sync 2 -Q1.q | 100
+L8 change q, cancel q, file with p, the bank sends p, then cancels p | import 0 100 | 100
+L8 change q, cancel q, file with p, the bank sends p, then cancels p | sync 2 Q1/Q1.p/100 | 100
+L8 change q, cancel q, file with p, the bank sends p, then cancels p | sync 2 -Q1.p | 0
+M1 q moves, changes, is cancelled, then the bank sends p | sync 1 P1/P1.p/100 | 100
+M1 q moves, changes, is cancelled, then the bank sends p | remove 1 | 100
+M1 q moves, changes, is cancelled, then the bank sends p | sync 2 Q2/Q.q/100 | 200 0
+M1 q moves, changes, is cancelled, then the bank sends p | sync 2 R2/Q.q/100 | 100 100
+M1 q moves, changes, is cancelled, then the bank sends p | sync 2 R2/Q.q/9 | 100 9
+M1 q moves, changes, is cancelled, then the bank sends p | sync 2 -Q.q | 100 0
+M1 q moves, changes, is cancelled, then the bank sends p | sync 2 Q2/Q.p/100 | 100 0
+M2 q moves, then the bank sends p | sync 1 P1/P1.p/100 | 100
+M2 q moves, then the bank sends p | remove 1 | 100
+M2 q moves, then the bank sends p | sync 2 Q2/Q.q/100 | 200 0
+M2 q moves, then the bank sends p | sync 2 R2/Q.q/100 | 100 100
+M2 q moves, then the bank sends p | sync 2 Q2/Q.p/100 | 100 100
+M2 q moves, then the bank sends p | sync 2 R2/Q.q/9 | 100 9
+M2 q moves, then the bank sends p | sync 2 -Q.q | 100 0
+M3 q moves, changes, is cancelled, file of the first account, then the bank sends p | sync 1 P1/P1.p/100 | 100
+M3 q moves, changes, is cancelled, file of the first account, then the bank sends p | remove 1 | 100
+M3 q moves, changes, is cancelled, file of the first account, then the bank sends p | sync 2 Q2/Q.q/100 | 200 0
+M3 q moves, changes, is cancelled, file of the first account, then the bank sends p | sync 2 R2/Q.q/100 | 100 100
+M3 q moves, changes, is cancelled, file of the first account, then the bank sends p | sync 2 R2/Q.q/9 | 100 9
+M3 q moves, changes, is cancelled, file of the first account, then the bank sends p | sync 2 -Q.q | 100 0
+M3 q moves, changes, is cancelled, file of the first account, then the bank sends p | import 0 100 | 100 0
+M3 q moves, changes, is cancelled, file of the first account, then the bank sends p | sync 2 Q2/Q.p/100 | 100 0
+U1 the first of the two, then the bank sends p | sync 1 P1/P1.p/100 | 100
+U1 the first of the two, then the bank sends p | remove 1 | 100
+U1 the first of the two, then the bank sends p | sync 2 Q2/Q.q/100 | 200 0
+U1 the first of the two, then the bank sends p | sync 2 R2/Q.q/100 | 100 100
+U1 the first of the two, then the bank sends p | sync 2 R2/Q.q/9 | 100 9
+U1 the first of the two, then the bank sends p | sync 2 -Q.q | 100 0
+U1 the first of the two, then the bank sends p | sync 2 Q2n/Qn.p/100 | 100 0
+U1 the first of the two, then the bank sends p | remove 2 | 100 0
+U1f the first of the two, bank removed, then the file | sync 1 P1/P1.p/100 | 100
+U1f the first of the two, bank removed, then the file | remove 1 | 100
+U1f the first of the two, bank removed, then the file | sync 2 Q2/Q.q/100 | 200 0
+U1f the first of the two, bank removed, then the file | sync 2 R2/Q.q/100 | 100 100
+U1f the first of the two, bank removed, then the file | sync 2 R2/Q.q/9 | 100 9
+U1f the first of the two, bank removed, then the file | sync 2 -Q.q | 100 0
+U1f the first of the two, bank removed, then the file | remove 2 | 100 0
+U1f the first of the two, bank removed, then the file | import 0 100 | 100 0
+U1g the first of the two, the file, then the bank sends p | sync 1 P1/P1.p/100 | 100
+U1g the first of the two, the file, then the bank sends p | remove 1 | 100
+U1g the first of the two, the file, then the bank sends p | sync 2 Q2/Q.q/100 | 200 0
+U1g the first of the two, the file, then the bank sends p | sync 2 R2/Q.q/100 | 100 100
+U1g the first of the two, the file, then the bank sends p | sync 2 R2/Q.q/9 | 100 9
+U1g the first of the two, the file, then the bank sends p | sync 2 -Q.q | 100 0
+U1g the first of the two, the file, then the bank sends p | import 0 100 | 100 0
+U1g the first of the two, the file, then the bank sends p | sync 2 Q2n/Qn.p/100 | 100 0
+U1g the first of the two, the file, then the bank sends p | remove 2 | 100 0
+X1a then the bank sends everything again | sync 1 A/p/500 | 500 0
+X1a then the bank sends everything again | sync 1 -p | 0 0
+X1a then the bank sends everything again | sync 1 An/q/500 | 500 0
+X1a then the bank sends everything again | sync 1 A2/q/500 | 0 500
+X1a then the bank sends everything again | sync 1 A/p/500 | 500 500
+X1a then the bank sends everything again | remove 1 | 500 500
+X1a then the bank sends everything again | sync 2 B/r/500 | 500 500
+X1a then the bank sends everything again | sync 2 C/r/500 | 0 1000
+X1a then the bank sends everything again | sync 2 C/r/500 C/s/500 | 0 1000
+X1a then the bank sends everything again | sync 2 C/r/500 C/s/500 | 0 1000
+X1a then the bank sends everything again | sync 2 -s | 0 500
+X1b then the file, then the bank sends everything | sync 1 A/p/500 | 500 0
+X1b then the file, then the bank sends everything | sync 1 -p | 0 0
+X1b then the file, then the bank sends everything | sync 1 An/q/500 | 500 0
+X1b then the file, then the bank sends everything | sync 1 A2/q/500 | 0 500
+X1b then the file, then the bank sends everything | sync 1 A/p/500 | 500 500
+X1b then the file, then the bank sends everything | remove 1 | 500 500
+X1b then the file, then the bank sends everything | sync 2 B/r/500 | 500 500
+X1b then the file, then the bank sends everything | sync 2 C/r/500 | 0 1000
+X1b then the file, then the bank sends everything | import 1 500 500 | 0 1000
+X1b then the file, then the bank sends everything | sync 2 C/r/500 C/s/500 | 0 1000
+X1b then the file, then the bank sends everything | sync 2 -s | 0 500
+X1c then r is cancelled, then the bank sends s | sync 1 A/p/500 | 500 0
+X1c then r is cancelled, then the bank sends s | sync 1 -p | 0 0
+X1c then r is cancelled, then the bank sends s | sync 1 An/q/500 | 500 0
+X1c then r is cancelled, then the bank sends s | sync 1 A2/q/500 | 0 500
+X1c then r is cancelled, then the bank sends s | sync 1 A/p/500 | 500 500
+X1c then r is cancelled, then the bank sends s | remove 1 | 500 500
+X1c then r is cancelled, then the bank sends s | sync 2 B/r/500 | 500 500
+X1c then r is cancelled, then the bank sends s | sync 2 C/r/500 | 0 1000
+X1c then r is cancelled, then the bank sends s | sync 2 -r | 0 500
+X1c then r is cancelled, then the bank sends s | sync 2 C/s/500 | 0 500
+X2a then the bank sends everything again | sync 1 A/p/500 | 500 0
+X2a then the bank sends everything again | sync 1 An/q/500 | 1000 0
+X2a then the bank sends everything again | sync 1 A2/q/500 | 500 500
+X2a then the bank sends everything again | sync 1 A/p/500 | 500 500
+X2a then the bank sends everything again | remove 1 | 500 500
+X2a then the bank sends everything again | sync 2 B/r/500 | 500 500
+X2a then the bank sends everything again | sync 2 C/r/500 | 0 1000
+X2a then the bank sends everything again | sync 2 C/r/500 C/s/500 | 0 1000
+X2a then the bank sends everything again | sync 2 C/r/500 C/s/500 | 0 1000
+X2a then the bank sends everything again | sync 2 -s | 0 500
+X2b then the file, then the bank sends everything | sync 1 A/p/500 | 500 0
+X2b then the file, then the bank sends everything | sync 1 An/q/500 | 1000 0
+X2b then the file, then the bank sends everything | sync 1 A2/q/500 | 500 500
+X2b then the file, then the bank sends everything | sync 1 A/p/500 | 500 500
+X2b then the file, then the bank sends everything | remove 1 | 500 500
+X2b then the file, then the bank sends everything | sync 2 B/r/500 | 500 500
+X2b then the file, then the bank sends everything | sync 2 C/r/500 | 0 1000
+X2b then the file, then the bank sends everything | import 1 500 500 | 0 1000
+X2b then the file, then the bank sends everything | sync 2 C/r/500 C/s/500 | 0 1000
+X2b then the file, then the bank sends everything | sync 2 -s | 0 500
+X2c then r is cancelled, then the bank sends s | sync 1 A/p/500 | 500 0
+X2c then r is cancelled, then the bank sends s | sync 1 An/q/500 | 1000 0
+X2c then r is cancelled, then the bank sends s | sync 1 A2/q/500 | 500 500
+X2c then r is cancelled, then the bank sends s | sync 1 A/p/500 | 500 500
+X2c then r is cancelled, then the bank sends s | remove 1 | 500 500
+X2c then r is cancelled, then the bank sends s | sync 2 B/r/500 | 500 500
+X2c then r is cancelled, then the bank sends s | sync 2 C/r/500 | 0 1000
+X2c then r is cancelled, then the bank sends s | sync 2 -r | 0 500
+X2c then r is cancelled, then the bank sends s | sync 2 C/s/500 | 0 500

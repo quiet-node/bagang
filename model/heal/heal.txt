@@ -1,0 +1,516 @@
+# L1 cancel q, then the bank sends p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q1
+name 2
+sync 2 Q1/Q1.q/100
+? 1
+sync 2 -Q1.q
+? 1
+sync 2 Q1/Q1.p/100
+? 1
+
+# L2 change q, cancel q, then the bank sends p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q1
+name 2
+sync 2 Q1/Q1.q/100
+? 1
+sync 2 Q1/Q1.q/9
+? 1
+sync 2 -Q1.q
+? 1
+sync 2 Q1/Q1.p/100
+? 1
+
+# L3 change q, the bank sends p, cancel q
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q1
+name 2
+sync 2 Q1/Q1.q/100
+? 1
+sync 2 Q1/Q1.q/9
+? 1
+sync 2 Q1/Q1.p/100
+? 1
+sync 2 -Q1.q
+? 1
+
+# L4 change q, cancel q, file with p, then the bank sends p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q1
+name 2
+sync 2 Q1/Q1.q/100
+? 1
+sync 2 Q1/Q1.q/9
+? 1
+sync 2 -Q1.q
+? 1
+import 0 100
+? 1
+sync 2 Q1/Q1.p/100
+? 1
+
+# L5 change q, file with p and q, cancel q, then the bank sends p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q1
+name 2
+sync 2 Q1/Q1.q/100
+? 1
+sync 2 Q1/Q1.q/9
+? 1
+import 0 100 9
+? 1
+sync 2 -Q1.q
+? 1
+sync 2 Q1/Q1.p/100
+? 1
+
+# L6 file with p and q, change q, cancel q, then the bank sends p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q1
+name 2
+sync 2 Q1/Q1.q/100
+? 1
+import 0 100 100
+? 1
+sync 2 Q1/Q1.q/9
+? 1
+sync 2 -Q1.q
+? 1
+sync 2 Q1/Q1.p/100
+? 1
+
+# L7 cancel q, file with p, then the bank sends p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q1
+name 2
+sync 2 Q1/Q1.q/100
+? 1
+sync 2 -Q1.q
+? 1
+import 0 100
+? 1
+sync 2 Q1/Q1.p/100
+? 1
+
+# L8 change q, cancel q, file with p, the bank sends p, then cancels p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q1
+name 2
+sync 2 Q1/Q1.q/100
+? 1
+sync 2 Q1/Q1.q/9
+? 1
+sync 2 -Q1.q
+? 1
+import 0 100
+? 1
+sync 2 Q1/Q1.p/100
+? 1
+sync 2 -Q1.p
+? 1
+
+# M1 q moves, changes, is cancelled, then the bank sends p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q2
+new 2 R2
+name 2
+sync 2 Q2/Q.q/100
+? 2
+sync 2 R2/Q.q/100
+? 2
+sync 2 R2/Q.q/9
+? 2
+sync 2 -Q.q
+? 2
+sync 2 Q2/Q.p/100
+? 2
+
+# M2 q moves, then the bank sends p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q2
+new 2 R2
+name 2
+sync 2 Q2/Q.q/100
+? 2
+sync 2 R2/Q.q/100
+? 2
+sync 2 Q2/Q.p/100
+? 2
+sync 2 R2/Q.q/9
+? 2
+sync 2 -Q.q
+? 2
+
+# M3 q moves, changes, is cancelled, file of the first account, then the bank sends p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q2
+new 2 R2
+name 2
+sync 2 Q2/Q.q/100
+? 2
+sync 2 R2/Q.q/100
+? 2
+sync 2 R2/Q.q/9
+? 2
+sync 2 -Q.q
+? 2
+import 0 100
+? 2
+sync 2 Q2/Q.p/100
+? 2
+
+# U1 the first of the two, then the bank sends p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q2
+new 2 R2
+name 2
+sync 2 Q2/Q.q/100
+? 2
+sync 2 R2/Q.q/100
+? 2
+sync 2 R2/Q.q/9
+? 2
+open 1 2 R2n
+sync 2 -Q.q
+? 2
+open 0 2 Q2n
+sync 2 Q2n/Qn.p/100
+? 2
+remove 2
+? 2
+
+# U1f the first of the two, bank removed, then the file
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q2
+new 2 R2
+name 2
+sync 2 Q2/Q.q/100
+? 2
+sync 2 R2/Q.q/100
+? 2
+sync 2 R2/Q.q/9
+? 2
+open 1 2 R2n
+sync 2 -Q.q
+? 2
+open 0 2 Q2n
+remove 2
+? 2
+import 0 100
+? 2
+
+# U1g the first of the two, the file, then the bank sends p
+connection 1
+new 1 P1
+name 1
+sync 1 P1/P1.p/100
+? 1
+remove 1
+? 1
+connection 2
+open 0 2 Q2
+new 2 R2
+name 2
+sync 2 Q2/Q.q/100
+? 2
+sync 2 R2/Q.q/100
+? 2
+sync 2 R2/Q.q/9
+? 2
+open 1 2 R2n
+sync 2 -Q.q
+? 2
+open 0 2 Q2n
+import 0 100
+? 2
+sync 2 Q2n/Qn.p/100
+? 2
+remove 2
+? 2
+
+# X1a then the bank sends everything again
+connection 1
+new 1 A
+new 1 A2
+name 1
+sync 1 A/p/500
+? 2
+open 0 1 An
+sync 1 -p
+? 2
+sync 1 An/q/500
+? 2
+open 0 1 A
+sync 1 A2/q/500
+? 2
+sync 1 A/p/500
+? 2
+remove 1
+? 2
+connection 2
+open 0 2 B
+open 1 2 C
+name 2
+sync 2 B/r/500
+? 2
+sync 2 C/r/500
+? 2
+sync 2 C/r/500 C/s/500
+? 2
+sync 2 C/r/500 C/s/500
+? 2
+sync 2 -s
+? 2
+
+# X1b then the file, then the bank sends everything
+connection 1
+new 1 A
+new 1 A2
+name 1
+sync 1 A/p/500
+? 2
+open 0 1 An
+sync 1 -p
+? 2
+sync 1 An/q/500
+? 2
+open 0 1 A
+sync 1 A2/q/500
+? 2
+sync 1 A/p/500
+? 2
+remove 1
+? 2
+connection 2
+open 0 2 B
+open 1 2 C
+name 2
+sync 2 B/r/500
+? 2
+sync 2 C/r/500
+? 2
+import 1 500 500
+? 2
+sync 2 C/r/500 C/s/500
+? 2
+sync 2 -s
+? 2
+
+# X1c then r is cancelled, then the bank sends s
+connection 1
+new 1 A
+new 1 A2
+name 1
+sync 1 A/p/500
+? 2
+open 0 1 An
+sync 1 -p
+? 2
+sync 1 An/q/500
+? 2
+open 0 1 A
+sync 1 A2/q/500
+? 2
+sync 1 A/p/500
+? 2
+remove 1
+? 2
+connection 2
+open 0 2 B
+open 1 2 C
+name 2
+sync 2 B/r/500
+? 2
+sync 2 C/r/500
+? 2
+sync 2 -r
+? 2
+sync 2 C/s/500
+? 2
+
+# X2a then the bank sends everything again
+connection 1
+new 1 A
+new 1 A2
+name 1
+sync 1 A/p/500
+? 2
+open 0 1 An
+sync 1 An/q/500
+? 2
+open 0 1 A
+sync 1 A2/q/500
+? 2
+sync 1 A/p/500
+? 2
+remove 1
+? 2
+connection 2
+open 0 2 B
+open 1 2 C
+name 2
+sync 2 B/r/500
+? 2
+sync 2 C/r/500
+? 2
+sync 2 C/r/500 C/s/500
+? 2
+sync 2 C/r/500 C/s/500
+? 2
+sync 2 -s
+? 2
+
+# X2b then the file, then the bank sends everything
+connection 1
+new 1 A
+new 1 A2
+name 1
+sync 1 A/p/500
+? 2
+open 0 1 An
+sync 1 An/q/500
+? 2
+open 0 1 A
+sync 1 A2/q/500
+? 2
+sync 1 A/p/500
+? 2
+remove 1
+? 2
+connection 2
+open 0 2 B
+open 1 2 C
+name 2
+sync 2 B/r/500
+? 2
+sync 2 C/r/500
+? 2
+import 1 500 500
+? 2
+sync 2 C/r/500 C/s/500
+? 2
+sync 2 -s
+? 2
+
+# X2c then r is cancelled, then the bank sends s
+connection 1
+new 1 A
+new 1 A2
+name 1
+sync 1 A/p/500
+? 2
+open 0 1 An
+sync 1 An/q/500
+? 2
+open 0 1 A
+sync 1 A2/q/500
+? 2
+sync 1 A/p/500
+? 2
+remove 1
+? 2
+connection 2
+open 0 2 B
+open 1 2 C
+name 2
+sync 2 B/r/500
+? 2
+sync 2 C/r/500
+? 2
+sync 2 -r
+? 2
+sync 2 C/s/500
+? 2
+
