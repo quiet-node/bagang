@@ -240,7 +240,9 @@ fn replay_of_the_model(history: &str) -> Result<usize, String> {
                     .map(|word| word.parse().unwrap())
                     .collect();
                 if real != model {
-                    return Err(format!("line {step}: engine {real:?}, model {model:?}"));
+                    return Err(format!(
+                        "line {step}: engine {real:?}, model {model:?}, after {compared} right totals"
+                    ));
                 }
                 compared += real.len();
             }

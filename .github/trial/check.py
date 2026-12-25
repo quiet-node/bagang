@@ -228,8 +228,43 @@ def removed_then(at):
     file = sorted(one.removesuffix(".txt") for one in os.listdir("kit/hist") if one.startswith("then"))[at]
     histories("fin", file)
     against_main(("0", "1"), [f"{file}.txt"])
-    if histories("now", file, faulty=None) == 0:
-        fail(f"{file}: no history sees the planted fault")
+    count, right, before, found = 0, 0, 0, []
+    for part in "01":
+        _, text = run("now", ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": part, "MODEL_HISTORIES": f"kit/hist/{file}.txt", "MODEL_ALIAS": "1"})
+        said = re.search(r"histories (\d+), totals compared (\d+), different (\d+)", text)
+        if not said:
+            fail(f"{file}: the program with the planted fault said no result")
+        wrong = re.findall(r"line (\d+): engine \[(.*?)\], model \[(.*?)\], after (\d+) right totals\n((?:.+\n)+)", text)
+        if len(wrong) != int(said[3]):
+            fail(f"{file}: {said[3]} histories differ, and {len(wrong)} of them say where")
+        count, right, found = count + int(said[1]), right + int(said[2]), found + wrong
+    # The fault is in the correction alone: every total before the first correction that goes wrong is right, and the first wrong one stands right behind a correction.
+    behind = lower = higher = 0
+    for at, engine, model, after, history in found:
+        before += int(after)
+        lines = history.split("\n")
+        behind += lines[int(at) - 1].startswith("correct ")
+        change = sum(map(int, engine.split(", "))) - sum(map(int, model.split(", ")))
+        lower += change < 0
+        higher += change > 0
+    print(f"FAULT {file}: {count} histories; {len(found)} wrong with the fault, {before} right totals before their first wrong one; {right} totals in the {count - len(found)} others; first wrong total right behind a correction {behind}, sum too low {lower}, too high {higher}")
+    if not found or behind != len(found):
+        fail(f"{file}: the planted fault is not seen, or something else went wrong before it")
+
+
+def short():
+    """Each red seed as short as it can be made: without its corrections on main and on the new code, and whole on the new code."""
+    seeds = "5001124 4000811 4642667 4739652"
+    texts = []
+    for variant, env in (("main", {"REACH_UNCORRECTED": "1"}), ("fin", {"REACH_UNCORRECTED": "1"}), ("fin", {})):
+        code, text = run(variant, ["reachable_shorter", "--nocapture"], {"REACH_SHORTEN": seeds, **env})
+        lines = [line for line in text.split("\n") if "SHORT " in line]
+        print(f"== {variant} {env}", *lines, sep="\n")
+        if code or sum(": wrong " in line for line in lines) != len(seeds.split()):
+            fail(f"short on {variant}: no result")
+        texts.append(lines)
+    if texts[0] != texts[1]:
+        fail("main and the new code differ")
 
 
 def look():
@@ -375,6 +410,7 @@ JOBS = {
     **{f"rule-{name}": lambda name=name: rule(name) for name in RULES},
     **{f"then-{at}": lambda at=at: removed_then(at) for at in range(6)},
     "look": look,
+    "short": short,
     "red-now-waiver": lambda: [red("now", RULES["live"]), green([WAIVER]), red("waived", {WAIVER: "right: [(2, 500), (2, 500)]"})],
     "red-twice": twice,
     "red-stays": lambda: red("stays", {RETURNED: RED_STAYS}),
