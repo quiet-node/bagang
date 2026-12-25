@@ -121,6 +121,16 @@ def every_order(test, cases, limit=9000):
         fail(f"{test}: exit {code}")
 
 
+def replaced():
+    """Four histories with the rows after each step, without judging: an identifier replaced on a live connection, and the same with a new connection."""
+    for variant, file in (("main", "replaced_main"), ("fin", "replaced"), ("long", "replaced")):
+        for part in "01":
+            _, text = run(variant, ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": part, "MODEL_HISTORIES": f"kit/{file}.txt", "MODEL_STEPS": "1"})
+            print(f"== {variant} half {part}", text[:9000], sep="\n")
+            if "histories 2," not in text:
+                fail(f"{variant} half {part}: two histories did not run")
+
+
 def bites():
     """What the property test of every order says when the correction misses one of its rules. Only printed: a rule can need a history this test does not make."""
     tests = ("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", "feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once")
@@ -490,6 +500,7 @@ def cost(size):
 
 JOBS = {
     "bites": bites,
+    "replaced": replaced,
     **{f"order-{at}": lambda: every_order("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", 10000) for at in range(4)},
     **{f"equal-{at}": lambda: every_order("feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once", 10000) for at in (0, 1)},
     "fixed": lambda: (

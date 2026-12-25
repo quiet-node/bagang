@@ -1,0 +1,61 @@
+# A one-more: the live connection's account gets another identifier, whose purchase replaces its own first one, then the ended identifier is corrected
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+? sent-2
+open 0 1 P2
+sync 1 P2/p2/100
+? newer-identifier-sends-1
+sync 1 -p2 P2/p3/100
+? it-withdraws-that-and-sends-another
+correct 1 P1 0 new
+? corrected
+
+# B the same, the newer identifier only withdraws
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+? sent-2
+open 0 1 P2
+sync 1 P2/p2/100
+? newer-identifier-sends-1
+sync 1 -p2
+? it-withdraws-that
+correct 1 P1 0 new
+? corrected
+
+# C as A, but the first connection was removed and a new one sends: what an owner can do today
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+? sent-2
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+? new-connection-sends-1
+sync 2 -p2 P2/p3/100
+? it-withdraws-that-and-sends-another
+correct 1 P1 0 new
+? corrected
+
+# D as B, with a new connection
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+? sent-2
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+? new-connection-sends-1
+sync 2 -p2
+? it-withdraws-that
+correct 1 P1 0 new
+? corrected
