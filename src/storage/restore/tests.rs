@@ -1171,51 +1171,128 @@ async fn a_backup_with_a_changed_or_missing_object_of_the_engine_is_refused_and_
         .unwrap();
 }
 
+/// Ways to leave a database without a batch identifier to give.
+const NO_BATCH_LEFT: [&str; 3] = [
+    "UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = 'batches'",
+    "UPDATE sqlite_sequence SET seq = 1e19 WHERE name = 'batches'",
+    // SQLite goes on from the highest identifier in the table when that is above the sequence.
+    "INSERT INTO batches (id, created_at, actor, operation) VALUES (9223372036854775807, 0, 'owner', 'create_key');
+     UPDATE sqlite_sequence SET seq = 1 WHERE name = 'batches'",
+];
+
+/// Runs `sql` on the database at `file`.
+fn damage(file: &Path, sql: &str) {
+    Connection::open(file).unwrap().execute_batch(sql).unwrap();
+}
+
+/// Checks that a backup of the database as it is now, made after one more change, is restored.
+async fn assert_its_own_backup_is_restored(setup: &Setup, sql: &str) {
+    create_key(&setup.database, "after", 3).await.unwrap();
+    let own = setup.back_up_now("own", 4);
+    let restored = setup.restore(&own).await;
+    assert!(restored.is_ok(), "{sql}: {restored:?}");
+    create_key(&setup.database, "last", 5).await.unwrap();
+}
+
 #[tokio::test]
-async fn a_backup_whose_batch_identifiers_leave_no_room_is_refused_and_nothing_changes() {
-    let setup = Setup::new().await;
-    for (n, sql) in [
-        "UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = 'batches'",
-        "UPDATE sqlite_sequence SET seq = 4611686018427387904 WHERE name = 'batches'",
-        "UPDATE sqlite_sequence SET seq = 'many' WHERE name = 'batches'",
-        "UPDATE sqlite_sequence SET seq = NULL WHERE name = 'batches'",
-        // SQLite goes on from the highest identifier in the table when that is above the sequence.
-        "INSERT INTO batches (id, created_at, actor, operation) VALUES (9223372036854775807, 0, 'owner', 'create_key');
-         UPDATE sqlite_sequence SET seq = 1 WHERE name = 'batches'",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(format!("{n}.db"));
-        fs::copy(&setup.backup, &file).unwrap();
-        Connection::open(&file).unwrap().execute_batch(sql).unwrap();
-        let refused = |error: &RestoreError| matches!(error, RestoreError::NotABackup { file: named, reason } if *named == file && *reason == "its batch identifiers leave no room for new ones");
-        let error = setup.lost_connections(&file, None).await.unwrap_err();
+async fn a_backup_with_no_batch_identifier_left_is_refused_and_nothing_changes() {
+    for sql in NO_BATCH_LEFT {
+        let setup = Setup::new().await;
+        damage(&setup.backup, sql);
+        let refused = |error: &RestoreError| matches!(error, RestoreError::NotABackup { file, reason } if *file == setup.backup && *reason == "its batch identifiers leave no room for new ones");
+        let error = setup
+            .lost_connections(&setup.backup, None)
+            .await
+            .unwrap_err();
         assert!(refused(&error), "{sql}: {error}");
-        let error = setup.restore(&file).await.unwrap_err();
+        let error = setup.restore(&setup.backup).await.unwrap_err();
         assert!(refused(&error), "{sql}: {error}");
         assert!(
             !setup.backups().exists(),
             "no backup is made before a refusal"
         );
+        create_key(&setup.database, "after-refusal", 3)
+            .await
+            .unwrap();
     }
-    create_key(&setup.database, "after-refusal", 3)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
-async fn a_backup_with_the_highest_batch_identifier_accepted_is_restored_and_takes_changes() {
-    let setup = Setup::new().await;
-    Connection::open(&setup.backup)
-        .unwrap()
-        .execute_batch(
-            "UPDATE sqlite_sequence SET seq = 4611686018427387903 WHERE name = 'batches'",
-        )
-        .unwrap();
-    setup.restore(&setup.backup).await.unwrap();
-    create_key(&setup.database, "after", 3).await.unwrap();
+async fn a_restore_over_a_database_with_no_batch_identifier_left_changes_nothing_and_blames_no_full_disk()
+ {
+    for sql in NO_BATCH_LEFT {
+        let setup = Setup::new().await;
+        damage(&setup.file(), sql);
+        let before = (keys(&setup.database).await.len(), names(setup.dir.path()));
+        let error = setup.restore(&setup.backup).await.unwrap_err();
+        assert!(
+            matches!(&error, RestoreError::Storage(source) if !source.is_disk_full()),
+            "{sql}: {error:?}"
+        );
+        let after = (keys(&setup.database).await.len(), names(setup.dir.path()));
+        assert_eq!(after, before, "{sql}");
+        assert!(
+            !setup.backups().exists(),
+            "no backup is made before a refusal"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_backup_with_any_batch_identifier_left_is_restored_and_so_is_the_next_backup() {
+    for sql in [
+        "UPDATE sqlite_sequence SET seq = 4611686018427387903 WHERE name = 'batches'",
+        "UPDATE sqlite_sequence SET seq = 9223372036854775797 WHERE name = 'batches'",
+        "UPDATE sqlite_sequence SET seq = 'many' WHERE name = 'batches'",
+        "UPDATE sqlite_sequence SET seq = NULL WHERE name = 'batches'",
+    ] {
+        let setup = Setup::new().await;
+        damage(&setup.backup, sql);
+        let restored = setup.restore(&setup.backup).await;
+        assert!(restored.is_ok(), "{sql}: {restored:?}");
+        assert_its_own_backup_is_restored(&setup, sql).await;
+    }
+}
+
+#[tokio::test]
+async fn a_backup_whose_sequence_is_not_a_number_never_brings_a_used_batch_identifier_back() {
+    for seq in ["'many'", "NULL"] {
+        let setup = Setup::new().await;
+        damage(
+            &setup.backup,
+            &format!("UPDATE sqlite_sequence SET seq = {seq} WHERE name = 'batches'"),
+        );
+        for (name, minute) in [("second", 3), ("third", 4)] {
+            create_key(&setup.database, name, minute).await.unwrap();
+        }
+        let highest = || -> i64 {
+            Connection::open(setup.file())
+                .unwrap()
+                .query_row("SELECT max(id) FROM batches", [], |row| row.get(0))
+                .unwrap()
+        };
+        let used = highest();
+        let restored = setup.restore(&setup.backup).await;
+        assert!(restored.is_ok(), "{seq}: {restored:?}");
+        assert_eq!(highest(), used + 1, "{seq}: the restore's own batch");
+        create_key(&setup.database, "after", 5).await.unwrap();
+        assert_eq!(highest(), used + 2, "{seq}");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_over_a_database_with_a_high_batch_identifier_leaves_one_whose_backups_are_restored()
+ {
+    for sql in [
+        "UPDATE sqlite_sequence SET seq = 4611686018427387904 WHERE name = 'batches'",
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (4611686018427387904, 0, 'owner', 'create_key')",
+    ] {
+        let setup = Setup::new().await;
+        damage(&setup.file(), sql);
+        let restored = setup.restore(&setup.backup).await;
+        assert!(restored.is_ok(), "{sql}: {restored:?}");
+        assert_its_own_backup_is_restored(&setup, sql).await;
+    }
 }
 
 #[tokio::test]

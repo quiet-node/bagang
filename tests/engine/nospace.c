@@ -1,6 +1,6 @@
 /* A full disk at one chosen write, for the tests in disk_full.rs, which compile this file and preload it into the `bagang serve` they start. A small disk refuses only the first write that finds no room, so it never reaches a rename or a sync.
  *
- * While the file NOSPACE_ON exists, each call named NOSPACE_CALL on a path that the pattern NOSPACE_PATH matches fails with ENOSPC, or ends the process when NOSPACE_KILL is set, and adds a line to that file. Every other call goes through. */
+ * While the file NOSPACE_ON exists, each call named NOSPACE_CALL on a path that the pattern NOSPACE_PATH matches fails with ENOSPC, or ends the process when NOSPACE_KILL is set, and adds a line to that file. Every other call goes through. While it exists, no file whose path the pattern NOSPACE_KEEP matches can be removed. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -39,6 +39,13 @@ static int full_file(const char *call, int fd) {
 int mkdir(const char *path, mode_t mode) { return full("mkdir", path) ? -1 : REAL(mkdir)(path, mode); }
 
 int rename(const char *from, const char *to) { return full("rename", to) ? -1 : REAL(rename)(from, to); }
+
+int unlink(const char *path) {
+    const char *keep = getenv("NOSPACE_KEEP");
+    if (!keep || access(getenv("NOSPACE_ON"), F_OK) || fnmatch(keep, path, 0)) return REAL(unlink)(path);
+    errno = EIO;
+    return -1;
+}
 
 int open64(const char *path, int flags, ...) {
     va_list rest;

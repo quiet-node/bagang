@@ -317,6 +317,34 @@ fn a_backup_says_the_disk_is_full_when_its_folder_cannot_be_synced() {
 }
 
 #[test]
+fn a_backup_that_cannot_be_removed_after_its_folder_cannot_be_synced_is_named() {
+    let setup = Setup::with(|disk, folders| {
+        let mut serve = disk.serve(folders, ("sync", "*/data/backups"));
+        serve.env("NOSPACE_KEEP", "*/backups/bagang-backup-*.db");
+        serve
+    });
+    let before = held(&setup.folders);
+    setup.disk.fill();
+    let answer = ask(&setup.folders, "backup", "{}");
+    assert_disk_full(&answer, &setup.folders.data.join("backups"));
+    let after = held(&setup.folders);
+    assert_same(&after.rows, &before.rows);
+    let made: Vec<&PathBuf> = after
+        .backups
+        .keys()
+        .filter(|path| !before.backups.contains_key(*path))
+        .collect();
+    let [made] = made[..] else {
+        panic!("one new backup stays: {made:?}");
+    };
+    let stays = format!("the backup it made stays: {}", made.display());
+    assert!(answer.body.contains(&stays), "{answer:?}");
+    let logged = logs(&setup.folders);
+    assert!(logged.contains("could not be removed"), "{logged}");
+    setup.disk.free();
+}
+
+#[test]
 fn the_check_before_a_restore_says_the_disk_is_full_when_its_copy_cannot_be_created() {
     refuses("check_restore", ("create", "*/data/bagang.db.tmp-*"));
 }
