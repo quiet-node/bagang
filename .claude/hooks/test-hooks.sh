@@ -44,6 +44,11 @@ run() {
   code=$?
   out=$(cat "$work/out")
   err=$(cat "$work/err")
+  # Most cases set variables for their stand-ins that the stop hook does not know, so a stop that passes says that it cannot be skipped. That one sentence is taken out here, and the cases about a pass on record look at it.
+  if [ -z "${known_variables-}" ]; then
+    out=$(printf '%s' "$out" | sed 's/Stop checks cannot be skipped on a repeat: the hook does not cover the variable [^ ]*\.//')
+    [ "$out" != $'{\n  "systemMessage": ""\n}' ] || out=
+  fi
 }
 
 check_tmp_empty() {
@@ -1134,12 +1139,15 @@ limits=$(sed -n 's/^[a-z]*_limit=\${[A-Z_]*:-\([0-9]*\)}$/\1/p' "$here/stop-chec
 out=
 err="the limits are $limits"
 check "the wait is 300 seconds and the build 1200" 0 stderr "the limits are"
+# A key is computed three times at most, and timeout gives each command some seconds to end: 5 for a key, 10 for each of the two checks.
+key_limit=$(sed -n 's/^key_limit=\([0-9]*\)$/\1/p' "$here/stop-checks.sh")
+limits="$limits+3*(${key_limit:-none}+5)+20"
 for event in Stop SubagentStop; do
   t=$(jq -r --arg e "$event" '[.hooks[$e][].hooks[] | select(.args[0] | endswith("stop-checks.sh")) | .timeout // 0] | min // 0' "$here/../settings.json")
-  case "$limits" in [0-9]*+[0-9]*) [ "$t" -gt $((limits)) ] ;; *) false ;; esac && code=0 || code=1
+  case "$limits" in *none*) false ;; [0-9]*+[0-9]*) [ "$t" -gt $((limits)) ] ;; *) false ;; esac && code=0 || code=1
   out=
   err="$event timeout is $t seconds, the hook's own limits are $limits"
-  check "$event hook: the timeout is longer than the wait and the build" 0 stderr "timeout is"
+  check "$event hook: the timeout is longer than the wait, the build and the keys" 0 stderr "timeout is"
 done
 
 echo "-- no flock command"
@@ -1161,7 +1169,7 @@ check_tmp_empty "the stop hook leaves no temporary file behind"
 echo "-- a pass that is on record"
 make_crate b-passes
 bump
-# These cases build nothing. The stand-in for cargo notes each run and does what the file $work/does says, so its behavior changes without a change to the environment. The other stand-ins make each part of the toolchain a file that a case can change. The hook runs from a copy, so a case can change the hook too.
+# These cases build nothing. The stand-in for cargo notes each run and does what the file $own/does says; only `cargo metadata` is the real one. The other stand-ins make each part of the toolchain a file that a case can change. The hook runs from a copy, so a case can change the hook too.
 own="$work/own"
 bin="$own/bin"
 hooks_dir=$here
@@ -1171,16 +1179,19 @@ cp "$hooks_dir/stop-checks.sh" "$here/"
 : >"$own/sysroot/bin/cargo"
 : >"$own/sysroot/lib/librustc.so"
 echo "rustc 1" >"$own/version"
-export own
-printf '#!/usr/bin/env bash\necho "$*" >>"$own/runs"\n. "$own/does"\n' >"$bin/cargo"
-printf '#!/usr/bin/env bash\ncase "$*" in -vV) cat "$own/version" ;; "--print sysroot") echo "$own/sysroot" ;; *) exit 1 ;; esac\n' >"$bin/rustc"
+real_sysroot=$(rustc --print sysroot)
+printf '#!/usr/bin/env bash\nown="%s"\n[ "$1" != metadata ] || RUSTC="%s/bin/rustc" exec "%s/bin/cargo" "$@"\necho "$*" >>"$own/runs"\n. "$own/does"\n' "$own" "$real_sysroot" "$real_sysroot" >"$bin/cargo"
+printf '#!/usr/bin/env bash\nown="%s"\ncase "$*" in -vV) cat "$own/version" ;; "--print sysroot") echo "$own/sysroot" ;; *) exit 1 ;; esac\n' "$own" >"$bin/rustc"
 printf '#!/bin/sh\n' | tee "$bin/cargo-clippy" >"$bin/cc"
 chmod +x "$bin"/*
 : >"$own/does"
-old_path=$PATH
+# The hook gives no key while a variable is set that it does not know, so these cases run with a few known ones only, whatever is set where this file runs.
+old_exports=$(export -p)
+while IFS= read -r v; do
+  case $v in PATH | HOME | XDG_RUNTIME_DIR | BAGANG_*) ;; *) export -n "${v?}" ;; esac
+done < <(compgen -e)
+known_variables=1
 PATH="$bin:$PATH"
-old_home=$HOME
-old_cargo_home=${CARGO_HOME-}
 unset CARGO_HOME
 HOME="$own/home"
 
@@ -1248,23 +1259,19 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   covered "a changed file that git ignores" 'echo 2 >docs/x.local'
   covered "a repository inside the worktree" 'git init -q docs/inner && echo 1 >docs/inner/x'
   covered "a changed file in it" 'echo 2 >docs/inner/x'
-  export TAR_OPTIONS=--exclude=docs
-  covered "TAR_OPTIONS leaves a folder out" :
-  covered "a changed file in that folder" 'echo 3 >docs/x.local'
-  unset TAR_OPTIONS
-  covered "TAR_OPTIONS is gone" 'echo 4 >docs/x.local'
+  covered "a new file in a folder named target below the top one" 'mkdir docs/target && echo 1 >docs/target/x'
+  covered "a changed file in it" 'echo 2 >docs/target/x'
 
   echo "-- environment"
-  for v in RUSTFLAGS CARGO_PROFILE_DEV_DEBUG PROPTEST_CASES CFLAGS NAME_NOBODY_KNOWS; do
+  for v in LANG TERM_NEW COLUMNS LINES; do
     covered "$v is set" "export $v=1"
     covered "$v has another value" "export $v=2"
     covered "$v is gone" "unset $v"
   done
-  for v in RUSTC RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RUSTDOC CARGO_TARGET_X_LINKER CARGO_TARGET_X_RUNNER CARGO_TARGET_DIR CLIPPY_CONF_DIR LD_PRELOAD; do
-    refused "$v names something outside the key" "export $v=" "unset $v" "$v"
+  for v in RUSTC RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RUSTFLAGS CARGO_TARGET_X_LINKER CARGO_TARGET_DIR CLIPPY_CONF_DIR LD_PRELOAD CC AR CFLAGS CC_x86_64_unknown_linux_gnu HOST_CC CMAKE TAR_OPTIONS PROPTEST_CASES NAME_NOBODY_KNOWS; do
+    refused "$v is set" "export $v=" "unset $v" "the variable $v"
   done
-  refused "RUSTFLAGS holds a path" 'export RUSTFLAGS="-C link-arg=/x"' 'unset RUSTFLAGS' RUSTFLAGS
-  refused "RUSTFLAGS names a file of arguments" 'export RUSTFLAGS=@x' 'unset RUSTFLAGS' RUSTFLAGS
+  refused "a function is exported" 'cc() { :; } && export -f cc' 'unset -f cc' "the variable BASH_FUNC_cc"
 
   echo "-- toolchain"
   covered "another version of rustc" 'echo "rustc 2" >"$own/version"'
@@ -1276,7 +1283,7 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   covered "another version of the hook" 'printf "# other\n" >>"$here/stop-checks.sh"'
 
   echo "-- outside the worktree"
-  for f in Cargo.toml clippy.toml .clippy.toml rust-toolchain.toml rust-toolchain; do
+  for f in clippy.toml .clippy.toml rust-toolchain.toml rust-toolchain; do
     covered "$f in a parent folder" 'echo 1 >"$work/$f"'
     covered "$f in a parent folder, changed" 'echo 2 >"$work/$f"'
     covered "$f in a parent folder is gone" 'rm "$work/$f"'
@@ -1289,13 +1296,26 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   covered "CARGO_HOME is set" 'mkdir "$own/cargo"; export CARGO_HOME="$own/cargo"'
   refused "cargo config.toml in CARGO_HOME" ': >"$CARGO_HOME/config.toml"' 'rm "$CARGO_HOME/config.toml"' "cargo configuration"
   covered "CARGO_HOME is gone" 'unset CARGO_HOME'
+  refused "neither HOME nor CARGO_HOME is set" 'unset HOME' 'export HOME="$own/home"' "neither CARGO_HOME nor HOME"
+  covered "two parent files, their content moved from one to the other" 'printf "a\nb\n" >"$work/.clippy.toml"; : >"$work/clippy.toml"; stops "two parent files" 2; printf "a\n" >"$work/clippy.toml"; printf "b\n" >"$work/.clippy.toml"'
+  covered "both are gone" 'rm "$work/clippy.toml" "$work/.clippy.toml"'
   cp Cargo.lock "$work/Cargo.lock.kept"
-  refused "a path dependency" 'printf "\n[[package]]\nname = \"x\"\nversion = \"0.0.0\"\n" >>Cargo.lock' 'cp "$work/Cargo.lock.kept" Cargo.lock' "Cargo.lock"
-  refused "a patch that is not used" 'printf "\n[[patch.unused]]\nname = \"x\"\nversion = \"0.0.0\"\nsource = \"x\"\n" >>Cargo.lock' 'cp "$work/Cargo.lock.kept" Cargo.lock' "Cargo.lock"
-  refused "no Cargo.lock" 'rm Cargo.lock' 'cp "$work/Cargo.lock.kept" Cargo.lock' "Cargo.lock"
   cp Cargo.toml "$work/Cargo.toml.kept"
-  refused "a workspace" 'printf "\n[workspace]\n" >>Cargo.toml' 'cp "$work/Cargo.toml.kept" Cargo.toml' "workspace"
-  refused "a workspace in a parent folder" 'echo "[workspace]" >"$work/Cargo.toml"' 'rm "$work/Cargo.toml"' "workspace"
+  packages="cannot list the packages"
+  kept='cp "$work/Cargo.lock.kept" Cargo.lock; cp "$work/Cargo.toml.kept" Cargo.toml'
+  mkdir -p "$work/dep/src"
+  : >"$work/dep/src/lib.rs"
+  printf '[package]\nname = "dep"\nversion = "0.0.0"\n' >"$work/dep/Cargo.toml"
+  with_dep() { printf '\n[dependencies]\ndep = { path = "../dep" }\n' >>Cargo.toml && "$real_sysroot/bin/cargo" generate-lockfile --quiet --offline; }
+  refused "a path dependency" with_dep "$kept" "$packages"
+  refused "a path dependency, its header in Cargo.lock indented" 'with_dep && sed "s/^\[\[/  [[/" Cargo.lock >"$work/lock" && cp "$work/lock" Cargo.lock' "$kept" "$packages"
+  refused "a source file of a target outside the folder" 'printf "\n[[test]]\nname = \"far\"\npath = \"../dep/src/lib.rs\"\n" >>Cargo.toml' "$kept" "$packages"
+  refused "no Cargo.lock" 'rm Cargo.lock' "$kept" "$packages"
+  refused "a Cargo.lock that does not fit Cargo.toml" 'printf "\n[dependencies]\ndep = { path = \"../dep\" }\n" >>Cargo.toml' "$kept" "$packages"
+  refused "a workspace in a parent folder" 'printf "[workspace]\nmembers = [\"%s\"]\n" "${PWD##*/}" >"$work/Cargo.toml"' 'rm "$work/Cargo.toml"' "$packages"
+  refused "a workspace in a parent folder, its name with an escape" 'printf "[\"work\\\\u0073pace\"]\nmembers = [\"%s\"]\n" "${PWD##*/}" >"$work/Cargo.toml"' 'rm "$work/Cargo.toml"' "$packages"
+  covered "a workspace of this folder alone" 'printf "\n[workspace]\n" >>Cargo.toml'
+  covered "that workspace is gone" "$kept"
   refused "a symbolic link" 'ln -s /etc/hostname docs/link' 'rm docs/link' "docs/link"
   refused "a worktree inside this one" 'mkdir -p .claude/worktrees/x' 'rm -r .claude' ".claude/worktrees/x"
 
@@ -1310,6 +1330,19 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
     chmod +x "$own/broken-$p/$p"
     refused "$p fails" 'PATH="$own/broken-$p:$PATH"' 'PATH=${PATH#*:}' "cannot read"
   done
+  mkdir "$own/slow"
+  printf '#!/bin/sh\nsleep 20\n' >"$own/slow/tar"
+  chmod +x "$own/slow/tar"
+  cp "$here/stop-checks.sh" "$own/hook.kept"
+  sed 's/^key_limit=.*/key_limit=1/' "$own/hook.kept" >"$here/stop-checks.sh"
+  covered "a hook with a short limit for the key" :
+  refused "the key takes too long" 'PATH="$own/slow:$PATH"' 'PATH=${PATH#*:}' "longer than 1 seconds"
+  cp "$own/hook.kept" "$here/stop-checks.sh"
+  covered "the usual limit" :
+  path_without timeout
+  before=$PATH
+  refused "no timeout command" 'PATH=$path' 'PATH=$before' "no timeout command"
+  refused "no jq that works" 'mkdir -p "$own/nojq"; printf "#!/bin/sh\n[ \"\$1\" != -e ] || exit 1\nexec \"%s\" \"\$@\"\n" "$(command -v jq)" >"$own/nojq/jq"; chmod +x "$own/nojq/jq"; PATH="$own/nojq:$PATH"' 'PATH=$before' "$packages"
   record=$(git rev-parse --absolute-git-dir)/bagang-stop-pass
   cp "$record" "$work/record.kept"
   refused "an empty record and no key" ': >"$record"; ln -s /etc/hostname docs/link' 'rm docs/link; cp "$work/record.kept" "$record"' "docs/link"
@@ -1322,6 +1355,9 @@ if tar --version 2>/dev/null | grep -q GNU && find --version 2>/dev/null | grep 
   fi
   not_recorded "a file changed during the run" '[ "$1" != clippy ] || echo 1 >docs/during'
   not_recorded "a file changed and changed back during the run" 'case $1 in clippy) cp src/a.rs "$own/a.rs"; echo broken >>src/a.rs ;; test) cp "$own/a.rs" src/a.rs ;; esac'
+  echo 1 >"$work/clippy.toml"
+  not_recorded "a file in a parent folder changed and changed back during the run" 'case $1 in clippy) echo 2 >"$own/../clippy.toml" ;; test) echo 1 >"$own/../clippy.toml" ;; esac'
+  rm "$work/clippy.toml"
   not_recorded "a file came and went during the run" 'case $1 in clippy) : >docs/short ;; test) rm docs/short ;; esac'
   echo "rustc 2" >"$own/version"
   not_recorded "the toolchain changed during the run" 'echo "rustc 3" >"$own/version"' 'echo "rustc 2" >"$own/version"'
@@ -1374,9 +1410,8 @@ else
   stops "no GNU tar, find or flock here" 2 "${passed:-Stop checks}"
   stops "no GNU tar, find or flock here, repeated" 2 "${passed:-Stop checks}"
 fi
-PATH=$old_path
-HOME=$old_home
-[ -z "$old_cargo_home" ] || export CARGO_HOME=$old_cargo_home
+eval "$old_exports"
+known_variables=
 here=$hooks_dir
 check_tmp_empty "the stops with a record leave no temporary file behind"
 

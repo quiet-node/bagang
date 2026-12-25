@@ -3,7 +3,7 @@
 # Guard against an endless loop: when the agent is already continuing because of a stop hook (`stop_hook_active`), a failure is reported to the owner and the agent is allowed to stop.
 # One build at a time: the checks run under the lock file the builders take by hand around their own cargo commands, `flock "$XDG_RUNTIME_DIR/bagang-cargo.lock" <command>`.
 # The wait for the lock is bounded, and so is the build where the system has the `timeout` command. Together they are shorter than the hook's timeout in settings.json: at that timeout Claude Code cancels the hook, discards its output and lets the stop pass. A check that did not run or did not end within these limits is reported, never passed.
-# A state that already passed is not checked again: see `state`.
+# The state of the last recorded pass is not checked again: see `state`.
 # The hook fails closed: when a check failed or did not run and the hook ends without writing its decision, `finish` blocks the stop.
 
 # These settings can come from the environment. The first three change how git reads the paths below, and could hide a change; the fourth only lets more paths match. With -e bash could end the hook before it reports a failure. With -k bash does not give an argument such as message=... to `local`, and the decision would be empty.
@@ -112,64 +112,76 @@ clippy=(clippy --all-targets --locked -- -D warnings)
 tests=(test --locked)
 [ $# -eq 0 ] || tests+=(-- "$@")
 
-# state: prints a key for everything the checks read, a hash that changes when any of it changes. When something is there that the key does not cover, or cannot be read, it prints the reason instead and fails, and the checks run.
+# state <marker> <commands>: prints a key for everything the checks read, a hash that changes when any of it changes. When something is there that the key does not cover, or cannot be read, it prints the reason instead and fails, and the checks run. With a marker it also fails when a file changed after that file was made, even when it was changed back.
 # The files are read from the disk, not from git, so ignored files and files that git takes as unchanged count too. Only .git and target are left out. Nothing is written.
-# Not in the key: the sources that cargo downloaded, a source file that includes a path outside the repository, the programs and libraries of the system except cc, and the clock.
+# Not in the key: the sources that cargo downloaded, a source file that includes a path outside the repository, the programs and libraries of the system except cc, and the clock. A change to the toolchain or a cargo configuration file that is undone before the run ends is not seen.
 state() (
   set -o pipefail
   no() { echo "$1" && exit 1; }
+  marker=$1 && shift
   dir=$(pwd -P) && self=$dir || no "the hook cannot read its folder"
   # The content behind a link, and a whole worktree inside this one, are not covered.
   odd=$(find . \( -path ./.git -o -path ./target \) -prune -o \( -type l -o -path './.claude/worktrees/*' \) -print -quit) || no "the hook cannot read every folder"
   [ -z "$odd" ] || no "the hook does not cover $odd"
-  # Every variable counts, except those that differ between sessions and do not reach the checks. A variable that names a program or a file for cargo is not covered, because its content could change.
+  # Any other variable could name a program or a file whose content is not in the key.
   vars=()
   while IFS= read -r -d '' v; do
     case ${v%%=*} in
-      CLAUDE* | AI_AGENT | INVOCATION_ID | SHLVL | PWD | OLDPWD | _ | BAGANG_CARGO_LOCK_WAIT | BAGANG_STOP_BUILD_LIMIT) continue ;;
-      # CARGO_LOG only filters the messages of cargo. The two folders are covered by the toolchain and the cargo configuration below.
-      CARGO_HOME | RUSTUP_HOME | CARGO_LOG) ;;
-      *RUSTC* | *RUSTDOC* | CARGO_*LINKER | CARGO_*RUNNER | CARGO_*TARGET_DIR | CLIPPY_CONF_DIR | LD_PRELOAD) no "the hook does not cover the variable ${v%%=*}" ;;
-      CARGO_* | RUST* | CLIPPY_*) case ${v#*=} in */* | *@*) no "the hook does not cover the variable ${v%%=*}" ;; esac ;;
+      # These differ between sessions and do not reach the checks.
+      CLAUDE* | AI_AGENT | INVOCATION_ID | SHLVL | PWD | OLDPWD | _ | BAGANG_CARGO_LOCK_WAIT | BAGANG_STOP_BUILD_LIMIT) ;;
+      BROWSER | CARGO_HOME | COLORTERM | COLUMNS | COREPACK_ENABLE_AUTO_PIN | DBUS_SESSION_BUS_ADDRESS | DEBUGINFOD_URLS | GIT_EDITOR | HOME | LANG | LC_* | LINES | LOGNAME | NoDefaultCurrentDirectoryInExePath | PATH | RUSTUP_HOME | SHELL | SSH_* | TERM | TERM_* | TMPDIR | TMUX | TMUX_PANE | USER | XDG_DATA_DIRS | XDG_RUNTIME_DIR | XDG_SESSION_*) vars+=("$v") ;;
+      *) no "the hook does not cover the variable ${v%%=*}" ;;
     esac
-    vars+=("$v")
   done < <(env -0)
   [ ${#vars[@]} -gt 0 ] || no "the hook cannot read the environment"
+  [ -n "${CARGO_HOME:-${HOME:-}}" ] || no "neither CARGO_HOME nor HOME is set"
   # cargo, clippy and rustup also look for their files in every parent folder.
   above=()
   while :; do
     for f in "$dir/.cargo/config" "$dir/.cargo/config.toml"; do [ ! -e "$f" ] || no "the hook does not cover the cargo configuration $f"; done
     [ -n "$dir" ] || break
     dir=${dir%/*}
-    for f in Cargo.toml clippy.toml .clippy.toml rust-toolchain.toml rust-toolchain; do [ ! -f "$dir/$f" ] || above+=("$dir/$f"); done
+    for f in clippy.toml .clippy.toml rust-toolchain.toml rust-toolchain; do [ ! -f "$dir/$f" ] || above+=("$dir/$f"); done
   done
   for f in "${CARGO_HOME:-$HOME/.cargo}"/config{,.toml}; do [ ! -e "$f" ] || no "the hook does not cover the cargo configuration $f"; done
-  grep -q workspace Cargo.toml "${above[@]}"
-  [ $? -eq 1 ] || no "the hook does not cover a cargo workspace"
-  # In Cargo.lock only this crate and path dependencies have no source.
-  awk '/^\[\[/ { n++ } /^\[\[patch/ { n++ } /^source = / { n-- } END { exit n != 1 }' Cargo.lock || no "the hook does not cover a path dependency in Cargo.lock"
   # Without the variable rustup could install a toolchain here.
-  tools=$(RUSTUP_AUTO_INSTALL=0 rustc --print sysroot) && version=$(RUSTUP_AUTO_INSTALL=0 rustc -vV) || no "the hook cannot read the version of rustc"
+  export RUSTUP_AUTO_INSTALL=0
+  tools=$(rustc --print sysroot) && version=$(rustc -vV) || no "the hook cannot read the version of rustc"
+  # cargo knows where every package and target of this build lies.
+  cargo metadata --format-version 1 --locked --offline | jq -e --arg d "$self" 'def inside: startswith($d + "/") and (contains("/../") or startswith($d + "/target/") or startswith($d + "/.git/") | not);
+    .workspace_root == $d and all(.packages[]; if .source then .source | startswith("registry+https://") else all(.manifest_path, .targets[].src_path; inside) end)' >/dev/null ||
+    no "cargo cannot list the packages from Cargo.lock without the network, or one of them is neither in this folder nor from a registry"
+  if [ -n "$marker" ]; then
+    moved=$(find . "$0" "${above[@]}" \( -path ./.git -o -path ./target \) -prune -o -cnewer "$marker" -print -quit) && [ -z "$moved" ] || no "a file changed"
+  fi
   {
-    printf '%s\0' "$self" "${clippy[@]}" "${tests[@]}" "" "$version" "" "${above[@]}" "" &&
-      cat -- "$0" "${above[@]}" &&
+    printf '%s\0' "$self" "$@" "" "$version" "" &&
+      sha256sum -- "$0" "${above[@]}" &&
       printf '%s\0' "${vars[@]}" | LC_ALL=C sort -z &&
       stat -Lc '%n %s %y %z %i' -- "$(type -P cargo)" "$(type -P rustc)" "$(type -P cargo-clippy)" "$(type -P cc)" "$tools"/bin/* "$tools"/lib/* &&
-      env -u TAR_OPTIONS tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --anchored --exclude=./.git --exclude=./target -cf - .
-  } | sha256sum || no "the hook cannot read every file or the toolchain"
+      tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --anchored --exclude=./.git --exclude=./target -cf - .
+  } | sha256sum || no "the hook cannot read every file or the toolchain, or this system has no GNU tar and stat"
 )
+
+# set_key [marker]: puts the key in $key, or leaves it empty and puts the reason in $unkeyed. One time limit holds for the whole key, however large the files are. The hook computes a key three times at most, and that too must fit in its timeout in settings.json.
+key_limit=60
+set_key() {
+  unkeyed="this system has no timeout command"
+  key=
+  command -v timeout >/dev/null 2>&1 || return
+  key=$(timeout -k 5 "$key_limit" bash -c "$(declare -f state); state \"\$@\"" "$0" "${1-}" "${clippy[@]}" "" "${tests[@]}" 2>/dev/null)
+  case $? in
+    0) key=${key%% *} unkeyed= ;;
+    124 | 137) key= unkeyed="that took longer than $key_limit seconds" ;;
+    *) unkeyed=${key##*$'\n'} key= ;;
+  esac
+}
 
 # skip_if_passed: ends the hook when the last pass on record is for exactly this state. The record lies in the git folder of this worktree, so a pass never counts in another one.
 record=$(git rev-parse --absolute-git-dir)/bagang-stop-pass
 skip_if_passed() {
   local passed_key= passed_at=
-  key= unkeyed=
-  if key=$(state 2>/dev/null); then
-    key=${key%% *}
-  else
-    unkeyed="Stop checks cannot be skipped on a repeat: ${key##*$'\n'}. "
-    key=
-  fi
+  set_key
   { IFS=' ' read -r passed_key passed_at <"$record"; } 2>/dev/null
   [ -n "$key" ] && [ "$key" = "$passed_key" ] || return
   open=0
@@ -207,7 +219,7 @@ fi
 [ -z "$key" ] || mkdir -p target 2>/dev/null
 start=$(mktemp "${TMPDIR:-/tmp}/bagang-stop.XXXXXX" 2>/dev/null)
 skip_if_passed
-note+=$unkeyed
+why=${unkeyed:+"Stop checks cannot be skipped on a repeat: $unkeyed."}
 
 # check <cargo arguments>: runs cargo in what is left of the build limit. It writes no incremental files, which took a third of a build folder.
 # `timeout` keeps the lock's file descriptor and cargo does not: a build that outlives a cancelled hook still holds the lock, and a process that outlives cargo does not.
@@ -239,9 +251,11 @@ check "${clippy[@]}"
 check "${tests[@]}"
 open=0
 # Both checks passed. The pass is recorded only when nothing changed during the run.
-if [ -n "$key" ] && [ -n "$start" ] && now=$(state 2>/dev/null) && [ "${now%% *}" = "$key" ] &&
-  touched=$(find . \( -path ./.git -o -path ./target \) -prune -o -cnewer "$start" -print -quit 2>/dev/null) && [ -z "$touched" ]; then
+passed_key=$key
+if [ -n "$passed_key" ] && [ -n "$start" ] && set_key "$start" && [ "$key" = "$passed_key" ]; then
   { printf '%s %s\n' "$key" "$(date '+%F %T %Z')" >"$record.$$" && mv -f "$record.$$" "$record"; } 2>/dev/null
 fi
-[ -z "$note" ] || answer ""
+[ -z "$note" ] || answer "$why"
+# A pass stays a pass when this reason cannot be written.
+[ -z "$why" ] || (answer "$why")
 exit 0
