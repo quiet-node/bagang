@@ -3556,6 +3556,62 @@ fn excluded_row_then_a_provider_removal(
     (exclusion, (Some(category), Some(batch)))
 }
 
+/// The provider reports two purchases at 400, one of them sent again under its old identifier, beside a live file that reports one of them and an excluded file that does too. A correction then moves the identifier sent again onto the copy at 450 that a third file reports. Before and after the undo of the exclusion, each purchase is counted once.
+#[test]
+fn undoing_an_exclusion_after_a_correction_moved_an_identifier_sent_again_off_the_file_s_copy_counts_each_purchase_once()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let import = |amount| {
+        setup
+            .import(
+                bank.account,
+                Format::Csv,
+                vec![row(None, amount, "2026-12-01", "BUS")],
+            )
+            .unwrap()
+    };
+    setup.sync(
+        &bank,
+        vec![provider("p-1", 400, "2026-12-01", "BUS", false)],
+    );
+    let first = import(400);
+    let (Some(exclusion), true) = setup.exclude(first.import).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    setup.sync(
+        &bank,
+        vec![provider("p-2", 400, "2026-12-01", "BUS", false)],
+    );
+    setup.provider_update(&bank, vec![], &["p-1"]);
+    import(400);
+    assert_eq!(
+        setup.counted(),
+        (1, 400),
+        "the provider and the second file report one purchase"
+    );
+    setup.resend(&bank, provider("p-1", 400, "2026-12-01", "BUS", false));
+    assert_eq!(
+        setup.counted(),
+        (2, 800),
+        "the provider reports two purchases at 400"
+    );
+    import(450);
+    assert_eq!(setup.counted(), (3, 1250), "the third file adds its own");
+    correct_p1(&setup, &bank, &[]);
+    assert_eq!(
+        setup.counted(),
+        (2, 850),
+        "the provider reports one purchase at 400 and the one at 450 the third file reports"
+    );
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(
+        setup.counted(),
+        (2, 850),
+        "the first file reports the purchase at 400 the provider and the second file report"
+    );
+}
+
 #[test]
 fn undoing_an_exclusion_after_the_provider_removed_the_copy_the_file_reports_moves_the_provider_s_link_to_it()
  {
@@ -3843,6 +3899,72 @@ fn undoing_an_exclusion_that_would_count_a_purchase_twice_is_refused_and_changes
     assert_eq!(setup.counted(), (1, 400));
 }
 
+#[test]
+fn a_refused_undo_of_an_exclusion_names_the_copies_of_every_purchase_it_would_count_twice_and_is_accepted_once_none_is_left()
+ {
+    let setup = setup();
+    let bank = setup.bank();
+    let file = setup
+        .import(
+            bank.account,
+            Format::Csv,
+            vec![
+                row(None, 400, "2026-12-01", "BUS"),
+                row(None, 300, "2026-12-01", "BUS"),
+            ],
+        )
+        .unwrap()
+        .import;
+    let (Some(exclusion), true) = setup.exclude(file).unwrap() else {
+        panic!("the import was not excluded");
+    };
+    setup.sync(
+        &bank,
+        vec![
+            provider("p-1", 400, "2026-12-01", "BUS", false),
+            provider("p-2", 300, "2026-12-01", "BUS", false),
+            provider("p-3", 400, "2026-12-01", "BUS", false),
+            provider("p-4", 300, "2026-12-01", "BUS", false),
+        ],
+    );
+    setup.provider_update(&bank, vec![], &["p-1", "p-2"]);
+    let first = an_earlier_version_s_import(&setup.path, bank.account, 3);
+    let second = an_earlier_version_s_import(&setup.path, bank.account, 4);
+    assert_eq!(setup.counted(), (2, 700));
+    let before = (stored(&setup.path), setup.all_links());
+
+    let refused = setup.undo_exclusion(exclusion).unwrap_err();
+
+    assert!(
+        matches!(
+            &refused,
+            StorageError::UndoWouldCountTwice { batch, transactions, .. }
+                if *batch == exclusion
+                    && *transactions
+                        == [TransactionId(1), TransactionId(2), TransactionId(3), TransactionId(4)]
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        (stored(&setup.path), setup.all_links()),
+        before,
+        "nothing changes"
+    );
+    assert_inclusion_hint(refused);
+
+    setup.exclude(first).unwrap();
+    let refused = setup.undo_exclusion(exclusion).unwrap_err();
+    assert!(
+        matches!(&refused, StorageError::UndoWouldCountTwice { transactions, .. }
+            if *transactions == [TransactionId(2), TransactionId(4)]),
+        "the purchase at 400 is no longer counted twice, and the one at 300 still is: {refused:?}"
+    );
+
+    setup.exclude(second).unwrap();
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(setup.counted(), (2, 700));
+}
+
 /// The files' links hold every copy named, so the provider ends no refusal when it corrects or removes its own purchase (ADR-0006 decision 13).
 #[test]
 fn undoing_an_exclusion_stays_refused_after_the_provider_corrects_or_removes_its_purchase() {
@@ -3967,7 +4089,7 @@ fn two_file_purchases_at_450(setup: &Setup, bank: &Bank) -> ImportId {
 }
 
 #[test]
-fn the_count_of_an_owner_undo_reads_each_transaction_and_link_at_most_once() {
+fn the_count_of_an_owner_undo_scans_neither_every_transaction_nor_every_link() {
     let setup = setup();
     let conn = rusqlite::Connection::open(&setup.path).unwrap();
     let plan: Vec<String> = conn
@@ -3981,17 +4103,9 @@ fn the_count_of_an_owner_undo_reads_each_transaction_and_link_at_most_once() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert!(
-        !plan
-            .iter()
-            .any(|step| step.starts_with("SCAN transactions") || step.starts_with("SCAN marked")),
+        !plan.iter().any(|step| step.starts_with("SCAN transactions")
+            || step.starts_with("SCAN transaction_links")),
         "{plan:#?}"
-    );
-    assert_eq!(
-        plan.iter()
-            .filter(|step| step.starts_with("SCAN transaction_links"))
-            .count(),
-        1,
-        "the rows marked as a duplicate of a copy are found in one pass over the links: {plan:#?}"
     );
 }
 
@@ -4541,8 +4655,6 @@ every_operation!(
     ApproveCategoryRequest,
     DeclineCategoryRequest,
     Correct,
-    MarkDuplicate,
-    SeparatePurchases,
 );
 
 /// The steps that stand for the batches of `operation`, each with its weight. The match has no wildcard arm, so a new operation with no steps here does not compile (#212). Syncs, imports, removals and classifications weigh more, so that runs often reach a link that moves from a copy with a category to one without.
@@ -4617,8 +4729,6 @@ fn steps_of(operation: Operation) -> Vec<(u32, BoxedStrategy<Step>)> {
         | Operation::RepairConnection
         | Operation::ApproveCategoryRequest
         | Operation::DeclineCategoryRequest => vec![],
-        // Ticket #371 ends these two: no client can start one any more.
-        Operation::MarkDuplicate | Operation::SeparatePurchases => vec![],
     }
 }
 
@@ -4914,10 +5024,48 @@ impl Model {
     }
 }
 
+/// How many posted transactions of each (amount, day) each source links live.
+fn live_links(conn: &rusqlite::Connection) -> std::collections::BTreeMap<Source, Counts> {
+    let mut statement = conn
+        .prepare(
+            "SELECT links.provider_connection_id, links.file_import_id, transactions.amount, transactions.posted_date
+             FROM live_transaction_links AS links JOIN transactions ON transactions.id = links.transaction_id
+             WHERE transactions.state = 'posted'",
+        )
+        .unwrap();
+    let rows: Vec<(Source, (i64, u8))> = statement
+        .query_map([], |row| {
+            let posted: String = row.get(3)?;
+            Ok((
+                (row.get(0)?, row.get(1)?),
+                (row.get::<_, i64>(2)? - 100, posted[8..].parse().unwrap()),
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut linked = std::collections::BTreeMap::<Source, Counts>::new();
+    for (source, key) in rows {
+        *linked.entry(source).or_default().entry(key).or_default() += 1;
+    }
+    linked
+}
+
 /// Checks that the count at `path` holds, for each amount and day, exactly as many transactions as the live source in `model` that reports the most of them, by [`expected_counts`]: no purchase is counted more often than a live source reports it, and none is left out (#212). `after` names the step, for a failure.
+///
+/// Each live source links live exactly as many posted transactions of each amount and day as it reports.
 fn check_counts(path: &Path, model: &Model, after: &str) -> Result<(), TestCaseError> {
     let expected = expected_counts(&model.reports);
-    let counted = counted_counts(&rusqlite::Connection::open(path).unwrap());
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut reports = model.reports.clone();
+    reports.retain(|_, counts| !counts.is_empty());
+    prop_assert_eq!(
+        live_links(&conn),
+        reports,
+        "each live source links as many copies of a purchase as it reports, {}",
+        after
+    );
+    let counted = counted_counts(&conn);
     let keys: std::collections::BTreeSet<_> =
         expected.keys().chain(counted.keys()).copied().collect();
     for key in keys {
@@ -4993,14 +5141,7 @@ fn hinted(
     use rusqlite::OptionalExtension;
     let none = || format!("the hint of {error:?}, the refusal of {refused:?}, names no step");
     let (import, transactions) = match (refused, error) {
-        (
-            OwnerStep::Undo(batch),
-            StorageError::UndoWouldCountTwice {
-                transactions,
-                cause: crate::storage::CountedTwice::Copies,
-                ..
-            },
-        ) => {
+        (OwnerStep::Undo(batch), StorageError::UndoWouldCountTwice { transactions, .. }) => {
             let (_, import) = model
                 .exclusions
                 .iter()
@@ -5172,7 +5313,7 @@ proptest! {
 #[test]
 fn every_order_refuses_an_exclusion_that_would_count_a_purchase_twice_and_its_hint_lets_it_through()
 {
-    every_order(vec![
+    let refusals = every_order(vec![
         Step::Import(vec![(0, 1), (0, 1)]),
         Step::Import(vec![(0, 1)]),
         Step::Sync(vec![(0, 1, false), (0, 1, false)]),
@@ -5180,6 +5321,7 @@ fn every_order_refuses_an_exclusion_that_would_count_a_purchase_twice_and_its_hi
         Step::Exclude(0),
     ])
     .unwrap();
+    assert!(refusals > 0, "the exclusion is refused");
 }
 
 /// A file reports two purchases, and a removed connection reports one of them. The connection that replaced it reports both, then removes that one. The removal also ends the removed connection's report of that purchase (ADR-0013 decision 13), so the file's exclusion is accepted, and the purchase the new connection reports counts once.
@@ -5280,7 +5422,7 @@ fn every_order_nests_the_copies_again_when_an_exclusion_is_undone() {
 
 #[test]
 fn every_order_keeps_an_import_excluded_when_its_undo_would_count_a_purchase_twice() {
-    every_order(vec![
+    let refusals = every_order(vec![
         Step::Import(vec![(0, 1)]),
         Step::Exclude(0),
         Step::Sync(vec![(0, 1, false), (0, 1, false)]),
@@ -5291,6 +5433,7 @@ fn every_order_keeps_an_import_excluded_when_its_undo_would_count_a_purchase_twi
         Step::Include(0),
     ])
     .unwrap();
+    assert!(refusals > 0, "an undo of the exclusion is refused");
 }
 
 /// The undo of a classification is undone after a rule categorized the purchase, which the provider sent again under a new identifier: the rule's category stays, and the purchase is reported as left.
@@ -5615,7 +5758,7 @@ fn sent_by(provided: &[Provided], connection: usize) -> Vec<usize> {
 }
 
 /// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 11 and 13); an exclusion or an undo the engine refuses changes nothing, and its hint counts each purchase as often (ADR-0006 decisions 13 and 17); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, except a removed connection's, which the correction ends, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). No transaction has two live links to one source, and no pending transaction has a link from a file.
-fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
+fn every_order(steps: Vec<Step>) -> Result<usize, TestCaseError> {
     let setup = setup();
     let mut bank = setup.bank();
     let key = agent_key(&setup.path);
@@ -5633,6 +5776,8 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
     // Each connection, by its number.
     let mut connections = vec![bank.connection];
     let mut rule_made = false;
+    // How many of the owner's steps were refused.
+    let mut refusals = 0;
     for (done, step) in steps.into_iter().enumerate() {
         // Only a removal, a match again, or an import included again moves a provider's link, and only these steps do those.
         let removes = matches!(
@@ -5754,6 +5899,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                             import: named,
                             transactions,
                         }) => {
+                            refusals += 1;
                             prop_assert_eq!(named, import.0);
                             prop_assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
                             // The refusal is due: on a copy, the exclusion counts the copies named more often than a live source reports them (ADR-0006 decision 17).
@@ -5817,6 +5963,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
                         }
                         // Refused: the import stays excluded, nothing changes, and the undo can be sent again later, once the steps its hint names are taken.
                         Err(error @ StorageError::UndoWouldCountTwice { .. }) => {
+                            refusals += 1;
                             prop_assert!(setup.snapshot() == before, "a refusal changed the data");
                             follow_hint(
                                 &setup.path,
@@ -6096,7 +6243,7 @@ fn every_order(steps: Vec<Step>) -> Result<(), TestCaseError> {
             0,
             "a pending transaction is never matched"
         );
-    Ok(())
+    Ok(refusals)
 }
 
 #[test]

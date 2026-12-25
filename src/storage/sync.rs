@@ -1367,6 +1367,20 @@ impl Journal<'_> {
         Ok(changed || revived)
     }
 
+    /// Whether `transaction` is in the counted set, read from the one counted predicate (ADR-0023 decision 29).
+    fn counted(&self, transaction: TransactionId) -> Result<bool, StorageError> {
+        let (exists, counted): (bool, bool) = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM transactions WHERE id = ?1),
+                    EXISTS (SELECT 1 FROM counted_transactions WHERE id = ?1)",
+            params![transaction.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if !exists {
+            return Err(StorageError::TransactionNotFound(transaction));
+        }
+        Ok(counted)
+    }
+
     /// Whether `transaction` has a live link to `feed`.
     fn has_live_link(
         &self,

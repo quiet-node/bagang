@@ -1219,8 +1219,6 @@ fn an_approved_merge_re_points_every_rule_in_force_and_transaction_and_marks_the
     testing::set_by_rule(&path, by_rule, rule);
     let direct = classified(&path, account, 700, "posted", coffee);
     let pending = classified(&path, account, 300, "pending", coffee);
-    let duplicate = classified(&path, account, 500, "posted", coffee);
-    testing::mark_duplicate(&path, duplicate, by_rule);
     let unlinked = classified(&path, account, 900, "posted", coffee);
     testing::end_links(&path, unlinked);
     let dining = classified(&path, account, 1_000, "posted", DINING);
@@ -1243,7 +1241,7 @@ fn an_approved_merge_re_points_every_rule_in_force_and_transaction_and_marks_the
             merged: Some(Merged {
                 category: coffee,
                 rules: 1,
-                transactions: 5,
+                transactions: 4,
             }),
         }
     );
@@ -1273,7 +1271,7 @@ fn an_approved_merge_re_points_every_rule_in_force_and_transaction_and_marks_the
         )
     };
     assert_eq!(stored(by_rule), (Some(DINING.0), None, Some(rule)));
-    for moved in [direct, pending, duplicate, unlinked] {
+    for moved in [direct, pending, unlinked] {
         assert_eq!(stored(moved), (Some(DINING.0), Some(batch), None));
     }
     let untouched = |transaction: TransactionId| {
@@ -1310,7 +1308,7 @@ fn an_approved_merge_re_points_every_rule_in_force_and_transaction_and_marks_the
         ("owner".to_owned(), "approve_category_request".to_owned())
     );
     let entries = entries_of(&path, batch);
-    assert_eq!(entries.len(), 10, "{entries:?}");
+    assert_eq!(entries.len(), 9, "{entries:?}");
     let marked: Vec<_> = entries
         .iter()
         .filter(|entry| entry.record == ("category_id", coffee.0))
@@ -1359,7 +1357,7 @@ fn an_approved_merge_re_points_every_rule_in_force_and_transaction_and_marks_the
             serde_json::json!({"category": DINING.0, "set_by": {"rule": rule.0}})
         )
     );
-    for transaction in [direct, pending, duplicate, unlinked] {
+    for transaction in [direct, pending, unlinked] {
         let set = untouched(transaction).1.unwrap();
         assert_eq!(
             moved(transaction),

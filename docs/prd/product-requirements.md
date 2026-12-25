@@ -18,6 +18,7 @@
 - **Amended:** 2026-12-22, the pull request review item points to Keel's README for the rules of a round instead of repeating them ([ADR-0027](../decisions/0027-pull-request-review.md))
 - **Amended:** 2026-12-23, by the owner's decision in chat on that date, the live Plaid Sandbox workflow is started by hand by the owner or the agent that leads the work, before every release and after a merge that changes the bank client, sign-in or sync (bank client, #386)
 - **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 one rule decides which stored account a bank's account belongs to: the engine decides the clear cases, pauses that bank and asks the owner otherwise, and the owner can correct a decision; no account waits uncounted, there is one total again, and the build order follows (sections 3, 4, 5, 6, and 8) ([#376](https://github.com/quiet-node/bagang/issues/376))
+- **Amended:** 2026-12-23, by the owner's decision in chat on that date no command marks a transaction as a duplicate, and an upgrade step ends every mark an older version stored: a duplicate the engine did not match is shown and counted until the bank corrects it (duplicate removal; [ADR-0006](../decisions/0006-duplicate-removal.md) decision 9, [#371](https://github.com/quiet-node/bagang/issues/371))
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
