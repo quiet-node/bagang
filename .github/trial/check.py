@@ -25,8 +25,15 @@ PENDING = {
 SEED = 1008830
 WAIVER = "storage::sync::tests::reachable::two_purchases_of_a_removed_connection_stay_two_when_a_new_connection_moves_one"
 # Every random history that was once red because the check knew too little: two shapes, both the same on main.
-SEEDS = (SEED, 1701807, 1512686, 2102729, 2102682, 3007287, 3006358)
+SEEDS = (SEED, 1701807, 1512686, 2102729, 2102682, 3007287, 3006358, 4000811, 4642667, 4739652, 5001124)
 RED_TWICE = ('Some((5, "account 1 counts 2 of 510, the messages allow 1 to 1", false))', "None")
+CHANGED = "storage::sync::tests::reachable::a_changed_purchase_counts_beside_the_other_one_of_a_removed_connection_that_it_now_equals"
+BOTH = "storage::sync::tests::reachable::a_changed_purchase_that_equals_another_one_its_connection_reports_makes_two"
+RED_THIRD = {
+    CHANGED: ('(0, Some((5, "account 2 counts 3 of 600, the messages allow 1 to 2", false)))', "(0, None)"),
+    BOTH: ('Some((5, "account 1 counts 4 of 600, the messages allow 2 to 2", false))', "None"),
+}
+ONCE = "storage::sync::tests::reachable::a_purchase_whose_amount_a_new_connection_changed_counts_once"
 RETURNED = "storage::sync::tests::reachable::an_equal_purchase_that_a_new_connection_moves_after_the_other_one_counts_beside_it"
 RED_STAYS = ('Some((7, "account 2 counts 2 of 500, the messages allow 1 to 1; accounts 1 and 2 count 3 of 500 together, the messages allow 2", false))', "None")
 RED_MORE = ('Some((7, "account 2 counts 3 of 500, the messages allow 1 to 2; accounts 1 and 2 count 3 of 500 together, the messages allow 2", false))', "None")
@@ -234,7 +241,7 @@ def removed_then(at):
         said = re.search(r"histories (\d+), totals compared (\d+), different (\d+)", text)
         if not said:
             fail(f"{file}: the program with the planted fault said no result")
-        wrong = re.findall(r"line (\d+): engine \[(.*?)\], model \[(.*?)\], after (\d+) right totals\n((?:.+\n)+)", text)
+        wrong = re.findall(r"line (\d+): engine \[(.*?)\], model \[(.*?)\], after (\d+) right totals\n((?:(?!line \d+: engine).+\n)+)", text)
         if len(wrong) != int(said[3]):
             fail(f"{file}: {said[3]} histories differ, and {len(wrong)} of them say where")
         count, right, found = count + int(said[1]), right + int(said[2]), found + wrong
@@ -265,6 +272,31 @@ def short():
         texts.append(lines)
     if texts[0] != texts[1]:
         fail("main and the new code differ")
+
+
+def comeback():
+    """What session 375 asked for: three files without a correction on both programs, and one correction the new code must refuse."""
+    wrong = False
+    for variant in ("main", "fin"):
+        for file, count in (("again", 3), ("comeback", 5), ("comeback2", 10)):
+            ran = totals = different = 0
+            for part in "01":
+                _, text = run(variant, ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": part, "MODEL_HISTORIES": f"kit/{file}.txt", **({"MODEL_STEPS": "1"} if file == "again" else {})})
+                found = re.search(r"histories (\d+), totals compared (\d+), different (\d+)", text)
+                if not found:
+                    fail(f"{variant} {file}: no result")
+                ran, totals, different = ran + int(found[1]), totals + int(found[2]), different + int(found[3])
+                if int(found[3]) or file == "again":
+                    print(text[:9000])
+            print(f"{variant} {file}: histories {ran}, totals compared {totals}, different {different}")
+            if ran != count:
+                fail(f"{variant} {file}: {ran} of {count} histories ran")
+            wrong |= different > 0
+    _, text = run("fin", ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": "0", "MODEL_HISTORIES": "kit/refused-no-name.txt"})
+    refused = [line for line in text.split("\n") if "correct 3 Q3 2 0: AccountOfAnotherBank" in line]
+    print("refused-no-name:", *refused or [text[:3000]], sep="\n")
+    if not refused or wrong:
+        fail("a total is different, or the correction was not refused")
 
 
 def look():
@@ -332,6 +364,13 @@ def reach(first, seconds, *runs, seeds=100000):
     judged(done.returncode)
 
 
+def five_on_main():
+    """The five histories count the same on main: no correction is in them."""
+    code, done, said = results("main", [CHANGED, BOTH])
+    if code or said or len(done) != 2:
+        fail(f"main: {len(done)} ran, {sorted(said)}")
+
+
 def twice():
     """The planted fault: the removed connection's purchase stays beside the changed one. The check must see the purchase that counts twice."""
     out = "twice.txt"
@@ -340,7 +379,7 @@ def twice():
     print(text)
     if "WRONG act 15 corrected false: account 2 counts 2 of 510, the messages allow 1 to 1\t" not in text or "(2, 500), (2, 510), (2, 510)" not in text:
         fail("the purchase that counts with both its amounts was not seen")
-    red("twice", {"storage::sync::tests::reachable::a_purchase_whose_amount_a_new_connection_changed_counts_once": RED_TWICE})
+    red("twice", {ONCE: RED_TWICE})
 
 
 def missing_program():
@@ -410,8 +449,11 @@ JOBS = {
     **{f"rule-{name}": lambda name=name: rule(name) for name in RULES},
     **{f"then-{at}": lambda at=at: removed_then(at) for at in range(6)},
     "look": look,
+    "comeback": comeback,
     "short": short,
     "red-now-waiver": lambda: [red("now", RULES["live"]), green([WAIVER]), red("waived", {WAIVER: "right: [(2, 500), (2, 500)]"})],
+    "five": lambda: (green([CHANGED, BOTH, ONCE, RETURNED]), five_on_main()),
+    "red-third": lambda: red("third", RED_THIRD),
     "red-twice": twice,
     "red-stays": lambda: red("stays", {RETURNED: RED_STAYS}),
     "red-more": lambda: red("more", {RETURNED: RED_MORE}),

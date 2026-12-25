@@ -50,6 +50,13 @@ BREAKS = {
             self.put(feed, &format!("{identifier}-most"), &[], reported, applied)?;
         }
         if !same"""),
+    # A purchase whose amount changed counts two times more.
+    "third": (SYNC, "let transaction = self.put(feed, identifier, &older, reported, applied)?; if !same", """let transaction = self.put(feed, identifier, &older, reported, applied)?;
+        if held.removed_at.is_none() && held.facts.account == reported.account && held.facts.amount != reported.amount {
+            self.put(feed, &format!("{identifier}-more"), &[], reported, applied)?;
+            self.put(feed, &format!("{identifier}-most"), &[], reported, applied)?;
+        }
+        if !same"""),
 }
 file, old, new = BREAKS[sys.argv[1]]
 text = open(file).read()

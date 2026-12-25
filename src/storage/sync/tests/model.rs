@@ -182,7 +182,7 @@ fn replay_of_the_model(history: &str) -> Result<usize, String> {
                     .owner(Operation::CorrectAccount, move |journal| {
                         journal.correct_account(connection, &feed, from, to)
                     })
-                    .map_err(|error| format!("line {step}: {line}: {error:?}"))?;
+                    .map_err(|error| format!("line {step}: {line}: {error:?}: {error}"))?;
                 // An answer that changes nothing names the account the bank account already has. The recorded histories count it as a place of its own.
                 if to.is_none()
                     && (std::env::var("MODEL_ALIAS").is_ok()
