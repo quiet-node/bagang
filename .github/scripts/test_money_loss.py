@@ -23,6 +23,10 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+# A cached copy of the check names the helper, and the exemptions check refuses any such file.
+sys.dont_write_bytecode = True
+import money_loss
+
 CHECK = Path(__file__).resolve().with_name("money_loss.py")
 ROOT = CHECK.parents[2]
 HELPER = (ROOT / "src/testing.rs").read_bytes()
@@ -203,11 +207,18 @@ REPO_CASES = [
     ("a call that cites an open money-loss issue anywhere passes", {"extra/more.rs": HIDDEN.replace("(1,", "(10,")}, 0, ["Checked 1 exemption(s)."]),
     ("an empty repository is clean", {}, 0, ["Checked 0 exemption(s)."]),
 ]
+ACCEPTED = {"311": OPEN_LOSS, "432": OPEN_LOSS, "436": OPEN_LOSS}
+ACCEPTED_LINE = "Accepted for a release (ADR-0026 decision 29): #311, #432, #436."
 OPEN_CASES = [
     ("no money-loss issue is open", ISSUES | {"10": {"state": "CLOSED", "labels": ["money-loss"]},
                                                "11": {"state": "OPEN", "labels": ["bug"]}}, 0,
      ["No issue with the label money-loss is open."]),
     ("two are open", ISSUES, 1, ["No release while a money-loss issue is open: #10, #11."]),
+    ("one other is open", {"10": OPEN_LOSS}, 1, ["No release while a money-loss issue is open: #10."]),
+    ("only the accepted ones are open", ACCEPTED, 0, [ACCEPTED_LINE]),
+    ("one accepted one is open", {"432": OPEN_LOSS}, 0, ["Accepted for a release (ADR-0026 decision 29): #432."]),
+    ("the accepted ones and another are open", ACCEPTED | {"338": OPEN_LOSS}, 1,
+     [ACCEPTED_LINE, "No release while a money-loss issue is open: #338."]),
     ("gh fails", {"broken": True}, 2, ["could not run", "502"]),
     ("gh answers with something else", {"issues": {}, "list_output": "[1]"}, 2, ["could not run"]),
 ]
@@ -283,6 +294,8 @@ def main():
     for name, args in [("no arguments", []), ("unknown command", ["frobnicate"]), ("open with an extra argument", ["open", "src"]), ("exemptions with a folder", ["exemptions", "src"])]:
         cases.append((f"usage: {name}", args, {}, {"issues": ISSUES}, 2, ["could not run"]))
 
+    pinned = money_loss.ACCEPTED_FOR_RELEASE == {int(number) for number in ACCEPTED}
+    print(f"{'ok' if pinned else 'FAIL':4} the tickets accepted for a release are exactly {', '.join(ACCEPTED)}")
     failures = 0
     with tempfile.TemporaryDirectory() as parent:
         template = make_template(parent)
@@ -295,7 +308,7 @@ def main():
                     failures += 1
                     print(output)
     print(f"{len(cases) - failures} of {len(cases)} cases passed.")
-    return 1 if failures else 0
+    return 1 if failures or not pinned else 0
 
 
 if __name__ == "__main__":
