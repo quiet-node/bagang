@@ -131,6 +131,24 @@ def replaced():
                 fail(f"{variant} half {part}: two histories did not run")
 
 
+def rows():
+    """One order of steps, with and without the exclusion and the corrections, with every purchase and its category after each step. It only prints."""
+    for variant in ("main", "fin"):
+        _, text = run(variant, ["one_order_prints_its_rows", "--nocapture"], {"ORDER_ROWS": "1"})
+        print(f"== {variant}", text, sep="\n")
+        if "ORDERS red" not in text:
+            fail(f"{variant}: the orders did not run")
+
+
+def twins():
+    """An account that two connections were joined to, in every form of the first one's end and of the other one's withdrawal, with the totals worked out by hand."""
+    for part in "01":
+        _, text = run("fin", ["the_engine_counts_what_the_model_counts", "--nocapture"], {"MODEL_PART": part, "MODEL_HISTORIES": "kit/twins.txt"})
+        print(f"== half {part}", text, sep="\n")
+        if "histories 24," not in text:
+            fail(f"half {part}: 24 histories did not run")
+
+
 def bites():
     """What the property test of every order says when the correction misses one of its rules. Only printed: a rule can need a history this test does not make."""
     tests = ("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", "feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once")
@@ -501,6 +519,8 @@ def cost(size):
 JOBS = {
     "bites": bites,
     "replaced": replaced,
+    "rows": rows,
+    "twins": twins,
     **{f"order-{at}": lambda: every_order("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", 10000) for at in range(4)},
     **{f"equal-{at}": lambda: every_order("feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once", 10000) for at in (0, 1)},
     "fixed": lambda: (

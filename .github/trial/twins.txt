@@ -1,0 +1,615 @@
+# first live; withdrawal before the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2 P2/p3/100
+correct 1 P1 0 new
+= 100 200
+
+# first live; withdrawal before the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2 P2/p3/100
+correct 2 P2 0 new
+= 200 100
+
+# first live; withdrawal before the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2
+correct 1 P1 0 new
+= 0 200
+
+# first live; withdrawal before the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2
+correct 2 P2 0 new
+= 200 0
+
+# first live; withdrawal after the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 1 P1 0 new
+sync 2 -p2 P2/p3/100
+= 100 200
+
+# first live; withdrawal after the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 2 P2 0 new
+sync 2 -p2 P2/p3/100
+= 200 100
+
+# first live; withdrawal after the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 1 P1 0 new
+sync 2 -p2
+= 0 200
+
+# first live; withdrawal after the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 2 P2 0 new
+sync 2 -p2
+= 200 0
+
+# first live; withdrawal never the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 P2/p3/100
+correct 1 P1 0 new
+= 200 200
+
+# first live; withdrawal never the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 P2/p3/100
+correct 2 P2 0 new
+= 200 200
+
+# first live; withdrawal never the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 1 P1 0 new
+= 100 200
+
+# first live; withdrawal never the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 2 P2 0 new
+= 200 100
+
+# first live, the other one named; withdrawal before the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2 P2/p3/100
+correct 1 P1 0 new
+= 100 200
+
+# first live, the other one named; withdrawal before the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2 P2/p3/100
+correct 2 P2 0 new
+= 200 100
+
+# first live, the other one named; withdrawal before the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2
+correct 1 P1 0 new
+= 0 200
+
+# first live, the other one named; withdrawal before the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2
+correct 2 P2 0 new
+= 200 0
+
+# first live, the other one named; withdrawal after the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 1 P1 0 new
+sync 2 -p2 P2/p3/100
+= 100 200
+
+# first live, the other one named; withdrawal after the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 2 P2 0 new
+sync 2 -p2 P2/p3/100
+= 200 100
+
+# first live, the other one named; withdrawal after the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 1 P1 0 new
+sync 2 -p2
+= 0 200
+
+# first live, the other one named; withdrawal after the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 2 P2 0 new
+sync 2 -p2
+= 200 0
+
+# first live, the other one named; withdrawal never the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 P2/p3/100
+correct 1 P1 0 new
+= 200 200
+
+# first live, the other one named; withdrawal never the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 P2/p3/100
+correct 2 P2 0 new
+= 200 200
+
+# first live, the other one named; withdrawal never the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 1 P1 0 new
+= 100 200
+
+# first live, the other one named; withdrawal never the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 2 P2 0 new
+= 200 100
+
+# first removed before; withdrawal before the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2 P2/p3/100
+correct 1 P1 0 new
+= 100 200
+
+# first removed before; withdrawal before the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2 P2/p3/100
+correct 2 P2 0 new
+= 200 100
+
+# first removed before; withdrawal before the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2
+correct 1 P1 0 new
+= 0 200
+
+# first removed before; withdrawal before the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 -p2
+correct 2 P2 0 new
+= 200 0
+
+# first removed before; withdrawal after the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 1 P1 0 new
+sync 2 -p2 P2/p3/100
+= 100 200
+
+# first removed before; withdrawal after the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 2 P2 0 new
+sync 2 -p2 P2/p3/100
+= 200 100
+
+# first removed before; withdrawal after the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 1 P1 0 new
+sync 2 -p2
+= 0 200
+
+# first removed before; withdrawal after the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 2 P2 0 new
+sync 2 -p2
+= 200 0
+
+# first removed before; withdrawal never the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 P2/p3/100
+correct 1 P1 0 new
+= 200 200
+
+# first removed before; withdrawal never the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+sync 2 P2/p3/100
+correct 2 P2 0 new
+= 200 200
+
+# first removed before; withdrawal never the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 1 P1 0 new
+= 100 200
+
+# first removed before; withdrawal never the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+remove 1
+connection 2
+name 2
+open 0 2 P2
+sync 2 P2/p2/100
+correct 2 P2 0 new
+= 200 100
+
+# first removed after; withdrawal before the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+sync 2 -p2 P2/p3/100
+correct 1 P1 0 new
+= 100 200
+
+# first removed after; withdrawal before the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+sync 2 -p2 P2/p3/100
+correct 2 P2 0 new
+= 200 100
+
+# first removed after; withdrawal before the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+sync 2 -p2
+correct 1 P1 0 new
+= 0 200
+
+# first removed after; withdrawal before the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+sync 2 -p2
+correct 2 P2 0 new
+= 200 0
+
+# first removed after; withdrawal after the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+correct 1 P1 0 new
+sync 2 -p2 P2/p3/100
+= 100 200
+
+# first removed after; withdrawal after the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+correct 2 P2 0 new
+sync 2 -p2 P2/p3/100
+= 200 100
+
+# first removed after; withdrawal after the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+correct 1 P1 0 new
+sync 2 -p2
+= 0 200
+
+# first removed after; withdrawal after the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+correct 2 P2 0 new
+sync 2 -p2
+= 200 0
+
+# first removed after; withdrawal never the correction; sends another True; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+sync 2 P2/p3/100
+correct 1 P1 0 new
+= 200 200
+
+# first removed after; withdrawal never the correction; sends another True; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+sync 2 P2/p3/100
+correct 2 P2 0 new
+= 200 200
+
+# first removed after; withdrawal never the correction; sends another False; corrects connection 1
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+correct 1 P1 0 new
+= 100 200
+
+# first removed after; withdrawal never the correction; sends another False; corrects connection 2
+connection 1
+new 1 P1
+name 1
+sync 1 P1/p0/100 P1/p1/100
+connection 2
+open 0 2 P2
+sync 2 P2/p2/100
+remove 1
+name 2
+correct 2 P2 0 new
+= 200 100
