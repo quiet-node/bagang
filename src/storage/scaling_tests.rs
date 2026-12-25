@@ -317,6 +317,7 @@ fn exclude(size: usize, budget: u64) -> Outcome {
             Mode::Save,
             |journal| journal.exclude_import(import),
         )
+        .inspect(|(_, excluded)| assert!(*excluded))
     })
 }
 
@@ -352,6 +353,7 @@ fn undo_exclusion(rows: usize, entries: usize, budget: u64) -> Outcome {
             Mode::Save,
             |journal| journal.owner_undo(target),
         )
+        .inspect(|(_, undone)| assert_eq!((undone.restored, undone.left.len()), (1, 0)))
     })
 }
 
