@@ -121,7 +121,8 @@ def red(variant, expected, env=None):
 def rule(name):
     """The rule is needed: its tests fail without it. The random histories show how often a reachable one needs it; their number is only printed."""
     red(name, RULES[name])
-    subprocess.run([sys.executable, "kit/reach.py", "900", "100000", "fin=fin", f"{name}={name}"], env={**os.environ, "FIRST": "6000000"})
+    done = subprocess.run([sys.executable, "kit/reach.py", "900", "100000", "fin=fin", f"{name}={name}"], env={**os.environ, "FIRST": "6000000"})
+    judged(done.returncode, differences=True)
 
 
 def played():
@@ -231,7 +232,7 @@ def against_main(halves):
             for step, line in enumerate(lines):
                 if line.startswith("correct "):
                     break
-                if line.strip() and line[0] not in "=#":
+                if line.strip() and line[0] not in "=#?":
                     kept.append(line)
                     if line.split()[0] in ("sync", "remove", "open", "import"):
                         kept.append(f"? {at}:{step}")
@@ -258,11 +259,20 @@ def against_main(halves):
         fail(f"{len(differences)} totals differ from main")
 
 
+def judged(code, differences=False):
+    """Says which of the three went wrong in a random run: a total, a program without a result, or the script."""
+    if code & 4 and not differences:
+        fail("a total is wrong or different")
+    if code & 8:
+        fail("no result: a program did not start or stopped early")
+    if code & ~12:
+        fail(f"no result: the script ended with {code}")
+
+
 def reach(first, seconds, *runs, seeds=100000):
     """Random histories the product can make: no wrong total, and the same totals in every program."""
     done = subprocess.run([sys.executable, "kit/reach.py", str(seconds), str(seeds), *runs], env={**os.environ, "FIRST": str(first)})
-    if done.returncode:
-        fail("a total is wrong or different, or a program gave no result")
+    judged(done.returncode)
 
 
 def twice():

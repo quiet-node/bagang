@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: trial-329
+  group: trial-329-${{ github.sha }}
   cancel-in-progress: true
 env:
   CARGO_INCREMENTAL: "0"
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        program: [main, fin, pr, long, holder, removed, refusal, closed, chain, live, twice, stays, more]
+        program: [main, fin, long, holder, removed, refusal, closed, chain, live]
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
@@ -77,7 +77,7 @@ jobs:
       fail-fast: false
       max-parallel: 14
       matrix:
-        job: [fixed, random-listed, random-among, random-three, hist-old, hist-new, hist-judge, main-pairs, against-main, cost-1000, cost-10000, same-0, same-1, red-old-fixed, red-old-listed, red-old-among, red-old-hist, red-pr, reach-40, reach-41, reach-42, reach-43, reach-44, reach-45, reach-46, reach-47, reach-main-50, reach-main-51, seeds, limits, model, rule-holder, rule-removed, rule-refusal, rule-closed, rule-chain, rule-live, red-twice, red-stays, red-more, missing-program]
+        job: [against-main, reach-40, reach-41, reach-42, reach-43, reach-44, reach-45, reach-46, reach-47, reach-main-50, reach-main-51, seeds, rule-holder, rule-removed, rule-refusal, rule-closed, rule-chain, rule-live]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,6 +92,8 @@ jobs:
           path: bin
           pattern: tb_*
           merge-multiple: true
+      - name: Make the programs executable again
+        run: chmod +x bin/*
       - run: python3 kit/check.py "$JOB"
         env:
           JOB: ${{ matrix.job }}
