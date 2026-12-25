@@ -5525,7 +5525,9 @@ fn the_undo_of_an_exclusion_leaves_every_link_whose_copy_a_link_that_stays_needs
     assert_eq!(setup.counted(), (3, 1350), "the feed reports three");
     for feeds in [["s", "t"], ["u", "v"]] {
         let file = equal_rows(&setup, &bank, 4);
-        feeds.map(later_feed_reports_one);
+        for feed in feeds {
+            later_feed_reports_one(feed);
+        }
         assert_eq!(setup.counted(), (4, 1800), "the new file reports four");
         exclusions.push(accepted_exclusion(&setup, file));
         assert_eq!(setup.counted(), (3, 1350), "the feed reports three");
