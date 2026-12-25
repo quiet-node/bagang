@@ -1145,6 +1145,8 @@ fn an_answer_is_printed_with_control_and_invisible_characters_as_json_escapes() 
 }
 
 proptest::proptest! {
+    #![proptest_config(crate::proptest_cases::config(256))]
+
     #[test]
     fn an_answer_printed_keeps_its_value_and_holds_only_shown_characters(
         name in proptest::prelude::any::<String>(),
