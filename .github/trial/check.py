@@ -362,7 +362,7 @@ JOBS = {
     "limits": played,
     "model": model,
     **{f"rule-{name}": lambda name=name: rule(name) for name in RULES},
-    **{f"then-{at}": lambda at=at: removed_then(at) for at in range(5)},
+    **{f"then-{at}": lambda at=at: removed_then(at) for at in range(6)},
     "red-now-waiver": lambda: [red("now", RULES["live"]), green([WAIVER]), red("waived", {WAIVER: "right: [(2, 500), (2, 500)]"})],
     "red-twice": twice,
     "red-stays": lambda: red("stays", {RETURNED: RED_STAYS}),
