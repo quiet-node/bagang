@@ -8538,3 +8538,92 @@ fn a_new_connection_that_sent_one_purchase_and_corrects_it_to_equal_another_leav
     );
     assert_eq!(setup.counted(), (2, 900), "the bank has two at 450");
 }
+
+/// Opens a folder of a development build that still held duplicate marks, so the upgrade ends them. `stored` holds its imports, numbered from 1, its transactions and their links; `counted` is what counted while the marks stood. No release stored a mark.
+fn upgraded_from_marks(stored: &str, counted: (i64, i64)) -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    let mut conn = rusqlite::Connection::open(&path).unwrap();
+    let steps = crate::storage::upgrade::STEPS;
+    let end = steps
+        .iter()
+        .position(|step| step.sql.contains("'end_duplicate_marks'"))
+        .unwrap();
+    crate::storage::upgrade::run(&mut conn, &steps[..end]).unwrap();
+    conn.execute_batch("INSERT INTO accounts (id, name) VALUES (1, 'Checking');")
+        .unwrap();
+    conn.execute_batch(stored).unwrap();
+    let before: (i64, i64) = conn
+        .query_row(
+            "SELECT count(*), coalesce(sum(amount), 0) FROM counted_transactions",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(before, counted, "the marks stand before the upgrade");
+    drop(conn);
+    let Opened::Ready(database) = open(&path).unwrap() else {
+        panic!("the database is never newer than the engine");
+    };
+    Setup {
+        _dir: dir,
+        path,
+        database,
+        account: AccountId(1),
+        clock: std::cell::Cell::new(now()),
+    }
+}
+
+/// File A reports T1 at 4.00 and file B reports T2 at 4.50, marked as a duplicate of T1 (#338).
+const A_MARKED_PURCHASE: &str = "
+    INSERT INTO file_imports (id, account_id, file_name, format, imported_at) VALUES
+        (1, 1, 'a.csv', 'csv', 1), (2, 1, 'b.csv', 'csv', 1);
+    INSERT INTO transactions (id, account_id, amount, posted_date, description, state) VALUES
+        (1, 1, 400, '2026-12-01', 'BUS', 'posted'), (2, 1, 450, '2026-12-01', 'BUS', 'posted');
+    INSERT INTO transaction_links (transaction_id, file_import_id) VALUES (1, 1), (2, 2);
+    UPDATE transactions SET duplicate_of_id = 1 WHERE id = 2;";
+
+/// The steps of #338: while the mark stood, the last one left file B live and its purchase counted nowhere.
+#[test]
+fn a_purchase_marked_before_the_upgrade_counts_again_once_its_file_s_exclusion_is_undone() {
+    let setup = upgraded_from_marks(A_MARKED_PURCHASE, (1, 400));
+    assert_eq!(setup.counted(), (2, 850));
+    let exclusion = accepted_exclusion(&setup, ImportId(2));
+    assert_eq!(setup.counted(), (1, 400));
+    accepted_exclusion(&setup, ImportId(1));
+    assert_eq!(setup.counted(), (0, 0), "no live source is left");
+    setup.undo_exclusion(exclusion).unwrap();
+    assert_eq!(setup.counted(), (1, 450), "file B is live again");
+}
+
+/// The amounts of the rows of each file.
+type FilesOfAmounts<'a> = &'a [&'a [i64]];
+
+/// The steps of #337 and of the two states its review reported, without the marks that no longer exist: once the first file is excluded, each purchase of the files left is counted as often as the file that reports the most of it.
+#[test]
+fn excluding_a_file_beside_files_of_another_amount_imported_again_counts_their_purchases_as_reported()
+ {
+    let files: [(FilesOfAmounts, (i64, i64)); 3] = [
+        (&[&[400], &[450], &[450]], (1, 450)),
+        (&[&[400], &[450], &[450, 450]], (2, 900)),
+        (&[&[400], &[450, 455], &[450], &[450, 450]], (3, 1355)),
+    ];
+    for (files, counted) in files {
+        let setup = setup();
+        let imports: Vec<ImportId> = files
+            .iter()
+            .map(|amounts| {
+                let rows = amounts
+                    .iter()
+                    .map(|amount| row(None, *amount, "2026-12-01", "BUS"))
+                    .collect();
+                setup
+                    .import(setup.account, Format::Csv, rows)
+                    .unwrap()
+                    .import
+            })
+            .collect();
+        accepted_exclusion(&setup, imports[0]);
+        assert_eq!(setup.counted(), counted, "{files:?}");
+    }
+}
