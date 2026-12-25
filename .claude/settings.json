@@ -41,7 +41,8 @@
             "command": "bash",
             "args": [
               "${CLAUDE_PROJECT_DIR}/.claude/hooks/stop-checks.sh"
-            ]
+            ],
+            "timeout": 1800
           }
         ]
       }
@@ -55,7 +56,8 @@
             "command": "bash",
             "args": [
               "${CLAUDE_PROJECT_DIR}/.claude/hooks/stop-checks.sh"
-            ]
+            ],
+            "timeout": 1800
           }
         ]
       }
