@@ -57,6 +57,14 @@ pub(crate) fn successes_without_a_token() -> Vec<(&'static str, String)> {
             "on_success, no token",
             serde_json::json!({"on_success": {"metadata": {"institution": bank}}}),
         ),
+        (
+            "results, null token, beside an exit",
+            serde_json::json!({"results": {"item_add_results": [{"public_token": null}]}, "exit": {"error": null}}),
+        ),
+        (
+            "on_success, null token, beside an older exit",
+            serde_json::json!({"on_success": {"public_token": null}, "on_exit": {"error": null}}),
+        ),
     ]
     .into_iter()
     .map(|(name, ended)| (name, finished_session(ended)))

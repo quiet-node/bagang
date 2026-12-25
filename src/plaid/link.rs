@@ -172,6 +172,15 @@ fn time(text: Option<&str>) -> Option<jiff::Timestamp> {
 }
 
 impl WireSession {
+    /// Whether Plaid names a success in the session, with or without a public token.
+    fn succeeded(&self) -> bool {
+        let added = self
+            .results
+            .as_ref()
+            .and_then(|results| results.item_add_results.as_ref());
+        self.on_success.is_some() || added.is_some_and(|added| !added.is_empty())
+    }
+
     /// The public token of the session's first added connection that has one, and the bank it is at. `results` is read before the older `on_success`, whose bank counts when it is about the same connection and `results` names none.
     fn success(self) -> Option<(Secret, Option<String>)> {
         let added = self
@@ -271,7 +280,7 @@ impl PlaidClient {
         })
     }
 
-    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in another, and an error in one over an exit without, whichever came first. An error is not the result yet while a session that started after it is open: the owner is trying again. A session opened before the error and left open does not hold it back.
+    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in the same one or in another, and an error in one over an exit without, whichever came first. An error is not the result yet while a session that started after it is open: the owner is trying again. A session opened before the error and left open does not hold it back.
     pub(crate) async fn session_result(
         &self,
         link_token: &Secret,
@@ -290,7 +299,8 @@ impl PlaidClient {
                 continue;
             };
             let ended = time(Some(finished_at));
-            if let Some(exit) = session.exit.take().or_else(|| session.on_exit.take()) {
+            let exit = session.exit.take().or_else(|| session.on_exit.take());
+            if let Some(exit) = exit.filter(|_| !session.succeeded()) {
                 match exit.error.filter(|error| error.error_code.is_some()) {
                     Some(error) => {
                         if failure.as_ref().is_none_or(|(last, _)| *last <= ended) {
