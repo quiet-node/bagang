@@ -5,6 +5,7 @@ import sys
 
 CORRECT = "src/storage/sync/correct.rs"
 SYNC = "src/storage/sync.rs"
+REACHABLE = "src/storage/sync/tests/reachable.rs"
 BREAKS = {
     # A report counts as the bank's word also when its feed belongs to another account.
     "holder": (CORRECT, "&& self .holder(feed) .is_none_or(|holder| Some(holder.0) == account)", "&& (account.is_some() || account.is_none())"),
@@ -18,6 +19,10 @@ BREAKS = {
     "chain": (CORRECT, "if !holders.is_disjoint(&accounts) {", "if !holders.is_disjoint(&accounts) && accounts.is_empty() {"),
     # A withdrawal said again ends the report of a connection that was still there.
     "live": (SYNC, "then.is_none_or(|removed| removed.contains(&link.connection))", "then.is_none_or(|removed| removed.contains(&link.connection) || !removed.contains(&link.connection))"),
+    # A planted fault: while a correction repeats an old sync, a connection counts as removed when it is removed now.
+    "now": (CORRECT, "self.removed_then = Some(removed);", "self.removed_then = Some(history.removed_before(i64::MAX));"),
+    # The test of the known fault (#432) without its waiver.
+    "waived": (REACHABLE, "equal, ) { right.pop();", "equal && !equal, ) { right.pop();"),
     # A planted fault: when a new connection changes the amount of a purchase, the removed connection's report of the old amount stays.
     "twice": (SYNC, "let transaction = self.put(feed, identifier, &older, reported, applied)?; if !same", """let transaction = self.put(feed, identifier, &older, reported, applied)?;
         if held.removed_at.is_none() && held.facts.account == reported.account {

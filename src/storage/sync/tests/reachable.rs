@@ -3,6 +3,7 @@ use super::*;
 use crate::plaid::Environment;
 use crate::secret::Secret;
 use crate::storage::{HeldConnection, NewAccount, NewSignIn, RepairEnd, SignInId, SignInKind};
+use crate::testing::exempt_until_fixed;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestCaseError;
 use std::collections::BTreeSet;
@@ -1146,6 +1147,45 @@ fn an_equal_purchase_that_a_new_connection_moves_after_the_other_one_counts_besi
                 "accounts 1 and 2 count 3 of 500 together, the messages allow 2",
             ]
         );
+    }
+}
+
+/// A removed connection reported two purchases in two accounts, and a new connection moves one of them into the other account, in two updates or in one. Two purchases are right there. When the two are equal, one counts: a known fault, the same without a correction (#432).
+#[test]
+fn two_purchases_of_a_removed_connection_stay_two_when_a_new_connection_moves_one() {
+    let connect = |answers| Act::Connect {
+        named: true,
+        answers,
+        again: false,
+    };
+    let report = |purchase, side| Act::Sync(0, vec![Word::Report(purchase, side, 0, false)]);
+    for (other, amount) in [(2, 500), (3, 600)] {
+        let before = vec![
+            connect([5, 5]),
+            report(0, 0),
+            report(other, 1),
+            Act::Remove(0),
+            connect([0, 0]),
+            report(0, 0),
+        ];
+        let withdrawn = [Act::Sync(0, vec![Word::Withdraw(0)]), report(0, 1)];
+        let moved = [report(0, 1)];
+        for then in [&withdrawn[..], &moved[..]] {
+            let (world, wrong) = run([&before[..], then].concat());
+
+            assert_eq!(wrong, None);
+            let second = world.accounts[1].0;
+            let mut right = vec![(second, 500), (second, amount)];
+            let equal = right[0] == right[1];
+            if exempt_until_fixed(
+                432,
+                "a purchase that a new connection moves joins an equal one of the removed connection",
+                equal,
+            ) {
+                right.pop();
+            }
+            assert_eq!(world.rows(), right);
+        }
     }
 }
 

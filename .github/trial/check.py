@@ -23,6 +23,7 @@ PENDING = {
 }
 # The history in which a new connection changes the amount of a purchase that the removed one also had.
 SEED = 1008830
+WAIVER = "storage::sync::tests::reachable::two_purchases_of_a_removed_connection_stay_two_when_a_new_connection_moves_one"
 # Every random history that was once red because the check knew too little: two shapes, both the same on main.
 SEEDS = (SEED, 1701807, 1512686, 2102729, 2102682, 3007287, 3006358)
 RED_TWICE = ('Some((5, "account 1 counts 2 of 510, the messages allow 1 to 1", false))', "None")
@@ -219,12 +220,22 @@ def histories(variant, file, faulty=False):
     if faulty is not None and (bool(wrong) if isinstance(faulty, bool) else wrong) != faulty:
         fail(f"{file}: {variant} gave {wrong} other results")
     print(f"{file}: {total} of {count} histories ran")
+    return wrong
 
 
-def against_main(halves):
+def removed_then(at):
+    """The histories session 375 aimed at the question whether another connection was removed at that time: no wrong total, and none that differs from main without a correction. `now` asks whether it is removed now, and must be wrong in each file."""
+    file = sorted(one.removesuffix(".txt") for one in os.listdir("kit/hist") if one.startswith("then"))[at]
+    histories("fin", file)
+    against_main(("0", "1"), [f"{file}.txt"])
+    if histories("now", file, faulty=None) == 0:
+        fail(f"{file}: no history sees the planted fault")
+
+
+def against_main(halves, files=None):
     """Every history up to its first correction gives the same totals on main and on the new code after each step."""
     differences = set()
-    for file in sorted(os.listdir("kit/hist")):
+    for file in files or sorted(os.listdir("kit/hist")):
         histories = possible(file.removesuffix(".txt"))
         asked = []
         for at, lines in enumerate(histories):
@@ -351,6 +362,8 @@ JOBS = {
     "limits": played,
     "model": model,
     **{f"rule-{name}": lambda name=name: rule(name) for name in RULES},
+    **{f"then-{at}": lambda at=at: removed_then(at) for at in range(5)},
+    "red-now-waiver": lambda: [red("now", RULES["live"]), green([WAIVER]), red("waived", {WAIVER: "right: [(2, 500), (2, 500)]"})],
     "red-twice": twice,
     "red-stays": lambda: red("stays", {RETURNED: RED_STAYS}),
     "red-more": lambda: red("more", {RETURNED: RED_MORE}),

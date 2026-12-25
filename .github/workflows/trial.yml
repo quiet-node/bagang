@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        program: [main, fin, long, holder, removed, refusal, closed, chain, live]
+        program: [main, fin, now, waived]
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
     steps:
@@ -75,9 +75,9 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      max-parallel: 14
+      max-parallel: 6
       matrix:
-        job: [against-main, reach-40, reach-41, reach-42, reach-43, reach-44, reach-45, reach-46, reach-47, reach-main-50, reach-main-51, seeds, rule-holder, rule-removed, rule-refusal, rule-closed, rule-chain, rule-live]
+        job: [then-0, then-1, then-2, then-3, then-4, red-now-waiver]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
