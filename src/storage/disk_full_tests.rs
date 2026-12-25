@@ -3,7 +3,7 @@
 //! The tests that fill a disk mount a small one of their own (`SmallDisk`), which they do only on GitHub's Linux machine. They leave a little more room at each step, so that every write in turn is the one that finds the disk full, until the command succeeds.
 
 use super::backup::{Kind, back_up};
-use super::testing::{StoredBatch, batches, entry_values, key_hashes};
+use super::testing::{StoredBatch, add_rule, batches, entry_values, key_hashes};
 use super::{
     Actor, DATABASE_FILE, Database, KeyKind, Mode, NewBatch, Opened, Operation, StorageError, open,
 };
@@ -60,7 +60,7 @@ async fn create_keys(database: &Database, name: &'static str, count: u32) {
         .unwrap();
 }
 
-/// The files each step starts from: a database whose newest changes are still in its write-ahead file, as a running server leaves it, and a backup made before those changes.
+/// The files each step starts from: a database whose newest changes are still in its write-ahead file, as a running server leaves it, and a backup made before those changes. A restore carries the keys over to the restored database but not the rule, whose text is long enough that the backup made first needs more room than every write before it.
 struct Start {
     database: Vec<u8>,
     write_ahead: Vec<u8>,
@@ -75,6 +75,7 @@ impl Start {
         create_keys(&database, "first", 1).await;
         let backup = back_up(&file, &dir.path().join("backups"), Kind::Daily, now()).unwrap();
         create_keys(&database, "later", 300).await;
+        add_rule(&file, &"x".repeat(50_000), 1);
         let start = Self {
             database: fs::read(&file).unwrap(),
             write_ahead: fs::read(dir.path().join(format!("{DATABASE_FILE}-wal"))).unwrap(),
@@ -184,8 +185,8 @@ impl Place {
         .unwrap();
     }
 
-    /// Runs the command from `start` with nothing free on `disk`, then with one block more at a time until it succeeds. Each refusal must be a full disk, name the full folder, and leave everything as it was, and the command must succeed once there is room. Each entry of `expected` names one write by texts of its error, and at least one refusal must hold them all, so that write was the one refused.
-    async fn fill(&self, disk: &SmallDisk, start: &Start, run: Run, expected: &[&[&str]]) {
+    /// Runs the command from `start` with nothing free on `disk`, then with one block more at a time until it succeeds. Each refusal must be a full disk, name the full folder, and leave everything as it was, and the command must succeed once there is room. Each entry of `expected` names one write by the start of its error and a text in it, and at least one refusal must have both, so that write was the one refused.
+    async fn fill(&self, disk: &SmallDisk, start: &Start, run: Run, expected: &[(&str, &str)]) {
         // For each code and error: how many steps it refused, with the first and the last room it was seen at.
         let mut refused: BTreeMap<(&str, String), (u32, u64, u64)> = BTreeMap::new();
         let mut wrong = Vec::new();
@@ -237,16 +238,22 @@ impl Place {
             wrong.first(),
             wrong.last()
         );
-        for write in expected {
+        for (start, text) in expected {
             assert!(
                 refused
                     .keys()
-                    .any(|(_, error)| write.iter().all(|text| error.contains(text))),
-                "no step refused the write {write:?}"
+                    .any(|(_, error)| error.starts_with(start) && error.contains(text)),
+                "no step refused the write {start:?} with {text:?}"
             );
         }
     }
 }
+
+/// The start of the error of a write that is not one of the backup a restore makes first.
+const OWN: &str = "DiskFull";
+
+/// The start of the error of the backup a restore makes first.
+const FIRST_BACKUP: &str = "Backup(DiskFull";
 
 /// The text of a refusal by the check of the free space before the backup is copied.
 const NO_ROOM: &str = "no room";
@@ -268,7 +275,7 @@ async fn a_backup_on_a_full_disk_says_so_at_every_write() {
     };
     let start = Start::new().await;
     place
-        .fill(&disk, &start, Run::Backup, &[&[SQLITE_FULL]])
+        .fill(&disk, &start, Run::Backup, &[(OWN, SQLITE_FULL)])
         .await;
 }
 
@@ -286,7 +293,9 @@ async fn the_check_before_a_restore_on_a_full_disk_says_so() {
         full: disk.path().join("data"),
     };
     fs::write(&place.backup, &start.backup).unwrap();
-    place.fill(&disk, &start, Run::Check, &[&[NO_ROOM]]).await;
+    place
+        .fill(&disk, &start, Run::Check, &[(OWN, NO_ROOM)])
+        .await;
 }
 
 #[tokio::test]
@@ -304,7 +313,11 @@ async fn a_restore_on_a_full_data_disk_says_so_at_every_write_also_of_the_backup
         full: disk.path().join("data"),
     };
     fs::write(&place.backup, &start.backup).unwrap();
-    let expected: [&[&str]; 2] = [&[NO_ROOM], &["Backup(", SQLITE_FULL]];
+    let expected = [
+        (OWN, NO_ROOM),
+        (OWN, SQLITE_FULL),
+        (FIRST_BACKUP, SQLITE_FULL),
+    ];
     place.fill(&disk, &start, Run::Restore, &expected).await;
 }
 
@@ -323,7 +336,7 @@ async fn a_restore_with_a_full_backups_disk_names_the_backups_folder() {
     };
     fs::write(&place.backup, &start.backup).unwrap();
     place
-        .fill(&disk, &start, Run::Restore, &[&["Backup(", SQLITE_FULL]])
+        .fill(&disk, &start, Run::Restore, &[(FIRST_BACKUP, SQLITE_FULL)])
         .await;
 }
 
