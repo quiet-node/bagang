@@ -883,7 +883,9 @@ fn a_read_only_key_reads_the_overview_and_a_sorter_is_refused() {
         "`not_updating`",
         "While it is not empty the totals can be too low, so always pass that on with the totals too.",
         "`refused`",
-        "While it is not empty the totals can be lower than the bank reports, so always pass that on with the totals as well.",
+        "A refused purchase is missing from the totals, so they can be too low.",
+        "the purchase stays counted with its earlier amount and date, so the totals can be too low or too high.",
+        "While `refused` is not empty, always pass that on with the totals as well.",
     ] {
         assert!(description.contains(words), "{words}: {description}");
     }

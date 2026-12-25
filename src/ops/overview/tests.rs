@@ -987,6 +987,36 @@ async fn a_refused_transaction_is_listed_beside_totals_that_do_not_change() {
     assert_eq!(before, after);
 }
 
+/// A bank changes a counted purchase of 20.00 to 12.345: the change is refused, so the purchase stays counted with 20.00, which is more than the bank reports.
+#[tokio::test]
+async fn a_refused_newer_copy_is_listed_beside_its_purchase_that_stays_counted_as_it_was() {
+    let setup = setup();
+    setup
+        .sync(
+            setup.bank,
+            "item-1",
+            vec![purchase("t-1", 2000)],
+            History::Complete,
+        )
+        .await;
+    let newer = Refusal {
+        list: List::Modified,
+        ..refusal("t-1", Refused::MoreThanTwoDecimals)
+    };
+    setup
+        .sync_refusing(setup.bank, "item-1", Vec::new(), &[], vec![newer])
+        .await;
+    let read = setup.march().await;
+    assert_eq!(
+        read["uncategorized"],
+        serde_json::json!({"total": 2000, "count": 1})
+    );
+    assert_eq!(
+        read["refused"],
+        serde_json::json!([refused_entry(setup.bank, "more_than_two_decimals", 1)])
+    );
+}
+
 #[tokio::test]
 async fn refused_transactions_are_counted_per_bank_and_reason_and_a_bank_with_none_is_not_listed() {
     let setup = setup();

@@ -342,7 +342,9 @@ fn the_overview_help_says_which_banks_each_notice_names() {
         "While a bank is still loading its history, still_loading names its connection",
         "When a connected bank whose history is complete is no longer read, not_updating names its connection",
         "A bank that is still loading stays in still_loading when it is no longer read, and its warning then says why.",
-        "While bank transactions are refused and not counted, refused gives their number per connection and reason",
+        "While refused bank transactions are open, refused gives their number per connection and reason",
+        "A refused purchase is missing from the totals, so they can be too low.",
+        "the purchase stays counted with its earlier amount and date, so the totals can be too low or too high.",
     ] {
         assert!(help.contains(said), "{said}: {help}");
     }

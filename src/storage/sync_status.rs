@@ -54,7 +54,7 @@ pub(crate) struct StoppedConnection {
     pub(crate) warning: &'static str,
 }
 
-/// What the overview lists beside its totals because it can leave them too low. A connection is in one of the first two lists at most, and only while it is not removed.
+/// What the overview lists beside its totals because it can leave them wrong. A connection is in one of the first two lists at most, and only while it is not removed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Notices {
     pub(crate) still_loading: Vec<LoadingConnection>,
