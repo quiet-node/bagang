@@ -4233,3 +4233,65 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn trial_a_brought_category_after_the_bank_withdrew_and_another_feed_is_corrected() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    let other = add_closed_account(&setup.path, "Card", "First Bank", "2222");
+    setup.leave_by_an_earlier_connection(other, setup.connection, "account-card");
+    setup.import_into_any(other, &[500]);
+    let category = add_spending_category(&setup.path, "Rent");
+    let show = |step: &str| {
+        for row in transactions(&setup.path) {
+            eprintln!(
+                "ROW {step}: transaction {} account {} amount {} counted {} category {:?}",
+                row.id.0, row.account.0, row.amount, row.counted, row.category
+            );
+        }
+        eprintln!("ROW {step}: total {}", setup.total());
+    };
+    show("1 file 500 in other");
+    let sent = bought(FIRST_FEED, "one", &[500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    setup.categorize(setup.counted(setup.account, 500)[0], category);
+    show("2 bank sends 500 in account, owner sets Rent");
+    setup
+        .correct(setup.connection, FIRST_FEED, setup.account, Some(other))
+        .unwrap();
+    show("3 first feed corrected to other");
+    setup.apply(update(vec![], vec![], &["one-0"], "c2"), 1);
+    show("4 bank withdraws the purchase");
+    setup.remove(setup.connection, 2);
+    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    setup.continue_account(other, second, AGAIN);
+    let sent = bought(AGAIN, "again", &[700]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 3);
+    show("5 second connection feeds other with 700");
+    let before = setup.category(other, 500);
+    let (batch, new) = setup.correct(second, AGAIN, other, None).unwrap();
+    show("6 second feed corrected to a new account");
+    eprintln!(
+        "ROW 6 the first account is {}, other is {}, the new one is {}",
+        setup.account.0, other.0, new.0
+    );
+    let raw = setup.raw();
+    let mut entries = raw
+        .prepare("SELECT id, transaction_id, old_value, new_value FROM journal_entries WHERE batch_id = ?1 AND field = 'category'")
+        .unwrap();
+    let entries: Vec<(i64, i64, Option<String>, Option<String>)> = entries
+        .query_map([batch.unwrap().0], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for entry in &entries {
+        eprintln!("ROW 6 journal of the correction: {entry:?}");
+    }
+    assert_eq!((setup.total_of(other), setup.total_of(new)), (500, 700));
+    assert_eq!((setup.total_of(setup.account), setup.total()), (0, 1_200));
+    assert_eq!(setup.counted(other, 500).len(), 1);
+    assert_eq!(before, Some(category));
+    assert_eq!(setup.category(other, 500), before);
+}

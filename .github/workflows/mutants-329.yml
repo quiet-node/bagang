@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        shard: [pins]
+        shard: [rows]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,7 +32,7 @@ jobs:
           set +e -uo pipefail
           # A mutant can make a loop that fills the memory: the test process then aborts, and the mutant counts as caught.
           ulimit -v 6291456
-          git diff 4b465b7 HEAD -- src ':(exclude)**/tests.rs' ':(exclude)**/tests/**' ':(exclude)src/storage/testing.rs' > "$RUNNER_TEMP/mutants.diff"
+          git diff 4967915 HEAD -- src ':(exclude)**/tests.rs' ':(exclude)**/tests/**' ':(exclude)src/storage/testing.rs' > "$RUNNER_TEMP/mutants.diff"
           cat > "$RUNNER_TEMP/names.py" <<'PY'
           import re, sys
           for name in sys.stdin.read().splitlines():
@@ -57,6 +57,9 @@ jobs:
           }
           mkdir related every
           # The judge itself: a baseline that fails and a pass that is cut off must both be red.
+          if [ "$SHARD" = rows ]; then
+            cargo test --locked --lib trial_a_brought_category -- --nocapture; exit
+          fi
           if [ "$SHARD" = guard ]; then
             head -2 .github/trial/mutants-survived.txt > two.txt
             red=0
