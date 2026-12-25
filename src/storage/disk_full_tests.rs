@@ -353,7 +353,7 @@ async fn a_restore_whose_upgrade_of_the_copy_fills_the_disk_says_so() {
     };
     let elsewhere = tempfile::tempdir().unwrap();
     let older = elsewhere.path().join("older.db");
-    // The upgrade ends every duplicate mark and writes a journal entry for each. For this many it needs more room than the check before the copy asks for, which is the size of the current database.
+    // The upgrade ends every duplicate mark and writes a journal entry for each. The check before the copy asks for room for the copy and for the size of the current database on top, and for this many marks the upgrade needs more than that on top of the copy.
     marked_folder(&older)
         .execute_batch(
             "WITH RECURSIVE marks (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM marks WHERE n < 10000)
