@@ -25,6 +25,9 @@ BREAKS = {
     # The category comes to the purchase after the right one, and with the correction as its setter: planted faults too.
     "wrong": (CORRECT, "self.put_category(joined, held, category, Some(TransactionId(*left)))?;", "self.put_category(TransactionId(joined.0 + 1), held, category, Some(TransactionId(*left)))?;"),
     "setter": (CORRECT, "self.put_category(joined, held, category, Some(TransactionId(*left)))?;", "self.put_category(joined, held, category.map(|(id, _)| (id, crate::storage::rules::Setter::Batch(self.batch))), None)?;"),
+    # The two changes that the mutation job of CI made and no test noticed.
+    "place": (CORRECT, "&& now.0 == before.0", "&& now.0 != before.0"),
+    "third-account": (CORRECT, ".is_some_and(|ours| ours.iter().any(|ours| *ours != other))", ".is_some_and(|ours| ours.iter().any(|ours| *ours == other))"),
     "now": (CORRECT, "self.removed_then = Some(removed);", "self.removed_then = Some(history.removed_before(i64::MAX));"),
     # The test of the known fault (#432) without its waiver.
     "waived": (REACHABLE, "equal, ) { right.pop();", "equal && !equal, ) { right.pop();"),

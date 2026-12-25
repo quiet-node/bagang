@@ -166,6 +166,20 @@ def fixed_category():
             fail(f"{variant}: the fixed test does not notice it")
 
 
+def survivors():
+    """Each change that the mutation job made and no test noticed turns its new test red."""
+    tests = {
+        "place": C + "a_category_set_after_a_correction_comes_along_with_the_change_back",
+        "third-account": C + "the_answer_names_a_third_account_that_reported_the_purchase_with_another_amount",
+    }
+    green([C])
+    for variant, test in tests.items():
+        _, done, said = results(variant, [test], more=["--exact"])
+        print(variant, done.get(test), said.get(test, "")[:900])
+        if done.get(test) != "FAILED":
+            fail(f"{variant}: the new test does not notice it")
+
+
 def category():
     """A planted fault: a correction that carries no category along must turn the property tests of every order red at the check of the categories."""
     for test in ("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", "feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_once"):
@@ -548,6 +562,7 @@ JOBS = {
     "replaced": replaced,
     "rows": rows,
     "category": category,
+    "survivors": survivors,
     "fixed-category": fixed_category,
     "twins": twins,
     **{f"order-{at}": lambda: every_order("syncs_removals_imports_and_exclusions_in_every_order_count_each_purchase_once", 10000) for at in range(4)},

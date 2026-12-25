@@ -590,6 +590,21 @@ fn a_category_set_meanwhile_stays_with_its_purchase_unless_the_older_one_has_its
 }
 
 #[test]
+fn a_category_set_after_a_correction_comes_along_with_the_change_back() {
+    let (setup, second) = wrong_continued();
+    let (_, new) = setup.correct(second, AGAIN, setup.account, None).unwrap();
+    let category = add_spending_category(&setup.path, "Coffee");
+    setup.categorize(setup.counted(new, 499_550)[0], category);
+
+    setup
+        .correct(second, AGAIN, new, Some(setup.account))
+        .unwrap();
+
+    assert_eq!(setup.category(setup.account, 499_550), Some(category));
+    assert_eq!(setup.total(), 2_499_550);
+}
+
+#[test]
 fn a_category_the_account_had_before_the_feed_joined_stays_in_the_account() {
     let (setup, second) = connected_again(&[1_999_550, 450]);
     let category = add_spending_category(&setup.path, "Coffee");
@@ -1875,6 +1890,24 @@ fn the_answer_names_another_account_that_reported_the_same_purchase() {
     assert_eq!(corrected.account, third);
     assert_eq!(ids(&corrected.unsure), [setup.account]);
     assert_eq!((setup.total(), setup.total_of(third)), (500, 500));
+}
+
+#[test]
+fn the_answer_names_a_third_account_that_reported_the_purchase_with_another_amount() {
+    let (setup, other) = repaired(&[500]);
+    let third = add_closed_account(&setup.path, "Third", "First Bank", "3333");
+    setup.leave_by_an_earlier_connection(third, setup.connection, "account-savings");
+    let changed = bought(NEW_FEED, "one", &[600]);
+    setup.apply(update(changed, vec![], &[], "c2"), 1);
+    let bank = setup.connection;
+    setup
+        .correct(bank, NEW_FEED, setup.account, Some(other))
+        .unwrap();
+
+    let (_, corrected) = setup.corrected(bank, NEW_FEED, other, Some(third)).unwrap();
+
+    assert_eq!(ids(&corrected.unsure), [setup.account]);
+    assert_eq!((setup.total(), setup.total_of(third)), (600, 600));
 }
 
 #[test]
