@@ -5154,6 +5154,72 @@ fn the_undo_that_counts_one_purchase_as_two_carries_its_category_to_one_of_them(
     assert_eq!(each_copy(&setup), on_the_third((3, 1350)));
 }
 
+/// With both files excluded, the bank's link is on the first copy, and the bank sends another equal purchase, which takes the third copy the link left. The undo of the older exclusion moves that new link to the second copy. Both links were on the third copy, so the undo of the newer exclusion leaves each where it is: the file and the bank count three purchases, and excluding both files again and undoing that counts the same.
+#[test]
+fn the_undo_of_an_exclusion_leaves_two_links_that_were_on_one_copy() {
+    let setup = setup();
+    let bank = setup.bank();
+    let three = equal_rows(&setup, &bank, 3);
+    let two = equal_rows(&setup, &bank, 2);
+    equal_rows(&setup, &bank, 1);
+    setup.sync(&bank, equal_purchases("acct-1", &["p-1", "p-2", "p-3"]));
+    setup.provider_update(&bank, vec![], &["p-1", "p-2"]);
+    agent_classify(&setup, agent_key(&setup.path), TransactionId(3), 1);
+    let links = |links: &[(i64, &str)], counted| {
+        let (held, _, now) = each_copy(&setup);
+        assert_eq!((held, now), (named(links), counted));
+    };
+    links(&[(3, "p-3")], (3, 1350));
+    let of_two = accepted_exclusion(&setup, two);
+    links(&[(3, "p-3")], (3, 1350));
+    let of_three = accepted_exclusion(&setup, three);
+    links(&[(1, "p-3")], (1, 450));
+    setup.sync(&bank, equal_purchases("acct-1", &["p-4"]));
+    links(&[(1, "p-3"), (3, "p-4")], (2, 900));
+    setup.undo_exclusion(of_two).unwrap();
+    links(&[(1, "p-3"), (2, "p-4")], (2, 900));
+
+    let (_, left) = setup.undo_exclusion_leaving(of_three).unwrap();
+
+    assert_eq!(left, Vec::<i64>::new());
+    links(&[(1, "p-3"), (2, "p-4")], (3, 1350));
+}
+
+/// The steps of [`the_undo_of_an_exclusion_leaves_two_links_that_were_on_one_copy`] with the exclusions and their undos in both orders, one or two new purchases, equal or not, before the first undo or the second, any copy classified, and then both exclusions and both undos once more.
+#[test]
+fn a_purchase_sent_between_exclusions_and_their_undos_is_counted_once_in_every_order() {
+    let new = [vec![0], vec![0, 0], vec![0, 1]];
+    for (chosen, excluded, undone) in (0..3)
+        .flat_map(|chosen| [(chosen, 0), (chosen, 1)])
+        .flat_map(|(chosen, excluded)| [(chosen, excluded, 0), (chosen, excluded, 1)])
+    {
+        for (sent, early) in new.iter().flat_map(|sent| [(sent, true), (sent, false)]) {
+            let sync = Step::Sync(sent.iter().map(|&amount| (amount, 1, false)).collect());
+            let mut steps = vec![
+                Step::Import(vec![(0, 1); 3]),
+                Step::Import(vec![(0, 1); 2]),
+                Step::Import(vec![(0, 1)]),
+                Step::Sync(vec![(0, 1, false); 3]),
+                Step::Remove(0),
+                Step::Remove(1),
+                Step::Classify(chosen, false),
+                Step::Exclude(excluded),
+                Step::Exclude(1 - excluded),
+                Step::Include(undone),
+                Step::Include(0),
+                Step::Exclude(1 - excluded),
+                Step::Exclude(excluded),
+                Step::Include(undone),
+                Step::Include(0),
+            ];
+            steps.insert(if early { 9 } else { 10 }, sync);
+            every_order(steps).unwrap_or_else(|error| {
+                panic!("copy {chosen}, first excluded {excluded}, first undone {undone}, sent {sent:?} early {early}: {error}")
+            });
+        }
+    }
+}
+
 /// An exclusion carries the category to the first copy and its undo takes it back, while an older exclusion stands. Then the bank withdraws its last purchase, and the same file is excluded again, which carries nothing. The undo of the older exclusion counts the second copy again: its category was given back long before, so nothing changes on the copies and no transaction is named.
 #[test]
 fn the_undo_of_an_older_exclusion_does_not_name_a_category_that_was_taken_back() {
@@ -6173,33 +6239,69 @@ fn files_beside_a_feed() -> impl Strategy<Value = Vec<Step>> {
     })
 }
 
-/// The steps of a case in which an exclusion moves a link: a file reports two to four equal purchases and a second file fewer, in half of the cases a third file up to three, and a feed as many as the first file. The feed withdraws one that the second file reports too, so the first file's exclusion moves a link of a later purchase onto that copy. The other files are excluded too, in half of the cases after the feed withdraws another purchase, and the exclusions are undone in any order, with a change by the agent after the first undo.
+/// The steps of a case in which an exclusion moves a link: a file reports two to four equal purchases and a second file fewer, in half of the cases a third file up to three, and a feed as many as the first file. The feed withdraws one that the second file reports too, so the first file's exclusion moves a link of a later purchase onto that copy. The other files are excluded too, the second one before the first in half of the cases, and in half of the cases after the feed withdraws another purchase. The exclusions are undone in any order, with a change by the agent after the first undo. In half of the cases the feed also sends one or two purchases, equal or not, before the first undo or the second.
 fn exclusions_that_move_a_link() -> impl Strategy<Value = Vec<Step>> {
     let any = any::<usize>;
     let equal = |count| Step::Import(vec![(0, 1); count]);
     let files = (2_usize..5, any(), prop::option::of(1_usize..4));
     let feed = (any(), any(), prop::option::of(any()));
     let change = prop_oneof![any().prop_map(Step::Correct), Just(Step::Undo)];
-    (files, feed, change, prop::array::uniform3(any())).prop_map(
-        move |((rows, fewer, third), (classified, removed, removed_later), change, undone)| {
+    let purchases = prop::collection::vec(
+        (
+            prop_oneof![3 => Just(0_i64), 1 => Just(1)],
+            Just(1),
+            Just(false),
+        ),
+        1..3,
+    );
+    let sent = prop::option::of((purchases.prop_map(Step::Sync), prop::bool::ANY));
+    let order = (prop::bool::ANY, prop::array::uniform3(any()));
+    (files, feed, change, sent, order).prop_map(
+        move |(
+            (rows, fewer, third),
+            (classified, removed, removed_later),
+            change,
+            sent,
+            (fewer_first, undone),
+        )| {
             let fewer = 1 + fewer % (rows - 1);
+            let removed = removed % fewer;
+            let (first, second) = if fewer_first { (1, 0) } else { (0, 1) };
             let mut steps = vec![equal(rows), equal(fewer)];
             steps.extend(third.map(equal));
             steps.extend([
                 Step::Sync(vec![(0, 1, false); rows]),
                 Step::Classify(classified, false),
-                Step::Remove(removed % fewer),
-                Step::Exclude(0),
+                Step::Remove(removed),
+                Step::Exclude(first),
             ]);
-            steps.extend(removed_later.map(Step::Remove));
-            steps.push(Step::Exclude(1));
+            steps.extend(
+                removed_later.map(|later| Step::Remove((removed + 1 + later % (rows - 1)) % rows)),
+            );
+            steps.push(Step::Exclude(second));
             steps.extend(third.map(|_| Step::Exclude(2)));
-            let [first, others @ ..] = undone.map(Step::Include);
-            steps.extend([first, change]);
+            let (before, between) = match sent {
+                Some((sent, true)) => (Some(sent), None),
+                Some((sent, false)) => (None, Some(sent)),
+                None => (None, None),
+            };
+            let [undo, others @ ..] = undone.map(Step::Include);
+            steps.extend(before);
+            steps.extend([undo, change]);
+            steps.extend(between);
             steps.extend(others);
             steps
         },
     )
+}
+
+/// Whether a feed sends a purchase after an exclusion in `steps` and before a later undo of one.
+fn sends_before_an_undo(steps: &[Step]) -> bool {
+    steps
+        .iter()
+        .skip_while(|step| !matches!(step, Step::Exclude(_)))
+        .skip_while(|step| !matches!(step, Step::Sync(_)))
+        .any(|step| matches!(step, Step::Include(_)))
 }
 
 /// One step over purchases of one day that are nearly all equal, chosen from the steps that move a provider's links: the feeds of one account, files, exclusions and their undos, and a category to carry along.
@@ -7069,6 +7171,7 @@ fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_
     };
     let cases = config.cases;
     let moved_back = std::cell::Cell::new(0);
+    let sent_between = std::cell::Cell::new(0);
     let any_steps = (
         files_beside_a_feed(),
         prop::collection::vec(step_over_equal_purchases(), 2..9),
@@ -7077,8 +7180,10 @@ fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_
     let steps = prop_oneof![any_steps, exclusions_that_move_a_link()];
     let mut runner = proptest::test_runner::TestRunner::new(config);
     let result = runner.run(&steps, |steps| {
+        let sent = sends_before_an_undo(&steps);
         if every_order(steps)? {
             moved_back.set(moved_back.get() + 1);
+            sent_between.set(sent_between.get() + u32::from(sent));
         }
         Ok(())
     });
@@ -7090,6 +7195,12 @@ fn feeds_and_exclusions_over_equal_purchases_in_every_order_count_each_purchase_
     assert!(
         moved_back >= cases / 4,
         "the undo of an exclusion moved a link back in only {moved_back} of {cases} cases"
+    );
+    let sent_between = sent_between.get();
+    println!("the feed sent a purchase before an undo in {sent_between} of those cases");
+    assert!(
+        sent_between >= cases / 8,
+        "the feed sent a purchase before an undo in only {sent_between} of those cases"
     );
 }
 
@@ -7756,7 +7867,7 @@ fn sent_by(provided: &[Provided], feed: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 11 and 13); an exclusion or an undo the engine refuses changes nothing, and its hint counts each purchase as often (ADR-0006 decisions 13 and 17); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, except the older reports of the same purchase, by a removed connection or an ended feed, which go along at the corrected facts, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). A purchase the feed removes takes its older reports along, and one it sends again brings them back (ADR-0006 decision 14). The count also keeps within the bounds of [`check_bounds`], which do not depend on the engine's links as the exact count does: which older reports belong to a purchase is read from them. No pending transaction has a link from a file. Returns whether an exclusion moved a link that its undo moved back.
+/// Applies `steps` in order. After each step, for each amount and date, exactly as many transactions are counted as the live source that reports the most of them, so two real purchases stay two and one purchase is never counted twice (ADR-0006 decisions 6, 11 and 13); no exclusion is refused (ADR-0006 decision 17), and an undo the engine refuses changes nothing, and its hint counts each purchase as often (ADR-0006 decision 13); a provider's correction of a transaction another source links never rewrites it, so every other source's report stays as it was, except the older reports of the same purchase, by a removed connection or an ended feed, which go along at the corrected facts, and a correction rewrites only a transaction no other source links (ADR-0006 decision 14); and the pending line holds exactly the pending transactions a connection not removed still reports (ADR-0013 decision 13). For the link a correction moves off a transaction another source links, the transaction it lands on keeps its own category if it has one; otherwise it takes the category the transaction the link left held before the update (ADR-0006 decision 14). A transaction any other link of the provider moved to in the step keeps its own category, or else, when the copy it moved from is no longer counted, holds the one that copy ends the update with; no step stops counting a transaction with a category while it starts counting one with none of the same amount and day; and no transaction holds a category set by an undone batch (ADR-0006 decisions 6 and 11, ADR-0023 decision 28, ADR-0003 decision 5). A purchase the feed removes takes its older reports along, and one it sends again brings them back (ADR-0006 decision 14). The count also keeps within the bounds of [`check_bounds`], which do not depend on the engine's links as the exact count does: which older reports belong to a purchase is read from them. No pending transaction has a link from a file. Returns whether an exclusion moved a link that its undo moved back.
 fn every_order(steps: Vec<Step>) -> Result<bool, TestCaseError> {
     let mut moved_back = false;
     let setup = setup();
