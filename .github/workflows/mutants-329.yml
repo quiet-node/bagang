@@ -1,0 +1,36 @@
+name: Mutants of pull request 412
+on:
+  push:
+    branches: [trial/329-mutants]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RELATED: "storage::sync::tests::correct storage::accounts storage::sign_in storage::owner_undo ops::bank ops::tests"
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: List the mutants of the changed product lines
+        run: |
+          git diff 4b465b7 HEAD -- src ':(exclude)**/tests.rs' ':(exclude)**/tests/**' ':(exclude)src/storage/testing.rs' > "$RUNNER_TEMP/mutants.diff"
+          cargo mutants --list --in-diff "$RUNNER_TEMP/mutants.diff" > "$RUNNER_TEMP/list.txt"
+          echo "COUNT $(wc -l < "$RUNNER_TEMP/list.txt")"
+          cut -d: -f1 "$RUNNER_TEMP/list.txt" | sort | uniq -c
+          cat "$RUNNER_TEMP/list.txt"
+      - name: Time the related tests
+        run: |
+          time cargo test --locked --lib --no-run
+          time cargo test --locked --lib -- $RELATED
+          touch src/storage/sync/correct.rs
+          time cargo test --locked --lib --no-run
