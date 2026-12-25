@@ -1,0 +1,15 @@
+# TIE one identifier said under two names of an account, the second name came back: its own two purchases are both counted (without the tie: 9; main: 9)
+connection 1
+new 1 P0
+= 0
+sync 1 P0/a/9
+= 9
+open 0 1 S1
+sync 1 S1/a/9
+= 9
+open 0 1 S2
+sync 1 S2/b/9
+= 9
+open 0 1 S1
+sync 1 S1/a/9 S1/b/9
+= 18

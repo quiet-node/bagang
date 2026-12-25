@@ -24,8 +24,8 @@ def show(amt):
     p = amt >= PEND; amt -= PEND * p
     return '%d%s%s' % (cents(amt), '?' * p, '@1' if amt // DAY % 4 else '')
 REFUSE = int(os.environ.get('REFUSE', '1'))
-DUMB = int(os.environ.get('DUMB', '1'))
-MOMENT = int(os.environ.get('MOMENT', '1'))
+DUMB = int(os.environ.get('DUMB', '0'))
+MOMENT = int(os.environ.get('MOMENT', '0'))
 ALONG = int(os.environ.get('ALONG', '1'))
 WORD1 = int(os.environ.get('WORD1', '1'))   # a withdrawal is a live feed's word only when that feed's account holds the transaction
 RENEW = int(os.environ.get('RENEW', '0'))   # an identifier said again under a feed that came back is written down as a new report, for #375

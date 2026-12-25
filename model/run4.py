@@ -136,12 +136,18 @@ def main():
     pins = {}      # the rows known before the run: rule, kind of row and history, with every total
     if os.environ.get('PINS'):
         for line in open(os.environ['PINS']): x = json.loads(line); pins[(x['rule'], x['what'], '; '.join(x['log']))] = x['totals']
-    met, new_rows = set(), []
+    met, new_rows, same = set(), [], Counter()
+    rows, left_out = {'too low': set(), 'too high': set()}, Counter()      # the rules with a wrong total in this history, and how often only a rule without one piece has one
     def note(k, what, v, w):
+        if 'BELOW' in what: rows['too low'].add(k)
+        if what == 'account above the messages': rows['too high'].add(k)
         if pins and ('BELOW' in what or kind(w, k, what, v) == 'NOT EXPLAINED'):
             key = (k, what, '; '.join(w.log)); now = {r: {str(a): x for a, x in e.totals().items() if x} for r, e in w.eng.items()}
-            if pins.get(key) == now: met.add(key); return
+            if key in pins and all(now[r] == t for r, t in pins[key].items() if r in now): met.add(key); return
             if key not in new_rows: new_rows.append(key)
+        if 'BELOW' in what:
+            m, e = w.eng.get('main'), w.eng.get(k, next(iter(w.eng.values())))
+            if k != 'main': same['main the same' if m and m.totals() == e.totals() else 'main not the same' if m else 'after a correction, no main'] += 1
         q = (k, what, kind(w, k, what, v) + (', NOT ABOVE THE REAL PURCHASES' if 'above' in what and isinstance(v, tuple) and v[1] <= bought(w, v[0]) else '')); bad[q] += 1
         if 'BELOW' in what: low.add('; '.join(w.log))
         if os.environ.get('FOUND') and ('BELOW' in what or q[2] == 'NOT EXPLAINED') and (k, what, '; '.join(w.log)) not in seen:
@@ -152,7 +158,10 @@ def main():
         n += 1; ids.add(hash('; '.join(w.log)))
         held.update(x for x, y in kinds(w).items() if y)
         new = len(ids) > ACT['distinct']; ACT['distinct'] = len(ids)
+        for r in rows.values(): r.clear()
         c.look(w, note)
+        if new:
+            for how, r in rows.items(): left_out.update((x, how) for x in r if x.startswith('x-') and 'closed' not in r)
         if new: ACT.update({x for e in w.eng.values() for x in e.acted})
         if new and DUMP and any(DUMP in e.acted for e in w.eng.values()): print('ACTS', '; '.join(w.log))
     print(json.dumps({'mode': sys.argv[1:], 'refuse': c.T.__dict__.get('REFUSE') or os.environ.get('REFUSE', '1'), 'histories': n, 'distinct': len(ids), 'sec': round(time.time() - t0)}))
@@ -160,7 +169,9 @@ def main():
     print('acted in', json.dumps(ACT))
     print('second checker', json.dumps(c.TWO))
     print('BELOW THE BANK', sum(v for q, v in bad.items() if 'BELOW' in q[1] and q[0] != 'main'), '| main', sum(v for q, v in bad.items() if 'BELOW' in q[1] and q[0] == 'main'), '| NOT EXPLAINED', sum(v for q, v in bad.items() if q[2] == 'NOT EXPLAINED'))
-    print('HISTORIES BELOW', len(low))
+    print('HISTORIES BELOW', len(low), '| rows', dict(+same))
+    for x in c.RULES:
+        if x.startswith('x-'): print('LEFT OUT', x, '| too low only without it', left_out[x, 'too low'], '| too high only without it', left_out[x, 'too high'], '|')
     if pins:
         gone = sorted(set(pins) - met); print('PINNED', len(met), 'of', len(pins), '| NEW', len(new_rows), '| GONE', len(gone), '|')
         for word, rows in (('NEW', new_rows), ('GONE', gone)):

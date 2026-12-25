@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: model-375-fixed
+  group: model-375-slim
   cancel-in-progress: false
 jobs:
   sets:
@@ -14,12 +14,12 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 8
       matrix:
-        part: [fixed]
+        part: [faults, d, fixed, a, a2, b, c, c2]
     env: { PART: "${{ matrix.part }}", FOLLOW: "1", SWAP: "3", ALL: "1", PENDING: "0", CHANGE: "1", REFUSE: "2", RETURN: "1", FOUND: "1", COUNT: "1", ONCE: "2", WORD1: "1", OWNEND: "0", PYTHONDONTWRITEBYTECODE: "1" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - working-directory: model
-        run: bash sets.sh "$PART" 9000
+        run: bash sets.sh "$PART" 6000
