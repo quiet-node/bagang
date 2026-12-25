@@ -134,7 +134,7 @@ const EARLIER: [&str; 3] = [
     "bagang-before-restore-20240103T000000.000Z.db",
 ];
 
-/// A server with an earlier backup of each kind, a backup to restore outside its folders, and three keys created since, which only the write-ahead file of the database holds.
+/// A server with an earlier daily backup, the backups three earlier restores made, a backup to restore outside its folders, and three keys created since, which only the write-ahead file of the database holds.
 struct Setup {
     disk: Disk,
     folders: Folders,
@@ -253,13 +253,16 @@ fn refuses(operation: &str, fault: Fault) {
     setup.disk.fill();
     let answer = ask(&setup.folders, operation, &body);
     assert_disk_full(&answer, full);
-    let mut after = held(&setup.folders);
-    if fault == RESTORED {
-        // The backup made first is whole by then, and stays.
-        after
-            .backups
-            .retain(|path, _| before.backups.contains_key(path) || !is_before_restore(path));
-    }
+    let logged = logs(&setup.folders);
+    assert!(
+        logged.lines().any(|line| {
+            line.contains("the disk is full")
+                && (line.contains("No space left on device")
+                    || line.contains("database or disk is full"))
+        }),
+        "the log gives the reason: {logged}"
+    );
+    let after = held(&setup.folders);
     assert_same(&after.rows, &before.rows);
     assert_same(&after.backups, &before.backups);
     setup.assert_serves();
@@ -306,6 +309,11 @@ fn a_backup_says_the_disk_is_full_when_its_copy_cannot_be_synced() {
 #[test]
 fn a_backup_says_the_disk_is_full_when_its_copy_cannot_be_renamed() {
     refuses("backup", ("rename", "*/backups/bagang-backup-*.db"));
+}
+
+#[test]
+fn a_backup_says_the_disk_is_full_when_its_folder_cannot_be_synced() {
+    refuses("backup", ("sync", "*/data/backups"));
 }
 
 #[test]
@@ -378,6 +386,35 @@ fn a_restore_says_the_disk_is_full_when_its_first_backup_cannot_be_renamed() {
         "restore",
         ("rename", "*/backups/bagang-before-restore-*.db"),
     );
+}
+
+#[test]
+fn a_restore_says_the_disk_is_full_when_the_folder_of_its_first_backup_cannot_be_synced() {
+    refuses("restore", ("sync", "*/data/backups"));
+}
+
+#[test]
+fn restores_stopped_by_a_full_disk_take_no_place_among_the_backups_kept() {
+    let setup = Setup::new(RESTORED);
+    let before = held(&setup.folders);
+    setup.disk.fill();
+    for _ in 0..EARLIER.len() {
+        let answer = ask(&setup.folders, "restore", &setup.file());
+        assert_disk_full(&answer, &setup.folders.data);
+        assert_same(&held(&setup.folders).backups, &before.backups);
+    }
+    setup.disk.free();
+
+    let answer = ask(&setup.folders, "restore", &setup.file());
+    assert_eq!(answer.status, 200, "{answer:?}");
+    let kept: Vec<PathBuf> = held(&setup.folders)
+        .backups
+        .into_keys()
+        .filter(|path| is_before_restore(path))
+        .collect();
+    let earlier = EARLIER.map(|name| setup.folders.data.join("backups").join(name));
+    assert_eq!(kept.len(), EARLIER.len());
+    assert_eq!(kept[..2], earlier[1..], "the newest earlier ones are kept");
 }
 
 #[test]

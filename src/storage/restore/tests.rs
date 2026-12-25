@@ -1104,6 +1104,53 @@ async fn a_backup_with_a_changed_or_missing_object_of_the_engine_is_refused_and_
 }
 
 #[tokio::test]
+async fn a_backup_whose_batch_identifiers_leave_no_room_is_refused_and_nothing_changes() {
+    let setup = Setup::new().await;
+    for (n, sql) in [
+        "UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = 'batches'",
+        "UPDATE sqlite_sequence SET seq = 4611686018427387904 WHERE name = 'batches'",
+        "UPDATE sqlite_sequence SET seq = 'many' WHERE name = 'batches'",
+        "UPDATE sqlite_sequence SET seq = NULL WHERE name = 'batches'",
+        // SQLite goes on from the highest identifier in the table when that is above the sequence.
+        "INSERT INTO batches (id, created_at, actor, operation) VALUES (9223372036854775807, 0, 'owner', 'create_key');
+         UPDATE sqlite_sequence SET seq = 1 WHERE name = 'batches'",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("{n}.db"));
+        fs::copy(&setup.backup, &file).unwrap();
+        Connection::open(&file).unwrap().execute_batch(sql).unwrap();
+        let refused = |error: &RestoreError| matches!(error, RestoreError::NotABackup { file: named, reason } if *named == file && *reason == "its batch identifiers leave no room for new ones");
+        let error = setup.lost_connections(&file, None).await.unwrap_err();
+        assert!(refused(&error), "{sql}: {error}");
+        let error = setup.restore(&file).await.unwrap_err();
+        assert!(refused(&error), "{sql}: {error}");
+        assert!(
+            !setup.backups().exists(),
+            "no backup is made before a refusal"
+        );
+    }
+    create_key(&setup.database, "after-refusal", 3)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_backup_with_the_highest_batch_identifier_accepted_is_restored_and_takes_changes() {
+    let setup = Setup::new().await;
+    Connection::open(&setup.backup)
+        .unwrap()
+        .execute_batch(
+            "UPDATE sqlite_sequence SET seq = 4611686018427387903 WHERE name = 'batches'",
+        )
+        .unwrap();
+    setup.restore(&setup.backup).await.unwrap();
+    create_key(&setup.database, "after", 3).await.unwrap();
+}
+
+#[tokio::test]
 async fn the_backup_is_checked_with_its_schema_untrusted() {
     let setup = Setup::new().await;
     let checked = setup.database.check(&setup.backup, None).unwrap();
