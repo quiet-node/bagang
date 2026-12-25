@@ -1,10 +1,12 @@
-//! Offline tests of the live runs' own steps against a stand-in for Plaid: the by-hand sign-in and repair through the server's watch, waiting for a sign-in to end, the removal at a run's end, the legs that try again, how the first sync and a pending transaction that posts judge the transactions the engine refuses, and how the sync after a restore judges what is counted. No test here calls the network or reads a real key.
+//! Offline tests of the live runs' own steps against a stand-in for Plaid: the connections a new owner tries first, the by-hand sign-in and repair through the server's watch, waiting for a sign-in to end, the removal at a run's end, the legs that try again, how the first sync and a pending transaction that posts judge the transactions the engine refuses, and how the sync after a restore judges what is counted. No test here calls the network or reads a real key.
 
 use super::{FIRST_SYNC_TRIES, Live, POST_TRIES, Pace, report};
 use crate::key_file::PlaidKeys;
 use crate::plaid::Environment;
-use crate::plaid::sandbox::{Fail, Leg};
-use crate::plaid::tests::{ACCESS_TOKEN, CLIENT_ID, Fake, Reply, SECRET, fixture, serve};
+use crate::plaid::sandbox::{Fail, Leg, OWNER_TRIAL};
+use crate::plaid::tests::{
+    ACCESS_TOKEN, CLIENT_ID, Fake, Reply, Request, SECRET, fixture, serve, serve_by_path,
+};
 use crate::secret::Secret;
 use crate::storage::testing::{add_account, add_connection, add_transaction, repair_times};
 use crate::storage::{HeldConnection, NewSignIn, SignIn, SignInKind};
@@ -261,6 +263,98 @@ async fn a_first_sync_goes_on_after_a_passing_refusal_and_passes() {
     add_account(&live.path, connection, "acc-1");
     live.first_sync(connection).await.unwrap();
     assert_eq!(fake.requests().len(), 2);
+}
+
+/// Each connection a new owner tries first, against Plaid's answers to its connect, then `sync` and `removal`: what the leg returns, and the requests it made. The server's watch reads the session once when it starts, at no fixed place among the other requests, so each path has its answer and those reads are left out.
+async fn trials(
+    sync: impl Fn() -> Reply,
+    removal: impl Fn() -> Reply,
+) -> Vec<(Result<usize, Fail>, Vec<Request>)> {
+    let mut trials = Vec::new();
+    for (_, login) in OWNER_TRIAL {
+        let fake = serve_by_path(vec![
+            ("/link/token/create", created(LATER)),
+            (
+                "/link/token/get",
+                Reply::ok(fixture("link_token_get_waiting.json")),
+            ),
+            (
+                "/sandbox/public_token/create",
+                Reply::ok(r#"{"public_token": "public-sandbox-1", "request_id": "request-1"}"#),
+            ),
+            (
+                "/item/public_token/exchange",
+                Reply::ok(fixture("item_public_token_exchange.json")),
+            ),
+            ("/accounts/get", Reply::ok(fixture("accounts_get.json"))),
+            ("/transactions/sync", sync()),
+            ("/item/remove", removal()),
+        ])
+        .await;
+        // The watch waits longer than the test after its first read, as in the round trip.
+        let pace = Pace {
+            watch: Duration::from_secs(3600),
+            ..FAST
+        };
+        let mut live = Live::with(fake.client(), pace, |_| {}).unwrap();
+        let refused = live.trial(login).await;
+        let mut requests = fake.requests();
+        requests.retain(|request| request.path != "/link/token/get");
+        trials.push((refused, requests));
+    }
+    trials
+}
+
+#[tokio::test]
+async fn a_trial_connects_its_bank_counts_the_refused_amounts_and_removes_the_connection() {
+    let bought = |id, amount| transaction(id, amount, false).replace("acc-1", "account-checking-1");
+    let trials = trials(
+        || page(&[bought("tx-1", "12.34"), bought("tx-2", "12.3456")], &[]),
+        || Reply::ok(fixture("item_remove.json")),
+    )
+    .await;
+    let mut banks = Vec::new();
+    for (refused, requests) in trials {
+        assert_eq!(refused.unwrap(), 1);
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/link/token/create",
+                "/sandbox/public_token/create",
+                "/item/public_token/exchange",
+                "/accounts/get",
+                "/transactions/sync",
+                "/item/remove"
+            ]
+        );
+        assert_eq!(
+            requests[1].body["options"]["override_username"],
+            "user_good"
+        );
+        assert_eq!(
+            requests[5].body["access_token"],
+            "access-token-placeholder-1"
+        );
+        banks.push(requests[1].body["institution_id"].clone());
+    }
+    assert_eq!(banks, ["ins_109508", "ins_127287"]);
+}
+
+#[tokio::test]
+async fn a_trial_whose_sync_is_refused_names_that_refusal_and_still_removes_the_connection() {
+    for (refused, requests) in trials(invalid, || Reply::ok(fixture("item_remove.json"))).await {
+        assert_eq!(refused.unwrap_err().code(), "INVALID_FIELD");
+        assert_eq!(requests.last().unwrap().path, "/item/remove");
+    }
+}
+
+#[tokio::test]
+async fn a_trial_whose_connection_is_not_removed_fails() {
+    let bought = transaction("tx-1", "12.34", false).replace("acc-1", "account-checking-1");
+    for (refused, _) in trials(|| page(std::slice::from_ref(&bought), &[]), invalid).await {
+        assert_eq!(refused.unwrap_err().code(), "INVALID_FIELD");
+    }
 }
 
 /// The first sync of `replies`, with the account `acc-1` stored, and how many requests it made.
