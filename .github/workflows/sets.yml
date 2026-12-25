@@ -1,0 +1,25 @@
+name: Independent sets of the account rule
+on:
+  push:
+    branches: [throwaway/375-model]
+    paths: ['.github/workflows/sets.yml']
+permissions:
+  contents: read
+  actions: read
+env: { FOLLOW: "1", SWAP: "3", ALL: "1", PENDING: "0", CHANGE: "1", REFUSE: "2", RETURN: "1", FOUND: "1", COUNT: "1", ONCE: "2", WORD1: "1", OWNEND: "0", PYTHONDONTWRITEBYTECODE: "1" }
+jobs:
+  sets:
+    name: long runs (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        part: [fixed, a, a2, b, c, c2, j432]
+    env: { PART: "${{ matrix.part }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - working-directory: model
+        run: bash sets.sh "$PART" 6000
