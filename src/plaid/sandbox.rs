@@ -22,14 +22,45 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// The one institution Plaid's Sandbox documents for test sign-ins: First Platypus Bank, which needs no OAuth.
-const INSTITUTION: &str = "ins_109508";
+/// First Platypus Bank, the institution Plaid's Sandbox documents for test sign-ins, which needs no OAuth.
+const FIRST_PLATYPUS_BANK: &str = "ins_109508";
 
-/// The Sandbox user whose transactions change on each refresh: some pending transactions post, and new pending ones appear.
-const DYNAMIC_USER: &str = "user_transactions_dynamic";
+/// Plaid's test user of the README's first connection.
+const GOOD_USER: &str = "user_good";
 
-/// The dynamic user signs in with any password that is not blank.
-const DYNAMIC_PASSWORD: &str = "pass_good";
+/// The password of `user_good`. The dynamic user signs in with any password that is not blank.
+const PASSWORD: &str = "pass_good";
+
+/// A bank and a user of the Sandbox that a connection is made for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TestLogin {
+    institution: &'static str,
+    username: &'static str,
+}
+
+/// The user whose transactions change on each refresh: some pending transactions post, and new pending ones appear.
+pub(crate) const DYNAMIC: TestLogin = TestLogin {
+    institution: FIRST_PLATYPUS_BANK,
+    username: "user_transactions_dynamic",
+};
+
+/// What a new owner connects to try Bagang, each with the leg that reports it: the README's test login, then the same user at Platypus OAuth Bank, which signs in on a page of its own.
+pub(crate) const OWNER_TRIAL: [(Leg, TestLogin); 2] = [
+    (
+        Leg::TrialBank,
+        TestLogin {
+            institution: FIRST_PLATYPUS_BANK,
+            username: GOOD_USER,
+        },
+    ),
+    (
+        Leg::TrialOauthBank,
+        TestLogin {
+            institution: "ins_127287",
+            username: GOOD_USER,
+        },
+    ),
+];
 
 /// Each field whose text is a token or an identifier, and the kind its placeholder is named for. One original keeps one placeholder wherever it stands, so a transaction and its posted copy stay linked, and so do an account and a session's account, and a merchant and a counterparty. A code of Plaid's public category list, such as `category_id`, names no connection and is kept.
 const FIELDS: [(&str, &str); 17] = [
@@ -495,14 +526,17 @@ impl PlaidClient {
         }
     }
 
-    /// Makes a Sandbox connection of the dynamic user at First Platypus Bank, with no sign-in page, and returns its public token, as a finished connect session gives one.
-    pub(crate) async fn sandbox_public_token(&self) -> Result<Secret, PlaidError> {
+    /// Makes a Sandbox connection for `login`, with no sign-in page, and returns its public token, as a finished connect session gives one.
+    pub(crate) async fn sandbox_public_token(
+        &self,
+        login: TestLogin,
+    ) -> Result<Secret, PlaidError> {
         let request = PublicTokenRequest {
-            institution_id: INSTITUTION,
+            institution_id: login.institution,
             initial_products: ["transactions"],
             options: PublicTokenOptions {
-                override_username: DYNAMIC_USER,
-                override_password: DYNAMIC_PASSWORD,
+                override_username: login.username,
+                override_password: PASSWORD,
                 transactions: TransactionsOptions {
                     days_requested: HISTORY_DAYS,
                 },
@@ -625,6 +659,8 @@ pub(crate) enum Leg {
     UnreadableCause,
     UnreadableCauseCount,
     RefusedSubCent,
+    TrialBank,
+    TrialOauthBank,
     Remove,
     Record,
 }
@@ -644,6 +680,8 @@ impl Leg {
             Self::UnreadableCause => "unreadable_cause",
             Self::UnreadableCauseCount => "unreadable_cause_count",
             Self::RefusedSubCent => "refused_sub_cent",
+            Self::TrialBank => "trial_bank",
+            Self::TrialOauthBank => "trial_oauth_bank",
             Self::Remove => "remove",
             Self::Record => "record",
         }
@@ -661,14 +699,18 @@ pub(crate) fn line<T>(leg: Leg, result: &Result<T, Fail>) -> String {
 /// The line a first sync prints, then, when it passed and refused any transaction, `LEG refused_sub_cent ok N_<count>`: how many amounts it refused for a digit other than `0` past their second decimal place, as ADR-0023 decision 24 requires.
 pub(crate) fn first_sync_lines(result: &Result<usize, Fail>) -> Vec<String> {
     let mut lines = vec![line(Leg::FirstSync, result)];
-    if let Ok(refused @ 1..) = result {
-        lines.push(format!(
-            "LEG {} ok {}",
-            Leg::RefusedSubCent.name(),
-            count_code(*refused)
-        ));
+    if let Ok(1..) = result {
+        lines.push(counted_line(Leg::RefusedSubCent, result));
     }
     lines
+}
+
+/// The line of a leg that counts: `LEG <name> ok N_<count>`, or `LEG <name> fail <CODE>`.
+pub(crate) fn counted_line(leg: Leg, result: &Result<usize, Fail>) -> String {
+    match result {
+        Ok(count) => format!("{} {}", line(leg, result), count_code(*count)),
+        Err(_) => line(leg, result),
+    }
 }
 
 /// The `count` transactions one sync skipped as unreadable, judged against `causes`, the causes its own pages show: `count` when each is refused for an amount with a digit other than `0` past its second decimal place, which ADR-0023 decision 24 requires. Otherwise the failure names why: the first cause in sorted order that is not such a refusal; `UNREADABLE_UNKNOWN` when the pages show fewer refusals than the engine counted; or `UNREADABLE_NOT_SKIPPED` when they show more, so the engine read a transaction the pages show it must refuse.
