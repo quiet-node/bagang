@@ -1248,12 +1248,13 @@ async fn an_upgrade_step_without_a_batch_identifier_to_give_changes_nothing_and_
 }
 
 #[tokio::test]
-async fn a_restore_that_writes_no_batch_needs_no_batch_identifier() {
+async fn a_restore_with_no_key_to_carry_and_no_batch_identifier_left_changes_nothing_and_blames_no_full_disk()
+ {
+    // The restore opens its own batch before it knows whether the batch will hold a change.
     for sql in NO_BATCH_LEFT {
         let setup = Setup::new().await;
         damage(&setup.backup, sql);
-        let restored = setup.restore(&setup.backup).await;
-        assert!(restored.is_ok(), "{sql}: {restored:?}");
+        assert_no_batch_is_no_full_disk(&setup, &setup.backup, sql).await;
     }
 }
 

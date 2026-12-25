@@ -1,11 +1,13 @@
 //! A backup, the check before a restore, and a restore on a disk that is full (issue #392).
 //!
-//! The tests that fill a disk mount a small one of their own (`SmallDisk`), which they do only on GitHub's Linux machine. They leave a little more room at each step until the command succeeds. That reaches the writes by SQLite and the check of the free space before the backup is copied; `tests/engine/disk_full.rs` fills the disk at each of the other writes.
+//! The tests that fill a disk mount a small one of their own (`SmallDisk`), which they do only on GitHub's Linux machine. All but one leave a little more room at each step until the command succeeds. That reaches the writes by SQLite and the check of the free space before the backup is copied; `tests/engine/disk_full.rs` fills the disk at each of the other writes.
 
 use super::backup::{Kind, back_up};
+use super::connection::{self, Role};
 use super::testing::{StoredBatch, batches, entry_values, key_hashes, marked_folder};
 use super::{
     Actor, DATABASE_FILE, Database, KeyKind, Mode, NewBatch, Opened, Operation, StorageError, open,
+    upgrade,
 };
 use crate::ops::OpError;
 use crate::testing::SmallDisk;
@@ -351,19 +353,46 @@ async fn a_restore_whose_upgrade_of_the_copy_fills_the_disk_says_so() {
     };
     let elsewhere = tempfile::tempdir().unwrap();
     let older = elsewhere.path().join("older.db");
-    drop(marked_folder(&older));
+    // The upgrade ends every duplicate mark and writes a journal entry for each. For this many it needs more room than the check before the copy asks for, which is the size of the current database.
+    marked_folder(&older)
+        .execute_batch(
+            "WITH RECURSIVE marks (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM marks WHERE n < 10000)
+             INSERT INTO transactions (account_id, amount, posted_date, description, state, duplicate_of_id)
+             SELECT 1, 100, '2026-12-03', 'C', 'posted', 1 FROM marks",
+        )
+        .unwrap();
     let backup = back_up(&older, &elsewhere.path().join("older"), Kind::Daily, now()).unwrap();
     let start = Start {
         backup: fs::read(backup).unwrap(),
-        ..Start::new().await
+        ..Start::new().await.stopped()
     };
     let place = restore_on(&disk, elsewhere.path(), &start);
-    // The copy just fits at the second step, so the write refused then is the upgrade, the first one to the copy. It runs the step that ends the duplicate marks and writes a batch.
-    let least = (start.backup.len() - STEP) as u64;
-    let expected = [(OWN, NO_ROOM), (OWN, SQLITE_FULL)];
-    place
-        .fill(&disk, &start, Run::Restore, least, &expected)
-        .await;
+    place.lay(&start);
+    let database = ready(&place.file());
+    let before = place.held();
+    disk.leave((start.backup.len() + start.database.len()) as u64);
+    let (answer, error) = place.run(Run::Restore, &database).await.unwrap_err();
+    assert_eq!(answer.code(), "disk_full", "{error}");
+    assert!(
+        error.starts_with(OWN) && error.contains(SQLITE_FULL),
+        "{error}"
+    );
+    assert_eq!(place.held(), before);
+
+    // The restore's own steps by hand in the same room: the copy fits and opens, and its upgrade is the write that is refused.
+    close(&database);
+    let copy = place.data.join("copy.db");
+    fs::write(&copy, &start.backup).unwrap();
+    let mut conn = connection::open(&copy, Role::Writer).unwrap();
+    let refused = upgrade::run(&mut conn, upgrade::STEPS).unwrap_err();
+    assert!(refused.is_disk_full(), "{refused:?}");
+    drop(conn);
+    fs::remove_file(&copy).unwrap();
+
+    disk.clear();
+    let database = ready(&place.file());
+    place.run(Run::Restore, &database).await.unwrap();
+    close(&database);
 }
 
 #[tokio::test]
