@@ -68,6 +68,13 @@ pub(crate) enum BackupError {
         #[source]
         source: std::io::Error,
     },
+    /// The disk that holds `folder` filled up, so no backup was made.
+    #[error("there is not enough free space in {}", folder.display())]
+    DiskFull {
+        folder: PathBuf,
+        #[source]
+        source: StorageError,
+    },
     #[error("the new backup failed its check, so it was removed")]
     CheckFailed,
     #[error(transparent)]
@@ -95,6 +102,16 @@ pub(crate) fn back_up(
         folder: folder.to_path_buf(),
         source,
     };
+    let not_written = |source: StorageError| {
+        if source.is_disk_full() {
+            BackupError::DiskFull {
+                folder: folder.to_path_buf(),
+                source,
+            }
+        } else {
+            source.into()
+        }
+    };
     match fs::DirBuilder::new().mode(0o700).create(folder) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -103,12 +120,13 @@ pub(crate) fn back_up(
     let name = kind.file_name(now);
     let file = folder.join(&name);
     let temporary = Temporary::create(&file).map_err(unreachable)?;
-    copy(database, &temporary.0)?;
+    copy(database, &temporary.0).map_err(not_written)?;
     check(&temporary.0)?;
     fs::File::open(&temporary.0)
         .and_then(|copy| copy.sync_all())
-        .map_err(internal)?;
-    fs::rename(&temporary.0, &file).map_err(internal)?;
+        .and_then(|()| fs::rename(&temporary.0, &file))
+        .map_err(|error| not_written(StorageError::Internal(Box::new(error))))?;
+    // The backup is in place by now, so a failure here is not a disk that stopped it.
     sync_folder(folder)?;
     prune(folder, kind, &name);
     Ok(file)
@@ -179,7 +197,7 @@ pub(crate) fn remove_temporary(folder: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// A temporary file, removed when dropped unless it was renamed away first.
+/// A temporary file, removed when dropped unless it was renamed away first, with the files SQLite makes beside it while it is written as a database.
 pub(super) struct Temporary(pub(super) PathBuf);
 
 impl Temporary {
@@ -204,20 +222,22 @@ impl Temporary {
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        // After the rename the file is gone, and there is nothing to remove.
-        let _ = fs::remove_file(&self.0);
+        // After the rename the file is gone, and there is nothing to remove. A failure is left alone, so that it does not hide why the file was given up.
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let mut name = self.0.clone().into_os_string();
+            name.push(suffix);
+            let _ = fs::remove_file(name);
+        }
     }
 }
 
 /// Copies the database into the empty file `into` on a read-only connection of its own. The copy holds every change committed when it began.
-fn copy(database: &Path, into: &Path) -> Result<(), BackupError> {
+fn copy(database: &Path, into: &Path) -> Result<(), StorageError> {
     let into = into
         .to_str()
         .ok_or_else(|| StorageError::Internal("a backup path is not UTF-8".into()))?;
     let source = connection::open(database, Role::Reader)?;
-    source
-        .execute("VACUUM INTO ?1", [into])
-        .map_err(StorageError::from)?;
+    source.execute("VACUUM INTO ?1", [into])?;
     Ok(())
 }
 

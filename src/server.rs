@@ -424,6 +424,7 @@ fn http_status(error: &OpError) -> StatusCode {
         OpError::TimedOut | OpError::BackupsUnreachable { .. } | OpError::DatabaseNewer { .. } => {
             StatusCode::SERVICE_UNAVAILABLE
         }
+        OpError::DiskFull { .. } => StatusCode::INSUFFICIENT_STORAGE,
     }
 }
 

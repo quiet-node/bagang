@@ -1,10 +1,12 @@
 //! The owner's restore command (ADR-0025 decisions 3 and 20, ADR-0017 decision 15, ADR-0007 decision 10).
 
 use super::keys::KeyEntry;
-use super::{BeforeChange, Caller, OpError, gone, owner_only};
+use super::{BeforeChange, Caller, OpError, OpenSignIn, gone, owner_only};
 use crate::key_file;
 use crate::plaid::Environment;
-use crate::storage::{BEFORE_RESTORE_KEPT, ConnectionId, Database, LostConnection, StorageError};
+use crate::storage::{
+    BEFORE_RESTORE_KEPT, ConnectionId, Database, LostConnection, RestoreError, StorageError,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -49,16 +51,20 @@ pub(crate) struct RestoreDone {
     pub(crate) bank_keys_warning: Option<&'static str>,
 }
 
-/// Checks the backup as a restore of it would, except that a cancelled bank sign-in of another Plaid environment is left to the restore, which knows the time, and names every provider connection made after the backup, which the restore would lose. It changes nothing. An owner command, which the restore command runs before the restore.
+/// Checks the backup as a restore of it would, except that a cancelled bank sign-in of another Plaid environment is left to the restore, and names every provider connection made after the backup, which the restore would lose. It changes nothing. `now` decides the hint of a refusal by an open bank sign-in. An owner command, which the restore command runs before the restore.
 pub(crate) async fn check_restore(
     database: &Arc<Database>,
     caller: Caller,
     request: RestoreRequest,
     data_dir: &Path,
+    now: jiff::Timestamp,
 ) -> Result<RestoreCheck, OpError> {
     owner_only(&caller)?;
     let keys = stored_environment(data_dir)?;
-    let lost_connections = database.lost_connections(&request.file, keys).await?;
+    let lost_connections = match database.lost_connections(&request.file, keys).await {
+        Ok(lost) => lost,
+        Err(error) => return Err(refusal(database, error, now).await),
+    };
     Ok(RestoreCheck {
         lost_connections,
         notice: lost_notice(),
@@ -78,7 +84,7 @@ pub(crate) async fn restore(
     // Held until the restored database is in place, so no keys of another environment are stored meanwhile.
     let _turn = database.environment_turn().await;
     let environment = stored_environment(data_dir)?;
-    let restored = database
+    let restored = match database
         .restore(
             &request.file,
             backups,
@@ -86,7 +92,11 @@ pub(crate) async fn restore(
             &request.lose_connections,
             now,
         )
-        .await?;
+        .await
+    {
+        Ok(restored) => restored,
+        Err(error) => return Err(refusal(database, error, now).await),
+    };
     let (keys, connections) = database
         .read(|reader| {
             Ok::<_, StorageError>((reader.active_keys()?, reader.live_connection_count()?))
@@ -102,6 +112,19 @@ pub(crate) async fn restore(
         notice: NOTICE,
         bank_keys_warning: (environment.is_none() && connections > 0).then_some(NO_BANK_KEYS),
     })
+}
+
+/// The error of a refused check or restore. For one refused by an open bank sign-in it reads where that sign-in stands at `now`, which decides its hint.
+async fn refusal(database: &Database, error: RestoreError, now: jiff::Timestamp) -> OpError {
+    let RestoreError::SignInWaiting { id } = error else {
+        return error.into();
+    };
+    let session = database.read(move |reader| reader.sign_in(id)).await;
+    let stands = match session {
+        Ok(Ok(Some(session))) => OpenSignIn::of(&session, now),
+        _ => None,
+    };
+    OpError::SignInWaiting { id, stands }
 }
 
 /// The environment of the Plaid keys stored in `data_dir`, if any. A key file that cannot be read refuses the restore, since its environment is unknown.

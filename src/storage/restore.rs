@@ -62,6 +62,13 @@ pub(crate) enum RestoreError {
         named_connections(connections)
     )]
     LosesConnections { connections: Vec<ConnectionId> },
+    /// The disk that holds the data folder, `folder`, has no room for the restore, so nothing was changed. A full disk that stops the backup made first is [`BackupError::DiskFull`].
+    #[error("there is not enough free space in {}", folder.display())]
+    DiskFull {
+        folder: PathBuf,
+        #[source]
+        source: StorageError,
+    },
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -180,7 +187,9 @@ impl Database {
         let from = open_backup(backup, &[&self.path, Path::new(&shared)])?;
         let length = stated_length(backup, &from)?;
         let current = fs::metadata(&self.path).map_err(internal)?.len();
-        let copy = Temporary::create(&self.path).map_err(internal)?;
+        let not_written =
+            |error: std::io::Error| self.not_written(StorageError::Internal(Box::new(error)));
+        let copy = Temporary::create(&self.path).map_err(not_written)?;
         let mut into = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -188,14 +197,25 @@ impl Database {
             .map_err(internal)?;
         let disk = rustix::fs::fstatvfs(&into).map_err(|error| internal(error.into()))?;
         if length.saturating_add(current) > disk.f_bavail.saturating_mul(disk.f_frsize) {
-            return Err(StorageError::Internal(
-                "the disk has no room for a copy of the backup".into(),
-            )
-            .into());
+            return Err(not_written(std::io::Error::new(
+                ErrorKind::StorageFull,
+                "the disk has no room for a copy of the backup",
+            )));
         }
-        std::io::copy(&mut from.take(length), &mut into).map_err(internal)?;
+        std::io::copy(&mut from.take(length), &mut into).map_err(not_written)?;
         stated_length(backup, &into)?;
         Ok(copy)
+    }
+
+    /// The failure `source` of a write in the data folder before the restored database is put in place: a full disk names the folder.
+    fn not_written(&self, source: StorageError) -> RestoreError {
+        match self.path.parent() {
+            Some(folder) if source.is_disk_full() => RestoreError::DiskFull {
+                folder: folder.to_path_buf(),
+                source,
+            },
+            _ => source.into(),
+        }
     }
 
     /// Checks the backup at `backup` by reading `read`, a copy of it, and refuses one holding a provider connection, one still to be removed at Plaid, or a cancelled bank sign-in that may still make one, of another environment than `keys`, that of the stored Plaid keys. With no keys stored, it compares with what the restore carries over instead, so one database never holds both environments. A cancelled bank sign-in may still make a connection when its address expires after `since`; with none given, no cancelled one is compared. Returns a read-only connection to `read`.
@@ -282,10 +302,10 @@ impl Database {
                 connections: unaccepted,
             });
         }
-        prepare(&prepared.0, &carried, now, self.steps)?;
+        prepare(&prepared.0, &carried, now, self.steps).map_err(|error| self.not_written(error))?;
         fs::File::open(&prepared.0)
             .and_then(|file| file.sync_all())
-            .map_err(internal)?;
+            .map_err(|error| self.not_written(StorageError::Internal(Box::new(error))))?;
         // Last before the rename: the backup's own prune may remove the oldest earlier backup, which can be the file just restored, already copied.
         let before_restore = safety_backup(&self.path, backups, data, Kind::BeforeRestore, now)?;
         replace(&self.path, &prepared.0)?;

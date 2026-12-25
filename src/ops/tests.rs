@@ -51,6 +51,9 @@ fn every_error() -> Vec<OpError> {
         OpError::BackupsUnreachable {
             folder: PathBuf::from("/Volumes/backup-disk"),
         },
+        OpError::DiskFull {
+            folder: PathBuf::from("/Volumes/backup-disk"),
+        },
         OpError::BackupInvalid {
             file: PathBuf::from("/tmp/notes.txt"),
             reason: "it is not a database",
@@ -127,7 +130,10 @@ fn every_error() -> Vec<OpError> {
             held: Environment::Sandbox,
         },
         OpError::PlaidKeysMissing,
-        OpError::SignInWaiting { id: SignInId(1) },
+        OpError::SignInWaiting {
+            id: SignInId(1),
+            stands: None,
+        },
         OpError::SignInNotFound,
         OpError::SignInNotWaiting {
             id: SignInId(1),
@@ -256,6 +262,7 @@ fn every_error() -> Vec<OpError> {
             | OpError::VersionMissing { .. }
             | OpError::VersionMismatch { .. }
             | OpError::BackupsUnreachable { .. }
+            | OpError::DiskFull { .. }
             | OpError::BackupInvalid { .. }
             | OpError::BackupNewer { .. }
             | OpError::BackupEnvironmentMismatch { .. }
@@ -377,6 +384,7 @@ fn codes_are_stable() {
             "connection_removed",
             "currency_not_usd",
             "database_newer",
+            "disk_full",
             "duplicate_of_itself",
             "exclusion_would_count_twice",
             "file_refused",
@@ -745,6 +753,21 @@ async fn a_backup_to_a_folder_that_cannot_be_reached_is_refused_with_its_code() 
 }
 
 #[test]
+fn a_full_disk_names_its_folder_and_what_to_do() {
+    let error = OpError::DiskFull {
+        folder: PathBuf::from("/Volumes/backup-disk"),
+    };
+    assert_eq!(
+        error.to_string(),
+        "there is not enough free space in /Volumes/backup-disk, so nothing was changed"
+    );
+    assert_eq!(
+        error.hint(),
+        "free space on the disk that holds this folder, then run the command again"
+    );
+}
+
+#[test]
 fn a_backup_error_maps_to_its_code() {
     let code = |error: BackupError| OpError::from(error).code();
     assert_eq!(
@@ -753,6 +776,20 @@ fn a_backup_error_maps_to_its_code() {
             source: std::io::ErrorKind::NotFound.into(),
         }),
         "backups_unreachable"
+    );
+    assert_eq!(
+        code(BackupError::Unreachable {
+            folder: PathBuf::from("/x"),
+            source: std::io::ErrorKind::StorageFull.into(),
+        }),
+        "disk_full"
+    );
+    assert_eq!(
+        code(BackupError::DiskFull {
+            folder: PathBuf::from("/x"),
+            source: StorageError::Internal("disk".into()),
+        }),
+        "disk_full"
     );
     assert_eq!(code(BackupError::CheckFailed), "internal");
     assert_eq!(
@@ -877,6 +914,12 @@ fn a_restore_error_maps_to_its_code() {
         code(RestoreError::SignInWaiting { id: SignInId(4) }),
         "sign_in_waiting"
     );
+    let unread = OpError::from(RestoreError::SignInWaiting { id: SignInId(4) }).hint();
+    assert!(
+        unread.starts_with("look first with bagang sync-status --owner"),
+        "{unread}"
+    );
+    assert!(!unread.contains("same command"), "{unread}");
     assert_eq!(
         code(RestoreError::LosesConnections {
             connections: vec![ConnectionId(4)],
@@ -886,6 +929,13 @@ fn a_restore_error_maps_to_its_code() {
     assert_eq!(
         code(RestoreError::Backup(BackupError::CheckFailed)),
         "internal"
+    );
+    assert_eq!(
+        code(RestoreError::DiskFull {
+            folder: PathBuf::from("/x"),
+            source: StorageError::Internal("disk".into()),
+        }),
+        "disk_full"
     );
     assert_eq!(
         code(RestoreError::Storage(StorageError::Internal("disk".into()))),
@@ -1100,6 +1150,7 @@ async fn run(
                     lose_connections: Vec::new(),
                 },
                 data_dir(backups),
+                now,
             )
             .await
             .map(drop)

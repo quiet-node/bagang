@@ -278,9 +278,17 @@ pub(crate) enum StorageError {
 
 impl StorageError {
     /// Whether this failure is a write that found no room left on its disk, as the operating system or SQLite reports it. Any other failed write is not, such as one over a size limit or without permission.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called from #392"))]
     fn is_disk_full(&self) -> bool {
-        false
+        let Self::Internal(source) = self else {
+            return false;
+        };
+        let full = Some(rusqlite::ErrorCode::DiskFull);
+        source
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::StorageFull)
+            || source
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(|error| error.sqlite_error_code() == full)
     }
 }
 

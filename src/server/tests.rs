@@ -212,6 +212,12 @@ async fn each_code_has_its_status() {
             StatusCode::SERVICE_UNAVAILABLE,
         ),
         (
+            OpError::DiskFull {
+                folder: "/Volumes/backup-disk".into(),
+            },
+            StatusCode::INSUFFICIENT_STORAGE,
+        ),
+        (
             OpError::BackupInvalid {
                 file: "/tmp/notes.txt".into(),
                 reason: "it is not a database",

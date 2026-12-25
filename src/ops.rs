@@ -26,9 +26,9 @@ pub(crate) use accounts::{
 };
 pub(crate) use backup::{BackupRequest, backup};
 pub(crate) use bank::{
-    AnswerSignInRequest, ConnectBankRequest, RemoveConnectionRequest, RepairConnectionRequest,
-    Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in, connect_bank,
-    remove_connection, repair_connection, settle, sign_in,
+    AnswerSignInRequest, ConnectBankRequest, OpenSignIn, RemoveConnectionRequest,
+    RepairConnectionRequest, Settled, SignInAnswer, SignInRequest, answer_sign_in, cancel_sign_in,
+    connect_bank, remove_connection, repair_connection, settle, sign_in,
 };
 pub(crate) use categories::{Change, EditCategoriesRequest, HeldRequest, edit_categories};
 pub(crate) use categories_and_rules::{CategoriesRequest, categories_and_rules};
@@ -63,7 +63,7 @@ use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
     BackupError, BatchId, CategoryId, CategoryRequestId, ConnectionId, CountedTwice, Database,
     ImportId, Job, KeyId, KeyKind, NewerDatabase, RequestState, RestoreError, RuleId, SafetyBackup,
-    SignInId, SignInState, StorageError, TransactionId, named_connections,
+    SignInId, SignInKind, SignInState, StorageError, TransactionId, named_connections,
 };
 use std::path::PathBuf;
 
@@ -279,6 +279,9 @@ pub(crate) enum OpError {
     /// The backups folder cannot be reached, so no backup was made (ADR-0017 decision 14).
     #[error("the backups folder {} cannot be reached", folder.display())]
     BackupsUnreachable { folder: PathBuf },
+    /// The disk that holds `folder` is too full for a backup, the check before a restore, or a restore.
+    #[error("there is not enough free space in {}, so nothing was changed", folder.display())]
+    DiskFull { folder: PathBuf },
     /// The file named for a restore is not a backup made by this engine (ADR-0017 decision 5).
     #[error("{} is not a backup made by this engine: {reason}", file.display())]
     BackupInvalid { file: PathBuf, reason: &'static str },
@@ -412,7 +415,11 @@ pub(crate) enum OpError {
     PlaidKeysMissing,
     /// A bank sign-in is open: one runs at a time, and a restore waits for it (ADR-0017 decision 15).
     #[error("bank sign-in {} is open and waits for its result or the owner's answers", id.0)]
-    SignInWaiting { id: SignInId },
+    SignInWaiting {
+        id: SignInId,
+        /// Where it stands, which decides the hint. `None` when it is no longer open or could not be read.
+        stands: Option<OpenSignIn>,
+    },
     /// No bank sign-in has this identifier.
     #[error("no bank sign-in has this identifier")]
     SignInNotFound,
@@ -576,6 +583,7 @@ impl OpError {
             Self::VersionMissing { .. } => "version_missing",
             Self::VersionMismatch { .. } => "version_mismatch",
             Self::BackupsUnreachable { .. } => "backups_unreachable",
+            Self::DiskFull { .. } => "disk_full",
             Self::BackupInvalid { .. } => "backup_invalid",
             Self::BackupNewer { .. } => "backup_newer",
             Self::BackupEnvironmentMismatch { .. } => "backup_environment_mismatch",
@@ -675,6 +683,9 @@ impl OpError {
             Self::BackupsUnreachable { .. } => {
                 "attach the disk that holds the backups folder, or name another folder as backups_folder in settings.json"
             }
+            Self::DiskFull { .. } => {
+                "free space on the disk that holds this folder, then run the command again"
+            }
             Self::BackupInvalid { .. } => {
                 "name a backup file the engine made, by its full path: one in the backups folder"
             }
@@ -758,14 +769,57 @@ impl OpError {
                 "enter keys of that environment, or keep the other environment's data in a data folder of its own, named by BAGANG_DATA_DIR"
             }
             Self::PlaidKeysMissing => "enter the Plaid keys first: bagang bank keys",
-            Self::SignInWaiting { .. } => {
-                "finish the sign-in, answer its questions with bagang bank connect, or cancel it with bagang bank cancel <id>"
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Waiting(SignInKind::Connect)),
+                ..
+            } => {
+                "run bagang bank connect and open the address it shows; to give up before you finish at the bank, run bagang bank cancel <id>"
+            }
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Waiting(SignInKind::Repair(_))),
+                ..
+            } => {
+                "it is a repair: run bagang bank repair <connection> again and open the address it shows; to give up before you finish at the bank, run bagang bank cancel <id>"
+            }
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Expired),
+                ..
+            } => {
+                "its address no longer works; if you did not finish at the bank, run bagang bank cancel <id>; if you finished at the bank, do not cancel it: the server asks Plaid for the result until about 6 hours after the address expired, but only while the Plaid keys are stored (bagang bank keys); look with bagang sync-status --owner, which shows the needs_repair, error and consent_warning of each bank connection, before you run bagang bank connect or bagang bank repair <connection> again"
+            }
+            Self::SignInWaiting {
+                stands: Some(OpenSignIn::Answering),
+                ..
+            }
+            | Self::SignInNotWaiting {
+                state: SignInState::Answering,
+                ..
+            } => {
+                "Plaid has made its connection, so it cannot be cancelled: run bagang bank connect to finish it, and answer any question it asks about a closed account"
+            }
+            Self::SignInWaiting { stands: None, .. } => {
+                "look first with bagang sync-status --owner, which shows the banks that are connected; then try the refused command again"
             }
             Self::SignInNotFound => {
-                "run bagang bank connect to start a sign-in or see the open one"
+                "check the number, and look with bagang sync-status --owner, which shows the banks that are connected, before you run bagang bank connect"
             }
-            Self::SignInNotWaiting { .. } => {
-                "run bagang bank connect to see the open sign-in, or start a new one"
+            Self::SignInNotWaiting {
+                state: SignInState::Waiting,
+                ..
+            } => {
+                "it has no questions to answer now: run the command that started it again (bagang bank connect, or bagang bank repair <connection>) to see where it stands"
+            }
+            Self::SignInNotWaiting {
+                state: SignInState::Finished,
+                ..
+            } => {
+                "this sign-in worked: look with bagang sync-status --owner, and do not connect the bank again unless removed_at holds a time there"
+            }
+            Self::SignInNotWaiting {
+                state: SignInState::Cancelled | SignInState::Expired,
+                ..
+            } => {
+                "it is over, with nothing left to answer or cancel; look with bagang sync-status --owner, which shows the banks that are connected, before you run bagang bank connect or bagang bank repair <connection> again"
             }
             Self::SignInAnswersInvalid => {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
@@ -992,7 +1046,14 @@ impl From<StorageError> for OpError {
 impl From<BackupError> for OpError {
     fn from(error: BackupError) -> Self {
         match error {
+            // A folder or file that cannot be created for want of room.
+            BackupError::Unreachable { folder, source }
+                if source.kind() == std::io::ErrorKind::StorageFull =>
+            {
+                Self::DiskFull { folder }
+            }
             BackupError::Unreachable { folder, .. } => Self::BackupsUnreachable { folder },
+            BackupError::DiskFull { folder, .. } => Self::DiskFull { folder },
             BackupError::Storage(error) => error.into(),
             BackupError::CheckFailed => Self::Internal(Box::new(error)),
         }
@@ -1005,13 +1066,14 @@ impl From<RestoreError> for OpError {
             RestoreError::NotABackup { file, reason } => Self::BackupInvalid { file, reason },
             RestoreError::Newer { found, known } => Self::BackupNewer { found, known },
             RestoreError::Backup(error) => error.into(),
-            RestoreError::SignInWaiting { id } => Self::SignInWaiting { id },
+            RestoreError::SignInWaiting { id } => Self::SignInWaiting { id, stands: None },
             RestoreError::EnvironmentMismatch { backup, keys } => {
                 Self::BackupEnvironmentMismatch { backup, keys }
             }
             RestoreError::LosesConnections { connections } => {
                 Self::RestoreLosesConnections { connections }
             }
+            RestoreError::DiskFull { folder, .. } => Self::DiskFull { folder },
             RestoreError::Storage(error) => error.into(),
         }
     }
