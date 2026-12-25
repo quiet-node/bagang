@@ -8,6 +8,8 @@ mod categories;
 mod category_requests;
 mod connection;
 mod correct;
+#[cfg(test)]
+mod disk_full_tests;
 mod duplicates;
 mod find;
 mod history;
@@ -272,6 +274,14 @@ pub(crate) enum StorageError {
     /// The bank of an answering connect has this live connection by now, so the connect was refused and ended (ADR-0013 decision 5).
     #[error("the bank is already connected")]
     BankAlreadyConnected(ConnectionId),
+}
+
+impl StorageError {
+    /// Whether this failure is a write that found no room left on its disk, as the operating system or SQLite reports it. Any other failed write is not, such as one over a size limit or without permission.
+    #[cfg_attr(not(test), expect(dead_code, reason = "called from #392"))]
+    fn is_disk_full(&self) -> bool {
+        false
+    }
 }
 
 impl From<rusqlite::Error> for StorageError {

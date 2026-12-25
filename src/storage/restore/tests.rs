@@ -657,13 +657,18 @@ async fn a_copy_that_does_not_fit_is_a_failure_that_changes_nothing() {
     // Both are sparse, so they take no room themselves.
     let files = [
         // 8 TiB, more than the disk has free.
-        ("larger-than-the-disk", 1 << 31, "no room"),
+        ("larger-than-the-disk", 1 << 31, "disk_full", "no room"),
         // 256 MiB, more than the process started below may write to one file, which stops the copy as a disk that fills up meanwhile does.
-        ("larger-than-the-limit", 1 << 16, "File too large"),
+        (
+            "larger-than-the-limit",
+            1 << 16,
+            "internal",
+            "File too large",
+        ),
     ];
     let Some(folder) = std::env::var_os(LARGE_FILES) else {
         let folder = tempfile::tempdir().unwrap();
-        for (name, pages, _) in files {
+        for (name, pages, ..) in files {
             let path = folder.path().join(name);
             fs::write(&path, header(pages, 1)).unwrap();
             let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -690,16 +695,22 @@ async fn a_copy_that_does_not_fit_is_a_failure_that_changes_nothing() {
     let setup = Setup::new().await;
     let (file, stored) = (setup.file(), keys(&setup.database).await);
     let (before, content) = (names(setup.dir.path()), fs::read(&file).unwrap());
-    for (name, _, expected) in files {
+    for (name, _, code, expected) in files {
         let large = Path::new(&folder).join(name);
         for failed in [
             setup.lost_connections(&large, None).await.map(|_| ()),
             setup.restore(&large).await.map(|_| ()),
         ] {
             let shown = format!("{failed:?}");
-            assert!(
-                matches!(failed, Err(RestoreError::Storage(_))) && shown.contains(expected),
-                "a full disk says nothing about the backup {name}: {shown}"
+            assert!(shown.contains(expected), "{name}: {shown}");
+            let answer = crate::ops::OpError::from(failed.unwrap_err());
+            assert_eq!(answer.code(), code, "{name}: {shown}");
+            assert_eq!(
+                answer
+                    .to_string()
+                    .contains(&*setup.dir.path().to_string_lossy()),
+                code == "disk_full",
+                "a full disk is named by its folder: {answer}"
             );
             assert_eq!(names(setup.dir.path()), before, "{name}");
         }
