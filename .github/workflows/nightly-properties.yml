@@ -21,6 +21,7 @@ jobs:
   properties:
     name: properties (${{ matrix.part }})
     runs-on: ubuntu-latest
+    # nightly-run.sh stops its tests 20 minutes earlier, so that it can still write the report.
     timeout-minutes: 330
     # Every part runs to its end: a failure in one never hides what another would find. The script reads the number of parts from GitHub, so this list is the only place that sets it.
     strategy:
@@ -58,7 +59,7 @@ jobs:
   report:
     name: report
     needs: properties
-    # A part that reaches its time limit ends as cancelled, not as a failure, and is reported too. A run that a person cancelled is not.
+    # A part that the time limit of its job stops ends as cancelled, not as a failure, and is reported too. A run that a person cancelled is reported only when a part had failed before, because a real failure must not get lost.
     if: ${{ always() && (needs.properties.result == 'failure' || (needs.properties.result == 'cancelled' && !cancelled())) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
