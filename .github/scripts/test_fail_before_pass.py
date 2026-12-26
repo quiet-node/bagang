@@ -16,7 +16,9 @@ folder there, or changes which git worktrees the repository lists, unless the ca
 The last case fails when this file itself leaves something in its temporary directory.
 """
 
+import contextlib
 import importlib.util
+import io
 import os
 import re
 import shlex
@@ -25,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import yaml
 
@@ -63,10 +66,22 @@ def error_of(call, *args):
     return ""
 
 
+def warning_of_removal(name, error):
+    """Return what remove_old_side prints for a folder with this name whose removal raises error."""
+    def cleanup():
+        raise error
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        fbp.remove_old_side(None, SimpleNamespace(name=name, cleanup=cleanup))
+    return output.getvalue()
+
+
 PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
 
 # Each case: name, actual, expected.
 UNIT_CASES = [
+    ("a removal that fails in any way prints one harmless warning and raises nothing",
+     warning_of_removal("/tmp/\udcff##[error]", RecursionError("too deep\n::error::x")),
+     "::warning::The check could not remove $'/tmp/\\xff\\x23\\x23[error]' or its git worktree: too deep\n| ::error::x\n"),
     ("a passing run", fbp.classify(0, result(passed=1)), ("pass", "")),
     ("a failing run keeps its panic message", fbp.classify(101, PANIC + result(failed=1)), ("fail", "assertion `left == right` failed")),
     ("a not yet implemented panic", fbp.classify(101, "panicked at src/lib.rs:2:5:\nnot yet implemented\n" + result(failed=1)), ("unimplemented", "not yet implemented")),
@@ -176,6 +191,11 @@ BASE = {
 REAL_GIT = f'exec {shlex.quote(shutil.which("git"))} "$@"'
 NOT_JSON = "echo '{not json'"
 NOT_REMOVED = "::warning::The check could not remove "
+# Shell lines that put a link in place of the check's temporary folder: to the folder of these scripts, and to nothing.
+LINK_HERE, LINK_NOWHERE = (
+    f'for folder in "$TMPDIR"/fail-before-pass-*; do /bin/rm -r "$folder"; /bin/ln -s {target} "$folder"; done'
+    for target in ('"${0%/*}"', "/nonexistent")
+)
 
 # Each case: name, commits on the branch (each {path: text}), environment, expected code of run_case, text the output must hold.
 E2E_CASES = [
@@ -229,6 +249,13 @@ E2E_CASES = [
     ("a temporary folder that cannot be removed gives a warning and keeps the exit code",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
      {"PR_BRANCH": "fix/1-add", "STUBS": {"git": REAL_GIT, "cargo": f'/bin/chmod 555 "$TMPDIR"\n{NOT_JSON}'}}, "2, temporary files left", NOT_REMOVED),
+    ("a link in place of the temporary folder does not lead the check to a worktree that is not its own",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add", "STUBS": {"git": REAL_GIT, "cargo": f'git worktree add -q --detach "${{0%/*}}/old"\n{LINK_HERE}\n{NOT_JSON}'}},
+     "2, temporary files left, git worktrees changed", NOT_REMOVED),
+    ("a link to nothing in place of the temporary folder gives a warning and keeps the exit code",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add", "STUBS": {"git": REAL_GIT, "cargo": f"{LINK_NOWHERE}\n{NOT_JSON}"}}, "2, temporary files left", NOT_REMOVED),
     ("a test that breaks the .git file of the old side's worktree leaves nothing behind",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": GIT_BREAKING_TEST}], {"PR_BRANCH": "fix/1-add"}, 0, "| fail/fail | pass/pass |"),
     ("another worktree whose folder is away during the run stays registered",
