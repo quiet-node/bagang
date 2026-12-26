@@ -138,6 +138,9 @@ def job_steps(workflow, job):
     return re.split(r"^      - ", match.group(1), flags=re.M)[1:] if match else []
 
 
+NO_OTHER_JOB = "an edit of a pull request runs no other job, so it neither starts nor cancels a test run"
+
+
 def workflow_cases(workflow):
     """Return (name, holds) for each rule on the fail-before-pass job in the workflow text."""
     steps = job_steps(workflow, "fail-before-pass")
@@ -148,7 +151,7 @@ def workflow_cases(workflow):
     return [
         ("an edit of a pull request runs the check again",
          pull_request is not None and re.search(r"types: \[[^\]]*\bedited\b", pull_request.group(1)) is not None),
-        ("an edit of a pull request runs no other job, so it neither starts nor cancels a test run",
+        (NO_OTHER_JOB,
          list(yaml.safe_load(workflow)["jobs"]) == ["fail-before-pass"]),
         ("the description is read when the job runs, not from the event",
          script is not None and "github.event.pull_request.body" not in "".join(steps)
@@ -160,6 +163,13 @@ def workflow_cases(workflow):
          and "if: github.event_name != 'pull_request' || steps.script.outputs.tests == 'true'" in steps[tests[0]]
          and re.search(r'git diff --quiet "\$PR_BASE\.\.\.\$PR_HEAD" -- "\$script" \.github/scripts/test_fail_before_pass\.py; then\n\s*echo "tests=true" >> "\$GITHUB_OUTPUT"', script) is not None),
     ]
+
+
+# Each case: name, how the workflow writes the name of a second job, which the rule NO_OTHER_JOB must refuse.
+SECOND_JOB_CASES = [
+    ("a second job whose name is in double quotes", '"extra"'),
+    ("a second job whose name is in single quotes", "'extra'"),
+]
 
 
 LIB = "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]\nmod tests;\n"
@@ -598,6 +608,13 @@ def main():
         total += 1
         print(f"{'ok' if holds else 'FAIL':4} workflow: {name}")
         if not holds:
+            failures += 1
+    for name, job in SECOND_JOB_CASES:
+        total += 1
+        second_job = f"  {job}:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo extra\n"
+        holds = dict(workflow_cases(WORKFLOW.read_text() + second_job))[NO_OTHER_JOB]
+        print(f"{'FAIL' if holds else 'ok':4} refused: {name}")
+        if holds:
             failures += 1
     for name, commits, environment, expected, text in E2E_CASES:
         total += 1
