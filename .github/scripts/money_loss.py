@@ -62,8 +62,9 @@ LABEL = "money-loss"
 # These open tickets do not stop a release (ADR-0026 decision 29), by two decisions of the owner in chat.
 # 2026-12-25: the work on removing a bank and connecting it again comes after the first real bank (#311, #432, #436).
 # 2026-12-26: so does a counting bug that the first bank cannot reach. #454 and #462 need an imported file, and version
-# 0.0.3 refuses file imports (#324).
-ACCEPTED_FOR_RELEASE = frozenset({311, 432, 436, 454, 462})
+# 0.0.3 refuses file imports (#324). #471 needs a new provider identifier for an account whose bank stays connected, and
+# in version 0.0.3 only a new sign-in writes one.
+ACCEPTED_FOR_RELEASE = frozenset({311, 432, 436, 454, 462, 471})
 HELPER = "src/testing.rs"
 HELPER_TESTS = "src/testing/tests.rs"
 HELPER_TESTS_SHA256 = "234f4d77f5557455a42711dcdc652dfd0d481e7e9da687c7b76741ebfac447d2"
