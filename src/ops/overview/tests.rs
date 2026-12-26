@@ -116,7 +116,7 @@ fn refused_entry(bank: ConnectionId, reason: &str, count: u64) -> serde_json::Va
         "connection": bank.0,
         "reason": reason,
         "count": count,
-        "warning": "These bank transactions were refused and are not counted, so totals can be lower than the bank reports. Each is kept until the bank sends a readable copy or removes it.",
+        "warning": "The bank's latest copy of these transactions was refused. A new transaction is missing from the totals, and a changed one keeps its earlier amount and date, so totals can be lower or higher than the bank reports. Each is kept until the bank sends a readable copy or removes it.",
     })
 }
 
@@ -1066,7 +1066,7 @@ async fn refused_transactions_are_counted_per_bank_and_reason_and_a_bank_with_no
     );
 }
 
-/// The purchases of a removed bank stay counted, so its refused ones still leave the total too low.
+/// The purchases of a removed bank stay counted, so its refused ones still leave the total wrong.
 #[tokio::test]
 async fn a_removed_bank_with_an_open_refusal_is_listed_beside_its_counted_purchases() {
     let setup = setup();

@@ -188,8 +188,7 @@ fn the_skill_tells_the_agent_that_an_accounts_name_institution_and_last_digits_a
 #[test]
 fn the_skill_tells_the_agent_to_pass_on_what_can_make_the_totals_too_low() {
     for said in [
-        "While `still_loading`, `not_updating`, or `refused` is not empty, the totals can be too low: always pass on each `warning` in them with the totals.",
-        "a newer copy of a purchase that stays counted with its earlier amount and date, so with `refused` the totals can also be too high.",
+        "While `still_loading` or `not_updating` is not empty, the totals can be too low, and while `refused` is not empty, they can be too low or too high: always pass on each `warning` in them with the totals.",
         "If an account `needs_repair`, or has a `not_updating_warning` or a `consent_warning`, tell the owner.",
     ] {
         assert!(SKILL.contains(said), "the Skill does not say: {said}");

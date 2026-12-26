@@ -342,9 +342,8 @@ fn the_overview_help_says_which_banks_each_notice_names() {
         "While a bank is still loading its history, still_loading names its connection",
         "When a connected bank whose history is complete is no longer read, not_updating names its connection",
         "A bank that is still loading stays in still_loading when it is no longer read, and its warning then says why.",
-        "While refused bank transactions are open, refused gives their number per connection and reason",
-        "A refused purchase is missing from the totals, so they can be too low.",
-        "the purchase stays counted with its earlier amount and date, so the totals can be too low or too high.",
+        "While the latest copy of a bank transaction is refused, refused gives the number per connection and reason",
+        "A refused new transaction, also a refund or a deposit, is missing from the totals, and a refused change leaves a transaction with its earlier amount and date, so the totals can be too low or too high.",
     ] {
         assert!(help.contains(said), "{said}: {help}");
     }
@@ -1117,7 +1116,7 @@ fn the_overview_lists_the_refused_transactions_as_sync_status_does() {
     assert_eq!(refused[0]["count"], 1);
     let warning = refused[0]["warning"].as_str().unwrap();
     assert!(
-        warning.contains("totals can be lower than the bank reports"),
+        warning.contains("totals can be lower or higher than the bank reports"),
         "{warning}"
     );
     let status = printed(&agent(&e.folders, &e.read_only, &["sync-status"]));

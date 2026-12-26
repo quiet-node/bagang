@@ -54,7 +54,7 @@ impl Report {
             Outcome::Synced {
                 applied, skipped, ..
             } => format!(
-                "added {}, linked {}, updated {}, removed {}, pending replaced {}; skipped {} not in US dollars; kept {} refused and not counted",
+                "added {}, linked {}, updated {}, removed {}, pending replaced {}; skipped {} not in US dollars; kept {} refused",
                 applied.added,
                 applied.linked,
                 applied.updated,
