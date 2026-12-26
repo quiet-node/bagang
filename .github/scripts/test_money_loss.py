@@ -207,8 +207,8 @@ REPO_CASES = [
     ("a call that cites an open money-loss issue anywhere passes", {"extra/more.rs": HIDDEN.replace("(1,", "(10,")}, 0, ["Checked 1 exemption(s)."]),
     ("an empty repository is clean", {}, 0, ["Checked 0 exemption(s)."]),
 ]
-ACCEPTED = {"311": OPEN_LOSS, "432": OPEN_LOSS, "436": OPEN_LOSS, "454": OPEN_LOSS, "462": OPEN_LOSS, "471": OPEN_LOSS}
-ACCEPTED_LINE = "Accepted for a release (ADR-0026 decision 29): #311, #432, #436, #454, #462, #471."
+ACCEPTED = {"311": OPEN_LOSS, "432": OPEN_LOSS, "436": OPEN_LOSS, "454": OPEN_LOSS, "462": OPEN_LOSS, "477": OPEN_LOSS}
+ACCEPTED_LINE = "Accepted for a release (ADR-0026 decision 29): #311, #432, #436, #454, #462, #477."
 OPEN_CASES = [
     ("no money-loss issue is open", ISSUES | {"10": {"state": "CLOSED", "labels": ["money-loss"]},
                                                "11": {"state": "OPEN", "labels": ["bug"]}}, 0,
