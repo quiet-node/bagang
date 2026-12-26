@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that the macOS tests run where ADR-0026 decision 22 puts them, and that the two checks every merge needs are posted as ADR-0021 decision 7 says, by comparing the workflows with one expected value.
+"""Check that the macOS tests run where ADR-0026 decision 22 puts them, and that the two required checks of the project's own CI are posted as ADR-0021 decision 7 says, by comparing the workflows with one expected value.
 
 EXPECTED holds the settings of ci.yml, fail-before-pass.yml, nightly-macos.yml and release.yml, and every job of them: whole for a job that runs the macOS tests, acts on their result or posts a check that every merge needs, the name and the runner for a job on plain `ubuntu-latest`, and everything but the steps for any other job. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. YAML comments do not count; every line of a `run` block does, a shell comment included. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it: a new Linux job takes one line there. The check does not protect against a change of both.
 
