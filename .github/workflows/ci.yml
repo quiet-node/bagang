@@ -51,13 +51,13 @@ jobs:
           key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: cargo clippy --all-targets --locked -- -D warnings
 
-  # The tests run on Linux only. No macOS job runs on a pull request, because GitHub's macOS runners often never pick a job up. The macOS tests run each night on the default branch (nightly-macos.yml) and again in the release workflow, until they are switched back on for pull requests before work with a real bank starts (ADR-0026 decision 22).
+  # The tests run on Linux and on macOS, which has the full-flush path that Linux does not (ADR-0011). The macOS tests also run each night on the default branch (nightly-macos.yml) and again in the release workflow (ADR-0026 decision 22).
   test:
     name: tests (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -167,7 +167,7 @@ jobs:
           fetch-depth: 0
       - name: Test the harness-path check
         run: python3 .github/scripts/test_harness_paths.py
-      - name: Test that the macOS tests run at night and at a release
+      - name: Test that the macOS tests run on pull requests, each night and at a release
         run: python3 .github/scripts/test_macos_workflows.py
       - name: Test that the macOS workflow check fails when a rule is broken
         run: python3 .github/scripts/test_macos_workflows_mutations.py

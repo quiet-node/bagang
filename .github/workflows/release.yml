@@ -71,7 +71,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: python3 .github/scripts/money_loss.py open
 
-  # The macOS pull request tests are off (ADR-0026 decision 22), so a release tests the tagged commit on macOS first: the build job needs this one, so no macOS program is released from a commit without a green macOS test run. It shares no workspace or cache with the build job, so test code never runs where the release program is built.
+  # A release tests the tagged commit on macOS first, as a pull request does (ADR-0026 decision 22): the build job needs this one, so no macOS program is released from a commit without a green macOS test run. It shares no workspace or cache with the build job, so test code never runs where the release program is built.
   macos-tests:
     name: tests (macos-latest)
     needs: [guard, money-loss]
