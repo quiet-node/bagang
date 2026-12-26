@@ -273,7 +273,7 @@ const INVALID_ACCESS_TOKEN: &str = "INVALID_ACCESS_TOKEN";
 /// The engine's own error code for a connect that Plaid reports finished with no public token. It is stored and shown where Plaid's code of a failure is.
 pub(crate) const NO_PUBLIC_TOKEN: &str = "NO_PUBLIC_TOKEN";
 
-/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, or whose link token Plaid refuses, ends as expired. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed. A connect at a bank that is already connected ends with no exchange, and while the bank of a stored connection is not known because it could not be read, a connect whose result names its bank waits. A sign-in that failed at Plaid ends at once as cancelled, and so does a connect that Plaid still reports finished with no public token [`TOKEN_GRACE`] after its finish, unless the owner is trying again. When the time of the finish cannot be read, it waits until its address expires.
+/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, a connect it reports finished with no public token, or one whose link token Plaid refuses, ends as expired. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed. A connect at a bank that is already connected ends with no exchange, and while the bank of a stored connection is not known because it could not be read, a connect whose result names its bank waits. A sign-in that failed at Plaid ends at once as cancelled, and so does a connect that Plaid still reports finished with no public token [`TOKEN_GRACE`] after its finish, unless the owner is trying again. When the time of the finish cannot be read, it waits until its address expires.
 ///
 /// A connect that was cancelled, by the owner or by such an answer of Plaid, or whose row a restore replaced, is asked about for as long, and its connection is removed at Plaid instead of stored.
 async fn waiting(
@@ -473,7 +473,7 @@ fn refused_as(error: &PlaidError, refusal: &str) -> bool {
     matches!(error, PlaidError::Refused { code: Some(code), .. } if code.as_str() == refusal)
 }
 
-/// Ends a waiting sign-in whose address expired, and that Plaid does not report finished.
+/// Ends a waiting sign-in whose address expired, and that Plaid does not report finished, or reports finished with no public token.
 async fn expire(database: &Database, session: &SignIn, now: Timestamp) -> Watch {
     match database.expire_sign_in(session, now).await {
         Ok(Ok(())) => {
@@ -499,7 +499,11 @@ async fn failed_at_plaid(
     match database.fail_sign_in(session, code, now).await {
         Ok(Ok(ended)) => {
             if ended {
-                tracing::warn!(op = "sign_in", reason, "a bank sign-in failed at Plaid");
+                tracing::warn!(
+                    op = "sign_in",
+                    reason,
+                    "a bank sign-in failed at Plaid, or finished there with no public token"
+                );
             }
             Watch::Waiting
         }
