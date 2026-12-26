@@ -3154,18 +3154,81 @@ async fn a_success_with_no_public_token_ends_a_connect_beside_sessions_that_are_
 }
 
 #[tokio::test]
-async fn a_success_with_no_public_token_beside_a_new_try_ends_only_with_the_address() {
-    let (captured, _guard) = capture();
-    let setup = setup();
-    let fake = serve(vec![sessions(&[("repaired", 1), ("waiting", 6)])]).await;
-    let watcher = setup.watcher(&fake);
-    setup.stored(EXPIRED).await;
-    watcher.resume().await;
-    setup.until(&[("expired", false)]).await;
-    watcher.stop().await;
-    let logged = captured.text();
-    assert!(logged.contains("no public token"), "{logged}");
-    assert!(!logged.contains("sentinel"), "{logged}");
+async fn a_connect_whose_public_token_comes_later_than_its_finish_is_stored() {
+    let now = jiff::Timestamp::now().to_string();
+    for finished_at in [now.as_str(), "placeholder text, not a time"] {
+        for results in [
+            serde_json::Value::Null,
+            serde_json::json!({"item_add_results": [{"public_token": null}]}),
+        ] {
+            let session = serde_json::json!({"finished_at": finished_at, "results": results});
+            let setup = setup();
+            let fake = serve(vec![
+                Reply::ok(finished_session(session.clone())),
+                Reply::ok(finished_session(session)),
+                connected(),
+                exchanged(),
+                accounts(),
+            ])
+            .await;
+            let watcher = setup.watcher(&fake);
+            setup.stored(LATER).await;
+            watcher.resume().await;
+            setup.until(&[("finished", false)]).await;
+            watcher.stop().await;
+            assert_eq!(live_connections(&setup), 1, "{finished_at}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_connect_with_no_public_token_ends_30_seconds_after_its_finish() {
+    let finish = "2026-12-08T10:05:00Z";
+    for (finished_at, now, state) in [
+        (finish, "2026-12-08T10:05:29Z", "waiting"),
+        (finish, "2026-12-08T10:05:30Z", "cancelled"),
+        // The clock of this machine runs behind Plaid's.
+        (finish, "2026-12-08T10:04:00Z", "waiting"),
+        ("9999-12-30T22:00:00Z", finish, "waiting"),
+    ] {
+        let setup = setup();
+        let answer = finished_session(serde_json::json!({"finished_at": finished_at}));
+        let fake = serve(vec![Reply::ok(answer)]).await;
+        let session = setup.stored(LATER).await;
+        let token = session.link_token.clone();
+        let mut claim = super::Claim::take(&Arc::default(), token).unwrap();
+        super::step(
+            &setup.database,
+            &Bank::new(Some(fake.client())),
+            &session,
+            &mut claim,
+            super::Watch::Waiting,
+            now.parse().unwrap(),
+        )
+        .await;
+        assert_eq!(sign_ins(&setup.path), [(state.to_owned(), false)], "{now}");
+    }
+}
+
+#[tokio::test]
+async fn a_success_with_no_public_token_and_no_known_end_ends_only_with_the_address() {
+    let unreadable = serde_json::json!({"finished_at": "placeholder text, not a time"});
+    for answer in [
+        sessions(&[("repaired", 1), ("waiting", 6)]),
+        Reply::ok(finished_session(unreadable)),
+    ] {
+        let (captured, _guard) = capture();
+        let setup = setup();
+        let fake = serve(vec![answer]).await;
+        let watcher = setup.watcher(&fake);
+        setup.stored(EXPIRED).await;
+        watcher.resume().await;
+        setup.until(&[("expired", false)]).await;
+        watcher.stop().await;
+        let logged = captured.text();
+        assert!(logged.contains("no public token"), "{logged}");
+        assert!(!logged.contains("sentinel"), "{logged}");
+    }
 }
 
 #[tokio::test]

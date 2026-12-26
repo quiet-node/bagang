@@ -101,7 +101,7 @@ pub(crate) struct SignInView {
     pub(crate) expires_at: Timestamp,
     pub(crate) questions: Vec<Question>,
     pub(crate) connection: Option<ConnectionId>,
-    /// Plaid's error code, when the sign-in ended because it failed at Plaid.
+    /// Plaid's error code, when the sign-in ended because it failed at Plaid, or the engine's own code when Plaid reported a connect finished with no public token.
     pub(crate) error_code: Option<PlaidCode>,
 }
 

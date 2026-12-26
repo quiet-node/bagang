@@ -53,8 +53,8 @@ pub(crate) enum SessionResult {
         public_token: Option<Secret>,
         /// Plaid's identifier for the bank signed in to, when it names one.
         institution_id: Option<String>,
-        /// Whether the owner may be trying again: there is no public token, and a session that started after the last one ended is open.
-        trying_again: bool,
+        /// With no public token, when the last session ended. `None` when Plaid's time cannot be read, or while a session that started after it is open: the owner may be trying again.
+        ended_at: Option<jiff::Timestamp>,
     },
 }
 
@@ -282,7 +282,7 @@ impl PlaidClient {
         })
     }
 
-    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in the same one or in another, and an error in one over an exit without, whichever came first. An error is not the result yet while a session that started after it is open: the owner is trying again. A session opened before the error and left open does not hold it back. A success with no public token is the result at once, with whether the owner is trying again.
+    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in the same one or in another, and an error in one over an exit without, whichever came first. An error is not the result yet while a session that started after it is open: the owner is trying again. A session opened before the error and left open does not hold it back. A success with no public token is the result at once, with no end while the owner is trying again.
     pub(crate) async fn session_result(
         &self,
         link_token: &Secret,
@@ -322,7 +322,7 @@ impl PlaidClient {
                     return Ok(SessionResult::Finished {
                         public_token: Some(public_token),
                         institution_id,
-                        trying_again: false,
+                        ended_at: None,
                     });
                 }
                 None => {
@@ -340,7 +340,7 @@ impl PlaidClient {
             _ if without_token => SessionResult::Finished {
                 public_token: None,
                 institution_id: None,
-                trying_again,
+                ended_at: last_end.filter(|_| !trying_again),
             },
             Some(_) if trying_again => SessionResult::Waiting,
             Some(error) => SessionResult::Failed { code: error.code() },
