@@ -782,11 +782,10 @@ async fn a_locked_or_unfinished_login_tells_the_owner_what_to_do_and_asks_for_no
                 "unlocking is the only step: {reason}"
             );
         } else {
-            // A second sign-in at a connected bank is refused, so connecting comes only after a removal.
-            let repair = reason.find("bagang bank repair").unwrap();
-            let remove = reason.find("bagang bank remove").unwrap();
-            assert!(repair < remove, "{reason}");
-            assert!(!reason.contains("connect the bank again"), "{reason}");
+            assert_eq!(
+                reason,
+                "the bank asks for more sign-in details: run bagang bank repair <connection>; if the repair does not help, leave the bank connected: its posted purchases stay counted"
+            );
         }
         assert_eq!(
             connection(setup.path(), setup.connection)

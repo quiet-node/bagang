@@ -1781,13 +1781,39 @@ async fn each_caller_may_run_exactly_what_the_authorization_table_allows() {
 }
 
 #[test]
-fn the_hint_of_a_bank_already_connected_shares_one_more_account_by_remove_then_connect() {
+fn the_hint_of_a_bank_already_connected_names_the_repair_as_the_only_step() {
     let hint = OpError::BankAlreadyConnected {
         connection: ConnectionId(1),
     }
     .hint();
     assert_eq!(
         hint,
-        "to sign in again, run bagang bank repair <connection>; if the repair fails, or to share one more account, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay"
+        "to sign in again, run bagang bank repair <connection>; if the repair does not help, leave the bank connected: its posted purchases stay counted, and bagang sync-status --owner shows its state; one more account of that bank cannot be shared in this version"
     );
+}
+
+#[test]
+fn the_hint_of_a_removed_connection_says_what_its_purchases_and_a_new_connection_do_to_totals() {
+    assert_eq!(
+        OpError::ConnectionRemoved.hint(),
+        "a removed connection is not repaired, and its posted purchases stay counted; in this version totals can be wrong after the same bank is connected again"
+    );
+}
+
+/// Totals can be wrong after a bank is removed and connected again, and an agent follows a hint literally (issue #459).
+#[test]
+fn no_hint_advises_to_remove_a_bank_and_connect_it_again() {
+    for error in every_error() {
+        let hint = error.hint();
+        assert!(
+            !(hint.contains("bagang bank remove") && hint.contains("bagang bank connect")),
+            "{}: {hint}",
+            error.code()
+        );
+        assert!(
+            !hint.contains("connect the bank again"),
+            "{}: {hint}",
+            error.code()
+        );
+    }
 }
