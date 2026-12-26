@@ -400,7 +400,7 @@ pub enum ImportCommand {
         #[arg(long, requires = "debit_column", conflicts_with_all = ["amount_column", "sign"])]
         credit_column: Option<String>,
     },
-    /// Exclude an import, by the identifier its answer gave, such as one imported into the wrong account. Its transactions are kept. A purchase it reported then counts as often as the live source that reports the most of it, and not at all when no live source reports it. A removed bank still counts as a live source of the purchases it reported.
+    /// Exclude an import, by the identifier its answer gave, such as one imported into the wrong account. Its transactions are kept. A purchase it reported then counts as often as the live source that reports the most of it, and not at all when no live source reports it. A removed bank still counts as a live source of a purchase it reported, until that bank, connected again, removes or corrects the purchase.
     Exclude {
         /// The import's identifier.
         id: i64,

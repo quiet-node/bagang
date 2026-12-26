@@ -51,7 +51,7 @@ pub(in crate::storage) struct Settled {
 }
 
 impl Settled {
-    /// Leaves the link of `reported` where it is, because the bank changed the purchase, and with it every link that shares a transaction with it: moving one of those back could bring back a purchase or an amount the bank no longer reports, or a second link of one feed.
+    /// Leaves the link of `reported` where it is, because the bank changed the purchase, because it reported a purchase anew on the transaction the link is on now, or because another link of its feed has the place it would move back to, and with it every link that shares a transaction with it: moving one of those back could part the older report of a purchase from the newer one, or bring back a purchase or an amount the bank no longer reports, or a second link of one feed.
     fn stays(&mut self, reported: &Reported) {
         let moves = self.links.remove(reported).unwrap_or_default();
         for transaction in moves.transactions {
