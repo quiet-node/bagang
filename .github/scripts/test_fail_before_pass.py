@@ -10,12 +10,15 @@ The first part checks each verdict and rule on text, and the shape of the job in
 workflow. The second part builds a
 throwaway git repository holding a small crate, applies a change on a branch, runs
 the check as CI does, and expects its exit code (0 passes or skips, 1 refuses, 2
-could not run) and text that the output must hold.
+could not run) and text that the output must hold. Every case, whatever its exit code,
+gives the check an empty temporary directory and fails when the check leaves a file or a
+folder there, or changes which git worktrees the repository lists.
 """
 
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -202,6 +205,10 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "BAD_CARGO"}, 2, "could not run"),
     ("an old-side test binary that cannot start means the check could not run",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "UNSTARTABLE_CARGO"}, 2, "could not run"),
+    ("a git that is gone when the check cleans up does not change the exit code",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "GIT_REMOVING_CARGO"}, 2, "could not run"),
+    ("another worktree whose folder is away during the run stays registered",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "WORKTREE_AWAY": "true"}, 0, "| fail/fail | pass/pass |"),
 ]
 
 BUILD = "cargo test --locked --no-run --message-format=json"
@@ -407,6 +414,11 @@ def git(repo, *args):
     ).stdout
 
 
+def worktrees(repo):
+    """Return the set of folders of the git worktrees that repo lists."""
+    return set(re.findall(r"^worktree (.+)", git(repo, "worktree", "list", "--porcelain"), re.MULTILINE))
+
+
 def write(repo, files):
     """Write each file into repo, or delete it when its text is None."""
     for path, text in files.items():
@@ -430,11 +442,14 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
 
     base_files replaces BASE as the base commit. main_commits land on main after the branch's
     commits; the branch then merges main and adds after_merge, and the base is main's tip. A run
-    that exceeds timeout seconds returns the code "timeout".
+    that exceeds timeout seconds returns the code "timeout", and a run that leaves something in its
+    temporary directory, or adds or removes a git worktree, returns a code that names it.
     """
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
         repo.mkdir()
+        temporary = Path(tmp) / "temporary"
+        temporary.mkdir()
         git(repo, "init", "-q", "-b", "main")
         write(repo, base_files or BASE)
         git(repo, "add", "-A")
@@ -472,6 +487,19 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
             )
             fake.chmod(0o755)
             environment = {**environment, "CARGO": str(fake)}
+        if environment.get("CARGO") == "GIT_REMOVING_CARGO":
+            # A cargo that removes the only git on the PATH and prints a line that is not JSON.
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "git").symlink_to(shutil.which("git"))
+            fake = Path(tmp) / "cargo"
+            fake.write_text(f"#!/bin/sh\n/bin/rm {bin_dir}/git\necho '{{not json'\n")
+            fake.chmod(0o755)
+            environment = {**environment, "CARGO": str(fake), "PATH": str(bin_dir)}
+        if "WORKTREE_AWAY" in environment:
+            # Another worktree whose folder is not there, as on a disk that is not mounted.
+            git(repo, "worktree", "add", "--detach", str(Path(tmp) / "away"))
+            (Path(tmp) / "away").rename(Path(tmp) / "moved")
         if "GH_LABELS" in environment:
             # A gh that prints the labels of each ticket, as `gh issue view <n> --json labels` does.
             bin_dir = Path(tmp) / "bin"
@@ -481,7 +509,8 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
             (bin_dir / "gh").chmod(0o755)
             environment = {key: value for key, value in environment.items() if key != "GH_LABELS"}
             environment["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
-        env = {**os.environ, "BASE_SHA": base, "HEAD_SHA": head, "PR_BODY": "Closes #1\n", "TICKET_LABELS": "bug", **environment}
+        env = {**os.environ, "BASE_SHA": base, "HEAD_SHA": head, "PR_BODY": "Closes #1\n", "TICKET_LABELS": "bug", "TMPDIR": str(temporary), **environment}
+        before = worktrees(repo)
         try:
             result = subprocess.run(
                 [sys.executable, str(CHECK), *args], cwd=repo, capture_output=True, text=True, timeout=timeout,
@@ -489,7 +518,9 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
             )
         except subprocess.TimeoutExpired:
             return "timeout", ""
-        return result.returncode, result.stdout + result.stderr
+        output = result.stdout + result.stderr
+        changed = [*os.listdir(temporary), *(before ^ worktrees(repo))]
+        return (f"{result.returncode}, left behind or removed {changed}" if changed else result.returncode), output
 
 
 def main():
@@ -543,11 +574,12 @@ def main():
             print(output)
     for name, environment, expected_output in TRIGGER_CASES:
         total += 1
-        output_file = Path(tempfile.mkdtemp()) / "output"
-        code, output = run_case(
-            [{"src/lib.rs": FIXED_LIB}], {**environment, "GITHUB_OUTPUT": str(output_file)}, args=("--trigger-only",)
-        )
-        written = output_file.read_text() if output_file.exists() else ""
+        with tempfile.TemporaryDirectory() as folder:
+            output_file = Path(folder) / "output"
+            code, output = run_case(
+                [{"src/lib.rs": FIXED_LIB}], {**environment, "GITHUB_OUTPUT": str(output_file)}, args=("--trigger-only",)
+            )
+            written = output_file.read_text() if output_file.exists() else ""
         ok = code == 0 and written == expected_output and "adds no test" not in output
         print(f"{'ok' if ok else 'FAIL':4} trigger only: {name}")
         if not ok:

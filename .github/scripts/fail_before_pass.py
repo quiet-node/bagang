@@ -39,6 +39,9 @@ new test runs alone (`--exact`), twice on each side, and a run that lasts longer
 the old side and pass both times at the head. A test listed under
 `Guard tests:` in the description, with a reason, may pass on the old side.
 
+The old side lives in a temporary folder, as a git worktree. Both are removed when the script
+ends, so the commands it prints for the old side name a folder that is gone.
+
 Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request,
 2 when the check could not run.
 """
@@ -392,6 +395,7 @@ def main():
         print("::error::BASE_SHA and HEAD_SHA are required.")
         return 2
     repo = Path.cwd()
+    folder = None
     try:
         merge_base = git(repo, "merge-base", base, head).strip()
         changed = git(repo, "diff", "--name-only", f"{merge_base}...{head}").split("\n")
@@ -417,7 +421,8 @@ def main():
             return 1
         # The head and the old side build in separate target directories: a test that runs a
         # binary of the crate (CARGO_BIN_EXE_<name>) has the path of that side's binary built in.
-        scratch = Path(tempfile.mkdtemp(prefix="fail-before-pass-"))
+        folder = tempfile.TemporaryDirectory(prefix="fail-before-pass-", ignore_cleanup_errors=True)
+        scratch = Path(folder.name)
         head_env = {**os.environ, "CARGO_TARGET_DIR": str(repo / "target")}
         old_env = {**os.environ, "CARGO_TARGET_DIR": str(scratch / "old-target")}
         git(repo, "checkout", "--detach", "-q", head)
@@ -517,6 +522,16 @@ def main():
     except (CheckError, BuildError, subprocess.CalledProcessError, OSError, ValueError, LookupError) as error:
         print(f"::error::The fail-before-pass check could not run: {inert(str(error))}")
         return 2
+    finally:
+        if folder:
+            # The folder goes first: git refuses to remove a worktree whose .git file a test broke,
+            # but not one whose folder is gone. git lists the worktree by its resolved path.
+            old_worktree = Path(folder.name).resolve() / "old"
+            try:
+                folder.cleanup()
+                run(["git", "worktree", "remove", "--force", "--force", str(old_worktree)], repo)
+            except (OSError, RecursionError) as error:
+                print(f"::warning::The check could not remove {folder.name} or its git worktree: {inert(str(error))}")
     print(render_table(rows))
     for label, name in new_tests:
         commands.append(f"head run: {shown(repo, test_command(head_binaries[label], name))}")
