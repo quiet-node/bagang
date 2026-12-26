@@ -738,6 +738,46 @@ fn following_an_expired_connect_or_repair_prints_its_expired_notice() {
     }
 }
 
+/// Starts a sign-in of `kind` in the served database, lets `answer` of Plaid end it, and returns the exit code of the command that follows it.
+async fn follow_ended_at_plaid(
+    served: &Served,
+    kind: crate::storage::SignInKind,
+    resume: &str,
+    connects: bool,
+    answer: String,
+) -> std::process::ExitCode {
+    let (database, _, started) = started(served, kind).await;
+    // A connect that ended before is still asked about while the next sign-in is followed.
+    let fake = crate::plaid::tests::serve_by_path(vec![(
+        "/link/token/get",
+        crate::plaid::tests::Reply::ok(answer),
+    )])
+    .await;
+    let watcher = crate::sign_in::SignIns::new(
+        std::sync::Arc::new(database),
+        std::sync::Arc::new(crate::plaid::Bank::new(Some(fake.client()))),
+        std::time::Duration::from_millis(10),
+    );
+    watcher.resume().await;
+    // The command asks at once and then every 5 seconds, so the sign-in must have ended before its first question.
+    for _ in 0..1000 {
+        let states = crate::storage::testing::sign_ins(&served.database());
+        if states.iter().all(|(state, _)| state != "waiting") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let code = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        super::follow(&served.settings, &started, resume, connects),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    watcher.stop().await;
+    code
+}
+
 #[tokio::test]
 async fn following_a_sign_in_that_fails_at_plaid_ends_as_an_engine_error() {
     let served = Served::start().await;
@@ -755,42 +795,13 @@ async fn following_a_sign_in_that_fails_at_plaid_ends_as_an_engine_error() {
             false,
         ),
     ] {
-        let (database, _, started) = started(&served, kind).await;
-        // The connect that failed first is still asked about while the repair is followed.
-        let fake = crate::plaid::tests::serve_by_path(vec![(
-            "/link/token/get",
-            crate::plaid::tests::Reply::ok(crate::plaid::tests::fixture(
-                "link_token_get_failed.json",
-            )),
-        )])
-        .await;
-        let watcher = crate::sign_in::SignIns::new(
-            std::sync::Arc::new(database),
-            std::sync::Arc::new(crate::plaid::Bank::new(Some(fake.client()))),
-            std::time::Duration::from_millis(10),
-        );
-        watcher.resume().await;
-        // The command asks at once and then every 5 seconds, so the sign-in must have ended before its first question.
-        for _ in 0..1000 {
-            let states = crate::storage::testing::sign_ins(&served.database());
-            if states.iter().all(|(state, _)| state != "waiting") {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let code = tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            super::follow(&served.settings, &started, resume, connects),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let failed = crate::plaid::tests::fixture("link_token_get_failed.json");
+        let code = follow_ended_at_plaid(&served, kind, resume, connects, failed).await;
         assert_eq!(
             code,
             std::process::ExitCode::from(super::ENGINE_ERROR),
             "{resume}"
         );
-        watcher.stop().await;
     }
     served.stop().await;
 }
@@ -821,6 +832,55 @@ fn following_a_sign_in_that_fails_at_plaid_prints_the_error_code_and_the_command
     assert!(!answered.contains("hosted.plaid.example"), "{answered}");
     assert!(!printed.contains("-message"), "{printed}");
     assert!(!printed.contains("sentinel"), "{printed}");
+}
+
+#[tokio::test]
+async fn following_a_connect_finished_with_no_public_token_ends_as_an_engine_error() {
+    let served = Served::start().await;
+    let (_, answer) = crate::plaid::tests::successes_without_a_token().remove(0);
+    let connect = crate::storage::SignInKind::Connect;
+    let code = follow_ended_at_plaid(&served, connect, "bagang bank connect", true, answer).await;
+    assert_eq!(code, std::process::ExitCode::from(super::ENGINE_ERROR));
+    served.stop().await;
+}
+
+#[test]
+fn following_a_connect_finished_with_no_public_token_says_that_no_connection_was_stored() {
+    // The command writes to its own standard error, so this runs the test above in a child process and reads what it wrote.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "client::tests::following_a_connect_finished_with_no_public_token_ends_as_an_engine_error",
+            "--exact",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let printed = String::from_utf8(output.stderr).unwrap();
+    let notices: Vec<&str> = printed
+        .lines()
+        .filter(|line| line.contains("The sign-in ended"))
+        .collect();
+    let [notice] = notices[..] else {
+        panic!("the sign-in has one notice: {printed}");
+    };
+    for said in [
+        "Plaid reported it finished",
+        "No connection was stored",
+        "Plaid may still count one",
+        "run bagang bank connect again",
+        "Do not use the old address",
+    ] {
+        assert!(notice.contains(said), "{said}: {notice}");
+    }
+    let answered = String::from_utf8(output.stdout).unwrap();
+    assert!(answered.contains("NO_PUBLIC_TOKEN"), "{answered}");
+    assert!(!answered.contains("hosted.plaid.example"), "{answered}");
+    for text in [&printed, &answered] {
+        assert!(!text.contains("connected"), "{text}");
+        assert!(!text.contains("sentinel"), "{text}");
+        assert!(!text.contains("Placeholder Bank"), "{text}");
+    }
 }
 
 #[tokio::test]

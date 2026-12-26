@@ -53,6 +53,8 @@ pub(crate) enum SessionResult {
         public_token: Option<Secret>,
         /// Plaid's identifier for the bank signed in to, when it names one.
         institution_id: Option<String>,
+        /// With no public token, when the last session ended that failed or finished with success. `None` when the time of such a success cannot be read, or while a session that started after it is open: the owner may be trying again.
+        ended_at: Option<jiff::Timestamp>,
     },
 }
 
@@ -280,7 +282,7 @@ impl PlaidClient {
         })
     }
 
-    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in the same one or in another, and an error in one over an exit without, whichever came first. An error is not the result yet while a session that started after it is open: the owner is trying again. A session opened before the error and left open does not hold it back.
+    /// Reads where the sign-in session of `link_token` stands. A success in any of its sessions wins over an exit in the same one or in another, and an error in one over an exit without, whichever came first. An error is not the result yet while a session that started after it is open: the owner is trying again. A session opened before the error and left open does not hold it back. A success with no public token is the result at once, with no end while the owner is trying again or when the time of a finish cannot be read.
     pub(crate) async fn session_result(
         &self,
         link_token: &Secret,
@@ -291,8 +293,13 @@ impl PlaidClient {
         let response: GetResponse = self.call("/link/token/get", &request).await?;
         let mut result = SessionResult::Waiting;
         let mut open = Vec::new();
-        // The error of the session that failed last, and when that session ended.
-        let mut failure: Option<(Option<jiff::Timestamp>, WireError)> = None;
+        // The error of the session that failed last.
+        let mut failure: Option<WireError> = None;
+        // When the last session ended that failed or finished with no public token.
+        let mut last_end: Option<jiff::Timestamp> = None;
+        let mut without_token = false;
+        // Whether a session finished with no public token at a time that is not known.
+        let mut unknown_finish = false;
         for mut session in response.link_sessions.unwrap_or_default() {
             let Some(finished_at) = &session.finished_at else {
                 open.push(time(session.started_at.as_deref()));
@@ -303,14 +310,12 @@ impl PlaidClient {
             if let Some(exit) = exit.filter(|_| !session.succeeded()) {
                 match exit.error.filter(|error| error.error_code.is_some()) {
                     Some(error) => {
-                        if failure.as_ref().is_none_or(|(last, _)| *last <= ended) {
-                            failure = Some((ended, error));
+                        if last_end <= ended {
+                            failure = Some(error);
+                            last_end = ended;
                         }
                     }
-                    None if matches!(result, SessionResult::Waiting) => {
-                        result = SessionResult::Exited;
-                    }
-                    None => {}
+                    None => result = SessionResult::Exited,
                 }
                 continue;
             }
@@ -319,31 +324,31 @@ impl PlaidClient {
                     return Ok(SessionResult::Finished {
                         public_token: Some(public_token),
                         institution_id,
+                        ended_at: None,
                     });
                 }
                 None => {
-                    result = SessionResult::Finished {
-                        public_token: None,
-                        institution_id: None,
-                    };
+                    without_token = true;
+                    unknown_finish |= ended.is_none();
+                    last_end = last_end.max(ended);
                 }
             }
         }
-        match failure {
-            Some((ended, error)) if !matches!(result, SessionResult::Finished { .. }) => {
-                // A time Plaid did not give, or that cannot be read, counts as a new try, so no sign-in ends too early.
-                let trying_again = open.iter().any(|started| match (started, ended) {
-                    (Some(started), Some(ended)) => *started >= ended,
-                    _ => true,
-                });
-                Ok(if trying_again {
-                    SessionResult::Waiting
-                } else {
-                    SessionResult::Failed { code: error.code() }
-                })
-            }
-            _ => Ok(result),
-        }
+        // A time Plaid did not give, or that cannot be read, counts as a new try, so no sign-in ends too early.
+        let trying_again = open.iter().any(|started| match (started, last_end) {
+            (Some(started), Some(ended)) => *started >= ended,
+            _ => true,
+        });
+        Ok(match failure {
+            _ if without_token => SessionResult::Finished {
+                public_token: None,
+                institution_id: None,
+                ended_at: last_end.filter(|_| !unknown_finish && !trying_again),
+            },
+            Some(_) if trying_again => SessionResult::Waiting,
+            Some(error) => SessionResult::Failed { code: error.code() },
+            None => result,
+        })
     }
 
     /// Exchanges a finished session's public token for the connection's access token.
