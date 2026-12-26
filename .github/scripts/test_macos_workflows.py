@@ -163,6 +163,8 @@ ci.yml:
           env:
             FULL_RUN: fail before pass (full run of pull request ${{ github.event.pull_request.number }} into ${{ github.event.pull_request.base.ref }})
             GH_TOKEN: ${{ github.token }}
+            HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+            HEAD_REPO: ${{ github.event.pull_request.head.repo.id }}
             HEAD_SHA: ${{ github.event.pull_request.head.sha }}
             NEEDS: ${{ toJSON(needs) }}
             PR_BASE: ${{ github.event.pull_request.base.sha }}

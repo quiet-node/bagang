@@ -1,6 +1,6 @@
 name: CI
 
-# An edit of a pull request's title or description, a text edit, starts only fail-before-pass, which reads the description; `required` then judges the other jobs by the full run of the same commit. A changed base branch is an edit too, but it runs every job. The run's title names the pull request and marks a text edit, because GitHub's list of runs tells neither. full_run.py only rules runs out by that title, since its author can choose any text.
+# An edit of a pull request's title or description, a text edit, starts only fail-before-pass, which reads the description; `required` then judges the other jobs by the full run of the same commit. A changed base branch is an edit too, but it runs every job. The run's title names the pull request and marks a text edit, because GitHub's list of runs tells neither. full_run.py only rules runs out by that title, and only among the runs of the pull request's own branch, since anyone can open a pull request for the same commit from a fork and choose its title.
 run-name: >-
   ${{ github.event_name == 'pull_request' && format('Pull request {0}{1}: {2}', github.event.pull_request.number, (github.event.action == 'edited' && !github.event.changes.base) && ', text edit' || '', github.event.pull_request.title) || '' }}
 
@@ -514,6 +514,8 @@ jobs:
         env:
           FULL_RUN: fail before pass (full run of pull request ${{ github.event.pull_request.number }} into ${{ github.event.pull_request.base.ref }})
           GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.id }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           NEEDS: ${{ toJSON(needs) }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}

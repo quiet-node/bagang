@@ -3,7 +3,7 @@
 
 Such a run starts only fail-before-pass and skips the other jobs, and GitHub reads a required check only from the newest run of a workflow. So each skipped job counts as it ended in the newest full run of the same pull request and commit. The script waits for that run and exits 0 only when every job is `success` there. Anything else exits 1: no such run, an answer that cannot be read, or the end of the wait.
 
-The environment holds NEEDS (the `needs` context as JSON, the one list of the jobs), PR_NUMBER, HEAD_SHA, FULL_RUN (the name that fail-before-pass has in a full run of this pull request), GITHUB_REPOSITORY, GITHUB_WORKSPACE, and GH_TOKEN for gh.
+The environment holds NEEDS (the `needs` context as JSON, the one list of the jobs), PR_NUMBER, HEAD_SHA, HEAD_REPO and HEAD_BRANCH (the number of the head repository and the name of the head branch), FULL_RUN (the name that fail-before-pass has in a full run of this pull request), GITHUB_REPOSITORY, GITHUB_WORKSPACE, and GH_TOKEN for gh.
 """
 import json
 import os
@@ -46,11 +46,13 @@ def job_names(needs):
 
 
 def newest_full_run(number, head):
-    """Return the newest full run of the pull request `number` on the commit `head`, and the jobs of its newest attempt. Return None and no job when there is none.
+    """Return the newest full run of the pull request `number` on the commit `head`, and the jobs of its newest attempt, or no job as long as that run does not show whose it is. Return None and no job when there is none.
 
-    A title only rules a run out: `run-name` in ci.yml starts it with the number and names a text edit before the colon, but in a run of a ci.yml without `run-name` the title is any text the author chose. The proof is the job FULL_RUN, a name that only ci.yml writes. A run that ended with jobs, but without that one, is not of this pull request and this base branch. A run that has not ended may still list it, and a run without a job, or with a job name that still holds an expression, was cancelled before it began, so neither gives way to an older run.
+    Only a run from the head repository and the head branch of the pull request counts, because anyone can open a pull request for the same commit from a fork. Among these a title only rules a run out: `run-name` in ci.yml starts it with the number and names a text edit before the colon, but the title is any text the author chose when ci.yml has no `run-name` or when GitHub holds the run for approval. The proof is the job FULL_RUN, a name that only ci.yml writes. A run that ended with jobs, but without that one, is not of this pull request and this base branch. A run that has not ended may still list it, and a run without a job, or with a job name that still holds an expression, did not begin, so neither gives way to an older run.
     """
     runs = listed(f"workflows/ci.yml/runs?event=pull_request&head_sha={head}", "workflow_runs")
+    source = os.environ["HEAD_REPO"], os.environ["HEAD_BRANCH"]
+    runs = [run for run in runs if (str((run["head_repository"] or {}).get("id")), run["head_branch"]) == source]
     full = [run for run in runs if run["event"] == "pull_request" and run["head_sha"] == head and run["display_title"].startswith(f"Pull request {number}: ")]
     for run in sorted(full, key=lambda run: run["run_number"], reverse=True):
         jobs = listed(f"runs/{run['id']}/jobs?filter=latest", "jobs")
@@ -69,7 +71,7 @@ def failure(run, jobs, names):
         if not found and run["status"] == "completed":
             return f"the job {name} is missing. Push a commit, or close and reopen the pull request, to start a new full run."
         if found - {None, "success"}:
-            return f"the job {name} ended with {', '.join(found - {None, 'success'})}. Rerun the failed jobs of that run or push a fix, and when that run is green, rerun the failed jobs of this run too."
+            return f"the job {name} ended with {', '.join(found - {None, 'success'})}. Rerun the failed jobs of that run and, when it is green, the failed jobs of this run. Or push a fix, which starts a new full run."
     return "" if all(found == {"success"} for found in ends.values()) else None
 
 

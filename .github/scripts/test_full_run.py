@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import yaml
 
@@ -22,8 +23,10 @@ JOBS = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.Ba
 OWN = "fail-before-pass"
 # The name that ci.yml gives the job fail-before-pass in a full run of pull request 446 into main.
 MARK = "fail before pass (full run of pull request 446 into main)"
+# The number of the head repository of pull request 446 and its head branch.
+SOURCE = {"HEAD_REPO": "1", "HEAD_BRANCH": "fix/a-branch"}
 # What full_run.py reads from the environment beside the arguments of `verdict`.
-os.environ.update(FULL_RUN=MARK, GITHUB_WORKSPACE=str(ROOT))
+os.environ.update(FULL_RUN=MARK, GITHUB_WORKSPACE=str(ROOT), **SOURCE)
 HEAD = "a" * 40
 # What the `needs` context holds in the run that a text edit starts.
 EDIT = {job_id: {"result": "success" if job_id == OWN else "skipped", "outputs": {}} for job_id in JOBS["required"]["needs"]}
@@ -42,7 +45,7 @@ ALL = [name for names in NAMES.values() for name in names]
 
 def run(run_number, title="Pull request 446: a title", status="completed", **changes):
     """Return a run as GitHub lists it; its id is its number."""
-    return {"id": run_number, "run_number": run_number, "display_title": title, "status": status, "event": "pull_request", "head_sha": HEAD, "html_url": f"https://example.test/{run_number}", **changes}
+    return {"id": run_number, "run_number": run_number, "display_title": title, "status": status, "event": "pull_request", "head_sha": HEAD, "head_repository": {"id": 1}, "head_branch": "fix/a-branch", "html_url": f"https://example.test/{run_number}", **changes}
 
 
 def jobs(mark=MARK, **conclusions):
@@ -131,7 +134,7 @@ class Judged(unittest.TestCase):
                 self.assert_red("close and reopen", (runs, {7: jobs()}))
 
     def test_a_run_without_the_mark_of_this_pull_request_does_not_count(self):
-        """Anyone can choose a title, and a ci.yml without `run-name` shows it as the title of the run."""
+        """A run shows the title its author chose when its ci.yml has no `run-name` or when GitHub holds it for approval."""
         for mark in (
             "fail before pass",
             "fail before pass (full run of pull request 447 into main)",
@@ -144,6 +147,21 @@ class Judged(unittest.TestCase):
                 self.assert_red("close and reopen", ([foreign], {8: jobs(mark)}))
                 self.assert_green(([foreign, run(7)], {7: jobs(), 8: jobs(mark, coverage="failure")}))
                 self.assert_red("https://example.test/7", ([foreign, run(7)], {7: jobs(coverage="failure"), 8: jobs(mark)}))
+
+    def test_a_run_from_another_repository_or_branch_does_not_count(self):
+        """Anyone can open a pull request for the same commit from a fork, with any title and any ci.yml."""
+        for source in ({"head_repository": {"id": 2}}, {"head_repository": {"id": 11}}, {"head_repository": None}, {"head_branch": "fix/a-branch-2"}, {"head_branch": None}):
+            for status in ("completed", "in_progress", "queued"):
+                for listed in ([], jobs(), jobs("fail before pass"), jobs("fail before pass${{ github.event_name }}"), jobs(coverage="failure")):
+                    with self.subTest(source=source, status=status, jobs=len(listed)):
+                        foreign = run(8, status=status, **source)
+                        self.assert_red("close and reopen", ([foreign], {8: listed}))
+                        self.assert_green(([foreign, run(7)], {7: jobs(), 8: listed}))
+                        self.assert_red("https://example.test/7", ([foreign, run(7)], {7: jobs(coverage="failure"), 8: listed}))
+
+    def test_a_pull_request_whose_repository_is_gone_is_red(self):
+        with mock.patch.dict(os.environ, HEAD_REPO=""):
+            self.assert_red("close and reopen", ([run(7), run(8, head_repository=None)], {7: jobs(), 8: jobs()}))
 
     def test_a_run_with_the_mark_and_another_title_does_not_count(self):
         for title in ("Pull request 446, text edit: a title", "Pull request 447: a title"):
@@ -222,7 +240,7 @@ class Judged(unittest.TestCase):
 
     def test_a_red_check_gives_advice_that_can_be_followed(self):
         for status, conclusion, advice in (
-            ("completed", "failure", "Rerun the failed jobs of that run or push a fix, and when that run is green, rerun the failed jobs of this run too."),
+            ("completed", "failure", "Rerun the failed jobs of that run and, when it is green, the failed jobs of this run. Or push a fix, which starts a new full run."),
             ("in_progress", None, "When that run has ended, rerun the failed jobs of this run."),
             ("completed", "absent", "Push a commit, or close and reopen the pull request, to start a new full run."),
         ):
@@ -264,7 +282,7 @@ class RequiredStep(unittest.TestCase):
                 commits.append(git("rev-parse", "HEAD"))
             env = {
                 "PATH": f"{stand_in.parent}:{os.environ['PATH']}", "TEXT_EDIT": text_edit, "RESULTS": json.dumps(results), "NEEDS": json.dumps(needs),
-                "PR_NUMBER": "446", "HEAD_SHA": HEAD, "PR_BASE": "b" * 40 if unknown_base else commits[0], "FULL_RUN": MARK,
+                "PR_NUMBER": "446", "HEAD_SHA": HEAD, "PR_BASE": "b" * 40 if unknown_base else commits[0], "FULL_RUN": MARK, **SOURCE,
                 "GITHUB_REPOSITORY": "o/r", "GITHUB_WORKSPACE": str(repo), "RUNNER_TEMP": str(runner_temp),
             }
             done = subprocess.run(["bash", "-e", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
