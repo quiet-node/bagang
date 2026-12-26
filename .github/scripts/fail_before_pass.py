@@ -315,11 +315,13 @@ def remove_old_side(repo, folder):
         folder.cleanup()
         if os.path.lexists(folder.name):
             raise CheckError("something is still there")
-        # Nothing is left at this path, so git removes its record of the worktree and no file.
+        # Nothing is left at this path, so git removes its record of the worktree, also a locked one, and no file.
         if f"worktree {old_dir}" in git_fields(repo, "worktree", "list", "--porcelain", "-z"):
-            git(repo, "worktree", "remove", str(old_dir))
+            git(repo, "worktree", "remove", "--force", "--force", str(old_dir))
     except Exception as error:
-        print(f"::warning::The check could not remove {quoted(folder.name)} or its git worktree: {inert(str(error))}")
+        warning = inert(f"::warning::The check could not remove {folder.name} or its git worktree: {error}")
+        # In ASCII, because printing a character that the output cannot encode would raise an error.
+        print(warning.encode("ascii", "backslashreplace").decode())
 
 
 def declare_tests_module(directory, path):
