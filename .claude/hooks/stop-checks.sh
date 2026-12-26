@@ -5,7 +5,7 @@
 # The wait for the lock is bounded, and so is the build where the system has the `timeout` command. Together they are shorter than the hook's timeout in settings.json: at that timeout Claude Code cancels the hook, discards its output and lets the stop pass. A check that did not run or did not end within these limits is reported, never passed.
 # The hook fails closed: when a check failed or did not run and the hook ends without writing its decision, `finish` blocks the stop.
 
-# These settings can come from the environment. The first three change how git reads the paths below, and could hide a change; the fourth only lets more paths match. With -e bash could end the hook before it reports a failure. With -k bash does not give an argument such as message=... to `local`, and the decision would be empty.
+# These settings can come from the environment. The first three change how git reads the paths below, and could hide a change; the fourth only lets more paths match. With -e bash could end the hook before it reports a failure. With -k bash does not give an argument such as message=... to `local`, and the decision would be empty. With SHELLOPTS set to onecmd or noexec bash does not read this far, so the command in settings.json removes that variable.
 unset GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
 set +ek
 
@@ -25,7 +25,6 @@ if [ -z "$root" ]; then
   while [ -n "$root" ] && [ ! -e "$root/.git" ]; do root=${root%/*}; done
   [ -n "$root" ] || exit 0
 fi
-[ -f "$root/Cargo.toml" ] || exit 0
 
 # finish: runs whenever the hook ends from here on. While $open is 1, no decision was written and the checks did not pass: the stop is blocked once, with exit status 2, and the next one is allowed with a message.
 # The text must go to both outputs. Standard error is the reason the agent gets. Without text on standard output, Claude Code takes an error such as "No such file" on standard error, which a broken jq or mktemp prints, for a missing hook script and lets the stop pass in spite of exit status 2 (hooks documentation, and tried with Claude Code 2.1.358).
@@ -79,17 +78,56 @@ not_run() {
   answer "" "Stop checks did not run in $root: $1. $2"
 }
 
-# git decides whether a Rust or build file changed. Without a common commit with origin/main nobody knows what changed since, so git compares with its empty tree: every file counts as a change.
-base=$(git merge-base HEAD origin/main 2>/dev/null) || base=$(git hash-object -t tree /dev/null)
-set -- 'src/*.rs' src/bin build.rs tests benches examples Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo
+# The stop is allowed without a word only when git answers without an error and shows that nothing in the paths below changed since the common commit with origin/main.
+# Two programs that the settings of a repository can name never start: a monitor of changed files, which could also hide a change, and, in a folder without a Cargo.toml, one that fetches what a partial clone left out.
+git() {
+  command git -c core.quotePath=true -c core.fsmonitor=false "$@"
+}
+[ -f Cargo.toml ] || export GIT_NO_LAZY_FETCH=1
+# show-ref takes only the branch of the remote. Other git commands also take a local branch or a tag with such a name.
+if main=$(git show-ref --verify --hash refs/remotes/origin/main 2>/dev/null) && base=$(git merge-base HEAD "$main" 2>/dev/null); then
+  full=0
+  since="HEAD ^$base"
+else
+  # Nobody knows what changed, so git compares with its empty tree: every file counts as a change, and every test runs even when git lists none, because it can ignore them all.
+  full=1
+  since=--all
+  base=$(git hash-object -t tree /dev/null)
+fi
+# Every file in src counts, because the program can compile in any of them, as it does with the upgrade files. Git lists a repository inside src as one entry.
+set -- src build.rs tests benches examples Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo
 # Nothing is built unless both git commands succeed. ls-files comes first, because diff does not say why git refuses a repository. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
-# With --no-renames a moved file is listed under its old name too. A warning of git, for example about a folder it cannot read, counts as a change.
-changed=$({ git -c core.quotePath=true ls-files --others --exclude-standard -- "$@" && git -c core.quotePath=true diff --name-only --no-renames "$base" -- "$@"; } 2>&1) ||
-  not_run "git cannot list the changes: ${changed:-it gives no reason}" "No build was started. Repair what git reports, then stop again. When git refuses the repository because another account owns it, do not mark it as safe yourself: ask the owner."
-[ -n "$changed" ] || { open=0 && exit 0; }
+# With --no-renames a moved file is listed under its old name too. With --ignore-submodules=none a change that git finds in a repository inside src counts too, also when the .gitmodules file of this repository says otherwise. A warning of git, for example about a folder it cannot read, counts as a change.
+# Git reports no change in a repository inside src (mode 160000) that has lost its .git, so one that still holds files counts as a change. One that the common commit does not hold is a change already.
+list() {
+  set -o pipefail
+  git ls-files --others --exclude-standard -- "$@" && git diff --name-only --no-renames --ignore-submodules=none "$base" -- "$@" &&
+    git ls-tree -r -z "$base" -- "$@" | while IFS=$'\t' read -r -d '' entry path; do
+      [ "${entry%% *}" != 160000 ] || [ -e "$path/.git" ] || [ ! -d "$path" ] || [ -z "$(ls -A "$path")" ] || printf '%s\n' "$path"
+    done
+}
+# manifest: prints something when the common commit, the index or a commit since then holds a Cargo.toml. Without a common commit every commit counts.
+manifest() {
+  # shellcheck disable=SC2086 # $since holds the arguments that name the commits.
+  git ls-tree --name-only "$base" -- Cargo.toml && git ls-files -- Cargo.toml && git rev-list -1 --full-history $since -- Cargo.toml
+}
+# git_failed <command>: asks git again for the errors alone, because the first answer mixes them with the list.
+git_failed() {
+  local reason
+  reason=$("$@" 2>&1 >/dev/null)
+  not_run "git cannot list the changes: ${reason:-it gives no reason}" "No build was started. Repair what git reports, then stop again. When git refuses the repository because another account owns it, do not mark it as safe yourself: ask the owner."
+}
+if [ ! -f Cargo.toml ]; then
+  known=$(manifest 2>/dev/null) || git_failed manifest
+  # This is a repository of another kind, with nothing to check.
+  [ -n "$known" ] || { open=0 && exit 0; }
+  # cargo would take the Cargo.toml of a parent folder and check that crate instead.
+  not_run "Cargo.toml is missing" "No build was started. Restore the file, then stop again."
+fi
+changed=$(list "$@" 2>&1) || git_failed list "$@"
+[ -n "$changed" ] || [ "$full" -eq 1 ] || { open=0 && exit 0; }
 
 # A change to a module file scopes the tests to that module. Anything else runs every test, and so does a name that is no module name, which git puts in quotes when it holds an unusual character: it could match no test, or be an option of the test program.
-full=0
 set --
 while IFS= read -r f; do
   m=${f#src/}
