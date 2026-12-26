@@ -12,12 +12,14 @@ throwaway git repository holding a small crate, applies a change on a branch, ru
 the check as CI does, and expects its exit code (0 passes or skips, 1 refuses, 2
 could not run) and text that the output must hold. Every case, whatever its exit code,
 gives the check an empty temporary directory and fails when the check leaves a file or a
-folder there, or changes which git worktrees the repository lists.
+folder there, or changes which git worktrees the repository lists, unless the case expects it.
+The last case fails when this file itself leaves something in its temporary directory.
 """
 
 import importlib.util
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,6 +33,9 @@ spec = importlib.util.spec_from_file_location("fail_before_pass", CHECK)
 fbp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fbp)
 WORKFLOW = Path(os.environ.get("CI_WORKFLOW", CHECK.parents[1] / "workflows" / "fail-before-pass.yml"))
+# Every temporary folder of this file is made in this one, and main() requires it empty at the end.
+TEMPORARY = tempfile.TemporaryDirectory()
+tempfile.tempdir = os.environ["TMPDIR"] = TEMPORARY.name
 
 
 def result(passed=0, failed=0, ignored=0):
@@ -154,6 +159,8 @@ SHOULD_PANIC_TEST =FAILING_TEST + "\n#[test]\n#[should_panic]\nfn adds_to_a_pani
 SUB_FIXED_LIB = FIXED_LIB.replace("#[cfg(test)]", "pub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]")
 SUB_STUB_LIB = LIB.replace("#[cfg(test)]", "pub fn sub(_a: i32, _b: i32) -> i32 {\n    0\n}\n\n#[cfg(test)]")
 SUB_TEST = TESTS + "\n#[test]\nfn subtracts() {\n    assert_eq!(sub(5, 3), 2);\n}\n"
+# A test that breaks the .git file of the git worktree it runs in; the .git of the repository itself is a folder.
+GIT_BREAKING_TEST = TESTS + '\n#[test]\nfn adds_two_numbers() {\n    if std::path::Path::new(".git").is_file() {\n        std::fs::write(".git", "x").unwrap();\n    }\n    assert_eq!(add(2, 3), 5);\n}\n'
 # A document of the base commit, long enough that git sees a rename when its last line changes too.
 GUIDE = "".join(f"line {n}\n" for n in range(20))
 BASE = {
@@ -165,7 +172,12 @@ BASE = {
     "GUIDE.md": GUIDE,
 }
 
-# Each case: name, commits on the branch (each {path: text}), environment, expected exit code, pattern the output must match.
+# Shell scripts for STUBS: the real git, and the end of a cargo whose output is not JSON, so that the check could not run.
+REAL_GIT = f'exec {shlex.quote(shutil.which("git"))} "$@"'
+NOT_JSON = "echo '{not json'"
+NOT_REMOVED = "::warning::The check could not remove "
+
+# Each case: name, commits on the branch (each {path: text}), environment, expected code of run_case, text the output must hold.
 E2E_CASES = [
     ("a fix whose new test fails on the old code",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add"}, 0, "| fail/fail | pass/pass |"),
@@ -205,8 +217,20 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "BAD_CARGO"}, 2, "could not run"),
     ("an old-side test binary that cannot start means the check could not run",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "UNSTARTABLE_CARGO"}, 2, "could not run"),
-    ("a git that is gone when the check cleans up does not change the exit code",
-     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "CARGO": "GIT_REMOVING_CARGO"}, 2, "could not run"),
+    ("a git that is gone when the check cleans up gives a warning and keeps the exit code",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add", "STUBS": {"git": REAL_GIT, "cargo": f'/bin/rm "${{0%/*}}/git"\n{NOT_JSON}'}}, 2, NOT_REMOVED),
+    ("a git that fails when the check cleans up gives a warning and keeps the exit code",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add", "STUBS": {"git": REAL_GIT, "cargo": f"printf '#!/bin/sh\\nexit 128\\n' > \"${{0%/*}}/git\"\n{NOT_JSON}"}}, 2, NOT_REMOVED),
+    ("a git that refuses to remove the worktree gives a warning and keeps the exit code",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add", "STUBS": {"git": f'[ "$1 $2" = "worktree remove" ] && exit 128\n{REAL_GIT}'}}, "0, git worktrees changed", NOT_REMOVED),
+    ("a temporary folder that cannot be removed gives a warning and keeps the exit code",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add", "STUBS": {"git": REAL_GIT, "cargo": f'/bin/chmod 555 "$TMPDIR"\n{NOT_JSON}'}}, "2, temporary files left", NOT_REMOVED),
+    ("a test that breaks the .git file of the old side's worktree leaves nothing behind",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": GIT_BREAKING_TEST}], {"PR_BRANCH": "fix/1-add"}, 0, "| fail/fail | pass/pass |"),
     ("another worktree whose folder is away during the run stays registered",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "WORKTREE_AWAY": "true"}, 0, "| fail/fail | pass/pass |"),
 ]
@@ -443,13 +467,15 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
     base_files replaces BASE as the base commit. main_commits land on main after the branch's
     commits; the branch then merges main and adds after_merge, and the base is main's tip. A run
     that exceeds timeout seconds returns the code "timeout", and a run that leaves something in its
-    temporary directory, or adds or removes a git worktree, returns a code that names it.
+    temporary directory, or adds or removes a git worktree, returns its exit code with words that say so.
     """
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
         repo.mkdir()
         temporary = Path(tmp) / "temporary"
         temporary.mkdir()
+        # The check gets its temporary directory through a link, as macOS gives it: git lists a worktree by the real path.
+        (Path(tmp) / "link").symlink_to(temporary)
         git(repo, "init", "-q", "-b", "main")
         write(repo, base_files or BASE)
         git(repo, "add", "-A")
@@ -474,28 +500,34 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
         if environment.get("CARGO") == "UNSTARTABLE_CARGO":
             # A cargo whose builds give, in turn: a head binary that lists one test, a merge-base
             # binary that lists none, and an old-side binary that cannot be executed.
-            stubs = Path(tmp) / "stubs"
+            # The space in the folder's name shows whether a script quotes its own path.
+            stubs = Path(tmp) / "stub commands"
             stubs.mkdir()
             for n, (text, mode) in enumerate([("#!/bin/sh\necho 't: test'\n", 0o755), ("#!/bin/sh\n", 0o755), ("x", 0o644)], 1):
                 (stubs / f"bin{n}").write_text(text)
                 (stubs / f"bin{n}").chmod(mode)
             fake = stubs / "cargo"
             fake.write_text(
-                f'#!/bin/sh\nn=$(($(cat {stubs}/count 2>/dev/null || echo 0) + 1))\necho $n > {stubs}/count\n'
-                f'echo "{{\\"reason\\":\\"compiler-artifact\\",\\"profile\\":{{\\"test\\":true}},'
-                f'\\"target\\":{{\\"kind\\":[\\"lib\\"],\\"name\\":\\"demo\\"}},\\"executable\\":\\"{stubs}/bin$n\\"}}"\n'
+                '#!/bin/sh\nstubs="${0%/*}"\nn=$(($(cat "$stubs/count" 2>/dev/null || echo 0) + 1))\necho $n > "$stubs/count"\n'
+                'echo "{\\"reason\\":\\"compiler-artifact\\",\\"profile\\":{\\"test\\":true},'
+                '\\"target\\":{\\"kind\\":[\\"lib\\"],\\"name\\":\\"demo\\"},\\"executable\\":\\"$stubs/bin$n\\"}"\n'
             )
             fake.chmod(0o755)
             environment = {**environment, "CARGO": str(fake)}
-        if environment.get("CARGO") == "GIT_REMOVING_CARGO":
-            # A cargo that removes the only git on the PATH and prints a line that is not JSON.
-            bin_dir = Path(tmp) / "bin"
-            bin_dir.mkdir()
-            (bin_dir / "git").symlink_to(shutil.which("git"))
-            fake = Path(tmp) / "cargo"
-            fake.write_text(f"#!/bin/sh\n/bin/rm {bin_dir}/git\necho '{{not json'\n")
-            fake.chmod(0o755)
-            environment = {**environment, "CARGO": str(fake), "PATH": str(bin_dir)}
+        if "STUBS" in environment:
+            # Shell scripts that the check finds before the real commands. With a stub cargo they are
+            # the only commands, so that a script can take git away. The space in the folder's name shows
+            # whether a script quotes its own path.
+            stubs = Path(tmp) / "stub commands"
+            stubs.mkdir()
+            scripts = environment["STUBS"]
+            for name, script in scripts.items():
+                (stubs / name).write_text(f"#!/bin/sh\n{script}\n")
+                (stubs / name).chmod(0o755)
+            environment = {key: value for key, value in environment.items() if key != "STUBS"}
+            environment["PATH"] = f"{stubs}{os.pathsep}{os.environ['PATH']}"
+            if "cargo" in scripts:
+                environment.update(PATH=str(stubs), CARGO=str(stubs / "cargo"))
         if "WORKTREE_AWAY" in environment:
             # Another worktree whose folder is not there, as on a disk that is not mounted.
             git(repo, "worktree", "add", "--detach", str(Path(tmp) / "away"))
@@ -509,7 +541,7 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
             (bin_dir / "gh").chmod(0o755)
             environment = {key: value for key, value in environment.items() if key != "GH_LABELS"}
             environment["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
-        env = {**os.environ, "BASE_SHA": base, "HEAD_SHA": head, "PR_BODY": "Closes #1\n", "TICKET_LABELS": "bug", "TMPDIR": str(temporary), **environment}
+        env = {**os.environ, "BASE_SHA": base, "HEAD_SHA": head, "PR_BODY": "Closes #1\n", "TICKET_LABELS": "bug", "TMPDIR": str(Path(tmp) / "link"), **environment}
         before = worktrees(repo)
         try:
             result = subprocess.run(
@@ -519,8 +551,10 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
         except subprocess.TimeoutExpired:
             return "timeout", ""
         output = result.stdout + result.stderr
-        changed = [*os.listdir(temporary), *(before ^ worktrees(repo))]
-        return (f"{result.returncode}, left behind or removed {changed}" if changed else result.returncode), output
+        traces = {"temporary files left": os.listdir(temporary), "git worktrees changed": sorted(before ^ worktrees(repo))}
+        if any(traces.values()):
+            return ", ".join([str(result.returncode), *(trace for trace, names in traces.items() if names)]), f"{output}{traces}\n"
+        return result.returncode, output
 
 
 def main():
@@ -585,9 +619,16 @@ def main():
         if not ok:
             failures += 1
             print(code, repr(written), output)
+    total += 1
+    left = os.listdir(TEMPORARY.name)
+    print(f"{'FAIL' if left else 'ok':4} this file leaves nothing in its temporary directory")
+    if left:
+        failures += 1
+        print(left)
     print(f"{total - failures} of {total} cases passed.")
     return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with TEMPORARY:
+        sys.exit(main())
