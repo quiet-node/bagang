@@ -898,13 +898,14 @@ fn following_a_cancelled_sign_in_prints_why_it_may_have_ended_and_what_to_run() 
     assert!(!connect.contains("removed"), "{connect}");
     // The connection of this repair was removed, and a repair of it is refused.
     assert!(
-        repair.contains("If the connection was removed, run bagang bank connect"),
+        repair.contains("If the connection was removed, its posted purchases stay counted, and in this version totals can be wrong after the same bank is connected again."),
         "{repair}"
     );
     assert!(
         repair.contains("Otherwise run bagang bank repair 1 again"),
         "{repair}"
     );
+    assert!(!repair.contains("bagang bank connect"), "{repair}");
 }
 
 /// The arguments of `bagang import csv` with the whole layout of a file, its amount in a debit and a credit column.
