@@ -857,13 +857,20 @@ for name in $'x\351' $'x\303' $'x\360\237'; do
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "a document named $(printf '%q' "$name") and a changed module: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
 done
-for path in src/lib.rs src/main.rs src/bin/x.rs src/bin/x.txt build.rs tests/x.rs tests/x.txt benches/x.rs examples/x.rs Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo/config.toml; do
+for path in src/lib.rs src/main.rs src/bin/x.rs src/bin/x.txt src/storage/upgrade/1.sql build.rs tests/x.rs tests/x.txt benches/x.rs examples/x.rs Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo/config.toml; do
   make_crate b-passes
   mkdir -p "$(dirname "$path")"
   echo >>"$path"
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "only $path changed: every test runs, and the failure blocks the stop" 0 stdout "$all"
 done
+make_crate b-passes
+git init --quiet src/inner
+printf '// new\n' >src/inner/c.rs
+git -C src/inner add c.rs
+git -C src/inner -c user.name=t -c user.email=t@t.invalid commit -q -m inner
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a new repository with a commit inside src: every test runs, and the failure blocks the stop" 0 stdout "$all"
 for setting in GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS; do
   make_crate b-passes
   mkdir src/n
@@ -887,6 +894,23 @@ shell_option=errexit
 PATH="$work/option:$fake:$PATH" run stop-checks.sh "$(stop true)"
 check "bash starts with -e and a check fails on the second stop: the user gets a message" 0 stdout '"systemMessage"'
 check "same stop: the message says the checks fail" 0 stdout "Stop checks fail, and the agent was already sent back once"
+# With one of these two bash reads no further than the first command of the script, or runs none, so the command in settings.json has to remove them.
+make_crate b-passes
+bump
+for event in Stop SubagentStop; do
+  command=()
+  while IFS= read -r word; do
+    command+=("$word")
+  done < <(jq -r --arg e "$event" --arg root "$here/../.." '.hooks[$e][].hooks[] | select(.args[-1] | endswith("stop-checks.sh")) | .command, .args[] | split("${CLAUDE_PROJECT_DIR}") | join($root)' "$here/../settings.json")
+  if [ "$event" = Stop ]; then input=$(stop false); else input=$(subagent_stop); fi
+  for shell_option in onecmd noexec; do
+    printf '%s' "$input" | TMPDIR="$hooktmp" PATH="$fake:$PATH" env SHELLOPTS="$shell_option" "${command[@]}" >"$work/out" 2>"$work/err"
+    code=$?
+    out=$(cat "$work/out")
+    err=$(cat "$work/err")
+    check "the $event command of settings.json with SHELLOPTS=$shell_option and a changed module: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
+  done
+done
 make_crate b-passes
 mkdir tests
 chmod 000 tests
@@ -960,6 +984,18 @@ for cause in missing broken "not readable"; do
   PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "origin/main is $cause, and a module changed: every test runs, and the failure blocks the stop" 0 stdout "$all"
 done
+make_crate b-passes
+bump
+git -c user.name=t -c user.email=t@t.invalid commit -q -a -m change
+git update-ref refs/heads/origin/main HEAD
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a local branch named origin/main holds the change to a module: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
+make_crate b-passes
+rm -rf .git
+git init --quiet .
+printf '*\n' >.gitignore
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a new repository that ignores every file: every test runs, and the failure blocks the stop" 0 stdout "$all"
 for format in sha1 sha256; do
   make_crate b-passes
   rm -rf .git
@@ -976,11 +1012,11 @@ echo "-- git refuses the repository or cannot list the changes"
 FAKE='touch "$built"'
 built="$work/built"
 export built
-# expect_no_build <name> <text of git>: the stop is blocked once with git's own message, the next one is allowed as unchecked, and no cargo starts.
+# expect_no_build <name> <cause>: the stop is blocked once with the cause, which is git's own message when git fails, the next one is allowed as unchecked, and no cargo starts.
 expect_no_build() {
   PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "$1: the stop is blocked" 0 stdout '"decision": "block"'
-  check "$1: the reason holds the message of git" 0 stdout "$2"
+  check "$1: the reason names the cause" 0 stdout "$2"
   PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop true)"
   check "$1, stop_hook_active true: the stop is allowed, and the message says that the code is unchecked" 0 stdout "The code is unchecked."
   case "$out" in *'"decision"'*) echo "FAIL  $1: stop_hook_active true still blocks" && failures=$((failures + 1)) ;; esac
@@ -1008,6 +1044,37 @@ for refused in diff ls-files; do
   done
 done
 nogit=
+make_crate b-passes
+printf '// new\n' >src/c.rs
+tree=$(git rev-parse 'HEAD^{tree}')
+rm -f ".git/objects/${tree:0:2}/${tree:2}"
+expect_no_build "new files, and git diff cannot read the last commit" "git cannot list the changes: $(git diff --name-only "$(git rev-parse HEAD)" 2>&1 | head -n 1)"
+make_crate b-passes
+bump
+rm Cargo.toml
+expect_no_build "Cargo.toml is deleted and a module changed" "Cargo.toml is missing"
+make_crate b-passes
+git rm -q Cargo.toml
+git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
+expect_no_build "a commit deletes Cargo.toml" "Cargo.toml is missing"
+make_crate b-passes
+rm -rf .git/refs/remotes Cargo.toml
+expect_no_build "Cargo.toml is deleted and there is no origin/main" "Cargo.toml is missing"
+rm -rf .git Cargo.lock
+git init --quiet .
+git add src
+git -c user.name=t -c user.email=t@t.invalid commit -q -m base
+mkdir tests
+printf 'new\n' >tests/test_x.py
+for state in "new files" "a repository that git cannot read"; do
+  [ "$state" = "new files" ] || printf 'broken' >.git/HEAD
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "no Cargo.toml now or before, and $state: the stop is allowed" 0 stdout ""
+  [ ! -e "$built" ] && code=0 || code=1
+  out=
+  err="cargo log"
+  check "no Cargo.toml now or before, and $state: no cargo starts" 0 stderr "cargo log"
+done
 make_crate b-passes
 bump
 # Without the git config of the machine: it can trust every folder (`safe.directory = *`), and git then refuses none.
@@ -1135,7 +1202,7 @@ out=
 err="the limits are $limits"
 check "the wait is 300 seconds and the build 1200" 0 stderr "the limits are"
 for event in Stop SubagentStop; do
-  t=$(jq -r --arg e "$event" '[.hooks[$e][].hooks[] | select(.args[0] | endswith("stop-checks.sh")) | .timeout // 0] | min // 0' "$here/../settings.json")
+  t=$(jq -r --arg e "$event" '[.hooks[$e][].hooks[] | select(.args[-1] | endswith("stop-checks.sh")) | .timeout // 0] | min // 0' "$here/../settings.json")
   case "$limits" in [0-9]*+[0-9]*) [ "$t" -gt $((limits)) ] ;; *) false ;; esac && code=0 || code=1
   out=
   err="$event timeout is $t seconds, the hook's own limits are $limits"
