@@ -3182,6 +3182,40 @@ async fn a_connect_whose_public_token_comes_later_than_its_finish_is_stored() {
 }
 
 #[tokio::test]
+async fn a_connect_finished_at_an_unknown_time_beside_an_older_session_waits_for_its_public_token()
+{
+    let session = |name: &str| -> serde_json::Value {
+        let answer: serde_json::Value =
+            serde_json::from_str(&fixture(&format!("link_token_get_{name}.json"))).unwrap();
+        answer["link_sessions"][0].clone()
+    };
+    for older in ["repaired", "failed"] {
+        let mut latest = session("repaired");
+        latest["finished_at"] = "placeholder text, not a time".into();
+        for both in [
+            [session(older), latest.clone()],
+            [latest.clone(), session(older)],
+        ] {
+            let answer = serde_json::json!({ "link_sessions": both }).to_string();
+            let setup = setup();
+            let fake = serve(vec![
+                Reply::ok(answer),
+                connected(),
+                exchanged(),
+                accounts(),
+            ])
+            .await;
+            let watcher = setup.watcher(&fake);
+            setup.stored(LATER).await;
+            watcher.resume().await;
+            setup.until(&[("finished", false)]).await;
+            watcher.stop().await;
+            assert_eq!(live_connections(&setup), 1, "{older}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_connect_with_no_public_token_ends_30_seconds_after_its_finish() {
     let finish = "2026-12-08T10:05:00Z";
     for (finished_at, now, state) in [
