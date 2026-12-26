@@ -76,6 +76,19 @@ impl Settled {
         }
     }
 
+    /// Leaves every link that is on `transaction` now where it is, because the bank reported a purchase there anew: such a link is an older report of that purchase, and a later correction or withdrawal has to reach both.
+    fn reported_anew(&mut self, transaction: TransactionId) {
+        for reported in self.on.get(&transaction).cloned().unwrap_or_default() {
+            if self
+                .links
+                .get(&reported)
+                .is_some_and(|moves| moves.transactions.last() == Some(&transaction))
+            {
+                self.stays(&reported);
+            }
+        }
+    }
+
     /// Notes that a batch ended `link`, on the transaction `on`, or made it when `live`. A link that is back where it was has not moved.
     fn moved(&mut self, reported: Reported, link: LinkId, on: TransactionId, live: bool) {
         let moves = self.links.entry(reported.clone()).or_default();
@@ -123,6 +136,9 @@ impl Journal<'_> {
                 let reported = (ConnectionId(row.get(8)?), row.get(9)?, row.get(10)?);
                 if by_bank {
                     settled.stays(&reported);
+                    if field.is_none() {
+                        settled.reported_anew(on);
+                    }
                 } else if undone || settled.links.contains_key(&reported) {
                     let link = LinkId(row.get(7)?);
                     settled.moved(reported, link, on, field.is_none());
@@ -149,7 +165,7 @@ impl Journal<'_> {
         Ok(settled)
     }
 
-    /// Moves the link of each purchase that `import` reports, or an equal one, back to the transaction it was on before the exclusions `settled` starts at (ADR-0006 decision 17). A link stays when the bank changed its purchase since, when only an exclusion that still stands moved it, when its feed reports that transaction again, or when another link of its feed was on that transaction too. Returns the transactions whose purchases have to be settled then.
+    /// Moves the link of each purchase that `import` reports, or an equal one, back to the transaction it was on before the exclusions `settled` starts at (ADR-0006 decision 17). A link stays when the bank changed its purchase since or reported it anew on the transaction the link is on, when only an exclusion that still stands moved it, when its feed reports that transaction again, or when another link of its feed was on that transaction too. Returns the transactions whose purchases have to be settled then.
     ///
     /// A link moves back as every link moves, by a new link, so the newest link of an identifier always joins the transaction that holds its purchase.
     pub(in crate::storage) fn move_links_back(
