@@ -1,6 +1,6 @@
 //! Each account with the state of its provider connection, as Accounts and sync status reads it (ADR-0025 decision 1, ADR-0013 decision 9). It reads no bank text.
 
-use super::{Account, AccountId, ConnectionId, Reader, StorageError};
+use super::{Account, AccountId, ConnectionId, Reader, RefusedCount, StorageError};
 use jiff::Timestamp;
 use rusqlite::{Row, params};
 
@@ -54,11 +54,13 @@ pub(crate) struct StoppedConnection {
     pub(crate) warning: &'static str,
 }
 
-/// The connections the overview names beside its totals. A connection is in one list at most.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What the overview lists beside its totals because it can leave them wrong. A connection is in one of the first two lists at most, and only while it is not removed.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Notices {
     pub(crate) still_loading: Vec<LoadingConnection>,
     pub(crate) not_updating: Vec<StoppedConnection>,
+    /// The refused transactions still open, those of a removed connection included (ADR-0023 decision 36).
+    pub(crate) refused: Vec<RefusedCount>,
 }
 
 /// The warning for a load that still runs.
@@ -241,7 +243,7 @@ impl Reader<'_> {
         )?)
     }
 
-    /// The connections the overview names beside its totals, judged as [`Reader::live_connections`] judges them.
+    /// What the overview lists beside its totals: the connections, judged as [`Reader::live_connections`] judges them, and the refused transactions, counted as [`Reader::refused_counts`] counts them.
     pub(super) fn notices(
         &self,
         keys_stored: bool,
@@ -273,6 +275,7 @@ impl Reader<'_> {
                     })
                 })
                 .collect(),
+            refused: self.refused_counts()?,
         })
     }
 

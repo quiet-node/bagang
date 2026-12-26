@@ -54,7 +54,7 @@ impl Report {
             Outcome::Synced {
                 applied, skipped, ..
             } => format!(
-                "added {}, linked {}, updated {}, removed {}, pending replaced {}; skipped {} not in US dollars; kept {} refused and not counted",
+                "added {}, linked {}, updated {}, removed {}, pending replaced {}; skipped {} not in US dollars; kept {} refused",
                 applied.added,
                 applied.linked,
                 applied.updated,
@@ -345,7 +345,7 @@ fn owner_reason(error: &PlaidError) -> String {
         } => match code.as_str() {
             "ITEM_LOCKED" => "the bank locked the connection: unlock it at your bank".to_owned(),
             "INSUFFICIENT_CREDENTIALS" => {
-                "the bank asks for more sign-in details: run bagang bank repair <connection>, and only if that does not help, run bagang bank remove <connection> and then bagang bank connect".to_owned()
+                "the bank asks for more sign-in details: run bagang bank repair <connection>; if the repair does not help, leave the bank connected: its posted purchases stay counted, and bagang sync-status --owner shows its state; one more account of that bank cannot be shared in this version".to_owned()
             }
             _ => error.to_string(),
         },
