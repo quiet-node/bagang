@@ -1,6 +1,6 @@
 name: Fail before pass
 
-# The check `fail before pass`, which every merge needs next to `required` (ADR-0021 decision 7). It reads the description of the pull request, so it also runs after an edit; it is the only job here, so an edit runs no other job.
+# The check `fail before pass`, which every merge to the default branch needs next to `required` (ADR-0021 decision 7). It reads the description of the pull request, so it also runs after an edit. It is the only job here, and no other workflow of the project's own CI runs after an edit. Like `required`, it has that name only in a run on the default branch or for a pull request into it.
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
@@ -22,7 +22,7 @@ env:
 jobs:
   # A test that passes on the old code does not prove a bug is fixed. On a pull request whose ticket carries `bug` or `money-loss`, or whose branch starts with `fix/`, each new test must fail twice on the old code and pass twice at the head (ADR-0026). The check runs from the base commit's copy of the script, or the head's when the base has none, so a pull request cannot weaken its own check. A pull request that triggers nothing runs only the trigger decision, and the check's own tests only when it changes the script or those tests: the compiler, the cache and the builds are skipped. A push to the default branch, or a run started by hand, runs the check's own tests. The pull request body and branch reach the script through environment variables, never inline.
   fail-before-pass:
-    name: fail before pass
+    name: ${{ (github.base_ref == 'main' || github.ref == 'refs/heads/main') && 'fail before pass' || format('fail before pass for {0}', github.base_ref || github.ref_name) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -30,6 +30,13 @@ jobs:
       issues: read
       pull-requests: read
     steps:
+      # GitHub compares text without case, so a run for a branch such as `Main` also shows the name of the required check.
+      - name: Fail for a branch named main in another case
+        if: github.base_ref == 'main' || github.ref == 'refs/heads/main'
+        env:
+          BASE: ${{ github.base_ref }}
+          REF: ${{ github.ref }}
+        run: '[ "$BASE" = main ] || [ "$REF" = refs/heads/main ]'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

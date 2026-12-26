@@ -19,6 +19,8 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 EXPRESSION = re.compile(r"\$\{\{(?:'[^']*'|[^'])*?\}\}")
 # The checks that the ruleset of the default branch requires, each with the workflow that posts it.
 REQUIRED = {"required": "ci.yml", "fail before pass": "fail-before-pass.yml"}
+# The step of both that compares the branch where case counts.
+EXACT = "Fail for a branch named main in another case"
 # The longest time to judge one file; a usual run takes less than one second for all of them.
 SECONDS = 20
 
@@ -135,12 +137,18 @@ ci.yml:
       continue-on-error: true
       timeout-minutes: 45
     required:
-      name: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && 'required' || format('required for {0}', github.base_ref) }}
+      name: ${{ (github.base_ref == 'main' || github.ref == 'refs/heads/main') && 'required' || format('required for {0}', github.base_ref || github.ref_name) }}
       if: always()
       needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns, money-loss-exemptions]
       runs-on: ubuntu-latest
       timeout-minutes: 20
       steps:
+        - name: Fail for a branch named main in another case
+          if: github.base_ref == 'main' || github.ref == 'refs/heads/main'
+          env:
+            BASE: ${{ github.base_ref }}
+            REF: ${{ github.ref }}
+          run: '[ "$BASE" = main ] || [ "$REF" = refs/heads/main ]'
         - name: Fail unless every needed job succeeded
           env:
             RESULTS: ${{ toJSON(needs.*.result) }}
@@ -162,7 +170,7 @@ fail-before-pass.yml:
   env: *env
   jobs:
     fail-before-pass:
-      name: fail before pass
+      name: ${{ (github.base_ref == 'main' || github.ref == 'refs/heads/main') && 'fail before pass' || format('fail before pass for {0}', github.base_ref || github.ref_name) }}
       runs-on: ubuntu-latest
       timeout-minutes: 30
       permissions:
@@ -170,6 +178,12 @@ fail-before-pass.yml:
         issues: read
         pull-requests: read
       steps:
+        - name: Fail for a branch named main in another case
+          if: github.base_ref == 'main' || github.ref == 'refs/heads/main'
+          env:
+            BASE: ${{ github.base_ref }}
+            REF: ${{ github.ref }}
+          run: '[ "$BASE" = main ] || [ "$REF" = refs/heads/main ]'
         - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
           with:
             persist-credentials: false

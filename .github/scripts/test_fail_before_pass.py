@@ -21,6 +21,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import yaml
+
 CHECK = Path(__file__).resolve().with_name("fail_before_pass.py")
 spec = importlib.util.spec_from_file_location("fail_before_pass", CHECK)
 fbp = importlib.util.module_from_spec(spec)
@@ -120,12 +122,11 @@ def workflow_cases(workflow):
     script = next((step for step in steps if "id: script" in step), None)
     tests = [i for i, step in enumerate(steps) if "run: python3 .github/scripts/test_fail_before_pass.py" in step]
     readers = [step for step in steps if 'PR_BODY="$(cat "$RUNNER_TEMP/pr-body")"' in step]
-    jobs = re.findall(r"^  ([\w-]+):", workflow.partition("\njobs:\n")[2], re.M)
     return [
         ("an edit of a pull request runs the check again",
          pull_request is not None and re.search(r"types: \[[^\]]*\bedited\b", pull_request.group(1)) is not None),
         ("an edit of a pull request runs no other job, so it neither starts nor cancels a test run",
-         jobs == ["fail-before-pass"]),
+         list(yaml.safe_load(workflow)["jobs"]) == ["fail-before-pass"]),
         ("the description is read when the job runs, not from the event",
          script is not None and "github.event.pull_request.body" not in "".join(steps)
          and re.search(r'gh pr view "\$PR_NUMBER" [^\n]*--json body[^\n]*> "\$RUNNER_TEMP/pr-body"', script) is not None),
