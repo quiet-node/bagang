@@ -871,6 +871,13 @@ git -C src/inner add c.rs
 git -C src/inner -c user.name=t -c user.email=t@t.invalid commit -q -m inner
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "a new repository with a commit inside src: every test runs, and the failure blocks the stop" 0 stdout "$all"
+printf '[submodule "inner"]\n\tpath = src/inner\n\turl = ./inner\n\tignore = all\n' >.gitmodules
+git -c advice.addEmbeddedRepo=false add .gitmodules src/inner
+git -c user.name=t -c user.email=t@t.invalid commit -q -m submodule
+git update-ref refs/remotes/origin/main HEAD
+printf '// newer\n' >src/inner/c.rs
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a changed file in a repository inside src that .gitmodules tells git to ignore: every test runs, and the failure blocks the stop" 0 stdout "$all"
 for setting in GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS; do
   make_crate b-passes
   mkdir src/n
@@ -959,6 +966,7 @@ cat >"$work/badgit/git" <<'EOF2'
 #!/usr/bin/env bash
 case " $* " in
   *" $refused "*)
+    [ "$partly" != silent ] || exit 128
     [ -z "$partly" ] || "$real_git" "$@"
     echo "fatal: detected dubious ownership in repository" >&2
     exit 128
@@ -1032,6 +1040,8 @@ for broken in .git/index .git/HEAD; do
   bump
   printf 'broken' >"$broken"
   expect_no_build "git cannot read $broken" "git cannot list the changes: "
+  rm Cargo.toml
+  expect_no_build "git cannot read $broken, and Cargo.toml is deleted" "git cannot list the changes: "
 done
 nogit="$work/badgit:"
 for refused in diff ls-files; do
@@ -1043,6 +1053,11 @@ for refused in diff ls-files; do
     expect_no_build "git $refused fails${partly:+ after its list}" "fatal: detected dubious ownership in repository"
   done
 done
+make_crate b-passes
+printf '// new\n' >src/c.rs
+refused=diff
+partly=silent
+expect_no_build "new files, and git diff fails without a word" "git cannot list the changes: it gives no reason."
 nogit=
 make_crate b-passes
 printf '// new\n' >src/c.rs
@@ -1057,29 +1072,49 @@ make_crate b-passes
 git rm -q Cargo.toml
 git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
 expect_no_build "a commit deletes Cargo.toml" "Cargo.toml is missing"
+for main in "no origin/main" "an origin/main from before Cargo.toml"; do
+  make_crate b-passes
+  rm -rf .git
+  git init --quiet .
+  git add src
+  git -c user.name=t -c user.email=t@t.invalid commit -q -m base
+  [ "$main" = "no origin/main" ] || git update-ref refs/remotes/origin/main HEAD
+  git add Cargo.toml
+  rm Cargo.toml
+  expect_no_build "Cargo.toml is staged and deleted, and there is $main" "Cargo.toml is missing"
+  git -c user.name=t -c user.email=t@t.invalid commit -q -m manifest
+  expect_no_build "Cargo.toml is deleted, and there is $main" "Cargo.toml is missing"
+  git rm -q --cached Cargo.toml
+  git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
+  expect_no_build "a commit deletes Cargo.toml, and there is $main" "Cargo.toml is missing"
+done
 make_crate b-passes
 rm -rf .git/refs/remotes Cargo.toml
-expect_no_build "Cargo.toml is deleted and there is no origin/main" "Cargo.toml is missing"
-rm -rf .git Cargo.lock
+commit=$(git rev-parse HEAD)
+rm -f ".git/objects/${commit:0:2}/${commit:2}"
+expect_no_build "Cargo.toml is deleted, there is no origin/main, and the last commit is lost" "git cannot list the changes: fatal: bad object"
+make_crate b-passes
+rm -rf .git Cargo.toml Cargo.lock
 git init --quiet .
-git add src
-git -c user.name=t -c user.email=t@t.invalid commit -q -m base
 mkdir tests
 printf 'new\n' >tests/test_x.py
-for state in "new files" "a repository that git cannot read"; do
-  [ "$state" = "new files" ] || printf 'broken' >.git/HEAD
+for state in "no commit" "no origin/main" "a common commit"; do
+  [ "$state" != "no origin/main" ] || { git add src && git -c user.name=t -c user.email=t@t.invalid commit -q -m base; }
+  [ "$state" != "a common commit" ] || { git update-ref refs/remotes/origin/main HEAD && printf '// new\n' >src/c.rs; }
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-  check "no Cargo.toml now or before, and $state: the stop is allowed" 0 stdout ""
+  check "a repository that never had a Cargo.toml, with $state: the stop is allowed" 0 stdout ""
   [ ! -e "$built" ] && code=0 || code=1
   out=
   err="cargo log"
-  check "no Cargo.toml now or before, and $state: no cargo starts" 0 stderr "cargo log"
+  check "a repository that never had a Cargo.toml, with $state: no cargo starts" 0 stderr "cargo log"
 done
 make_crate b-passes
 bump
 # Without the git config of the machine: it can trust every folder (`safe.directory = *`), and git then refuses none.
 export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 expect_no_build "git refuses the repository of another account" "dubious ownership"
+rm Cargo.toml
+expect_no_build "git refuses the repository of another account, and Cargo.toml is deleted" "dubious ownership"
 unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL
 FAKE='echo "ran: $*"; [ "$1" != test ] || exit 101'
 make_crate b-passes
