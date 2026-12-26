@@ -3,11 +3,12 @@
 
 EXPECTED holds the settings of ci.yml, nightly-macos.yml and release.yml, and every job of them: whole for a job that runs the macOS tests or acts on their result, the name and the runner for a job on plain `ubuntu-latest`, and everything but the steps for any other job. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. YAML comments do not count; every line of a `run` block does, a shell comment included. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it: a new Linux job takes one line there. The check does not protect against a change of both.
 
-In every workflow file a key that is written twice is a problem, and so is a file that the check cannot read as a workflow. In a workflow that EXPECTED does not hold, so is a job whose id or name can read `required`, the check that every merge needs. The check reads the job ids and names in the workflow files only: it does not see a check that a workflow creates through GitHub's API.
+In every workflow file a key that is written twice is a problem, and so is a file that the check cannot read as a workflow. A file that takes longer than SECONDS to judge is reported too. In a workflow that EXPECTED does not hold, so is a job whose id or name can read `required`, the check that every merge needs. The check reads the job ids and names in the workflow files only: it does not see a check that a workflow creates through GitHub's API.
 """
 import difflib
 import json
 import re
+import signal
 import sys
 from pathlib import Path
 
@@ -16,6 +17,8 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 # One expression of GitHub; a `}}` inside its quoted text does not end it.
 EXPRESSION = re.compile(r"\$\{\{(?:'[^']*'|[^'])*?\}\}")
+# The longest time to judge one file; a usual run takes less than one second for all of them.
+SECONDS = 20
 
 
 class Loader(yaml.BaseLoader):
@@ -254,11 +257,19 @@ def differences(name, workflow):
 def can_read_required(text):
     """Return whether GitHub can show `text`, the id or the name of a job, as `required`. Spaces and case do not count, and each expression stands for any text."""
     pattern = ".*".join(re.escape("".join(part.split())) for part in EXPRESSION.split(text))
-    return re.fullmatch(pattern, "required", re.IGNORECASE) is not None
+    # Neighbouring expressions become one `.*`: a long row of `.*` takes very long to match.
+    return re.fullmatch(re.sub(r"(?:\.\*)+", ".*", pattern), "required", re.IGNORECASE) is not None
+
+
+def out_of_time(signum, frame):
+    """Stop judging a file that takes longer than SECONDS."""
+    raise TimeoutError(f"it takes longer than {SECONDS} seconds")
 
 
 def problems(path):
     """Return what is wrong with the workflow file at `path`, as a list of lines. An error while the file is read or judged is one of them, whatever its kind, so that every file is reported."""
+    signal.signal(signal.SIGALRM, out_of_time)
+    signal.alarm(SECONDS)
     try:
         workflow = parse(path.read_text())
         if path.name in EXPECTED:
@@ -266,6 +277,8 @@ def problems(path):
         return [f"{path.name}: the job {job_id} has an id or a name that can read `required`" for job_id, job in workflow["jobs"].items() if can_read_required(job_id) or can_read_required(job.get("name", ""))]
     except Exception as error:
         return [" ".join(f"{path.name}: the check cannot read this file as a workflow: {type(error).__name__}: {error}".split())]
+    finally:
+        signal.alarm(0)
 
 
 if __name__ == "__main__":

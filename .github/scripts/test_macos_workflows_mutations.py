@@ -17,13 +17,16 @@ CHECK = "test_macos_workflows.py"
 WORKFLOWS = ("ci.yml", "nightly-macos.yml", "release.yml")
 
 
-def run_check(edits):
-    """Copy the check and every workflow, apply `edits`, and return the finished check with its output. An edit of a file is (old, new) for a replacement, bytes for its whole content, or None to remove it."""
+def run_check(edits, seconds=check.SECONDS):
+    """Copy the check and every workflow, apply `edits`, and return the finished check with its output. An edit of a file is (old, new) for a replacement, bytes for its whole content, or None to remove it. The copied check spends at most `seconds` on a file."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / ".github"
         (root / "scripts").mkdir(parents=True)
         shutil.copytree(GITHUB / "workflows", root / "workflows")
-        shutil.copy(GITHUB / "scripts" / CHECK, root / "scripts" / CHECK)
+        script = (GITHUB / "scripts" / CHECK).read_text()
+        limit = f"\nSECONDS = {check.SECONDS}\n"
+        assert script.count(limit) == 1, "the check must set its limit once"
+        (root / "scripts" / CHECK).write_text(script.replace(limit, f"\nSECONDS = {seconds}\n"))
         for name, edit in edits.items():
             path = root / "workflows" / name
             if edit is None:
@@ -78,6 +81,8 @@ CI_VERDICT = "          echo \"$RESULTS\" | jq -e 'all(. == \"success\")'"
 CI_VERDICT_STEP = "      - name: Fail unless every needed job succeeded\n"
 CI_LINUX_NAME = "    name: formatting\n"
 OTHER_NAME = "    name: advisories\n"
+MANY = "${{ matrix.a }}" * 60
+MANY_SPACED = "${{ matrix.a }} " * 60
 CACHE_STEP = "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n        with:\n          path: target/\n          key: test\n"
 NODE_CACHE_STEP = "      - uses: actions/setup-node@v6\n        with:\n          cache: npm\n"
 
@@ -189,6 +194,8 @@ CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, 
     ("other_job_named_required_and_an_empty_expression", other(OTHER_NAME, "    name: required ${{ vars.NAME }}\n")),
     ("other_job_named_by_an_expression_that_holds_braces", other(OTHER_NAME, "    name: ${{ vars.NAME || '}}' }}\n")),
     ("other_job_named_around_an_expression_that_holds_braces", other(OTHER_NAME, "    name: requ${{ 'it''s }}' }}red\n")),
+    ("other_job_named_by_many_expressions", other(OTHER_NAME, "    name: " + MANY + "d\n")),
+    ("other_job_named_by_many_expressions_with_spaces", other(OTHER_NAME, "    name: " + MANY_SPACED + "d\n")),
     ("other_job_with_the_id_required", other("  advisories:\n" + OTHER_NAME, "  required:\n")),
     ("other_job_with_the_id_required_and_an_empty_name", other("  advisories:\n" + OTHER_NAME, "  required:\n    name:\n")),
     ("other_job_with_the_id_required_and_the_name_tilde", other("  advisories:\n" + OTHER_NAME, "  required:\n    name: ~\n")),
@@ -239,7 +246,7 @@ class MacosWorkflowChecks(unittest.TestCase):
         self.assertEqual(run_check(ci("cargo fmt --check", "cargo fmt --all --check")).returncode, 0)
 
     def test_names_that_cannot_read_required_pass(self):
-        for name in ("${{ matrix.a }} tests ${{ matrix.b }}", "required (${{ matrix.part }})", "${{ '}}' }} tests ${{ '}}' }}"):
+        for name in ("${{ matrix.a }} tests ${{ matrix.b }}", "required (${{ matrix.part }})", "${{ '}}' }} tests ${{ '}}' }}", MANY + "x", MANY_SPACED + "x"):
             with self.subTest(name):
                 self.assertEqual(run_check(other(OTHER_NAME, f"    name: {name}\n")).returncode, 0)
 
@@ -261,6 +268,12 @@ class MacosWorkflowChecks(unittest.TestCase):
                     result = run_check({name: content})
                     self.assertEqual(result.returncode, 1)
                     self.assertRegex(result.stdout, rf"\A{name}: .+\n\Z")
+
+    def test_a_file_that_takes_too_long_is_reported_and_the_next_one_is_judged(self):
+        slow = "on: push\njobs:\n  a:\n    name: " + "${{ " * 20000 + "\n"
+        result = run_check({"extra1.yml": slow.encode(), "extra2.yml": b"on: push\njobs:\n  required:\n    name: a\n"}, seconds=1)
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stdout, r"\Aextra1.yml: .+ longer than 1 seconds\nextra2.yml: the job required .+\n\Z")
 
     def test_every_single_difference_is_noticed_but_a_new_key_in_a_linux_job(self):
         for name in WORKFLOWS:
