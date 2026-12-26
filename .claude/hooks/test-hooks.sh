@@ -872,14 +872,25 @@ git -C src/inner -c user.name=t -c user.email=t@t.invalid commit -q -m inner
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "a new repository with a commit inside src: every test runs, and the failure blocks the stop" 0 stdout "$all"
 printf '[submodule "inner"]\n\tpath = src/inner\n\turl = ./inner\n\tignore = all\n' >.gitmodules
-git -c advice.addEmbeddedRepo=false add .gitmodules src/inner
+ln -s . src/link
+git -c advice.addEmbeddedRepo=false add .gitmodules src/inner src/link
 git -c user.name=t -c user.email=t@t.invalid commit -q -m submodule
 git update-ref refs/remotes/origin/main HEAD
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a repository inside src that origin/main has too, and nothing changed: no check runs, and nothing is printed" 0 stdout ""
-printf '// newer\n' >src/inner/c.rs
+check "a repository and a link to a folder inside src that origin/main has too, and nothing changed: no check runs, and nothing is printed" 0 stdout ""
+printf '// new\n' >src/inner/d.rs
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a changed file in a repository inside src that .gitmodules tells git to ignore: every test runs, and the failure blocks the stop" 0 stdout "$all"
+check "a new file in a repository inside src that .gitmodules tells git to ignore: every test runs, and the failure blocks the stop" 0 stdout "$all"
+rm -rf src/inner/.git
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a repository inside src has lost its .git and holds files: every test runs, and the failure blocks the stop" 0 stdout "$all"
+rm src/inner/*
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a repository inside src is an empty folder, as in a new clone: no check runs, and nothing is printed" 0 stdout ""
+rmdir src/inner
+git update-index --skip-worktree src/inner
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a sparse checkout leaves out the repository inside src: no check runs, and nothing is printed" 0 stdout ""
 make_crate b-passes
 printf '#!/bin/sh\n: >"%s"\nprintf "t\\0"\n' "$work/started" >"$work/program"
 chmod +x "$work/program"
@@ -1060,7 +1071,7 @@ for broken in .git/index .git/HEAD; do
   expect_no_build "git cannot read $broken, and Cargo.toml is deleted" "git cannot list the changes: "
 done
 nogit="$work/badgit:"
-for refused in diff ls-files; do
+for refused in diff ls-files ls-tree; do
   for partly in "" 1; do
     make_crate b-passes
     printf 'notes\n' >notes.md
