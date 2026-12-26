@@ -97,15 +97,9 @@ fi
 # Every file in src counts, because the program can compile in any of them, as it does with the upgrade files. Git lists a repository inside src as one entry.
 set -- src build.rs tests benches examples Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo
 # Nothing is built unless every git command succeeds. ls-files comes first, because diff does not say why git refuses a repository. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
-# With --no-renames a moved file is listed under its old name too. With --ignore-submodules=none a change that git finds in a repository inside src counts too, also when the .gitmodules file of this repository says otherwise. A warning of git, for example about a folder it cannot read, counts as a change.
-# Git reports no change in a repository inside src (mode 160000) that has lost its .git, and takes its folder for a part of this repository. So a folder with files counts as a change when git gives it a prefix. The prefix ends in a slash, so it is never read as a module file. A repository that the common commit does not hold is a change already.
+# With --no-renames a moved file is listed under its old name too. A warning of git, for example about a folder it cannot read, counts as a change.
 list() {
-  set -o pipefail
-  git ls-files --others --exclude-standard -- "$@" && git diff --name-only --no-renames --ignore-submodules=none "$base" -- "$@" &&
-    git ls-tree -r -z "$base" -- "$@" | while IFS= read -r -d '' entry; do
-      path=${entry#*$'\t'}
-      [ "${entry%% *}" != 160000 ] || [ ! -d "$path" ] || [ -z "$(ls -A "$path")" ] || git -C "$path" rev-parse --show-prefix
-    done
+  git ls-files --others --exclude-standard -- "$@" && git diff --name-only --no-renames "$base" -- "$@"
 }
 # manifest: prints something when the common commit, the index or a commit since then holds a Cargo.toml. Without a common commit every commit counts.
 manifest() {
@@ -125,6 +119,11 @@ if [ ! -f Cargo.toml ]; then
   # cargo would take the Cargo.toml of a parent folder and check that crate instead.
   not_run "Cargo.toml is missing" "No build was started. Restore the file, then stop again."
 fi
+# Another repository that the index holds in these paths has the mode 160000. To look for a change in it, git would follow its settings, so the stop is blocked and nothing reads its folder.
+tracked=$(git ls-files --stage -- "$@" 2>/dev/null) || git_failed git ls-files --stage -- "$@"
+case $'\n'$tracked in
+  *$'\n160000 '*) not_run "git tracks another repository in one of the folders it checks" "No build was started. If that repository does not belong there, take it out of the index, then stop again. Otherwise tell the owner that the code is unchecked." ;;
+esac
 changed=$(list "$@" 2>&1) || git_failed list "$@"
 [ -n "$changed" ] || [ "$full" -eq 1 ] || { open=0 && exit 0; }
 

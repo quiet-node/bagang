@@ -864,53 +864,53 @@ for path in src/lib.rs src/main.rs src/bin/x.rs src/bin/x.txt src/storage/upgrad
   PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
   check "only $path changed: every test runs, and the failure blocks the stop" 0 stdout "$all"
 done
-make_crate b-passes
-git init --quiet src/inner
-printf '// new\n' >src/inner/c.rs
-git -C src/inner add c.rs
-git -C src/inner -c user.name=t -c user.email=t@t.invalid commit -q -m inner
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a new repository with a commit inside src: every test runs, and the failure blocks the stop" 0 stdout "$all"
-printf '[submodule "inner"]\n\tpath = src/inner\n\turl = ./inner\n\tignore = all\n' >.gitmodules
-ln -s . src/link
-git -c advice.addEmbeddedRepo=false add .gitmodules src/inner src/link
-git -c user.name=t -c user.email=t@t.invalid commit -q -m submodule
-git update-ref refs/remotes/origin/main HEAD
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a repository and a link to a folder inside src that origin/main has too, and nothing changed: no check runs, and nothing is printed" 0 stdout ""
-printf '// new\n' >src/inner/d.rs
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a new file in a repository inside src that .gitmodules tells git to ignore: every test runs, and the failure blocks the stop" 0 stdout "$all"
-rm -rf src/inner/.git
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a repository inside src has lost its .git and holds files: every test runs, and the failure blocks the stop" 0 stdout "$all"
-ln -s /dev/null src/inner/.git
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a repository inside src has a .git that git does not accept: the stop is blocked" 0 stdout '"decision": "block"'
-rm src/inner/.git
-echo "gitdir: ../nowhere" >src/inner/.git
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "the .git file of a repository inside src points to nothing: the message starts with git's error" 0 stdout "git cannot list the changes: fatal: "
-rm src/inner/* src/inner/.git
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a repository inside src is an empty folder, as in a new clone: no check runs, and nothing is printed" 0 stdout ""
-rmdir src/inner
-git update-index --skip-worktree src/inner
-PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a sparse checkout leaves out the repository inside src: no check runs, and nothing is printed" 0 stdout ""
-for path in src/-z $'src/x.rs\nsrc/y.rs' $'src/z\t' $'src/z\n'; do
-  mkdir -p "$path"
-  git update-index --add --cacheinfo "160000,$(git rev-parse HEAD:src/inner),$path"
-  git -c user.name=t -c user.email=t@t.invalid commit -q -m name
-  git update-ref refs/remotes/origin/main HEAD
-  printf '// new\n' >"$path/c.rs"
-  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-  check "a repository inside src with the name $(printf %q "$path") has lost its .git: every test runs, and the failure blocks the stop" 0 stdout "$all"
-  rm "$path/c.rs"
-done
-make_crate b-passes
 printf '#!/bin/sh\n: >"%s"\nprintf "t\\0"\n' "$work/started" >"$work/program"
 chmod +x "$work/program"
+# inner <folder>: makes a repository with a Rust file and a commit. Its settings name a program, which git starts when it looks for a change in the file.
+inner() {
+  git init --quiet "$1"
+  printf '// new\n' >"$1/c.rs"
+  git -C "$1" add c.rs
+  git -C "$1" -c user.name=t -c user.email=t@t.invalid commit -q -m inner
+  git -C "$1" config filter.x.clean "$work/program"
+  echo '* filter=x' >"$1/.git/info/attributes"
+  touch -t 200001010000 "$1/c.rs"
+}
+# base: origin/main holds everything that is in the index.
+base() {
+  git -c user.name=t -c user.email=t@t.invalid commit -q -m base
+  git update-ref refs/remotes/origin/main HEAD
+}
+# no_program <name>: fails when a program that the settings of a repository name has started.
+no_program() {
+  [ ! -e "$work/started" ] && code=0 || code=1
+  out=
+  err="no program"
+  check "$1: no program that its settings name starts" 0 stderr "no program"
+}
+make_crate b-passes
+inner src/inner
+rm -f "$work/started"
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a new repository with a commit inside src: every test runs, and the failure blocks the stop" 0 stdout "$all"
+no_program "a new repository with a commit inside src"
+git -c advice.addEmbeddedRepo=false add src/inner
+base
+git rm -q --cached src/inner
+rm -f "$work/started"
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a repository inside src that origin/main holds is gone from the index and keeps its folder: every test runs, and the failure blocks the stop" 0 stdout "$all"
+no_program "a repository inside src that origin/main holds is gone from the index and keeps its folder"
+make_crate b-passes
+ln -s . src/link
+inner vendor
+git -c advice.addEmbeddedRepo=false add src/link vendor
+base
+rm -f "$work/started"
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "git tracks a link inside src and a repository outside the checked paths, and nothing changed: no check runs, and nothing is printed" 0 stdout ""
+no_program "git tracks a repository outside the checked paths"
+make_crate b-passes
 git config core.fsmonitor "$work/program"
 git status >/dev/null
 bump
@@ -985,7 +985,7 @@ bump
 real_git=$(command -v git)
 export real_git
 mkdir -p "$work/losesfolder"
-printf '#!/usr/bin/env bash\n"$real_git" "$@" || exit\ncase " $* " in *" ls-files "*) mv "$TMPDIR" "$TMPDIR.moved" ;; esac\n' >"$work/losesfolder/git"
+printf '#!/usr/bin/env bash\n"$real_git" "$@" || exit\ncase " $* " in *" ls-files "*) [ ! -e "$TMPDIR" ] || mv "$TMPDIR" "$TMPDIR.moved" ;; esac\n' >"$work/losesfolder/git"
 chmod +x "$work/losesfolder/git"
 for active in false true; do
   PATH="$work/losesfolder:$fake:$PATH" run stop-checks.sh "$(stop "$active")"
@@ -1088,7 +1088,7 @@ for broken in .git/index .git/HEAD; do
   expect_no_build "git cannot read $broken, and Cargo.toml is deleted" "git cannot list the changes: "
 done
 nogit="$work/badgit:"
-for refused in diff ls-files ls-tree; do
+for refused in diff ls-files "ls-files --stage"; do
   for partly in "" 1; do
     make_crate b-passes
     printf 'notes\n' >notes.md
@@ -1196,8 +1196,41 @@ bump
 export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 expect_no_build "git refuses the repository of another account" "dubious ownership"
 rm Cargo.toml
-expect_no_build "git refuses the repository of another account, and Cargo.toml is deleted" "dubious ownership"
+expect_no_build "git refuses the repository of another account, and Cargo.toml is deleted" "git cannot list the changes: fatal: "
 unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL
+# A repository inside src that the index holds blocks the stop in every state, and nothing starts in its folder.
+tracked="git tracks another repository in one of the folders it checks"
+make_crate b-passes
+inner src/inner
+git -c advice.addEmbeddedRepo=false add src/inner
+expect_no_build "a repository inside src is added to the index" "$tracked"
+base
+git config --file "$work/trusted" safe.directory "$(git rev-parse --show-toplevel)"
+for state in "nothing changed" "it belongs to another account" "it has lost its .git" "GIT_DIR is set" "it looks like a bare repository" "it has a .git that git does not accept" "it holds only a folder whose name is a line break" "its folder is empty"; do
+  case "$state" in
+    "it belongs to another account") export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$work/trusted" ;;
+    "it has lost its .git") rm -rf src/inner/.git ;;
+    "GIT_DIR is set") export GIT_DIR="$PWD/.git" ;;
+    "it looks like a bare repository") mkdir src/inner/objects src/inner/refs && echo "ref: refs/heads/x" >src/inner/HEAD ;;
+    "it has a .git that git does not accept") rm -rf src/inner/* && printf '// new\n' >src/inner/c.rs && ln -s /dev/null src/inner/.git ;;
+    "it holds only a folder whose name is a line break") rm src/inner/* src/inner/.git && mkdir src/inner/$'\n' && printf '// new\n' >src/inner/$'\n'/c.rs ;;
+    "its folder is empty") rm -r src/inner/$'\n' ;;
+  esac
+  rm -f "$work/started"
+  expect_no_build "git tracks a repository inside src, and $state" "$tracked"
+  no_program "git tracks a repository inside src, and $state"
+  unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_DIR
+done
+entry=$(git rev-parse HEAD:src/inner)
+# git lists .cargo first.
+for path in .cargo src/-z $'src/x.rs\nsrc/y.rs' $'src/z\t' $'src/z\n'; do
+  make_crate b-passes
+  mkdir -p "$path"
+  printf '// new\n' >"$path/c.rs"
+  git update-index --add --cacheinfo "160000,$entry,$path"
+  base
+  expect_no_build "git tracks a repository named $(printf %q "$path")" "$tracked"
+done
 FAKE='echo "ran: $*"; [ "$1" != test ] || exit 101'
 make_crate b-passes
 bump
