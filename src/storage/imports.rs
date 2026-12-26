@@ -144,7 +144,7 @@ impl Journal<'_> {
         })
     }
 
-    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false. Each purchase the import reports is then settled, so a feed's link can move to another copy. When a purchase of a transaction the import links is still counted more often than the live source that reports the most of its copies, the exclusion is refused with [`StorageError::ExclusionWouldCountTwice`], and the caller's error rolls the whole batch back (ADR-0006 decision 17).
+    /// Marks an import excluded, and journals the change on the import. Its links and transactions are kept; its links stop being live, so a transaction no other live source supplies stops being counted (ADR-0024 decision 14). Excluding an excluded import changes nothing and returns false. Each purchase the import reports is then settled: a feed's link can move to another copy, and a copy that another live source links can stop being counted, so that the purchase is counted as often as the live source that reports the most of it. When a purchase of a transaction the import links is still counted more often than the live source that reports the most of its copies, the exclusion is refused with [`StorageError::ExclusionWouldCountTwice`], and the caller's error rolls the whole batch back (ADR-0006 decision 17).
     pub(crate) fn exclude_import(&mut self, import: ImportId) -> Result<bool, StorageError> {
         let excluded: bool = self
             .tx
