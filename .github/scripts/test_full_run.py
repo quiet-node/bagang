@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,8 +45,9 @@ ALL = [name for names in NAMES.values() for name in names]
 
 
 def run(run_number, title="Pull request 446: a title", status="completed", **changes):
-    """Return a run as GitHub lists it; its id is its number."""
-    return {"id": run_number, "run_number": run_number, "display_title": title, "status": status, "event": "pull_request", "head_sha": HEAD, "head_repository": {"id": 1}, "head_branch": "fix/a-branch", "html_url": f"https://example.test/{run_number}", **changes}
+    """Return a run as GitHub lists it; its id is its number, and each number starts a second after the one before."""
+    created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_800_000_000 + run_number))
+    return {"id": run_number, "run_number": run_number, "created_at": created, "display_title": title, "status": status, "event": "pull_request", "head_sha": HEAD, "head_repository": {"id": 1}, "head_branch": "fix/a-branch", "html_url": f"https://example.test/{run_number}", **changes}
 
 
 def jobs(mark=MARK, **conclusions):
@@ -57,18 +59,18 @@ def jobs(mark=MARK, **conclusions):
 
 class Judged(unittest.TestCase):
     def judge(self, *polls, needs=EDIT):
-        """Return the verdict and the seconds waited. Each of `polls` is (runs, jobs by run id), what GitHub answers from one look to the next, 100 entries a page; the last one stays."""
+        """Return the verdict and the seconds waited. Each of `polls` is (runs, jobs by run id), what GitHub answers from one look to the next, 100 entries a page and no more than 1,000 runs for one question; the last one stays."""
         clock = SimpleNamespace(now=0.0)
         looks = iter(polls)
         state = {}
 
         def api(path):
-            query, page = re.fullmatch(r"(.+)&per_page=100&page=([1-9]\d*)", path).groups()
+            query, page, until = re.fullmatch(r"(.+)&per_page=100&page=([1-9]\d*)(?:&created=%3C%3D(.+))?", path).groups()
             page = slice(100 * int(page) - 100, 100 * int(page))
             if query == f"workflows/ci.yml/runs?event=pull_request&head_sha={HEAD}":
-                if page.start == 0:
+                if page.start == 0 and not until:
                     state["runs"], state["jobs"] = next(looks, (state.get("runs"), state.get("jobs")))
-                return {"workflow_runs": state["runs"][page]}
+                return {"workflow_runs": [run for run in state["runs"] if not until or run["created_at"] <= until][:1000][page]}
             run_id = re.fullmatch(r"runs/(\d+)/jobs\?filter=latest", query)[1]
             return {"jobs": state["jobs"][int(run_id)][page]}
 
@@ -149,7 +151,7 @@ class Judged(unittest.TestCase):
                 self.assert_red("https://example.test/7", ([foreign, run(7)], {7: jobs(coverage="failure"), 8: jobs(mark)}))
 
     def test_a_run_from_another_repository_or_branch_does_not_count(self):
-        """Anyone can open a pull request for the same commit from a fork, with any title and any ci.yml."""
+        """Anyone can open a pull request for the same commit from a fork, with any title."""
         for source in ({"head_repository": {"id": 2}}, {"head_repository": {"id": 11}}, {"head_repository": None}, {"head_branch": "fix/a-branch-2"}, {"head_branch": None}):
             for status in ("completed", "in_progress", "queued"):
                 for listed in ([], jobs(), jobs("fail before pass"), jobs("fail before pass${{ github.event_name }}"), jobs(coverage="failure")):
@@ -190,6 +192,18 @@ class Judged(unittest.TestCase):
             with self.subTest(edits):
                 self.assert_green((runs, {7: jobs()}))
                 self.assert_red("coverage", (runs, {7: jobs(coverage="failure")}))
+
+    def test_runs_from_a_fork_do_not_push_the_full_run_out_of_the_list(self):
+        """GitHub answers no more than 1,000 runs for one question, and anyone can start more on the same commit."""
+        for count in (99, 100, 999, 1000, 1001, 2500):
+            for same_second in (1, 99, 100, 101, 250):
+                foreign = [run(number, "x", conclusion="action_required", head_repository={"id": 2}) for number in range(count + 7, 7, -1)]
+                own = run(7)
+                for late in foreign[-same_second:]:
+                    late["created_at"] = own["created_at"]
+                with self.subTest(count=count, same_second=same_second):
+                    self.assert_green(([*foreign, own], {7: jobs()}))
+                    self.assert_red("https://example.test/7", ([*foreign, own], {7: jobs(coverage="failure")}))
 
     def test_more_jobs_than_a_page_holds_are_all_judged(self):
         others = [{"name": f"other {number}", "conclusion": "success"} for number in range(100)]

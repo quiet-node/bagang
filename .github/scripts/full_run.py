@@ -26,13 +26,28 @@ def api(path):
     return json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)
 
 
-def listed(path, key):
-    """Return every entry of the list `key` that GitHub answers for `path`, from all its pages."""
-    entries, page = [], 1
-    while len(entries) == 100 * (page - 1):
-        entries += api(f"{path}&per_page=100&page={page}")[key]
+def runs_on(head):
+    """Return every run of ci.yml that a pull request started on the commit `head`.
+
+    GitHub answers no more than 1,000 runs for one question, newest first, and anyone can start more on the same commit from a fork. So after a full page the next question asks only for the runs up to the time of the oldest one seen, and for a further page only when that time is the same as before.
+    """
+    runs, until, page = {}, "", 1
+    while True:
+        batch = api(f"workflows/ci.yml/runs?event=pull_request&head_sha={head}&per_page=100&page={page}{until}")["workflow_runs"]
+        runs.update({run["id"]: run for run in batch})
+        if len(batch) < 100:
+            return list(runs.values())
+        before, until = until, f"&created=%3C%3D{min(run['created_at'] for run in batch)}"
+        page = page + 1 if until == before else 1
+
+
+def jobs_of(run):
+    """Return every job of the newest attempt of `run`."""
+    jobs, page = [], 1
+    while len(jobs) == 100 * (page - 1):
+        jobs += api(f"runs/{run['id']}/jobs?filter=latest&per_page=100&page={page}")["jobs"]
         page += 1
-    return entries
+    return jobs
 
 
 def job_names(needs):
@@ -48,14 +63,13 @@ def job_names(needs):
 def newest_full_run(number, head):
     """Return the newest full run of the pull request `number` on the commit `head`, and the jobs of its newest attempt, or no job as long as that run does not show whose it is. Return None and no job when there is none.
 
-    Only a run from the head repository and the head branch of the pull request counts, because anyone can open a pull request for the same commit from a fork. Among these a title only rules a run out: `run-name` in ci.yml starts it with the number and names a text edit before the colon, but the title is any text the author chose when ci.yml has no `run-name` or when GitHub holds the run for approval. The proof is the job FULL_RUN, a name that only ci.yml writes. A run that ended with jobs, but without that one, is not of this pull request and this base branch. A run that has not ended may still list it, and a run without a job, or with a job name that still holds an expression, did not begin, so neither gives way to an older run.
+    Only a run from the head repository and the head branch of the pull request counts, because anyone can open a pull request for the same commit from a fork. Among these a title only rules a run out: `run-name` in ci.yml starts it with the number and names a text edit before the colon, but the title is any text the author chose when ci.yml has no `run-name` or when GitHub holds the run for approval. The proof is the job FULL_RUN, a name that only ci.yml writes. A run that ended with jobs, but without that one, is not of this pull request and this base branch. A run that has not ended may still list it, and a run without a job, or with a job name that still holds an expression, did not begin, so neither gives way to an older run. A run that GitHub holds under a title without that start is ruled out like any other title: an older full run passed on the same commit and base branch.
     """
-    runs = listed(f"workflows/ci.yml/runs?event=pull_request&head_sha={head}", "workflow_runs")
     source = os.environ["HEAD_REPO"], os.environ["HEAD_BRANCH"]
-    runs = [run for run in runs if (str((run["head_repository"] or {}).get("id")), run["head_branch"]) == source]
+    runs = [run for run in runs_on(head) if (str((run["head_repository"] or {}).get("id")), run["head_branch"]) == source]
     full = [run for run in runs if run["event"] == "pull_request" and run["head_sha"] == head and run["display_title"].startswith(f"Pull request {number}: ")]
     for run in sorted(full, key=lambda run: run["run_number"], reverse=True):
-        jobs = listed(f"runs/{run['id']}/jobs?filter=latest", "jobs")
+        jobs = jobs_of(run)
         names = [job["name"] for job in jobs]
         if os.environ["FULL_RUN"] in names:
             return run, jobs
