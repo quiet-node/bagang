@@ -1555,14 +1555,14 @@ impl Journal<'_> {
         )
     }
 
-    /// Gives `to`, when it has no category, `category`, which `from` held, with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to` (ADR-0023 decision 28).
+    /// Gives `to`, when it has no category, `category`, which `from` held, with the batch or the rule that set it, journaled as carried from `from` so that undoing that batch or rule also reaches `to` (ADR-0023 decision 28). A correction that says the syncs again carries nothing: it gives each category at its end.
     fn carry(
         &mut self,
         from: TransactionId,
         category: Category,
         to: TransactionId,
     ) -> Result<(), StorageError> {
-        let Some((category, set_by)) = category else {
+        let Some((category, set_by)) = category.filter(|_| self.removed_then.is_none()) else {
             return Ok(());
         };
         let held: Option<i64> = self.tx.query_row(

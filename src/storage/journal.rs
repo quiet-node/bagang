@@ -203,7 +203,7 @@ pub(crate) struct Journal<'t> {
     pub(super) now: i64,
     entries: usize,
     settled: bool,
-    /// While a correction says a sync again, the connections that were removed by then; `None` in every other batch, where the stored records tell.
+    /// While a correction says the syncs again, the connections that were removed by then; `None` in every other batch, where the stored records tell. No category is carried while it is set: a correction gives each one at its end.
     pub(super) removed_then: Option<BTreeSet<ConnectionId>>,
 }
 
