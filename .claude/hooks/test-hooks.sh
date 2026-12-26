@@ -875,10 +875,11 @@ printf '[submodule "inner"]\n\tpath = src/inner\n\turl = ./inner\n\tignore = all
 git -c advice.addEmbeddedRepo=false add .gitmodules src/inner
 git -c user.name=t -c user.email=t@t.invalid commit -q -m submodule
 git update-ref refs/remotes/origin/main HEAD
-git -C src/inner config status.showUntrackedFiles no
-printf '// new\n' >src/inner/d.rs
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a new file in a repository inside src, which .gitmodules and its own settings hide: every test runs, and the failure blocks the stop" 0 stdout "$all"
+check "a repository inside src that origin/main has too, and nothing changed: no check runs, and nothing is printed" 0 stdout ""
+printf '// newer\n' >src/inner/c.rs
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a changed file in a repository inside src that .gitmodules tells git to ignore: every test runs, and the failure blocks the stop" 0 stdout "$all"
 make_crate b-passes
 printf '#!/bin/sh\n: >"%s"\nprintf "t\\0"\n' "$work/started" >"$work/program"
 chmod +x "$work/program"

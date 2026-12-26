@@ -78,7 +78,7 @@ not_run() {
   answer "" "Stop checks did not run in $root: $1. $2"
 }
 
-# The stop is allowed without a word only when git answers without an error and shows that nothing the checks read changed since the common commit with origin/main.
+# The stop is allowed without a word only when git answers without an error and shows that nothing in the paths below changed since the common commit with origin/main.
 # Two programs that the settings of a repository can name never start: a monitor of changed files, which could also hide a change, and, in a folder without a Cargo.toml, one that fetches what a partial clone left out.
 git() {
   command git -c core.quotePath=true -c core.fsmonitor=false "$@"
@@ -96,10 +96,10 @@ else
 fi
 # Every file in src counts, because the program can compile in any of them, as it does with the upgrade files. Git lists a repository inside src as one entry.
 set -- src build.rs tests benches examples Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo
-# Nothing is built unless every git command succeeds. ls-files comes first, because diff does not say why git refuses a repository. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
-# With --no-renames a moved file is listed under its old name too. Another repository (mode 160000) always counts as a change, because its own settings can hide one. A warning of git, for example about a folder it cannot read, counts as a change.
+# Nothing is built unless both git commands succeed. ls-files comes first, because diff does not say why git refuses a repository. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
+# With --no-renames a moved file is listed under its old name too. With --ignore-submodules=none a change in a repository inside src counts too, also when .gitmodules says otherwise. A warning of git, for example about a folder it cannot read, counts as a change.
 list() {
-  git ls-files --others --exclude-standard -- "$@" && git ls-files --stage -- "$@" | sed -n '/^160000 /p' && git diff --name-only --no-renames --ignore-submodules=dirty "$base" -- "$@"
+  git ls-files --others --exclude-standard -- "$@" && git diff --name-only --no-renames --ignore-submodules=none "$base" -- "$@"
 }
 # manifest: prints something when the common commit, the index or a commit since then holds a Cargo.toml. Without a common commit every commit counts.
 manifest() {
