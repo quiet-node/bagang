@@ -12,7 +12,8 @@ throwaway git repository holding a small crate, applies a change on a branch, ru
 the check as CI does, and expects its exit code (0 passes or skips, 1 refuses, 2
 could not run) and text that the output must hold. Every case, whatever its exit code,
 gives the check an empty temporary directory and fails when the check leaves a file or a
-folder there, or changes which git worktrees the repository lists, unless the case expects it.
+folder there, changes which git worktrees the repository lists, or adds or removes a file in
+a folder of someone else, unless the case expects it.
 The last case fails when this file itself leaves something in its temporary directory.
 """
 
@@ -201,10 +202,16 @@ BASE = {
 REAL_GIT = f'exec {shlex.quote(shutil.which("git"))} "$@"'
 NOT_JSON = "echo '{not json'"
 NOT_REMOVED = "::warning::The check could not remove "
-# Shell lines that put a link in place of the check's temporary folder: to the folder of these scripts, and to nothing.
-LINK_HERE, LINK_NOWHERE = (
+# Shell lines that put a link in place of the check's temporary folder: to the folder of these scripts, to the folder of
+# someone else, and to nothing.
+LINK_HERE, LINK_OTHER, LINK_NOWHERE = (
     f'for folder in "$TMPDIR"/fail-before-pass-*; do /bin/rm -r "$folder"; /bin/ln -s {target} "$folder"; done'
-    for target in ('"${0%/*}"', "/nonexistent")
+    for target in ('"${0%/*}"', '"${0%/*}/../other"', "/nonexistent")
+)
+# The real cargo, but the build of the head's test on the old side fails and leaves that link to the folder of someone else.
+LINKING_CARGO = (
+    f'case "$PWD $(/bin/cat src/tests.rs)" in *"/old "*"sub("*) {LINK_OTHER}; exit 1;; esac\n'
+    f'PATH={shlex.quote(os.environ["PATH"])} exec {shlex.quote(shutil.which("cargo"))} "$@"'
 )
 
 # Each case: name, commits on the branch (each {path: text}), environment, expected code of run_case, text the output must hold.
@@ -270,6 +277,13 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": WORKTREE_BREAKING_TEST}], {"PR_BRANCH": "fix/1-add"}, 0, "| fail/fail | pass/pass |"),
     ("another worktree whose folder is away during the run stays registered",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "WORKTREE_AWAY": "true"}, 0, "| fail/fail | pass/pass |"),
+    ("another worktree whose folder is away stays registered when the old side needs a second attempt",
+     [{"src/lib.rs": SUB_STUB_LIB}, {"src/lib.rs": SUB_FIXED_LIB, "src/tests.rs": SUB_TEST}],
+     {"PR_BRANCH": "fix/1-sub", "WORKTREE_AWAY": "true"}, 0, "| fail/fail | pass/pass |"),
+    ("a link in place of the temporary folder between two attempts does not lead the check to the folder of someone else",
+     [{"src/lib.rs": SUB_STUB_LIB}, {"src/lib.rs": SUB_FIXED_LIB, "src/tests.rs": SUB_TEST}],
+     {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": LINKING_CARGO}},
+     "2, temporary files left, git worktrees changed", "could not run"),
 ]
 
 BUILD = "cargo test --locked --no-run --message-format=json"
@@ -504,7 +518,8 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
     base_files replaces BASE as the base commit. main_commits land on main after the branch's
     commits; the branch then merges main and adds after_merge, and the base is main's tip. A run
     that exceeds timeout seconds returns the code "timeout", and a run that leaves something in its
-    temporary directory, or adds or removes a git worktree, returns its exit code with words that say so.
+    temporary directory, or adds or removes a git worktree or a file in the folder of someone else,
+    returns its exit code with words that say so.
     """
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
@@ -579,7 +594,11 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
             environment = {key: value for key, value in environment.items() if key != "GH_LABELS"}
             environment["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
         env = {**os.environ, "BASE_SHA": base, "HEAD_SHA": head, "PR_BODY": "Closes #1\n", "TICKET_LABELS": "bug", "TMPDIR": str(Path(tmp) / "link"), **environment}
-        before = worktrees(repo)
+        # The folder of someone else, with a file where the check's own folder has its old checkout.
+        other = Path(tmp) / "other"
+        (other / "old").mkdir(parents=True)
+        (other / "old" / "work").write_text("not committed")
+        before, others = worktrees(repo), set(other.rglob("*"))
         try:
             result = subprocess.run(
                 [sys.executable, str(CHECK), *args], cwd=repo, capture_output=True, text=True, timeout=timeout,
@@ -588,7 +607,8 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
         except subprocess.TimeoutExpired:
             return "timeout", ""
         output = result.stdout + result.stderr
-        traces = {"temporary files left": os.listdir(temporary), "git worktrees changed": sorted(before ^ worktrees(repo))}
+        traces = {"temporary files left": os.listdir(temporary), "git worktrees changed": sorted(before ^ worktrees(repo)),
+                  "folder of someone else changed": sorted(map(str, others ^ set(other.rglob("*"))))}
         if any(traces.values()):
             return ", ".join([str(result.returncode), *(trace for trace, names in traces.items() if names)]), f"{output}{traces}\n"
         return result.returncode, output
