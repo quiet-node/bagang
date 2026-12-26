@@ -39,6 +39,10 @@ new test runs alone (`--exact`), twice on each side, and a run that lasts longer
 the old side and pass both times at the head. A test listed under
 `Guard tests:` in the description, with a reason, may pass on the old side.
 
+The old side lives in a temporary folder, as a git worktree. Both are removed when the script
+ends, so the commands it prints for the old side name a folder that is gone. A warning says when
+the removal failed; it does not change the exit code.
+
 Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request,
 2 when the check could not run.
 """
@@ -300,6 +304,26 @@ def worktree(repo, directory, commit):
     git(repo, "worktree", "add", "--detach", "--force", str(directory), commit)
 
 
+def remove_old_side(repo, folder):
+    """Remove the temporary folder, then git's record of the worktree in it, or print a warning.
+
+    No failure raises an error: the check's exit code must stay as it is. Code of the pull request
+    can have put a link in place of the folder; then the link, what it names and the record all stay.
+    """
+    old_dir = Path(folder.name) / "old"
+    try:
+        folder.cleanup()
+        if os.path.lexists(folder.name):
+            raise CheckError("something is still there")
+        # Nothing is left at this path, so git removes its record of the worktree, also a locked one, and no file.
+        if f"worktree {old_dir}" in git_fields(repo, "worktree", "list", "--porcelain", "-z"):
+            git(repo, "worktree", "remove", "--force", "--force", str(old_dir))
+    except Exception as error:
+        warning = inert(f"::warning::The check could not remove {folder.name} or its git worktree: {error}")
+        # In ASCII, because printing a character that the output cannot encode would raise an error.
+        print(warning.encode("ascii", "backslashreplace").decode())
+
+
 def declare_tests_module(directory, path):
     """Declare `mod tests;` in the parent module of a copied src/**/tests.rs, when the old code does not.
 
@@ -392,6 +416,7 @@ def main():
         print("::error::BASE_SHA and HEAD_SHA are required.")
         return 2
     repo = Path.cwd()
+    folder = None
     try:
         merge_base = git(repo, "merge-base", base, head).strip()
         changed = git(repo, "diff", "--name-only", f"{merge_base}...{head}").split("\n")
@@ -417,7 +442,9 @@ def main():
             return 1
         # The head and the old side build in separate target directories: a test that runs a
         # binary of the crate (CARGO_BIN_EXE_<name>) has the path of that side's binary built in.
-        scratch = Path(tempfile.mkdtemp(prefix="fail-before-pass-"))
+        # The folder's name is its real path, by which git lists the worktree in it.
+        folder = tempfile.TemporaryDirectory(prefix="fail-before-pass-", dir=os.path.realpath(tempfile.gettempdir()))
+        scratch = Path(folder.name)
         head_env = {**os.environ, "CARGO_TARGET_DIR": str(repo / "target")}
         old_env = {**os.environ, "CARGO_TARGET_DIR": str(scratch / "old-target")}
         git(repo, "checkout", "--detach", "-q", head)
@@ -517,6 +544,9 @@ def main():
     except (CheckError, BuildError, subprocess.CalledProcessError, OSError, ValueError, LookupError) as error:
         print(f"::error::The fail-before-pass check could not run: {inert(str(error))}")
         return 2
+    finally:
+        if folder:
+            remove_old_side(repo, folder)
     print(render_table(rows))
     for label, name in new_tests:
         commands.append(f"head run: {shown(repo, test_command(head_binaries[label], name))}")
