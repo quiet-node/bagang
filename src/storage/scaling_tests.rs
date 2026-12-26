@@ -288,7 +288,7 @@ fn undo(size: usize, budget: u64) -> Outcome {
     })
 }
 
-/// Seeds `size` transactions that one import reports, each reported by one provider account too. Every 10th is one of two copies of a purchase that import reports, and a second import and the provider each report another of the two, so excluding the first import, which is returned, moves the provider's link.
+/// Seeds `size` transactions that one import reports, nine in ten of them reported by one provider account too. Every 10th is one of two copies of a purchase that import reports, and a second import and the provider each report another of the two, so excluding the first import, which is returned, moves the provider's link.
 fn seed_shared(bench: &Bench, size: usize) -> ImportId {
     bench.seed(size, 0, false);
     bench
@@ -306,7 +306,7 @@ fn seed_shared(bench: &Bench, size: usize) -> ImportId {
     ImportId(1)
 }
 
-/// `exclude_import` of an import of `size` rows, each reported by a provider too.
+/// `exclude_import` of an import of `size` rows, nine in ten of them reported by a provider too.
 fn exclude(size: usize, budget: u64) -> Outcome {
     let mut bench = Bench::new();
     let import = seed_shared(&bench, size);
