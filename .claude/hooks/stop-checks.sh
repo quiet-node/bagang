@@ -116,8 +116,8 @@ tests=(test --locked)
 
 # state <commands>: prints a key for what the checks read, a hash that changes when any of it changes. When something unusual is there, or cannot be read, it prints the reason instead and fails, and the checks run.
 # Every file counts with its size, times, and inode. The system sets the change time (%C) at each write, so a file that was changed and changed back counts as changed, and no content is read. Files that git ignores or takes as unchanged count too; only .git and target are left out.
-# Nothing else is in the key, for example the sources that cargo downloaded, any other file outside the repository that a build or a test reads, the other programs and the libraries of the system, the umask and the limits of the process, a write through a memory map, whose time the system can set late, the network, and the clock.
-# What comes and goes outside the folder during the run is not noticed, such as a cargo configuration file, a Cargo.toml, or an override of rustup.
+# The key holds the commands, the environment, every file of the folder and of the toolchain, the programs of rustup, cc, and this hook. Nothing else is in it, for example the sources that cargo downloaded, any other file outside the repository that a build or a test reads, the other programs and the libraries of the system, the umask and the limits of the process, a write through a memory map, whose time the system can set late, the network, and the clock.
+# What comes and goes outside the folder during the run is not noticed, such as a cargo configuration file, a Cargo.toml, a program on the PATH, or an override of rustup.
 state() (
   set -o pipefail
   no() { echo "$1" && exit 1; }
@@ -145,8 +145,18 @@ state() (
   cargo metadata --format-version 1 --locked --offline | jq -e --arg d "$PWD" 'def inside: startswith($d + "/") and (contains("/../") or startswith($d + "/target/") or startswith($d + "/.git/") | not);
     .workspace_root == $d and all(.packages[]; if .source then .source | startswith("registry+https://") else all(.manifest_path, .targets[].src_path; inside) end)' >/dev/null ||
     no "cargo cannot list the packages from Cargo.lock without the network, or one of them is neither in this folder nor from a registry"
-  # Every place counts where cargo can find a program that it starts, and it looks in its own folder too.
-  IFS=$'\n' read -r -d '' -a programs < <(PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" type -aP cargo rustc rustdoc cargo-clippy clippy-driver cc)
+  programs=("$(type -P cc)")
+  # cargo finds these programs in its own folder or on the PATH. One that is neither rustup nor the toolchain's own could start others that are not in the key.
+  own=${CARGO_HOME:-$HOME/.cargo}/bin
+  IFS=: read -r -d '' -a folders < <(printf '%s:\0' "$PATH")
+  for f in "$tools/bin" "$own" "${folders[@]}"; do
+    for p in cargo rustc rustdoc cargo-clippy clippy-driver; do
+      p=${f:-.}/$p
+      [ -f "$p" ] || continue
+      [[ $p == /* ]] && { [ "$p" -ef "$own/rustup" ] || [ "$(readlink -f "$p")" = "$(readlink -f "$tools")/bin/${p##*/}" ]; } || no "the hook does not cover the program $p, which is neither rustup nor a part of the toolchain"
+      programs+=("$p")
+    done
+  done
   {
     printf '%s\0' "$@" "" && env -0 | LC_ALL=C sort -z &&
       find -L "$0" "$tools" "${programs[@]}" -type f -printf '%p %s %T@ %C@ %i\0' | LC_ALL=C sort -z &&
