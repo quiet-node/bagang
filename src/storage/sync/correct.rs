@@ -30,7 +30,7 @@ pub(crate) struct BankAccount {
 pub(crate) struct Corrected {
     /// The account the bank's account belongs to now.
     pub(crate) account: AccountId,
-    /// Other accounts that may have reported a purchase of this one: while the bank's account of one of them belongs to the wrong account, a total can be too high.
+    /// Other accounts that may have reported a purchase of the earlier account or of the one it belongs to now: while the bank's account of one of them belongs to the wrong account, a total can be too high.
     pub(crate) unsure: Vec<Account>,
 }
 

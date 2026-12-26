@@ -206,6 +206,9 @@ impl Setup {
         });
         let after = self.shared();
         assert!(shared.iter().all(|purchase| after.contains(purchase)));
+        let same = "SELECT count(*) FROM journal_entries WHERE account_id IS NOT NULL AND old_value IS new_value";
+        let unchanged: i64 = self.raw().query_row(same, [], |row| row.get(0)).unwrap();
+        assert_eq!(unchanged, 0, "an entry of an account that changes nothing");
         corrected
     }
 
@@ -330,6 +333,24 @@ impl Setup {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
+    }
+
+    /// Gives each counted purchase of the account one of `categories`, and corrects a second feed of the account, which reported nothing, to a new account. The purchases of the first feed keep their transactions, their categories and their total.
+    fn a_second_feed_leaves_the_purchases_as_they_are(&self, categories: &[&str]) {
+        let purchases = self.counted(self.account, 500);
+        assert_eq!(purchases.len(), categories.len());
+        for (purchase, name) in purchases.iter().zip(categories) {
+            self.categorize(*purchase, add_spending_category(&self.path, name));
+        }
+        let before = (self.holdings(), self.total());
+        self.remove(self.connection, 5);
+        let second = add_connection(&self.path, "item-2", "sentinel-access-token-2");
+        self.continue_account(self.account, second, AGAIN);
+
+        self.correct(second, AGAIN, self.account, None).unwrap();
+
+        assert_eq!(self.counted(self.account, 500), purchases);
+        assert_eq!((self.holdings(), self.total()), before);
     }
 
     /// Whether each account is closed, and its feed, in the order of the accounts.
@@ -840,6 +861,55 @@ fn the_owners_undo_refuses_a_correction_that_moved_purchases_and_the_way_back_wo
 }
 
 #[test]
+fn a_new_account_for_a_removed_connection_is_closed_and_takes_only_a_feed_its_account_still_has() {
+    let (setup, second) = wrong_continued();
+    setup.remove(second, 3);
+    let feed = (true, Some(second.0), Some(AGAIN.to_owned()));
+    let none = (true, None, None);
+    assert_eq!(setup.feeds(), std::slice::from_ref(&feed));
+
+    let (_, new) = setup.correct(second, AGAIN, setup.account, None).unwrap();
+    assert_eq!(setup.feeds(), [none.clone(), feed]);
+    assert_eq!(setup.total(), 2_500_000);
+
+    setup
+        .correct(second, AGAIN, new, Some(setup.account))
+        .unwrap();
+    let third = add_connection(&setup.path, "item-3", "sentinel-access-token-3");
+    setup.continue_account(setup.account, third, THIRD);
+    setup.correct(second, AGAIN, setup.account, None).unwrap();
+    let live = (false, Some(third.0), Some(THIRD.to_owned()));
+    assert_eq!(setup.feeds(), [live, none.clone(), none]);
+    assert_eq!(setup.total(), 2_500_000);
+}
+
+#[test]
+fn a_correction_keeps_the_description_and_the_date_the_bank_last_gave_a_purchase() {
+    let (setup, second) = connected_again(&[1_000]);
+    setup.continue_account(setup.account, second, AGAIN);
+    let sent = vec![sent_by(AGAIN, "again", 2_000)];
+    setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 2);
+    let changed = Transaction {
+        authorized_date: Some(day("2026-11-30")),
+        description: BankText::new("CORNER SHOP".to_owned()),
+        ..sent_by(AGAIN, "again", 2_000)
+    };
+    setup.send(
+        second,
+        "item-2",
+        update(vec![], vec![changed], &[], "d2"),
+        3,
+    );
+
+    let (_, new) = setup.correct(second, AGAIN, setup.account, None).unwrap();
+
+    let rows = transactions(&setup.path);
+    let row = rows.iter().find(|row| row.account == new).unwrap();
+    assert_eq!(row.description, "CORNER SHOP");
+    assert_eq!(row.authorized_date.as_deref(), Some("2026-11-30"));
+}
+
+#[test]
 fn an_answer_that_moves_no_purchase_is_kept_for_a_removed_connection_and_a_closed_account() {
     let (setup, other) = withdrawn();
     let bank = setup.connection;
@@ -1000,6 +1070,8 @@ fn the_list_names_each_account_of_the_bank_and_what_it_may_belong_to() {
     );
 
     assert_eq!(listed[0].name, "Card");
+    let of_the_removed = setup.listed(setup.connection).unwrap();
+    assert_eq!(seen(&of_the_removed), seen(&listed[1..]));
 
     setup
         .correct(second, AGAIN, card, Some(setup.account))
@@ -1018,20 +1090,32 @@ fn the_list_names_each_account_of_the_bank_and_what_it_may_belong_to() {
 }
 
 #[test]
-fn two_banks_of_the_same_name_stay_two_banks() {
+fn two_banks_of_the_same_name_and_the_two_environments_of_one_bank_stay_apart() {
     let (setup, second, wrong) = posted_again(&[1_000]);
     let elsewhere = setup.other_bank("First Bank");
+    let conn = setup.raw();
+    conn.execute(
+        "INSERT INTO provider_connections (environment, provider_item, access_token, created_batch_id, provider_institution)
+         SELECT 'production', 'item-production', 'token-production', created_batch_id, provider_institution
+         FROM provider_connections WHERE id = ?1",
+        [second.0],
+    )
+    .unwrap();
+    let production = ConnectionId(conn.last_insert_rowid());
+    // One connection in each environment reported this account.
+    let both = add_account(&setup.path, production, "account-production");
+    setup.remove(production, 3);
+    setup.leave_by_an_earlier_connection(both, second, "account-card");
     assert_eq!(setup.total_of(elsewhere), 1_000);
 
-    let listed = setup.listed(second).unwrap();
-    assert!(listed.iter().all(|row| row.provider_account != ELSEWHERE
-        && row.choices.iter().all(|choice| choice.id != elsewhere)));
     let total = setup.total();
-    let error = setup
-        .correct(second, AGAIN, wrong, Some(elsewhere))
-        .unwrap_err();
-
-    assert!(matches!(error, StorageError::AccountOfAnotherBank));
+    for (other, feed) in [(elsewhere, ELSEWHERE), (both, "account-production")] {
+        let listed = setup.listed(second).unwrap();
+        assert!(listed.iter().all(|row| row.provider_account != feed
+            && row.choices.iter().all(|choice| choice.id != other)));
+        let error = setup.correct(second, AGAIN, wrong, Some(other));
+        assert!(matches!(error, Err(StorageError::AccountOfAnotherBank)));
+    }
     assert_eq!(setup.total(), total);
     assert_eq!(setup.total_of(elsewhere), 1_000);
 }
@@ -1052,6 +1136,9 @@ fn an_account_of_a_bank_plaid_has_not_named_becomes_a_new_account_or_one_it_belo
     let sent = bought(AGAIN, "again", &[1_000]);
     setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 2);
     let other = add_account(&setup.path, setup.connection, "account-other");
+    let elsewhere = setup.other_bank("Second Bank");
+    let named = add_connection(&setup.path, "item-3", "sentinel-access-token-3");
+    assert!(setup.listed(named).unwrap().is_empty());
 
     let listed = setup.listed(second).unwrap();
     assert_eq!(listed.len(), 1);
@@ -1060,11 +1147,13 @@ fn an_account_of_a_bank_plaid_has_not_named_becomes_a_new_account_or_one_it_belo
         setup.correct(second, AGAIN, account, Some(other)),
         Err(StorageError::AccountOfAnotherBank)
     ));
-    assert_eq!(setup.total(), 1_000);
-
-    let (_, new) = setup.correct(second, AGAIN, account, None).unwrap();
-    assert_eq!(setup.total_of(new), 1_000);
     assert_eq!(setup.total(), 2_000);
+
+    let (_, corrected) = setup.corrected(second, AGAIN, account, None).unwrap();
+    let new = corrected.account;
+    assert_eq!(ids(&corrected.unsure), [account, elsewhere]);
+    assert_eq!(setup.total_of(new), 1_000);
+    assert_eq!(setup.total(), 3_000);
 
     assert_eq!(ids(&setup.row(second, AGAIN).choices), [account]);
     assert!(matches!(
@@ -1072,7 +1161,16 @@ fn an_account_of_a_bank_plaid_has_not_named_becomes_a_new_account_or_one_it_belo
         Err(StorageError::AccountOfAnotherBank)
     ));
     setup.correct(second, AGAIN, new, Some(account)).unwrap();
-    assert_eq!((setup.total(), setup.total_of(account)), (1_000, 1_000));
+    assert_eq!((setup.total(), setup.total_of(account)), (2_000, 1_000));
+
+    // A live feed never joins an account that another live connection reports, also when it belonged there before.
+    let (_, newest) = setup.correct(second, AGAIN, account, None).unwrap();
+    setup.continue_account(account, named, THIRD);
+    assert_eq!(ids(&setup.row(second, AGAIN).choices), [new]);
+    assert!(matches!(
+        setup.correct(second, AGAIN, newest, Some(account)),
+        Err(StorageError::AccountReportedAlready)
+    ));
 }
 
 /// The account with the `amounts` of its first feed, which a repair then replaced by [`NEW_FEED`], and a closed account of the same bank.
@@ -1146,18 +1244,42 @@ fn the_answer_names_an_account_of_a_bank_not_known_but_none_of_another_bank() {
 }
 
 #[test]
-fn the_answer_names_no_account_whose_purchases_differ() {
-    let (setup, second, wrong) = posted_again(&[1_000]);
+fn the_answer_names_an_account_only_for_a_purchase_it_shares_with_the_earlier_or_the_later_one() {
+    let (setup, second) = connected_again(&[1_000]);
+    setup.continue_account(setup.account, second, AGAIN);
     let other = add_account(&setup.path, second, SAVINGS);
-    let sent = bought(SAVINGS, "savings", &[999]);
-    setup.send(second, "item-2", update(sent, vec![], &[], "d2"), 3);
+    add_account(&setup.path, second, THIRD);
+    let waiting = Transaction {
+        account_id: SAVINGS.to_owned(),
+        ..pending("waiting", 1_000, "2026-12-01", "SHOP")
+    };
+    let sent = vec![
+        sent_by(AGAIN, "again", 2_000),
+        sent_by(SAVINGS, "savings", 999),
+        sent_by(THIRD, "third", 999),
+        waiting,
+    ];
+    setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 2);
 
-    let (_, corrected) = setup
-        .corrected(second, AGAIN, wrong, Some(setup.account))
+    // The two other accounts share a purchase only with each other, and one that is pending only.
+    let (_, corrected) = setup.corrected(second, AGAIN, setup.account, None).unwrap();
+    assert_eq!(corrected.unsure, []);
+    setup
+        .correct(second, AGAIN, corrected.account, Some(setup.account))
         .unwrap();
 
-    assert_eq!(corrected.unsure, []);
-    assert_eq!((setup.total(), setup.total_of(other)), (1_999, 999));
+    // The purchase of 10.00 posts: the earlier account has an equal one from its first feed.
+    let sent = bought(SAVINGS, "posted", &[1_000]);
+    setup.send(
+        second,
+        "item-2",
+        update(sent, vec![], &["waiting"], "d2"),
+        3,
+    );
+    let (_, corrected) = setup.corrected(second, AGAIN, setup.account, None).unwrap();
+    assert_eq!(ids(&corrected.unsure), [other]);
+    assert_eq!(setup.total_of(corrected.account), 2_000);
+    assert_eq!(setup.total(), 5_998);
 }
 
 #[test]
@@ -1353,6 +1475,28 @@ fn a_purchase_that_was_pending_when_its_connection_was_removed_stays_uncounted_a
 }
 
 #[test]
+fn a_removal_ends_only_what_its_own_connection_still_holds_as_pending() {
+    let (setup, second, other) = overlapping();
+    let waiting = |id, amount| pending(id, amount, "2026-12-01", "SHOP");
+    let sent = vec![waiting("old-0", 700), waiting("old-1", 300)];
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    setup.apply(update(vec![], vec![], &["old-1"], "c2"), 1);
+    setup.send(second, "item-2", pending_again(AGAIN, "d1"), 2);
+    setup.remove(setup.connection, 3);
+    name_bank(&setup.path, second, "bank-1");
+    assert_eq!(accounts_with_pending(&setup), [other]);
+    let ends = "SELECT count(*) FROM journal_entries WHERE transaction_link_id IS NOT NULL AND field = 'removed_at'";
+    let ended: i64 = setup.raw().query_row(ends, [], |row| row.get(0)).unwrap();
+    assert_eq!(ended, 2);
+
+    // The correction says the removal again, after what the second connection said.
+    setup
+        .correct(second, AGAIN, other, Some(setup.account))
+        .unwrap();
+    assert_eq!(accounts_with_pending(&setup), [setup.account]);
+}
+
+#[test]
 fn two_connections_removed_in_one_minute_keep_what_each_said_last() {
     let (setup, second, other) = overlapping();
     let sent = update(bought(FIRST_FEED, "p", &[10_000]), vec![], &[], "c1");
@@ -1414,12 +1558,12 @@ fn moved_twice() -> (Setup, ConnectionId, [AccountId; 3]) {
         (
             2,
             vec![
-                sent_by(AGAIN, "p", 50),
+                sent_by(AGAIN, "s", 50),
                 sent_by("account-live-card", "q", 10_000),
             ],
         ),
         (3, vec![sent_by(NEW_FEED, "q", 10_000)]),
-        (4, vec![sent_by("account-live-card", "p", 50)]),
+        (4, vec![sent_by("account-live-card", "s", 50)]),
         (5, vec![sent_by("account-live-card", "w", 300)]),
     ] {
         let sent = update(sent, vec![], &[], &format!("d{minute}"));
@@ -1715,6 +1859,83 @@ fn a_purchase_changed_since_returns_to_the_transaction_it_had_in_the_account() {
     assert_eq!((setup.total_of(other), setup.total()), (500, 1_100));
 }
 
+/// Two equal purchases of one feed, one of which a file reports too. The bank withdraws that one, so the other joins the file's copy.
+#[test]
+fn two_equal_purchases_of_one_feed_never_take_one_transaction() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    let sent = bought(FIRST_FEED, "old", &[500, 500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    setup.import_into(setup.account, &[500]);
+    setup.apply(update(vec![], vec![], &["old-0"], "c2"), 1);
+
+    setup.a_second_feed_leaves_the_purchases_as_they_are(&["Rent"]);
+}
+
+#[test]
+fn a_transaction_two_equal_purchases_held_one_after_the_other_goes_to_one_of_them() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    setup.import_into(setup.account, &[500]);
+    let sent = bought(FIRST_FEED, "old", &[500, 500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    // The second purchase joins the file's copy, and a later one takes the transaction it left.
+    setup.apply(update(vec![], vec![], &["old-0"], "c2"), 1);
+    let sent = bought(FIRST_FEED, "new", &[500]);
+    setup.apply(update(sent, vec![], &[], "c3"), 2);
+    let held = setup.counted(setup.account, 500);
+    assert_eq!(held.len(), 2);
+
+    let (_, new) = setup
+        .correct(setup.connection, FIRST_FEED, setup.account, None)
+        .unwrap();
+
+    assert_eq!(setup.total_of(new), 1_000);
+    assert_eq!(setup.counted(setup.account, 500), held[..1]);
+}
+
+/// Two equal purchases of one feed beside a file's. The first leaves the file's copy with a change, so the second joins that copy, and then the first is as it was before.
+#[test]
+fn a_purchase_that_had_two_equal_transactions_keeps_the_newest() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    setup.import_into(setup.account, &[500]);
+    let sent = bought(FIRST_FEED, "old", &[500, 500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    let changed = vec![sent_by(FIRST_FEED, "old-0", 700)];
+    setup.apply(update(vec![], changed, &[], "c2"), 1);
+    let changed = vec![sent_by(FIRST_FEED, "old-0", 500)];
+    setup.apply(update(vec![], changed, &[], "c3"), 2);
+
+    setup.a_second_feed_leaves_the_purchases_as_they_are(&["Rent", "Hobbies"]);
+}
+
+#[test]
+fn a_purchase_keeps_its_transaction_beside_an_equal_one_that_no_longer_counts() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    setup.import_into(setup.account, &[900]);
+    let excluded = add_spending_category(&setup.path, "Hobbies");
+    setup.categorize(setup.counted(setup.account, 900)[0], excluded);
+    setup.exclude(ImportId(1));
+    setup.remove(setup.connection, 1);
+    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    let wrong = add_account(&setup.path, second, AGAIN);
+    let sent = bought(AGAIN, "again", &[900]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d1"), 2);
+    let kept = setup.counted(wrong, 900);
+    let category = add_spending_category(&setup.path, "Rent");
+    setup.categorize(kept[0], category);
+
+    setup
+        .correct(second, AGAIN, wrong, Some(setup.account))
+        .unwrap();
+
+    assert_eq!(setup.counted(setup.account, 900), kept);
+    assert_eq!(setup.category(setup.account, 900), Some(category));
+    assert_eq!((setup.total(), setup.total_of(wrong)), (900, 0));
+}
+
 /// The bank connected again. Its old account holds a purchase of 5.00, and those of `amounts` that a file reported while the first connection was live.
 fn connected_again_beside_a_file(amounts: &[i64]) -> (Setup, ConnectionId) {
     let setup = setup();
@@ -1760,20 +1981,60 @@ fn a_category_the_owner_sets_in_place_of_a_brought_one_stays_through_the_change_
 
 #[test]
 fn the_older_feed_s_category_wins_on_a_purchase_that_both_feeds_join() {
-    let (setup, second, wrong) = posted_again(&[900]);
-    let older = add_spending_category(&setup.path, "Rent");
-    let newer = add_spending_category(&setup.path, "Hobbies");
-    setup.categorize(setup.counted(setup.account, 900)[0], older);
-    let changed = vec![sent_by(AGAIN, "again-0", 950)];
-    setup.send(second, "item-2", update(vec![], changed, &[], "d2"), 3);
-    setup.categorize(setup.counted(wrong, 950)[0], newer);
+    // The newer connection is live, was removed in the minute of the older one, or was made before it and removed after it.
+    for (made_before, removed) in [(false, None), (false, Some(1)), (true, Some(4))] {
+        let (setup, second, other) = overlapping();
+        let mut feeds = [
+            (setup.connection, "item-1", FIRST_FEED, setup.account),
+            (second, "item-2", AGAIN, other),
+        ];
+        if made_before {
+            feeds.reverse();
+        }
+        for (connection, item, feed, _) in feeds {
+            let sent = update(bought(feed, "q", &[900]), vec![], &[], "a1");
+            setup.send(connection, item, sent, 0);
+        }
+        let [(older, .., held), (newer, item, feed, wrong)] = feeds;
+        let categories = ["Rent", "Hobbies"].map(|name| add_spending_category(&setup.path, name));
+        setup.categorize(setup.counted(held, 900)[0], categories[0]);
+        setup.remove(older, 1);
+        name_bank(&setup.path, second, "bank-1");
+        let changed = vec![sent_by(feed, "q-0", 950)];
+        setup.send(newer, item, update(vec![], changed, &[], "a2"), 1);
+        setup.categorize(setup.counted(wrong, 950)[0], categories[1]);
+        if let Some(minute) = removed {
+            setup.remove(newer, minute);
+        }
+
+        setup.correct(newer, feed, wrong, Some(held)).unwrap();
+
+        assert_eq!(setup.category(held, 950), Some(categories[0]));
+        assert_eq!((setup.total(), setup.total_of(wrong)), (950, 0));
+    }
+}
+
+#[test]
+fn a_transaction_keeps_its_own_category_when_a_purchase_comes_back_to_it() {
+    let setup = setup();
+    setup.describe(setup.account, "First Bank", "1111");
+    let [own, later] = ["Rent", "Hobbies"].map(|name| add_spending_category(&setup.path, name));
+    setup.import_into(setup.account, &[500]);
+    let sent = bought(FIRST_FEED, "p", &[500]);
+    setup.apply(update(sent, vec![], &[], "c1"), 0);
+    setup.categorize(setup.counted(setup.account, 500)[0], own);
+    let feed = (setup.connection, FIRST_FEED);
+    // The file reported the purchase too, so the correction gives it another transaction.
+    let (_, new) = setup.correct(feed.0, feed.1, setup.account, None).unwrap();
+    setup.exclude(ImportId(1));
+    setup.categorize(setup.counted(new, 500)[0], later);
 
     setup
-        .correct(second, AGAIN, wrong, Some(setup.account))
+        .correct(feed.0, feed.1, new, Some(setup.account))
         .unwrap();
 
-    assert_eq!(setup.category(setup.account, 950), Some(older));
-    assert_eq!((setup.total(), setup.total_of(wrong)), (950, 0));
+    assert_eq!(setup.category(setup.account, 500), Some(own));
+    assert_eq!(setup.total(), 500);
 }
 
 #[test]
@@ -1863,5 +2124,10 @@ fn a_removed_connection_still_reports_a_purchase_the_bank_later_called_pending()
     let back = setup.correct(second, AGAIN, other, Some(setup.account));
 
     back.unwrap();
+    assert_eq!(setup.holdings(), before);
+
+    // A correction of two other accounts says the removal again, and leaves that report too.
+    let card = add_account(&setup.path, second, THIRD);
+    setup.correct(second, THIRD, card, Some(other)).unwrap();
     assert_eq!(setup.holdings(), before);
 }
