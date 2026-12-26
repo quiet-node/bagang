@@ -2160,13 +2160,11 @@ async fn a_second_sign_in_at_a_connected_bank_is_refused_and_never_exchanged() {
                 .contains(&format!("connection {}", first.0)),
             "{refused}"
         );
-        for command in [
-            "bagang bank repair",
-            "bagang bank remove",
-            "bagang bank connect",
-        ] {
-            assert!(refused.hint().contains(command), "{}", refused.hint());
-        }
+        assert!(
+            refused.hint().contains("bagang bank repair"),
+            "{}",
+            refused.hint()
+        );
         for printed in [refused.to_string(), format!("{refused:?}")] {
             assert!(!printed.contains("sentinel"), "{printed}");
         }
@@ -2225,10 +2223,10 @@ async fn a_refused_sign_in_whose_first_connection_is_gone_at_plaid_removes_it_he
         )
         .await;
     assert!(connection(&setup.path, first).removed_at.is_some());
-    // A repair of a removed connection cannot work, so the owner is sent to a new connect.
+    // A repair of a removed connection cannot work, and totals can be wrong after a new connect, so neither is named as the next step.
     let answered = setup.answered(&session).await;
     assert_eq!(answered.code(), "connection_removed");
-    assert!(answered.hint().contains("bagang bank connect"));
+    assert!(!answered.hint().contains("bagang bank connect"));
     assert!(!answered.hint().contains("bagang bank repair"));
 }
 

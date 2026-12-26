@@ -3,11 +3,11 @@ use super::{
     Agent, BackupFailure, BackupRequest, Backups, BeforeChange, Caller, CategoriesRequest, Change,
     Classification, ClassifyRequest, CloseAccountRequest, CreateAccountRequest, CreateKeyRequest,
     EditCategoriesRequest, ExcludeImportRequest, HistoryRequest, ImportCsvRequest,
-    ImportOfxRequest, ListAccountsRequest, ListKeysRequest, NewerReport, OpError, RemoveKeyRequest,
-    RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION, WorkQueueRequest, backup,
-    categories_and_rules, check_restore, classify, close_account, create_account, create_key,
-    edit_categories, exclude_import, history, import_csv, import_ofx, list_accounts, list_keys,
-    remove_key, restore, status, work_queue,
+    ImportOfxRequest, ListAccountsRequest, ListKeysRequest, NewerReport, OpError, OpenSignIn,
+    RemoveKeyRequest, RestoreRequest, Status, StatusRequest, UnreadableRow, VERSION,
+    WorkQueueRequest, backup, categories_and_rules, check_restore, classify, close_account,
+    create_account, create_key, edit_categories, exclude_import, history, import_csv, import_ofx,
+    list_accounts, list_keys, remove_key, restore, status, work_queue,
 };
 use super::{CorrectRequest, Correction, correct};
 use super::{FindRequest, SyncStatusRequest, accounts_and_sync_status, find_transactions};
@@ -19,7 +19,7 @@ use crate::plaid::{Environment, PlaidCode};
 use crate::storage::{
     self, BackupError, BatchId, CategoryId, CategoryKind, CategoryRequestId, ConnectionId,
     DATABASE_FILE, Database, KeyId, KeyKind, NewerDatabase, Opened, RestoreError, RuleId,
-    SafetyBackup, SignInId, SignInState, StorageError, TransactionId,
+    SafetyBackup, SignInId, SignInKind, SignInState, StorageError, TransactionId,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -1781,13 +1781,62 @@ async fn each_caller_may_run_exactly_what_the_authorization_table_allows() {
 }
 
 #[test]
-fn the_hint_of_a_bank_already_connected_shares_one_more_account_by_remove_then_connect() {
+fn the_hint_of_a_bank_already_connected_names_the_repair_as_the_only_step() {
     let hint = OpError::BankAlreadyConnected {
         connection: ConnectionId(1),
     }
     .hint();
     assert_eq!(
         hint,
-        "to sign in again, run bagang bank repair <connection>; if the repair fails, or to share one more account, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay"
+        "to sign in again, run bagang bank repair <connection>; if the repair does not help, leave the bank connected: its posted purchases stay counted, and bagang sync-status --owner shows its state; one more account of that bank cannot be shared in this version"
     );
+}
+
+#[test]
+fn the_hint_of_a_removed_connection_says_what_its_purchases_and_a_new_connection_do_to_totals() {
+    assert_eq!(
+        OpError::ConnectionRemoved.hint(),
+        "a removed connection is not repaired, and its posted purchases stay counted; in this version totals can be wrong after the same bank is connected again"
+    );
+}
+
+/// Totals can be wrong after a bank is removed and connected again, and an agent follows a hint literally (issue #459).
+#[test]
+fn no_hint_advises_to_remove_a_bank_and_connect_it_again() {
+    // `every_error` holds one state of a sign-in; its hint differs by state.
+    let not_waiting = [
+        SignInState::Waiting,
+        SignInState::Answering,
+        SignInState::Finished,
+        SignInState::Cancelled,
+    ]
+    .map(|state| OpError::SignInNotWaiting {
+        id: SignInId(1),
+        state,
+    });
+    let repair = SignInKind::Repair(ConnectionId(3));
+    let waiting = [
+        OpenSignIn::Waiting(SignInKind::Connect),
+        OpenSignIn::Waiting(repair),
+        OpenSignIn::Expired(SignInKind::Connect),
+        OpenSignIn::Expired(repair),
+        OpenSignIn::Answering,
+    ]
+    .map(|stands| OpError::SignInWaiting {
+        id: SignInId(1),
+        stands: Some(stands),
+    });
+    for error in every_error().into_iter().chain(not_waiting).chain(waiting) {
+        let hint = error.hint();
+        assert!(
+            !(hint.contains("bagang bank remove") && hint.contains("bagang bank connect")),
+            "{}: {hint}",
+            error.code()
+        );
+        assert!(
+            !hint.contains("connect the bank again"),
+            "{}: {hint}",
+            error.code()
+        );
+    }
 }
