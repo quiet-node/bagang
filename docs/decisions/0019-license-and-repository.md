@@ -7,6 +7,7 @@
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then
 - **Amended:** 2026-12-08, the repository is public: secret scanning, push protection, and private vulnerability reporting are on, and the ruleset binds the merge gate (decision 6 and Consequences) (readiness audit, findings DEP-03 and F2)
 - **Amended:** 2026-12-08, the owner replaces Homebrew with an install script in this repository ([ADR-0022](0022-release-pipeline.md) decision 1, #11) (open items)
+- **Amended:** 2026-12-26, a merge needs two checks of the project's own CI, `required` and `fail before pass` (Consequences; [ADR-0021](0021-gates-and-harness-build-order.md) decision 7, #446)
 
 ## Context
 
@@ -53,7 +54,7 @@ The following was checked on 2026-12-05 and 2026-12-06. It is a reading of licen
 - A company that offers a changed engine as a service must publish its changes.
 - Some companies forbid AGPL software. They will not adopt the engine.
 - Every commit becomes public when the repository does, including early and unfinished work. Secrets and the owner's data never enter the repository. The history search in decision 7 was the check before the repository was published, and secret scanning and push protection check every push since.
-- Since 2026-12-07 the ruleset requires a pull request and the green check for every change to the default branch, and binds the owner as well. Until the checklist is done, the owner's approval is deferred, the review round and the owner's trial are guidance, and the local gates bind only an agent running under this project's settings ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 21 and 22).
+- Since 2026-12-07 the ruleset requires a pull request and the green check `required` for every change to the default branch, since 2026-12-26 also the green check `fail before pass`, and it binds the owner as well. Until the checklist is done, the owner's approval is deferred, the review round and the owner's trial are guidance, and the local gates bind only an agent running under this project's settings ([ADR-0021](0021-gates-and-harness-build-order.md) decisions 21 and 22).
 - The owner can offer the hosted option and can license the code on other terms, as long as the owner holds all of the copyright, or holds the rights to license it through an agreement with each contributor.
 
 ## Open items
