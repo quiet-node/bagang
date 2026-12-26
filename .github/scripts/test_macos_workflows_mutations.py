@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that test_macos_workflows.py fails on each way of breaking the macOS rules of ADR-0026 decision 22.
+"""Check that test_macos_workflows.py fails on each way of breaking the macOS rules of ADR-0026 decision 22 or the required checks of ADR-0021 decision 7.
 
 The cases are edits that a person could make to a workflow file. Each one copies the workflows and the check to a temporary folder, breaks one workflow, and requires the check to exit 1 without crashing; the unbroken copy must exit 0. The sweep then takes the part of each workflow that the check compares and, at every level, adds, removes and changes one thing at a time; the check must notice each, except a new key in a job on plain Linux, of which it compares only the name and the runner.
 """
@@ -9,11 +9,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import test_macos_workflows as check
 
 GITHUB = Path(__file__).resolve().parents[1]
 CHECK = "test_macos_workflows.py"
+# The workflows that run the macOS tests; EXPECTED also holds the workflow of the check `fail before pass`.
 WORKFLOWS = ("ci.yml", "nightly-macos.yml", "release.yml")
 
 
@@ -40,6 +42,39 @@ def run_check(edits, seconds=check.SECONDS):
         result = subprocess.run([sys.executable, str(root / "scripts" / CHECK)], capture_output=True, text=True)
         assert not result.stderr, f"the check crashed: {result.stderr}"
         return result
+
+
+class Text(str):
+    """Text that `==` and `!=` compare without case, as GitHub's expressions do."""
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        return self.casefold() == other.casefold()
+
+    def __ne__(self, other):
+        return not self == other
+
+
+def value(expression, event, base, ref):
+    """Return what GitHub's `expression` gives in a run for `event` on `ref`, with `base` as the base branch of its pull request. It may use only `github.event_name`, `github.base_ref`, `github.ref`, `github.ref_name` and `format`. Python's `and` and `or` return an operand, as GitHub's `&&` and `||` do."""
+    github = SimpleNamespace(event_name=Text(event), base_ref=Text(base), ref=Text(ref), ref_name=Text(ref.split("/", 2)[2]))
+    code = expression.replace("&&", " and ").replace("||", " or ").strip()
+    return eval(code, {"github": github, "format": str.format})
+
+
+def shown(name, *run):
+    """Return the name that GitHub shows for a job named `name` in the `run` that `value` describes."""
+    return check.EXPRESSION.sub(lambda expression: str(value(expression.group()[3:-2], *run)), name)
+
+
+def refused(job, *run):
+    """Return whether a step of `job` that needs only the names of the branches fails in the `run` that `value` describes."""
+    for step in job["steps"]:
+        if step.get("name") == check.EXACT:
+            env = {key: shown(text, *run) for key, text in step["env"].items()}
+            return bool(value(step["if"], *run)) and subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True).returncode != 0
+    return False
 
 
 def variants(node):
@@ -76,10 +111,18 @@ CI_LIST = "        os: [ubuntu-latest, macos-latest]\n"
 CI_RUNNER = "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 20\n"
 CI_TEST = CI_LIST + CI_RUNNER
 CI_NEEDS = "needs: [fmt, clippy, test, "
-CI_REQUIRED = "  required:\n    name: required\n    if: always()\n"
+CI_TYPES = "    types: [opened, synchronize, reopened]\n"
+CI_NAME = "    name: ${{ (github.base_ref == 'main' || github.ref == 'refs/heads/main') && 'required' || format('required for {0}', github.base_ref || github.ref_name) }}\n"
+CI_REQUIRED = "  required:\n" + CI_NAME + "    if: always()\n"
 CI_VERDICT = "          echo \"$RESULTS\" | jq -e 'all(. == \"success\")'"
 CI_VERDICT_STEP = "      - name: Fail unless every needed job succeeded\n"
 CI_LINUX_NAME = "    name: formatting\n"
+DESCRIPTION_TYPES = "    types: [opened, synchronize, reopened, edited]\n"
+DESCRIPTION_NAME = "    name: ${{ (github.base_ref == 'main' || github.ref == 'refs/heads/main') && 'fail before pass' || format('fail before pass for {0}', github.base_ref || github.ref_name) }}\n"
+EXACT_IF = "        if: github.base_ref == 'main' || github.ref == 'refs/heads/main'\n"
+EXACT_RUN = "        run: '[ \"$BASE\" = main ] || [ \"$REF\" = refs/heads/main ]'\n"
+DESCRIPTION_READ = '          gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json body -q .body > "$RUNNER_TEMP/pr-body"\n'
+DESCRIPTION_VERDICT = "      - name: Check that each new test fails on the old code and passes on the new\n"
 OTHER_NAME = "    name: advisories\n"
 MANY = "${{ matrix.a }}" * 60
 MANY_SPACED = "${{ matrix.a }} " * 60
@@ -90,6 +133,11 @@ NODE_CACHE_STEP = "      - uses: actions/setup-node@v6\n        with:\n         
 def ci(old, new):
     """Return an edit of ci.yml."""
     return {"ci.yml": (old, new)}
+
+
+def description(old, new):
+    """Return an edit of fail-before-pass.yml."""
+    return {"fail-before-pass.yml": (old, new)}
 
 
 def nightly(old, new):
@@ -144,8 +192,14 @@ SHARED = [
 ]
 
 # Each case: (name, edits). The check must exit 1 on every one.
-CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, old, new in SHARED] + [(f"{name}_removed", {name: None}) for name in WORKFLOWS] + [
-    ("ci_filtered_by_path", ci("    types: [opened, synchronize, reopened, edited]\n", "    types: [opened, synchronize, reopened, edited]\n    paths: [src/**]\n")),
+CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, old, new in SHARED] + [(f"{name}_removed", {name: None}) for name in check.EXPECTED] + [
+    ("ci_filtered_by_path", ci(CI_TYPES, CI_TYPES + "    paths: [src/**]\n")),
+    ("ci_run_for_an_edit", ci(CI_TYPES, DESCRIPTION_TYPES)),
+    ("ci_not_run_for_a_push_to_a_pull_request", ci(CI_TYPES, "    types: [opened, reopened]\n")),
+    ("ci_required_named_alike_for_every_base", ci(CI_NAME, "    name: required\n")),
+    ("ci_required_for_a_branch_named_main_in_another_case", ci(EXACT_RUN, "        run: 'true'\n")),
+    ("ci_required_with_the_branch_not_compared", ci(EXACT_IF, "        if: false\n")),
+    ("ci_required_renamed", ci("&& 'required' ||", "&& 'all tests' ||")),
     ("ci_without_macos", ci(CI_LIST, "        os: [ubuntu-latest]\n")),
     ("ci_without_linux", ci(CI_LIST, "        os: [macos-latest]\n")),
     ("ci_macos_in_a_key_the_runner_does_not_use", ci(CI_LIST, "        os: [ubuntu-latest]\n        runner: [macos-latest]\n")),
@@ -154,7 +208,7 @@ CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, 
     ("ci_test_job_continues_on_error", ci(CI_TEST, CI_TEST + "    continue-on-error: true\n")),
     ("ci_test_job_skipped", ci(CI_TEST, CI_TEST + "    if: false\n")),
     ("ci_required_without_the_test_job", ci(CI_NEEDS, "needs: [fmt, clippy, ")),
-    ("ci_required_skipped_after_a_failure", ci(CI_REQUIRED, "  required:\n    name: required\n")),
+    ("ci_required_skipped_after_a_failure", ci(CI_REQUIRED, "  required:\n" + CI_NAME)),
     ("ci_required_continues_on_error", ci(CI_REQUIRED, CI_REQUIRED + "    continue-on-error: true\n")),
     ("ci_verdict_that_does_not_fail", ci(CI_VERDICT, "          echo no")),
     ("ci_verdict_allowed_to_fail", ci(CI_VERDICT, CI_VERDICT + " || true")),
@@ -183,7 +237,22 @@ CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, 
     ("ci_key_twice_in_the_test_job", ci(CI_TEST, CI_LIST + "    runs-on: ubuntu-latest\n" + CI_RUNNER)),
     ("nightly_key_twice_in_the_job", nightly("    runs-on: macos-latest\n", "    runs-on: ubuntu-latest\n    runs-on: macos-latest\n")),
     ("release_key_twice_in_the_test_job", release(RELEASE_TESTS, "    runs-on: ubuntu-latest\n" + RELEASE_TESTS)),
+    ("description_not_checked_after_an_edit", description(DESCRIPTION_TYPES, CI_TYPES)),
+    ("description_not_read_when_the_job_runs", description(DESCRIPTION_READ, "")),
+    ("description_check_skipped", description(DESCRIPTION_NAME, DESCRIPTION_NAME + "    if: false\n")),
+    ("description_check_continues_on_error", description(DESCRIPTION_NAME, DESCRIPTION_NAME + "    continue-on-error: true\n")),
+    ("description_check_without_its_verdict", description(DESCRIPTION_VERDICT, DESCRIPTION_VERDICT + "        continue-on-error: true\n")),
+    ("description_check_renamed", description(DESCRIPTION_NAME, "    name: description\n")),
+    ("description_check_named_alike_for_every_base", description(DESCRIPTION_NAME, "    name: fail before pass\n")),
+    ("description_check_for_a_branch_named_main_in_another_case", description(EXACT_RUN, "        run: 'true'\n")),
+    ("description_check_with_the_branch_not_compared", description(EXACT_IF, "        if: false\n")),
+    ("description_check_named_required", description(DESCRIPTION_NAME, "    name: required\n")),
+    ("description_workflow_with_a_test_job", description("jobs:\n", "jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test --locked\n\n")),
+    ("description_workflow_with_a_job_named_required", description("jobs:\n", "jobs:\n  extra:\n    name: required\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo no\n\n")),
     ("other_key_twice", other(OTHER_NAME, OTHER_NAME + OTHER_NAME)),
+    ("other_job_named_fail_before_pass", other(OTHER_NAME, "    name: fail before pass\n")),
+    ("other_job_named_fail_before_pass_with_spaces", other(OTHER_NAME, '    name: " Fail  before pass "\n')),
+    ("other_job_named_fail_before_pass_partly_by_an_expression", other(OTHER_NAME, "    name: fail ${{ vars.NAME }} pass\n")),
     ("other_job_named_required", other(OTHER_NAME, "    name: required\n")),
     ("other_job_named_required_with_spaces", other(OTHER_NAME, '    name: " Required "\n')),
     ("other_job_named_by_an_expression", other(OTHER_NAME, "    name: ${{ vars.NAME }}\n")),
@@ -245,6 +314,35 @@ class MacosWorkflowChecks(unittest.TestCase):
     def test_another_command_in_a_linux_job_passes(self):
         self.assertEqual(run_check(ci("cargo fmt --check", "cargo fmt --all --check")).returncode, 0)
 
+    def test_only_a_run_for_the_default_branch_passes_as_a_required_check(self):
+        for name, workflow in check.REQUIRED.items():
+            job = check.parse((GITHUB / "workflows" / workflow).read_text())["jobs"][name.replace(" ", "-")]
+            for run, expected in (
+                (("push", "", "refs/heads/main"), name),
+                (("workflow_dispatch", "", "refs/heads/main"), name),
+                (("pull_request", "main", "refs/pull/1/merge"), name),
+                (("workflow_dispatch", "", "refs/heads/feat/1-other"), f"{name} for feat/1-other"),
+                (("workflow_dispatch", "", "refs/tags/main"), f"{name} for main"),
+                (("pull_request", "feat/1-other", "refs/pull/1/merge"), f"{name} for feat/1-other"),
+                (("pull_request", "refs/heads/main", "refs/pull/1/merge"), f"{name} for refs/heads/main"),
+                (("pull_request", name.replace(" ", "-"), "refs/pull/1/merge"), f"{name} for {name.replace(' ', '-')}"),
+            ):
+                with self.subTest(check=name, run=run):
+                    self.assertEqual((shown(job["name"], *run), refused(job, *run)), (expected, False))
+            for branch in ("Main", "MAIN", "maiN"):
+                for run in (("pull_request", branch, "refs/pull/1/merge"), ("workflow_dispatch", "", f"refs/heads/{branch}")):
+                    with self.subTest(check=name, run=run):
+                        self.assertEqual((shown(job["name"], *run), refused(job, *run)), (name, True))
+
+    def test_each_required_check_is_posted_by_its_workflow_alone(self):
+        posted = {name: [] for name in check.REQUIRED}
+        for path in sorted((GITHUB / "workflows").glob("*.y*ml")):
+            for job_id, job in check.parse(path.read_text())["jobs"].items():
+                name = job.get("name", job_id)
+                if "matrix." not in name:
+                    posted.setdefault(shown(name, "pull_request", "main", "refs/pull/1/merge"), []).append(path.name)
+        self.assertEqual({name: posted[name] for name in check.REQUIRED}, {name: [workflow] for name, workflow in check.REQUIRED.items()})
+
     def test_names_that_cannot_read_required_pass(self):
         for name in ("${{ matrix.a }} tests ${{ matrix.b }}", "required (${{ matrix.part }})", "${{ '}}' }} tests ${{ '}}' }}", MANY + "x", MANY_SPACED + "x"):
             with self.subTest(name):
@@ -262,7 +360,7 @@ class MacosWorkflowChecks(unittest.TestCase):
                 self.assertIn(*edits, result.stdout)
 
     def test_a_file_that_is_no_workflow_is_reported_in_one_line(self):
-        for name in (*WORKFLOWS, "extra.yml"):
+        for name in (*check.EXPECTED, "extra.yml"):
             for case, content in UNREADABLE.items():
                 with self.subTest(f"{name}_{case}"):
                     result = run_check({name: content})
@@ -276,7 +374,7 @@ class MacosWorkflowChecks(unittest.TestCase):
         self.assertRegex(result.stdout, r"\Aextra1.yml: .+ longer than 1 seconds\nextra2.yml: the job required .+\n\Z")
 
     def test_every_single_difference_is_noticed_but_a_new_key_in_a_linux_job(self):
-        for name in WORKFLOWS:
+        for name in check.EXPECTED:
             workflow = check.compared(name, check.parse((GITHUB / "workflows" / name).read_text()))
             jobs = workflow["jobs"]
             allowed = [{**workflow, "jobs": {**jobs, job_id: {**job, "unknown": {}}}} for job_id, job in jobs.items() if job.keys() == {"name", "runs-on"}]
