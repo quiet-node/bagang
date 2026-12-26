@@ -875,9 +875,18 @@ printf '[submodule "inner"]\n\tpath = src/inner\n\turl = ./inner\n\tignore = all
 git -c advice.addEmbeddedRepo=false add .gitmodules src/inner
 git -c user.name=t -c user.email=t@t.invalid commit -q -m submodule
 git update-ref refs/remotes/origin/main HEAD
-printf '// newer\n' >src/inner/c.rs
+git -C src/inner config status.showUntrackedFiles no
+printf '// new\n' >src/inner/d.rs
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "a changed file in a repository inside src that .gitmodules tells git to ignore: every test runs, and the failure blocks the stop" 0 stdout "$all"
+check "a new file in a repository inside src, which .gitmodules and its own settings hide: every test runs, and the failure blocks the stop" 0 stdout "$all"
+make_crate b-passes
+printf '#!/bin/sh\n: >"%s"\nprintf "t\\0"\n' "$work/started" >"$work/program"
+chmod +x "$work/program"
+git config core.fsmonitor "$work/program"
+git status >/dev/null
+bump
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "core.fsmonitor names a program that reports no change, and a module changed: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
 for setting in GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS; do
   make_crate b-passes
   mkdir src/n
@@ -967,6 +976,7 @@ cat >"$work/badgit/git" <<'EOF2'
 case " $* " in
   *" $refused "*)
     [ "$partly" != silent ] || exit 128
+    [ "$partly" != warning ] || { echo "warning: of git" >&2 && exec "$real_git" "$@"; }
     [ -z "$partly" ] || "$real_git" "$@"
     echo "fatal: detected dubious ownership in repository" >&2
     exit 128
@@ -998,6 +1008,11 @@ git -c user.name=t -c user.email=t@t.invalid commit -q -a -m change
 git update-ref refs/heads/origin/main HEAD
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "a local branch named origin/main holds the change to a module: its checks run, and the failure blocks the stop" 0 stdout "ran: test --locked -- a::\n"
+make_crate b-passes
+git update-ref -d refs/remotes/origin/main
+git update-ref refs/heads/refs/remotes/origin/main HEAD
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "no origin/main, and a local branch named refs/remotes/origin/main: every test runs, and the failure blocks the stop" 0 stdout "$all"
 make_crate b-passes
 rm -rf .git
 git init --quiet .
@@ -1070,6 +1085,7 @@ rm Cargo.toml
 expect_no_build "Cargo.toml is deleted and a module changed" "Cargo.toml is missing"
 make_crate b-passes
 git rm -q Cargo.toml
+expect_no_build "the deletion of Cargo.toml is staged" "Cargo.toml is missing"
 git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
 expect_no_build "a commit deletes Cargo.toml" "Cargo.toml is missing"
 for main in "no origin/main" "an origin/main from before Cargo.toml"; do
@@ -1089,6 +1105,16 @@ for main in "no origin/main" "an origin/main from before Cargo.toml"; do
   expect_no_build "a commit deletes Cargo.toml, and there is $main" "Cargo.toml is missing"
 done
 make_crate b-passes
+git rm -q --cached Cargo.toml
+git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
+git update-ref refs/remotes/origin/main HEAD
+git checkout -q -b side
+git add Cargo.toml
+git -c user.name=t -c user.email=t@t.invalid commit -q -m manifest
+git checkout -q -
+git -c user.name=t -c user.email=t@t.invalid merge -q -s ours -m merge side
+expect_no_build "only a merged branch had a Cargo.toml since the common commit" "Cargo.toml is missing"
+make_crate b-passes
 rm -rf .git/refs/remotes Cargo.toml
 commit=$(git rev-parse HEAD)
 rm -f ".git/objects/${commit:0:2}/${commit:2}"
@@ -1098,16 +1124,43 @@ rm -rf .git Cargo.toml Cargo.lock
 git init --quiet .
 mkdir tests
 printf 'new\n' >tests/test_x.py
-for state in "no commit" "no origin/main" "a common commit"; do
+# In such a repository git must start no program that its settings name. One names a monitor of changed files, the others name one that fetches what a partial clone left out.
+rm -f "$work/started"
+git config core.fsmonitor "$work/program"
+git config core.repositoryformatversion 1
+git config extensions.partialClone origin
+git config remote.origin.url "$work/none"
+git config remote.origin.promisor true
+git config remote.origin.uploadpack "$work/program"
+nogit="$work/badgit:"
+refused=rev-list
+partly=warning
+for state in "no commit" "no origin/main" "a common commit" "a Cargo.toml only before the common commit" "a lost folder"; do
   [ "$state" != "no origin/main" ] || { git add src && git -c user.name=t -c user.email=t@t.invalid commit -q -m base; }
   [ "$state" != "a common commit" ] || { git update-ref refs/remotes/origin/main HEAD && printf '// new\n' >src/c.rs; }
-  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-  check "a repository that never had a Cargo.toml, with $state: the stop is allowed" 0 stdout ""
-  [ ! -e "$built" ] && code=0 || code=1
+  if [ "$state" = "a Cargo.toml only before the common commit" ]; then
+    : >Cargo.toml
+    git add Cargo.toml
+    git -c user.name=t -c user.email=t@t.invalid commit -q -m manifest
+    git rm -q Cargo.toml
+    git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
+    git update-ref refs/remotes/origin/main HEAD
+  fi
+  if [ "$state" = "a lost folder" ]; then
+    tree=$(git rev-parse 'HEAD^{tree}')
+    rm -f ".git/objects/${tree:0:2}/${tree:2}" "$work/started"
+    expect_no_build "a repository without a Cargo.toml, with $state" "git cannot list the changes: "
+  else
+    rm -f "$work/started"
+    PATH="$nogit$fake:$PATH" run stop-checks.sh "$(stop false)"
+    check "a repository without a Cargo.toml, with $state, and a warning of git: the stop is allowed" 0 stdout ""
+  fi
+  [ ! -e "$built" ] && [ ! -e "$work/started" ] && code=0 || code=1
   out=
-  err="cargo log"
-  check "a repository that never had a Cargo.toml, with $state: no cargo starts" 0 stderr "cargo log"
+  err="no program"
+  check "a repository without a Cargo.toml, with $state: no cargo and no program of its settings starts" 0 stderr "no program"
 done
+nogit=
 make_crate b-passes
 bump
 # Without the git config of the machine: it can trust every folder (`safe.directory = *`), and git then refuses none.

@@ -78,22 +78,33 @@ not_run() {
   answer "" "Stop checks did not run in $root: $1. $2"
 }
 
-# git decides whether a Rust or build file changed since the common commit with origin/main. The full name of that branch is used, because git takes a local branch or a tag named origin/main first.
-common=$(git merge-base HEAD refs/remotes/origin/main 2>/dev/null) || common=
-# Without a common commit nobody knows what changed since, so git compares with its empty tree: every file counts as a change, and every test runs even when git lists none, because it can ignore them all.
-full=0
-base=$common
-[ -n "$common" ] || { full=1 && base=$(git hash-object -t tree /dev/null); }
-# Every file in src counts, because the program can compile in any of them, as it does with the upgrade files. Git lists a repository inside src as one folder.
-set -- src build.rs tests benches examples Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo
-# Nothing is built unless both git commands succeed. ls-files comes first, because diff does not say why git refuses a repository. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
-# With --no-renames a moved file is listed under its old name too. With --ignore-submodules=none neither .gitmodules nor a git setting can hide a repository inside src. A warning of git, for example about a folder it cannot read, counts as a change.
-list() {
-  git -c core.quotePath=true ls-files --others --exclude-standard -- "$@" && git -c core.quotePath=true diff --name-only --no-renames --ignore-submodules=none "$base" -- "$@"
+# The stop is allowed without a word only when git answers without an error and shows that nothing the checks read changed since the common commit with origin/main.
+# Two programs that the settings of a repository can name never start: a monitor of changed files, which could also hide a change, and, in a folder without a Cargo.toml, one that fetches what a partial clone left out.
+git() {
+  command git -c core.quotePath=true -c core.fsmonitor=false "$@"
 }
-# manifest: prints something when git knows a Cargo.toml: from the common commit, from the index, or from a commit since the common one. When there is no last commit, git is asked for every branch: it knows none in a new repository, and fails in a damaged one.
+[ -f Cargo.toml ] || export GIT_NO_LAZY_FETCH=1
+# show-ref takes only the branch of the remote. Other git commands also take a local branch or a tag with such a name.
+if main=$(git show-ref --verify --hash refs/remotes/origin/main 2>/dev/null) && base=$(git merge-base HEAD "$main" 2>/dev/null); then
+  full=0
+  since="HEAD ^$base"
+else
+  # Nobody knows what changed, so git compares with its empty tree: every file counts as a change, and every test runs even when git lists none, because it can ignore them all.
+  full=1
+  since=--all
+  base=$(git hash-object -t tree /dev/null)
+fi
+# Every file in src counts, because the program can compile in any of them, as it does with the upgrade files. Git lists a repository inside src as one entry.
+set -- src build.rs tests benches examples Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo
+# Nothing is built unless every git command succeeds. ls-files comes first, because diff does not say why git refuses a repository. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
+# With --no-renames a moved file is listed under its old name too. Another repository (mode 160000) always counts as a change, because its own settings can hide one. A warning of git, for example about a folder it cannot read, counts as a change.
+list() {
+  git ls-files --others --exclude-standard -- "$@" && git ls-files --stage -- "$@" | sed -n '/^160000 /p' && git diff --name-only --no-renames --ignore-submodules=dirty "$base" -- "$@"
+}
+# manifest: prints something when the common commit, the index or a commit since then holds a Cargo.toml. Without a common commit every commit counts.
 manifest() {
-  list Cargo.toml && git ls-files -- Cargo.toml && { git rev-list -1 --full-history HEAD ${common:+"^$common"} -- Cargo.toml 2>/dev/null || git rev-list -1 --all -- Cargo.toml; }
+  # shellcheck disable=SC2086 # $since holds the arguments that name the commits.
+  git ls-tree --name-only "$base" -- Cargo.toml && git ls-files -- Cargo.toml && git rev-list -1 --full-history $since -- Cargo.toml
 }
 # git_failed <command>: asks git again for the errors alone, because the first answer mixes them with the list.
 git_failed() {
@@ -101,14 +112,14 @@ git_failed() {
   reason=$("$@" 2>&1 >/dev/null)
   not_run "git cannot list the changes: ${reason:-it gives no reason}" "No build was started. Repair what git reports, then stop again. When git refuses the repository because another account owns it, do not mark it as safe yourself: ask the owner."
 }
-changed=$(list "$@" 2>&1) || git_failed list "$@"
 if [ ! -f Cargo.toml ]; then
-  known=$(manifest 2>&1) || git_failed manifest
-  # A repository in which git knows no Cargo.toml is one of another kind, with nothing to check.
+  known=$(manifest 2>/dev/null) || git_failed manifest
+  # This is a repository of another kind, with nothing to check.
   [ -n "$known" ] || { open=0 && exit 0; }
   # cargo would take the Cargo.toml of a parent folder and check that crate instead.
   not_run "Cargo.toml is missing" "No build was started. Restore the file, then stop again."
 fi
+changed=$(list "$@" 2>&1) || git_failed list "$@"
 [ -n "$changed" ] || [ "$full" -eq 1 ] || { open=0 && exit 0; }
 
 # A change to a module file scopes the tests to that module. Anything else runs every test, and so does a name that is no module name, which git puts in quotes when it holds an unusual character: it could match no test, or be an option of the test program.
