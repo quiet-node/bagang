@@ -5164,7 +5164,7 @@ fn the_undo_that_counts_one_purchase_as_two_carries_its_category_to_one_of_them(
     assert_eq!(each_copy(&setup), on_the_third((3, 1350)));
 }
 
-/// With both files excluded, the bank's link is on the first copy, and the bank sends another equal purchase, which takes the third copy the link left. The undo of the older exclusion moves that new link to the second copy. Both links were on the third copy, so the undo of the newer exclusion leaves each where it is: the file and the bank count three purchases, and excluding both files again and undoing that counts the same.
+/// With both files excluded, the bank's link is on the first copy, and the bank sends another equal purchase, which takes the third copy the link left. The undo of the older exclusion moves that new link to the second copy. Both links were on the third copy, so the undo of the newer exclusion leaves each where it is: the file and the bank count three purchases.
 #[test]
 fn the_undo_of_an_exclusion_leaves_two_links_that_were_on_one_copy() {
     let setup = setup();

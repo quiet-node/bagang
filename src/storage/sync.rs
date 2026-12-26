@@ -1412,7 +1412,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Settles each purchase that `import` reports, as [`Self::settle_copies`] does, one copy of each purchase in every round. A round looks for the purchases counted too often once for all of them, because that search reads every link, so the work grows with the number of different purchases in the import and not with its square. Equal purchases share the rounds: the work grows with the square of how often one purchase repeats.
+    /// Settles each purchase that `import` reports, as [`Self::settle_copies`] does, one copy of each purchase in every round. A round looks for the purchases counted too often once for all of them, because that search can pass over every transaction, so the work grows with the number of different purchases in the import and not with its square. Equal purchases share the rounds: the work grows with the cube of how often one purchase repeats, because each round compares every pair of its copies.
     pub(super) fn settle_import(&mut self, import: super::ImportId) -> Result<(), StorageError> {
         let reached = self.reached_by(import)?;
         self.settle_reached(reached)
