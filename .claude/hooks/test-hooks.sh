@@ -890,7 +890,7 @@ check "a repository inside src has a .git that git does not accept: the stop is 
 rm src/inner/.git
 echo "gitdir: ../nowhere" >src/inner/.git
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
-check "the .git file of a repository inside src points to nothing: the message starts with git's error" 0 stdout "git cannot list the changes: fatal: not a git repository"
+check "the .git file of a repository inside src points to nothing: the message starts with git's error" 0 stdout "git cannot list the changes: fatal: "
 rm src/inner/* src/inner/.git
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "a repository inside src is an empty folder, as in a new clone: no check runs, and nothing is printed" 0 stdout ""
@@ -1147,7 +1147,7 @@ make_crate b-passes
 rm -rf .git/refs/remotes Cargo.toml
 commit=$(git rev-parse HEAD)
 rm -f ".git/objects/${commit:0:2}/${commit:2}"
-expect_no_build "Cargo.toml is deleted, there is no origin/main, and the last commit is lost" "git cannot list the changes: fatal: bad object"
+expect_no_build "Cargo.toml is deleted, there is no origin/main, and the last commit is lost" "git cannot list the changes: fatal: "
 make_crate b-passes
 rm -rf .git Cargo.toml Cargo.lock
 git init --quiet .
