@@ -96,7 +96,7 @@ pub(crate) struct RefusedCount {
 }
 
 /// The plain warning sync status gives with each count.
-const WARNING: &str = "The bank's latest copy of these transactions was refused. A new transaction is missing from the totals, and a changed one keeps its earlier amount and date, so totals can be lower or higher than the bank reports. Each is kept until the bank sends a readable copy or removes it.";
+const WARNING: &str = "Bagang could not take in a copy of these transactions that the bank sent. Each can be missing from the totals or counted with an earlier amount and date, so totals can be lower or higher than the bank reports. One leaves this list only when the bank later sends a copy that Bagang can take in, or removes the transaction.";
 
 impl Journal<'_> {
     /// Resolves the open refusal of `identifier` from `connection`, if there is one, and journals it.

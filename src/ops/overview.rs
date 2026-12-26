@@ -1,4 +1,4 @@
-//! Overview (ADR-0025 decisions 1 and 4, ADR-0004 decision 8): for a period of posted dates, spending per category, 50 categories a page, beside income, transfers, pending, and uncategorized. It names each bank that is still loading its history or is no longer read, because the totals can then be too low, and counts the refused bank transactions, because each is missing from the totals or keeps its earlier amount and date. It carries no bank text. Each read is a line in the log (ADR-0003 decision 7).
+//! Overview (ADR-0025 decisions 1 and 4, ADR-0004 decision 8): for a period of posted dates, spending per category, 50 categories a page, beside income, transfers, pending, and uncategorized. It names each bank that is still loading its history or is no longer read, because the totals can then be too low, and counts the refused bank transactions, because each can be missing from the totals or counted with an earlier amount and date. It carries no bank text. Each read is a line in the log (ADR-0003 decision 7).
 
 use super::{Caller, OpError, PAGE, gone};
 use crate::money::Cents;

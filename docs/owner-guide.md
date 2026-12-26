@@ -178,7 +178,7 @@ Besides the fields in [step 5](../README.md#5-watch-the-first-sync), each `conne
 After the accounts you see:
 
 - `backups`: the last backup that worked, and the last one that failed.
-- `refused`: transactions whose latest copy from the bank Bagang could not take in. A new one, also a refund or a deposit, is missing from the totals, and a changed one keeps its earlier amount and date, so totals can be too low or too high. Normally this list is empty. Purchases that are not in US dollars are left out too, and are not listed here.
+- `refused`: transactions from the bank that Bagang could not take in. Each, also a refund or a deposit, can be missing from the totals or counted with an earlier amount and date, so totals can be too low or too high. Normally this list is empty. Purchases that are not in US dollars are left out too, and are not listed here.
 
 **When a bank is read:** within about a minute after you connect it, every 2 minutes while its older purchases come in, and then about every 4 hours. After a failure, that bank alone is tried again after 15 minutes. A bank that needs a repair is not read until you repair it.
 

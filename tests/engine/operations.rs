@@ -342,8 +342,8 @@ fn the_overview_help_says_which_banks_each_notice_names() {
         "While a bank is still loading its history, still_loading names its connection",
         "When a connected bank whose history is complete is no longer read, not_updating names its connection",
         "A bank that is still loading stays in still_loading when it is no longer read, and its warning then says why.",
-        "While the latest copy of a bank transaction is refused, refused gives the number per connection and reason",
-        "A refused new transaction, also a refund or a deposit, is missing from the totals, and a refused change leaves a transaction with its earlier amount and date, so the totals can be too low or too high.",
+        "While a refused bank transaction is still open, refused gives the number per connection and reason",
+        "A refused transaction, also a refund or a deposit, can be missing from the totals or counted with an earlier amount and date, so the totals can be too low or too high.",
     ] {
         assert!(help.contains(said), "{said}: {help}");
     }

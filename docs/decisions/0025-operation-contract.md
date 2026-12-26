@@ -22,7 +22,7 @@
 - **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 the bank, through Plaid, is the one source of truth, so the owner's duplicate mark and its separation are removed, with their refusals, and find no longer returns the transaction a transaction duplicates (decisions 1, 3, 4, 20 and 24) ([#371](https://github.com/quiet-node/bagang/issues/371))
 - **Amended:** 2026-12-23, the overview names each bank that is still loading its history and warns that the totals can still be too low (decision 1) ([#400](https://github.com/quiet-node/bagang/issues/400))
 - **Amended:** 2026-12-24, by the owner's decision in chat on 2026-12-24 the overview names each connected bank that is no longer read and warns that the totals can be too low, accounts and sync status carries the same warning, and a restore says when the Plaid keys are missing (decisions 1, 3 and 27) ([#415](https://github.com/quiet-node/bagang/issues/415))
-- **Amended:** 2026-12-25, the overview also lists the refused bank transactions still open, per connection and reason, with the warning of accounts and sync status, which says that the totals can be lower or higher than the bank reports (decision 1) ([#452](https://github.com/quiet-node/bagang/issues/452))
+- **Amended:** 2026-12-25, the overview also lists the refused bank transactions still open, per connection and reason, with the warning of accounts and sync status, which says that the totals can be lower or higher than the bank reports (decisions 1 and 27) ([#452](https://github.com/quiet-node/bagang/issues/452))
 
 ## Context
 

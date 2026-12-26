@@ -216,6 +216,43 @@ async fn a_correction_updates_the_transaction_and_a_removal_ends_its_link() {
     assert!(links(setup.path())[1].removed);
 }
 
+/// A later copy that is not in US dollars is skipped, so the refusal stays open. The warning is then still true: it says nothing about the bank's latest copy, and only a copy that is taken in, or a removal, ends the refusal (ADR-0023 decisions 25 and 36).
+#[tokio::test]
+async fn a_refusal_stays_listed_with_a_true_warning_after_a_later_copy_that_is_not_in_us_dollars() {
+    let setup = setup();
+    let correction = fixture("sync/correction.json");
+    let refused = correction.replace("72.12", "12.345");
+    let skipped = correction.replace("\"USD\"", "\"EUR\"");
+    assert_ne!(refused, correction);
+    assert_ne!(skipped, correction);
+
+    setup.sync(vec![Reply::ok(refused)], 0).await;
+    let (report, _) = setup.sync(vec![Reply::ok(skipped)], 1).await;
+    assert_eq!(
+        report.summary(),
+        "added 0, linked 0, updated 0, removed 0, pending replaced 0; skipped 1 not in US dollars; kept 0 refused"
+    );
+
+    let status = accounts_and_sync_status(
+        &setup.database,
+        Caller::Owner,
+        SyncStatusRequest::default(),
+        true,
+        at(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&status).unwrap()["refused"],
+        serde_json::json!([{
+            "connection": setup.connection,
+            "reason": "more_than_two_decimals",
+            "count": 1,
+            "warning": "Bagang could not take in a copy of these transactions that the bank sent. Each can be missing from the totals or counted with an earlier amount and date, so totals can be lower or higher than the bank reports. One leaves this list only when the bank later sends a copy that Bagang can take in, or removes the transaction."
+        }])
+    );
+}
+
 #[tokio::test]
 async fn a_failure_partway_applies_nothing_and_the_next_sync_starts_from_the_stored_bookmark() {
     let setup = setup();
