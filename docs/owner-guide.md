@@ -1,6 +1,6 @@
 # Owner's guide
 
-Longer explanations for the person who runs Bagang. The steps from install to a connected bank are in the [README](../README.md#from-install-to-a-connected-bank), which also says **not to connect a real bank yet** and which commands the newest release has.
+Longer explanations for the person who runs Bagang. The steps from install to a connected bank are in the [README](../README.md#from-install-to-a-connected-bank), which also names [the two limits for a real bank](../README.md#status).
 
 ## Folders and files
 
@@ -143,25 +143,28 @@ A restore is refused with `sign_in_waiting` while a bank sign-in is open. The me
 
 ## When a sign-in does not finish
 
+**A real bank with `v0.0.3`:** when its connection was removed or has ended, do not connect it again. Totals can then be too high or too low: see [Status](../README.md#status). The bank is no longer read, and its posted purchases stay counted. Leave it like that until a later version allows a new connection.
+
 **First look whether it worked.** The server can finish a sign-in without the command.
 
 - **A new bank:** run `bagang sync-status --owner`. If the accounts of that bank are listed there with `"removed_at":null`, the bank is connected: do not connect it again. The list comes in pages: while `cursor` is not `null`, read on with `bagang sync-status --owner --cursor <cursor>`.
-- **A repair:** the accounts were there before, so they say nothing. Run `bagang sync-status --owner`. While `needs_repair` is `true` for that connection, the repair has not worked and the bank is not read. If `removed_at` holds a time, the connection has ended and cannot be repaired: connect the bank again. If you repaired because of the text in `error`, a repair that worked clears it: look again after the next read. If you repaired because of a `consent_warning`, look again after the next read: the engine then asks Plaid when the consent ends.
+- **A repair:** the accounts were there before, so they say nothing. Run `bagang sync-status --owner`. While `needs_repair` is `true` for that connection, the repair has not worked and the bank is not read. If `removed_at` holds a time, the connection has ended and cannot be repaired: connect the bank again, but only the practice bank. If you repaired because of the text in `error`, a repair that worked clears it: look again after the next read. If you repaired because of a `consent_warning`, look again after the next read: the engine then asks Plaid when the consent ends.
 
 If it did not work, find your case below. **"The same command"** is `bagang bank connect` for a new bank, and `bagang bank repair <connection>` for a repair. Never use `connect` to repair a bank: it starts a second connection.
 
 | What happened | What to do |
 |---|---|
 | You closed the window, or the command stopped. | Run the same command again. It shows the same address until the time of that address ends. After that, it can answer `sign_in_waiting` until the server ends the sign-in: see that row below. |
-| You closed Plaid's page. | The command still waits. Open the same address again, or cancel. |
-| `The sign-in ended because it failed at Plaid`, or `The sign-in ended: it was cancelled` with more words | That sign-in is over. Read the error code if there is one, then run the same command again and open the new address. After a repair, the message names a removed connection as one possible cause. Run `bagang bank connect` only when `bagang bank repair` answers `connection_removed`. |
-| `The sign-in ended with no connection` | Its address ran out, or Plaid gave no usable result. For a repair, run the same command again: your connection is kept, unless it answers `connection_removed`. For a new bank, read the last point below first: if you had finished at the bank, Plaid may still count a connection that Bagang does not hold. |
-| `bank_already_connected` | That bank is connected already. Use `bagang bank repair <connection>` if it stopped working. If the repair keeps failing, the last way is to remove it and connect it again: read [Add an account of a connected bank](#add-an-account-of-a-connected-bank) first. |
+| You closed Plaid's page. | The command still waits. Open the same address again. Cancel only if you had not finished at the bank. |
+| `The sign-in ended because it failed at Plaid`, or `The sign-in ended: it was cancelled` with more words | That sign-in is over. Read the error code if there is one. For a new real bank, read the last point below first. Then run the same command again and open the new address. After a repair, the message names a removed connection as one possible cause. Run `bagang bank connect` only when `bagang bank repair` answers `connection_removed`, and only for the practice bank. |
+| `The sign-in ended with no connection` | Its address ran out, or Plaid gave no usable result. For a repair, run the same command again: your connection is kept, unless it answers `connection_removed`. For a new bank, read the last point below first: if you had finished at the bank, Plaid may still count a connection that is not connected in Bagang. |
+| `bank_already_connected` | That bank is connected already. Use `bagang bank repair <connection>` if it stopped working. If the repair keeps failing, leave a real bank as it is. Only for the practice bank, the last way is to remove it and connect it again: read [Add an account of a connected bank](#add-an-account-of-a-connected-bank) first. |
 | `sign_in_waiting` | A sign-in is still open: another one, or this one after its address ran out. The message says which step fits. If its address still works, open it and finish, or cancel as below. If Plaid has already made the connection, run `bagang bank connect` to finish it, and answer any question it asks. If its address ran out and you had not finished at the bank, cancel it. If you had finished, do not cancel: the server asks Plaid for the result until about six hours after the address ran out, but only while the Plaid keys are stored. Until then a look cannot show that it failed. Look first whether it worked, as described above. Start the same kind of sign-in again only if the look shows that this one did not work: `bagang bank connect` for a new bank, `bagang bank repair <connection>` for a repair. |
 
 - **Always open the newest address,** and only until the time shown with it. Plaid's page may still open at an old one, but the engine does not keep a sign-in finished there.
-- **To give up,** run `bagang bank cancel <id>` with the number the command printed. If that is refused with `sign_in_not_waiting`, read the message. `is answering` means that Plaid has made the connection: run `bagang bank connect` again to finish it, and answer any question it asks. `is finished` means that it worked: look with `bagang sync-status --owner`, and do not connect the bank again unless `removed_at` holds a time there. `is expired` means that it is over: look with `bagang sync-status --owner` before you connect again. If you do not want the bank, [remove](../README.md#8-repair-or-remove-a-connection) it afterwards.
-- **For a new real bank, look at Plaid before you try again:** each new sign-in that Plaid finishes can use one of the ten connections. Plaid's [Dashboard homepage](https://dashboard.plaid.com/overview) shows how many you have used. If the sign-in has ended, the number went up, and `bagang sync-status --owner` does not show the bank with `"removed_at":null`, that connection is lost. What Bagang did with it is in the `logs` folder, in the files from the day of that try on, in the lines with `sign_in` or `connect_bank`.
+- **To give up,** run `bagang bank cancel <id>` with the number the command printed. If that is refused with `sign_in_not_waiting`, read the message. `is answering` means that Plaid has made the connection: run `bagang bank connect` again to finish it, and answer any question it asks. `is finished` means that it worked: look with `bagang sync-status --owner`, and do not connect the bank again. Only the practice bank can be connected again, when `removed_at` holds a time there. `is expired` means that it is over: look with `bagang sync-status --owner` before you connect again. If you do not want the bank, [remove](../README.md#8-repair-or-remove-a-connection) it afterwards.
+- **A sign-in that ended without connecting the bank can still give access to it.** When Plaid had already made the connection, Bagang can keep its access token in the database, and so in the backups made meanwhile, until Plaid has removed the connection. Bagang tries the removal again while the server runs with your Plaid keys stored. Until then, keep the data folder and its backups, and keep them private: that token is what ends the connection. The log line `the connection was removed at Plaid` shows that it is done. If a line says instead that the engine cannot remove the connection, Plaid may still hold it.
+- **For a new real bank, look at Plaid before you try again:** each new sign-in that Plaid finishes can use one of the ten connections. Plaid's [Dashboard homepage](https://dashboard.plaid.com/overview) shows how many you have used. If the sign-in has ended, the number went up, and `bagang sync-status --owner` does not show the bank with `"removed_at":null`, that connection is lost. When the bank is not listed there at all, Bagang holds no account and no purchase of it, and you can connect the bank again: that uses one more of the ten. What Bagang did with it is in the `logs` folder, in the files from the day of that try on, in the lines with `sign_in` or `connect_bank`.
 
 ## What sync-status shows
 
@@ -184,9 +187,11 @@ After the accounts you see:
 
 ## Add an account of a connected bank
 
+**With `v0.0.3`, do this only with the practice bank, not with a real one:** see [Status](../README.md#status).
+
 A repair cannot add an account yet ([#328](https://github.com/quiet-node/bagang/issues/328)). Do not connect the bank a second time. The way today is to remove the connection and connect again.
 
-**Read this first.** The removal cannot be undone, and on Plaid's Trial plan the new sign-in uses one more of the ten connections. If you have used all ten, do not start: you would lose the bank. Purchases can count twice in the cases named below.
+**Read this first.** The removal cannot be undone. Purchases can count twice in the cases named below.
 
 1. `bagang bank remove <connection>`
 2. `bagang bank connect`, and on the bank's page tick **every** account to share, the earlier ones too.

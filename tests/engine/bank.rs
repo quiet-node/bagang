@@ -295,6 +295,27 @@ fn text_from_a_bank_cannot_control_the_terminal_through_a_printed_answer() {
     }
 }
 
+/// The help is the last place that warns the owner before a removal, which asks nothing and cannot be undone.
+#[test]
+fn the_help_of_a_removal_and_of_closing_an_account_says_that_a_removal_cannot_be_undone() {
+    let folders = Folders::new();
+    for (command, said) in [
+        (
+            ["bank", "remove"],
+            "A removal cannot be undone. In this version totals can be wrong after the same bank is connected again",
+        ),
+        (
+            ["account", "close"],
+            "An account of a connected bank cannot be closed on its own: removing the bank closes all its accounts and cannot be undone",
+        ),
+    ] {
+        let output = folders.command(&command).arg("--help").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = stdout(&output);
+        assert!(help.contains(said), "{said}: {help}");
+    }
+}
+
 /// A `POST` of `body` over the owner socket to `/owner/<command>`, stating the tool's version.
 fn owner_post(folders: &Folders, command: &str, body: &str) -> crate::common::Response {
     let request = format!(

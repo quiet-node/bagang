@@ -753,7 +753,7 @@ impl OpError {
                 "nothing was stored; download the statement from the bank again as an OFX or QFX file that holds one account"
             }
             Self::AccountConnected => {
-                "remove the bank connection instead: removing a connection closes its accounts"
+                "an account of a connected bank cannot be closed on its own, and its posted purchases stay counted; removing the bank is not the way to close one account: it closes all of that bank's accounts and cannot be undone"
             }
             Self::CurrencyNotUsd => {
                 "state the currency as USD; a file in another currency cannot be imported"
@@ -854,7 +854,7 @@ impl OpError {
                 state: SignInState::Cancelled | SignInState::Expired,
                 ..
             } => {
-                "it is over, with nothing left to answer or cancel; look with bagang sync-status --owner, which shows the banks that are connected, before you run bagang bank connect or bagang bank repair <connection> again"
+                "it is over, with nothing left to answer or cancel; look with bagang sync-status --owner, which shows the banks that are connected, before you run bagang bank connect or bagang bank repair <connection> again; if the bank was removed, in this version totals can be wrong after the same bank is connected again"
             }
             Self::SignInAnswersInvalid => {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"

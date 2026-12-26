@@ -1454,7 +1454,7 @@ impl Journal<'_> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Settles `purchase` after a change of what its sources report: while more of its copies are counted than the live source that reports the most of them reports (ADR-0006 decision 6), the feeds' links to one copy move to others that those feeds do not report, so that copy is no longer counted. Two copies that no feed reports both are joined; when there are none, the links of the least reported copy are shared out. A file's link never moves, so a copy that a file reports stays, and its feeds' links move away from it only while a copy without a file is left to remove.
+    /// Settles `purchase` after a change of what its sources report: while more of its copies are counted than the live source that reports the most of them reports (ADR-0006 decision 6), the feeds' links to one copy move to others that those feeds do not report, so that copy is no longer counted. Two copies that no feed reports both are joined, into one that a feed reports before one that only files do, so that the reports of one purchase stay together and a later correction or withdrawal reaches each of them; when there are none, the links of the least reported copy are shared out. A file's link never moves, so a copy that a file reports stays, and its feeds' links move away from it only while a copy without a file is left to remove.
     ///
     /// The category of a copy no longer counted goes to the copy that took its links or, when that one holds another category, to an equal copy that holds none (ADR-0006 decision 11).
     fn settle_copies(&mut self, purchase: &Purchase) -> Result<(), StorageError> {
@@ -1502,6 +1502,7 @@ impl Journal<'_> {
                     from.files > 0,
                     from.live(),
                     Reverse(from.transaction),
+                    to.feeds.is_empty(),
                     Reverse(to.live()),
                     to.transaction,
                 )
