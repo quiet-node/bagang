@@ -41,7 +41,11 @@ the old side and pass both times at the head. A test listed under
 
 The old side lives in a temporary folder, as a git worktree. Both are removed when the script
 ends, so the commands it prints for the old side name a folder that is gone. A warning says when
-the removal failed; it does not change the exit code.
+the removal failed; it does not change the exit code. The code that the script builds and runs can
+delete that folder or put something else in its place, such as a link. The script then stops with exit
+code 2, and it writes and deletes nothing there.
+
+The script needs Python 3.12 or later.
 
 Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request,
 2 when the check could not run.
@@ -51,6 +55,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -303,20 +308,34 @@ def worktree(repo, directory, commit):
     git(repo, "worktree", "add", "--detach", "--force", str(directory), commit)
 
 
-def remove_old_side(repo, folder):
+def remove_record(repo, directory):
+    """Remove git's record of the worktree at directory, also a locked one, once nothing is left at that path."""
+    if f"worktree {directory}" in git_fields(repo, "worktree", "list", "--porcelain", "-z"):
+        git(repo, "worktree", "remove", "--force", "--force", str(directory))
+
+
+def require_own(folder, made):
+    """Raise an error unless the path of folder still names the folder that the descriptor made has open.
+
+    Code of the pull request can have put a link or another folder there.
+    """
+    if not os.path.samestat(os.lstat(folder.name), os.fstat(made)):
+        raise CheckError(f"{folder.name} is no longer the folder that the check made")
+
+
+def remove_old_side(repo, folder, made):
     """Remove the temporary folder, then git's record of the worktree in it, or print a warning.
 
-    No failure raises an error: the check's exit code must stay as it is. Code of the pull request
-    can have put a link in place of the folder; then the link, what it names and the record all stay.
+    No failure raises an error: the check's exit code must stay as it is. When something else is in
+    place of the folder, it stays, and so does the record.
     """
-    old_dir = Path(folder.name) / "old"
     try:
+        if os.path.lexists(folder.name):
+            require_own(folder, made)
         folder.cleanup()
         if os.path.lexists(folder.name):
             raise CheckError("something is still there")
-        # Nothing is left at this path, so git removes its record of the worktree, also a locked one, and no file.
-        if f"worktree {old_dir}" in git_fields(repo, "worktree", "list", "--porcelain", "-z"):
-            git(repo, "worktree", "remove", "--force", "--force", str(old_dir))
+        remove_record(repo, Path(folder.name) / "old")
     except Exception as error:
         warning = inert(f"::warning::The check could not remove {folder.name} or its git worktree: {error}")
         # In ASCII, because printing a character that the output cannot encode would raise an error.
@@ -415,7 +434,7 @@ def main():
         print("::error::BASE_SHA and HEAD_SHA are required.")
         return 2
     repo = Path.cwd()
-    folder = None
+    folder = made = None
     try:
         merge_base = git(repo, "merge-base", base, head).strip()
         changed = git(repo, "diff", "--name-only", f"{merge_base}...{head}").split("\n")
@@ -442,7 +461,10 @@ def main():
         # The head and the old side build in separate target directories: a test that runs a
         # binary of the crate (CARGO_BIN_EXE_<name>) has the path of that side's binary built in.
         # The folder's name is its real path, by which git lists the worktree in it.
-        folder = tempfile.TemporaryDirectory(prefix="fail-before-pass-", dir=os.path.realpath(tempfile.gettempdir()))
+        # Python does not delete it by itself when the script ends: something else can be at its path then.
+        folder = tempfile.TemporaryDirectory(prefix="fail-before-pass-", dir=os.path.realpath(tempfile.gettempdir()), delete=False)
+        # Open until the script ends, so that no other folder or link gets the number by which require_own knows this one.
+        made = os.open(folder.name, os.O_RDONLY)
         scratch = Path(folder.name)
         head_env = {**os.environ, "CARGO_TARGET_DIR": str(repo / "target")}
         old_env = {**os.environ, "CARGO_TARGET_DIR": str(scratch / "old-target")}
@@ -451,6 +473,7 @@ def main():
         head_tests = list_tests(head_binaries, repo)
         commands = [f"head build: {shown(repo, BUILD, head_env['CARGO_TARGET_DIR'])}"]
         old_dir = scratch / "old"
+        require_own(folder, made)
         worktree(repo, old_dir, merge_base)
         merge_binaries = build(old_dir, old_env)
         merge_tests = list_tests(merge_binaries, old_dir)
@@ -477,9 +500,12 @@ def main():
                 break
             documents = {}
             try:
+                require_own(folder, made)
                 if n:
-                    # git removes this one worktree, and refuses when the folder at its path is not that worktree.
-                    git(repo, "worktree", "remove", "--force", "--force", str(old_dir))
+                    # Not by git, which refuses a checkout whose .git file the built code changed.
+                    if os.path.lexists(old_dir):
+                        shutil.rmtree(old_dir)
+                    remove_record(repo, old_dir)
                     worktree(repo, old_dir, checkout)
                 if replay:
                     apply, documents = apply_first_commit(repo, first, old_dir)
@@ -518,6 +544,7 @@ def main():
             (merge_base, [[*take, merge_base, "--", *base_documents], *copies]),
         ]
         for commit, restore in restores if documents else ():
+            require_own(folder, made)
             for command in restore:
                 run(command, old_dir, check=True)
             binaries = build(old_dir, old_env)
@@ -545,7 +572,7 @@ def main():
         return 2
     finally:
         if folder:
-            remove_old_side(repo, folder)
+            remove_old_side(repo, folder, made)
     print(render_table(rows))
     for label, name in new_tests:
         commands.append(f"head run: {shown(repo, test_command(head_binaries[label], name))}")
