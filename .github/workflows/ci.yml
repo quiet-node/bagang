@@ -167,7 +167,7 @@ jobs:
           fetch-depth: 0
       - name: Test the harness-path check
         run: python3 .github/scripts/test_harness_paths.py
-      - name: Test that the macOS tests run at night and at a release
+      - name: Test that the macOS tests run on pull requests, each night and at a release
         run: python3 .github/scripts/test_macos_workflows.py
       - name: Test that the macOS workflow check fails when a rule is broken
         run: python3 .github/scripts/test_macos_workflows_mutations.py

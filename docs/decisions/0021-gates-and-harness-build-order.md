@@ -28,7 +28,7 @@
 - **Amended:** 2026-12-20, with the move to Keel v0.1.0 (issue #207): the gate-weakening reviewer and the harness panel are Keel's rules-weakening reviewer, which [ADR-0027](0027-pull-request-review.md) decision 2 names (decision 15)
 - **Amended:** 2026-12-20, the build order names the pull request review, not a review skill, since review is Keel's ([ADR-0027](0027-pull-request-review.md) decisions 1 and 12), in decisions 12 and 14
 - **Amended:** 2026-12-21, the trial of Claude Code's own deny check, recorded after decision 4; the open item about it is closed
-- **Amended:** 2026-12-25, by the earlier decision of 2026-12-22 that the macOS tests return before work with a real bank starts, the tests in the required check run on Linux and macOS again (decision 7, #351)
+- **Amended:** 2026-12-26, by the earlier decision of 2026-12-22 that the macOS tests return before work with a real bank starts, the tests in the required check run on Linux and macOS again (decision 7, #351)
 
 ## Context
 

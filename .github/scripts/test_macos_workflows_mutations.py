@@ -45,6 +45,9 @@ CI_MATRIX = "        os: [ubuntu-latest]\n    runs-on: ${{ matrix.os }}\n    tim
 CI_MATRIX_OK = "        os: [ubuntu-latest, macos-latest]\n    runs-on: ${{ matrix.os }}\n    timeout-minutes: 20\n"
 CACHE_STEP = "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n        with:\n          path: target/\n          key: test\n"
 NO_STEP = "      - run: echo no\n"
+CI_NEEDS = "needs: [fmt, clippy, test, "
+CI_REQUIRED = "  required:\n    name: required\n    if: always()\n"
+CI_VERDICT = "          echo \"$RESULTS\" | jq -e 'all(. == \"success\")'"
 
 
 def release(old, new):
@@ -62,6 +65,11 @@ def ci(old, new):
     return {"ci.yml": (old, new)}
 
 
+def extra_job(settings):
+    """Return the start of the job `required` with a job `extra` before it that has `settings`."""
+    return "  extra:\n" + settings + "    steps:\n" + NO_STEP + "\n" + CI_REQUIRED
+
+
 # Each case: (name, edits). The check must exit 1 on every one.
 CASES = [
     ("ci_without_macos", ci(CI_MATRIX_OK, CI_MATRIX)),
@@ -71,9 +79,16 @@ CASES = [
     ("ci_runner_with_an_exclude", ci(CI_MATRIX_OK, "        os: [ubuntu-latest, macos-latest]\n        exclude:\n          - os: macos-latest\n    runs-on: ${{ matrix.os }}\n    timeout-minutes: 20\n")),
     ("ci_test_job_continues_on_error", ci(CI_MATRIX_OK, CI_MATRIX_OK + "    continue-on-error: true\n")),
     ("ci_test_job_skipped", ci(CI_MATRIX_OK, CI_MATRIX_OK + "    if: false\n")),
-    ("ci_required_without_the_test_job", ci("needs: [fmt, clippy, test, ", "needs: [fmt, clippy, ")),
-    ("ci_required_that_does_not_fail", ci("          echo \"$RESULTS\" | jq -e 'all(. == \"success\")'", "          echo \"$RESULTS\"")),
-    ("ci_other_macos_job_not_required", ci("  required:\n    name: required\n", "  extra:\n    runs-on: macos-latest\n    steps:\n" + NO_STEP + "\n  required:\n    name: required\n")),
+    ("ci_required_without_the_test_job", ci(CI_NEEDS, "needs: [fmt, clippy, ")),
+    ("ci_required_skipped_after_a_failure", ci(CI_REQUIRED, "  required:\n    name: required\n")),
+    ("ci_required_continues_on_error", ci(CI_REQUIRED, CI_REQUIRED + "    continue-on-error: true\n")),
+    ("ci_required_that_does_not_fail", ci(CI_VERDICT, "          echo no")),
+    ("ci_required_verdict_in_a_comment", ci(CI_VERDICT, CI_VERDICT.replace("echo", "# echo"))),
+    ("ci_other_macos_job_not_required", ci(CI_REQUIRED, extra_job("    runs-on: macos-latest\n"))),
+    ("ci_other_macos_job_with_a_capital_letter_not_required", ci(CI_REQUIRED, extra_job("    runs-on: macOS-latest\n"))),
+    ("ci_other_macos_job_continues_on_error", {"ci.yml": [(CI_REQUIRED, extra_job("    runs-on: macos-latest\n    continue-on-error: true\n")), (CI_NEEDS, CI_NEEDS + "extra, ")]}),
+    ("ci_other_job_with_an_include_named_by_fromjson", {"ci.yml": [(CI_REQUIRED, extra_job("    strategy:\n      matrix:\n        os: [ubuntu-latest]\n        include: ${{ fromJSON('[{\"os\":\"macos-latest\"}]') }}\n    runs-on: ${{ matrix.os }}\n")), (CI_NEEDS, CI_NEEDS + "extra, ")]}),
+    ("ci_other_job_with_a_matrix_named_by_fromjson", {"ci.yml": [(CI_REQUIRED, extra_job("    strategy:\n      matrix: ${{ fromJSON('{\"os\":[\"macos-latest\"]}') }}\n    runs-on: ${{ matrix.os }}\n")), (CI_NEEDS, CI_NEEDS + "extra, ")]}),
     ("ci_test_step_continues_on_error", ci(TEST_STEP, TEST_STEP + "        continue-on-error: true\n")),
     ("ci_test_step_skipped", ci(TEST_STEP, TEST_STEP + "        if: false\n")),
     ("ci_test_command_in_a_comment", ci(CARGO_LINE, "          # cargo test --locked -- --color never\n")),
