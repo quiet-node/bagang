@@ -303,6 +303,26 @@ def worktree(repo, directory, commit):
     git(repo, "worktree", "add", "--detach", "--force", str(directory), commit)
 
 
+def remove_old_side(repo, folder):
+    """Remove the temporary folder and the git worktree in it, and print a warning when one of them stays.
+
+    No failure raises an error here: the check's exit code must stay as it is.
+    """
+    # The folder goes first: git refuses to remove a worktree whose .git file a test broke,
+    # but not one whose folder is gone. git lists the worktree by its resolved path.
+    old_worktree = Path(folder.name).resolve() / "old"
+    try:
+        folder.cleanup()
+        removal = run(["git", "worktree", "remove", "--force", "--force", str(old_worktree)], repo)
+        # git also fails when the check ended before it added the worktree, so its exit code does not tell.
+        if f"worktree {old_worktree}" in git_fields(repo, "worktree", "list", "--porcelain", "-z"):
+            raise CheckError(f"git still lists the worktree: {removal.stderr}")
+        if Path(folder.name).exists():
+            raise CheckError("the folder is still there")
+    except (CheckError, OSError, RecursionError) as error:
+        print(f"::warning::The check could not remove {folder.name} or its git worktree: {inert(str(error))}")
+
+
 def declare_tests_module(directory, path):
     """Declare `mod tests;` in the parent module of a copied src/**/tests.rs, when the old code does not.
 
@@ -524,14 +544,7 @@ def main():
         return 2
     finally:
         if folder:
-            # The folder goes first: git refuses to remove a worktree whose .git file a test broke,
-            # but not one whose folder is gone. git lists the worktree by its resolved path.
-            old_worktree = Path(folder.name).resolve() / "old"
-            try:
-                folder.cleanup()
-                run(["git", "worktree", "remove", "--force", "--force", str(old_worktree)], repo)
-            except (OSError, RecursionError) as error:
-                print(f"::warning::The check could not remove {folder.name} or its git worktree: {inert(str(error))}")
+            remove_old_side(repo, folder)
     print(render_table(rows))
     for label, name in new_tests:
         commands.append(f"head run: {shown(repo, test_command(head_binaries[label], name))}")
