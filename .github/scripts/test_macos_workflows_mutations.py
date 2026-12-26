@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that test_macos_workflows.py fails on each way of breaking the macOS rules of ADR-0026 decision 22.
 
-The cases are edits that a person could make to a workflow file. Each one copies the workflows and the check to a temporary folder, breaks one workflow, and requires the check to exit 1 without crashing; the unbroken copy must exit 0. The sweep then takes the part of each workflow that the check compares and, at every level, adds, removes and changes one thing at a time; the check must notice each.
+The cases are edits that a person could make to a workflow file. Each one copies the workflows and the check to a temporary folder, breaks one workflow, and requires the check to exit 1 without crashing; the unbroken copy must exit 0. The sweep then takes the part of each workflow that the check compares and, at every level, adds, removes and changes one thing at a time; the check must notice each, except a new key in a job on plain Linux, of which it compares only the name and the runner.
 """
 import shutil
 import subprocess
@@ -18,15 +18,18 @@ WORKFLOWS = ("ci.yml", "nightly-macos.yml", "release.yml")
 
 
 def run_check(edits):
-    """Copy the check and the three workflows, apply `edits` as {file: (old, new)} or {file: [(old, new), ...]}, and return the check's exit code."""
+    """Copy the check and every workflow, apply `edits` as {file: (old, new)} or {file: [(old, new), ...]}, and return the check's exit code. A file that does not exist starts empty, and None removes a file."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / ".github"
         (root / "scripts").mkdir(parents=True)
         (root / "workflows").mkdir()
         shutil.copy(GITHUB / "scripts" / CHECK, root / "scripts" / CHECK)
-        for name in WORKFLOWS:
-            text = (GITHUB / "workflows" / name).read_text()
+        texts = {path.name: path.read_text() for path in (GITHUB / "workflows").iterdir()}
+        for name in texts.keys() | edits.keys():
+            text = texts.get(name, "")
             pairs = edits.get(name, [])
+            if pairs is None:
+                continue
             for old, new in [pairs] if isinstance(pairs, tuple) else pairs:
                 assert text.count(old) == 1, f"{name}: {old!r} must occur once"
                 text = text.replace(old, new)
@@ -73,6 +76,8 @@ CI_NEEDS = "needs: [fmt, clippy, test, "
 CI_REQUIRED = "  required:\n    name: required\n    if: always()\n"
 CI_VERDICT = "          echo \"$RESULTS\" | jq -e 'all(. == \"success\")'"
 CI_VERDICT_STEP = "      - name: Fail unless every needed job succeeded\n"
+CI_LINUX_NAME = "    name: formatting\n"
+OTHER_NAME = "    name: advisories\n"
 CACHE_STEP = "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0\n        with:\n          path: target/\n          key: test\n"
 NODE_CACHE_STEP = "      - uses: actions/setup-node@v6\n        with:\n          cache: npm\n"
 
@@ -90,6 +95,11 @@ def nightly(old, new):
 def release(old, new):
     """Return an edit of release.yml."""
     return {"release.yml": (old, new)}
+
+
+def other(old, new):
+    """Return an edit of advisories.yml, a workflow that has no expected value."""
+    return {"advisories.yml": (old, new)}
 
 
 def extra_job(settings):
@@ -122,10 +132,14 @@ SHARED = [
     ("hook_tests_allowed_to_fail", HOOKS_LINE, "          bash .claude/hooks/test-hooks.sh || true\n"),
     ("no_job", "jobs:\n", "jobs:\n_unused:\n"),
     ("shell_set_for_the_workflow", "jobs:\n", "defaults:\n  run:\n    shell: cat {0}\n\njobs:\n"),
+    ("extra_linux_job", "jobs:\n", "jobs:\n  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo no\n\n"),
+    ("extra_linux_job_named_required", "jobs:\n", "jobs:\n  extra:\n    name: required\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo no\n\n"),
+    ("key_twice_in_the_workflow", "permissions:\n  contents: read\n", "permissions: write-all\npermissions:\n  contents: read\n"),
+    ("key_twice_in_a_step", TEST_STEP, TEST_STEP.replace("        shell: bash\n", "        shell: cat {0}\n        shell: bash\n")),
 ]
 
 # Each case: (name, edits). The check must exit 1 on every one.
-CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, old, new in SHARED] + [
+CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, old, new in SHARED] + [(f"{name}_removed", {name: None}) for name in WORKFLOWS] + [
     ("ci_filtered_by_path", ci("    types: [opened, synchronize, reopened, edited]\n", "    types: [opened, synchronize, reopened, edited]\n    paths: [src/**]\n")),
     ("ci_without_macos", ci(CI_LIST, "        os: [ubuntu-latest]\n")),
     ("ci_without_linux", ci(CI_LIST, "        os: [macos-latest]\n")),
@@ -157,6 +171,22 @@ CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, 
     ("ci_other_job_with_an_expression_as_an_included_key", extra_matrix("\n        os: [ubuntu-latest]\n        include:\n          - ${{ 'os' }}: macos-latest")),
     ("ci_other_job_with_an_inserted_matrix", extra_matrix("\n        os: [ubuntu-latest]\n        ${{ insert }}: ${{ fromJSON(vars.EXTRA) }}")),
     ("ci_other_job_with_a_matrix_named_by_fromjson", extra_matrix(" ${{ fromJSON(vars.EXTRA) }}")),
+    ("ci_linux_job_renamed_required", ci(CI_LINUX_NAME, "    name: required\n")),
+    ("ci_linux_job_named_by_an_expression", ci(CI_LINUX_NAME, "    name: ${{ vars.NAME }}\n")),
+    ("ci_linux_job_moved_to_macos_with_the_old_runner_after_it", ci(CI_LINUX_NAME, "    runs-on: macos-latest\n" + CI_LINUX_NAME)),
+    ("ci_key_twice_with_a_capital_letter", ci(CI_LINUX_NAME, "    Runs-On: macos-latest\n" + CI_LINUX_NAME)),
+    ("ci_key_twice_in_the_test_job", ci(CI_TEST, CI_LIST + "    runs-on: ubuntu-latest\n" + CI_RUNNER)),
+    ("nightly_key_twice_in_the_job", nightly("    runs-on: macos-latest\n", "    runs-on: ubuntu-latest\n    runs-on: macos-latest\n")),
+    ("release_key_twice_in_the_test_job", release(RELEASE_TESTS, "    runs-on: ubuntu-latest\n" + RELEASE_TESTS)),
+    ("other_key_twice", other(OTHER_NAME, OTHER_NAME + OTHER_NAME)),
+    ("other_job_named_required", other(OTHER_NAME, "    name: required\n")),
+    ("other_job_named_required_with_spaces", other(OTHER_NAME, '    name: " Required "\n')),
+    ("other_job_with_the_id_required", other("  advisories:\n" + OTHER_NAME, "  required:\n")),
+    ("other_job_named_by_an_expression", other(OTHER_NAME, "    name: ${{ vars.NAME }}\n")),
+    ("other_job_named_partly_by_an_expression", other(OTHER_NAME, "    name: requi${{ vars.NAME }}\n")),
+    ("other_job_named_required_and_an_empty_expression", other(OTHER_NAME, "    name: required ${{ vars.NAME }}\n")),
+    ("other_job_named_by_an_expression_that_holds_braces", other(OTHER_NAME, "    name: ${{ vars.NAME || '}}' }}\n")),
+    ("other_file_with_the_long_extension", {"extra.yaml": ("", "on: push\njobs:\n  required:\n    runs-on: ubuntu-latest\n")}),
     ("nightly_on_linux", nightly("    runs-on: macos-latest\n", "    runs-on: ubuntu-latest\n")),
     ("nightly_without_schedule", nightly('  schedule:\n    - cron: "41 4 * * *"\n', "  # schedule:\n")),
     ("nightly_without_dispatch", nightly("  workflow_dispatch:\n", "")),
@@ -181,20 +211,28 @@ class MacosWorkflowChecks(unittest.TestCase):
     def test_unbroken_workflows_pass(self):
         self.assertEqual(run_check({}), 0)
 
-    def test_another_job_on_plain_linux_passes(self):
-        self.assertEqual(run_check(extra_job("    runs-on: ubuntu-latest\n")), 0)
+    def test_a_yaml_comment_passes(self):
+        self.assertEqual(run_check(ci("jobs:\n", "jobs:\n  # a comment\n")), 0)
+
+    def test_another_command_in_a_linux_job_passes(self):
+        self.assertEqual(run_check(ci("cargo fmt --check", "cargo fmt --all --check")), 0)
+
+    def test_expected_value_refuses_a_key_written_twice(self):
+        with self.assertRaises(check.yaml.YAMLError):
+            check.parse("ci.yml: {jobs: {a: 1, a: 2}}")
 
     def test_every_broken_workflow_fails(self):
         for name, edits in CASES:
             with self.subTest(name):
                 self.assertEqual(run_check(edits), 1)
 
-    def test_every_single_difference_is_noticed(self):
+    def test_every_single_difference_is_noticed_but_a_new_key_in_a_linux_job(self):
         for name in WORKFLOWS:
             workflow = check.compared(name, check.parse((GITHUB / "workflows" / name).read_text()))
-            for number, variant in enumerate(variants(workflow)):
-                with self.subTest(name, number=number):
-                    self.assertTrue(check.differences(name, variant))
+            jobs = workflow["jobs"]
+            allowed = [{**workflow, "jobs": {**jobs, job_id: {**job, "unknown": "x"}}} for job_id, job in jobs.items() if job.keys() == {"name", "runs-on"}]
+            with self.subTest(name):
+                self.assertEqual([variant for variant in variants(workflow) if not check.differences(name, variant)], allowed)
 
 
 if __name__ == "__main__":

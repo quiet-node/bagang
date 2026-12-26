@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Check that the macOS tests run where ADR-0026 decision 22 puts them, by comparing the workflows with one expected value.
 
-EXPECTED holds the settings of each workflow, the jobs that run the macOS tests or act on their result, and the settings of any other job that does not run on plain `ubuntu-latest`. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. Comments do not count. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it; the check does not protect against a change of both.
+EXPECTED holds the settings of ci.yml, nightly-macos.yml and release.yml, and every job of them: whole for a job that runs the macOS tests or acts on their result, the name and the runner for a job on plain `ubuntu-latest`, and everything but the steps for any other job. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. YAML comments do not count; every line of a `run` block does, a shell comment included. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it: a new Linux job takes one line there. The check does not protect against a change of both.
+
+In every workflow file a key that is written twice is a problem. In a workflow that EXPECTED does not hold, so is a job that GitHub can show as `required`, the check that every merge needs.
 """
 import difflib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -13,9 +16,23 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 
 
+class Loader(yaml.BaseLoader):
+    """A loader that keeps every value as text, so that `on` stays a key, and refuses a key that is written twice."""
+
+    def construct_mapping(self, node, deep=False):
+        """Return the mapping of `node`; like GitHub, treat upper and lower case of a key alike when looking for a second one."""
+        seen = set()
+        for key, _ in node.value:
+            text = str(key.value).casefold()
+            if text in seen:
+                raise yaml.constructor.ConstructorError(None, None, f"the key {key.value!r} is written twice", key.start_mark)
+            seen.add(text)
+        return super().construct_mapping(node, deep)
+
+
 def parse(text):
-    """Return the YAML `text` with every value as text, so that `on` stays a key."""
-    return yaml.load(text, Loader=yaml.BaseLoader)
+    """Return the YAML `text` with every value as text; raise yaml.YAMLError when it is not valid or holds a key twice."""
+    return yaml.load(text, Loader=Loader)
 
 
 EXPECTED = parse(r"""
@@ -35,6 +52,15 @@ ci.yml:
   env: &env
     CARGO_TERM_COLOR: always
   jobs:
+    fmt: {name: formatting, runs-on: ubuntu-latest}
+    clippy: {name: clippy, runs-on: ubuntu-latest}
+    deny: {name: cargo-deny, runs-on: ubuntu-latest}
+    coverage: {name: coverage, runs-on: ubuntu-latest}
+    harness-paths: {name: harness paths, runs-on: ubuntu-latest}
+    loaded-reruns: {name: loaded reruns, runs-on: ubuntu-latest}
+    fail-before-pass: {name: fail before pass, runs-on: ubuntu-latest}
+    mutants: {name: "mutation testing (advisory, ${{ matrix.shard }} of 3)", runs-on: ubuntu-latest}
+    money-loss-exemptions: {name: money-loss exemptions, runs-on: ubuntu-latest}
     test:
       name: tests (${{ matrix.os }})
       strategy:
@@ -142,6 +168,9 @@ release.yml:
     group: ${{ github.workflow }}-${{ github.ref }}
     cancel-in-progress: false
   jobs:
+    guard: {name: tag on the default branch, runs-on: ubuntu-latest}
+    money-loss: {name: no open money-loss ticket that is not accepted, runs-on: ubuntu-latest}
+    publish: {name: publish, runs-on: ubuntu-latest}
     macos-tests:
       name: tests (macos-latest)
       needs: [guard, money-loss]
@@ -200,17 +229,18 @@ release.yml:
 def compared(name, workflow):
     """Return the part of `workflow` that EXPECTED[name] covers.
 
-    A job that has steps in EXPECTED is kept whole. Any other job is left out when it runs on plain `ubuntu-latest`, and is kept without its steps otherwise.
+    A job that has steps in EXPECTED is kept whole. Any other job keeps only its name and its runner when it runs on plain `ubuntu-latest`, and everything but its steps otherwise. No job is left out.
     """
     if not isinstance(workflow.get("jobs"), dict):
         return workflow
     jobs = {}
-    for job_name, job in workflow["jobs"].items():
-        if isinstance(job, dict) and "steps" not in EXPECTED[name]["jobs"].get(job_name, {}):
+    for job_id, job in workflow["jobs"].items():
+        if isinstance(job, dict) and "steps" not in EXPECTED[name]["jobs"].get(job_id, {}):
             if job.get("runs-on") == "ubuntu-latest":
-                continue
-            job = {key: value for key, value in job.items() if key != "steps"}
-        jobs[job_name] = job
+                job = {key: job[key] for key in ("name", "runs-on") if key in job}
+            else:
+                job = {key: value for key, value in job.items() if key != "steps"}
+        jobs[job_id] = job
     return {**workflow, "jobs": jobs}
 
 
@@ -221,7 +251,26 @@ def differences(name, workflow):
     return list(difflib.unified_diff(*texts, "expected", name, lineterm=""))
 
 
+def can_be_shown_as_required(job_id, job):
+    """Return whether GitHub can show the job as `required`: by its name, or by its id when it has no name. Spaces and case do not count, and an expression stands for any text."""
+    text = "".join((job.get("name") or job_id).split())
+    pattern = ".*".join(re.escape(part) for part in re.split(r"\$\{\{.*\}\}", text))
+    return re.fullmatch(pattern, "required", re.IGNORECASE) is not None
+
+
+def problems(path):
+    """Return what is wrong with the workflow file at `path`, as a list of lines."""
+    try:
+        workflow = parse(path.read_text())
+    except (OSError, yaml.YAMLError) as error:
+        return [f"{path.name}: {error}"]
+    if path.name in EXPECTED:
+        return differences(path.name, workflow)
+    return [f"{path.name}: GitHub can show the job {job_id} as `required`" for job_id, job in workflow["jobs"].items() if can_be_shown_as_required(job_id, job)]
+
+
 if __name__ == "__main__":
-    failures = [line for name in EXPECTED for line in differences(name, parse((WORKFLOWS / name).read_text()))]
+    paths = {WORKFLOWS / name for name in EXPECTED} | set(WORKFLOWS.glob("*.y*ml"))
+    failures = [line for path in sorted(paths) for line in problems(path)]
     print("\n".join(failures) if failures else "ok")
     sys.exit(1 if failures else 0)
