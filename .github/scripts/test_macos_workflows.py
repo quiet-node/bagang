@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check that the macOS tests run where ADR-0026 decision 22 puts them, by comparing the workflows with one expected value.
+"""Check that the macOS tests run where ADR-0026 decision 22 puts them, and that the two checks every merge needs are posted as ADR-0021 decision 7 says, by comparing the workflows with one expected value.
 
-EXPECTED holds the settings of ci.yml, nightly-macos.yml and release.yml, and every job of them: whole for a job that runs the macOS tests or acts on their result, the name, the runner and the condition for a job on plain `ubuntu-latest`, and everything but the steps for any other job. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. YAML comments do not count; every line of a `run` block does, a shell comment included. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it: a new Linux job takes one line there. The check does not protect against a change of both.
+EXPECTED holds the settings of ci.yml, fail-before-pass.yml, nightly-macos.yml and release.yml, and every job of them: whole for a job that runs the macOS tests, acts on their result or posts a check that every merge needs, the name and the runner for a job on plain `ubuntu-latest`, and everything but the steps for any other job. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. YAML comments do not count; every line of a `run` block does, a shell comment included. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it: a new Linux job takes one line there. The check does not protect against a change of both.
 
-In every workflow file a key that is written twice is a problem, and so is a file that the check cannot read as a workflow. A file that takes longer than SECONDS to judge is reported too. In a workflow that EXPECTED does not hold, so is a job whose id or name can read `required`, the check that every merge needs. The check reads the job ids and names in the workflow files only: it does not see a check that a workflow creates through GitHub's API.
+In every workflow file a key that is written twice is a problem, and so is a file that the check cannot read as a workflow. A file that takes longer than SECONDS to judge is reported too. In a workflow that EXPECTED does not hold, so is a job whose id or name can read as a check of REQUIRED. The check reads the job ids and names in the workflow files only: it does not see a check that a workflow creates through GitHub's API.
 """
 import difflib
 import json
@@ -17,6 +17,8 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 # One expression of GitHub; a `}}` inside its quoted text does not end it.
 EXPRESSION = re.compile(r"\$\{\{(?:'[^']*'|[^'])*?\}\}")
+# The checks that the ruleset of the default branch requires, each with the workflow that posts it.
+REQUIRED = {"required": "ci.yml", "fail before pass": "fail-before-pass.yml"}
 # The longest time to judge one file; a usual run takes less than one second for all of them.
 SECONDS = 20
 
@@ -43,41 +45,30 @@ def parse(text):
 EXPECTED = parse(r"""
 ci.yml:
   name: CI
-  run-name: "${{ github.event_name == 'pull_request' && format('Pull request {0}{1}: {2}', github.event.pull_request.number, (github.event.action == 'edited' && !github.event.changes.base) && ', text edit' || '', github.event.pull_request.title) || '' }}"
   on:
     pull_request:
-      types: [opened, synchronize, reopened, edited]
+      types: [opened, synchronize, reopened]
     push:
       branches: [main]
     workflow_dispatch:
   permissions: &permissions
     contents: read
   concurrency:
-    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'edited' && !github.event.changes.base }}
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
   env: &env
     CARGO_TERM_COLOR: always
   jobs:
-    fmt:
-      name: formatting
-      if: &full github.event.action != 'edited' || github.event.changes.base
-      runs-on: ubuntu-latest
-    clippy: {name: clippy, if: *full, runs-on: ubuntu-latest}
-    deny: {name: cargo-deny, if: *full, runs-on: ubuntu-latest}
-    coverage: {name: coverage, if: *full, runs-on: ubuntu-latest}
-    harness-paths: {name: harness paths, if: *full, runs-on: ubuntu-latest}
-    loaded-reruns: {name: loaded reruns, if: *full, runs-on: ubuntu-latest}
-    fail-before-pass:
-      name: "fail before pass${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base) && format(' (full run of pull request {0} into {1})', github.event.pull_request.number, github.event.pull_request.base.ref) || '' }}"
-      runs-on: ubuntu-latest
-    mutants:
-      name: mutation testing (advisory, ${{ matrix.shard }} of 3)
-      if: github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)
-      runs-on: ubuntu-latest
-    money-loss-exemptions: {name: money-loss exemptions, if: *full, runs-on: ubuntu-latest}
+    fmt: {name: formatting, runs-on: ubuntu-latest}
+    clippy: {name: clippy, runs-on: ubuntu-latest}
+    deny: {name: cargo-deny, runs-on: ubuntu-latest}
+    coverage: {name: coverage, runs-on: ubuntu-latest}
+    harness-paths: {name: harness paths, runs-on: ubuntu-latest}
+    loaded-reruns: {name: loaded reruns, runs-on: ubuntu-latest}
+    mutants: {name: "mutation testing (advisory, ${{ matrix.shard }} of 3)", runs-on: ubuntu-latest}
+    money-loss-exemptions: {name: money-loss exemptions, runs-on: ubuntu-latest}
     test:
       name: tests (${{ matrix.os }})
-      if: *full
       strategy:
         fail-fast: false
         matrix:
@@ -136,7 +127,6 @@ ci.yml:
             bash .claude/hooks/test-hooks.sh
     scaling:
       name: scaling tests (advisory, ${{ matrix.os }})
-      if: *full
       strategy:
         fail-fast: false
         matrix:
@@ -145,47 +135,91 @@ ci.yml:
       continue-on-error: true
       timeout-minutes: 45
     required:
-      name: required
+      name: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && 'required' || format('required for {0}', github.base_ref) }}
       if: always()
-      needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns, fail-before-pass, money-loss-exemptions]
+      needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns, money-loss-exemptions]
       runs-on: ubuntu-latest
-      timeout-minutes: 70
-      permissions:
-        actions: read
-        contents: read
+      timeout-minutes: 20
       steps:
-        - if: github.event.action == 'edited' && !github.event.changes.base
-          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        - name: Fail unless every needed job succeeded
+          env:
+            RESULTS: ${{ toJSON(needs.*.result) }}
+          run: |
+            echo "$RESULTS"
+            echo "$RESULTS" | jq -e 'all(. == "success")'
+fail-before-pass.yml:
+  name: Fail before pass
+  on:
+    pull_request:
+      types: [opened, synchronize, reopened, edited]
+    push:
+      branches: [main]
+    workflow_dispatch:
+  permissions: *permissions
+  concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  env: *env
+  jobs:
+    fail-before-pass:
+      name: fail before pass
+      runs-on: ubuntu-latest
+      timeout-minutes: 30
+      permissions:
+        contents: read
+        issues: read
+        pull-requests: read
+      steps:
+        - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
           with:
             persist-credentials: false
             fetch-depth: 0
-        - name: Fail unless every needed job succeeded
+        - name: Take the check as the base commit has it
+          id: script
+          if: github.event_name == 'pull_request'
           env:
-            FULL_RUN: fail before pass (full run of pull request ${{ github.event.pull_request.number }} into ${{ github.event.pull_request.base.ref }})
-            GH_TOKEN: ${{ github.token }}
-            HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
-            HEAD_REPO: ${{ github.event.pull_request.head.repo.id }}
-            HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-            NEEDS: ${{ toJSON(needs) }}
             PR_BASE: ${{ github.event.pull_request.base.sha }}
+            GH_TOKEN: ${{ github.token }}
+            PR_BRANCH: ${{ github.head_ref }}
+            PR_HEAD: ${{ github.event.pull_request.head.sha }}
             PR_NUMBER: ${{ github.event.pull_request.number }}
-            RESULTS: ${{ toJSON(needs.*.result) }}
-            TEXT_EDIT: ${{ github.event.action == 'edited' && !github.event.changes.base }}
           run: |
-            if [ "$TEXT_EDIT" = true ]; then
-              script=.github/scripts/full_run.py
-              git cat-file -e "$PR_BASE^{commit}"
-              if git cat-file -e "$PR_BASE:$script" 2>/dev/null; then
-                echo "Running $script as the base commit $PR_BASE has it."
-                git show "$PR_BASE:$script" > "$RUNNER_TEMP/full_run.py"
-              else
-                echo "Running $script as the head commit has it."
-                cp "$script" "$RUNNER_TEMP/full_run.py"
-              fi
-              exec python3 "$RUNNER_TEMP/full_run.py"
+            script=.github/scripts/fail_before_pass.py
+            if ! git diff --quiet "$PR_BASE...$PR_HEAD" -- "$script" .github/scripts/test_fail_before_pass.py; then
+              echo "tests=true" >> "$GITHUB_OUTPUT"
             fi
-            echo "$RESULTS"
-            echo "$RESULTS" | jq -e 'all(. == "success")'
+            gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json body -q .body > "$RUNNER_TEMP/pr-body"
+            if git cat-file -e "$PR_BASE:$script" 2>/dev/null; then
+              echo "Running $script as the base commit $PR_BASE has it."
+              git show "$PR_BASE:$script" > "$RUNNER_TEMP/fail_before_pass.py"
+            else
+              echo "Running $script as the head commit has it."
+              cp "$script" "$RUNNER_TEMP/fail_before_pass.py"
+            fi
+            BASE_SHA="$PR_BASE" HEAD_SHA="$PR_HEAD" PR_BODY="$(cat "$RUNNER_TEMP/pr-body")" python3 "$RUNNER_TEMP/fail_before_pass.py" --trigger-only
+        - name: Test the fail-before-pass check
+          if: github.event_name != 'pull_request' || steps.script.outputs.tests == 'true'
+          run: python3 .github/scripts/test_fail_before_pass.py
+        - name: Install the pinned compiler
+          if: steps.script.outputs.triggered == 'true'
+          run: rustup toolchain install
+        - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+          if: steps.script.outputs.triggered == 'true'
+          with:
+            path: |
+              ~/.cargo/registry/index/
+              ~/.cargo/registry/cache/
+              ~/.cargo/git/db/
+              target/
+            key: ${{ runner.os }}-test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        - name: Check that each new test fails on the old code and passes on the new
+          if: steps.script.outputs.triggered == 'true'
+          env:
+            BASE_SHA: ${{ github.event.pull_request.base.sha }}
+            HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+            PR_BRANCH: ${{ github.head_ref }}
+            TICKET_LABELS: ${{ steps.script.outputs.labels }}
+          run: PR_BODY="$(cat "$RUNNER_TEMP/pr-body")" python3 "$RUNNER_TEMP/fail_before_pass.py"
 nightly-macos.yml:
   name: Nightly macOS tests
   on:
@@ -274,13 +308,13 @@ release.yml:
 def compared(name, workflow):
     """Return the part of `workflow` that EXPECTED[name] covers.
 
-    A job that has steps in EXPECTED is kept whole. Any other job keeps only its name, its runner and its condition when it runs on plain `ubuntu-latest`, and everything but its steps otherwise. No job is left out.
+    A job that has steps in EXPECTED is kept whole. Any other job keeps only its name and its runner when it runs on plain `ubuntu-latest`, and everything but its steps otherwise. No job is left out.
     """
     jobs = {}
     for job_id, job in workflow.get("jobs", {}).items():
         if "steps" not in EXPECTED[name]["jobs"].get(job_id, {}):
             if job.get("runs-on") == "ubuntu-latest":
-                job = {key: job[key] for key in ("name", "runs-on", "if") if key in job}
+                job = {key: job[key] for key in ("name", "runs-on") if key in job}
             else:
                 job = {key: value for key, value in job.items() if key != "steps"}
         jobs[job_id] = job
@@ -294,11 +328,11 @@ def differences(name, workflow):
     return list(difflib.unified_diff(*texts, "expected", name, lineterm=""))
 
 
-def can_read_required(text):
-    """Return whether GitHub can show `text`, the id or the name of a job, as `required`. Spaces and case do not count, and each expression stands for any text."""
+def can_read(text, check):
+    """Return whether GitHub can show `text`, the id or the name of a job, as the name `check`. Spaces and case do not count, and each expression stands for any text."""
     pattern = ".*".join(re.escape("".join(part.split())) for part in EXPRESSION.split(text))
     # Neighbouring expressions become one `.*`: a long row of `.*` takes very long to match.
-    return re.fullmatch(re.sub(r"(?:\.\*)+", ".*", pattern), "required", re.IGNORECASE) is not None
+    return re.fullmatch(re.sub(r"(?:\.\*)+", ".*", pattern), "".join(check.split()), re.IGNORECASE) is not None
 
 
 def out_of_time(signum, frame):
@@ -314,7 +348,7 @@ def problems(path):
         workflow = parse(path.read_text())
         if path.name in EXPECTED:
             return differences(path.name, workflow)
-        return [f"{path.name}: the job {job_id} has an id or a name that can read `required`" for job_id, job in workflow["jobs"].items() if can_read_required(job_id) or can_read_required(job.get("name", ""))]
+        return [f"{path.name}: the job {job_id} has an id or a name that can read `{check}`" for job_id, job in workflow["jobs"].items() for check in REQUIRED if can_read(job_id, check) or can_read(job.get("name", ""), check)]
     except Exception as error:
         return [" ".join(f"{path.name}: the check cannot read this file as a workflow: {type(error).__name__}: {error}".split())]
     finally:
