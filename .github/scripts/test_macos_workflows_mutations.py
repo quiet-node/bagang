@@ -18,31 +18,31 @@ WORKFLOWS = ("ci.yml", "nightly-macos.yml", "release.yml")
 
 
 def run_check(edits):
-    """Copy the check and every workflow, apply `edits` as {file: (old, new)} or {file: [(old, new), ...]}, and return the check's exit code. A file that does not exist starts empty, and None removes a file."""
+    """Copy the check and every workflow, apply `edits`, and return the finished check with its output. An edit of a file is (old, new) for a replacement, bytes for its whole content, or None to remove it."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / ".github"
         (root / "scripts").mkdir(parents=True)
-        (root / "workflows").mkdir()
+        shutil.copytree(GITHUB / "workflows", root / "workflows")
         shutil.copy(GITHUB / "scripts" / CHECK, root / "scripts" / CHECK)
-        texts = {path.name: path.read_text() for path in (GITHUB / "workflows").iterdir()}
-        for name in texts.keys() | edits.keys():
-            text = texts.get(name, "")
-            pairs = edits.get(name, [])
-            if pairs is None:
-                continue
-            for old, new in [pairs] if isinstance(pairs, tuple) else pairs:
-                assert text.count(old) == 1, f"{name}: {old!r} must occur once"
-                text = text.replace(old, new)
-            (root / "workflows" / name).write_text(text)
-        result = subprocess.run([sys.executable, str(root / "scripts" / CHECK)], capture_output=True)
-        assert not result.stderr, f"the check crashed: {result.stderr.decode()}"
-        return result.returncode
+        for name, edit in edits.items():
+            path = root / "workflows" / name
+            if edit is None:
+                path.unlink()
+            elif isinstance(edit, bytes):
+                path.write_bytes(edit)
+            else:
+                text = path.read_text()
+                assert text.count(edit[0]) == 1, f"{name}: {edit[0]!r} must occur once"
+                path.write_text(text.replace(*edit))
+        result = subprocess.run([sys.executable, str(root / "scripts" / CHECK)], capture_output=True, text=True)
+        assert not result.stderr, f"the check crashed: {result.stderr}"
+        return result
 
 
 def variants(node):
     """Yield copies of the parsed YAML `node` with one difference each: a key or an item added or removed, or a value changed, at every level."""
     if isinstance(node, dict):
-        yield {**node, "unknown": "x"}
+        yield {**node, "unknown": {}}
         for key, value in node.items():
             yield {other: node[other] for other in node if other != key}
             for changed in variants(value):
@@ -181,12 +181,22 @@ CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, 
     ("other_key_twice", other(OTHER_NAME, OTHER_NAME + OTHER_NAME)),
     ("other_job_named_required", other(OTHER_NAME, "    name: required\n")),
     ("other_job_named_required_with_spaces", other(OTHER_NAME, '    name: " Required "\n')),
-    ("other_job_with_the_id_required", other("  advisories:\n" + OTHER_NAME, "  required:\n")),
     ("other_job_named_by_an_expression", other(OTHER_NAME, "    name: ${{ vars.NAME }}\n")),
     ("other_job_named_partly_by_an_expression", other(OTHER_NAME, "    name: requi${{ vars.NAME }}\n")),
+    ("other_job_named_around_an_expression", other(OTHER_NAME, "    name: req${{ 'x' }}ired\n")),
+    ("other_job_named_around_two_expressions", other(OTHER_NAME, "    name: r${{ vars.A }}quir${{ vars.B }}d\n")),
+    ("other_job_named_between_two_expressions", other(OTHER_NAME, "    name: ${{ vars.A }} required ${{ vars.B }}\n")),
     ("other_job_named_required_and_an_empty_expression", other(OTHER_NAME, "    name: required ${{ vars.NAME }}\n")),
     ("other_job_named_by_an_expression_that_holds_braces", other(OTHER_NAME, "    name: ${{ vars.NAME || '}}' }}\n")),
-    ("other_file_with_the_long_extension", {"extra.yaml": ("", "on: push\njobs:\n  required:\n    runs-on: ubuntu-latest\n")}),
+    ("other_job_named_around_an_expression_that_holds_braces", other(OTHER_NAME, "    name: requ${{ 'it''s }}' }}red\n")),
+    ("other_job_with_the_id_required", other("  advisories:\n" + OTHER_NAME, "  required:\n")),
+    ("other_job_with_the_id_required_and_an_empty_name", other("  advisories:\n" + OTHER_NAME, "  required:\n    name:\n")),
+    ("other_job_with_the_id_required_and_the_name_tilde", other("  advisories:\n" + OTHER_NAME, "  required:\n    name: ~\n")),
+    ("other_job_with_the_id_required_and_the_name_null", other("  advisories:\n" + OTHER_NAME, "  required:\n    name: null\n")),
+    ("other_job_with_the_id_required_and_another_name", other("  advisories:\n" + OTHER_NAME, "  Required:\n" + OTHER_NAME)),
+    ("other_job_named_by_a_list", other(OTHER_NAME, "    name: [x]\n")),
+    ("other_file_without_jobs", {"extra.yml": b"on: push\n"}),
+    ("other_file_with_the_long_extension", {"extra.yaml": b"on: push\njobs:\n  required:\n    runs-on: ubuntu-latest\n"}),
     ("nightly_on_linux", nightly("    runs-on: macos-latest\n", "    runs-on: ubuntu-latest\n")),
     ("nightly_without_schedule", nightly('  schedule:\n    - cron: "41 4 * * *"\n', "  # schedule:\n")),
     ("nightly_without_dispatch", nightly("  workflow_dispatch:\n", "")),
@@ -206,16 +216,32 @@ CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, 
     ("release_build_runs_tests", release(RELEASE_BUILD_COMMAND, RELEASE_BUILD_COMMAND.replace("build --release", "test"))),
 ]
 
+# The whole content of a file that is no workflow, by what is wrong with it.
+UNREADABLE = {
+    "empty": b"",
+    "a_list": b"- a\n",
+    "not_yaml": b"jobs: [\n",
+    "not_utf_8": b"# \xff\n",
+    "jobs_without_content": b"on: push\njobs:\n",
+    "jobs_as_a_list": b"on: push\njobs:\n  - a\n",
+    "job_without_content": b"on: push\njobs:\n  a:\n",
+}
+
 
 class MacosWorkflowChecks(unittest.TestCase):
     def test_unbroken_workflows_pass(self):
-        self.assertEqual(run_check({}), 0)
+        self.assertEqual(run_check({}).returncode, 0)
 
     def test_a_yaml_comment_passes(self):
-        self.assertEqual(run_check(ci("jobs:\n", "jobs:\n  # a comment\n")), 0)
+        self.assertEqual(run_check(ci("jobs:\n", "jobs:\n  # a comment\n")).returncode, 0)
 
     def test_another_command_in_a_linux_job_passes(self):
-        self.assertEqual(run_check(ci("cargo fmt --check", "cargo fmt --all --check")), 0)
+        self.assertEqual(run_check(ci("cargo fmt --check", "cargo fmt --all --check")).returncode, 0)
+
+    def test_names_that_cannot_read_required_pass(self):
+        for name in ("${{ matrix.a }} tests ${{ matrix.b }}", "required (${{ matrix.part }})", "${{ '}}' }} tests ${{ '}}' }}"):
+            with self.subTest(name):
+                self.assertEqual(run_check(other(OTHER_NAME, f"    name: {name}\n")).returncode, 0)
 
     def test_expected_value_refuses_a_key_written_twice(self):
         with self.assertRaises(check.yaml.YAMLError):
@@ -224,13 +250,23 @@ class MacosWorkflowChecks(unittest.TestCase):
     def test_every_broken_workflow_fails(self):
         for name, edits in CASES:
             with self.subTest(name):
-                self.assertEqual(run_check(edits), 1)
+                result = run_check(edits)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(*edits, result.stdout)
+
+    def test_a_file_that_is_no_workflow_is_reported_in_one_line(self):
+        for name in (*WORKFLOWS, "extra.yml"):
+            for case, content in UNREADABLE.items():
+                with self.subTest(f"{name}_{case}"):
+                    result = run_check({name: content})
+                    self.assertEqual(result.returncode, 1)
+                    self.assertRegex(result.stdout, rf"\A{name}: .+\n\Z")
 
     def test_every_single_difference_is_noticed_but_a_new_key_in_a_linux_job(self):
         for name in WORKFLOWS:
             workflow = check.compared(name, check.parse((GITHUB / "workflows" / name).read_text()))
             jobs = workflow["jobs"]
-            allowed = [{**workflow, "jobs": {**jobs, job_id: {**job, "unknown": "x"}}} for job_id, job in jobs.items() if job.keys() == {"name", "runs-on"}]
+            allowed = [{**workflow, "jobs": {**jobs, job_id: {**job, "unknown": {}}}} for job_id, job in jobs.items() if job.keys() == {"name", "runs-on"}]
             with self.subTest(name):
                 self.assertEqual([variant for variant in variants(workflow) if not check.differences(name, variant)], allowed)
 

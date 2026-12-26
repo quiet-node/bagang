@@ -3,7 +3,7 @@
 
 EXPECTED holds the settings of ci.yml, nightly-macos.yml and release.yml, and every job of them: whole for a job that runs the macOS tests or acts on their result, the name and the runner for a job on plain `ubuntu-latest`, and everything but the steps for any other job. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. YAML comments do not count; every line of a `run` block does, a shell comment included. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it: a new Linux job takes one line there. The check does not protect against a change of both.
 
-In every workflow file a key that is written twice is a problem. In a workflow that EXPECTED does not hold, so is a job that GitHub can show as `required`, the check that every merge needs.
+In every workflow file a key that is written twice is a problem, and so is a file that the check cannot read as a workflow. In a workflow that EXPECTED does not hold, so is a job whose id or name can read `required`, the check that every merge needs. The check reads the job ids and names in the workflow files only: it does not see a check that a workflow creates through GitHub's API.
 """
 import difflib
 import json
@@ -14,6 +14,8 @@ from pathlib import Path
 import yaml
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
+# One expression of GitHub; a `}}` inside its quoted text does not end it.
+EXPRESSION = re.compile(r"\$\{\{(?:'[^']*'|[^'])*?\}\}")
 
 
 class Loader(yaml.BaseLoader):
@@ -231,11 +233,9 @@ def compared(name, workflow):
 
     A job that has steps in EXPECTED is kept whole. Any other job keeps only its name and its runner when it runs on plain `ubuntu-latest`, and everything but its steps otherwise. No job is left out.
     """
-    if not isinstance(workflow.get("jobs"), dict):
-        return workflow
     jobs = {}
-    for job_id, job in workflow["jobs"].items():
-        if isinstance(job, dict) and "steps" not in EXPECTED[name]["jobs"].get(job_id, {}):
+    for job_id, job in workflow.get("jobs", {}).items():
+        if "steps" not in EXPECTED[name]["jobs"].get(job_id, {}):
             if job.get("runs-on") == "ubuntu-latest":
                 job = {key: job[key] for key in ("name", "runs-on") if key in job}
             else:
@@ -251,22 +251,21 @@ def differences(name, workflow):
     return list(difflib.unified_diff(*texts, "expected", name, lineterm=""))
 
 
-def can_be_shown_as_required(job_id, job):
-    """Return whether GitHub can show the job as `required`: by its name, or by its id when it has no name. Spaces and case do not count, and an expression stands for any text."""
-    text = "".join((job.get("name") or job_id).split())
-    pattern = ".*".join(re.escape(part) for part in re.split(r"\$\{\{.*\}\}", text))
+def can_read_required(text):
+    """Return whether GitHub can show `text`, the id or the name of a job, as `required`. Spaces and case do not count, and each expression stands for any text."""
+    pattern = ".*".join(re.escape("".join(part.split())) for part in EXPRESSION.split(text))
     return re.fullmatch(pattern, "required", re.IGNORECASE) is not None
 
 
 def problems(path):
-    """Return what is wrong with the workflow file at `path`, as a list of lines."""
+    """Return what is wrong with the workflow file at `path`, as a list of lines. An error while the file is read or judged is one of them, whatever its kind, so that every file is reported."""
     try:
         workflow = parse(path.read_text())
-    except (OSError, yaml.YAMLError) as error:
-        return [f"{path.name}: {error}"]
-    if path.name in EXPECTED:
-        return differences(path.name, workflow)
-    return [f"{path.name}: GitHub can show the job {job_id} as `required`" for job_id, job in workflow["jobs"].items() if can_be_shown_as_required(job_id, job)]
+        if path.name in EXPECTED:
+            return differences(path.name, workflow)
+        return [f"{path.name}: the job {job_id} has an id or a name that can read `required`" for job_id, job in workflow["jobs"].items() if can_read_required(job_id) or can_read_required(job.get("name", ""))]
+    except Exception as error:
+        return [" ".join(f"{path.name}: the check cannot read this file as a workflow: {type(error).__name__}: {error}".split())]
 
 
 if __name__ == "__main__":
