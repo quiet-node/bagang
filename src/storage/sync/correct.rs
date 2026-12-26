@@ -998,7 +998,8 @@ impl Journal<'_> {
     /// - A transaction that a source reported before the correction keeps the category it shows, unless a purchase that left has that one and none that is here does.
     /// - The row of a file keeps such a category too, until the purchase that left shows it where it is now and another purchase here has its own.
     /// - Otherwise it gets the first category that a purchase here has: that of a live report before that of an ended one, that of an older feed before that of a newer one, that of a file last. When none has one, it gets none.
-    /// - One that nothing reports now keeps a category that was set on it directly.
+    /// - When a purchase here was given that category, and another one later, the later one counts.
+    /// - A transaction with only withdrawn purchases keeps a category that was set on it directly too, so that an undo finds it, until the purchase that left with it shows it where it is now. One that no purchase is on any more keeps it in any case.
     ///
     /// Everything is read before anything is written, so the order of the transactions changes nothing.
     fn move_categories(
@@ -1020,7 +1021,7 @@ impl Journal<'_> {
             here.entry(now).or_default().push((lives, reporter));
         }
         let mut given = BTreeMap::new();
-        let mut rows = Vec::new();
+        let mut giving_up = Vec::new();
         for transaction in touched {
             let held = self.category_of(TransactionId(transaction))?;
             let shows = |own: &SetCategory| held == Some((own.category, own.setter));
@@ -1030,9 +1031,10 @@ impl Journal<'_> {
             for (_, reporter) in &reports {
                 owned.extend(self.own_category(history, reporter)?);
             }
-            let mut beside_a_row = None;
-            if self.has_file(transaction, true)? {
-                beside_a_row = owned.first().copied().filter(|_| !owned.iter().any(shows));
+            let owns = owned.iter().any(shows);
+            let first = owned.first().copied();
+            let row = self.has_file(transaction, true)?;
+            if row {
                 reports.push((true, Reporter::File(transaction)));
                 owned.extend(self.own_category(history, &Reporter::File(transaction))?);
             }
@@ -1054,25 +1056,34 @@ impl Journal<'_> {
                 .into_iter()
                 .any(|reported| history.live.contains_key(reported))
                 || self.has_file(transaction, false)?;
-            let category = match owned.first() {
+            let mut category = match owned.first() {
                 Some(own) if !before || held.is_none() || leaves => {
                     (own.transaction, Some((own.category, own.setter)))
                 }
                 None if leaves || (!before && !unreported) => (transaction, None),
                 _ => (transaction, held),
             };
-            if let Some(own) = beside_a_row {
-                let own = (own.transaction, Some((own.category, own.setter)));
-                rows.push((transaction, held, took, own));
+            for (_, reporter) in &reports {
+                if history.has(reporter, category.1)
+                    && let Some(own) = self.own_category(history, reporter)?
+                {
+                    category = (own.transaction, Some((own.category, own.setter)));
+                }
+            }
+            if !owns && (row && first.is_some() || unreported && !reports.is_empty()) {
+                let own = first.map_or((transaction, None), |own| {
+                    (own.transaction, Some((own.category, own.setter)))
+                });
+                giving_up.push((transaction, held, took, own));
             }
             given.insert(transaction, category);
         }
-        // A purchase has the category it took along where it is now, so no row gives that one up in turn.
-        rows.retain(|(_, held, took, _)| {
+        // A purchase has the category it took along where it is now, so none of these gives that one up in turn.
+        giving_up.retain(|(_, held, took, _)| {
             let shown = |now| given.get(now).is_some_and(|(_, shown)| shown == held);
             took.iter().any(|(lives, now)| *lives && shown(now))
         });
-        given.extend(rows.into_iter().map(|(row, .., own)| (row, own)));
+        given.extend(giving_up.into_iter().map(|(at, _, _, own)| (at, own)));
         for (transaction, (from, category)) in given {
             let transaction = TransactionId(transaction);
             let held = self.category_of(transaction)?;
