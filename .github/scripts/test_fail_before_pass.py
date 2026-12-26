@@ -80,8 +80,8 @@ PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right`
 # Each case: name, actual, expected.
 UNIT_CASES = [
     ("a removal that fails in any way prints one harmless warning and raises nothing",
-     warning_of_removal("/tmp/\udcff##[error]", RecursionError("too deep\n::error::x")),
-     "::warning::The check could not remove $'/tmp/\\xff\\x23\\x23[error]' or its git worktree: too deep\n| ::error::x\n"),
+     warning_of_removal("/tmp/\udcff##[error]", Exception("no \udcff\n::error::x")),
+     "::warning::The check could not remove /tmp/\\udcff#\\#[error] or its git worktree: no \\udcff\n| ::error::x\n"),
     ("a passing run", fbp.classify(0, result(passed=1)), ("pass", "")),
     ("a failing run keeps its panic message", fbp.classify(101, PANIC + result(failed=1)), ("fail", "assertion `left == right` failed")),
     ("a not yet implemented panic", fbp.classify(101, "panicked at src/lib.rs:2:5:\nnot yet implemented\n" + result(failed=1)), ("unimplemented", "not yet implemented")),
@@ -174,8 +174,8 @@ SHOULD_PANIC_TEST =FAILING_TEST + "\n#[test]\n#[should_panic]\nfn adds_to_a_pani
 SUB_FIXED_LIB = FIXED_LIB.replace("#[cfg(test)]", "pub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]")
 SUB_STUB_LIB = LIB.replace("#[cfg(test)]", "pub fn sub(_a: i32, _b: i32) -> i32 {\n    0\n}\n\n#[cfg(test)]")
 SUB_TEST = TESTS + "\n#[test]\nfn subtracts() {\n    assert_eq!(sub(5, 3), 2);\n}\n"
-# A test that breaks the .git file of the git worktree it runs in; the .git of the repository itself is a folder.
-GIT_BREAKING_TEST = TESTS + '\n#[test]\nfn adds_two_numbers() {\n    if std::path::Path::new(".git").is_file() {\n        std::fs::write(".git", "x").unwrap();\n    }\n    assert_eq!(add(2, 3), 5);\n}\n'
+# A test that locks the git worktree it runs in and breaks its .git file; the .git of the repository itself is a folder.
+WORKTREE_BREAKING_TEST = TESTS + '\n#[test]\nfn adds_two_numbers() {\n    if std::path::Path::new(".git").is_file() {\n        std::process::Command::new("git").args(["worktree", "lock", "."]).status().unwrap();\n        std::fs::write(".git", "x").unwrap();\n    }\n    assert_eq!(add(2, 3), 5);\n}\n'
 # A document of the base commit, long enough that git sees a rename when its last line changes too.
 GUIDE = "".join(f"line {n}\n" for n in range(20))
 BASE = {
@@ -256,8 +256,8 @@ E2E_CASES = [
     ("a link to nothing in place of the temporary folder gives a warning and keeps the exit code",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
      {"PR_BRANCH": "fix/1-add", "STUBS": {"git": REAL_GIT, "cargo": f"{LINK_NOWHERE}\n{NOT_JSON}"}}, "2, temporary files left", NOT_REMOVED),
-    ("a test that breaks the .git file of the old side's worktree leaves nothing behind",
-     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": GIT_BREAKING_TEST}], {"PR_BRANCH": "fix/1-add"}, 0, "| fail/fail | pass/pass |"),
+    ("a test that locks the old side's worktree and breaks its .git file leaves nothing behind",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": WORKTREE_BREAKING_TEST}], {"PR_BRANCH": "fix/1-add"}, 0, "| fail/fail | pass/pass |"),
     ("another worktree whose folder is away during the run stays registered",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "WORKTREE_AWAY": "true"}, 0, "| fail/fail | pass/pass |"),
 ]
