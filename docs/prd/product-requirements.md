@@ -1,7 +1,7 @@
 # Product Requirements Document
 
 - **Status:** Draft, in progress
-- **Last updated:** 2026-12-23
+- **Last updated:** 2026-12-26
 - **Amended:** 2026-12-06, trust boundary, operations and owner commands, money rules, detailed boundaries, metric methods, roadmap, work queue, removed connections, reconnecting a bank, restore order and what it keeps connected, and release builds ([foundation audit](../audit/2026-12-06-foundation-audit.md))
 - **Amended:** 2026-12-06, the repository is private until the project is open sourced, so the binding merge gate is deferred and the merge rules are guidance until then ([ADR-0019](../decisions/0019-license-and-repository.md))
 - **Amended:** 2026-12-06, pull request review added ([ADR-0027](../decisions/0027-pull-request-review.md))
@@ -18,6 +18,7 @@
 - **Amended:** 2026-12-22, the pull request review item points to Keel's README for the rules of a round instead of repeating them ([ADR-0027](../decisions/0027-pull-request-review.md))
 - **Amended:** 2026-12-23, by the owner's decision in chat on that date, the live Plaid Sandbox workflow is started by hand by the owner or the agent that leads the work, before every release and after a merge that changes the bank client, sign-in or sync (bank client, #386)
 - **Amended:** 2026-12-23, by the owner's decision in chat on 2026-12-23 one rule decides which stored account a bank's account belongs to: the engine decides the clear cases, pauses that bank and asks the owner otherwise, and the owner can correct a decision; no account waits uncounted, there is one total again, and the build order follows (sections 3, 4, 5, 6, and 8) ([#376](https://github.com/quiet-node/bagang/issues/376))
+- **Amended:** 2026-12-26, by the owner's decisions in chat on 2026-12-25 and 2026-12-26 the first real bank is connected before the rule on which stored account a bank's account belongs to and before the command that corrects it, and until both are built it is one bank, connected once ([#375](https://github.com/quiet-node/bagang/issues/375), [#329](https://github.com/quiet-node/bagang/issues/329))
 
 Sections are added as each decision is made. A section marked "To be decided" has no agreed content yet.
 
@@ -429,7 +430,7 @@ In this order:
 12. The Agent Skill and the supported agents.
 13. The 30-day run on the owner's real accounts, measured against the success metrics in section 4.
 
-The rule on which stored account a bank's account belongs to ([ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md) decision 5) is built in this order, now that the duplicate mark is gone ([#371](https://github.com/quiet-node/bagang/issues/371)): the command that corrects a decision ([#329](https://github.com/quiet-node/bagang/issues/329)), then the rule at a connect and in a sync, with the pause and its answer ([#375](https://github.com/quiet-node/bagang/issues/375)). Both are merged before the first real bank is connected. By the owner's decision in chat on 2026-12-23, the choice of accounts in a repair ([#328](https://github.com/quiet-node/bagang/issues/328)) comes after the first real bank, and Plaid's current documentation is read again before it is built. Ending in the engine a connection that Plaid can no longer remove ([#331](https://github.com/quiet-node/bagang/issues/331)) can come later.
+The rule on which stored account a bank's account belongs to ([ADR-0013](../decisions/0013-bank-client-and-connecting-a-bank.md) decision 5) is built in this order, now that the duplicate mark is gone ([#371](https://github.com/quiet-node/bagang/issues/371)): the command that corrects a decision ([#329](https://github.com/quiet-node/bagang/issues/329)), then the rule at a connect and in a sync, with the pause and its answer ([#375](https://github.com/quiet-node/bagang/issues/375)). Neither has to be merged before the first real bank is connected: the owner decided this in chat for the rule on 2026-12-25 and for the command on 2026-12-26. Until both are, the owner connects one bank, once, and does not remove it and connect it again: every account of a first connection is new, so that connect has no decision to make or to correct. An account or a card that the bank adds or replaces later is not decided until the rule is built: its purchases can be refused as those of an unknown account, and are then missing from the totals. By the owner's decision in chat on 2026-12-23, the choice of accounts in a repair ([#328](https://github.com/quiet-node/bagang/issues/328)) comes after the first real bank, and Plaid's current documentation is read again before it is built. Ending in the engine a connection that Plaid can no longer remove ([#331](https://github.com/quiet-node/bagang/issues/331)) can come later.
 
 ### After version 1
 
