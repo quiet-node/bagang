@@ -4,6 +4,7 @@ use super::rules::RuleId;
 use super::sync::{ConnectionId, LinkId, RefusalId, TransactionId};
 use super::{AccountId, CategoryId, CategoryRequestId, ImportId, KeyId, StorageError};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use std::collections::BTreeSet;
 
 /// A batch identifier. It only grows, and is never reused (ADR-0003 decision 4).
 #[derive(
@@ -74,6 +75,8 @@ pub(crate) enum Operation {
         )
     )]
     SeparatePurchases,
+    /// The owner's batch that says which stored account a bank's account belongs to (issue #329). The same command with the earlier account changes it back; no undo does.
+    CorrectAccount,
 }
 
 impl Operation {
@@ -99,6 +102,7 @@ impl Operation {
             Self::Correct => "correct",
             Self::MarkDuplicate => "mark_duplicate",
             Self::SeparatePurchases => "separate_purchases",
+            Self::CorrectAccount => "correct_account",
         }
     }
 }
@@ -199,6 +203,8 @@ pub(crate) struct Journal<'t> {
     pub(super) now: i64,
     entries: usize,
     settled: bool,
+    /// While a correction says the syncs again, the connections that were removed by then; `None` in every other batch, where the stored records tell. No category is carried while it is set: a correction gives each one at its end.
+    pub(super) removed_then: Option<BTreeSet<ConnectionId>>,
 }
 
 impl Journal<'_> {
@@ -331,6 +337,7 @@ fn open_batch<'t>(tx: &'t Transaction<'t>, batch: &NewBatch) -> Result<Journal<'
         now,
         entries: 0,
         settled: false,
+        removed_then: None,
     })
 }
 

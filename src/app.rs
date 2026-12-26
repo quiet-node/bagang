@@ -330,6 +330,11 @@ pub enum BankCommand {
         /// The connection's identifier, as sync-status --owner shows it.
         connection: i64,
     },
+    /// List the accounts of a bank, those of its removed connections too, with the stored account each belongs to, then ask which one to correct: it can belong to another stored account of the same bank, or to a new one. An empty answer changes nothing. The bank is asked nothing. To take a correction back, run the command again and choose the earlier account.
+    Accounts {
+        /// The connection's identifier, as sync-status --owner shows it.
+        connection: i64,
+    },
 }
 
 /// The owner commands for accounts (ADR-0024 decisions 12 and 13).

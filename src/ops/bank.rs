@@ -1,4 +1,4 @@
-//! Connecting a bank (ADR-0013 decisions 5, 6 and 13, ADR-0023 decisions 1 to 3): the owner commands that start a sign-in on Plaid's hosted page, show where it stands, answer its questions, and cancel it; repair a connection in Plaid's update mode; and remove a connection.
+//! Connecting a bank (ADR-0013 decisions 5, 6 and 13, ADR-0023 decisions 1 to 3): the owner commands that start a sign-in on Plaid's hosted page, show where it stands, answer its questions, and cancel it; repair a connection in Plaid's update mode; remove a connection; and correct which stored account a bank's account belongs to.
 //!
 //! The server holds the sign-in and asks Plaid for its result (`crate::sign_in`), so a command that is closed does not strand it. A connect whose new accounts match no closed account finishes there; otherwise the owner says, for each match, whether it is the same account. A repair finishes once Plaid reports its session finished. A connect at a bank that is already connected is refused, and the first connection is read at Plaid. Finishing a connect or a repair, and removing a connection, are each one owner batch that cannot be undone (ADR-0013 decision 13).
 
@@ -8,8 +8,9 @@ use crate::plaid::{Bank, PlaidClient, PlaidCode, PlaidError, SessionKind};
 use crate::secret::Secret;
 use crate::sign_in::SignIns;
 use crate::storage::{
-    Account, AccountId, Connected, ConnectionId, ConnectionToken, Database, DroppedConnection,
-    Ending, NewAccount, NewSignIn, SignIn, SignInId, SignInKind, SignInState, StorageError,
+    Account, AccountId, Actor, BankAccount, BatchId, Connected, ConnectionId, ConnectionToken,
+    Database, DroppedConnection, Ending, Mode, NewAccount, NewBatch, NewSignIn, Operation, SignIn,
+    SignInId, SignInKind, SignInState, StorageError,
 };
 use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +44,37 @@ pub(crate) struct RemoveConnectionRequest {
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct RemovedConnection {
     pub(crate) removed: bool,
+}
+
+/// The request of `bank_accounts`: the connection to the bank, by its identifier.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BankAccountsRequest {
+    pub(crate) connection: ConnectionId,
+}
+
+/// The answer of `bank_accounts`: each account the connection reports, then each one that a removed connection of the same bank reported.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct BankAccounts {
+    pub(crate) accounts: Vec<BankAccount>,
+}
+
+/// The request of `correct_account`: an account of `bank_accounts`, by its connection and the provider's identifier, the stored account it belongs to, and the one it belongs to instead. Without `to`, that is a new account. When no other account of a bank belongs to `from` and no other source ever reported a transaction of it, `from` is that new account already, and nothing changes.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CorrectAccountRequest {
+    pub(crate) connection: ConnectionId,
+    pub(crate) provider_account: String,
+    pub(crate) from: AccountId,
+    pub(crate) to: Option<AccountId>,
+}
+
+/// The answer of `correct_account`: the stored account the bank's account belongs to now, the other accounts that may have reported a purchase of `from` or of that account, and the batch, or none when nothing changed, because it belonged there already. While the bank's account behind one of `unsure` belongs to the wrong stored account too, a total can be too high.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CorrectedAccount {
+    pub(crate) account: AccountId,
+    pub(crate) unsure: Vec<Account>,
+    pub(crate) batch: Option<BatchId>,
 }
 
 /// The request of `sign_in` and `cancel_sign_in`: the sign-in, by its identifier.
@@ -282,6 +314,51 @@ pub(crate) async fn remove_connection(
         .await
         .map_err(gone)??;
     Ok(RemovedConnection { removed })
+}
+
+/// Lists the accounts of a bank, each with the stored account it belongs to and the others the owner can choose with [`correct_account`]. It asks the bank nothing.
+pub(crate) async fn bank_accounts(
+    database: &Database,
+    caller: Caller,
+    request: BankAccountsRequest,
+) -> Result<BankAccounts, OpError> {
+    owner_only(&caller)?;
+    let accounts = database
+        .read(move |reader| reader.bank_accounts(request.connection))
+        .await
+        .map_err(gone)??;
+    Ok(BankAccounts { accounts })
+}
+
+/// Makes an account of a bank belong to another stored account, or to a new one, in one owner batch, and asks the bank nothing. The owner takes it back with a second correction, not with an undo.
+pub(crate) async fn correct_account(
+    database: &Database,
+    caller: Caller,
+    request: CorrectAccountRequest,
+    now: Timestamp,
+) -> Result<CorrectedAccount, OpError> {
+    owner_only(&caller)?;
+    let batch = NewBatch {
+        actor: Actor::Owner,
+        operation: Operation::CorrectAccount,
+        now,
+    };
+    let (batch, corrected) = database
+        .write(batch, Mode::Save, move |journal| {
+            journal.correct_account(
+                request.connection,
+                &request.provider_account,
+                request.from,
+                request.to,
+            )
+        })
+        .await
+        .map_err(gone)??;
+    Ok(CorrectedAccount {
+        account: corrected.account,
+        unsure: corrected.unsure,
+        batch,
+    })
 }
 
 /// The stored access token of `connection`, and whether it was removed.

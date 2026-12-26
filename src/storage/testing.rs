@@ -237,6 +237,78 @@ pub(crate) fn add_closed_account(
     super::AccountId(conn.last_insert_rowid())
 }
 
+/// Journals that `account` names the provider's `provider_account` of `connection` as its feed, as a sign-in does. A closed account of a connection that is still there names it no more, as after a correction that took the feed away.
+pub(crate) fn journal_feed(
+    path: &Path,
+    account: super::AccountId,
+    connection: super::ConnectionId,
+    provider_account: &str,
+) {
+    let conn = Connection::open(path).unwrap();
+    let journal = |connection: serde_json::Value, provider_account: serde_json::Value| {
+        conn.execute(
+            "INSERT INTO batches (created_at, actor, operation) VALUES (0, 'owner', 'connect_bank')",
+            [],
+        )
+        .unwrap();
+        let batch = conn.last_insert_rowid();
+        for (field, value) in [
+            ("provider_connection", connection),
+            ("provider_account", provider_account),
+        ] {
+            conn.execute(
+                "INSERT INTO journal_entries (batch_id, account_id, field, new_value) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![batch, account.0, field, value.to_string()],
+            )
+            .unwrap();
+        }
+    };
+    journal(connection.0.into(), provider_account.into());
+    let left: bool = conn
+        .query_row(
+            "SELECT closed AND EXISTS (SELECT 1 FROM provider_connections WHERE id = ?2 AND removed_at IS NULL)
+             FROM accounts WHERE id = ?1",
+            [account.0, connection.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    if left {
+        journal(serde_json::Value::Null, serde_json::Value::Null);
+    }
+}
+
+/// Opens the closed `account` again with `provider_account` of a new connection as its feed, as a sign-in does. A test that needs a closed account of a bank removes this connection next and then calls [`name_as`].
+pub(crate) fn earlier_connection(
+    path: &Path,
+    account: super::AccountId,
+    provider_account: &str,
+) -> super::ConnectionId {
+    let item = format!("item-of-{provider_account}");
+    let earlier = add_connection(path, &item, "sentinel-access-token-earlier");
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE accounts SET closed = 0, provider_connection_id = ?1, provider_account = ?2 WHERE id = ?3",
+            rusqlite::params![earlier.0, provider_account, account.0],
+        )
+        .unwrap();
+    journal_feed(path, account, earlier, provider_account);
+    earlier
+}
+
+/// Gives the removed connection `earlier` the bank of `like`. A bank has one live connection at most, so this comes after the removal.
+pub(crate) fn name_as(path: &Path, earlier: super::ConnectionId, like: super::ConnectionId) {
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE provider_connections SET provider_institution = (
+                 SELECT provider_institution FROM provider_connections WHERE id = ?1
+             ) WHERE id = ?2",
+            [like.0, earlier.0],
+        )
+        .unwrap();
+}
+
 /// Every sign-in session's state, and whether it holds an access token, in the order made.
 pub(crate) fn sign_ins(path: &Path) -> Vec<(String, bool)> {
     let conn = Connection::open(path).unwrap();

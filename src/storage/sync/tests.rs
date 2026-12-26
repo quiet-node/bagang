@@ -18,6 +18,8 @@ use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+mod correct;
+
 const TOKEN: &str = "sentinel-access-token";
 
 struct Setup {
@@ -1780,6 +1782,7 @@ fn replay(path: &Path) -> (BTreeMap<i64, serde_json::Value>, Vec<StoredLink>) {
             (("transaction_link_id", link), Some("removed_at")) => {
                 links.get_mut(&link).unwrap().removed = new.is_some();
             }
+            (("account_id" | "provider_connection_id", _), _) => {}
             other => panic!("unexpected entry {other:?}"),
         }
     }

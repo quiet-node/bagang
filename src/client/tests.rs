@@ -1031,3 +1031,311 @@ fn a_csv_import_that_leaves_out_part_of_the_layout_is_a_usage_error() {
     two_digit_year.extend(["--date-format", "MM/DD/YY"]);
     usage_error(&two_digit_year);
 }
+
+/// The accounts of a bank as the server lists them: a card with one other account to choose, and a card the bank no longer reports, which has no name, no digits, and nothing to choose.
+const LISTED: &str = r#"[
+    {"connection": 2, "provider_account": "account-card-2", "ended": false, "name": "Credit\u001b[2J Card", "last_four": "1111",
+     "account": {"id": 4, "name": "Travel card", "institution": "Placeholder\u0007 Bank", "last_four": "2222", "closed": false},
+     "choices": [{"id": 3, "name": "Old\u001b card", "institution": "Placeholder Bank", "last_four": "3333", "closed": true}]},
+    {"connection": 1, "provider_account": "account-card-1", "ended": true, "name": "", "last_four": null,
+     "account": {"id": 3, "name": "Old card", "institution": null, "last_four": " ", "closed": true},
+     "choices": []}
+]"#;
+
+/// Asks which account of `listed` to correct, reading `answers`, and returns the correction as it is sent and everything written.
+fn correction(listed: &str, answers: &str) -> (anyhow::Result<Option<serde_json::Value>>, String) {
+    let listed: Vec<super::ListedAccount> = serde_json::from_str(listed).unwrap();
+    let mut prompts = Vec::new();
+    let result = super::ask_correction(&listed, &mut answers.as_bytes(), &mut prompts)
+        .map(|request| request.map(|request| serde_json::to_value(request).unwrap()));
+    (result, String::from_utf8(prompts).unwrap())
+}
+
+#[test]
+fn the_accounts_of_a_bank_are_listed_with_the_stored_account_of_each() {
+    for answers in ["", "\n", "  \n"] {
+        let (request, prompts) = correction(LISTED, answers);
+        assert_eq!(request.unwrap(), None, "{answers:?}");
+        let lines: Vec<&str> = prompts.lines().collect();
+        assert_eq!(
+            lines[1..3],
+            [
+                "1. Credit[2J Card ending in 1111: belongs to account 4, Travel card ending in 2222 at Placeholder Bank",
+                "2. an account with no name (no longer reported): belongs to account 3, Old card",
+            ]
+        );
+        assert_eq!(lines.len(), 4, "one question: {prompts}");
+    }
+}
+
+#[test]
+fn the_chosen_account_or_a_new_one_makes_one_correction() {
+    let (request, prompts) = correction(LISTED, "1\n1\n");
+    assert_eq!(
+        request.unwrap().unwrap(),
+        serde_json::json!({"connection": 2, "provider_account": "account-card-2", "from": 4, "to": 3})
+    );
+    assert!(
+        prompts.contains(
+            "\n1. account 3, Old card ending in 3333 at Placeholder Bank\n2. a new account\n"
+        ),
+        "{prompts}"
+    );
+    assert!(
+        !prompts.chars().any(|c| c.is_control() && c != '\n'),
+        "{prompts:?}"
+    );
+    let (request, _) = correction(LISTED, " 1 \n2\n");
+    assert_eq!(
+        request.unwrap().unwrap(),
+        serde_json::json!({"connection": 2, "provider_account": "account-card-2", "from": 4, "to": null})
+    );
+    let (request, prompts) = correction(LISTED, "2\n1");
+    assert_eq!(
+        request.unwrap().unwrap(),
+        serde_json::json!({"connection": 1, "provider_account": "account-card-1", "from": 3, "to": null}),
+        "the correction names the removed connection that reported the account"
+    );
+    assert!(prompts.contains("\n1. a new account\n"), "{prompts}");
+}
+
+/// Input to the questions of [`LISTED`] that ends early, or that is not a listed number.
+const UNFIT: [&str; 8] = [
+    "0\n", "3\n", "-1\n", "card\n", "1\n", "1\n0\n", "1\n3\n", "1\n\n",
+];
+
+#[test]
+fn an_answer_that_is_no_listed_number_or_an_early_end_of_input_makes_no_correction() {
+    for answers in UNFIT {
+        let (request, _) = correction(LISTED, answers);
+        let error = request.unwrap_err().to_string();
+        assert!(error.contains("nothing was"), "{answers:?}: {error}");
+    }
+}
+
+#[test]
+fn the_other_accounts_that_may_be_wrong_are_named_without_control_characters() {
+    let written = |unsure: serde_json::Value| {
+        let mut prompts = Vec::new();
+        super::write_unsure(serde_json::from_value(unsure).unwrap(), &mut prompts).unwrap();
+        String::from_utf8(prompts).unwrap()
+    };
+    assert_eq!(written(serde_json::json!([])), "");
+    let unsure = serde_json::json!([
+        {"id": 3, "name": "Old\u{1b} card", "institution": "Placeholder Bank", "last_four": "3333", "closed": true},
+        {"id": 4, "name": "Travel card", "institution": null, "last_four": null, "closed": false},
+    ]);
+    let expected = "account 3, Old card ending in 3333 at Placeholder Bank; account 4, Travel card";
+    assert_eq!(written(unsure), format!("{}: {expected}\n", super::UNSURE));
+}
+
+#[test]
+fn an_answer_is_printed_with_control_and_invisible_characters_as_json_escapes() {
+    for (text, printed) in [
+        ("\u{9b}2J", r#""\u009b2J""#),
+        ("Travel\u{202e} card", r#""Travel\u202e card""#),
+        ("\u{7f}", r#""\u007f""#),
+        ("\u{e0049}", r#""\udb40\udc49""#),
+        ("\\\u{9b}", r#""\\\u009b""#),
+        ("\u{1b}[2J\n", r#""\u001b[2J\n""#),
+        ("Café 日本 \"🏦\"", r#""Café 日本 \"🏦\"""#),
+    ] {
+        let body = serde_json::json!(text).to_string();
+        assert_eq!(super::escaped(&body), printed, "{text:?}");
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(crate::proptest_cases::config(256))]
+
+    #[test]
+    fn an_answer_printed_keeps_its_value_and_holds_only_shown_characters(
+        name in proptest::prelude::any::<String>(),
+        hidden in "[\\x7f-\\x9f\u{200b}-\u{202e}\u{2066}-\u{2069}\u{feff}\u{e0020}-\u{e007f}\\\\\"]{0,8}",
+    ) {
+        let body = serde_json::json!({name.clone(): hidden.clone(), "data": [name, hidden]});
+        let printed = super::escaped(&body.to_string());
+        proptest::prop_assert!(printed.chars().all(crate::bank_text::shown), "{:?}", printed);
+        proptest::prop_assert_eq!(serde_json::from_str::<serde_json::Value>(&printed).unwrap(), body);
+    }
+}
+
+#[test]
+fn names_are_shown_without_characters_that_hide_or_reorder_text() {
+    let listed = LISTED
+        .replace("Travel card", "Travel\u{202e} card")
+        .replace("Credit", "Cre\u{200b}dit")
+        .replace("3333", "33\u{2066}33")
+        .replace("Placeholder", "Place\u{202e}holder");
+    assert_ne!(listed, LISTED);
+    let (request, prompts) = correction(&listed, "1\n1\n");
+    assert!(request.unwrap().is_some());
+    assert!(
+        !prompts.chars().any(crate::bank_text::invisible),
+        "{prompts:?}"
+    );
+    assert!(prompts.contains("Travel card ending in 2222"), "{prompts}");
+    assert!(prompts.contains("Old card ending in 3333"), "{prompts}");
+    assert!(prompts.contains("at Placeholder Bank"), "{prompts}");
+
+    let hidden = QUESTIONS
+        .replace("Checking", "Check\u{202e}ing")
+        .replace("Old checking", "Old\u{200b} checking")
+        .replace("Placeholder", "Place\u{2066}holder")
+        .replace("0000", "00\u{202e}00");
+    assert_ne!(hidden, QUESTIONS);
+    let (answers, prompts) = run_answers(&asked(&hidden), "y\n1\n");
+    assert!(answers.is_ok());
+    assert!(
+        !prompts.chars().any(crate::bank_text::invisible),
+        "{prompts:?}"
+    );
+    assert!(prompts.contains("Placeholder"), "{prompts}");
+}
+
+#[tokio::test]
+async fn bank_accounts_names_the_accounts_that_may_be_wrong_after_the_correction() {
+    let data = tempfile::tempdir().unwrap();
+    let settings = crate::settings::Settings {
+        data_dir: data.path().to_path_buf(),
+        port: 0,
+        backups_dir: data.path().join("backups"),
+        plaid_stand_in: None,
+    };
+    let answers = |data: &str| {
+        let body = format!(r#"{{"data": {data}}}"#);
+        axum::routing::post(move || std::future::ready(body))
+    };
+    let corrected = r#"{"account": 3, "unsure": [
+        {"id": 5, "name": "Third card", "institution": "Placeholder Bank", "last_four": "5555", "closed": true}
+    ]}"#;
+    let engine = axum::Router::new()
+        .route(
+            "/owner/bank_accounts",
+            answers(&format!(r#"{{"accounts": {LISTED}}}"#)),
+        )
+        .route("/owner/correct_account", answers(corrected));
+    let socket = data.path().join(crate::server::OWNER_SOCKET);
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let engine = tokio::spawn(async move { axum::serve(listener, engine).await });
+
+    let mut prompts = Vec::new();
+    let code = super::bank_accounts(
+        &settings,
+        crate::storage::ConnectionId(2),
+        &mut "1\n1\n".as_bytes(),
+        &mut prompts,
+    )
+    .await
+    .unwrap();
+    engine.abort();
+
+    let prompts = String::from_utf8(prompts).unwrap();
+    assert_eq!(code, std::process::ExitCode::SUCCESS, "{prompts}");
+    assert!(super::UNSURE.starts_with("These accounts may have reported "));
+    let expected = "account 5, Third card ending in 5555 at Placeholder Bank";
+    assert!(
+        prompts.ends_with(&format!("{}: {expected}\n", super::UNSURE)),
+        "{prompts}"
+    );
+}
+
+#[test]
+fn a_bank_with_no_account_says_so_and_asks_nothing() {
+    let mut prompts = Vec::new();
+    let request = super::ask_correction(&[], &mut Unread, &mut prompts).unwrap();
+    assert!(request.is_none());
+    let prompts = String::from_utf8(prompts).unwrap();
+    assert_eq!(prompts, format!("{}\n", super::NO_ACCOUNT));
+}
+
+#[tokio::test]
+async fn bank_accounts_sends_the_one_correction_the_owner_chose_and_nothing_on_any_other_input() {
+    let served = Served::start().await;
+    let database = served.database();
+    let connection = crate::storage::testing::add_connection(&database, "item-b", "token-b");
+    let live = crate::storage::testing::add_account(&database, connection, "account-1");
+    let request = crate::ops::CreateAccountRequest {
+        name: "Old checking".to_owned(),
+    };
+    let made = super::ask_owner(&served.settings, "create_account", &request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(made.ok, "{}", made.body);
+    crate::storage::testing::journal_feed(&database, live, connection, "account-1");
+    let old = serde_json::from_value(made.body["data"]["id"].clone()).unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("UPDATE provider_connections SET provider_institution = 'bank-1'")
+        .unwrap();
+    let earlier = crate::storage::testing::earlier_connection(&database, old, "account-old");
+    crate::storage::testing::remove_connection(&database, "item-of-account-old");
+    crate::storage::testing::name_as(&database, earlier, connection);
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch(
+            "UPDATE accounts SET closed = 1, provider_connection_id = NULL, provider_account = NULL WHERE name = 'Old checking'",
+        )
+        .unwrap();
+    let state = || {
+        (
+            crate::storage::testing::batches(&database),
+            crate::storage::testing::account_rows(&database),
+        )
+    };
+    let before = state();
+    let run = async |connection, answers: &str| {
+        super::bank_accounts(
+            &served.settings,
+            connection,
+            &mut answers.as_bytes(),
+            &mut Vec::new(),
+        )
+        .await
+    };
+    for answers in ["", "\n"] {
+        let code = run(connection, answers).await.unwrap();
+        assert_eq!(code, std::process::ExitCode::SUCCESS, "{answers:?}");
+        assert_eq!(state(), before, "{answers:?}");
+    }
+    for answers in UNFIT {
+        assert!(run(connection, answers).await.is_err(), "{answers:?}");
+        assert_eq!(state(), before, "{answers:?}");
+    }
+    let unknown = run(crate::storage::ConnectionId(99), "1\n1\n")
+        .await
+        .unwrap();
+    assert_eq!(unknown, std::process::ExitCode::from(1));
+    assert_eq!(state(), before);
+
+    let code = run(connection, "1\n1\n").await.unwrap();
+    assert_eq!(code, std::process::ExitCode::SUCCESS);
+    let (batches, rows) = state();
+    assert_eq!(batches.len(), before.0.len() + 1);
+    assert_eq!(batches[before.0.len()].operation, "correct_account");
+    assert!(rows[0].3, "the account the bank's account left is closed");
+    assert_eq!(
+        (rows[1].3, rows[1].4, rows[1].5.as_deref()),
+        (false, Some(connection.0), Some("account-1"))
+    );
+    served.stop().await;
+}
+
+#[tokio::test]
+async fn bank_accounts_asks_nothing_when_the_engine_cannot_be_reached() {
+    let data = tempfile::tempdir().unwrap();
+    let settings = crate::settings::Settings {
+        data_dir: data.path().to_path_buf(),
+        port: 0,
+        backups_dir: data.path().join("backups"),
+        plaid_stand_in: None,
+    };
+    let connection = crate::storage::ConnectionId(1);
+    let mut prompts = Vec::new();
+    let code = super::bank_accounts(&settings, connection, &mut Unread, &mut prompts)
+        .await
+        .unwrap();
+    assert_eq!(code, std::process::ExitCode::from(3));
+    assert!(prompts.is_empty());
+}

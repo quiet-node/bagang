@@ -319,7 +319,8 @@ fn operation_names_are_stable() {
         | Operation::DeclineCategoryRequest
         | Operation::Correct
         | Operation::MarkDuplicate
-        | Operation::SeparatePurchases => operation.name(),
+        | Operation::SeparatePurchases
+        | Operation::CorrectAccount => operation.name(),
     };
     let mut listed = [
         names(Operation::CreateKey),
@@ -341,6 +342,7 @@ fn operation_names_are_stable() {
         names(Operation::Correct),
         names(Operation::MarkDuplicate),
         names(Operation::SeparatePurchases),
+        names(Operation::CorrectAccount),
     ];
     listed.sort_unstable();
     assert_eq!(
@@ -351,6 +353,7 @@ fn operation_names_are_stable() {
             "close_account",
             "connect_bank",
             "correct",
+            "correct_account",
             "create_account",
             "create_key",
             "decline_category_request",

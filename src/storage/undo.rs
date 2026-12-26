@@ -582,6 +582,34 @@ impl Journal<'_> {
         Ok((old, source.filter(|source| *source != transaction)))
     }
 
+    /// The category that `setter` set as `category`, as it is now although another one is shown since, or none when the setter was undone. A change of the rule that set it, and a merge, count for it as they do for a category still shown.
+    pub(super) fn set_by(
+        &self,
+        category: CategoryId,
+        setter: Setter,
+    ) -> Result<Option<CategoryId>, StorageError> {
+        let (mut category, stands) = match setter {
+            Setter::Batch(batch) => (category, !self.undo_stands(self.batch, batch)?),
+            Setter::Rule(rule) => self.rule_state(rule)?,
+        };
+        if !stands {
+            return Ok(None);
+        }
+        while let Some(into) = self.merged_into(category)? {
+            category = into;
+        }
+        Ok(Some(category))
+    }
+
+    /// The category that `category` was merged into, if it was.
+    fn merged_into(&self, category: CategoryId) -> Result<Option<CategoryId>, StorageError> {
+        Ok(self.tx.query_row(
+            "SELECT merged_into_category_id FROM categories WHERE id = ?1",
+            params![category.0],
+            |row| Ok(row.get::<_, Option<i64>>(0)?.map(CategoryId)),
+        )?)
+    }
+
     /// The category `batch` replaced on `transaction`, with the transaction it was read on, as [`Journal::entry_of`] finds it. A batch whose category reached the transaction with neither an entry nor a carry is a journal shape the engine never writes, so the undo fails as an internal error that names both.
     fn replaced_by(
         &self,
@@ -641,7 +669,7 @@ impl Journal<'_> {
         Ok(None)
     }
 
-    /// Whether the undo of `batch` stands once this undo of `target` is done: following the batches that undid it, each undo reverses the one before, and `target` is undone by this batch. This is the one test of whether a batch's change stands, which it does exactly when its undo does not: the walk back of a value ([`Journal::standing`], [`Journal::rule_standing`]) and the later changes to a rule ([`Journal::rule_changed_since`]) both use it.
+    /// Whether the undo of `batch` stands once this undo of `target` is done: following the batches that undid it, each undo reverses the one before, and `target` is undone by this batch. This is the one test of whether a batch's change stands, which it does exactly when its undo does not: the walk back of a value ([`Journal::standing`], [`Journal::rule_standing`]), the later changes to a rule ([`Journal::rule_changed_since`]), and a category that is not shown any more ([`Journal::set_by`]) all use it.
     fn undo_stands(&self, target: BatchId, batch: BatchId) -> Result<bool, StorageError> {
         let mut stands = false;
         let mut next = batch;
