@@ -991,32 +991,38 @@ async fn a_connect_plaid_reports_both_finished_and_left_is_stored_once() {
 }
 
 #[tokio::test]
-async fn a_connect_plaid_reports_finished_with_no_public_token_stores_nothing() {
+async fn a_connect_plaid_reports_finished_with_no_public_token_ends_at_that_answer() {
     for (name, answer) in successes_without_a_token() {
-        for (expires_at, state) in [(LATER, "waiting"), (EXPIRED, "expired")] {
+        for expires_at in [LATER, EXPIRED] {
             let (captured, _guard) = capture();
             let setup = setup();
-            let answer = Reply::ok(answer.clone());
-            let fake = serve_by_path(vec![("/link/token/get", answer)]).await;
+            // Only the first answer can end the sign-in: a waiting one ends none before its address expires.
+            let fake = serve(vec![
+                Reply::ok(answer.clone()),
+                waiting(),
+                waiting(),
+                waiting(),
+            ])
+            .await;
             let watcher = setup.watcher(&fake);
-            setup.stored(expires_at).await;
+            let session = setup.stored(expires_at).await;
             watcher.resume().await;
-            calls(&fake, if state == "waiting" { 2 } else { 1 }).await;
-            setup.until(&[(state, false)]).await;
+            setup.until(&[("cancelled", false)]).await;
             watcher.stop().await;
             assert!(
                 paths(fake).iter().all(|path| path == "/link/token/get"),
                 "{name}"
             );
             assert!(entries(&setup.path).is_empty(), "{name}");
+            assert_eq!(live_connections(&setup), 0, "{name}");
+            let shown = self::answer(&setup, &session).await;
+            assert_eq!(shown["error_code"], "NO_PUBLIC_TOKEN", "{name}");
             let logged = captured.text();
-            assert_eq!(
-                logged.contains("no public token"),
-                state == "expired",
-                "{name}: {logged}"
-            );
-            assert!(!logged.contains("sentinel"), "{name}: {logged}");
-            assert!(!logged.contains("Placeholder Bank"), "{name}: {logged}");
+            assert!(logged.contains("NO_PUBLIC_TOKEN"), "{name}: {logged}");
+            for text in [logged, shown.to_string()] {
+                assert!(!text.contains("sentinel"), "{name}: {text}");
+                assert!(!text.contains("Placeholder Bank"), "{name}: {text}");
+            }
         }
     }
 }
@@ -1363,21 +1369,6 @@ async fn a_finished_repair_never_finishes_another_sign_in_of_the_same_identifier
     watcher.stop().await;
     assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
     assert_eq!(batches(&setup.path).len(), before);
-}
-
-#[tokio::test]
-async fn a_connect_finished_with_no_public_token_ends_with_a_log_line_that_says_so() {
-    let (captured, _guard) = capture();
-    let setup = setup();
-    let fake = serve(vec![Reply::ok(fixture("link_token_get_repaired.json"))]).await;
-    let watcher = setup.watcher(&fake);
-    setup.stored(EXPIRED).await;
-    watcher.resume().await;
-    setup.until(&[("expired", false)]).await;
-    watcher.stop().await;
-    let logged = captured.text();
-    assert!(logged.contains("no public token"), "{logged}");
-    assert!(!logged.contains("sentinel"), "{logged}");
 }
 
 #[tokio::test]
@@ -2899,10 +2890,18 @@ async fn a_connect_or_repair_that_fails_at_plaid_ends_after_one_call_and_keeps_o
     }
 }
 
-/// Ends the stored connect `session` by a failure at Plaid, and stops the server that saw it.
-async fn fail_at_plaid(setup: &Setup, session: SignIn) {
+/// The answers of Plaid that end a waiting connect at once: a failure, and a success with no public token.
+fn endings() -> [Reply; 2] {
+    [
+        failed_at_plaid(),
+        Reply::ok(successes_without_a_token().remove(0).1),
+    ]
+}
+
+/// Ends the stored connect `session` by the answer `ending` of Plaid, and stops the server that saw it.
+async fn end_at_plaid(setup: &Setup, session: SignIn, ending: Reply) {
     let id = session.id;
-    let fake = serve(vec![failed_at_plaid(), waiting(), waiting(), waiting()]).await;
+    let fake = serve(vec![ending, waiting(), waiting(), waiting()]).await;
     let watcher = setup.watcher(&fake);
     watcher.watch(session);
     for _ in 0..1000 {
@@ -2913,7 +2912,7 @@ async fn fail_at_plaid(setup: &Setup, session: SignIn) {
         }
         tokio::time::sleep(EVERY).await;
     }
-    panic!("a failure at Plaid ends the sign-in");
+    panic!("the answer of Plaid ends the sign-in");
 }
 
 /// Waits until one cancelled connect is settled and no connection is left to remove at Plaid, for at most 10 seconds.
@@ -2928,68 +2927,102 @@ async fn until_settled(setup: &Setup) {
 }
 
 #[tokio::test]
-async fn a_connect_finished_after_it_failed_at_plaid_is_removed_there_also_after_a_start() {
-    let setup = setup();
-    let session = setup.stored(LATER).await;
-    fail_at_plaid(&setup, session).await;
-    let fake = serve_by_path(cancelled_replies()).await;
-    let watcher = setup.watcher(&fake);
-    watcher.resume().await;
-    until_settled(&setup).await;
-    watcher.stop().await;
-    assert_eq!(
-        paths(fake),
-        [
-            "/link/token/get",
-            "/item/public_token/exchange",
-            "/item/remove"
-        ]
-    );
-    assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
-    assert_eq!(live_connections(&setup), 0);
-    setup.asks_nothing_after_a_start().await;
+async fn a_connect_finished_after_it_ended_at_plaid_is_removed_there_also_after_a_start() {
+    for ending in endings() {
+        let setup = setup();
+        let session = setup.stored(LATER).await;
+        end_at_plaid(&setup, session, ending).await;
+        let fake = serve_by_path(cancelled_replies()).await;
+        let watcher = setup.watcher(&fake);
+        watcher.resume().await;
+        until_settled(&setup).await;
+        watcher.stop().await;
+        assert_eq!(
+            paths(fake),
+            [
+                "/link/token/get",
+                "/item/public_token/exchange",
+                "/item/remove"
+            ]
+        );
+        assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+        assert_eq!(live_connections(&setup), 0);
+        setup.asks_nothing_after_a_start().await;
+    }
 }
 
 #[tokio::test]
-async fn a_connect_finished_after_it_failed_at_plaid_leaves_a_new_one_at_its_bank_alone() {
-    for late_one_first in [true, false] {
+async fn a_public_token_that_comes_after_the_connect_ended_without_one_is_not_forgotten() {
+    for ending in endings() {
+        let (captured, _guard) = capture();
         let setup = setup();
-        let first = setup.stored(LATER).await;
-        fail_at_plaid(&setup, first).await;
-        let second = setup.stored_as(SECOND_LINK_TOKEN, LATER).await;
-        // Each is asked about at its own stand-in, which answers one request at a time.
-        let late_fake = serve_by_path(cancelled_replies()).await;
-        let new_fake = serve(vec![connected(), exchanged_second(), accounts_second()]).await;
-        let late = setup.watcher(&late_fake);
-        let new = setup.watcher(&new_fake);
-        let failed = setup
-            .database
-            .read(|reader| reader.cancelled_connects(EXPIRED.parse().unwrap()))
-            .await
-            .unwrap()
-            .unwrap()
-            .remove(0);
-        if late_one_first {
-            late.watch(failed);
-            until_settled(&setup).await;
-            new.watch(second);
-        } else {
-            new.watch(second);
+        let fake = serve(vec![ending, connected(), exchanged(), removed()]).await;
+        let watcher = setup.watcher(&fake);
+        setup.stored(LATER).await;
+        watcher.resume().await;
+        until_settled(&setup).await;
+        watcher.stop().await;
+        assert_eq!(
+            paths(fake),
+            [
+                "/link/token/get",
+                "/link/token/get",
+                "/item/public_token/exchange",
+                "/item/remove"
+            ]
+        );
+        assert_eq!(sign_ins(&setup.path), [("cancelled".to_owned(), false)]);
+        assert_eq!(live_connections(&setup), 0);
+        assert!(entries(&setup.path).is_empty());
+        let logged = captured.text();
+        assert!(logged.contains("was removed at Plaid"), "{logged}");
+        assert!(!logged.contains("sentinel"), "{logged}");
+        assert!(!logged.contains("Placeholder Bank"), "{logged}");
+    }
+}
+
+#[tokio::test]
+async fn a_connect_finished_after_it_ended_at_plaid_leaves_a_new_one_at_its_bank_alone() {
+    for late_one_first in [true, false] {
+        for ending in endings() {
+            let setup = setup();
+            let first = setup.stored(LATER).await;
+            end_at_plaid(&setup, first, ending).await;
+            let second = setup.stored_as(SECOND_LINK_TOKEN, LATER).await;
+            // Each is asked about at its own stand-in, which answers one request at a time.
+            let late_fake = serve_by_path(cancelled_replies()).await;
+            let new_fake = serve(vec![connected(), exchanged_second(), accounts_second()]).await;
+            let late = setup.watcher(&late_fake);
+            let new = setup.watcher(&new_fake);
+            let ended = setup
+                .database
+                .read(|reader| reader.cancelled_connects(EXPIRED.parse().unwrap()))
+                .await
+                .unwrap()
+                .unwrap()
+                .remove(0);
+            if late_one_first {
+                late.watch(ended);
+                until_settled(&setup).await;
+                new.watch(second);
+            } else {
+                new.watch(second);
+                setup
+                    .until(&[("cancelled", false), ("finished", false)])
+                    .await;
+                late.watch(ended);
+                until_settled(&setup).await;
+            }
             setup
                 .until(&[("cancelled", false), ("finished", false)])
                 .await;
-            late.watch(failed);
-            until_settled(&setup).await;
+            late.stop().await;
+            new.stop().await;
+            assert_eq!(live_connections(&setup), 1, "{late_one_first}");
+            assert_eq!(exchanges(new_fake), 1, "{late_one_first}");
+            // At a bank that is connected by then, no sign-in is ever exchanged.
+            assert_eq!(exchanges(late_fake), usize::from(late_one_first));
         }
-        setup
-            .until(&[("cancelled", false), ("finished", false)])
-            .await;
-        late.stop().await;
-        new.stop().await;
-        assert_eq!(live_connections(&setup), 1, "{late_one_first}");
-        assert_eq!(exchanges(new_fake), 1, "{late_one_first}");
-        // At a bank that is connected by then, no sign-in is ever exchanged.
-        assert_eq!(exchanges(late_fake), usize::from(late_one_first));
     }
 }
 
@@ -3096,10 +3129,64 @@ async fn a_failure_at_plaid_ends_a_sign_in_beside_sessions_that_are_not_a_new_tr
 }
 
 #[tokio::test]
-async fn a_failure_at_plaid_does_not_end_a_sign_in_the_owner_is_trying_again() {
+async fn a_success_with_no_public_token_ends_a_connect_beside_sessions_that_are_not_a_new_try() {
+    let abandoned = ("waiting", 1);
+    // The session of the fixture named repaired finished with no public token.
+    for order in [
+        vec![abandoned, ("repaired", 6)],
+        vec![("repaired", 6), abandoned],
+        vec![("repaired", 1), ("waiting", 6), ("repaired", 11)],
+        vec![("repaired", 11), ("waiting", 6), ("repaired", 1)],
+        vec![("repaired", 1), ("exited", 6)],
+        vec![("failed", 1), ("repaired", 6)],
+        vec![("repaired", 1), ("failed", 6)],
+    ] {
+        let setup = setup();
+        let fake = serve(vec![sessions(&order), waiting(), waiting(), waiting()]).await;
+        let watcher = setup.watcher(&fake);
+        let session = setup.stored(LATER).await;
+        watcher.resume().await;
+        setup.until(&[("cancelled", false)]).await;
+        watcher.stop().await;
+        let answer = answer(&setup, &session).await;
+        assert_eq!(answer["error_code"], "NO_PUBLIC_TOKEN", "{order:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_success_with_no_public_token_beside_a_new_try_ends_only_with_the_address() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    let fake = serve(vec![sessions(&[("repaired", 1), ("waiting", 6)])]).await;
+    let watcher = setup.watcher(&fake);
+    setup.stored(EXPIRED).await;
+    watcher.resume().await;
+    setup.until(&[("expired", false)]).await;
+    watcher.stop().await;
+    let logged = captured.text();
+    assert!(logged.contains("no public token"), "{logged}");
+    assert!(!logged.contains("sentinel"), "{logged}");
+}
+
+#[tokio::test]
+async fn a_repair_finished_beside_an_open_session_is_finished() {
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let fake = serve(vec![sessions(&[("repaired", 1), ("waiting", 6)])]).await;
+    let watcher = setup.watcher(&fake);
+    setup.repairing(connection, LATER).await;
+    watcher.resume().await;
+    setup.until(&[("finished", false)]).await;
+    watcher.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_that_ends_a_connect_does_not_end_one_the_owner_is_trying_again() {
     for order in [
         [("failed", 1), ("waiting", 6)],
         [("waiting", 6), ("failed", 1)],
+        [("repaired", 1), ("waiting", 6)],
+        [("waiting", 6), ("repaired", 1)],
     ] {
         let setup = setup();
         let fake = serve(vec![sessions(&order), connected(), exchanged(), accounts()]).await;

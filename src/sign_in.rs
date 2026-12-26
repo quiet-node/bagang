@@ -267,9 +267,12 @@ const INVALID_LINK_TOKEN: &str = "INVALID_LINK_TOKEN";
 /// Plaid's error code for an access token that is not valid.
 const INVALID_ACCESS_TOKEN: &str = "INVALID_ACCESS_TOKEN";
 
-/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, or whose link token Plaid refuses, ends as expired. A connect Plaid reports finished with no public token gives nothing to exchange: it goes on waiting, and ends as expired too, with a log line of its own. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed. A connect at a bank that is already connected ends with no exchange, and while the bank of a stored connection is not known because it could not be read, a connect whose result names its bank waits. A sign-in that failed at Plaid ends at once as cancelled.
+/// The engine's own error code for a connect that Plaid reports finished with no public token. It is stored and shown where Plaid's code of a failure is.
+pub(crate) const NO_PUBLIC_TOKEN: &str = "NO_PUBLIC_TOKEN";
+
+/// Asks Plaid for the result of a waiting sign-in, and exchanges a finished connect's public token. The result is read before the expiry is checked: a sign-in Plaid reports finished is carried on past its expiry, and only one Plaid does not report finished, or whose link token Plaid refuses, ends as expired. Any other failure is asked again, until Plaid no longer keeps the result. A public token Plaid refuses ends the sign-in, as no later exchange of it can succeed. A connect at a bank that is already connected ends with no exchange, and while the bank of a stored connection is not known because it could not be read, a connect whose result names its bank waits. A sign-in that failed at Plaid ends at once as cancelled, and so does a connect Plaid reports finished with no public token, which gives nothing to exchange, unless the owner is trying again.
 ///
-/// A connect that was cancelled, by the owner or by a failure at Plaid, or whose row a restore replaced, is asked about for as long, and its connection is removed at Plaid instead of stored.
+/// A connect that was cancelled, by the owner or by such an answer of Plaid, or whose row a restore replaced, is asked about for as long, and its connection is removed at Plaid instead of stored.
 async fn waiting(
     database: &Database,
     client: &PlaidClient,
@@ -306,6 +309,7 @@ async fn waiting(
             Ok(SessionResult::Finished {
                 public_token: Some(public_token),
                 institution_id,
+                ..
             }),
             SignInKind::Connect,
         ) => (public_token, institution_id),
@@ -318,7 +322,17 @@ async fn waiting(
         (Ok(SessionResult::Failed { code }), _) if !dropped => {
             return failed_at_plaid(database, session, code, now).await;
         }
-        // Finished with no public token, still open on Plaid's page, failed after it was cancelled, or not read.
+        (
+            Ok(SessionResult::Finished {
+                trying_again: false,
+                ..
+            }),
+            SignInKind::Connect,
+        ) if !dropped => {
+            let code = PlaidCode::parse(NO_PUBLIC_TOKEN);
+            return failed_at_plaid(database, session, code, now).await;
+        }
+        // Finished with no public token while the owner is trying again or after it was cancelled, still open on Plaid's page, failed after it was cancelled, or not read.
         (result, _) => return unfinished(database, session, result, dropped, now).await,
     };
     let environment = client.environment();
@@ -468,7 +482,7 @@ async fn expire(database: &Database, session: &SignIn, now: Timestamp) -> Watch 
     }
 }
 
-/// Ends a waiting sign-in that failed at Plaid as cancelled, with Plaid's error `code`. The next step reads what is left to do: a repair is done, and a connect is asked about as any cancelled one.
+/// Ends a waiting sign-in that failed at Plaid as cancelled, with Plaid's error `code`, or a connect that finished there with no public token, with [`NO_PUBLIC_TOKEN`]. The next step reads what is left to do: a repair is done, and a connect is asked about as any cancelled one.
 async fn failed_at_plaid(
     database: &Database,
     session: &SignIn,
