@@ -884,13 +884,30 @@ check "a new file in a repository inside src that .gitmodules tells git to ignor
 rm -rf src/inner/.git
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "a repository inside src has lost its .git and holds files: every test runs, and the failure blocks the stop" 0 stdout "$all"
-rm src/inner/*
+ln -s /dev/null src/inner/.git
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "a repository inside src has a .git that git does not accept: the stop is blocked" 0 stdout '"decision": "block"'
+rm src/inner/.git
+echo "gitdir: ../nowhere" >src/inner/.git
+PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+check "the .git file of a repository inside src points to nothing: the message starts with git's error" 0 stdout "git cannot list the changes: fatal: not a git repository"
+rm src/inner/* src/inner/.git
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "a repository inside src is an empty folder, as in a new clone: no check runs, and nothing is printed" 0 stdout ""
 rmdir src/inner
 git update-index --skip-worktree src/inner
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "a sparse checkout leaves out the repository inside src: no check runs, and nothing is printed" 0 stdout ""
+for path in src/-z $'src/x.rs\nsrc/y.rs' $'src/z\t' $'src/z\n'; do
+  mkdir -p "$path"
+  git update-index --add --cacheinfo "160000,$(git rev-parse HEAD:src/inner),$path"
+  git -c user.name=t -c user.email=t@t.invalid commit -q -m name
+  git update-ref refs/remotes/origin/main HEAD
+  printf '// new\n' >"$path/c.rs"
+  PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+  check "a repository inside src with the name $(printf %q "$path") has lost its .git: every test runs, and the failure blocks the stop" 0 stdout "$all"
+  rm "$path/c.rs"
+done
 make_crate b-passes
 printf '#!/bin/sh\n: >"%s"\nprintf "t\\0"\n' "$work/started" >"$work/program"
 chmod +x "$work/program"

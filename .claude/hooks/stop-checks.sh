@@ -96,14 +96,15 @@ else
 fi
 # Every file in src counts, because the program can compile in any of them, as it does with the upgrade files. Git lists a repository inside src as one entry.
 set -- src build.rs tests benches examples Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo
-# Nothing is built unless both git commands succeed. ls-files comes first, because diff does not say why git refuses a repository. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
+# Nothing is built unless every git command succeeds. ls-files comes first, because diff does not say why git refuses a repository. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
 # With --no-renames a moved file is listed under its old name too. With --ignore-submodules=none a change that git finds in a repository inside src counts too, also when the .gitmodules file of this repository says otherwise. A warning of git, for example about a folder it cannot read, counts as a change.
-# Git reports no change in a repository inside src (mode 160000) that has lost its .git, so one that still holds files counts as a change. One that the common commit does not hold is a change already.
+# Git reports no change in a repository inside src (mode 160000) that has lost its .git, and takes its folder for a part of this repository. So a folder with files counts as a change when git gives it a prefix. The prefix ends in a slash, so it is never read as a module file. A repository that the common commit does not hold is a change already.
 list() {
   set -o pipefail
   git ls-files --others --exclude-standard -- "$@" && git diff --name-only --no-renames --ignore-submodules=none "$base" -- "$@" &&
-    git ls-tree -r -z "$base" -- "$@" | while IFS=$'\t' read -r -d '' entry path; do
-      [ "${entry%% *}" != 160000 ] || [ -e "$path/.git" ] || [ ! -d "$path" ] || [ -z "$(ls -A "$path")" ] || printf '%s\n' "$path"
+    git ls-tree -r -z "$base" -- "$@" | while IFS= read -r -d '' entry; do
+      path=${entry#*$'\t'}
+      [ "${entry%% *}" != 160000 ] || [ ! -d "$path" ] || [ -z "$(ls -A "$path")" ] || git -C "$path" rev-parse --show-prefix
     done
 }
 # manifest: prints something when the common commit, the index or a commit since then holds a Cargo.toml. Without a common commit every commit counts.
