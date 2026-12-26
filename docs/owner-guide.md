@@ -93,6 +93,8 @@ Backups already made stay in the old folder: move them yourself if you want to.
 
 **When the disk is not connected,** `bagang backup` answers `backups_unreachable`. The daily backup fails too, and is tried again every 15 minutes. `bagang status` shows the last failure in `last_failure`, and it stays there after a later backup works: compare its time with `last_backup_at`.
 
+**When the disk is full,** `bagang backup` answers `disk_full` and names the folder that has no room. No backup was made, and your database and earlier backups are unchanged. If the message names a new backup that stays, the disk filled up at the last moment and that file may not be complete: delete it. Free space on that disk, then run the command again.
+
 ## Which backups are kept
 
 | Name starts with | Made | Kept |
@@ -123,6 +125,10 @@ What a restore does:
 - An agent key made after the backup stops working. Create a new one, with a name that no key has had.
 - An agent key you had removed stays removed, but only when you restore over the database in which you removed it. **On a new machine, after a lost disk, or in an empty data folder, a key you removed after the backup works again.** Anyone who still has that key can use it. Look for it in `active_keys` and remove it again.
 - Your stored Plaid keys stay as they are.
+
+A restore needs free space for a copy of the backup file and for a new backup of your database. When there is not enough, it answers `disk_full`, names the full folder, and changes nothing: your database and every earlier backup stay as they were. If the message names a new backup that stays, that is the backup of your database this restore made first. Free space there, then run the restore again.
+
+Close any other program that has the database open, such as a database viewer, before you restore. While one is reading it, the restore may be refused, and the log names the reason.
 
 A restore is refused with `sign_in_waiting` while a bank sign-in is open. The message says what to do; [When a sign-in does not finish](#when-a-sign-in-does-not-finish) says more.
 
@@ -172,7 +178,7 @@ Besides the fields in [step 5](../README.md#5-watch-the-first-sync), each `conne
 After the accounts you see:
 
 - `backups`: the last backup that worked, and the last one that failed.
-- `refused`: transactions the bank sent that Bagang could not read. They are not counted, so totals can be too low. Normally this list is empty. Purchases that are not in US dollars are left out too, and are not listed here.
+- `refused`: transactions from the bank that Bagang could not take in. Each, also a refund or a deposit, can be missing from the totals or counted with an earlier amount and date, so totals can be too low or too high. Normally this list is empty. Purchases that are not in US dollars are left out too, and are not listed here.
 
 **When a bank is read:** within about a minute after you connect it, every 2 minutes while its older purchases come in, and then about every 4 hours. After a failure, that bank alone is tried again after 15 minutes. A bank that needs a repair is not read until you repair it.
 

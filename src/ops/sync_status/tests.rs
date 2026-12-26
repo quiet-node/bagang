@@ -425,8 +425,10 @@ async fn status_counts_the_open_refused_transactions_with_a_warning() {
         ]
     );
     for count in refused {
-        let warning = count["warning"].as_str().unwrap();
-        assert!(warning.contains("not counted"), "{warning}");
+        assert_eq!(
+            count["warning"],
+            "Bagang could not take in a copy of these transactions that the bank sent. Each can be missing from the totals or counted with an earlier amount and date, so totals can be lower or higher than the bank reports. One leaves this list only when the bank later sends a copy that Bagang can take in, or removes the transaction."
+        );
     }
     let printed = answer["refused"].to_string();
     for hidden in ["t-sentinel", "12.345", "2026-12-01", "checking"] {
