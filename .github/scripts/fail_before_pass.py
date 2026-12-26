@@ -51,7 +51,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -479,8 +478,8 @@ def main():
             documents = {}
             try:
                 if n:
-                    shutil.rmtree(old_dir, ignore_errors=True)
-                    git(repo, "worktree", "prune")
+                    # git removes this one worktree, and refuses when the folder at its path is not that worktree.
+                    git(repo, "worktree", "remove", "--force", "--force", str(old_dir))
                     worktree(repo, old_dir, checkout)
                 if replay:
                     apply, documents = apply_first_commit(repo, first, old_dir)
