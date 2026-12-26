@@ -146,15 +146,16 @@ state() (
     .workspace_root == $d and all(.packages[]; if .source then .source | startswith("registry+https://") else all(.manifest_path, .targets[].src_path; inside) end)' >/dev/null ||
     no "cargo cannot list the packages from Cargo.lock without the network, or one of them is neither in this folder nor from a registry"
   programs=("$(type -P cc)")
-  # cargo finds these programs in its own folder or on the PATH. One that is neither rustup nor the toolchain's own could start others that are not in the key.
+  # cargo finds these programs in its own folder or on the PATH. There each must be rustup, which starts the one of the toolchain, or one of another toolchain when this one has none.
   own=${CARGO_HOME:-$HOME/.cargo}/bin
   IFS=: read -r -d '' -a folders < <(printf '%s:\0' "$PATH")
-  for f in "$tools/bin" "$own" "${folders[@]}"; do
-    for p in cargo rustc rustdoc cargo-clippy clippy-driver; do
-      p=${f:-.}/$p
-      [ -f "$p" ] || continue
-      [[ $p == /* ]] && { [ "$p" -ef "$own/rustup" ] || [ "$(readlink -f "$p")" = "$(readlink -f "$tools")/bin/${p##*/}" ]; } || no "the hook does not cover the program $p, which is neither rustup nor a part of the toolchain"
-      programs+=("$p")
+  for p in cargo rustc rustdoc cargo-clippy clippy-driver; do
+    [ "$(readlink -e "$tools/bin/$p")" = "$(readlink -e "$tools")/bin/$p" ] || no "the toolchain has no $p of its own"
+    for f in "$own" "${folders[@]}"; do
+      [[ $f == /* ]] || no "the hook does not cover a program folder without its full path: $f"
+      [ -f "$f/$p" ] || continue
+      [ "$f/$p" -ef "$own/rustup" ] || no "the hook does not cover the program $f/$p, which is not rustup"
+      programs+=("$f/$p")
     done
   done
   {

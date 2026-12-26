@@ -1180,18 +1180,19 @@ git update-ref refs/remotes/origin/main HEAD
 bump
 # These cases build nothing. The stand-in for cargo notes each run and does what the file $own/does says; only `cargo metadata` is the real one, and it fails when it could use the network. The other stand-ins make each part of the toolchain a file that a case can change. The hook runs from a copy, so a case can change the hook too.
 own="$work/own"
-bin="$own/bin"
+bin="$own/home/.cargo/bin"
 hooks_dir=$here
 here="$own/hooks"
-mkdir -p "$bin" "$here" "$own/home/.cargo" "$own/sysroot/bin" "$own/sysroot/lib"
+mkdir -p "$bin" "$here" "$own/sysroot/bin" "$own/sysroot/lib" "$own/far"
 cp "$hooks_dir/stop-checks.sh" "$here/"
 : >"$own/sysroot/lib/librustc.so"
 printf '#!/usr/bin/env bash\nown="%s"\n[ "$1" != metadata ] || [[ " $* " == *" --offline "* ]] || exit 1\n[ "$1" != metadata ] || RUSTC="%s/bin/rustc" exec "%s/bin/cargo" "$@"\necho "$*" >>"$own/runs"\n. "$own/does"\n' "$own" "$real_sysroot" "$real_sysroot" >"$own/sysroot/bin/cargo"
 printf '#!/usr/bin/env bash\nown="%s"\ncase "$*" in "--print sysroot") echo "$own/sysroot" ;; *) exit 1 ;; esac\n' "$own" >"$own/sysroot/bin/rustc"
 printf '#!/bin/sh\n' | tee "$own/sysroot/bin/rustdoc" "$own/sysroot/bin/cargo-clippy" "$own/sysroot/bin/clippy-driver" >"$bin/cc"
-chmod +x "$own/sysroot/bin"/* "$bin/cc"
-# On the PATH the programs of the toolchain are links.
-ln -s "$own/sysroot/bin"/* "$bin/"
+# On the PATH the programs are links to rustup. It takes a program that the toolchain does not have from another one, here far.
+printf '#!/bin/sh\np=${0##*/}\nfor d in "%s" "%s"; do [ ! -x "$d/$p" ] || exec "$d/$p" "$@"; done\nexit 1\n' "$own/sysroot/bin" "$own/far" >"$bin/rustup"
+chmod +x "$own/sysroot/bin"/* "$bin/cc" "$bin/rustup"
+for p in cargo rustc rustdoc cargo-clippy clippy-driver; do ln -s rustup "$bin/$p"; done
 : >"$own/does"
 # The hook gives no key while a variable is set that it does not know, so these cases run with a few known ones only, whatever is set where this file runs.
 old_exports=$(export -p)
@@ -1306,30 +1307,31 @@ if find --version 2>/dev/null | grep -q GNU && command -v timeout >/dev/null 2>&
   refused "a function is exported" 'cc() { :; } && export -f cc' 'unset -f cc' "the variable BASH_FUNC_cc"
 
   echo "-- toolchain"
-  for p in cargo rustc rustdoc cargo-clippy clippy-driver cc; do
-    covered "another $p" 'printf "# other\n" >>"$bin/$p"'
+  for p in cargo rustc rustdoc cargo-clippy clippy-driver; do
+    covered "another $p" 'printf "# other\n" >>"$own/sysroot/bin/$p"'
+    refused "a toolchain without its own $p" 'mv "$own/sysroot/bin/$p" "$own/far/"' 'mv "$own/far/$p" "$own/sysroot/bin/"' "the toolchain has no $p of its own"
+    refused "a foreign $p, last on the PATH" 'cp "$own/sysroot/bin/$p" "$own/far/" && PATH="$PATH:$own/far"' 'rm "$own/far/$p" && PATH=${PATH%:*}' "the hook does not cover the program $own/far/$p, which is not rustup"
   done
-  # rustup starts the programs of the toolchain, and nothing else.
-  covered "a cargo-clippy of rustup in the program folder of cargo" 'mkdir "$HOME/.cargo/bin" && cp "$bin/cc" "$HOME/.cargo/bin/rustup" && ln -s rustup "$HOME/.cargo/bin/cargo-clippy"'
-  covered "another rustup" 'printf "# other\n" >>"$HOME/.cargo/bin/rustup"'
-  covered "the cargo-clippy of rustup is gone" 'rm "$HOME/.cargo/bin/cargo-clippy"'
+  # The program that runs finds others beside the end of its links.
+  refused "a cargo-clippy of the toolchain that is a link to another folder" 'mv "$own/sysroot/bin/cargo-clippy" "$own/far/" && ln -s "$own/far/cargo-clippy" "$own/sysroot/bin/"' 'mv "$own/far/cargo-clippy" "$own/sysroot/bin/"' "the toolchain has no cargo-clippy of its own"
+  refused "the folder of the toolchain on the PATH" 'PATH="$own/sysroot/bin:$PATH"' 'PATH=${PATH#*:}' "$own/sysroot/bin/cargo, which is not rustup"
+  covered "another cc" 'printf "# other\n" >>"$bin/cc"'
+  covered "another rustup" 'printf "# other\n" >>"$bin/rustup"'
+  covered "the cargo-clippy of rustup is gone" 'rm "$bin/cargo-clippy"'
+  covered "the cargo-clippy of rustup is back" 'ln -s rustup "$bin/cargo-clippy"'
   # A folder name is one argument of find, whatever it holds.
   odd_name="$own/odd"$'\n-delete\n-o\n-name\n'
-  mkdir -p "$odd_name" "$own/a:b/bin" "$own/far"
-  covered "a program of the toolchain in a folder with line breaks in its name" 'ln -s "$bin/rustdoc" "$odd_name/" && PATH="$PATH:$odd_name"'
+  mkdir -p "$odd_name" "$own/a:b/bin"
+  covered "rustup in a folder with line breaks in its name" 'ln -s "$bin/rustdoc" "$odd_name/" && PATH="$PATH:$odd_name"'
   covered "that folder is off the PATH" 'PATH=${PATH%:*}'
-  refused "a foreign rustc in it" 'cp "$bin/rustc" "$odd_name/" && PATH="$PATH:$odd_name"' 'rm "$odd_name/rustc" && PATH=${PATH%:*}' "/rustc, which is neither rustup nor a part of the toolchain"
-  foreign="the hook does not cover the program"
-  for p in cargo rustc rustdoc cargo-clippy clippy-driver; do
-    refused "a foreign $p, last on the PATH" 'cp "$bin/$p" "$own/far/" && PATH="$PATH:$own/far"' 'rm "$own/far/$p" && PATH=${PATH%:*}' "$foreign $own/far/$p"
+  refused "a foreign rustc in it" 'cp "$own/sysroot/bin/rustc" "$odd_name/" && PATH="$PATH:$odd_name"' 'rm "$odd_name/rustc" && PATH=${PATH%:*}' "/rustc, which is not rustup"
+  refused "a foreign cargo-clippy in the program folder of a CARGO_HOME with a colon" 'ln "$bin/rustup" "$own/a:b/bin/" && cp "$own/sysroot/bin/cargo-clippy" "$own/a:b/bin/" && export CARGO_HOME="$own/a:b"' 'unset CARGO_HOME' "$own/a:b/bin/cargo-clippy, which is not rustup"
+  refused "no rustup in the program folder of cargo" 'export CARGO_HOME="$own/far"' 'unset CARGO_HOME' "$bin/cargo, which is not rustup"
+  # Bash replaces the ~ when it looks for a program, and cargo does not.
+  for f in ../own/far "" "~/far"; do
+    refused "the folder '$f' on the PATH" 'PATH="$PATH:$f"' 'PATH=${PATH%:*}' "without its full path: $f"
   done
-  refused "a foreign cargo-clippy in the program folder of cargo" 'cp "$bin/cargo-clippy" "$HOME/.cargo/bin/"' 'rm "$HOME/.cargo/bin/cargo-clippy"' "$foreign $HOME/.cargo/bin/cargo-clippy"
-  refused "a foreign cargo-clippy in the program folder of a CARGO_HOME with a colon" 'cp "$bin/cargo-clippy" "$own/a:b/bin/" && export CARGO_HOME="$own/a:b"' 'unset CARGO_HOME' "$foreign $own/a:b/bin/cargo-clippy"
-  # The program that runs finds others beside the end of its links.
-  refused "a cargo-clippy of the toolchain under another name" 'ln "$own/sysroot/bin/cargo-clippy" "$own/far/" && PATH="$PATH:$own/far"' 'rm "$own/far/cargo-clippy" && PATH=${PATH%:*}' "$foreign $own/far/cargo-clippy"
-  refused "a cargo-clippy of the toolchain that is a link to another folder" 'mv "$own/sysroot/bin/cargo-clippy" "$own/far/" && ln -s "$own/far/cargo-clippy" "$own/sysroot/bin/"' 'mv "$own/far/cargo-clippy" "$own/sysroot/bin/"' "$foreign $own/sysroot/bin/cargo-clippy"
-  refused "a relative folder on the PATH" 'PATH="$PATH:../own/bin"' 'PATH=${PATH%:*}' "$foreign ../own/bin/cargo"
-  refused "the folder itself on the PATH" 'cp "$bin/rustdoc" . && PATH="$PATH:"' 'rm rustdoc && PATH=${PATH%:}' "$foreign ./rustdoc"
+  refused "a CARGO_HOME without its full path" 'export CARGO_HOME=../own/home/.cargo' 'unset CARGO_HOME' "without its full path: ../own/home/.cargo/bin"
   covered "another program in the toolchain" 'echo 2 >"$own/sysroot/bin/rustfmt"'
   covered "another library in the toolchain" 'echo 2 >"$own/sysroot/lib/librustc.so"'
   mkdir -p "$own/sysroot/lib/rustlib/x/lib"
@@ -1357,8 +1359,8 @@ if find --version 2>/dev/null | grep -q GNU && command -v timeout >/dev/null 2>&
     refused "cargo $f in a parent folder" 'mkdir "$work/.cargo" && : >"$work/.cargo/$f"' 'rm -r "$work/.cargo"' "cargo configuration"
     refused "cargo $f in the home folder" ': >"$HOME/.cargo/$f"' 'rm "$HOME/.cargo/$f"' "cargo configuration"
   done
-  covered "CARGO_HOME is set" 'mkdir "$own/cargo"; export CARGO_HOME="$own/cargo"'
-  covered "a cargo-clippy in the program folder of CARGO_HOME" 'mkdir "$CARGO_HOME/bin" && ln -s "$bin/cargo-clippy" "$CARGO_HOME/bin/"'
+  covered "CARGO_HOME is set" 'mkdir -p "$own/cargo/bin" && ln "$bin/rustup" "$own/cargo/bin/" && export CARGO_HOME="$own/cargo"'
+  covered "a cargo-clippy in the program folder of CARGO_HOME" 'ln -s rustup "$CARGO_HOME/bin/cargo-clippy"'
   refused "cargo config.toml in CARGO_HOME" ': >"$CARGO_HOME/config.toml"' 'rm "$CARGO_HOME/config.toml"' "cargo configuration"
   covered "CARGO_HOME is gone" 'unset CARGO_HOME'
   refused "neither HOME nor CARGO_HOME is set" 'unset HOME' 'export HOME="$own/home"' "neither CARGO_HOME nor HOME"
