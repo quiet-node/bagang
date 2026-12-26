@@ -67,7 +67,9 @@ ci.yml:
     coverage: {name: coverage, if: *full, runs-on: ubuntu-latest}
     harness-paths: {name: harness paths, if: *full, runs-on: ubuntu-latest}
     loaded-reruns: {name: loaded reruns, if: *full, runs-on: ubuntu-latest}
-    fail-before-pass: {name: fail before pass, runs-on: ubuntu-latest}
+    fail-before-pass:
+      name: "fail before pass${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base) && format(' (full run of pull request {0} into {1})', github.event.pull_request.number, github.event.pull_request.base.ref) || '' }}"
+      runs-on: ubuntu-latest
     mutants:
       name: mutation testing (advisory, ${{ matrix.shard }} of 3)
       if: github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)
@@ -156,17 +158,29 @@ ci.yml:
           uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
           with:
             persist-credentials: false
+            fetch-depth: 0
         - name: Fail unless every needed job succeeded
           env:
+            FULL_RUN: fail before pass (full run of pull request ${{ github.event.pull_request.number }} into ${{ github.event.pull_request.base.ref }})
             GH_TOKEN: ${{ github.token }}
             HEAD_SHA: ${{ github.event.pull_request.head.sha }}
             NEEDS: ${{ toJSON(needs) }}
+            PR_BASE: ${{ github.event.pull_request.base.sha }}
             PR_NUMBER: ${{ github.event.pull_request.number }}
             RESULTS: ${{ toJSON(needs.*.result) }}
             TEXT_EDIT: ${{ github.event.action == 'edited' && !github.event.changes.base }}
           run: |
             if [ "$TEXT_EDIT" = true ]; then
-              exec python3 .github/scripts/full_run.py
+              script=.github/scripts/full_run.py
+              git cat-file -e "$PR_BASE^{commit}"
+              if git cat-file -e "$PR_BASE:$script" 2>/dev/null; then
+                echo "Running $script as the base commit $PR_BASE has it."
+                git show "$PR_BASE:$script" > "$RUNNER_TEMP/full_run.py"
+              else
+                echo "Running $script as the head commit has it."
+                cp "$script" "$RUNNER_TEMP/full_run.py"
+              fi
+              exec python3 "$RUNNER_TEMP/full_run.py"
             fi
             echo "$RESULTS"
             echo "$RESULTS" | jq -e 'all(. == "success")'

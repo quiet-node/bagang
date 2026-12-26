@@ -1,6 +1,6 @@
 name: CI
 
-# An edit of a pull request's title or description, a text edit, starts only fail-before-pass, which reads the description; `required` then judges the other jobs by the full run of the same commit. A changed base branch is an edit too, but it runs every job. The run's title names the pull request and marks a text edit, because GitHub's list of runs tells neither.
+# An edit of a pull request's title or description, a text edit, starts only fail-before-pass, which reads the description; `required` then judges the other jobs by the full run of the same commit. A changed base branch is an edit too, but it runs every job. The run's title names the pull request and marks a text edit, because GitHub's list of runs tells neither. full_run.py only rules runs out by that title, since its author can choose any text.
 run-name: >-
   ${{ github.event_name == 'pull_request' && format('Pull request {0}{1}: {2}', github.event.pull_request.number, (github.event.action == 'edited' && !github.event.changes.base) && ', text edit' || '', github.event.pull_request.title) || '' }}
 
@@ -270,9 +270,9 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: python3 .github/scripts/loaded_reruns.py "$PR_BASE" "$PR_HEAD"
 
-  # A test that passes on the old code does not prove a bug is fixed. On a pull request whose ticket carries `bug` or `money-loss`, or whose branch starts with `fix/`, each new test must fail twice on the old code and pass twice at the head (ADR-0026). The check runs from the base commit's copy of the script, or the head's when the base has none, so a pull request cannot weaken its own check. A pull request that triggers nothing runs only the trigger decision, and the check's own tests only when it changes the script or those tests: the compiler, the cache and the builds are skipped. A push to the default branch, or a run started by hand, runs the check's own tests. The pull request body and branch reach the script through environment variables, never inline.
+  # A test that passes on the old code does not prove a bug is fixed. On a pull request whose ticket carries `bug` or `money-loss`, or whose branch starts with `fix/`, each new test must fail twice on the old code and pass twice at the head (ADR-0026). The check runs from the base commit's copy of the script, or the head's when the base has none, so a pull request cannot weaken its own check. A pull request that triggers nothing runs only the trigger decision, and the check's own tests only when it changes the script or those tests: the compiler, the cache and the builds are skipped. A push to the default branch, or a run started by hand, runs the check's own tests. The pull request body and branch reach the script through environment variables, never inline. In a full run of a pull request the name of the job holds the number and the base branch: full_run.py knows the full run by that name, which no title can imitate.
   fail-before-pass:
-    name: fail before pass
+    name: fail before pass${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base) && format(' (full run of pull request {0} into {1})', github.event.pull_request.number, github.event.pull_request.base.ref) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -494,7 +494,7 @@ jobs:
           done
           grep -c 'test result: ok' "$RUNNER_TEMP/run-1.txt"
 
-  # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it. GitHub reads a required check only from the newest run of a workflow, so in a run that a text edit started, full_run.py waits for the newest full run of the same pull request and commit, and passes only when fail-before-pass succeeded in this run and every other job in that one. The time limit is above the longest wait of that script.
+  # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it. GitHub reads a required check only from the newest run of a workflow, so in a run that a text edit started, full_run.py waits for the newest full run of the same pull request, commit and base branch, and passes only when fail-before-pass succeeded in this run and every other job in that one. The script runs as the base commit has it, or the head when the base has none, and from a folder apart, so a pull request cannot weaken its own check. The time limit is above the longest wait of that script.
   required:
     name: required
     if: always()
@@ -509,17 +509,29 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Fail unless every needed job succeeded
         env:
+          FULL_RUN: fail before pass (full run of pull request ${{ github.event.pull_request.number }} into ${{ github.event.pull_request.base.ref }})
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           NEEDS: ${{ toJSON(needs) }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           RESULTS: ${{ toJSON(needs.*.result) }}
           TEXT_EDIT: ${{ github.event.action == 'edited' && !github.event.changes.base }}
         run: |
           if [ "$TEXT_EDIT" = true ]; then
-            exec python3 .github/scripts/full_run.py
+            script=.github/scripts/full_run.py
+            git cat-file -e "$PR_BASE^{commit}"
+            if git cat-file -e "$PR_BASE:$script" 2>/dev/null; then
+              echo "Running $script as the base commit $PR_BASE has it."
+              git show "$PR_BASE:$script" > "$RUNNER_TEMP/full_run.py"
+            else
+              echo "Running $script as the head commit has it."
+              cp "$script" "$RUNNER_TEMP/full_run.py"
+            fi
+            exec python3 "$RUNNER_TEMP/full_run.py"
           fi
           echo "$RESULTS"
           echo "$RESULTS" | jq -e 'all(. == "success")'

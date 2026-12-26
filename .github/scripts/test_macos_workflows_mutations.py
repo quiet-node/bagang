@@ -78,6 +78,8 @@ CI_TEST = CI_LIST + CI_RUNNER
 CI_FULL = "    if: github.event.action != 'edited' || github.event.changes.base\n"
 CI_TEST_NAME = "    name: tests (${{ matrix.os }})\n"
 CI_COVERAGE = "    name: coverage\n"
+CI_MARK = "github.event.pull_request.number, github.event.pull_request.base.ref) || '' }}\n"
+CI_BASE_COPY = "              git show \"$PR_BASE:$script\" > \"$RUNNER_TEMP/full_run.py\"\n"
 CI_NEEDS = "needs: [fmt, clippy, test, "
 CI_REQUIRED = "  required:\n    name: required\n    if: always()\n"
 CI_VERDICT = "          echo \"$RESULTS\" | jq -e 'all(. == \"success\")'"
@@ -159,7 +161,11 @@ CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, 
     ("ci_test_job_on_a_text_edit", ci(CI_TEST_NAME + CI_FULL, CI_TEST_NAME)),
     ("ci_coverage_job_on_a_text_edit", ci(CI_COVERAGE + CI_FULL, CI_COVERAGE)),
     ("ci_coverage_job_skipped_after_a_changed_base_branch", ci(CI_COVERAGE + CI_FULL, CI_COVERAGE + "    if: github.event.action != 'edited'\n")),
-    ("ci_fail_before_pass_skipped_on_a_text_edit", ci("    name: fail before pass\n", "    name: fail before pass\n" + CI_FULL)),
+    ("ci_fail_before_pass_skipped_on_a_text_edit", ci(CI_MARK, CI_MARK + CI_FULL)),
+    ("ci_text_edit_with_the_name_of_a_full_run", ci("(github.event.action != 'edited' || github.event.changes.base) && format(' (full run", "format(' (full run")),
+    ("ci_full_run_without_its_base_branch", ci(CI_MARK, "github.event.pull_request.number, 'main') || '' }}\n")),
+    ("ci_text_edit_judged_by_the_script_of_the_head", ci(CI_BASE_COPY, "              cp \"$script\" \"$RUNNER_TEMP/full_run.py\"\n")),
+    ("ci_text_edit_judged_without_the_base_commit", ci("            git cat-file -e \"$PR_BASE^{commit}\"\n", "")),
     ("ci_text_edit_cancels_a_full_run", ci("-${{ github.event.action == 'edited' && !github.event.changes.base }}\n", "\n")),
     ("ci_text_edit_cancels_the_run_of_a_changed_base_branch", ci("-${{ github.event.action == 'edited' && !github.event.changes.base }}\n", "-${{ github.event.action == 'edited' }}\n")),
     ("ci_run_title_without_the_text_edit", ci(" && ', text edit' || ''", " && '' || ''")),

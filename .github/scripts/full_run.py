@@ -3,7 +3,7 @@
 
 Such a run starts only fail-before-pass and skips the other jobs, and GitHub reads a required check only from the newest run of a workflow. So each skipped job counts as it ended in the newest full run of the same pull request and commit. The script waits for that run and exits 0 only when every job is `success` there. Anything else exits 1: no such run, an answer that cannot be read, or the end of the wait.
 
-The environment holds NEEDS (the `needs` context as JSON, the one list of the jobs), PR_NUMBER, HEAD_SHA, GITHUB_REPOSITORY, and GH_TOKEN for gh.
+The environment holds NEEDS (the `needs` context as JSON, the one list of the jobs), PR_NUMBER, HEAD_SHA, FULL_RUN (the name that fail-before-pass has in a full run of this pull request), GITHUB_REPOSITORY, GITHUB_WORKSPACE, and GH_TOKEN for gh.
 """
 import json
 import os
@@ -14,7 +14,6 @@ from pathlib import Path
 
 import yaml
 
-CI = Path(__file__).resolve().parents[1] / "workflows" / "ci.yml"
 # The one job that a text edit runs again. It counts as it ended in this run, never as in the full run.
 OWN = "fail-before-pass"
 # In seconds: the longest wait for the full run, below the time limit of the job, and the pause between two looks.
@@ -27,9 +26,18 @@ def api(path):
     return json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)
 
 
+def listed(path, key):
+    """Return every entry of the list `key` that GitHub answers for `path`, from all its pages."""
+    entries, page = [], 1
+    while len(entries) == 100 * (page - 1):
+        entries += api(f"{path}&per_page=100&page={page}")[key]
+        page += 1
+    return entries
+
+
 def job_names(needs):
     """Return the name of each job in `needs` as GitHub lists it, one for each system of its matrix, without fail-before-pass."""
-    jobs = yaml.safe_load(CI.read_text())["jobs"]
+    jobs = yaml.safe_load(Path(os.environ["GITHUB_WORKSPACE"], ".github/workflows/ci.yml").read_text())["jobs"]
     names = []
     for job in (jobs[job_id] for job_id in needs if job_id != OWN):
         systems = job.get("strategy", {}).get("matrix", {}).get("os", [""])
@@ -38,21 +46,30 @@ def job_names(needs):
 
 
 def newest_full_run(number, head):
-    """Return the newest full run of the pull request `number` on the commit `head`, or None. `run-name` in ci.yml starts with the number, and names a text edit before the colon."""
-    runs = api(f"workflows/ci.yml/runs?event=pull_request&head_sha={head}&per_page=100")["workflow_runs"]
+    """Return the newest full run of the pull request `number` on the commit `head`, and the jobs of its newest attempt. Return None and no job when there is none.
+
+    A title only rules a run out: `run-name` in ci.yml starts it with the number and names a text edit before the colon, but in a run of a ci.yml without `run-name` the title is any text the author chose. The proof is the job FULL_RUN, a name that only ci.yml writes. A run that ended with jobs, but without that one, is not of this pull request and this base branch. A run that has not ended may still list it, and a run without a job, or with a job name that still holds an expression, was cancelled before it began, so neither gives way to an older run.
+    """
+    runs = listed(f"workflows/ci.yml/runs?event=pull_request&head_sha={head}", "workflow_runs")
     full = [run for run in runs if run["event"] == "pull_request" and run["head_sha"] == head and run["display_title"].startswith(f"Pull request {number}: ")]
-    return max(full, key=lambda run: run["run_number"], default=None)
+    for run in sorted(full, key=lambda run: run["run_number"], reverse=True):
+        jobs = listed(f"runs/{run['id']}/jobs?filter=latest", "jobs")
+        names = [job["name"] for job in jobs]
+        if os.environ["FULL_RUN"] in names:
+            return run, jobs
+        if not names or run["status"] != "completed" or any("${{" in name for name in names):
+            return run, []
+    return None, []
 
 
-def failure(run, names):
-    """Return what is wrong with the jobs `names` in the newest attempt of `run`, "" when each passed, or None when one has not ended."""
-    jobs = api(f"runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
+def failure(run, jobs, names):
+    """Return what is wrong with the jobs `names` among the `jobs` of `run` and what to do about it, "" when each passed, or None when one has not ended."""
     ends = {name: {job["conclusion"] for job in jobs if job["name"] == name} for name in names}
     for name, found in ends.items():
         if not found and run["status"] == "completed":
-            return f"the job {name} is missing"
+            return f"the job {name} is missing. Push a commit, or close and reopen the pull request, to start a new full run."
         if found - {None, "success"}:
-            return f"the job {name} ended with {', '.join(found - {None, 'success'})}"
+            return f"the job {name} ended with {', '.join(found - {None, 'success'})}. Rerun the failed jobs of that run or push a fix, and when that run is green, rerun the failed jobs of this run too."
     return "" if all(found == {"success"} for found in ends.values()) else None
 
 
@@ -64,16 +81,16 @@ def verdict(needs, number, head):
     names = job_names(needs)
     end = time.monotonic() + WAIT
     while True:
-        run = newest_full_run(number, head)
+        run, jobs = newest_full_run(number, head)
         if run is None:
             return "This commit has no full run of CI for this pull request. Push a commit, or close and reopen the pull request, to start one."
-        problem = failure(run, names)
+        problem = failure(run, jobs, names)
         if problem == "":
             return None
         if problem is None and time.monotonic() >= end:
-            problem = f"a job has not ended after a wait of {WAIT // 60} minutes"
+            problem = f"a job has not ended after a wait of {WAIT // 60} minutes. When that run has ended, rerun the failed jobs of this run."
         if problem:
-            return f"In the full run {run['html_url']} {problem}. Rerun the failed jobs of that run or push a fix, and when that run is green, rerun the failed jobs of this run too."
+            return f"In the full run {run['html_url']} {problem}"
         time.sleep(PAUSE)
 
 
