@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Check that an edit of a pull request's text never makes the `required` check green for a commit whose full run did not pass.
+
+Most cases give full_run.py made-up answers of GitHub and a clock that does not wait. The others run the step of the `required` job, as ci.yml has it, with a stand-in `gh`.
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import yaml
+
+import full_run
+
+ROOT = Path(__file__).resolve().parents[2]
+JOBS = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+OWN = "fail-before-pass"
+HEAD = "a" * 40
+# What the `needs` context holds in the run that a text edit starts.
+EDIT = {job_id: {"result": "success" if job_id == OWN else "skipped", "outputs": {}} for job_id in JOBS["required"]["needs"]}
+NAMES = {
+    "fmt": ["formatting"],
+    "clippy": ["clippy"],
+    "test": ["tests (ubuntu-latest)", "tests (macos-latest)"],
+    "deny": ["cargo-deny"],
+    "coverage": ["coverage"],
+    "harness-paths": ["harness paths"],
+    "loaded-reruns": ["loaded reruns"],
+    "money-loss-exemptions": ["money-loss exemptions"],
+}
+ALL = [name for names in NAMES.values() for name in names]
+
+
+def run(run_number, title="Pull request 446: a title", status="completed", **changes):
+    """Return a run as GitHub lists it; its id is its number."""
+    return {"id": run_number, "run_number": run_number, "display_title": title, "status": status, "event": "pull_request", "head_sha": HEAD, "html_url": f"https://example.test/{run_number}", **changes}
+
+
+def jobs(**conclusions):
+    """Return the jobs of a run in which every job passed, but for `conclusions`: a job's name with `_` for each other character, and how it ended, None while it has not, or "absent"."""
+    listed = {"".join(c if c.isalnum() else "_" for c in name): (name, "success") for name in [*ALL, "fail before pass", "required"]}
+    listed.update({key: (listed[key][0], conclusion) for key, conclusion in conclusions.items()})
+    return [{"name": name, "conclusion": conclusion} for name, conclusion in listed.values() if conclusion != "absent"]
+
+
+class Judged(unittest.TestCase):
+    def judge(self, *polls, needs=EDIT):
+        """Return the verdict and the seconds waited. Each of `polls` is (runs, jobs by run id), what GitHub answers from one look to the next; the last one stays."""
+        clock = SimpleNamespace(now=0.0)
+        looks = iter(polls)
+        state = {}
+
+        def api(path):
+            if path == f"workflows/ci.yml/runs?event=pull_request&head_sha={HEAD}&per_page=100":
+                state["runs"], state["jobs"] = next(looks, (state.get("runs"), state.get("jobs")))
+                return {"workflow_runs": state["runs"]}
+            run_id = path.removeprefix("runs/").removesuffix("/jobs?filter=latest&per_page=100")
+            return {"jobs": state["jobs"][int(run_id)]}
+
+        def sleep(seconds):
+            clock.now += seconds
+
+        before = full_run.api, full_run.time
+        full_run.api, full_run.time = api, SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep)
+        try:
+            return full_run.verdict(needs, "446", HEAD), clock.now
+        finally:
+            full_run.api, full_run.time = before
+
+    def assert_green(self, *polls, waited=0.0, **options):
+        self.assertEqual(self.judge(*polls, **options), (None, waited))
+
+    def assert_red(self, text, *polls, **options):
+        problem, waited = self.judge(*polls, **options)
+        self.assertIsNotNone(problem, "the check is green")
+        self.assertIn(text, problem)
+        return waited
+
+    def test_a_full_run_that_passed_is_green(self):
+        self.assert_green(([run(7)], {7: jobs()}))
+
+    def test_only_success_counts(self):
+        for job in ("tests__macos_latest_", "tests__ubuntu_latest_", "coverage", "clippy"):
+            for conclusion in ("failure", "cancelled", "skipped", "timed_out", "neutral", "action_required", "stale", "startup_failure"):
+                with self.subTest(job=job, conclusion=conclusion):
+                    self.assert_red(conclusion, ([run(7)], {7: jobs(**{job: conclusion})}))
+
+    def test_a_job_that_the_full_run_does_not_list_is_red(self):
+        for key in ("".join(c if c.isalnum() else "_" for c in name) for name in ALL):
+            with self.subTest(key):
+                self.assert_red("missing", ([run(7)], {7: jobs(**{key: "absent"})}))
+
+    def test_a_second_job_of_the_same_name_does_not_hide_a_failure(self):
+        failed = {"name": "coverage", "conclusion": "failure"}
+        for listed in ([failed, *jobs()], [*jobs(), failed]):
+            self.assert_red("coverage", ([run(7)], {7: listed}))
+
+    def test_the_jobs_are_those_that_required_needs(self):
+        self.assertEqual(full_run.job_names(EDIT), ALL)
+        self.assertEqual(set(NAMES) | {OWN}, set(EDIT))
+
+    def test_a_job_added_to_the_needs_is_checked(self):
+        self.assertEqual(full_run.job_names({**EDIT, "scaling": {}}), [*ALL, "scaling tests (advisory, ubuntu-latest)"])
+        with self.assertRaises(KeyError):
+            full_run.job_names({**EDIT, "unknown": {}})
+
+    def test_no_full_run_is_red(self):
+        for case, runs in {
+            "none": [],
+            "another pull request on the same commit": [run(7, "Pull request 447: a title")],
+            "a pull request whose number starts the same": [run(7, "Pull request 4467: a title")],
+            "a title that names this pull request": [run(7, "Pull request 9: Pull request 446: a title")],
+            "a run from before the runs had this title": [run(7, "a title")],
+            "another commit": [run(7, head_sha="b" * 40)],
+            "a run started by hand": [run(7, event="workflow_dispatch")],
+            "text edits only": [run(7, "Pull request 446, text edit: a title")],
+        }.items():
+            with self.subTest(case):
+                self.assert_red("close and reopen", (runs, {7: jobs()}))
+
+    def test_the_newest_full_run_counts(self):
+        passed, failed = jobs(), jobs(coverage="failure")
+        for order in (1, -1):
+            runs = [run(7), run(8)][::order]
+            self.assert_red("https://example.test/8", (runs, {7: passed, 8: failed}))
+            self.assert_green((runs, {7: failed, 8: passed}))
+
+    def test_a_text_edit_after_a_changed_base_branch_finds_the_run_of_that_change(self):
+        runs = [run(9, "Pull request 446, text edit: a title"), run(8), run(7)]
+        self.assert_red("https://example.test/8", (runs, {7: jobs(), 8: jobs(tests__macos_latest_="failure"), 9: jobs()}))
+
+    def test_a_title_does_not_make_a_full_run_a_text_edit(self):
+        runs = [run(8, "Pull request 446: x, text edit: y"), run(7)]
+        self.assert_red("https://example.test/8", (runs, {7: jobs(), 8: jobs(coverage="failure")}))
+
+    def test_it_waits_for_a_full_run_that_has_not_ended(self):
+        running = [run(7, status="in_progress")]
+        for unfinished in (jobs(tests__macos_latest_=None), jobs(tests__macos_latest_="absent"), [*jobs(), {"name": "coverage", "conclusion": None}], []):
+            self.assert_green((running, {7: unfinished}), ([run(7)], {7: jobs()}), waited=full_run.PAUSE)
+            self.assert_red("failure", (running, {7: unfinished}), ([run(7)], {7: jobs(tests__macos_latest_="failure")}))
+
+    def test_it_does_not_wait_for_the_rest_after_a_failure(self):
+        waited = self.assert_red("coverage", ([run(7, status="in_progress")], {7: jobs(tests__macos_latest_=None, coverage="failure")}))
+        self.assertEqual(waited, 0)
+
+    def test_the_wait_has_an_end_and_its_end_is_red(self):
+        waited = self.assert_red("not ended", ([run(7, status="in_progress")], {7: jobs(tests__macos_latest_=None)}))
+        self.assertEqual(waited, full_run.WAIT)
+        self.assertLess(full_run.WAIT, 60 * int(JOBS["required"]["timeout-minutes"]))
+
+    def test_a_full_run_that_starts_during_the_wait_replaces_the_old_one(self):
+        old = run(7, status="in_progress")
+        self.assert_red("https://example.test/8", ([old], {7: jobs(coverage=None)}), ([run(8), old], {7: jobs(), 8: jobs(coverage="failure")}))
+
+    def test_the_jobs_of_this_run_count_too(self):
+        good = ([run(7)], {7: jobs()})
+        for result in ("failure", "cancelled", "skipped"):
+            self.assert_red(OWN, good, needs={**EDIT, OWN: {"result": result}})
+        for result in ("failure", "cancelled", "success"):
+            self.assert_red("coverage", good, needs={**EDIT, "coverage": {"result": result}})
+        self.assert_red(OWN, good, needs={job_id: need for job_id, need in EDIT.items() if job_id != OWN})
+
+    def test_a_red_check_says_to_rerun_this_run_after_the_tests_were_rerun(self):
+        self.assert_red("rerun the failed jobs of this run too", ([run(7)], {7: jobs(coverage="failure")}))
+
+
+class RequiredStep(unittest.TestCase):
+    """The step of the `required` job, run as ci.yml has it."""
+
+    def step(self, text_edit, needs, gh="exit 1"):
+        """Return the exit code and the output of the step for a run with `needs`, with the shell script `gh` in the place of gh."""
+        script = JOBS["required"]["steps"][-1]["run"]
+        results = [need["result"] for need in needs.values()]
+        with tempfile.TemporaryDirectory() as tmp:
+            stand_in = Path(tmp) / "gh"
+            stand_in.write_text(f"#!/bin/sh\n{gh}\n")
+            stand_in.chmod(0o755)
+            env = {"PATH": f"{tmp}:{os.environ['PATH']}", "TEXT_EDIT": text_edit, "RESULTS": json.dumps(results), "NEEDS": json.dumps(needs), "PR_NUMBER": "446", "HEAD_SHA": HEAD, "GITHUB_REPOSITORY": "o/r"}
+            done = subprocess.run(["bash", "-e", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
+            return done.returncode, done.stdout
+
+    def answers(self, *replies):
+        """Return a stand-in gh that prints the first of `replies` for the list of runs and the second for the list of jobs."""
+        runs, listed = (json.dumps(reply) for reply in replies)
+        return f"""case "$1 $2" in
+"api repos/o/r/actions/workflows/ci.yml/runs?"*) echo '{runs}' ;;
+"api repos/o/r/actions/runs/7/jobs?"*) echo '{listed}' ;;
+*) exit 1 ;;
+esac"""
+
+    def test_a_full_run_judges_its_own_jobs(self):
+        passed = {job_id: {"result": "success"} for job_id in EDIT}
+        self.assertEqual(self.step("false", passed)[0], 0)
+        for result in ("failure", "cancelled", "skipped"):
+            self.assertNotEqual(self.step("false", {**passed, "test": {"result": result}})[0], 0)
+
+    def test_skipped_jobs_are_red_when_the_run_is_not_known_as_a_text_edit(self):
+        for text_edit in ("false", "", "True"):
+            self.assertNotEqual(self.step(text_edit, EDIT)[0], 0)
+
+    def test_a_text_edit_is_judged_by_the_full_run(self):
+        self.assertEqual(self.step("true", EDIT, self.answers({"workflow_runs": [run(7)]}, {"jobs": jobs()}))[0], 0)
+        code, output = self.step("true", EDIT, self.answers({"workflow_runs": [run(7)]}, {"jobs": jobs(coverage="failure")}))
+        self.assertEqual(code, 1)
+        self.assertIn("::error::", output)
+
+    def test_an_answer_that_cannot_be_read_is_red_and_says_what_to_do(self):
+        for case, gh in {"gh fails": "exit 1", "no answer": "exit 0", "not JSON": "echo '<html>'", "another shape": self.answers({"message": "x"}, {}), "no jobs": self.answers({"workflow_runs": [run(7)]}, {})}.items():
+            with self.subTest(case):
+                code, output = self.step("true", EDIT, gh)
+                self.assertEqual(code, 1)
+                self.assertRegex(output, r"(?m)^::error::.*[Rr]erun the failed jobs of this run")
+
+
+class Workflow(unittest.TestCase):
+    def test_no_expression_is_written_into_a_shell_line(self):
+        for job_id, job in JOBS.items():
+            for step in job["steps"]:
+                self.assertNotIn("${{", step.get("run", ""), job_id)
+
+
+if __name__ == "__main__":
+    unittest.main()

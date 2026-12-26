@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that test_macos_workflows.py fails on each way of breaking the macOS rules of ADR-0026 decision 22.
 
-The cases are edits that a person could make to a workflow file. Each one copies the workflows and the check to a temporary folder, breaks one workflow, and requires the check to exit 1 without crashing; the unbroken copy must exit 0. The sweep then takes the part of each workflow that the check compares and, at every level, adds, removes and changes one thing at a time; the check must notice each, except a new key in a job on plain Linux, of which it compares only the name and the runner.
+The cases are edits that a person could make to a workflow file. Each one copies the workflows and the check to a temporary folder, breaks one workflow, and requires the check to exit 1 without crashing; the unbroken copy must exit 0. The sweep then takes the part of each workflow that the check compares and, at every level, adds, removes and changes one thing at a time; the check must notice each, except a new key in a job on plain Linux, of which it compares only the name, the runner and the condition.
 """
 import shutil
 import subprocess
@@ -75,6 +75,9 @@ NIGHTLY_JOB = "    timeout-minutes: 45\n"
 CI_LIST = "        os: [ubuntu-latest, macos-latest]\n"
 CI_RUNNER = "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 20\n"
 CI_TEST = CI_LIST + CI_RUNNER
+CI_FULL = "    if: github.event.action != 'edited' || github.event.changes.base\n"
+CI_TEST_NAME = "    name: tests (${{ matrix.os }})\n"
+CI_COVERAGE = "    name: coverage\n"
 CI_NEEDS = "needs: [fmt, clippy, test, "
 CI_REQUIRED = "  required:\n    name: required\n    if: always()\n"
 CI_VERDICT = "          echo \"$RESULTS\" | jq -e 'all(. == \"success\")'"
@@ -152,7 +155,15 @@ CASES = [(f"{name}_{case}", {name: (old, new)}) for name in WORKFLOWS for case, 
     ("ci_runner_named_by_fromjson", ci(CI_LIST, "        os: ${{ fromJSON('[\"ubuntu-latest\", \"macos-latest\"]') }}\n")),
     ("ci_runner_with_an_exclude", ci(CI_LIST, CI_LIST + "        exclude:\n          - os: macos-latest\n")),
     ("ci_test_job_continues_on_error", ci(CI_TEST, CI_TEST + "    continue-on-error: true\n")),
-    ("ci_test_job_skipped", ci(CI_TEST, CI_TEST + "    if: false\n")),
+    ("ci_test_job_skipped", ci(CI_TEST_NAME + CI_FULL, CI_TEST_NAME + "    if: false\n")),
+    ("ci_test_job_on_a_text_edit", ci(CI_TEST_NAME + CI_FULL, CI_TEST_NAME)),
+    ("ci_coverage_job_on_a_text_edit", ci(CI_COVERAGE + CI_FULL, CI_COVERAGE)),
+    ("ci_coverage_job_skipped_after_a_changed_base_branch", ci(CI_COVERAGE + CI_FULL, CI_COVERAGE + "    if: github.event.action != 'edited'\n")),
+    ("ci_fail_before_pass_skipped_on_a_text_edit", ci("    name: fail before pass\n", "    name: fail before pass\n" + CI_FULL)),
+    ("ci_text_edit_cancels_a_full_run", ci("-${{ github.event.action == 'edited' && !github.event.changes.base }}\n", "\n")),
+    ("ci_text_edit_cancels_the_run_of_a_changed_base_branch", ci("-${{ github.event.action == 'edited' && !github.event.changes.base }}\n", "-${{ github.event.action == 'edited' }}\n")),
+    ("ci_run_title_without_the_text_edit", ci(" && ', text edit' || ''", " && '' || ''")),
+    ("ci_required_may_write", ci("      actions: read\n", "      actions: write\n")),
     ("ci_required_without_the_test_job", ci(CI_NEEDS, "needs: [fmt, clippy, ")),
     ("ci_required_skipped_after_a_failure", ci(CI_REQUIRED, "  required:\n    name: required\n")),
     ("ci_required_continues_on_error", ci(CI_REQUIRED, CI_REQUIRED + "    continue-on-error: true\n")),
@@ -279,7 +290,7 @@ class MacosWorkflowChecks(unittest.TestCase):
         for name in WORKFLOWS:
             workflow = check.compared(name, check.parse((GITHUB / "workflows" / name).read_text()))
             jobs = workflow["jobs"]
-            allowed = [{**workflow, "jobs": {**jobs, job_id: {**job, "unknown": {}}}} for job_id, job in jobs.items() if job.keys() == {"name", "runs-on"}]
+            allowed = [{**workflow, "jobs": {**jobs, job_id: {**job, "unknown": {}}}} for job_id, job in jobs.items() if job.keys() <= {"name", "runs-on", "if"}]
             with self.subTest(name):
                 self.assertEqual([variant for variant in variants(workflow) if not check.differences(name, variant)], allowed)
 

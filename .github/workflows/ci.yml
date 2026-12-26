@@ -1,5 +1,9 @@
 name: CI
 
+# An edit of a pull request's title or description, a text edit, starts only fail-before-pass, which reads the description; `required` then judges the other jobs by the full run of the same commit. A changed base branch is an edit too, but it runs every job. The run's title names the pull request and marks a text edit, because GitHub's list of runs tells neither.
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('Pull request {0}{1}: {2}', github.event.pull_request.number, (github.event.action == 'edited' && !github.event.changes.base) && ', text edit' || '', github.event.pull_request.title) || '' }}
+
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
@@ -10,9 +14,9 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels the run it replaces. An edit of a pull request runs CI again, so the fail-before-pass job reads the new description, in a group apart from push runs: an edit run never cancels a push run or is cancelled by one, and a newer edit run cancels only an older edit run. Other runs are never cancelled or replaced: each has a group of its own, so every push to the default branch is checked.
+# A new push to a pull request, or a changed base branch, cancels the run it replaces. A text edit has a group apart from those full runs: it never cancels a full run or is cancelled by one, and it cancels only the run of an older text edit. Other runs are never cancelled or replaced: each has a group of its own, so every push to the default branch is checked.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'edited' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'edited' && !github.event.changes.base }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -21,6 +25,7 @@ env:
 jobs:
   fmt:
     name: formatting
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -33,6 +38,7 @@ jobs:
 
   clippy:
     name: clippy
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -54,6 +60,7 @@ jobs:
   # The tests run on Linux and on macOS, which has the full-flush path that Linux does not (ADR-0011). The macOS tests also run each night on the default branch (nightly-macos.yml) and again in the release workflow (ADR-0026 decision 22).
   test:
     name: tests (${{ matrix.os }})
+    if: github.event.action != 'edited' || github.event.changes.base
     strategy:
       fail-fast: false
       matrix:
@@ -111,6 +118,7 @@ jobs:
 
   deny:
     name: cargo-deny
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -134,6 +142,7 @@ jobs:
 
   coverage:
     name: coverage
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -155,9 +164,10 @@ jobs:
           tool: cargo-llvm-cov@0.9.3
       - run: cargo llvm-cov --locked --fail-under-lines 85
 
-  # A pull request that changes a harness path changes nothing else (ADR-0021 decision 15). The check compares the merge base of two commits with the second: on a pull request, its base and head; on a push to the default branch, the commit before the push and the commit pushed; on a manual run, the default branch and the commit run, or the commit's parent when the run is on the default branch itself. On a pull request the step that classifies the change runs harness_paths.py as the base commit has it, or as the head has it when the base has none; the step that tests the check runs test_harness_paths.py as the head has it. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped.
+  # A pull request that changes a harness path changes nothing else (ADR-0021 decision 15). The check compares the merge base of two commits with the second: on a pull request, its base and head; on a push to the default branch, the commit before the push and the commit pushed; on a manual run, the default branch and the commit run, or the commit's parent when the run is on the default branch itself. On a pull request the step that classifies the change runs harness_paths.py as the base commit has it, or as the head has it when the base has none; the step that tests the check runs test_harness_paths.py as the head has it. The job is skipped only for a text edit, and the required job fails when it fails, is cancelled, or is skipped in a full run.
   harness-paths:
     name: harness paths
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -171,6 +181,8 @@ jobs:
         run: python3 .github/scripts/test_macos_workflows.py
       - name: Test that the macOS workflow check fails when a rule is broken
         run: python3 .github/scripts/test_macos_workflows_mutations.py
+      - name: Test that a text edit counts only with the full run of its commit
+        run: python3 .github/scripts/test_full_run.py
       - name: Test the nightly property run script
         run: bash .github/scripts/test-nightly-run.sh
       - name: Check that a harness change stands alone
@@ -213,9 +225,10 @@ jobs:
           fi
           python3 "$script" "$base" "$head"
 
-  # E08 failed 12 of 70 runs, only under CPU load, and once in CI, so a plain rerun on an idle runner misses a timing-sensitive test that is wrong. On a pull request, each test that the change adds or alters, and whose body uses `tokio::time`, `thread::sleep`, `Instant`, `reqwest` or `TcpListener`, runs 20 times while one busy loop per core runs. A property test is not rerun. The selection reads only the source text, so a change with no such test skips the toolchain and the build and ends within seconds. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped; on any event but a pull request its steps do nothing.
+  # E08 failed 12 of 70 runs, only under CPU load, and once in CI, so a plain rerun on an idle runner misses a timing-sensitive test that is wrong. On a pull request, each test that the change adds or alters, and whose body uses `tokio::time`, `thread::sleep`, `Instant`, `reqwest` or `TcpListener`, runs 20 times while one busy loop per core runs. A property test is not rerun. The selection reads only the source text, so a change with no such test skips the toolchain and the build and ends within seconds. The job is skipped only for a text edit, and the required job fails when it fails, is cancelled, or is skipped in a full run; on any event but a pull request its steps do nothing.
   loaded-reruns:
     name: loaded reruns
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -324,7 +337,7 @@ jobs:
   # Advisory: mutation testing plants small deliberate bugs in the lines a pull request changes (for example `>=` becomes `>`) and runs the tests on each. A planted bug that no test catches is a survivor and points at a gap in the tests. The job runs only on a pull request that changes a money or matching file, lists its survivors in the job summary, and never fails the pull request. It is not in the `required` job's needs, so it slows no required check. Three runners share the planted bugs, because one runner did not finish 38 of them in 75 minutes; with three, 45 took up to 71 minutes. It becomes a gate only by a later decision, after the calibration log `.github/mutants-calibration.md` shows that most survivors were real test gaps.
   mutants:
     name: mutation testing (advisory, ${{ matrix.shard }} of 3)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base)
     strategy:
       fail-fast: false
       matrix:
@@ -418,9 +431,10 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
           exit 0
 
-  # A test that skips a money check cites an open ticket with the label `money-loss` (ADR-0026 decision 29). The job tests the check with a stub `gh`, then reads every file git lists, whatever its kind, folder or `cfg`, so a file that `mod`, `#[path]` or `include!` reaches is read however it is reached. It runs no cargo, no build script and no proc macro; the check script itself comes from the pull request and runs with a token that can only read the repository and its issues. It reads every `exempt_until_fixed` call in the Rust files, fails on the name in any other file except the harness files that describe the check, fails when a build script, a proc macro crate or a dependency on a crate that pastes identifiers appears, fails when the helper's own tests change, fails when a Rust file is not UTF-8 or a file cannot be read, and asks GitHub whether the ticket each call cites is open and carries the label. The job has no condition of its own, and the required job fails when it fails, is cancelled, or is skipped.
+  # A test that skips a money check cites an open ticket with the label `money-loss` (ADR-0026 decision 29). The job tests the check with a stub `gh`, then reads every file git lists, whatever its kind, folder or `cfg`, so a file that `mod`, `#[path]` or `include!` reaches is read however it is reached. It runs no cargo, no build script and no proc macro; the check script itself comes from the pull request and runs with a token that can only read the repository and its issues. It reads every `exempt_until_fixed` call in the Rust files, fails on the name in any other file except the harness files that describe the check, fails when a build script, a proc macro crate or a dependency on a crate that pastes identifiers appears, fails when the helper's own tests change, fails when a Rust file is not UTF-8 or a file cannot be read, and asks GitHub whether the ticket each call cites is open and carries the label. The job is skipped only for a text edit, and the required job fails when it fails, is cancelled, or is skipped in a full run.
   money-loss-exemptions:
     name: money-loss exemptions
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -441,6 +455,7 @@ jobs:
   # Advisory: scaling tests run each busy storage operation at N and at 10N on real SQLite and count SQLite virtual machine steps, never time, so the ratio is the same on every run and machine (ADR-0026 decision 30). The tests are ignored in the normal run, so this job runs them with `--ignored`. The job never fails the pull request and is not in the `required` job's needs. It becomes a gate by a later harness pull request, after the ratios stay identical across runs for 3 days and one runner image update. A run started by hand repeats the tests 20 times and fails when a printed step count differs between runs.
   scaling:
     name: scaling tests (advisory, ${{ matrix.os }})
+    if: github.event.action != 'edited' || github.event.changes.base
     strategy:
       fail-fast: false
       matrix:
@@ -479,17 +494,32 @@ jobs:
           done
           grep -c 'test result: ok' "$RUNNER_TEMP/run-1.txt"
 
-  # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it.
+  # The one check the merge rules require. The default branch's ruleset requires it once the repository is public (ADR-0021 decision 7); until then, the merge rules require it (decisions 21 and 22). It runs always and passes only when every job it needs succeeded, so a failed, cancelled, or skipped job fails it. GitHub reads a required check only from the newest run of a workflow, so in a run that a text edit started, full_run.py waits for the newest full run of the same pull request and commit, and passes only when fail-before-pass succeeded in this run and every other job in that one. The time limit is above the longest wait of that script.
   required:
     name: required
     if: always()
     needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns, fail-before-pass, money-loss-exemptions]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 70
+    permissions:
+      actions: read
+      contents: read
     steps:
+      - if: github.event.action == 'edited' && !github.event.changes.base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Fail unless every needed job succeeded
         env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          NEEDS: ${{ toJSON(needs) }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           RESULTS: ${{ toJSON(needs.*.result) }}
+          TEXT_EDIT: ${{ github.event.action == 'edited' && !github.event.changes.base }}
         run: |
+          if [ "$TEXT_EDIT" = true ]; then
+            exec python3 .github/scripts/full_run.py
+          fi
           echo "$RESULTS"
           echo "$RESULTS" | jq -e 'all(. == "success")'

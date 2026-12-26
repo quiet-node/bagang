@@ -124,8 +124,8 @@ def workflow_cases(workflow):
     return [
         ("an edit of a pull request runs CI again",
          pull_request is not None and re.search(r"types: \[[^\]]*\bedited\b", pull_request.group(1)) is not None),
-        ("a run for an edit is in a concurrency group of its own, apart from push runs",
-         group is not None and "${{ github.event.action == 'edited' }}" in group.group(1)),
+        ("a run for an edit of the text is in a concurrency group of its own, apart from full runs",
+         group is not None and group.group(1).endswith("-${{ github.event.action == 'edited' && !github.event.changes.base }}")),
         ("the description is read when the job runs, not from the event",
          script is not None and "github.event.pull_request.body" not in "".join(steps)
          and re.search(r'gh pr view "\$PR_NUMBER" [^\n]*--json body[^\n]*> "\$RUNNER_TEMP/pr-body"', script) is not None),
