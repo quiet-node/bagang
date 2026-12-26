@@ -402,7 +402,7 @@ fn connected_notice(accounts: &[SuppliedAccount]) -> Option<String> {
     for (connection, bank) in banks {
         notice.push_str(&format!("connection {}: {}\n", connection.0, shown(bank)));
     }
-    notice.push_str("A second sign-in at one of them can break its connection, and is refused when Plaid says it is the same bank. To sign in again there, run bagang bank repair <connection> instead. To share one more account of that bank, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay.");
+    notice.push_str("A second sign-in at one of them can break its connection, and is refused when Plaid says it is the same bank. To sign in again there, run bagang bank repair <connection> instead. If the repair does not help, leave the bank connected: its posted purchases stay counted, and bagang sync-status --owner shows its state. One more account of that bank cannot be shared in this version.");
     Some(notice)
 }
 
@@ -583,7 +583,7 @@ fn expired_notice(resume: &str, connects: bool) -> String {
     notice
 }
 
-/// What the command says when the sign-in it follows was cancelled: because it failed at Plaid, with Plaid's error `code` when the engine kept one, or by the owner, a restore, or, for a repair, the removal of its connection. A repair of a removed connection is refused, so the notice then names a new connect. Plaid offers no way to close its page, so the notice warns against the old address.
+/// What the command says when the sign-in it follows was cancelled: because it failed at Plaid, with Plaid's error `code` when the engine kept one, or by the owner, a restore, or, for a repair, the removal of its connection. A repair of a removed connection is refused, so the notice then says what happens to its purchases. Plaid offers no way to close its page, so the notice warns against the old address.
 fn cancelled_notice(code: Option<&str>, resume: &str, connects: bool) -> String {
     let ended = match code {
         Some(code) => {
@@ -596,7 +596,7 @@ fn cancelled_notice(code: Option<&str>, resume: &str, connects: bool) -> String 
             "The sign-in ended: it was cancelled, or it failed at Plaid. To try again, run {resume} again"
         ),
         None => format!(
-            "The sign-in ended: it was cancelled, it failed at Plaid, or its connection was removed. If the connection was removed, run bagang bank connect to connect the bank again. Otherwise run {resume} again"
+            "The sign-in ended: it was cancelled, it failed at Plaid, or its connection was removed. If the connection was removed, its posted purchases stay counted, and in this version totals can be wrong after the same bank is connected again. Otherwise run {resume} again"
         ),
     };
     format!(

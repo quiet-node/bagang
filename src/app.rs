@@ -325,7 +325,7 @@ pub enum BankCommand {
         /// The connection's identifier, as sync-status --owner shows it.
         connection: i64,
     },
-    /// Remove a bank connection: Plaid stops serving it and polling stops. The connection is kept, marked removed, and its accounts are closed; their transactions stay counted. A removal cannot be undone.
+    /// Remove a bank connection: Plaid stops serving it and polling stops. The connection is kept, marked removed, and its accounts are closed; their transactions stay counted. A removal cannot be undone. In this version totals can be wrong after the same bank is connected again.
     Remove {
         /// The connection's identifier, as sync-status --owner shows it.
         connection: i64,
@@ -347,7 +347,7 @@ pub enum AccountCommand {
         /// The account's name: 1 to 40 characters on one line.
         name: String,
     },
-    /// Close an account, by the identifier the list shows. It keeps its history, and its transactions stay counted. An account of a bank connection closes when the connection is removed.
+    /// Close an account, by the identifier the list shows. It keeps its history, and its transactions stay counted. An account of a connected bank cannot be closed on its own: removing the bank closes all its accounts and cannot be undone.
     Close {
         /// The account's identifier.
         id: i64,

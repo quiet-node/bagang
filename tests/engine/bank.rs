@@ -165,7 +165,7 @@ fn connect_first_lists_the_connected_banks_and_what_a_second_sign_in_can_break()
 }
 
 #[test]
-fn connect_first_names_remove_then_connect_to_share_one_more_account() {
+fn connect_first_names_the_repair_as_the_only_step_at_a_connected_bank() {
     let folders = Folders::new();
     let _server = Server::start(&folders);
     seed::bank(&folders, Some("Tartan Bank"), false);
@@ -182,14 +182,11 @@ fn connect_first_names_remove_then_connect_to_share_one_more_account() {
     );
     assert!(
         list.contains(
-            "To share one more account of that bank, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay."
+            "If the repair does not help, leave the bank connected: its posted purchases stay counted, and bagang sync-status --owner shows its state. One more account of that bank cannot be shared in this version."
         ),
         "{list}"
     );
-    assert!(
-        !list.contains("share one more account of that bank, run bagang bank repair"),
-        "{list}"
-    );
+    assert!(!list.contains("bagang bank remove"), "{list}");
 }
 
 #[test]
@@ -225,6 +222,27 @@ fn repairing_or_removing_a_connection_that_does_not_exist_is_refused_with_its_co
             stdout(&help).contains("sync-status --owner"),
             "{command}: {help:?}"
         );
+    }
+}
+
+/// The help is the last place that warns the owner before a removal, which asks nothing and cannot be undone.
+#[test]
+fn the_help_of_a_removal_and_of_closing_an_account_says_that_a_removal_cannot_be_undone() {
+    let folders = Folders::new();
+    for (command, said) in [
+        (
+            ["bank", "remove"],
+            "A removal cannot be undone. In this version totals can be wrong after the same bank is connected again",
+        ),
+        (
+            ["account", "close"],
+            "An account of a connected bank cannot be closed on its own: removing the bank closes all its accounts and cannot be undone",
+        ),
+    ] {
+        let output = folders.command(&command).arg("--help").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = stdout(&output);
+        assert!(help.contains(said), "{said}: {help}");
     }
 }
 

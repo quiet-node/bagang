@@ -736,7 +736,7 @@ impl OpError {
                 "nothing was stored; download the statement from the bank again as an OFX or QFX file that holds one account"
             }
             Self::AccountConnected => {
-                "remove the bank connection instead: removing a connection closes its accounts"
+                "an account of a connected bank cannot be closed on its own, and its posted purchases stay counted; removing the bank is not the way to close one account: it closes all of that bank's accounts and cannot be undone"
             }
             Self::CurrencyNotUsd => {
                 "state the currency as USD; a file in another currency cannot be imported"
@@ -831,25 +831,25 @@ impl OpError {
                 state: SignInState::Finished,
                 ..
             } => {
-                "this sign-in worked: look with bagang sync-status --owner, and do not connect the bank again unless removed_at holds a time there"
+                "this sign-in worked, so nothing is left to answer or cancel: bagang sync-status --owner shows its connection"
             }
             Self::SignInNotWaiting {
                 state: SignInState::Cancelled | SignInState::Expired,
                 ..
             } => {
-                "it is over, with nothing left to answer or cancel; look with bagang sync-status --owner, which shows the banks that are connected, before you run bagang bank connect or bagang bank repair <connection> again"
+                "it is over, with nothing left to answer or cancel; look with bagang sync-status --owner, which shows the banks that are connected, before you run bagang bank connect or bagang bank repair <connection> again; if the bank was removed, in this version totals can be wrong after the same bank is connected again"
             }
             Self::SignInAnswersInvalid => {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
             }
             Self::BankAlreadyConnected { .. } => {
-                "to sign in again, run bagang bank repair <connection>; if the repair fails, or to share one more account, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay"
+                "to sign in again, run bagang bank repair <connection>; if the repair does not help, leave the bank connected: its posted purchases stay counted, and bagang sync-status --owner shows its state; one more account of that bank cannot be shared in this version"
             }
             Self::ConnectionNotFound => {
                 "name a bank connection by the identifier bagang sync-status --owner shows for it"
             }
             Self::ConnectionRemoved => {
-                "a removed connection is not repaired; run bagang bank connect to connect the bank again"
+                "a removed connection is not repaired, and its posted purchases stay counted; in this version totals can be wrong after the same bank is connected again"
             }
             Self::BatchNotFound { .. } => "read the history to find the batch's identifier",
             Self::BatchNotUndoable { .. } => {

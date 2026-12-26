@@ -7851,6 +7851,202 @@ fn every_order_takes_an_ended_feed_s_report_along_with_the_purchase() {
     }
 }
 
+/// The bank once its connection was removed and made again, or, without a `new_connection`, once the provider gave the account a new identifier on the connection it has. Returns it with the account's identifier.
+fn reporting_anew(setup: &Setup, bank: Bank, new_connection: bool) -> (Bank, &'static str) {
+    if new_connection {
+        (setup.reconnect(&bank, "item-2"), "acct-1")
+    } else {
+        setup.start_feed(&bank, "acct-2");
+        (bank, "acct-2")
+    }
+}
+
+/// Two files report two purchases and one of them, and the bank reports one, which the exclusion of the first file moves to the copy of the second. The bank then reports that purchase anew, on the copy that holds its older report. The undo of the exclusion leaves both reports on that copy, so the bank's correction or removal of the purchase takes both along, and without the files the total is that of the bank alone (ADR-0006 decision 17).
+#[test]
+fn the_undo_of_an_exclusion_leaves_a_link_whose_purchase_the_bank_reported_anew_since() {
+    for (new_connection, corrected) in [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let setup = setup();
+        let bank = setup.bank();
+        let ([two, one], ..) = two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
+        let exclusion = accepted_exclusion(&setup, two);
+        let (bank, account) = reporting_anew(&setup, bank, new_connection);
+        let sent = |amount| crate::plaid::Transaction {
+            account_id: account.to_owned(),
+            ..provider("p-3", amount, "2026-12-01", "BUS", false)
+        };
+        setup.sync(&bank, vec![sent(450)]);
+        let mut seen = vec![setup.counted()];
+
+        setup.undo_exclusion(exclusion).unwrap();
+
+        let undone = each_copy(&setup);
+        let again = accepted_exclusion(&setup, two);
+        seen.push(setup.counted());
+        setup.undo_exclusion(again).unwrap();
+        assert_eq!(each_copy(&setup), undone);
+        if corrected {
+            setup.provider_changes(&bank, vec![], vec![sent(460)], &[]);
+        } else {
+            setup.provider_update(&bank, vec![], &["p-3"]);
+        }
+        seen.push(setup.counted());
+        accepted_exclusion(&setup, two);
+        accepted_exclusion(&setup, one);
+        seen.push(setup.counted());
+        let [changed, alone] = if corrected {
+            [(3, 1360), (1, 460)]
+        } else {
+            [(2, 900), (0, 0)]
+        };
+        assert_eq!(
+            (undone, seen),
+            (
+                (
+                    named(&[(1, "p-2"), (1, "p-3")]),
+                    vec![None, Some(1)],
+                    (2, 900)
+                ),
+                vec![(1, 450), (1, 450), changed, alone]
+            ),
+            "new connection {new_connection}, corrected {corrected}"
+        );
+    }
+}
+
+/// A file reports three purchases of 4.50 and a second file one of them. The bank reports all three, then withdraws the one on the first copy, which both files report. Returns the files.
+fn two_files_and_a_feed_left_on_two_copies(setup: &Setup, bank: &Bank) -> [ImportId; 2] {
+    let files = [3, 1].map(|rows| equal_rows(setup, bank, rows));
+    setup.sync(bank, equal_purchases("acct-1", &["p-1", "p-2", "p-3"]));
+    setup.provider_update(bank, vec![], &["p-1"]);
+    assert_eq!(
+        (sorted_live_links(setup), setup.counted()),
+        (named(&[(2, "p-2"), (3, "p-3")]), (3, 1350))
+    );
+    files
+}
+
+/// The bank reports two equal purchases anew while the first file is excluded, one on the copy that the exclusion moved a link to. After the undo each still has its older report, so when the bank corrects one of them, both purchases stay counted without the files, each once.
+#[test]
+fn two_equal_purchases_the_bank_reported_anew_stay_two_after_the_undo_of_an_exclusion() {
+    for new_connection in [true, false] {
+        let setup = setup();
+        let bank = setup.bank();
+        let files = two_files_and_a_feed_left_on_two_copies(&setup, &bank);
+        let exclusion = accepted_exclusion(&setup, files[0]);
+        let (bank, account) = reporting_anew(&setup, bank, new_connection);
+        setup.sync(&bank, equal_purchases(account, &["q-2", "q-3"]));
+        let mut seen = vec![setup.counted()];
+
+        setup.undo_exclusion(exclusion).unwrap();
+
+        seen.push(setup.counted());
+        let links = sorted_live_links(&setup);
+        let corrected = crate::plaid::Transaction {
+            account_id: account.to_owned(),
+            ..provider("q-2", 460, "2026-12-01", "BUS", false)
+        };
+        setup.provider_changes(&bank, vec![], vec![corrected], &[]);
+        seen.push(setup.counted());
+        for file in files {
+            accepted_exclusion(&setup, file);
+        }
+        seen.push(setup.counted());
+        assert_eq!(
+            (links, seen),
+            (
+                named(&[(1, "p-3"), (1, "q-2"), (2, "p-2"), (2, "q-3")]),
+                vec![(2, 900), (3, 1350), (4, 1810), (2, 910)]
+            ),
+            "new connection {new_connection}"
+        );
+    }
+}
+
+/// Two files report two purchases and one of them, on the first copy, and the bank reports the other. The bank reports that purchase anew at 4.60 and corrects it to 4.50. It settles on the copy that holds its older report, not on the one that only the files report, so its removal ends both reports, before or after the files are excluded (ADR-0006 decision 11).
+#[test]
+fn a_purchase_the_bank_corrects_back_settles_with_its_older_report() {
+    for (new_connection, withdrawn_first) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let setup = setup();
+        let bank = setup.bank();
+        let ([two, one], ..) = two_files_and_a_feed_left_on_the_second_copy(&setup, &bank);
+        let (bank, account) = reporting_anew(&setup, bank, new_connection);
+        let sent = |amount| crate::plaid::Transaction {
+            account_id: account.to_owned(),
+            ..provider("p-3", amount, "2026-12-01", "BUS", false)
+        };
+        setup.sync(&bank, vec![sent(460)]);
+        let mut seen = vec![setup.counted()];
+
+        setup.provider_changes(&bank, vec![], vec![sent(450)], &[]);
+
+        seen.push(setup.counted());
+        let links = sorted_live_links(&setup);
+        if withdrawn_first {
+            setup.provider_update(&bank, vec![], &["p-3"]);
+            seen.push(setup.counted());
+        }
+        accepted_exclusion(&setup, two);
+        accepted_exclusion(&setup, one);
+        if !withdrawn_first {
+            seen.push(setup.counted());
+            setup.provider_update(&bank, vec![], &["p-3"]);
+        }
+        seen.push(setup.counted());
+        let between = if withdrawn_first { (2, 900) } else { (1, 450) };
+        assert_eq!(
+            (links, seen),
+            (
+                named(&[(2, "p-2"), (2, "p-3")]),
+                vec![(3, 1360), (2, 900), between, (0, 0)]
+            ),
+            "new connection {new_connection}, withdrawn first {withdrawn_first}"
+        );
+    }
+}
+
+/// The bank reports two equal purchases anew at 4.60 and corrects them to 4.50 one after the other. Two copies hold an older report and as many live sources as the copy that only the files report. Each purchase settles on one of those two, so without the files both are counted, and none once the bank withdraws them.
+#[test]
+fn two_equal_purchases_the_bank_corrects_back_settle_each_with_an_older_report() {
+    for new_connection in [true, false] {
+        let setup = setup();
+        let bank = setup.bank();
+        let files = two_files_and_a_feed_left_on_two_copies(&setup, &bank);
+        let (bank, account) = reporting_anew(&setup, bank, new_connection);
+        let sent = |identifier, amount| crate::plaid::Transaction {
+            account_id: account.to_owned(),
+            ..provider(identifier, amount, "2026-12-01", "BUS", false)
+        };
+        setup.sync(&bank, vec![sent("q-2", 460), sent("q-3", 460)]);
+        let mut seen = vec![setup.counted()];
+
+        for identifier in ["q-2", "q-3"] {
+            setup.provider_changes(&bank, vec![], vec![sent(identifier, 450)], &[]);
+            seen.push(setup.counted());
+        }
+
+        let links = sorted_live_links(&setup);
+        for file in files {
+            accepted_exclusion(&setup, file);
+        }
+        seen.push(setup.counted());
+        for identifier in ["q-2", "q-3"] {
+            setup.provider_update(&bank, vec![], &[identifier]);
+            seen.push(setup.counted());
+        }
+        assert_eq!(
+            (links, seen),
+            (
+                named(&[(2, "p-2"), (2, "q-2"), (3, "p-3"), (3, "q-3")]),
+                vec![(5, 2270), (4, 1810), (3, 1350), (2, 900), (1, 450), (0, 0)]
+            ),
+            "new connection {new_connection}"
+        );
+    }
+}
+
 /// One provider transaction of the property test: its identifier, its (amount, day), whether it is posted, whether the provider still reports it, and the number of the feed that sent it, counted from 0.
 type Provided = (String, (i64, u8), bool, bool, usize);
 
