@@ -40,7 +40,8 @@ the old side and pass both times at the head. A test listed under
 `Guard tests:` in the description, with a reason, may pass on the old side.
 
 The old side lives in a temporary folder, as a git worktree. Both are removed when the script
-ends, so the commands it prints for the old side name a folder that is gone.
+ends, so the commands it prints for the old side name a folder that is gone. A warning says when
+the removal failed; it does not change the exit code.
 
 Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request,
 2 when the check could not run.
@@ -304,23 +305,21 @@ def worktree(repo, directory, commit):
 
 
 def remove_old_side(repo, folder):
-    """Remove the temporary folder and the git worktree in it, and print a warning when one of them stays.
+    """Remove the temporary folder, then git's record of the worktree in it, or print a warning.
 
-    No failure raises an error here: the check's exit code must stay as it is.
+    No failure raises an error: the check's exit code must stay as it is. Code of the pull request
+    can have put a link in place of the folder; then the link, what it names and the record all stay.
     """
-    # The folder goes first: git refuses to remove a worktree whose .git file a test broke,
-    # but not one whose folder is gone. git lists the worktree by its resolved path.
-    old_worktree = Path(folder.name).resolve() / "old"
+    old_dir = Path(folder.name) / "old"
     try:
         folder.cleanup()
-        removal = run(["git", "worktree", "remove", "--force", "--force", str(old_worktree)], repo)
-        # git also fails when the check ended before it added the worktree, so its exit code does not tell.
-        if f"worktree {old_worktree}" in git_fields(repo, "worktree", "list", "--porcelain", "-z"):
-            raise CheckError(f"git still lists the worktree: {removal.stderr}")
-        if Path(folder.name).exists():
-            raise CheckError("the folder is still there")
-    except (CheckError, OSError, RecursionError) as error:
-        print(f"::warning::The check could not remove {folder.name} or its git worktree: {inert(str(error))}")
+        if os.path.lexists(folder.name):
+            raise CheckError("something is still there")
+        # Nothing is left at this path, so git removes its record of the worktree and no file.
+        if f"worktree {old_dir}" in git_fields(repo, "worktree", "list", "--porcelain", "-z"):
+            git(repo, "worktree", "remove", str(old_dir))
+    except Exception as error:
+        print(f"::warning::The check could not remove {quoted(folder.name)} or its git worktree: {inert(str(error))}")
 
 
 def declare_tests_module(directory, path):
@@ -441,7 +440,8 @@ def main():
             return 1
         # The head and the old side build in separate target directories: a test that runs a
         # binary of the crate (CARGO_BIN_EXE_<name>) has the path of that side's binary built in.
-        folder = tempfile.TemporaryDirectory(prefix="fail-before-pass-", ignore_cleanup_errors=True)
+        # The folder's name is its real path, by which git lists the worktree in it.
+        folder = tempfile.TemporaryDirectory(prefix="fail-before-pass-", dir=os.path.realpath(tempfile.gettempdir()))
         scratch = Path(folder.name)
         head_env = {**os.environ, "CARGO_TARGET_DIR": str(repo / "target")}
         old_env = {**os.environ, "CARGO_TARGET_DIR": str(scratch / "old-target")}
