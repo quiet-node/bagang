@@ -1,182 +1,227 @@
 #!/usr/bin/env python3
-"""Check that the macOS tests run where ADR-0026 decision 22 puts them.
+"""Check that the macOS tests run where ADR-0026 decision 22 puts them, by comparing the workflows with one expected value.
 
-The `test` job of ci.yml runs on Linux and on macOS for every pull request; it has no `if` and does not continue on error. The `required` job needs it, runs with `always()`, does not continue on error, and fails unless every needed job succeeded. Any other ci.yml job on macOS is also in the needs of `required` and does not continue on error. A runner that the check cannot read, such as one named by `fromJSON` in the runner or anywhere in its matrix, is a problem, so no macOS job hides behind it. The nightly workflow runs on macOS on a schedule and by hand, in at least one job. The release workflow runs the tests and the tests of the local hooks in a macOS job of its own that uses no cache. Its build job needs that job, runs no tests, and has no `if` other than `success()`, so it never runs when that job fails. Everywhere, a command that a rule asks for counts only when it is a command of a step that is not skipped and does not continue on error; a command in a shell comment does not count. The workflows are read as YAML, so a YAML comment or a display name cannot satisfy a check.
+EXPECTED holds the settings of each workflow, the jobs that run the macOS tests or act on their result, and the settings of any other job that does not run on plain `ubuntu-latest`. Anything that differs from it is a problem: a key, a value, a step or a job, known or not. Comments do not count. A wanted change of these parts also changes EXPECTED in the same pull request, where the reviewer sees it; the check does not protect against a change of both.
 """
-import re
+import difflib
+import json
 import sys
 from pathlib import Path
 
 import yaml
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
-LINUX = "ubuntu-latest"
-MACOS = "macos-latest"
-# One pattern per command, matched against a line of a `run` block after its comments are removed.
-TEST_COMMANDS = {
-    "cargo test --locked": re.compile(r"^\s*cargo test --locked -- "),
-    "the refusal of a test ignored with no reason": re.compile(r"grep -E '.*ignored\$'"),
-    "test-hooks.sh": re.compile(r"^\s*bash \.claude/hooks/test-hooks\.sh\s*$"),
-}
-VERDICT = re.compile(r"\bjq -e 'all\(\. == \"success\"\)'")
-MATRIX_RUNNER = re.compile(r"\$\{\{\s*matrix\.(\w+)\s*\}\}")
 
 
-def load(name):
-    """Return the parsed workflow `name`; PyYAML reads the key `on` as True, so map it back."""
-    data = yaml.safe_load((WORKFLOWS / name).read_text())
-    if True in data:
-        data["on"] = data.pop(True)
-    return data
+def parse(text):
+    """Return the YAML `text` with every value as text, so that `on` stays a key."""
+    return yaml.load(text, Loader=yaml.BaseLoader)
 
 
-def code_lines(step):
-    """Return the lines of the `run` block of `step` that are commands: no comment line, no trailing comment."""
-    lines = []
-    for line in str(step.get("run", "")).splitlines():
-        line = re.sub(r"\s#.*$", "", line)
-        if line.strip() and not line.strip().startswith("#"):
-            lines.append(line)
-    return lines
+EXPECTED = parse(r"""
+ci.yml:
+  name: CI
+  on:
+    pull_request:
+      types: [opened, synchronize, reopened, edited]
+    push:
+      branches: [main]
+    workflow_dispatch:
+  permissions: &permissions
+    contents: read
+  concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.action == 'edited' }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  env: &env
+    CARGO_TERM_COLOR: always
+  jobs:
+    test:
+      name: tests (${{ matrix.os }})
+      strategy:
+        fail-fast: false
+        matrix:
+          os: [ubuntu-latest, macos-latest]
+      runs-on: ${{ matrix.os }}
+      timeout-minutes: 20
+      steps:
+        - &checkout
+          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+          with:
+            persist-credentials: false
+        - &compiler
+          name: Install the pinned compiler
+          run: rustup toolchain install
+        - &cache
+          uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+          with:
+            path: |
+              ~/.cargo/registry/index/
+              ~/.cargo/registry/cache/
+              ~/.cargo/git/db/
+              target/
+            key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+        - &tests
+          name: Run the tests and refuse a test ignored with no reason
+          shell: bash
+          run: |
+            log="$(mktemp)"
+            rc=0
+            cargo test --locked -- --color never > "$log" 2>&1 || rc=$?
+            cat "$log"
+            if [ "$rc" -ne 0 ]; then
+              exit "$rc"
+            fi
+            found=0
+            grep -E '\.\.\. ignored$' "$log" || found=$?
+            if [ "$found" -eq 0 ]; then
+              echo "::error::The test run reports a test as ignored with no reason. Give an ignored test a reason, and fence a documentation test no_run or text instead of ignore (ADR-0026 decision 20)."
+              exit 1
+            elif [ "$found" -ne 1 ]; then
+              echo "::error::The test output could not be read."
+              exit 2
+            fi
+        - name: Check that every required test exists
+          if: runner.os == 'Linux'
+          run: |
+            python3 .github/scripts/test_required_tests.py
+            cargo test --locked --no-run --message-format=json > "$RUNNER_TEMP/test-build.json"
+            python3 .github/scripts/required_tests.py .github/required-tests.txt "$RUNNER_TEMP/test-build.json"
+        - &hooks
+          name: Test the local hooks
+          shell: bash
+          run: |
+            RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d ' ' -f 1)"
+            export RUSTUP_TOOLCHAIN
+            bash .claude/hooks/test-hooks.sh
+    scaling:
+      name: scaling tests (advisory, ${{ matrix.os }})
+      strategy:
+        fail-fast: false
+        matrix:
+          os: [ubuntu-latest]
+      runs-on: ${{ matrix.os }}
+      continue-on-error: true
+      timeout-minutes: 45
+    required:
+      name: required
+      if: always()
+      needs: [fmt, clippy, test, deny, coverage, harness-paths, loaded-reruns, fail-before-pass, money-loss-exemptions]
+      runs-on: ubuntu-latest
+      timeout-minutes: 20
+      steps:
+        - name: Fail unless every needed job succeeded
+          env:
+            RESULTS: ${{ toJSON(needs.*.result) }}
+          run: |
+            echo "$RESULTS"
+            echo "$RESULTS" | jq -e 'all(. == "success")'
+nightly-macos.yml:
+  name: Nightly macOS tests
+  on:
+    schedule:
+      - cron: "41 4 * * *"
+    workflow_dispatch:
+  permissions: *permissions
+  concurrency:
+    group: nightly-macos
+    cancel-in-progress: false
+  env: *env
+  jobs:
+    tests:
+      name: tests (macos-latest)
+      runs-on: macos-latest
+      timeout-minutes: 45
+      steps: [*checkout, *compiler, *cache, *tests, *hooks]
+release.yml:
+  name: Release
+  on:
+    push:
+      tags: ["v*"]
+  permissions: *permissions
+  concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: false
+  jobs:
+    macos-tests:
+      name: tests (macos-latest)
+      needs: [guard, money-loss]
+      runs-on: macos-latest
+      timeout-minutes: 30
+      steps:
+        - &checkout-tag
+          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+          with:
+            ref: ${{ github.sha }}
+            persist-credentials: false
+        - *compiler
+        - *tests
+        - *hooks
+    build:
+      name: build (${{ matrix.target }})
+      needs: [guard, money-loss, macos-tests]
+      strategy:
+        matrix:
+          include:
+            - {target: aarch64-apple-darwin, os: macos-latest}
+            - {target: x86_64-unknown-linux-gnu, os: ubuntu-22.04}
+            - {target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm}
+      runs-on: ${{ matrix.os }}
+      timeout-minutes: 30
+      steps:
+        - *checkout-tag
+        - *compiler
+        - name: Record the C library the program links against
+          if: runner.os == 'Linux'
+          run: ldd --version | head -n 1
+        - name: Build the release program
+          env:
+            BAGANG_RELEASE_BUILD: "1"
+            TARGET: ${{ matrix.target }}
+          run: cargo build --release --locked --target "$TARGET"
+        - name: Pack the archive
+          env:
+            COPYFILE_DISABLE: "1"
+            TAG: ${{ github.ref_name }}
+            TARGET: ${{ matrix.target }}
+          run: |
+            name="bagang-$TAG-$TARGET"
+            mkdir "$name"
+            cp "target/$TARGET/release/bagang" LICENSE README.md "$name/"
+            tar -czf "$name.tar.gz" "$name"
+            echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+        - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          with:
+            name: archive-${{ matrix.target }}
+            path: ${{ env.ARCHIVE }}
+            if-no-files-found: error
+""")
 
 
-def runs_command(job, pattern):
-    """Return True when a step of `job` that is not skipped and does not continue on error has a command matching `pattern`."""
-    for step in job.get("steps", []):
-        if "if" in step or step.get("continue-on-error"):
-            continue
-        if any(pattern.search(line) for line in code_lines(step)):
-            return True
-    return False
+def compared(name, workflow):
+    """Return the part of `workflow` that EXPECTED[name] covers.
 
-
-def condition(job, default):
-    """Return the `if` of `job` without its `${{ }}`, or `default` when it has none."""
-    return re.sub(r"^\$\{\{(.*)\}\}$", r"\1", str(job.get("if", default)).strip()).strip()
-
-
-def runners(job):
-    """Return the list of runners of `job`, or None when it cannot be read.
-
-    `runs-on` is a literal, or `${{ matrix.<key> }}` with a list at `<key>` and `include` entries; an `exclude`, an expression such as `fromJSON` for the runner, the matrix, the list or `include`, or a value that is not text cannot be read.
+    A job that has steps in EXPECTED is kept whole. Any other job is left out when it runs on plain `ubuntu-latest`, and is kept without its steps otherwise.
     """
-    runs_on = job.get("runs-on")
-    if not isinstance(runs_on, str):
-        return None
-    found = MATRIX_RUNNER.fullmatch(runs_on.strip())
-    if not found:
-        return None if "${{" in runs_on else [runs_on]
-    matrix = job.get("strategy", {}).get("matrix", {})
-    if not isinstance(matrix, dict) or "exclude" in matrix:
-        return None
-    key = found.group(1)
-    values = matrix.get(key)
-    include = matrix.get("include", [])
-    if not isinstance(values, list) or not isinstance(include, list):
-        return None
-    for entry in include:
-        if key in entry:
-            values = values + [entry[key]]
-    if not all(isinstance(value, str) and "${{" not in value for value in values):
-        return None
-    return values
+    if not isinstance(workflow.get("jobs"), dict):
+        return workflow
+    jobs = {}
+    for job_name, job in workflow["jobs"].items():
+        if isinstance(job, dict) and "steps" not in EXPECTED[name]["jobs"].get(job_name, {}):
+            if job.get("runs-on") == "ubuntu-latest":
+                continue
+            job = {key: value for key, value in job.items() if key != "steps"}
+        jobs[job_name] = job
+    return {**workflow, "jobs": jobs}
 
 
-def needs_of(job):
-    """Return the names of the jobs that `job` needs."""
-    needs = job.get("needs", [])
-    return [needs] if isinstance(needs, str) else list(needs)
-
-
-def check_tests(where, job, found):
-    """Add a message to `found` for each test command that `job` of the workflow `where` does not run."""
-    for label, pattern in TEST_COMMANDS.items():
-        if not runs_command(job, pattern):
-            found.append(f"{where} does not run {label}")
-
-
-def check_ci(found):
-    """Check the jobs of ci.yml."""
-    jobs = load("ci.yml")["jobs"]
-    test = jobs.get("test", {})
-    required = jobs.get("required", {})
-    on_test = runners(test)
-    if on_test is None:
-        found.append("ci.yml job test has a runner that the check cannot read")
-    else:
-        for runner in (LINUX, MACOS):
-            if runner not in on_test:
-                found.append(f"ci.yml job test does not run on {runner}")
-    if "if" in test or test.get("continue-on-error"):
-        found.append("ci.yml job test can be skipped or continues on error")
-    check_tests("ci.yml job test", test, found)
-    if "test" not in needs_of(required):
-        found.append("ci.yml job required does not need test")
-    if condition(required, "") != "always()" or required.get("continue-on-error"):
-        found.append("ci.yml job required does not always run or continues on error")
-    if not runs_command(required, VERDICT):
-        found.append("ci.yml job required does not fail unless every needed job succeeded")
-    for name, job in jobs.items():
-        if name == "test":
-            continue
-        on = runners(job)
-        if on is None:
-            found.append(f"ci.yml job {name} has a runner that the check cannot read")
-        elif any("macos" in runner.lower() for runner in on):
-            if name not in needs_of(required):
-                found.append(f"ci.yml job {name} runs on macOS and is not needed by required")
-            if job.get("continue-on-error"):
-                found.append(f"ci.yml job {name} runs on macOS and continues on error")
-
-
-def check_nightly(found):
-    """Check nightly-macos.yml."""
-    nightly = load("nightly-macos.yml")
-    triggers = nightly.get("on", {})
-    if not triggers.get("schedule") or "workflow_dispatch" not in triggers:
-        found.append("nightly-macos.yml does not run on a schedule and by hand")
-    if not nightly.get("jobs"):
-        found.append("nightly-macos.yml has no job")
-    for name, job in nightly.get("jobs", {}).items():
-        if runners(job) != [MACOS]:
-            found.append(f"nightly-macos.yml job {name} does not run on {MACOS}")
-        if job.get("continue-on-error") or "if" in job:
-            found.append(f"nightly-macos.yml job {name} continues on error or can be skipped")
-        check_tests(f"nightly-macos.yml job {name}", job, found)
-
-
-def check_release(found):
-    """Check release.yml."""
-    release = load("release.yml")["jobs"]
-    tests = release.get("macos-tests", {})
-    build = release.get("build", {})
-    if runners(tests) != [MACOS]:
-        found.append(f"release.yml macos-tests does not run on {MACOS}")
-    if tests.get("continue-on-error") or "if" in tests:
-        found.append("release.yml macos-tests continues on error or can be skipped")
-    if any("cache" in str(step.get("uses", "")).lower() for step in tests.get("steps", [])):
-        found.append("release.yml macos-tests uses a cache")
-    check_tests("release.yml macos-tests", tests, found)
-    if "macos-tests" not in needs_of(build):
-        found.append("release.yml build does not need macos-tests")
-    if condition(build, "success()") != "success()":
-        found.append("release.yml build has an if other than success(), so it can run when macos-tests fails")
-    if build.get("continue-on-error"):
-        found.append("release.yml build continues on error")
-    if "cargo test" in "\n".join(step.get("run", "") for step in build.get("steps", [])):
-        found.append("release.yml build runs tests")
-
-
-def problems():
-    """Return one message for each rule the workflows break."""
-    found = []
-    check_ci(found)
-    check_nightly(found)
-    check_release(found)
-    return found
+def differences(name, workflow):
+    """Return a diff, as a list of lines, from EXPECTED[name] to `workflow`; it is empty when they agree."""
+    sides = (EXPECTED[name], compared(name, workflow))
+    texts = [json.dumps(side, indent=2, sort_keys=True).splitlines() for side in sides]
+    return list(difflib.unified_diff(*texts, "expected", name, lineterm=""))
 
 
 if __name__ == "__main__":
-    failures = problems()
+    failures = [line for name in EXPECTED for line in differences(name, parse((WORKFLOWS / name).read_text()))]
     print("\n".join(failures) if failures else "ok")
     sys.exit(1 if failures else 0)
