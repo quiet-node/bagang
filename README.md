@@ -2,20 +2,24 @@
 
 A budgeting engine built for AI agents: safe, private, and light.
 
-Bagang is self-hosted and licensed under AGPL-3.0. Each owner runs their own engine and database on their own machine. Agents sort bank transactions into categories through a command-line tool or MCP, every change an agent makes is recorded and can be undone, and each agent holds its own key with its own limits. The engine enforces those limits for agents that cannot run programs under the owner's account; an agent that can run programs under the owner's account has the owner's power, and no key limits it.
+Bagang is self-hosted and licensed under AGPL-3.0. Each owner runs their own engine and database on their own machine. Agents sort bank transactions into categories through a command-line tool or MCP, every change an agent makes is recorded, its sorting and its corrections can be undone, and each agent holds its own key with its own limits. The engine enforces those limits for agents that cannot run programs under the owner's account; an agent that can run programs under the owner's account has the owner's power, and no key limits it.
 
 The name comes from the three-span bag in the Vietnamese folk tale of the starfruit tree: a limit set before the gold is touched.
 
 ## Status
 
-Bagang is in early development, and it is **not ready for a real bank yet**. It installs and runs, and bank sync is being tested against Plaid's Sandbox. Releases below 1.0.0 are pre-releases, made to test installing and upgrading ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
+Bagang is in early development. **With `v0.0.3`, you can connect one real bank,** after you practiced with Plaid's Sandbox. Releases below 1.0.0 are pre-releases ([ADR-0022](docs/decisions/0022-release-pipeline.md)).
 
-**Connect only Plaid's Sandbox for now, never a real bank.** Plaid is the service that reads your bank for Bagang, and the Sandbox is its practice bank. On Plaid's Trial plan, each real connection uses one of ten that are never given back, and the plan is open only to new Plaid teams in the US and Canada. Before you connect a real bank, two things must happen, in this order:
+Plaid is the service that reads your bank for Bagang, and the Sandbox is its practice bank. On Plaid's Trial plan, each real connection uses one of ten that are never given back, and the plan is open only to new Plaid teams in the US and Canada. Accounts and purchases come only from Plaid: importing a file from your bank is switched off.
 
-1. The owner's trial of connect, sync, repair and remove in the Sandbox passes ([#31](https://github.com/quiet-node/bagang/issues/31), [#32](https://github.com/quiet-node/bagang/issues/32)).
-2. A release holds the bank features ([#195](https://github.com/quiet-node/bagang/issues/195)).
+**Two limits hold for a real bank with `v0.0.3`:**
 
-**The newest release, `v0.0.2`, cannot connect any bank, not even in the Sandbox.** It can do steps 1, 2 and 7 below, and create the key in step 6. It has no `bank`, `account`, `sync-status`, `find` or `overview` command, which the other steps need. To check yours, run `bagang bank --help`: a release without them answers `unrecognized subcommand`.
+- **Connect one bank, once, with every account you want counted.** You choose the accounts when you sign in. The purchases of an account you leave out, or open later, are missing from the totals. The same can happen when the bank replaces an account or a card with a new one. When the bank sends such purchases, `bagang sync-status --owner` counts them under `refused`, with the reason `unknown_account`. `v0.0.3` cannot add them afterwards.
+- **Do not remove that bank and connect it again.** Totals can then be too high or too low. When the bank stops working, [repair](#8-repair-or-remove-a-connection) it: that is safe.
+
+The reason for both: Bagang cannot yet decide in every case which of your accounts a bank's account is ([#375](https://github.com/quiet-node/bagang/issues/375)), and `v0.0.3` has no command to correct a wrong decision ([#329](https://github.com/quiet-node/bagang/issues/329)).
+
+`v0.0.2` and older cannot connect any bank. `bagang status` shows your version: if it is older than `v0.0.3`, [upgrade](#upgrade) first.
 
 ## Install
 
@@ -33,8 +37,8 @@ curl -fsSL https://raw.githubusercontent.com/quiet-node/bagang/main/install.sh |
 You see lines like these:
 
 ```text
-bagang install: downloading bagang-v0.0.2-aarch64-apple-darwin
-bagang install: installed v0.0.2 as /Users/you/.local/bin/bagang
+bagang install: downloading bagang-v0.0.3-aarch64-apple-darwin
+bagang install: installed v0.0.3 as /Users/you/.local/bin/bagang
 bagang install: the server is started and starts again at each login.
 bagang install: check it with: bagang status
 ```
@@ -61,7 +65,7 @@ To take Bagang off again, see [Remove](#remove).
 
 ## From install to a connected bank
 
-Eight steps, all with Plaid's practice bank. **With `v0.0.2`, do only steps 1, 2 and 7, and create the key in step 6.** The rest needs a newer release.
+Eight steps, all with Plaid's practice bank. They need `v0.0.3` or later.
 
 Type each command in a terminal, under your own account. Each step says what you see when it worked. When you see something else, read it: it says what is wrong, in plain words or in a line with `"ok":false`, a `message`, and often a `hint` that says what to do. The examples below are made up. Longer explanations are in the [owner's guide](docs/owner-guide.md).
 
@@ -76,7 +80,7 @@ bagang status
 You see the version, and the time of the last backup:
 
 ```json
-{"ok":true,"data":{"version":"0.0.2","database_newer":null,"backups":{"last_backup_at":"2026-12-24T10:53:15.742Z","last_failure":null,"before_upgrade":null}}}
+{"ok":true,"data":{"version":"0.0.3","database_newer":null,"backups":{"last_backup_at":"2026-12-24T10:53:15.742Z","last_failure":null,"before_upgrade":null}}}
 ```
 
 `null` means that there is nothing to report. Bagang shows every time in UTC, which the `Z` at the end means.
@@ -261,7 +265,7 @@ bagang bank repair 1
 
 You see an address, as in step 4. Open it and sign in. When it worked, you see `"state":"finished"`. The connection is kept, so no new one is used. If it did not finish, see [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish).
 
-**To stop reading a bank for good.** This acts at once, asks nothing, and cannot be undone. Skip it if you only try the steps:
+**To stop reading a bank for good.** This acts at once, asks nothing, and cannot be undone. Do not use it to connect a real bank again: see [Status](#status). Check first that `echo "$BAGANG_DATA_DIR"` still shows the practice folder: in any other window, this removes your real bank. Skip it if you only try the steps:
 
 ```bash
 bagang bank remove 1
@@ -277,13 +281,14 @@ You see `"removed":true`. Its accounts close. Posted purchases and their categor
 
 More is in the owner's guide: [Folders and files](docs/owner-guide.md#folders-and-files), and [Start, stop and restart the server](docs/owner-guide.md#start-stop-and-restart-the-server).
 
-## Production: your first real bank (not yet)
+## Production: your first real bank
 
-**Do not do this yet.** Wait until the warning in [Status](#status) is gone and the eight steps above worked for you in the Sandbox. These steps were compared with Plaid's pages on 2026-12-24. Plaid changes its pages, so read them again if you see something else.
+Do this only with `v0.0.3` or later, and after the eight steps above worked for you in the Sandbox. These steps were compared with Plaid's pages on 2026-12-24. Plaid changes its pages, so read them again if you see something else.
 
 Know this first:
 
-- **Ten connections, for good.** Plaid's Trial plan gives 10 real connections, and removing one does not give it back ([billing](https://plaid.com/docs/account/billing/)). One sign-in at one bank is one connection. Connect each bank once, with all the accounts you want. When it stops working, repair it.
+- **One bank only, and never removed and connected again.** [Status](#status) says why, and what to do instead.
+- **Ten connections, for good.** Plaid's Trial plan gives 10 real connections, and removing one does not give it back ([billing](https://plaid.com/docs/account/billing/)). One sign-in at one bank is one connection.
 - **The installed server only.** Real data goes in the installed release and its own data folder, never in the practice folder ([ADR-0017](docs/decisions/0017-data-folder-backups-and-upgrades.md)).
 
 ### P1. Start the Plaid Trial
@@ -307,7 +312,7 @@ You see the version, as in step 1. If the server cannot be reached, [start the i
 
 ### P3. Set up the backups
 
-Put them on another disk ([how](docs/owner-guide.md#backups-on-another-disk)), then run `bagang backup` and check that `"file":` names that disk.
+Put them on another, encrypted disk ([how](docs/owner-guide.md#backups-on-another-disk)), then run `bagang backup` and check that `"file":` names that disk.
 
 ### P4. Store the Production keys
 
@@ -315,19 +320,19 @@ Run `bagang bank keys` as in step 3, and answer `production`. Give the same `cli
 
 ### P5. Connect the bank
 
-Run `bagang bank connect` as in step 4, and sign in with your real bank login on the page it opens. Some banks, for example Chase, send you to their own website to sign in. Bagang has not been tried with such a bank yet. Then look at the first sync, as in step 5.
+Run `bagang bank connect` as in step 4, and sign in with your real bank login on the page it opens. **Tick every account you want counted:** `v0.0.3` cannot add one later. Some banks, for example Chase, send you to their own website to sign in. Bagang has not been tried with such a bank yet. Then look at the first sync, as in step 5.
 
 - **If it fails,** read [When a sign-in does not finish](docs/owner-guide.md#when-a-sign-in-does-not-finish) before you try again. A second try can use one more of the ten. Plaid shows how many you have used on its [Dashboard homepage](https://dashboard.plaid.com/overview).
 - **Never connect the same bank twice.** A second sign-in can break the first connection. Bagang refuses it when Plaid says that it is the same bank.
-- **If you forgot an account,** read [Add an account of a connected bank](docs/owner-guide.md#add-an-account-of-a-connected-bank).
+- **If you forgot an account,** leave it out: its purchases are not counted. Do not remove the bank to add it: see [Status](#status).
 
-Then create the agent key for real data in this window, as in step 6. A key of the practice server does not work here.
+Then create the agent key for real data in this window, as in step 6. A key of the practice server does not work here. Read "What a key cannot do" under [For agents](#for-agents) first: an agent with a terminal under your account can do all that you can, whatever its key says.
 
 ## Upgrade or remove Bagang
 
 ### Upgrade
 
-In a new window, where you did not run the `export` line for the practice server, run the [install](#install) command again. For a given version, end it with `| sh -s -- v0.0.2` instead of `| sh`. Do not go back to an older version: once a newer one has upgraded the database, an older one only shows the status and restores a backup. It replaces the program, but a server that is running keeps the old one, so the script prints the command that restarts it. Run that command: until then, the other `bagang` commands answer `version_mismatch`. Stop a practice server with Ctrl+C and start it again too.
+In a new window, where you did not run the `export` line for the practice server, run the [install](#install) command again. For a given version, end it with `| sh -s -- v0.0.3` instead of `| sh`. Do not go back to an older version: once a newer one has upgraded the database, an older one only shows the status and restores a backup. It replaces the program, but a server that is running keeps the old one, so the script prints the command that restarts it. Run that command: until then, the other `bagang` commands answer `version_mismatch`. Stop a practice server with Ctrl+C and start it again too.
 
 ### Remove
 
