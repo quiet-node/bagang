@@ -1800,6 +1800,32 @@ fn the_hint_of_a_removed_connection_says_what_its_purchases_and_a_new_connection
     );
 }
 
+/// Closing one account must not lead the owner to remove the whole bank, which cannot be undone.
+#[test]
+fn the_hint_of_a_connected_account_says_that_a_removal_closes_every_account() {
+    assert_eq!(
+        OpError::AccountConnected.hint(),
+        "an account of a connected bank cannot be closed on its own, and its posted purchases stay counted; removing the bank is not the way to close one account: it closes all of that bank's accounts and cannot be undone"
+    );
+}
+
+#[test]
+fn the_hint_of_a_sign_in_that_is_over_says_what_connecting_a_removed_bank_again_does_to_totals() {
+    for state in [SignInState::Cancelled, SignInState::Expired] {
+        let over = OpError::SignInNotWaiting {
+            id: SignInId(1),
+            state,
+        };
+        assert!(
+            over.hint().ends_with(
+                "if the bank was removed, in this version totals can be wrong after the same bank is connected again"
+            ),
+            "{}",
+            over.hint()
+        );
+    }
+}
+
 /// Totals can be wrong after a bank is removed and connected again, and an agent follows a hint literally (issue #459).
 #[test]
 fn no_hint_advises_to_remove_a_bank_and_connect_it_again() {
