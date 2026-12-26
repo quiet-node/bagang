@@ -848,7 +848,7 @@ impl OpError {
                 state: SignInState::Finished,
                 ..
             } => {
-                "this sign-in worked: look with bagang sync-status --owner, and do not connect the bank again unless removed_at holds a time there"
+                "this sign-in worked, so nothing is left to answer or cancel: bagang sync-status --owner shows its connection"
             }
             Self::SignInNotWaiting {
                 state: SignInState::Cancelled | SignInState::Expired,
@@ -860,13 +860,13 @@ impl OpError {
                 "answer each question once, naming one of the closed accounts it lists or none, and name each closed account once"
             }
             Self::BankAlreadyConnected { .. } => {
-                "to sign in again, run bagang bank repair <connection>; if the repair fails, or to share one more account, run bagang bank remove <connection> and then bagang bank connect, and tick every account to share, the earlier ones too; posted purchases stay"
+                "to sign in again, run bagang bank repair <connection>; if the repair does not help, leave the bank connected: its posted purchases stay counted, and bagang sync-status --owner shows its state; one more account of that bank cannot be shared in this version"
             }
             Self::ConnectionNotFound => {
                 "name a bank connection by the identifier bagang sync-status --owner shows for it"
             }
             Self::ConnectionRemoved => {
-                "a removed connection is not repaired; run bagang bank connect to connect the bank again"
+                "a removed connection is not repaired, and its posted purchases stay counted; in this version totals can be wrong after the same bank is connected again"
             }
             Self::AccountOfAnotherBank => {
                 "run bagang bank accounts <connection> and choose one of the accounts it offers, or a new account"

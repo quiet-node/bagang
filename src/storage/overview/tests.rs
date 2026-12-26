@@ -2,10 +2,11 @@ use super::{CategorySpending, Line, Totals};
 use crate::money::Cents;
 use crate::storage::testing::{add_account, add_connection};
 use crate::storage::{
-    CategoryId, DATABASE_FILE, Database, Opened, StorageError, TransactionId, open,
+    CategoryId, DATABASE_FILE, Database, Notices, Opened, Reader, StorageError, TransactionId, open,
 };
 use jiff::civil::Date;
 use proptest::prelude::*;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, params};
 
 const GROCERIES: i64 = 1;
@@ -215,6 +216,68 @@ fn each_line_counts_only_the_counted_set_and_the_pending_line_its_pending_part()
             uncategorized: line(333, 2),
         }
     );
+}
+
+/// The bank's readable copy of a refused purchase is stored while the overview is read: after the totals, and before the refusals. The read answers as before that change, in full: never the totals without the purchase and no refusal beside them.
+#[test]
+fn a_refusal_that_is_resolved_during_the_read_is_still_listed_beside_the_totals_without_its_purchase()
+ {
+    let setup = setup();
+    setup.add(2000, "2026-03-02", "posted", None, Sources::Live);
+    setup
+        .conn
+        .execute(
+            "INSERT INTO refused_transactions (provider_connection_id, source_identifier, reason, refused_batch_id)
+             VALUES (1, 'r-1', 'unreadable', 100)",
+            [],
+        )
+        .unwrap();
+    let read = |conn: &Connection| -> (Totals, Notices) {
+        let day = |text: &str| text.parse::<Date>().unwrap();
+        Reader { conn }
+            .overview_and_notices(
+                day("2026-03-01"),
+                day("2026-03-31"),
+                true,
+                jiff::Timestamp::UNIX_EPOCH,
+            )
+            .unwrap()
+    };
+    let mut reading = Connection::open(setup.database.path()).unwrap();
+    let before = read(&reading);
+    let writing = Connection::open(setup.database.path()).unwrap();
+    let mut stored = false;
+    // The hook runs while the statement that reads the refusals is prepared.
+    let store = move |context: AuthContext<'_>| {
+        let refusals = matches!(
+            context.action,
+            AuthAction::Read {
+                table_name: "refused_transactions",
+                ..
+            }
+        );
+        if refusals && !stored {
+            stored = true;
+            writing
+                .execute_batch(
+                    "BEGIN IMMEDIATE;
+                     INSERT INTO transactions (id, account_id, amount, posted_date, description, state)
+                     VALUES (900, 1, 1234, '2026-03-03', 'SENTINEL BANK TEXT', 'posted');
+                     INSERT INTO transaction_links (transaction_id, provider_connection_id, provider_account, source_identifier)
+                     VALUES (900, 1, 'account-1', 'r-1');
+                     UPDATE refused_transactions SET resolution = 'readable', resolved_batch_id = 100;
+                     COMMIT;",
+                )
+                .unwrap();
+        }
+        Authorization::Allow
+    };
+    reading.authorizer(Some(store)).unwrap();
+    assert_eq!(read(&reading), before);
+    let after = read(&reading);
+    assert_eq!(before.0.uncategorized, line(2000, 1));
+    assert_eq!(after.0.uncategorized, line(3234, 2));
+    assert_ne!(after.1, before.1);
 }
 
 #[test]
