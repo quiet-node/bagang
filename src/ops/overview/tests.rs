@@ -1,8 +1,10 @@
-use super::{Overview, OverviewRequest, overview};
+use super::{OverviewRequest, overview};
 use crate::bank_text::BankText;
 use crate::money::Cents;
 use crate::ops::{Agent, Caller, OpError, PAGE, SyncStatusRequest, accounts_and_sync_status};
-use crate::plaid::{Changes, History, PlaidError, Skipped, Transaction};
+use crate::plaid::{
+    Changes, History, List, PlaidError, Refusal, Refused, Removed, Skipped, Transaction,
+};
 use crate::secret::Secret;
 use crate::storage::testing::{
     CONNECTED_AT, add_account, add_connection, add_spending_category, add_transaction, classify,
@@ -108,6 +110,29 @@ fn stuck(bank: ConnectionId, last_sync_failed: bool, warning: &str) -> serde_jso
     })
 }
 
+/// The entry for `count` open refusals of `bank` for `reason`.
+fn refused_entry(bank: ConnectionId, reason: &str, count: u64) -> serde_json::Value {
+    serde_json::json!({
+        "connection": bank.0,
+        "reason": reason,
+        "count": count,
+        "warning": "Bagang could not take in a copy of these transactions that the bank sent. Each can be missing from the totals or counted with an earlier amount and date, so totals can be lower or higher than the bank reports. One leaves this list only when the bank later sends a copy that Bagang can take in, or removes the transaction.",
+    })
+}
+
+/// A refusal of the transaction `id` in the account `checking`.
+fn refusal(id: &str, reason: Refused) -> Refusal {
+    Refusal {
+        transaction_id: Some(id.to_owned()),
+        account_id: Some("checking".to_owned()),
+        amount_text: Some("12.345".to_owned()),
+        date: Some("2026-03-02".parse().unwrap()),
+        reason,
+        list: List::Added,
+        place: 0,
+    }
+}
+
 fn march(cursor: Option<CategoryId>) -> OverviewRequest {
     OverviewRequest {
         from: "2026-03-01".parse().unwrap(),
@@ -158,16 +183,54 @@ impl Setup {
         history: History,
         now: jiff::Timestamp,
     ) {
-        let from = connection(&self.path, bank).cursor;
         let changes = Changes {
             added,
             modified: Vec::new(),
             removed: Vec::new(),
             skipped: Skipped::default(),
             refused: Vec::new(),
-            cursor: format!("{from}+"),
+            cursor: String::new(),
             history,
         };
+        self.apply(bank, item, changes, now).await;
+    }
+
+    /// Applies one successful sync of `bank`, stored for the item `item`, that completes its history, adds `added`, removes the identifiers `removed`, and refuses `refused`.
+    async fn sync_refusing(
+        &self,
+        bank: ConnectionId,
+        item: &str,
+        added: Vec<Transaction>,
+        removed: &[&str],
+        refused: Vec<Refusal>,
+    ) {
+        let changes = Changes {
+            added,
+            modified: Vec::new(),
+            removed: removed
+                .iter()
+                .map(|id| Removed {
+                    transaction_id: (*id).to_owned(),
+                })
+                .collect(),
+            skipped: Skipped::default(),
+            refused,
+            cursor: String::new(),
+            history: History::Complete,
+        };
+        self.apply(bank, item, changes, at(1)).await;
+    }
+
+    /// Applies `changes` to `bank`, stored for the item `item`, at the time `now`, with a cursor that moves on from the stored one.
+    async fn apply(
+        &self,
+        bank: ConnectionId,
+        item: &str,
+        mut changes: Changes,
+        now: jiff::Timestamp,
+    ) {
+        let from = connection(&self.path, bank).cursor;
+        changes.cursor = format!("{from}+");
         self.database
             .apply_changes(bank, item.to_owned(), from, changes, now)
             .await
@@ -263,16 +326,33 @@ impl Setup {
 
     /// The overview of March 2026 as an agent receives it.
     async fn march(&self) -> serde_json::Value {
+        self.read(march(None)).await
+    }
+
+    /// The answer to `request` as an agent receives it, after a check that sync status lists the same refused transactions.
+    async fn read(&self, request: OverviewRequest) -> serde_json::Value {
         let read = overview(
             &self.database,
             agent(KeyKind::ReadOnly),
-            march(None),
+            request,
             true,
             at(4),
         )
         .await
         .unwrap();
-        serde_json::to_value(&read).unwrap()
+        let read = serde_json::to_value(&read).unwrap();
+        let status = accounts_and_sync_status(
+            &self.database,
+            agent(KeyKind::ReadOnly),
+            SyncStatusRequest::default(),
+            true,
+            at(4),
+        )
+        .await
+        .unwrap();
+        let status = serde_json::to_value(&status).unwrap();
+        assert_eq!(read["refused"], status["refused"]);
+        read
     }
 
     /// The overview's notice, after a check that sync status names the same connections as still importing, and as failed those that show an error.
@@ -311,11 +391,22 @@ impl Setup {
 async fn a_read_only_or_full_key_reads_the_overview_and_a_sorter_key_or_the_owner_is_refused() {
     let setup = setup();
     setup.spend("2026-03-02", Some(1));
+    setup
+        .sync_refusing(
+            setup.bank,
+            "item-1",
+            Vec::new(),
+            &[],
+            vec![refusal("r-1", Refused::Unreadable)],
+        )
+        .await;
     for kind in [KeyKind::ReadOnly, KeyKind::Full] {
         let read = overview(&setup.database, agent(kind), march(None), true, at(4))
             .await
             .unwrap();
         assert_eq!(read.spending.len(), 1, "{kind:?}");
+        let json = serde_json::to_value(&read).unwrap();
+        assert_eq!(json["refused"][0]["count"], 1, "{kind:?}");
     }
     for caller in [agent(KeyKind::Sorter), Caller::Owner] {
         assert!(matches!(
@@ -361,6 +452,7 @@ async fn the_answer_holds_every_line_and_no_bank_text() {
             "uncategorized": {"total": 1234, "count": 1},
             "still_loading": [running(setup.bank)],
             "not_updating": [],
+            "refused": [],
         })
     );
     assert!(!json.to_string().contains("SENTINEL"));
@@ -405,18 +497,19 @@ async fn spending_is_listed_50_categories_a_page_with_a_cursor_and_the_same_line
         .collect();
     assert_eq!(ids, made);
     assert_eq!(
-        second,
-        Overview {
-            spending: second.spending.clone(),
-            cursor: None,
-            total: (PAGE + 10) as u64,
-            income: Cents::ZERO,
-            transfers: line(0, 0),
-            pending: line(0, 0),
-            uncategorized: line(1234, 1),
-            still_loading: first.still_loading.clone(),
-            not_updating: Vec::new(),
-        }
+        serde_json::to_value(&second).unwrap(),
+        serde_json::json!({
+            "spending": second.spending,
+            "cursor": null,
+            "total": PAGE + 10,
+            "income": 0,
+            "transfers": line(0, 0),
+            "pending": line(0, 0),
+            "uncategorized": line(1234, 1),
+            "still_loading": first.still_loading,
+            "not_updating": [],
+            "refused": [],
+        })
     );
     assert_eq!(
         second.spending[0],
@@ -853,4 +946,216 @@ async fn every_page_names_the_bank_no_longer_read_and_the_totals_are_as_without_
         cursor = pages[1].cursor;
     }
     assert_eq!(cursor, None);
+}
+
+/// A bank reports purchases of 20.00 and 12.345: the second is refused, and the overview says so beside the 20.00.
+#[tokio::test]
+async fn a_refused_transaction_is_listed_beside_totals_that_do_not_change() {
+    let setup = setup();
+    setup
+        .sync(
+            setup.bank,
+            "item-1",
+            vec![purchase("t-1", 2000)],
+            History::Complete,
+        )
+        .await;
+    let mut before = setup.march().await;
+    assert_eq!(
+        before["uncategorized"],
+        serde_json::json!({"total": 2000, "count": 1})
+    );
+    assert_eq!(before["refused"], serde_json::json!([]));
+    setup
+        .sync_refusing(
+            setup.bank,
+            "item-1",
+            Vec::new(),
+            &[],
+            vec![refusal("SENTINEL-ID", Refused::MoreThanTwoDecimals)],
+        )
+        .await;
+    let after = setup.march().await;
+    assert_eq!(
+        after["refused"],
+        serde_json::json!([refused_entry(setup.bank, "more_than_two_decimals", 1)])
+    );
+    for held in ["SENTINEL", "12.345", "2026-03-02", "checking"] {
+        assert!(!after.to_string().contains(held), "{held}: {after}");
+    }
+    before["refused"] = after["refused"].clone();
+    assert_eq!(before, after);
+}
+
+/// A bank changes a counted purchase of 20.00 to 12.345: the change is refused, so the purchase stays counted with 20.00, which is more than the bank reports.
+#[tokio::test]
+async fn a_refused_newer_copy_is_listed_beside_its_purchase_that_stays_counted_as_it_was() {
+    let setup = setup();
+    setup
+        .sync(
+            setup.bank,
+            "item-1",
+            vec![purchase("t-1", 2000)],
+            History::Complete,
+        )
+        .await;
+    let newer = Refusal {
+        list: List::Modified,
+        ..refusal("t-1", Refused::MoreThanTwoDecimals)
+    };
+    setup
+        .sync_refusing(setup.bank, "item-1", Vec::new(), &[], vec![newer])
+        .await;
+    let read = setup.march().await;
+    assert_eq!(
+        read["uncategorized"],
+        serde_json::json!({"total": 2000, "count": 1})
+    );
+    assert_eq!(
+        read["refused"],
+        serde_json::json!([refused_entry(setup.bank, "more_than_two_decimals", 1)])
+    );
+}
+
+#[tokio::test]
+async fn refused_transactions_are_counted_per_bank_and_reason_and_a_bank_with_none_is_not_listed() {
+    let setup = setup();
+    let second = add_connection(&setup.path, "item-2", "sentinel-access-token-2");
+    add_account(&setup.path, second, "savings");
+    let clean = add_connection(&setup.path, "item-3", "sentinel-access-token-3");
+    add_account(&setup.path, clean, "card");
+    setup
+        .sync(clean, "item-3", Vec::new(), History::Complete)
+        .await;
+    let decimals = Refused::MoreThanTwoDecimals;
+    setup
+        .sync_refusing(
+            setup.bank,
+            "item-1",
+            Vec::new(),
+            &[],
+            vec![
+                refusal("r-1", decimals),
+                refusal("r-2", decimals),
+                refusal("r-3", Refused::Unreadable),
+            ],
+        )
+        .await;
+    // `checking` is not an account of the second bank, as when a bank gives an account a new identifier.
+    setup
+        .sync_refusing(
+            second,
+            "item-2",
+            vec![purchase("r-1", 1234)],
+            &[],
+            Vec::new(),
+        )
+        .await;
+    let read = setup.march().await;
+    assert_eq!(
+        read["refused"],
+        serde_json::json!([
+            refused_entry(setup.bank, "more_than_two_decimals", 2),
+            refused_entry(setup.bank, "unreadable", 1),
+            refused_entry(second, "unknown_account", 1),
+        ])
+    );
+    assert_eq!(
+        read["uncategorized"],
+        serde_json::json!({"total": 0, "count": 0})
+    );
+}
+
+/// The purchases of a removed bank stay counted, so its refused ones still leave the total wrong.
+#[tokio::test]
+async fn a_removed_bank_with_an_open_refusal_is_listed_beside_its_counted_purchases() {
+    let setup = setup();
+    setup
+        .sync_refusing(
+            setup.bank,
+            "item-1",
+            vec![purchase("t-1", 2000)],
+            &[],
+            vec![refusal("r-1", Refused::Unreadable)],
+        )
+        .await;
+    setup.remove(setup.bank).await;
+    let read = setup.march().await;
+    assert_eq!(read["still_loading"], serde_json::json!([]));
+    assert_eq!(read["not_updating"], serde_json::json!([]));
+    assert_eq!(
+        read["uncategorized"],
+        serde_json::json!({"total": 2000, "count": 1})
+    );
+    assert_eq!(
+        read["refused"],
+        serde_json::json!([refused_entry(setup.bank, "unreadable", 1)])
+    );
+}
+
+#[tokio::test]
+async fn the_list_of_refused_transactions_is_empty_once_the_last_open_one_is_resolved() {
+    let setup = setup();
+    let decimals = Refused::MoreThanTwoDecimals;
+    setup
+        .sync_refusing(
+            setup.bank,
+            "item-1",
+            Vec::new(),
+            &[],
+            vec![refusal("r-1", decimals), refusal("r-2", decimals)],
+        )
+        .await;
+    let listed =
+        |count| serde_json::json!([refused_entry(setup.bank, "more_than_two_decimals", count)]);
+    assert_eq!(setup.march().await["refused"], listed(2));
+    // The bank sends a readable copy of the first.
+    setup
+        .sync_refusing(
+            setup.bank,
+            "item-1",
+            vec![purchase("r-1", 1234)],
+            &[],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(setup.march().await["refused"], listed(1));
+    // The bank removes the second.
+    setup
+        .sync_refusing(setup.bank, "item-1", Vec::new(), &["r-2"], Vec::new())
+        .await;
+    assert_eq!(setup.march().await["refused"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn every_page_and_every_period_lists_the_refused_transactions() {
+    let setup = setup();
+    for number in 0..=PAGE {
+        let category = add_spending_category(&setup.path, &format!("Category {number}"));
+        setup.spend("2026-03-10", Some(category));
+    }
+    let mut undated = refusal("r-1", Refused::Unreadable);
+    undated.date = None;
+    setup
+        .sync_refusing(setup.bank, "item-1", Vec::new(), &[], vec![undated])
+        .await;
+    let first = setup.march().await;
+    let cursor = first["cursor"].as_i64().map(CategoryId);
+    assert!(cursor.is_some(), "{first}");
+    let second = setup.read(march(cursor)).await;
+    assert_eq!(second["spending"].as_array().unwrap().len(), 1);
+    let other_year = setup
+        .read(OverviewRequest {
+            from: "2020-01-01".parse().unwrap(),
+            to: "2020-12-31".parse().unwrap(),
+            cursor: None,
+        })
+        .await;
+    assert_eq!(other_year["total"], 0);
+    for answer in [first, second, other_year] {
+        assert_eq!(
+            answer["refused"],
+            serde_json::json!([refused_entry(setup.bank, "unreadable", 1)])
+        );
+    }
 }
