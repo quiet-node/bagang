@@ -1121,7 +1121,6 @@ impl Journal<'_> {
             self.link(feed, held.transaction, identifier)?;
             let held = Held {
                 removed_at: None,
-                ended_by: None,
                 ..held
             };
             self.update(&held, reported)?;
