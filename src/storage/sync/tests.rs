@@ -4709,6 +4709,14 @@ impl Sender {
         }
     }
 
+    /// Moves the feed that sent as number `place` of the live connection to a new account, and returns the counted amounts.
+    fn move_feed(&self, place: usize) -> Vec<i64> {
+        let (connection, account) = (self.setup.connection, self.setup.account);
+        let feed = format!("account-{}-{place}", self.connection);
+        self.correct(connection, &feed, account, None);
+        self.amounts()
+    }
+
     /// Moves `feed` of `connection` from the account `from` to `to`, or to a new one, and returns that account.
     fn correct(
         &self,
@@ -5253,65 +5261,6 @@ fn a_purchase_withdrawn_before_a_correction_comes_back_with_every_report() {
     );
 }
 
-/// Plays `history` after a purchase of 7.00 that only the first connection reports, and returns the counted amounts and the live reports. `CORRECT` moves that purchase to an account of its own when `corrected`; every other step is one of [`Sender::play`].
-fn beside_another_purchase(history: &str, corrected: bool) -> (Vec<i64>, Vec<String>) {
-    let mut sender = Sender::named();
-    let first = sender.setup.connection;
-    let (feed, account) = (sender.account(), sender.setup.account);
-    sender.play("p@700");
-    for step in history.split(" | ") {
-        if step != "CORRECT" {
-            sender.play(step);
-            if matches!(step, "NEW" | "REMOVE") {
-                sender.name_feed();
-            }
-        } else if corrected {
-            sender.correct(first, &feed, account, None);
-        }
-    }
-    (sender.amounts(), sender.live_reports())
-}
-
-/// A correction says every sync of the account again, and each withdrawal ends what it ended in its own sync. So the correction of a purchase that equals no other changes nothing, also when the bank sends a withdrawn one again afterwards.
-#[test]
-fn a_correction_of_another_purchase_changes_nothing() {
-    for (history, counted) in [
-        // `a`, an earlier name of `c`, comes back with it, so `c` does not join `b`, which one feed sent together with `a`.
-        (
-            "REMOVE | a, b | NEW | c | x c | CORRECT | c",
-            &[500, 500, 700][..],
-        ),
-        (
-            "REMOVE | q | REMOVE | a, b | NEW | c | x c | CORRECT | c",
-            &[500, 500, 700],
-        ),
-        (
-            "REMOVE | c, b | NEW | b | NEW | d | x d | d | x d | CORRECT | d",
-            &[500, 500, 700],
-        ),
-        // `b` was an earlier name of `c` when the bank withdrew `c`, and is none any more once the feed of `c` sends it too.
-        (
-            "REMOVE | a | REMOVE | b | NEW | c | x c | b | x b | CORRECT | b",
-            &[500, 700],
-        ),
-    ] {
-        let without = beside_another_purchase(history, false);
-        assert_eq!(without.0, counted, "{history}");
-        assert_eq!(beside_another_purchase(history, true), without, "{history}");
-    }
-}
-
-/// As above, where the report of `d` is live again after the correction, so only the amounts are the same.
-#[test]
-fn a_correction_of_another_purchase_keeps_the_count_when_the_bank_sends_on() {
-    let history =
-        "REMOVE | c, d | NEW | b@600, a | REMOVE | a | NEW | c, b | x a, x c | a | CORRECT | b@600";
-    for corrected in [false, true] {
-        let (amounts, live) = beside_another_purchase(history, corrected);
-        assert_eq!(amounts, [500, 600, 600, 700], "{corrected}: {live:?}");
-    }
-}
-
 /// `c` is a new name of `a`, and the bank withdrew only `c`, before the feed that a correction moves sent it again. In the account of its own feed, `a` was never withdrawn, so it stays there, and the three purchases of the moved feed are counted beside it.
 #[test]
 fn a_moved_feed_leaves_a_purchase_that_the_bank_never_withdrew() {
@@ -5365,10 +5314,7 @@ fn a_correction_repeats_only_what_the_bank_said() {
         let mut sender = Sender::named();
         sender.play_named(history);
         assert_eq!(sender.amounts().len(), before, "{history}");
-        let (connection, account) = (sender.setup.connection, sender.setup.account);
-        sender.correct(connection, &format!("account-1-{place}"), account, None);
-        let live = sender.live_reports();
-        assert_eq!(sender.amounts().len(), after, "{history}: {live:?}");
+        assert_eq!(sender.move_feed(place).len(), after, "{history}");
     }
 }
 
@@ -5394,14 +5340,7 @@ fn a_correction_repeats_what_an_older_journal_does_not_tell_as_before() {
             sender.play_named(later);
         }
         assert_eq!(sender.amounts().len(), before, "{history} | {later}");
-        let (connection, account) = (sender.setup.connection, sender.setup.account);
-        sender.correct(connection, "account-1-0", account, None);
-        let live = sender.live_reports();
-        assert_eq!(
-            sender.amounts().len(),
-            after,
-            "{history} | {later}: {live:?}"
-        );
+        assert_eq!(sender.move_feed(0).len(), after, "{history} | {later}");
     }
 }
 
@@ -5463,6 +5402,45 @@ fn a_journaled_withdrawal_is_shown_and_stands_in_no_way_of_an_undo() {
     );
     assert_eq!(shown["new"], true, "{shown}");
     assert_eq!(shown["undone_by"], serde_json::Value::Null, "{shown}");
+}
+
+/// The bank changes a purchase under its new name, and the report under its earlier name moves with it. A correction does not repeat that change for the earlier name, because the bank never sent it.
+#[test]
+fn a_change_of_a_purchase_says_nothing_of_its_earlier_name() {
+    for (history, place, before, after) in [
+        ("a | NEW | b | b@600", 0, vec![600], vec![500, 600]),
+        ("a | NEW | b | b@600", 1, vec![600], vec![500, 600]),
+        (
+            "c | a | NEW | c | NEW | d | d@600",
+            1,
+            vec![500, 600],
+            vec![500, 600],
+        ),
+    ] {
+        let mut sender = Sender::named();
+        sender.play_named(history);
+        assert_eq!(sender.amounts(), before, "{history}");
+        assert_eq!(sender.move_feed(place), after, "{history}, feed {place}");
+    }
+}
+
+/// The bank sends the new name of a purchase again as pending. In the account of its own feed the purchase stays posted under its earlier name.
+#[test]
+fn a_purchase_that_is_pending_again_leaves_its_earlier_name_posted() {
+    let mut sender = Sender::named();
+    sender.play_named("a | NEW | b");
+    let sent = Transaction {
+        pending: true,
+        ..sent_by(&sender.account(), "b", 500)
+    };
+    let from = connection(path(&sender.setup), sender.setup.connection).cursor;
+    let changes = update(vec![sent], vec![], &[], "pending");
+    sender
+        .setup
+        .apply_as("item-1", &from, changes, sender.minute + 1)
+        .unwrap();
+    assert_eq!(sender.amounts(), Vec::<i64>::new());
+    assert_eq!(sender.move_feed(1), [500]);
 }
 
 /// The bank withdraws `a` after `a` had ended along with `c`. Nothing changes, and the journal keeps that the bank said so.

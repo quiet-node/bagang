@@ -8,7 +8,7 @@ use crate::storage::sign_in::NewAccount;
 use crate::storage::undo::{Category, parse_category};
 use crate::storage::{Account, AccountId, CategoryId, Reader, StorageError};
 use rusqlite::{Connection, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One account a bank reports, the stored account it belongs to, and the stored accounts it may belong to instead.
@@ -48,6 +48,9 @@ impl Corrected {
 /// One purchase of one feed: the place of the feed in [`History::feeds`], and the provider's identifier for the purchase.
 type Reported = (usize, String);
 
+/// One purchase of a connection, whichever of its feeds reported it, by the provider's identifier.
+type Purchased = (ConnectionId, String);
+
 /// Whose purchase a category was set on: one that a feed reports, or the one that a file reports on a transaction.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Reporter {
@@ -55,8 +58,8 @@ enum Reporter {
     File(i64),
 }
 
-/// One choice of a category: the transaction it was first set on, and what set it there. One batch or one rule makes a choice for each transaction it sets. It stays the same choice wherever it is carried, and when a merge or its rule gives it another category.
-type Choice = (i64, Setter);
+/// One choice of a category: the transaction it was first set on, what set it there, and the batch that did. One batch or one rule makes a choice for each transaction it sets, and a rule makes another one when it sets the transaction again. It stays the same choice wherever it is carried, and when a merge or its rule gives it another category.
+type Choice = (i64, Setter, i64);
 
 /// What a correction gives a transaction: the transaction the category was set on, the category, and the choice behind it.
 type Given = (i64, Category, Option<Choice>);
@@ -88,6 +91,14 @@ struct Recategorized {
     from: Option<i64>,
     old: Category,
     new: Category,
+}
+
+/// A category that a batch took from a transaction, by what had set it there, with the choice behind it.
+struct Replaced {
+    transaction: i64,
+    /// The choice behind the category that the transaction got instead, if it got one.
+    new: Option<Choice>,
+    old: (Setter, Choice),
 }
 
 /// What a feed said of a purchase in one sync: its bank facts, or that it is gone.
@@ -140,6 +151,8 @@ struct History {
     described: BTreeMap<FeedKey, (String, Option<String>)>,
     /// The feed each account row names, a connection and the provider's identifier for the account: a live one.
     named: BTreeMap<i64, (Value, Value)>,
+    /// The feeds that the account rows named from each batch on that changed one.
+    live_feeds: BTreeMap<i64, Vec<FeedKey>>,
     /// The batch that removed each removed connection.
     removed: BTreeMap<ConnectionId, i64>,
     /// Each transaction's bank facts, under their journal names.
@@ -156,13 +169,15 @@ struct History {
     shown: BTreeMap<i64, (CategoryId, Setter)>,
     /// The choice behind each category that a transaction shows or showed, by the transaction and what set the category there.
     choices: BTreeMap<(i64, Setter), Choice>,
+    /// The categories that each batch replaced.
+    replaced: BTreeMap<i64, Vec<Replaced>>,
+    /// The batch that each undo took back.
+    undoes: BTreeMap<i64, i64>,
     /// What was said last under each of a connection's identifiers, and the feed that said it.
     said: BTreeMap<(ConnectionId, String), (usize, Option<Facts>)>,
     /// Everything the feeds said, in the order of the syncs.
     statements: Vec<Statement>,
-    /// Whether the journal tells by now what ended a report, as it does since upgrade step 23.
-    tells: bool,
-    /// The names whose end was read before that: whether the bank said it is not known.
+    /// The names said last to be gone in a sync from before upgrade step 23, whose entries do not tell whether the bank said so.
     untold: BTreeSet<(ConnectionId, String)>,
 }
 
@@ -176,8 +191,8 @@ struct Step {
     before: BTreeMap<Reported, Option<i64>>,
     /// Each ended report, with the account that held its transaction then.
     left: BTreeMap<Reported, Option<i64>>,
-    /// The reports that the withdrawal of another name ended.
-    along: BTreeSet<Reported>,
+    /// Whether the bank itself withdrew each ended report, or another name of its purchase. Entries from before upgrade step 23 do not tell.
+    itself: BTreeMap<Reported, bool>,
     /// The transactions that got other facts.
     changed: BTreeSet<i64>,
     /// The changes of categories, in their order.
@@ -215,6 +230,40 @@ impl History {
             connection: *connection,
             account,
         }
+    }
+
+    /// The purchase that a feed reported.
+    fn purchased(&self, (place, identifier): &Reported) -> Purchased {
+        (self.feeds[*place].0, identifier.clone())
+    }
+
+    /// The purchases that a correction of `feed` concerns: those the feed ever reported, and in turn each one that ever had the amount and the date of one of them (ADR-0006 decision 14). No other purchase can be taken for one of these, so its reports stay as they are.
+    fn concerned(&self, feed: Feed<'_>) -> BTreeSet<Purchased> {
+        let mut equal: BTreeMap<_, Vec<Purchased>> = BTreeMap::new();
+        let mut had: BTreeMap<Purchased, Vec<_>> = BTreeMap::new();
+        for statement in &self.statements {
+            if let Some(facts) = &statement.facts {
+                let (purchased, had_then) = (
+                    self.purchased(&statement.reported),
+                    (facts.amount, facts.posted_date.as_str()),
+                );
+                equal.entry(had_then).or_default().push(purchased.clone());
+                had.entry(purchased).or_default().push(had_then);
+            }
+        }
+        let reported = self
+            .last
+            .keys()
+            .filter(|reported| self.feed(reported.0) == feed);
+        let mut found: Vec<_> = reported.map(|reported| self.purchased(reported)).collect();
+        let mut concerned = BTreeSet::new();
+        while let Some(purchased) = found.pop() {
+            for facts in had.remove(&purchased).into_iter().flatten() {
+                found.extend(equal.remove(&facts).into_iter().flatten());
+            }
+            concerned.insert(purchased);
+        }
+        concerned
     }
 
     /// The bank of `connection`.
@@ -282,6 +331,17 @@ impl History {
         removed.map(|(connection, _)| *connection).collect()
     }
 
+    /// The provider accounts that the account rows of `connection` named in `batch`, as a JSON list.
+    fn live_then(&self, connection: ConnectionId, batch: i64) -> String {
+        let feeds = self.live_feeds.range(..=batch).next_back();
+        let feeds = feeds.into_iter().flat_map(|(_, feeds)| feeds);
+        let live: Vec<&str> = feeds
+            .filter(|(of, _)| *of == connection)
+            .map(|(_, account)| account.as_str())
+            .collect();
+        json!(live).to_string()
+    }
+
     /// The account that holds `transaction` now.
     fn held(&self, transaction: i64) -> Option<i64> {
         self.transactions.get(&transaction)?["account"].as_i64()
@@ -311,17 +371,9 @@ impl History {
         step.before.entry(reported).or_insert(before);
     }
 
-    /// Reads the entry of a link that the withdrawal of a report ended, one of `another` name or its own.
-    fn ended_by(&mut self, step: &mut Step, reported: Reported, another: bool) {
-        self.tells = true;
-        if another {
-            step.along.insert(reported);
-        }
-    }
-
     /// Reads the entry of a link whose name the bank withdrew after the withdrawal of another one had ended it.
     fn withdrawn(&self, step: &mut Step, reported: Reported, transaction: i64) {
-        step.along.remove(&reported);
+        step.itself.insert(reported.clone(), true);
         step.left.insert(reported, self.held(transaction));
     }
 
@@ -388,6 +440,7 @@ impl History {
         if let Some(connection) = step.removed {
             self.removed.insert(connection, step.batch);
         }
+        let renamed = !step.named.is_empty();
         for account in std::mem::take(&mut step.named) {
             let feed = self
                 .named
@@ -396,6 +449,11 @@ impl History {
             if let Some(feed) = feed {
                 self.hold(feed, AccountId(account));
             }
+        }
+        if renamed {
+            let named = self.named.values();
+            let feeds = named.filter_map(|(connection, provider)| feed_of(connection, provider));
+            self.live_feeds.insert(step.batch, feeds.collect());
         }
         self.note_categories(&step);
         if step.operation != Operation::ProviderSync.name() {
@@ -420,10 +478,11 @@ impl History {
             }
             let facts = stored.map(facts).transpose()?;
             let name = (self.feeds[reported.0].0, reported.1.clone());
+            let itself = step.itself.get(&reported).copied();
             let went_along = if facts.is_some() {
-                self.tells && self.replaced(reported.0) && !self.untold.contains(&name)
+                self.replaced(reported.0) && !self.untold.contains(&name)
             } else {
-                step.along.contains(&reported)
+                itself == Some(false)
             };
             if went_along {
                 continue;
@@ -431,7 +490,7 @@ impl History {
             let said = (reported.0, facts.clone());
             let known = self.said.get(&name);
             if known.map_or(facts.is_some(), |known| *known != said) {
-                if facts.is_none() && !self.tells {
+                if facts.is_none() && itself.is_none() {
                     self.untold.insert(name.clone());
                 } else {
                     self.untold.remove(&name);
@@ -475,11 +534,24 @@ impl History {
         }
         for change in &step.categories {
             let transaction = change.transaction;
-            let Some(new) = change.new else {
-                // The undo of an exclusion takes back what the exclusion carried. What was set stays, as an undo can itself be undone.
+            let choice = change.new.map(|(_, new)| self.whose(step, change, new));
+            if let Some((_, old)) = change.old {
+                let replaced = Replaced {
+                    transaction,
+                    new: choice,
+                    old: (old, self.choice(transaction, old)),
+                };
+                self.replaced.entry(step.batch).or_default().push(replaced);
+            }
+            let Some((new, choice)) = change.new.zip(choice) else {
+                // The undo of an exclusion takes back what the exclusion carried, with everything that came along. What was set stays, as an undo can itself be undone.
                 if !step.corrects() {
+                    let taken = change.old.map(|(_, old)| self.choice(transaction, old));
+                    let carried = |set: &SetCategory| set.carried && Some(set.choice) == taken;
                     for reporter in self.purchases(transaction) {
-                        if let Some(sets) = self.set.get_mut(&reporter) {
+                        if let Some(sets) = self.set.get_mut(&reporter)
+                            && sets.iter().any(carried)
+                        {
                             sets.retain(|set| !set.carried);
                         }
                     }
@@ -487,7 +559,6 @@ impl History {
                 self.shown.remove(&transaction);
                 continue;
             };
-            let choice = self.chosen(step, change, new);
             if !step.corrects() {
                 self.set_category(step, change, new, choice);
             }
@@ -496,27 +567,51 @@ impl History {
         }
     }
 
-    /// The choice behind the category `new` that `change` gave its transaction.
-    fn chosen(&self, step: &Step, change: &Recategorized, new: (CategoryId, Setter)) -> Choice {
+    /// The choice behind the category that `change` gave its transaction by `setter`. A choice belongs to the purchase it was made on, never to the transaction that shows it, so what the transaction, or the one the category came from, showed at another time does not tell it (ADR-0006 decision 14).
+    fn whose(&self, step: &Step, change: &Recategorized, setter: Setter) -> Choice {
         let transaction = change.transaction;
-        let origin = change.from.unwrap_or(transaction);
         if step.corrects() {
+            let origin = change.from.unwrap_or(transaction);
             let there = self.purchases(transaction);
             let mut sets = there.iter().filter_map(|on| self.set.get(on)).flatten();
-            let brought = sets.find(|set| (set.transaction, set.setter) == (origin, new.1));
-            return brought.map_or((origin, new.1), |set| set.choice);
+            let brought = sets.find(|set| (set.transaction, set.setter) == (origin, setter));
+            return brought.map_or((origin, setter, step.batch), |set| set.choice);
         }
-        let setter = match change.old {
-            Some((_, merged)) if step.merges() => merged,
-            _ => new.1,
-        };
-        // A transaction that follows the one its category was carried from gets the choice of that one. Otherwise it shows again what it showed before, and the other one can have the category of another purchase by now.
-        let follows = change
+        // A merge, and another category for a rule, change the category of a choice and not whose it is.
+        if let Some((_, old)) = change.old
+            && (step.merges() || old == setter)
+        {
+            return self.choice(transaction, old);
+        }
+        let undone = self.undoes.get(&step.batch);
+        if let Some(choice) = undone.and_then(|undone| self.given_back(*undone, change, setter)) {
+            return choice;
+        }
+        let from = change.from.map(|from| self.choice(from, setter));
+        from.unwrap_or((transaction, setter, step.batch))
+    }
+
+    /// The choice behind the category of `setter` that the undo of the batch `undone` gives back by `change`: the one that this batch replaced by the choice shown until now, or, when an undo stands for what had set that one, the one that was replaced before it.
+    fn given_back(&self, undone: i64, change: &Recategorized, setter: Setter) -> Option<Choice> {
+        let shown = change
             .old
-            .is_some_and(|(_, old)| self.choice(transaction, old) == self.choice(origin, old));
-        let known = self.choices.get(&(transaction, setter));
-        let known = known.filter(|_| !follows).copied();
-        known.unwrap_or_else(|| self.choice(origin, setter))
+            .map(|(_, old)| self.choice(change.transaction, old));
+        // One batch can replace several categories by one choice, or by none, each on its own transaction.
+        let mut old = self
+            .replaced
+            .get(&undone)?
+            .iter()
+            .filter(|replaced| replaced.new == shown)
+            .min_by_key(|replaced| replaced.transaction != change.transaction)?
+            .old;
+        while old.0 != setter {
+            let Setter::Batch(batch) = old.0 else {
+                return None;
+            };
+            let mut before = self.replaced.get(&batch.0)?.iter();
+            old = before.find(|replaced| replaced.new == Some(old.1))?.old;
+        }
+        Some(old.1)
     }
 
     /// Notes the category `new` of `choice` that `step` gave a transaction. A category that is carried comes with everything set before it, unless a purchase there has it already. A merge counts for the purchases that have the merged category. The undo of a batch and another category for a rule set nothing: what was set is read as it stands (see [`Journal::own_category`]).
@@ -564,7 +659,7 @@ impl History {
     /// The choice behind the category that `transaction` shows by `setter`.
     fn choice(&self, transaction: i64, setter: Setter) -> Choice {
         let known = self.choices.get(&(transaction, setter)).copied();
-        known.unwrap_or((transaction, setter))
+        known.unwrap_or((transaction, setter, 0))
     }
 
     /// Whether `choice` was made for the purchase of `reporter`.
@@ -860,7 +955,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Says again what the feeds of the accounts `from` and `to` said, with `feed` as one of `to`, and what those of each account said that the bank moved a purchase of these to or from: every report of theirs ends, and what they said is repeated in the order of the syncs, by the rules of a sync, each statement judged by the connections that were removed by then (ADR-0006 decisions 6 and 14). Returns the other accounts that may have reported a purchase of these, as [`History::unsure`] says.
+    /// Says again what the feeds of the accounts `from` and `to` said, with `feed` as one of `to`, and what those of each account said that the bank moved a purchase of these to or from: every report of theirs ends, and what they said is repeated in the order of the syncs, by the rules of a sync, each statement judged by the connections that were removed by then (ADR-0006 decisions 6 and 14). A purchase that the correction does not concern keeps its reports (see [`History::concerned`]). Returns the other accounts that may have reported a purchase of these, as [`History::unsure`] says.
     fn replay(
         &mut self,
         feed: Feed<'_>,
@@ -875,11 +970,12 @@ impl Journal<'_> {
                 history.holder(&history.feeds[place])
             }
         };
-        let name = |(place, identifier): &Reported| (history.feeds[*place].0, identifier.clone());
         let mut holders: BTreeMap<_, BTreeSet<AccountId>> = BTreeMap::new();
         for statement in &history.statements {
             let held = holder(statement.reported.0);
-            let holders = holders.entry(name(&statement.reported)).or_default();
+            let holders = holders
+                .entry(history.purchased(&statement.reported))
+                .or_default();
             holders.extend(held);
         }
         let mut accounts = BTreeSet::from([from, to]);
@@ -895,7 +991,10 @@ impl Journal<'_> {
             }
         }
         let account = |place: usize| holder(place).filter(|held| accounts.contains(held));
-        let moves = |reported: &Reported| account(reported.0).is_some();
+        let concerned = history.concerned(feed);
+        let moves = |reported: &Reported| {
+            account(reported.0).is_some() && concerned.contains(&history.purchased(reported))
+        };
 
         let old: BTreeMap<&Reported, i64> = history
             .last
@@ -921,13 +1020,15 @@ impl Journal<'_> {
             })
             .collect();
         for sync in said.chunk_by(|(.., one), (.., next)| one.batch == next.batch) {
-            let (.., first) = sync[0];
+            let (said_by, _, first) = sync[0];
             let removed = history.removed_before(first.batch);
             self.end_with_removals(&removed, &mut gone, start)?;
             self.now = first.time;
             self.removed_then = Some(removed);
+            self.live_then = Some(history.live_then(said_by.connection, first.batch));
             self.say_again(sync, start, &mut touched)?;
             self.now = now;
+            self.live_then = None;
         }
         let removed = history.removed_before(i64::MAX);
         self.end_with_removals(&removed, &mut gone, start)?;
@@ -971,11 +1072,8 @@ impl Journal<'_> {
             .filter(|(.., statement)| statement.facts.is_none())
             .map(|(.., statement)| statement.reported.1.as_str());
         for identifier in self.later_names_first(connection, withdrawn)? {
-            let held = self.held(connection, None, identifier)?;
-            if let Some(held) = held.filter(|held| held.removed_at.is_none()) {
-                let decided = Some(held.transaction);
-                self.end_reports(connection, identifier, held.link, decided)?;
-                changed.insert(held.facts.purchase());
+            if let Some(purchase) = self.withdraw(connection, identifier)? {
+                changed.insert(purchase);
             }
         }
         for (feed, account, statement) in sync {
@@ -1295,13 +1393,20 @@ fn history(conn: &Connection) -> Result<History, StorageError> {
         let rows = statement.query_map([], |row| Ok((ConnectionId(row.get(0)?), row.get(1)?)))?;
         history.feeds = rows.collect::<Result<_, _>>()?;
     }
+    {
+        let mut statement = conn.prepare(
+            "SELECT undone_by_batch_id, id FROM batches WHERE undone_by_batch_id IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        history.undoes = rows.collect::<Result<_, _>>()?;
+    }
     let places: BTreeMap<FeedKey, usize> = history.feeds.iter().cloned().zip(0..).collect();
     let mut statement = conn.prepare(
         "SELECT entries.batch_id, batches.operation, batches.created_at,
              coalesce(links.transaction_id, entries.transaction_id), entries.field, entries.new_value,
              links.provider_connection_id, links.provider_account, links.source_identifier, entries.account_id,
              entries.provider_connection_id, entries.old_value,
-             withdrawn.source_identifier IS NOT links.source_identifier
+             withdrawn.source_identifier IS links.source_identifier
          FROM journal_entries AS entries
          JOIN batches ON batches.id = entries.batch_id
          LEFT JOIN transaction_links AS links ON links.id = entries.transaction_link_id
@@ -1340,7 +1445,7 @@ fn history(conn: &Connection) -> Result<History, StorageError> {
                 let ended = field.is_some() && !new.is_null();
                 match field.as_deref() {
                     Some("ended_by") if ended => {
-                        history.ended_by(&mut step, reported, row.get(12)?);
+                        step.itself.insert(reported, row.get(12)?);
                     }
                     Some("ended_by") => {}
                     Some("withdrawn") => history.withdrawn(&mut step, reported, transaction),
