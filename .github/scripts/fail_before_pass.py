@@ -196,7 +196,7 @@ def render_table(rows):
     lines = ["| test | old | head | panic on old | result |", "|---|---|---|---|---|"]
     for name, old, head, panic, result in rows:
         lines.append(f"| {name} | {'/'.join(old)} | {'/'.join(head)} | {panic or '-'} | {result or 'ok'} |")
-    return "\n".join(lines)
+    return plain("\n".join(lines))
 
 
 def run(command, cwd, env=None, check=False, timeout=None):
@@ -227,12 +227,17 @@ def quoted(word):
     ) + "'"
 
 
+def plain(text):
+    """Return text with no `##[`, which GitHub reads as a command anywhere in a line."""
+    return text.replace("##[", "#\\#[")
+
+
 def inert(text):
     """Return text so that no line after its first starts a command that GitHub would run.
 
     What a tool prints can hold a file name of the pull request, and a line break in that name.
     """
-    return "\n| ".join(text.splitlines()).replace("##[", "#\\#[")
+    return plain("\n| ".join(text.splitlines()))
 
 
 def shown(cwd, command, target_dir=None):
@@ -490,7 +495,7 @@ def main():
             return 0
         added = added_should_panic(git(repo, "diff", "-U0", f"{merge_base}...{head}", "--", "src", "tests"))
         if added:
-            print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + "; ".join(added))
+            print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + plain("; ".join(added)))
             return 1
         # The head and the old side build in separate target directories: a test that runs a
         # binary of the crate (CARGO_BIN_EXE_<name>) has the path of that side's binary built in.
@@ -585,7 +590,7 @@ def main():
                     again = run_twice(binaries, label, name, old_dir)
                     commands.append(f"old run: {shown(old_dir, test_command(binaries[label], name))}")
                     if {verdict for verdict, _ in again} != {"fail"}:
-                        print(f"{label} {name} does not fail with the documents as {commit} has them.")
+                        print(plain(f"{label} {name} does not fail with the documents as {commit} has them."))
                         old_runs[label, name] = again
         guards = guard_tests(body)
         rows, failed = [], False

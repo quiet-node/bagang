@@ -274,6 +274,9 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": IGNORED_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "the old side's verdict is ignored"),
     ("an added should_panic",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an added should_panic whose expected message holds a GitHub command is printed as plain text",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("[should_panic]", '[should_panic(expected = "##[error]x")]')}],
+     {"PR_BRANCH": "fix/1-add"}, 1, 'Lines: #[should_panic(expected = "#\\#[error]x")]'),
     ("a pull request with no new test",
      [{"src/lib.rs": FIXED_LIB}], {"PR_BRANCH": "fix/1-add"}, 1, "adds no test"),
     ("head tests that do not compile on old code, with no stub commit",
@@ -582,6 +585,21 @@ MERGE_CASES = [
 ]
 
 # Each case: name, base files, commits on the branch, environment, expected exit code, pattern the output must match.
+# A test target with its own harness lists a name and prints a panic message that each hold `##[`.
+CUSTOM_BASE = {**BASE, "Cargo.toml": CARGO_TOML + '\n[[test]]\nname = "custom"\nharness = false\n', "tests/custom.rs": "fn main() {}\n"}
+CUSTOM_TEST = '''fn main() {
+    if std::env::args().any(|arg| arg == "--list") {
+        println!("##[error]name: test");
+    } else if demo::add(2, 3) == 5 {
+        println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+    } else {
+        println!("panicked at tests/custom.rs:1:1:\\n##[error]message");
+        println!("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out");
+        std::process::exit(101);
+    }
+}
+'''
+
 BASE_CASES = [
     ("a CLI fix proved by an integration test that runs the binary",
      BIN_BASE, [{"src/main.rs": BIN_FIXED, "tests/cli.rs": BIN_PRINTS}], {"PR_BRANCH": "fix/1-cli"}, 0, "| fail/fail | pass/pass |"),
@@ -606,6 +624,9 @@ BASE_CASES = [
     ("a build script that deletes the .git file of the old side does not stop the second attempt",
      {**BASE, "build.rs": BUILD_SCRIPT % 'std::fs::remove_file(".git").unwrap();'},
      STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub"}, 0, "| fail/fail | pass/pass |"),
+    ("a test name and a panic message that hold a GitHub command are printed as plain text", CUSTOM_BASE,
+     [{"src/lib.rs": FIXED_LIB, "tests/custom.rs": CUSTOM_TEST}], {"PR_BRANCH": "fix/1-add"}, 0,
+     r"| test:custom #\#[error]name | fail/fail | pass/pass | #\#[error]message | ok |"),
 ]
 
 
@@ -805,7 +826,7 @@ def main():
     for name, base_files, commits, environment, expected, text in BASE_CASES:
         total += 1
         code, output = run_case(commits, environment, base_files=base_files, timeout=300)
-        ok = code == expected and text in output
+        ok = code == expected and text in output and "##[" not in output
         print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
         if not ok:
             failures += 1
