@@ -340,11 +340,14 @@ def fresh_worktree(repo, folder, commit):
     folder.require()
     if os.path.lexists(directory):
         directory.rename(f"{directory}-{time.time_ns()}")
+    if os.path.islink(directory.with_name("old-target")):
+        raise CheckError(f"a link is in place of {directory.with_name('old-target')}, the folder for the old side's builds")
     # Forced twice, git replaces the first record whose path leads to this directory, also a locked one. That is its
-    # record of the last checkout, unless built code put a link at the path of another worktree.
+    # record of the last checkout, unless built code put a link at the path of another worktree. Git can be set to
+    # ignore upper and lower case there.
     for field in git_fields(repo, "worktree", "list", "--porcelain", "-z"):
         path = field.removeprefix("worktree ")
-        if path not in (field, str(directory)) and os.path.realpath(path) == str(directory):
+        if path not in (field, str(directory)) and os.path.realpath(path).casefold() == str(directory).casefold():
             raise CheckError(f"{path} leads to {directory}, so git could drop its record of the worktree there")
     git(repo, "worktree", "add", "--detach", "--force", "--force", str(directory), commit)
     return directory
@@ -603,4 +606,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # A character that the output cannot encode is printed escaped and does not end the script with an error.
+    sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())
