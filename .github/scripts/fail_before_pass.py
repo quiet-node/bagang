@@ -50,6 +50,9 @@ looks for that before each step that writes or deletes there: it stops with exit
 removal, leaves what is there and prints the warning. It does not notice a change between that look
 and the step.
 
+Each command that the script runs has its own process group. What is left in the group is killed when
+the command is over, before the next step. A process that left its group is not.
+
 The script needs Python 3.12 or later.
 
 Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request,
@@ -62,9 +65,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -83,6 +88,8 @@ TRIGGER_LABELS = frozenset({"bug", "money-loss"})
 SKIP_LABEL = "flaky-test"
 TOKENS = ("GH_TOKEN", "GITHUB_TOKEN")
 REFUSED_OLD = frozenset({"absent", "ignored", "crashed", "unimplemented"})
+# The signals that stop the script. Each command has its own process group, so the script passes them on.
+STOP_SIGNALS = (signal.SIGHUP, signal.SIGQUIT, signal.SIGTERM)
 
 
 class CheckError(Exception):
@@ -201,15 +208,63 @@ def render_table(rows):
     return plain("\n".join(lines))
 
 
+def end_group(process):
+    """Kill what is left of the process group that process started."""
+    with contextlib.suppress(OSError):  # No process is left.
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+def run_to_end(command, cwd, input=None, timeout=None, **options):
+    """Run a command and return the completed process, with nothing left running in its process group.
+
+    The group is killed when the command ends, also when a process that it left keeps the output open,
+    when the command runs past timeout seconds, and when a signal stops the script.
+    """
+    process = None
+
+    def stop(signum, _frame):
+        if process:
+            end_group(process)
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    def end_when_over():
+        process.wait()
+        end_group(process)
+
+    previous = {number: signal.signal(number, stop) for number in STOP_SIGNALS if signal.getsignal(number) != signal.SIG_IGN}
+    try:
+        with subprocess.Popen(
+            command, cwd=cwd, stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, process_group=0, **options,
+        ) as process:
+            watcher = threading.Thread(target=end_when_over)
+            watcher.start()
+            try:
+                output, errors = process.communicate(input, timeout)
+            finally:
+                end_group(process)
+                process.kill()  # A command that left its group.
+                watcher.join()
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+    return subprocess.CompletedProcess(command, process.returncode, output, errors)
+
+
+def output_of(command, cwd):
+    """Return the bytes that the command prints, raising subprocess.CalledProcessError when it fails."""
+    result = run_to_end(command, cwd)
+    result.check_returncode()
+    return result.stdout
+
+
 def run(command, cwd, env=None, check=False, timeout=None):
     """Run a command and return the completed process, text decoded leniently.
 
     A command that runs past timeout seconds is killed and raises subprocess.TimeoutExpired.
     """
-    result = subprocess.run(
-        command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        env=env, timeout=timeout,
-    )
+    result = run_to_end(command, cwd, timeout=timeout, env=env, text=True, encoding="utf-8", errors="replace")
     if check and result.returncode != 0:
         raise CheckError(f"`{' '.join(command)}` failed: {result.stdout}{result.stderr}")
     return result
@@ -265,7 +320,7 @@ def git(cwd, *args):
 
 def git_fields(cwd, *args):
     """Run git in cwd with its -z option among args and return the fields it prints, each file name exact."""
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    result = run_to_end(["git", *args], cwd)
     if result.returncode != 0:
         raise CheckError(f"`{' '.join(['git', *args])}` failed: {result.stderr.decode('utf-8', 'replace')}")
     return os.fsdecode(result.stdout).split("\0")[:-1]
@@ -450,7 +505,7 @@ def copy_head_tests(repo, head, directory):
         if TEST_FILES.match(path):
             target = checkout_path(directory, path)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(subprocess.run(["git", "show", f"{head}:{path}"], cwd=repo, capture_output=True, check=True).stdout)
+            target.write_bytes(output_of(["git", "show", f"{head}:{path}"], repo))
             if path == "src/tests.rs" or (path.startswith("src/") and path.endswith("/tests.rs")):
                 declare_tests_module(directory, path)
 
@@ -470,11 +525,11 @@ def apply_first_commit(repo, commit, directory):
     it. Raises BuildError when they do not apply.
     """
     apply = ["git", "apply", "--3way"]
-    patch = subprocess.run(first_commit_diff(commit), cwd=repo, capture_output=True, check=True).stdout
+    patch = output_of(first_commit_diff(commit), repo)
     documents = {}
     if not patch:
         return apply, documents
-    if subprocess.run(apply, cwd=directory, input=patch, capture_output=True).returncode != 0:
+    if run_to_end(apply, directory, input=patch).returncode != 0:
         conflicts = git_fields(directory, "diff", "-z", "--name-only", "--diff-filter=U")
         # Each renamed file is three fields: the status, the old path, the new path.
         renames = git_fields(repo, *first_commit_diff(commit, "-z", "--name-status", "--diff-filter=R")[1:])
@@ -485,7 +540,7 @@ def apply_first_commit(repo, commit, directory):
             attributes.write(DOCUMENT_ATTRIBUTES)
             attributes.flush()
             apply = ["git", "-c", f"core.attributesFile={attributes.name}", "apply", "--3way"]
-            result = subprocess.run(apply, cwd=directory, input=patch, capture_output=True)
+            result = run_to_end(apply, directory, input=patch)
         if result.returncode != 0:
             output = (result.stdout + result.stderr).decode("utf-8", "replace")
             raise BuildError(f"its changes do not apply on the merge base: {output}")

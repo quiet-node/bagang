@@ -24,9 +24,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -119,6 +121,50 @@ def refusal_of_a_linked_parent(content):
         return ""
 
 
+def seconds_of_a_run(command):
+    """Return whether the check's run of the shell command returns within five seconds."""
+    start = time.monotonic()
+    fbp.run(["sh", "-c", command], TEMPORARY.name)
+    return time.monotonic() - start < 5
+
+
+def stopped_after_leaving_the_group():
+    """Return whether the time limit stops a command that moved to another process group."""
+    leave = "import os, time; os.setpgid(0, os.getpgid(os.getppid())); time.sleep(30)"
+    try:
+        fbp.run([sys.executable, "-c", leave], TEMPORARY.name, timeout=2)
+    except subprocess.TimeoutExpired:
+        return True
+    return False
+
+
+def command_ends_with(signum):
+    """Return whether the command that the script runs ends when its process group gets the signal."""
+    with tempfile.TemporaryDirectory() as folder:
+        started = Path(folder, "pid")
+        script = (
+            # A shell starts a background job with some of these signals ignored.
+            "import signal as s; s.signal(s.SIGINT, s.default_int_handler); "
+            "[s.signal(n, s.SIG_DFL) for n in (s.SIGHUP, s.SIGQUIT, s.SIGTERM)]; "
+            f"import sys; sys.path.insert(0, {str(CHECK.parent)!r}); import fail_before_pass as fbp; "
+            f"fbp.run(['sh', '-c', 'echo $$ > pid.new; mv pid.new pid; exec sleep 30'], {folder!r})"
+        )
+        process = subprocess.Popen([sys.executable, "-B", "-c", script], cwd=folder, start_new_session=True, stderr=subprocess.DEVNULL)
+        while not started.exists() and process.poll() is None:
+            time.sleep(0.05)
+        os.killpg(process.pid, signum)
+        process.wait(timeout=10)
+        command = int(started.read_text())
+        for _ in range(100):
+            try:
+                os.kill(command, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        os.kill(command, signal.SIGKILL)
+        return False
+
+
 PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
 
 # Each case: name, actual, expected.
@@ -126,6 +172,10 @@ UNIT_CASES = [
     *((f"a linked parent module {kind} is named and not read", refusal_of_a_linked_parent(content),
        "src/part.rs is a link in the old checkout, so the check does not read or write there")
       for kind, content in (("that is not text", b"\xff\xfe"), ("that declares the tests", b"mod tests;\n"))),
+    ("a command that ends does not wait for a process that keeps its output open", seconds_of_a_run("sleep 9 & exit 0"), True),
+    ("a command that left its process group is stopped at the time limit", stopped_after_leaving_the_group(), True),
+    *((f"the command ends when the script's process group gets {signum.name}", command_ends_with(signum), True)
+      for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)),
     ("the removal of a folder that is gone does nothing", removal_of_a_folder_that_is_gone(), None),
     ("the removal goes on when a file goes away under it", removal_while_a_file_goes(), True),
     ("a removal that fails in any way prints one harmless warning and raises nothing",
@@ -317,6 +367,30 @@ LINKS_THE_NEW_NAME = (
     'case "$*" in *"checkout -q "*GUIDE.md) /bin/ln -sf "${0%/*}/../other/old/README.md" MANUAL.md.link;'
     f' {REAL_GIT.removeprefix("exec ")} && /bin/mv -f MANUAL.md.link MANUAL.md; exit;; esac\n{REAL_GIT}'
 )
+
+# Processes that a command leaves running, each with its output away from the command's. The first waits until the old
+# checkout is moved and puts a link in place of the temporary folder. The second is left by a git filter that `git apply`
+# runs, waits until git is over, and puts a link in place of src/.
+LEFT = "</dev/null >/dev/null 2>&1 &"
+
+
+LEFT_BY_A_BUILD = once(
+    'folder="${PWD%/*}"; other="${0%/*}/../other/old"\n'
+    '( while [ -e "$folder/old" ]; do :; done; /bin/mv "$folder" "$folder-aside"; /bin/ln -s "$other" "$folder" ) '
+    f"{LEFT} :"
+)
+CLEAN_FILTER = (
+    "/bin/cat; ( while kill -0 $PPID 2>/dev/null; do :; done; "
+    f"/bin/mkdir ../once && /bin/mv src ../aside && /bin/ln -s ../../../other/old/src src ) {LEFT}"
+)
+LEFT_BY_GIT_APPLY = once(
+    f'git -C "${{0%/*}}/../repo" config filter.x.clean {shlex.quote(CLEAN_FILTER)}\n'
+    '  echo "src/lib.rs filter=x" > "${0%/*}/../repo/.git/info/attributes"'
+)
+# The git command after each of the two takes half a second longer, as on a busy machine.
+SLOW_GIT = f'case "$1 $2" in "worktree add"|ls-tree*) /bin/sleep 0.5;; esac\n{REAL_GIT}'
+# A test that leaves a process with the test's output open.
+LEAVING_TEST = TESTS + '\n#[test]\nfn adds_two_numbers() {\n    std::process::Command::new("sleep").arg("60").spawn().unwrap();\n    assert_eq!(add(2, 3), 5);\n}\n'
 # A first commit that tracks a link in place of a folder, then the fix, with a real folder and its tests there.
 PART_LINKED_THEN_FIX = [
     {"src/lib.rs": "pub mod part;\n" + LIB, "src/part": LINK_TO_SRC},
@@ -483,6 +557,15 @@ E2E_CASES = [
     ("a removal leaves the mode of what a hard link and a link in the temporary folder name",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
      {"PR_BRANCH": "fix/1-add", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD, LOCKED_LINKS))}},
+     0, "| fail/fail | pass/pass |"),
+    ("a process that a build leaves running is ended before the next step", STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": SLOW_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, LEFT_BY_A_BUILD))}},
+     0, "| fail/fail | pass/pass |"),
+    ("a process that a filter of git leaves running is ended before the next step", STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": SLOW_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, LEFT_BY_GIT_APPLY))}},
+     0, "| fail/fail | pass/pass |"),
+    ("a passing test that leaves a process with its output open is judged by its own result",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": LEAVING_TEST}], {"PR_BRANCH": "fix/1-add", "TEST_TIMEOUT": "10"},
      0, "| fail/fail | pass/pass |"),
 ]
 
