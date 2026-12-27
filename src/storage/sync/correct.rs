@@ -237,7 +237,7 @@ impl History {
         (self.feeds[*place].0, identifier.clone())
     }
 
-    /// The purchases that a correction of `feed`, which leaves the account `from`, concerns: those the feed ever reported, and in turn each one that was ever equal to one of them, with the same amount and date in one account (ADR-0006 decision 14). No other purchase can be taken for one of these, so its reports stay as they are. `holder` is the account each feed belongs to after the correction.
+    /// The purchases that a correction of `feed`, which leaves the account `from`, concerns: those the feed ever reported, and in turn each one that ever had the same amount and date as one of them, when both belong to one account after the correction or belonged to `from` together before it (ADR-0006 decision 14). No other purchase can be taken for one of these, so its reports stay as they are. `holder` is the account each feed belongs to after the correction.
     fn concerned(
         &self,
         feed: Feed<'_>,
@@ -1215,6 +1215,16 @@ impl Journal<'_> {
             }
             here.entry(now).or_default().push((lives, reporter));
         }
+        // A purchase that this correction does not concern can be on one of these transactions too, when an earlier correction moved it there.
+        for transaction in &touched {
+            for reported in history.reports.get(transaction).into_iter().flatten() {
+                if !old.contains_key(reported) {
+                    let lives = history.live.contains_key(reported);
+                    let stays = (lives, Reporter::Feed(reported.clone()));
+                    here.entry(*transaction).or_default().push(stays);
+                }
+            }
+        }
         let mut given = BTreeMap::new();
         let mut giving_up = Vec::new();
         for transaction in touched {
@@ -1222,7 +1232,7 @@ impl Journal<'_> {
             let held = self.held_category(history, transaction)?;
             let shows = |own: &SetCategory| held.2 == Some(own.choice);
             let mut reports = here.remove(&transaction).unwrap_or_default();
-            reports.sort_by_key(|(lives, _)| !lives);
+            reports.sort_by(|one, next| next.0.cmp(&one.0).then_with(|| one.1.cmp(&next.1)));
             let mut owned = Vec::new();
             for (_, reporter) in &reports {
                 owned.extend(self.own_category(history, reporter)?);
