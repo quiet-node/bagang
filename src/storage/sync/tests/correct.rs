@@ -5171,26 +5171,26 @@ fn a_correction_back_also_keeps_an_account_that_a_later_move_linked() {
     let sent = vec![
         sent_by(FIRST_FEED, "p", 10_000),
         sent_by("account-card-two", "q", 10_000),
-        sent_by("account-card-two", "w", 300),
+        sent_by("account-card-two", "w", 10_000),
     ];
     setup.apply(update(sent, vec![], &[], "c3"), 2);
     let category = add_spending_category(&setup.path, "Rent");
-    setup.categorize(setup.counted(card, 300)[0], category);
+    setup.categorize(setup.counted(card, 10_000)[1], category);
     let totals = || [setup.account, card, new].map(|held| setup.total_of(held));
 
     let (there, _) = setup
         .correct(bank, FIRST_FEED, setup.account, Some(new))
         .unwrap();
-    assert_eq!(totals(), [0, 10_300, 10_000]);
+    assert_eq!(totals(), [0, 20_000, 10_000]);
     let moved = vec![sent_by(FIRST_FEED, "q", 10_000)];
     setup.apply(update(moved, vec![], &[], "c4"), 3);
-    assert_eq!(totals(), [0, 300, 20_000]);
+    assert_eq!(totals(), [0, 10_000, 20_000]);
     let (back, _) = setup
         .correct(bank, FIRST_FEED, new, Some(setup.account))
         .unwrap();
 
-    assert_eq!(totals(), [20_000, 300, 0]);
-    assert_eq!(setup.category(card, 300), Some(category));
+    assert_eq!(totals(), [20_000, 10_000, 0]);
+    assert_eq!(setup.category(card, 10_000), Some(category));
     let changed = [there, back].map(|batch| journaled_accounts(&setup, batch.unwrap()));
     assert_eq!(
         changed.map(|accounts| accounts.contains(&card.0)),
@@ -7872,6 +7872,8 @@ enum StoryStep {
     Correct(Index, Index, bool),
     /// The owner corrects the feed at this place to the account of the feed at the other place, or to a new one.
     Move(usize, Option<usize>),
+    /// The owner corrects the feed at this place to the account that the last corrected feed left.
+    Follow(usize),
     /// The owner corrects the last corrected bank account back, whatever came between.
     CorrectBack,
     /// The bank withdraws a purchase, or sends a withdrawn one again under its identifier.
@@ -7933,12 +7935,16 @@ fn choices_around_a_correction() -> impl Strategy<Value = Vec<StoryStep>> {
         })
 }
 
-/// One category for both copies of a purchase. Then the copies join on one transaction and part, one gets another category, and they join again. A third bank account with its own category can be there in between, and other steps can come between.
+/// One category for both copies of a purchase. Then the copies join on one transaction and part, one gets another category, and they join again. A category can be set and undone before that, and the copies can move between the two. A third bank account with its own category can be there in between, and other steps can come between.
 fn one_category_for_all() -> impl Strategy<Value = Vec<StoryStep>> {
     let index = any::<Index>;
     let classify =
         || (index(), 0..3_usize).prop_map(|(row, category)| StoryStep::Classify(row, category));
-    let taken_back = (classify(), index().prop_map(StoryStep::TakeBack));
+    let taken_back = (
+        classify(),
+        prop::option::of(0..2_usize),
+        index().prop_map(StoryStep::TakeBack),
+    );
     (
         (0..3_usize, prop::option::of(classify())),
         prop::array::uniform3(0..2_usize),
@@ -7961,8 +7967,12 @@ fn one_category_for_all() -> impl Strategy<Value = Vec<StoryStep>> {
                 } else {
                     steps.extend([join(joins), StoryStep::Move(parts, None)]);
                 }
-                if let Some((set, back)) = taken_back {
-                    steps.extend([set, back]);
+                if let Some((set, moves, back)) = taken_back {
+                    steps.push(set);
+                    if let Some(first) = moves {
+                        steps.extend([StoryStep::Move(first, None), StoryStep::Follow(1 - first)]);
+                    }
+                    steps.push(back);
                 }
                 steps.extend([set, join(returns)]);
                 if let Some((place, other)) = other {
@@ -8267,6 +8277,15 @@ impl Story {
                 let (.., from) = self.feeds[*place];
                 let to = beside.map(|beside| self.feeds[beside].2);
                 if to != Some(from) && self.correct(*place, to, false)? {
+                    self.corrected.push((*place, from));
+                }
+            }
+            StoryStep::Follow(place) => {
+                let (.., from) = self.feeds[*place];
+                if let Some((_, left)) = self.corrected.last().copied()
+                    && left != from
+                    && self.correct(*place, Some(left), false)?
+                {
                     self.corrected.push((*place, from));
                 }
             }
@@ -8787,6 +8806,27 @@ fn a_correction_concerns_every_purchase_that_was_equal_once() {
 
     let apart = vec![500, 600, 600, 700];
     assert_eq!(amounts, [vec![600, 600, 700], apart, vec![600, 600, 700]]);
+}
+
+/// `b` is the new name of `a`, and the bank changes it, which takes the report of `a` along. The bank said nothing of `a` then: after a correction of either identifier of the account, `a` is still a purchase of 5.00.
+#[test]
+fn a_change_of_a_purchase_says_nothing_of_its_earlier_name() {
+    for place in [1, 2] {
+        let (setup, feeds) = beside_another_purchase(&[
+            say(&["a"]),
+            Word::NewFeed,
+            say(&["b"]),
+            Word::Say(vec![("b", Some(600))]),
+        ]);
+        assert_eq!(counted_in_order(&setup), [600, 700]);
+        let (connection, feed) = &feeds[place];
+
+        setup
+            .correct(*connection, feed, setup.account, None)
+            .unwrap();
+
+        assert_eq!(counted_in_order(&setup), [500, 600, 700], "{place}");
+    }
 }
 
 /// The limit of ADR-0006 decision 14: which of several equal purchases a new identifier stands for is a choice, and a correction that concerns them makes it again. `d` is a new purchase first and the new name of `c` afterwards. The bank can mean either.
