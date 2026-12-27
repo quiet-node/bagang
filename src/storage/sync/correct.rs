@@ -58,6 +58,9 @@ enum Reporter {
 /// One choice of a category: the transaction it was first set on, and what set it there. One batch or one rule makes a choice for each transaction it sets. It stays the same choice wherever it is carried, and when a merge or its rule gives it another category.
 type Choice = (i64, Setter);
 
+/// What a correction gives a transaction: the transaction the category was set on, the category, and the choice behind it.
+type Given = (i64, Category, Option<Choice>);
+
 /// A category that was set on a purchase, by a batch or a rule.
 #[derive(Clone, Copy)]
 struct SetCategory {
@@ -68,6 +71,14 @@ struct SetCategory {
     choice: Choice,
     /// Whether it was carried to the purchase from another transaction.
     carried: bool,
+}
+
+impl SetCategory {
+    /// This category as a correction gives it to a transaction.
+    fn given(&self) -> Given {
+        let category = Some((self.category, self.setter));
+        (self.transaction, category, Some(self.choice))
+    }
 }
 
 /// One change of the category of a transaction.
@@ -182,13 +193,12 @@ impl Step {
         self.operation == Operation::ApproveCategoryRequest.name()
     }
 
-    /// Whether the batch set the category of `change` on its transaction. It did not when it carried the category there, gave a rule another category, or gave an earlier one back.
+    /// Whether the batch set the category of `change`, which it did not carry from another transaction. It did not when it gave a rule another category, or gave an earlier one back.
     fn sets(&self, change: &Recategorized) -> bool {
-        change.from.is_none()
-            && change.new.is_some_and(|(_, setter)| match setter {
-                Setter::Batch(batch) => batch.0 == self.batch,
-                Setter::Rule(_) => change.old.is_none(),
-            })
+        change.new.is_some_and(|(_, setter)| match setter {
+            Setter::Batch(batch) => batch.0 == self.batch,
+            Setter::Rule(_) => change.old.is_none(),
+        })
     }
 }
 
@@ -1074,8 +1084,9 @@ impl Journal<'_> {
         let mut given = BTreeMap::new();
         let mut giving_up = Vec::new();
         for transaction in touched {
-            let held = self.category_of(TransactionId(transaction))?;
-            let shows = |own: &SetCategory| held == Some((own.category, own.setter));
+            // One batch or one rule can give several purchases the same category, so the choice tells whose category it is.
+            let held = self.held_category(history, transaction)?;
+            let shows = |own: &SetCategory| held.2 == Some(own.choice);
             let mut reports = here.remove(&transaction).unwrap_or_default();
             reports.sort_by_key(|(lives, _)| !lives);
             let mut owned = Vec::new();
@@ -1107,47 +1118,47 @@ impl Journal<'_> {
                 .into_iter()
                 .any(|reported| history.live.contains_key(reported))
                 || self.has_file(transaction, false)?;
-            let mut choice = held.map(|(_, setter)| history.choice(transaction, setter));
-            let mut category = match owned.first() {
-                Some(own) if !before || held.is_none() || leaves => {
-                    choice = Some(own.choice);
-                    (own.transaction, Some((own.category, own.setter)))
-                }
-                None if leaves || (!before && !unreported) => (transaction, None),
-                _ => (transaction, held),
+            let mut gets = match owned.first() {
+                Some(own) if !before || held.1.is_none() || leaves => own.given(),
+                None if leaves || (!before && !unreported) => (transaction, None, None),
+                _ => held,
             };
             for (_, reporter) in &reports {
-                if choice.is_some_and(|choice| history.has(reporter, choice))
+                if gets.2.is_some_and(|choice| history.has(reporter, choice))
                     && let Some(own) = self.own_category(history, reporter)?
-                    && choice != Some(own.choice)
+                    && gets.2 != Some(own.choice)
                 {
-                    category = (own.transaction, Some((own.category, own.setter)));
-                    choice = Some(own.choice);
+                    gets = own.given();
                 }
             }
             if !owns && (row && first.is_some() || unreported && !reports.is_empty()) {
-                let own = first.map_or((transaction, None), |own| {
-                    (own.transaction, Some((own.category, own.setter)))
-                });
-                giving_up.push((transaction, held, took, own));
+                let own = first.map_or((transaction, None, None), |own| own.given());
+                giving_up.push((transaction, held.2, took, own));
             }
-            given.insert(transaction, category);
+            given.insert(transaction, gets);
         }
         // A purchase has the category it took along where it is now, so none of these gives that one up in turn.
         giving_up.retain(|(_, held, took, _)| {
-            let shown = |now| given.get(now).is_some_and(|(_, shown)| shown == held);
+            let shown = |now| given.get(now).is_some_and(|(_, _, shown)| shown == held);
             took.iter().any(|(lives, now)| *lives && shown(now))
         });
         given.extend(giving_up.into_iter().map(|(at, _, _, own)| (at, own)));
-        for (transaction, (from, category)) in given {
-            let transaction = TransactionId(transaction);
-            let held = self.category_of(transaction)?;
-            if held != category {
-                let from = Some(TransactionId(from)).filter(|from| *from != transaction);
-                self.put_category(transaction, held, category, from)?;
+        for (transaction, (from, category, choice)) in given {
+            let (_, held, shown) = self.held_category(history, transaction)?;
+            // The same category can be that of another purchase now, and the entry says so.
+            if (held, shown) != (category, choice) {
+                let from = Some(TransactionId(from)).filter(|from| from.0 != transaction);
+                self.put_category(TransactionId(transaction), held, category, from)?;
             }
         }
         Ok(())
+    }
+
+    /// The category that `transaction` shows, with the choice behind it.
+    fn held_category(&self, history: &History, transaction: i64) -> Result<Given, StorageError> {
+        let held = self.category_of(TransactionId(transaction))?;
+        let choice = held.map(|(_, setter)| history.choice(transaction, setter));
+        Ok((transaction, held, choice))
     }
 
     /// Whether a file reports `transaction`, one that is `excluded` too when that is asked.
