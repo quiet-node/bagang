@@ -105,10 +105,27 @@ def removal_while_a_file_goes():
     return not os.path.exists(folder.name)
 
 
+def refusal_of_a_linked_parent(content):
+    """Return the error of declare_tests_module when the parent module is a link to a file with this content."""
+    with tempfile.TemporaryDirectory() as folder:
+        outside, checkout = Path(folder, "outside"), Path(folder, "old")
+        outside.write_bytes(content)
+        (checkout / "src").mkdir(parents=True)
+        (checkout / "src/part.rs").symlink_to(outside)
+        try:
+            fbp.declare_tests_module(checkout, "src/part/tests.rs")
+        except (fbp.CheckError, ValueError) as error:
+            return str(error)
+        return ""
+
+
 PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
 
 # Each case: name, actual, expected.
 UNIT_CASES = [
+    *((f"a linked parent module {kind} is named and not read", refusal_of_a_linked_parent(content),
+       "src/part.rs is a link in the old checkout, so the check does not read or write there")
+      for kind, content in (("that is not text", b"\xff\xfe"), ("that declares the tests", b"mod tests;\n"))),
     ("the removal of a folder that is gone does nothing", removal_of_a_folder_that_is_gone(), None),
     ("the removal goes on when a file goes away under it", removal_while_a_file_goes(), True),
     ("a removal that fails in any way prints one harmless warning and raises nothing",
@@ -294,6 +311,11 @@ LINK_FROM_PART = ".." / LINK_TO_DOCUMENT
 LOCKED_LINKS = (
     '/bin/mkdir -p ../locked/in; /bin/ln "${0%/*}/../other/old/README.md" ../locked/in/hard; '
     '/bin/ln -s "${0%/*}/../other/old/src" ../locked/in/soft; /bin/chmod 500 ../locked/in; /bin/chmod 0 ../locked'
+)
+# A git that, after it checks out the merge base's document, puts a link where the check copies that document's text next.
+LINKS_THE_NEW_NAME = (
+    'case "$*" in *"checkout -q "*GUIDE.md) /bin/ln -sf "${0%/*}/../other/old/README.md" MANUAL.md.link;'
+    f' {REAL_GIT.removeprefix("exec ")} && /bin/mv -f MANUAL.md.link MANUAL.md; exit;; esac\n{REAL_GIT}'
 )
 # A first commit that tracks a link in place of a folder, then the fix, with a real folder and its tests there.
 PART_LINKED_THEN_FIX = [
@@ -605,6 +627,11 @@ MERGE_CASES = [
      {"PR_BRANCH": "fix/1-sub"}, 1,
      r"both versions: MANUAL\.md\n[\s\S]*subtracts \| fail/fail \| pass/pass \| [^\n]* \| ok \|\n"
      r"[^\n]*the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
+    ("the text of a renamed document is not written through a link that has taken its place",
+     [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE.replace("README", "MANUAL") % ("last()", "mul multiplies"),
+       "GUIDE.md": None, "MANUAL.md": GUIDE + "sub subtracts\n"}, {"GUIDE.md": GUIDE, "MANUAL.md": None}],
+     [{**MAIN_MUL, "GUIDE.md": GUIDE + "mul multiplies\n"}], [{**SUB_FIX, "MANUAL.md": GUIDE + "sub subtracts\nmul multiplies\n"}],
+     {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": LINKS_THE_NEW_NAME}}, 2, "MANUAL.md is a link"),
     ("a new test that passes with main's own document is refused, though the first commit renamed another document to its name",
      [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE.replace("README", "MANUAL") % ("last()", "main manual"),
        "GUIDE.md": None, "MANUAL.md": GUIDE + "sub subtracts\n"}, {"MANUAL.md": None, "GUIDE.md": GUIDE}],
