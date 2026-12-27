@@ -208,12 +208,6 @@ def render_table(rows):
     return plain("\n".join(lines))
 
 
-def end_group(process):
-    """Kill what is left of the process group that process started."""
-    with contextlib.suppress(OSError):  # No process is left.
-        os.killpg(process.pid, signal.SIGKILL)
-
-
 def run_to_end(command, cwd, input=None, timeout=None, **options):
     """Run a command and return the completed process, with nothing left running in its process group.
 
@@ -221,16 +215,26 @@ def run_to_end(command, cwd, input=None, timeout=None, **options):
     when the command runs past timeout seconds, and when a signal stops the script.
     """
     process = None
+    killed = False
+    lock = threading.RLock()  # Reentrant: the handler of a signal can run while its thread holds the lock.
+
+    def end_group():
+        # Once only: with the command reaped and its group empty, the number is free for another group.
+        nonlocal killed
+        with lock:
+            if process and not killed:
+                with contextlib.suppress(OSError):  # No process is left.
+                    os.killpg(process.pid, signal.SIGKILL)
+                killed = True
 
     def stop(signum, _frame):
-        if process:
-            end_group(process)
+        end_group()
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
 
     def end_when_over():
         process.wait()
-        end_group(process)
+        end_group()
 
     previous = {number: signal.signal(number, stop) for number in STOP_SIGNALS if signal.getsignal(number) != signal.SIG_IGN}
     try:
@@ -243,7 +247,7 @@ def run_to_end(command, cwd, input=None, timeout=None, **options):
             try:
                 output, errors = process.communicate(input, timeout)
             finally:
-                end_group(process)
+                end_group()
                 process.kill()  # A command that left its group.
                 watcher.join()
     finally:

@@ -138,6 +138,24 @@ def stopped_after_leaving_the_group():
     return False
 
 
+def group_kills(command, timeout=None):
+    """Return how often the run of the shell command kills a process group."""
+    calls, killpg = [], os.killpg
+
+    def counted(group, signum):
+        calls.append(group)
+        killpg(group, signum)
+
+    os.killpg = counted
+    try:
+        fbp.run(["sh", "-c", command], TEMPORARY.name, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        os.killpg = killpg
+    return len(calls)
+
+
 def command_ends_with(signum):
     """Return whether the command that the script runs ends when its process group gets the signal."""
     with tempfile.TemporaryDirectory() as folder:
@@ -174,6 +192,9 @@ UNIT_CASES = [
       for kind, content in (("that is not text", b"\xff\xfe"), ("that declares the tests", b"mod tests;\n"))),
     ("a command that ends does not wait for a process that keeps its output open", seconds_of_a_run("sleep 9 & exit 0"), True),
     ("a command that left its process group is stopped at the time limit", stopped_after_leaving_the_group(), True),
+    # A second kill could hit another group, which got the number of the ended one.
+    ("the group of a command is killed once, when it ends and when it runs too long",
+     [group_kills("true"), group_kills("exec sleep 30", 1)], [1, 1]),
     *((f"the command ends when the script's process group gets {signum.name}", command_ends_with(signum), True)
       for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)),
     ("the removal of a folder that is gone does nothing", removal_of_a_folder_that_is_gone(), None),
