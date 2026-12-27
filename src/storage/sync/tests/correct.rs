@@ -221,7 +221,7 @@ impl Setup {
         let unchanged: i64 = self.raw().query_row(same, [], |row| row.get(0)).unwrap();
         assert_eq!(unchanged, 0, "an entry of an account that changes nothing");
         if let Ok((Some(batch), _)) = &corrected {
-            // The same category can become that of another purchase, when one batch or one rule set it on both and it comes from another transaction than before. Any other entry with the same category changes nothing.
+            // The same category can become that of another purchase, when its batch or rule set it on another transaction too and it comes from another one than before. Any other entry with the same category changes nothing.
             let same = "SELECT count(*) FROM journal_entries AS entry WHERE batch_id = ?1 AND field = 'category'
                  AND json_remove(new_value, '$.carried_from') IS json(old_value)
                  AND (
@@ -8936,6 +8936,40 @@ fn a_correction_leaves_equal_purchases_of_another_account_alone() {
     ]);
 
     assert_eq!(amounts, [[500, 500, 600]; 5]);
+}
+
+/// `x` got Food in an account of its own, came back at 6.00, and was withdrawn. `y`, sent under a new identifier, took its place with the Food, and moved to another account with it. A correction of the identifier that sent `x` does not concern `y` any more, so `y` keeps the Food.
+#[test]
+fn a_correction_leaves_the_category_of_a_purchase_that_took_the_place_of_another() {
+    let (setup, feeds) = beside_another_purchase(&[
+        say(&["z"]),
+        Word::Say(vec![("z", None)]),
+        Word::Reconnect,
+        say(&["x"]),
+    ]);
+    let (connection, first) = &feeds[2];
+    let (connection, account) = (*connection, setup.account);
+    let send = |sent, withdrawn: &[&str], minute: i64| {
+        let changes = update(sent, vec![], withdrawn, &format!("later-{minute}"));
+        setup.send(connection, "item-3", changes, minute);
+    };
+    let food = add_spending_category(&setup.path, "Food");
+    let (_, apart) = setup.correct(connection, first, account, None).unwrap();
+    setup.categorize(setup.counted(apart, 500)[0], food);
+    send(vec![sent_by(first, "x", 600)], &[], 20);
+    setup
+        .correct(connection, first, apart, Some(account))
+        .unwrap();
+    send(vec![], &["x"], 21);
+    setup.continue_account(account, connection, "account-next");
+    send(vec![sent_by("account-next", "y", 600)], &[], 22);
+    let next = setup.correct(connection, "account-next", account, None);
+    let (_, next) = next.unwrap();
+    assert_eq!(setup.category(next, 600), Some(food));
+
+    setup.correct(connection, first, account, None).unwrap();
+
+    assert_eq!(setup.category(next, 600), Some(food));
 }
 
 /// The limit of ADR-0006 decision 14: which of several equal purchases a new identifier stands for is a choice, and a correction that concerns them makes it again. `d` is a new purchase first and the new name of `c` afterwards. The bank can mean either.
