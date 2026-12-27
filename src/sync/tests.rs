@@ -400,7 +400,7 @@ async fn a_copy_for_an_unknown_account_leaves_what_an_earlier_page_says() {
     let added_unknown: Lists<'_> = (&unknown, &[], &[]);
     let modified: Lists<'_> = (&[], &corrected, &[]);
     let listed = Some(("t-1", "unknown_account"));
-    let cases: [(&[Lists<'_>], &[i64], Refusal<'_>); 13] = [
+    let cases: [(&[Lists<'_>], &[i64], Refusal<'_>); 15] = [
         (&[removal, added_unknown], &[], listed),
         (&[removal, (&[], &unknown, &[])], &[], listed),
         (&[modified, added_unknown], &[600], listed),
@@ -410,6 +410,8 @@ async fn a_copy_for_an_unknown_account_leaves_what_an_earlier_page_says() {
             listed,
         ),
         (&[modified, (&readable, &unknown, &[])], &[600], listed),
+        (&[added_unknown, added_unknown], &[500], listed),
+        (&[added_unknown, (&[], &unknown, &[])], &[500], listed),
         (
             &[(&new, &[], &[]), (&new_unknown, &[], &[])],
             &[500, 300],
@@ -440,7 +442,13 @@ async fn a_copy_for_an_unknown_account_leaves_what_an_earlier_page_says() {
         setup.sync_pages(&[(&[("t-1", "5.00")], &[], &[])], 0).await;
         let applied = setup.sync_pages(pages, 1).await;
         assert_eq!(setup.counted(), counted, "{pages:?}");
-        assert_eq!(applied.refused, usize::from(refusal.is_some()), "{pages:?}");
+        let refused = usize::from(refusal.is_some());
+        assert_eq!(
+            (applied.refused, applied.unknown_account),
+            (refused, refused),
+            "{pages:?}"
+        );
+        assert_eq!(refusals(setup.path()).len(), refused, "{pages:?}");
         let open = refusal.map(|(id, reason)| (id.to_owned(), reason.to_owned()));
         assert_eq!(setup.open_refusals(), Vec::from_iter(open), "{pages:?}");
     }
@@ -538,7 +546,15 @@ async fn the_last_of_an_unknown_account_copy_and_a_refused_copy_is_the_one_kept(
                 ))
             })
             .collect();
-        setup.sync(replies, 0).await;
+        let (report, _) = setup.sync(replies, 0).await;
+        let Outcome::Synced { applied, .. } = report.outcome else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            (applied.refused, applied.unknown_account),
+            (1, 1),
+            "{pages:?}: the copy for an unknown account is counted, whichever refusal is kept"
+        );
         assert_eq!(setup.counted(), [0; 0], "{pages:?}");
         assert_eq!(
             setup.open_refusals(),
