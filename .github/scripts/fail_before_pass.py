@@ -261,6 +261,15 @@ def git(cwd, *args):
     return run(["git", *args], cwd, check=True).stdout
 
 
+def read_diff(*args, cwd=None):
+    """Return `git diff -U0` with args, every changed line whole.
+
+    It is read as bytes, so that a carriage return ends no line, and no external tool, conversion, or attribute hides one.
+    """
+    command = ["git", "--literal-pathspecs", "diff", "-U0", "--text", "--no-textconv", "--no-ext-diff", *args]
+    return subprocess.run(command, cwd=cwd, capture_output=True, check=True).stdout.decode("utf-8", "replace")
+
+
 def git_fields(cwd, *args):
     """Run git in cwd with its -z option among args and return the fields it prints, each file name exact."""
     result = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
@@ -535,8 +544,7 @@ def main():
                 with open(output, "a", encoding="utf-8") as handle:
                     handle.write(f"labels={labels}\ntriggered=true\n")
             return 0
-        # With --text, no attribute and no NUL byte hides the lines of a file.
-        added = added_should_panic(git(repo, "diff", "-U0", "--text", "--no-textconv", f"{merge_base}...{head}", "--", "src", "tests"))
+        added = added_should_panic(read_diff(f"{merge_base}...{head}", "--", "src", "tests", cwd=repo))
         if added:
             print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + inert("; ".join(added)))
             return 1

@@ -44,6 +44,15 @@ def git(*args):
     ).stdout
 
 
+def read_diff(*args, cwd=None):
+    """Return `git diff -U0` with args, every changed line whole.
+
+    It is read as bytes, so that a carriage return ends no line, and no external tool, conversion, or attribute hides one.
+    """
+    command = ["git", "--literal-pathspecs", "diff", "-U0", "--text", "--no-textconv", "--no-ext-diff", *args]
+    return subprocess.run(command, cwd=cwd, capture_output=True, check=True).stdout.decode("utf-8", "replace")
+
+
 def inert(text):
     """Return text of the pull request so that it starts no command for GitHub.
 
@@ -194,10 +203,12 @@ def changed_lines(base, head):
     span = f"{base}...{head}"
     changed = {}
     # With -z each name is exact; in the lines of a diff git quotes some names, and ends others with a tab.
-    for path in git("diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", span, "--", "*.rs").split("\0")[:-1]:
-        if CONTROL.search(path):
-            raise ValueError(f"a changed file name holds a control character: {path!r}")
-        for line in git("--literal-pathspecs", "diff", "-U0", "--text", "--no-textconv", "--no-renames", "--no-ext-diff", span, "--", path).split("\n"):
+    listing = ["git", "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", span, "--", "*.rs"]
+    for name in subprocess.run(listing, capture_output=True, check=True).stdout.split(b"\0")[:-1]:
+        path = name.decode("utf-8", "backslashreplace")
+        if CONTROL.search(path) or path.encode() != name:
+            raise ValueError(f"a changed file name holds a control character or is not UTF-8: {path!r}")
+        for line in read_diff("--no-renames", span, "--", path).split("\n"):
             hunk = HUNK.match(line)
             if hunk:
                 start = int(hunk.group(1))
@@ -223,7 +234,7 @@ def listed_tests():
         [CARGO, "test", "--locked", "--", "--list"], capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
     if result.returncode != 0:
-        print(inert(result.stdout + result.stderr))
+        print("| " + inert(result.stdout + result.stderr))
         raise RuntimeError("the tests could not be built or listed")
     return [line[: -len(": test")] for line in result.stdout.split("\n") if line.endswith(": test")]
 
@@ -263,7 +274,10 @@ def main(argv):
     try:
         names = selected_tests(base, head)
     except (subprocess.CalledProcessError, ValueError) as error:
-        print(f"::error::The loaded rerun could not read the change: {inert(getattr(error, 'stderr', None) or str(error))}")
+        reason = getattr(error, "stderr", None) or str(error)
+        if isinstance(reason, bytes):
+            reason = reason.decode("utf-8", "replace")
+        print(f"::error::The loaded rerun could not read the change: {inert(reason)}")
         return 2
     if select_only:
         print("\n".join(map(inert, names)))
@@ -290,7 +304,7 @@ def main(argv):
             for run in range(1, RUNS + 1):
                 passed, output, ran = run_once(path)
                 if not passed:
-                    print(inert(output))
+                    print("| " + inert(output))
                     print(f"::error::{inert(path)} failed on run {run} of {RUNS} under CPU load.")
                     failed.append(path)
                     break
@@ -298,7 +312,7 @@ def main(argv):
                     print(f"::warning::{inert(path)} did not run (it may be ignored), so it is not rerun.")
                     break
             else:
-                print(f"{inert(path)}: {RUNS} runs passed under CPU load.")
+                print(f"Test {inert(path)}: {RUNS} runs passed under CPU load.")
     finally:
         for process in load:
             process.kill()

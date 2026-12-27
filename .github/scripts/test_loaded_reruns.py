@@ -30,6 +30,8 @@ with open("runs.log", "a") as log:
     log.write(path + "\\n")
 count = open("runs.log").read().split().count(path)
 if os.environ.get("FAIL_TEST") == path and count == int(os.environ["FAIL_AT"]):
+    if "FIRST_LINE" in os.environ:
+        print(os.environ["FIRST_LINE"])
     print("test " + path + " ... FAILED\\r::error::forged")
     sys.exit(101)
 print("test result: ok. 1 passed; 0 failed")
@@ -115,6 +117,16 @@ CASES = [
         {"mod_a::tests::new_test": 1}, "\n| ::error::forged",
     ),
     (
+        "the first line a failing test prints is marked as its output",
+        with_added(NEW_TIMED), {"FAIL_TEST": "mod_a::tests::new_test", "FAIL_AT": "1", "FIRST_LINE": "::error::first"}, 1,
+        {"mod_a::tests::new_test": 1}, "\n| ::error::first\n",
+    ),
+    (
+        "a listed test whose path looks like a command starts none",
+        with_added(NEW_TIMED), {"LISTED": "::error::x::new_test"}, 0,
+        {"::error::x::new_test": 20}, "\nTest ::error::x::new_test: 20 runs passed",
+    ),
+    (
         "a test missing from the list is skipped with a warning",
         with_added(NEW_TIMED.replace("new_test", "unlisted_test")), {}, 0, {}, "unlisted_test is not in the test list",
     ),
@@ -181,6 +193,7 @@ def main():
     new_files += [
         ("a file that the attributes hide from a diff", NEW_TIMED, {"path": "src/a.rs", "attributes": "*.rs -diff\n"}),
         ("a file that holds a NUL byte", "// \0\n" + NEW_TIMED, {"path": "src/a.rs"}),
+        ("a file where a carriage return alone follows the attribute", NEW_TIMED.replace("]\n", "]\r", 1), {"path": "src/a.rs"}),
     ]
     for name, source, options in new_files:
         code, output, runs = run_case(source, {}, **options)
@@ -189,9 +202,10 @@ def main():
     report("selecting only runs nothing", 0, code, output, code == 0 and runs == {} and output.strip() == "new_test")
     code, output, _ = run_case(None, {}, base="0" * 40)
     report("unknown base commit", 2, code, output, code == 2 and "could not read the change: fatal:" in output)
-    code, output, _ = run_case(NEW_TIMED, {}, path="src/a\tb.rs")
-    report("a changed file name with a control character stops the rerun", 2, code, output,
-           code == 2 and "holds a control character: 'src/a\\tb.rs'" in output)
+    for what, path, shown in [("a control character", "src/a\rb.rs", "'src/a\\rb.rs'"), ("a byte that is not UTF-8", "src/a\udcffb.rs", "'src/a\\\\xffb.rs'")]:
+        code, output, _ = run_case(NEW_TIMED, {}, path=path)
+        report(f"a changed file name with {what} stops the rerun", 2, code, output,
+               code == 2 and f"holds a control character or is not UTF-8: {shown}" in output)
     print(f"{total - failures} of {total} cases passed.")
     return 1 if failures else 0
 
