@@ -7579,10 +7579,14 @@ fn the_row_of_a_file_can_keep_its_category_against_that_of_an_equal_purchase_tha
 enum StoryStep {
     /// The agent gives a purchase one of three categories, also in place of another one.
     Classify(Index, usize),
+    /// The agent gives every purchase one category with one call, or with a call for each when the story is `apart`. No step takes such a call back.
+    ClassifyAll(usize),
     /// The agent takes one of its changes back.
     TakeBack(Index),
     /// The owner corrects a bank account to another account or to a new one, and back again at once when the last value says so.
     Correct(Index, Index, bool),
+    /// The owner corrects the feed at this place to the account of the feed at the other place, or to a new one.
+    Move(usize, Option<usize>),
     /// The owner corrects the last corrected bank account back, whatever came between.
     CorrectBack,
     /// The bank withdraws a purchase, or sends a withdrawn one again under its identifier.
@@ -7644,6 +7648,46 @@ fn choices_around_a_correction() -> impl Strategy<Value = Vec<StoryStep>> {
         })
 }
 
+/// One category for both copies of a purchase. Then the copies join on one transaction and part, one gets another category, and they join again. A third bank account with its own category can be there in between, and other steps can come between.
+fn one_category_for_all() -> impl Strategy<Value = Vec<StoryStep>> {
+    let index = any::<Index>;
+    let classify =
+        || (index(), 0..3_usize).prop_map(|(row, category)| StoryStep::Classify(row, category));
+    let taken_back = (classify(), index().prop_map(StoryStep::TakeBack));
+    (
+        (0..3_usize, prop::option::of(classify())),
+        prop::array::uniform3(0..2_usize),
+        prop::option::of(taken_back),
+        classify(),
+        prop::option::weighted(0.3, (any::<Index>(), story_step())),
+    )
+        .prop_map(
+            |((all, third), [joins, parts, returns], taken_back, set, other)| {
+                let join = |place: usize| StoryStep::Move(place, Some(1 - place));
+                let mut steps = vec![StoryStep::ClassifyAll(all)];
+                if let Some(set) = third {
+                    let beside = StoryStep::Move(2, Some(parts));
+                    steps.extend([StoryStep::ConnectAgain(None), set, beside]);
+                    steps.extend([
+                        StoryStep::Move(parts, None),
+                        StoryStep::Move(1 - parts, Some(2)),
+                    ]);
+                    steps.push(StoryStep::Move(2, None));
+                } else {
+                    steps.extend([join(joins), StoryStep::Move(parts, None)]);
+                }
+                if let Some((set, back)) = taken_back {
+                    steps.extend([set, back]);
+                }
+                steps.extend([set, join(returns)]);
+                if let Some((place, other)) = other {
+                    steps.insert(1 + place.index(steps.len()), other);
+                }
+                steps
+            },
+        )
+}
+
 /// What reports a purchase: an identifier on a connection, or the row of a file, which has the connection 0 and the number of its link.
 type Source = (i64, String);
 
@@ -7688,6 +7732,10 @@ struct Story {
     corrected: Vec<(usize, AccountId)>,
     /// The changes that were taken back.
     undone: BTreeSet<BatchId>,
+    /// Whether a category for every purchase is set with a call for each.
+    apart: bool,
+    /// The calls that gave several purchases their category. Such a category does not say which of them it belongs to.
+    shared: BTreeSet<BatchId>,
 }
 
 impl Story {
@@ -7736,6 +7784,8 @@ impl Story {
             standing: vec![],
             corrected: vec![],
             undone: BTreeSet::new(),
+            apart: false,
+            shared: BTreeSet::new(),
             setup,
         }
     }
@@ -7916,6 +7966,7 @@ impl Story {
                     self.set.entry(source).or_default().push((batch, category));
                 }
             }
+            StoryStep::ClassifyAll(category) => self.classify_all(self.categories[*category]),
             StoryStep::TakeBack(change) => self.take_back(*change),
             StoryStep::Correct(feed, to, back) => {
                 let place = feed.index(self.feeds.len());
@@ -7925,6 +7976,13 @@ impl Story {
                 let to = others.get(to.index(others.len() + 1)).copied();
                 if self.correct(place, to, *back)? && !back {
                     self.corrected.push((place, from));
+                }
+            }
+            StoryStep::Move(place, beside) => {
+                let (.., from) = self.feeds[*place];
+                let to = beside.map(|beside| self.feeds[beside].2);
+                if to != Some(from) && self.correct(*place, to, false)? {
+                    self.corrected.push((*place, from));
                 }
             }
             StoryStep::CorrectBack => {
@@ -8029,6 +8087,49 @@ impl Story {
             }
         }
         Ok(())
+    }
+
+    /// Gives every purchase that a source reports the category.
+    fn classify_all(&mut self, category: CategoryId) {
+        let sources = self.sources();
+        let live = sources.values().filter(|(_, live)| *live);
+        let live: BTreeSet<i64> = live.map(|(id, _)| *id).collect();
+        let shown = live.into_iter().map(|id| (id, self.showing(id)));
+        let mut rows: Vec<_> = shown
+            .map(|(id, shown)| (id, shown.map(|shown| shown.1)))
+            .collect();
+        rows.retain(|(_, held)| *held != Some(category));
+        let calls = if self.apart { 1 } else { rows.len().max(1) };
+        for call in rows.chunks(calls) {
+            let rows = call.to_vec();
+            let change = self.setup.by(
+                Actor::Agent(self.agent),
+                Operation::Correct,
+                move |journal| {
+                    for (id, held) in rows {
+                        let row = TransactionId(id);
+                        if let Some(held) = held {
+                            journal.correct_transaction(row, held, category)?;
+                        } else {
+                            journal.classify(row, category, None)?;
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            let batch = change.unwrap().0.unwrap();
+            if call.len() > 1 {
+                self.shared.insert(batch);
+            }
+            for (source, (id, _)) in &sources {
+                if call.iter().any(|(row, _)| row == id) {
+                    self.set
+                        .entry(source.clone())
+                        .or_default()
+                        .push((batch, category));
+                }
+            }
+        }
     }
 
     /// Undoes a change of a category. When no transaction shows it, the undo changes nothing, and the category stays set.
@@ -8157,7 +8258,7 @@ impl Story {
         Ok(())
     }
 
-    /// Checks that a step that is no undo loses no category: a purchase that has one shows one, when it showed one before, as in `shown`, or when a correction moved a purchase to or from its transaction. A purchase that a correction moved shows no category of its own that a later one replaced. `before` holds the transactions before a correction, and nothing for another step. Only an undo leaves a transaction without a category although a purchase there has one (ADR-0003 decision 5).
+    /// Checks that a step that is no undo loses no category: a purchase that has one shows one, when it showed one before, as in `shown`, or when a correction moved a purchase to or from its transaction. A purchase that a correction moved shows no category of its own that a later one replaced; a category of a shared call can be that of another purchase and is not checked. `before` holds the transactions before a correction, and nothing for another step. Only an undo leaves a transaction without a category although a purchase there has one (ADR-0003 decision 5).
     fn keeps(
         &self,
         shown: &Shown,
@@ -8181,6 +8282,7 @@ impl Story {
             if let Some(own) = self.set.get(source)
                 && before.get(source).is_some_and(|(left, _)| left != id)
                 && let Some(shows) = self.showing(*id)
+                && !self.shared.contains(&shows.0)
             {
                 prop_assert!(
                     !live || !own.contains(&shows) || own.last() == Some(&shows),
@@ -8270,5 +8372,20 @@ proptest! {
         steps in choices_around_a_correction(),
     ) {
         Story::new(purchases, continued).play(&steps)?;
+    }
+
+    /// One call that sorts several purchases leaves the same as a call for each, whatever the owner corrects later. With a call for each, every check of the story applies.
+    #[test]
+    fn one_call_leaves_the_same_as_a_call_for_each(
+        steps in one_category_for_all(),
+    ) {
+        let mut together = Story::new(1, false);
+        let mut apart = Story { apart: true, ..Story::new(1, false) };
+        for step in &steps {
+            together.play(std::slice::from_ref(step))?;
+            apart.play(std::slice::from_ref(step))?;
+            prop_assert_eq!(together.shown(), apart.shown());
+            prop_assert_eq!(together.totals(), apart.totals());
+        }
     }
 }
