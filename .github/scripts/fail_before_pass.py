@@ -42,7 +42,9 @@ the old side and pass both times at the head. A test listed under
 The old side lives in a temporary folder, as a git worktree that the script makes anew before each
 step that writes in it. Each of its builds starts with an empty target directory. All of it is
 removed when the script ends, so the commands it prints for the old side name a folder that is gone.
-A warning says when the removal failed; it does not change the exit code. The code that the script
+A warning says when the removal failed; it does not change the exit code. The removal changes the mode
+of folders only. The script reads and writes no file of the old side through a link, such as one that
+a commit tracks: it stops with exit code 2 and names the link. The code that the script
 builds and runs can put something else in place of the temporary folder, such as a link. The script
 looks for that before each step that writes or deletes there: it stops with exit code 2, or, at the
 removal, leaves what is there and prints the warning. It does not notice a change between that look
@@ -337,6 +339,29 @@ class OwnFolder(tempfile.TemporaryDirectory):
         if not os.path.samestat(os.lstat(self.name), os.fstat(self.made)):
             raise CheckError(f"{self.name} is no longer the folder that the check made")
 
+    def cleanup(self):
+        """Remove the folder, after letting its owner list and write every folder in it.
+
+        The method of TemporaryDirectory sets the mode of what it cannot delete, also of a file,
+        and a file in the folder can be a hard link to one elsewhere. A link to a folder is left as it is.
+        A file that another process deletes during the removal does not stop it.
+        """
+        def unlock(path):
+            if not os.path.islink(path):
+                with contextlib.suppress(OSError):  # What stays locked makes the removal fail.
+                    os.chmod(path, 0o700)
+
+        def unless_gone(_function, _path, error):
+            if not isinstance(error, FileNotFoundError):
+                raise error
+
+        if os.path.exists(self.name):
+            unlock(self.name)
+            for path, folders, _ in os.walk(self.name):
+                for name in folders:
+                    unlock(os.path.join(path, name))
+            shutil.rmtree(self.name, onexc=unless_gone)
+
 
 def fresh_worktree(repo, folder, commit):
     """Check out commit in a new detached worktree in the temporary folder and return its path.
@@ -386,6 +411,20 @@ def remove_old_side(repo, folder):
         print(warning.encode("ascii", "backslashreplace").decode())
 
 
+def checkout_path(directory, path):
+    """Return path in the checkout at directory, to read or write it, raising an error when it leads through a link.
+
+    A commit, or what built code left, can put a link there, and what a link names is not the checkout's.
+    """
+    part = Path(directory)
+    for name in Path(path).parts:
+        part = part / name
+        if part.is_symlink():
+            link = part.relative_to(directory).as_posix()
+            raise CheckError(f"{link} is a link in the old checkout, so the check does not read or write there")
+    return part
+
+
 def declare_tests_module(directory, path):
     """Declare `mod tests;` in the parent module of a copied src/**/tests.rs, when the old code does not.
 
@@ -393,10 +432,11 @@ def declare_tests_module(directory, path):
     is not a test file, so without the line the old side never compiles the test.
     """
     parts = Path(path).with_suffix("").parts[:-1]
-    candidates = [Path(directory, *parts).with_suffix(".rs"), Path(directory, *parts, "mod.rs")]
+    candidates = [Path(*parts).with_suffix(".rs"), Path(*parts, "mod.rs")]
     if parts == ("src",):
-        candidates = [Path(directory, "src", "lib.rs"), Path(directory, "src", "main.rs")]
-    for parent in candidates:
+        candidates = [Path("src", "lib.rs"), Path("src", "main.rs")]
+    for candidate in candidates:
+        parent = checkout_path(directory, candidate)
         if parent.is_file():
             text = parent.read_text(encoding="utf-8")
             if not re.search(r"\bmod\s+tests\b", text):
@@ -408,7 +448,7 @@ def copy_head_tests(repo, head, directory):
     """Copy the head's test files onto the worktree at directory."""
     for path in git(repo, "ls-tree", "-r", "--name-only", head).split("\n"):
         if TEST_FILES.match(path):
-            target = Path(directory) / path
+            target = checkout_path(directory, path)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(subprocess.run(["git", "show", f"{head}:{path}"], cwd=repo, capture_output=True, check=True).stdout)
             if path == "src/tests.rs" or (path.startswith("src/") and path.endswith("/tests.rs")):
@@ -565,25 +605,29 @@ def main():
         take = ["git", "--literal-pathspecs", "checkout", "-q"]
         base_files = set(git_fields(repo, "ls-tree", "-r", "-z", "--name-only", merge_base))
         base_documents = sorted({*documents, *documents.values()} & base_files)
-        copies = [
-            ["sh", "-c", f"{shlex.join(['git', 'show', f'{merge_base}:{old_path}'])} > {shlex.quote(path)}"]
+        # Each copy writes the file that it is listed under.
+        copies = {
+            path: ["sh", "-c", f"{shlex.join(['git', 'show', f'{merge_base}:{old_path}'])} > {shlex.quote(path)}"]
             for path, old_path in documents.items()
             if path not in base_files and not any(str(folder) in base_documents for folder in Path(path).parents)
-        ]
+        }
         restores = [
-            (first, [[*take, first, "--", *documents]]),
-            (merge_base, [[*take, merge_base, "--", *base_documents], *copies]),
+            (first, [[*take, first, "--", *documents]], {}),
+            (merge_base, [[*take, merge_base, "--", *base_documents]], copies),
         ]
-        for commit, restore in restores if documents else ():
+        for commit, restore, written in restores if documents else ():
             fresh_worktree(repo, folder, merge_base)
             apply_first_commit(repo, first, old_dir)
             copy_head_tests(repo, head, old_dir)
             for command in restore:
                 run(command, old_dir, check=True)
+            for path, command in written.items():
+                checkout_path(old_dir, path)
+                run(command, old_dir, check=True)
             binaries = build(old_dir, old_env)
             commands.append(
                 f"old side build, the documents as {commit} has them: "
-                + " && ".join([*(shown(old_dir, command) for command in restore), shown(old_dir, BUILD, old_env["CARGO_TARGET_DIR"])])
+                + " && ".join([*(shown(old_dir, command) for command in [*restore, *written.values()]), shown(old_dir, BUILD, old_env["CARGO_TARGET_DIR"])])
             )
             for (label, name), old in old_runs.items():
                 if {verdict for verdict, _ in old} == {"fail"}:
