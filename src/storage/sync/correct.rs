@@ -55,6 +55,9 @@ enum Reporter {
     File(i64),
 }
 
+/// One choice of a category: the transaction it was first set on, and what set it there. One batch or one rule makes a choice for each transaction it sets. It stays the same choice wherever it is carried, and when a merge or its rule gives it another category.
+type Choice = (i64, Setter);
+
 /// A category that was set on a purchase, by a batch or a rule.
 #[derive(Clone, Copy)]
 struct SetCategory {
@@ -62,6 +65,7 @@ struct SetCategory {
     transaction: i64,
     category: CategoryId,
     setter: Setter,
+    choice: Choice,
     /// Whether it was carried to the purchase from another transaction.
     carried: bool,
 }
@@ -139,6 +143,8 @@ struct History {
     set: BTreeMap<Reporter, Vec<SetCategory>>,
     /// The category each transaction shows.
     shown: BTreeMap<i64, (CategoryId, Setter)>,
+    /// The choice behind each category that a transaction shows or showed, by the transaction and what set the category there.
+    choices: BTreeMap<(i64, Setter), Choice>,
     /// What was said last under each of a connection's identifiers, and the feed that said it.
     said: BTreeMap<(ConnectionId, String), (usize, Option<Facts>)>,
     /// Everything the feeds said, in the order of the syncs.
@@ -169,6 +175,20 @@ impl Step {
     /// Whether the batch corrected an account.
     fn corrects(&self) -> bool {
         self.operation == Operation::CorrectAccount.name()
+    }
+
+    /// Whether the batch merged a category into another one.
+    fn merges(&self) -> bool {
+        self.operation == Operation::ApproveCategoryRequest.name()
+    }
+
+    /// Whether the batch set the category of `change` on its transaction. It did not when it carried the category there, gave a rule another category, or gave an earlier one back.
+    fn sets(&self, change: &Recategorized) -> bool {
+        change.from.is_none()
+            && change.new.is_some_and(|(_, setter)| match setter {
+                Setter::Batch(batch) => batch.0 == self.batch,
+                Setter::Rule(_) => change.old.is_none(),
+            })
     }
 }
 
@@ -377,84 +397,104 @@ impl History {
 
     /// Notes what the batch `step` set on each purchase (ADR-0006 decision 14). A correction sets nothing. A purchase that a sync reports for the first time, or sends again on another transaction, has what was set on the withdrawn one whose place it takes, or else what was set on the purchase whose category its transaction shows.
     fn note_categories(&mut self, step: &Step) {
-        if !step.corrects() {
-            let new = step.before.iter().filter(|(_, left)| left.is_none());
-            for (reported, _) in new {
-                let Some(now) = self.live.get(reported).copied() else {
-                    continue;
-                };
-                let withdrawn = |(other, left): &(&Reported, &Option<i64>)| {
-                    **left == Some(now) && !self.live.contains_key(*other)
-                };
-                let replaced = step.before.iter().rev().find(withdrawn);
-                let reporter = Reporter::Feed(reported.clone());
-                let set = if let Some((other, _)) = replaced {
-                    let other = Reporter::Feed(other.clone());
-                    self.set.get(&other).cloned().unwrap_or_default()
-                } else if self.set.contains_key(&reporter) {
-                    continue;
-                } else {
-                    let shown = self.shown.get(&now).copied();
-                    self.behind(now, shown)
-                };
-                self.set.insert(reporter, set);
-            }
-            for change in &step.categories {
-                self.set_category(step, change);
-            }
+        let new = step.before.iter().filter(|(_, left)| left.is_none());
+        for (reported, _) in new {
+            let Some(now) = self.live.get(reported).copied() else {
+                continue;
+            };
+            let withdrawn = |(other, left): &(&Reported, &Option<i64>)| {
+                **left == Some(now) && !self.live.contains_key(*other)
+            };
+            let replaced = step.before.iter().rev().find(withdrawn);
+            let reporter = Reporter::Feed(reported.clone());
+            let set = if let Some((other, _)) = replaced {
+                let other = Reporter::Feed(other.clone());
+                self.set.get(&other).cloned().unwrap_or_default()
+            } else if self.set.contains_key(&reporter) {
+                continue;
+            } else {
+                let shown = self.shown.get(&now).copied();
+                shown.map_or_else(Vec::new, |shown| {
+                    self.behind(now, shown, self.choice(now, shown.1))
+                })
+            };
+            self.set.insert(reporter, set);
         }
         for change in &step.categories {
-            match change.new {
-                Some(new) => self.shown.insert(change.transaction, new),
-                None => self.shown.remove(&change.transaction),
+            let transaction = change.transaction;
+            let Some(new) = change.new else {
+                // The undo of an exclusion takes back what the exclusion carried. What was set stays, as an undo can itself be undone.
+                if !step.corrects() {
+                    for reporter in self.purchases(transaction) {
+                        if let Some(sets) = self.set.get_mut(&reporter) {
+                            sets.retain(|set| !set.carried);
+                        }
+                    }
+                }
+                self.shown.remove(&transaction);
+                continue;
             };
+            let choice = self.chosen(step, change, new);
+            if !step.corrects() {
+                self.set_category(step, change, new, choice);
+            }
+            self.shown.insert(transaction, new);
+            self.choices.insert((transaction, new.1), choice);
         }
     }
 
-    /// Notes one change of a category that `step` made. A category that is carried comes with everything set before it, unless a purchase there has it already. A merge counts for the purchases that have the merged category. The undo of a batch and another category for a rule set nothing: what was set is read as it stands (see [`Journal::own_category`]).
-    fn set_category(&mut self, step: &Step, change: &Recategorized) {
-        let Recategorized {
-            transaction,
-            from,
-            old,
-            new,
-        } = *change;
-        let there = self.purchases(transaction);
-        match (from, new) {
-            (Some(from), new) => {
-                if !there.iter().any(|reporter| self.has(reporter, new)) {
-                    let mut brought = self.behind(from, new);
-                    for set in &mut brought {
-                        set.carried = true;
-                    }
-                    for reporter in there {
-                        self.set.entry(reporter).or_default().extend(&brought);
-                    }
+    /// The choice behind the category `new` that `change` gave its transaction.
+    fn chosen(&self, step: &Step, change: &Recategorized, new: (CategoryId, Setter)) -> Choice {
+        let transaction = change.transaction;
+        let origin = change.from.unwrap_or(transaction);
+        if step.corrects() {
+            let there = self.purchases(transaction);
+            let mut sets = there.iter().filter_map(|on| self.set.get(on)).flatten();
+            let brought = sets.find(|set| (set.transaction, set.setter) == (origin, new.1));
+            return brought.map_or((origin, new.1), |set| set.choice);
+        }
+        let setter = match change.old {
+            Some((_, merged)) if step.merges() => merged,
+            _ => new.1,
+        };
+        // A transaction that follows the one its category was carried from gets the choice of that one. Otherwise it shows again what it showed before, and the other one can have the category of another purchase by now.
+        let follows = change
+            .old
+            .is_some_and(|(_, old)| self.choice(transaction, old) == self.choice(origin, old));
+        let known = self.choices.get(&(transaction, setter));
+        let known = known.filter(|_| !follows).copied();
+        known.unwrap_or_else(|| self.choice(origin, setter))
+    }
+
+    /// Notes the category `new` of `choice` that `step` gave a transaction. A category that is carried comes with everything set before it, unless a purchase there has it already. A merge counts for the purchases that have the merged category. The undo of a batch and another category for a rule set nothing: what was set is read as it stands (see [`Journal::own_category`]).
+    fn set_category(
+        &mut self,
+        step: &Step,
+        change: &Recategorized,
+        new: (CategoryId, Setter),
+        choice: Choice,
+    ) {
+        let there = self.purchases(change.transaction);
+        if let Some(from) = change.from {
+            if !there.iter().any(|reporter| self.has(reporter, choice)) {
+                let mut brought = self.behind(from, new, choice);
+                for set in &mut brought {
+                    set.carried = true;
+                }
+                for reporter in there {
+                    self.set.entry(reporter).or_default().extend(&brought);
                 }
             }
-            // The undo of an exclusion takes back what the exclusion carried. What was set stays, as an undo can itself be undone.
-            (None, None) => {
-                for reporter in there {
-                    if let Some(sets) = self.set.get_mut(&reporter) {
-                        sets.retain(|set| !set.carried);
-                    }
-                }
-            }
-            (None, Some((category, setter))) => {
-                let sets = match setter {
-                    Setter::Batch(batch) => batch.0 == step.batch,
-                    Setter::Rule(_) => old.is_none(),
-                };
-                let merges = step.operation == Operation::ApproveCategoryRequest.name();
-                for reporter in there {
-                    if sets && (!merges || self.has(&reporter, old)) {
-                        self.set.entry(reporter).or_default().push(SetCategory {
-                            transaction,
-                            category,
-                            setter,
-                            carried: false,
-                        });
-                    }
+        } else if step.sets(change) {
+            for reporter in there {
+                if !step.merges() || self.has(&reporter, choice) {
+                    self.set.entry(reporter).or_default().push(SetCategory {
+                        transaction: change.transaction,
+                        category: new.0,
+                        setter: new.1,
+                        choice,
+                        carried: false,
+                    });
                 }
             }
         }
@@ -468,26 +508,37 @@ impl History {
             .collect()
     }
 
-    /// Whether what set `category` set it on the purchase of `reporter`.
-    fn has(&self, reporter: &Reporter, category: Category) -> bool {
-        let mut set = self.set.get(reporter).into_iter().flatten();
-        set.any(|set| category.is_some_and(|(_, setter)| setter == set.setter))
+    /// The choice behind the category that `transaction` shows by `setter`.
+    fn choice(&self, transaction: i64, setter: Setter) -> Choice {
+        let known = self.choices.get(&(transaction, setter)).copied();
+        known.unwrap_or((transaction, setter))
     }
 
-    /// Everything set on the purchase whose category `transaction` shows as `shown`, or that category alone when no purchase there has it.
-    fn behind(&self, transaction: i64, shown: Category) -> Vec<SetCategory> {
+    /// Whether `choice` was made for the purchase of `reporter`.
+    fn has(&self, reporter: &Reporter, choice: Choice) -> bool {
+        let mut set = self.set.get(reporter).into_iter().flatten();
+        set.any(|set| set.choice == choice)
+    }
+
+    /// Everything set on the purchase that has the `choice` behind the category `shown` of `transaction`, or that category alone when no purchase there has it.
+    fn behind(
+        &self,
+        transaction: i64,
+        (category, setter): (CategoryId, Setter),
+        choice: Choice,
+    ) -> Vec<SetCategory> {
         let mut there = self.purchases(transaction).into_iter();
-        let has = there.find(|reporter| self.has(reporter, shown));
+        let has = there.find(|reporter| self.has(reporter, choice));
         if let Some(set) = has.and_then(|reporter| self.set.get(&reporter)) {
             return set.clone();
         }
-        let alone = shown.map(|(category, setter)| SetCategory {
+        vec![SetCategory {
             transaction,
             category,
             setter,
+            choice,
             carried: false,
-        });
-        alone.into_iter().collect()
+        }]
     }
 
     /// The accounts, other than `to`, that may have reported a purchase that a feed of `from` or `to` reported while it belongs to another account: under the same identifier on one connection, or, where both can be one bank, with the same amount and posted date. `holder` is the account each feed belongs to now. It can name one account too many, never one too few.
@@ -1056,18 +1107,22 @@ impl Journal<'_> {
                 .into_iter()
                 .any(|reported| history.live.contains_key(reported))
                 || self.has_file(transaction, false)?;
+            let mut choice = held.map(|(_, setter)| history.choice(transaction, setter));
             let mut category = match owned.first() {
                 Some(own) if !before || held.is_none() || leaves => {
+                    choice = Some(own.choice);
                     (own.transaction, Some((own.category, own.setter)))
                 }
                 None if leaves || (!before && !unreported) => (transaction, None),
                 _ => (transaction, held),
             };
             for (_, reporter) in &reports {
-                if history.has(reporter, category.1)
+                if choice.is_some_and(|choice| history.has(reporter, choice))
                     && let Some(own) = self.own_category(history, reporter)?
+                    && choice != Some(own.choice)
                 {
                     category = (own.transaction, Some((own.category, own.setter)));
+                    choice = Some(own.choice);
                 }
             }
             if !owns && (row && first.is_some() || unreported && !reports.is_empty()) {

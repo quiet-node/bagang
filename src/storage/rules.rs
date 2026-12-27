@@ -95,7 +95,7 @@ pub(crate) enum Classified {
 }
 
 /// What sets a category: the batch of a direct change, or a rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Setter {
     Batch(BatchId),
     Rule(RuleId),
