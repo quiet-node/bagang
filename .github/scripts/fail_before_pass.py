@@ -344,18 +344,23 @@ class OwnFolder(tempfile.TemporaryDirectory):
 
         The method of TemporaryDirectory sets the mode of what it cannot delete, also of a file,
         and a file in the folder can be a hard link to one elsewhere. A link to a folder is left as it is.
+        A file that another process deletes during the removal does not stop it.
         """
         def unlock(path):
             if not os.path.islink(path):
                 with contextlib.suppress(OSError):  # What stays locked makes the removal fail.
                     os.chmod(path, 0o700)
 
+        def unless_gone(_function, _path, error):
+            if not isinstance(error, FileNotFoundError):
+                raise error
+
         if os.path.exists(self.name):
             unlock(self.name)
             for path, folders, _ in os.walk(self.name):
                 for name in folders:
                     unlock(os.path.join(path, name))
-            shutil.rmtree(self.name)
+            shutil.rmtree(self.name, onexc=unless_gone)
 
 
 def fresh_worktree(repo, folder, commit):

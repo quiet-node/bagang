@@ -83,11 +83,34 @@ def removal_of_a_folder_that_is_gone():
     return folder.cleanup()
 
 
+def removal_while_a_file_goes():
+    """Return whether the check's folder is removed when a file in it is deleted by another during the removal."""
+    folder = fbp.OwnFolder()
+    gone = Path(folder.name, "gone")
+    gone.touch()
+    unlink = os.unlink
+
+    def late(path, **options):
+        if gone.exists():
+            unlink(gone)
+        unlink(path, **options)
+
+    os.unlink = late
+    try:
+        folder.cleanup()
+    except FileNotFoundError:
+        return False
+    finally:
+        os.unlink = unlink
+    return not os.path.exists(folder.name)
+
+
 PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
 
 # Each case: name, actual, expected.
 UNIT_CASES = [
     ("the removal of a folder that is gone does nothing", removal_of_a_folder_that_is_gone(), None),
+    ("the removal goes on when a file goes away under it", removal_while_a_file_goes(), True),
     ("a removal that fails in any way prints one harmless warning and raises nothing",
      warning_of_removal("/tmp/\udcff##[error]", Exception("no \udcff\n::error::x")),
      "::warning::The check could not remove /tmp/\\udcff#\\#[error] or its git worktree: no \\udcff\n| ::error::x\n"),
