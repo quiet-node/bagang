@@ -359,6 +359,12 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": IGNORED_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "the old side's verdict is ignored"),
     ("an added should_panic",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an added should_panic that the attributes hide from a diff",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST, ".gitattributes": "*.rs -diff\n"}], {"PR_BRANCH": "fix/1-add"},
+     1, "adds #[should_panic]"),
+    ("an added should_panic behind a carriage return",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("#[should_panic]", "#[\rshould_panic]")}], {"PR_BRANCH": "fix/1-add"},
+     1, "adds #[should_panic]"),
     ("an added should_panic whose expected message holds a GitHub command is printed as plain text",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("[should_panic]", '[should_panic(expected = "##[error]x")]')}],
      {"PR_BRANCH": "fix/1-add"}, 1, 'Lines: #[should_panic(expected = "#\\#[error]x")]'),
@@ -703,6 +709,9 @@ MERGE_CASES = [
 
 # Each case: name, base files, commits on the branch, environment, expected exit code, pattern the output must match.
 BASE_CASES = [
+    *((f"a change that only moves a file out of {folder}/ is judged", {**BASE, f"{folder}/data.txt": GUIDE},
+       [{f"{folder}/data.txt": None, "data/moved.txt": GUIDE}], {"PR_BRANCH": "fix/1-add"}, 1, "adds no test")
+      for folder in ("src", "tests")),
     ("a link that the merge base tracks in place of a folder of a test file is not written through",
      {**BASE, "src/part": LINK_TO_SRC},
      [{"src/part": None, "src/part/tests.rs": "", "src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],

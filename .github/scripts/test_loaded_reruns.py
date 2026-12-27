@@ -124,7 +124,7 @@ def git(repo, *args):
     ).stdout
 
 
-def run_case(source, environment, base="main", flags=(), path="src/lib.rs"):
+def run_case(source, environment, base="main", flags=(), path="src/lib.rs", attributes=None):
     """Build the case in a fresh repository and return the check's exit code, output, and runs of each test."""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
@@ -136,6 +136,8 @@ def run_case(source, environment, base="main", flags=(), path="src/lib.rs"):
         git(repo, "checkout", "-q", "-b", "change")
         if source is not None:
             (repo / path).write_text(source)
+        if attributes:
+            (repo / ".gitattributes").write_text(attributes)
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "--allow-empty", "-m", "change")
         fake = Path(tmp) / "cargo"
@@ -167,10 +169,18 @@ def main():
     for name, source, environment, expected, runs_expected, text in CASES:
         code, output, runs = run_case(source, environment)
         report(name, expected, code, output, code == expected and runs == runs_expected and text in output)
-    # Names that git quotes, or ends with a tab, in the lines of a diff.
-    for path in ("src/café.rs", "src/two words.rs", 'src/a"b.rs', "src/a\\b.rs", "src/a\nb.rs"):
-        code, output, runs = run_case(NEW_TIMED, {}, path=path)
-        report(f"a timed test in a new file {path!r} is rerun", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20})
+    # Names that git quotes, or ends with a tab, in the lines of a diff, names that reading text would change, and
+    # files that git would show without their lines.
+    new_files = [(f"a new file {path!r}", NEW_TIMED, {"path": path}) for path in
+                 ("src/café.rs", "src/two words.rs", 'src/a"b.rs', "src/a\\b.rs", "src/a\nb.rs", "src/a\rb.rs", "src/a\udcffb.rs")]
+    new_files += [
+        ("a file that the attributes hide from a diff", NEW_TIMED, {"path": "src/a.rs", "attributes": "*.rs -diff\n"}),
+        ("a file that holds a NUL byte", "// \0\n" + NEW_TIMED, {"path": "src/a.rs"}),
+        ("a file with CRLF line ends", NEW_TIMED.replace("\n", "\r\n"), {"path": "src/a.rs"}),
+    ]
+    for name, source, options in new_files:
+        code, output, runs = run_case(source, {}, **options)
+        report(f"a timed test in {name} is rerun", 0, code, output, code == 0 and runs == {"mod_a::tests::new_test": 20})
     code, output, runs = run_case(with_added(NEW_TIMED), {}, flags=("--select-only",))
     report("selecting only runs nothing", 0, code, output, code == 0 and runs == {} and output.strip() == "new_test")
     code, output, _ = run_case(None, {}, base="0" * 40)

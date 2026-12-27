@@ -516,7 +516,8 @@ def main():
     folder = None
     try:
         merge_base = git(repo, "merge-base", base, head).strip()
-        changed = git_fields(repo, "diff", "-z", "--name-only", f"{merge_base}...{head}")
+        # A moved file counts under its old name too.
+        changed = git_fields(repo, "diff", "-z", "--name-only", "--no-renames", f"{merge_base}...{head}")
         tickets = ticket_labels(body)
         # The token only reads the labels; the pull request's build scripts and tests never get it.
         for name in TOKENS:
@@ -533,7 +534,10 @@ def main():
                 with open(output, "a", encoding="utf-8") as handle:
                     handle.write(f"labels={labels}\ntriggered=true\n")
             return 0
-        added = added_should_panic(git(repo, "diff", "-U0", f"{merge_base}...{head}", "--", "src", "tests"))
+        # The lines of every file, whatever the attributes call it, in bytes: reading text would break a line at a
+        # carriage return, and the second half would not count as added.
+        lines = ["git", "diff", "-U0", "--text", "--no-textconv", "--no-ext-diff", f"{merge_base}...{head}", "--", "src", "tests"]
+        added = added_should_panic(subprocess.run(lines, cwd=repo, capture_output=True, check=True).stdout.decode("utf-8", "replace"))
         if added:
             print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + plain("; ".join(added)))
             return 1

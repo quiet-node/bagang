@@ -37,10 +37,11 @@ CARGO = os.environ.get("CARGO", "cargo")
 
 
 def git(*args):
-    """Run git and return its standard output, raising when git fails."""
-    return subprocess.run(
-        ["git", *args], capture_output=True, text=True, check=True, encoding="utf-8", errors="replace"
-    ).stdout
+    """Run git and return its standard output, raising when git fails.
+
+    A carriage return stays one, and a byte that is not UTF-8 is kept, so that a file name stays exact.
+    """
+    return subprocess.run(["git", *args], capture_output=True, check=True).stdout.decode("utf-8", "surrogateescape")
 
 
 def blank_comments_and_strings(text):
@@ -184,7 +185,7 @@ def changed_lines(base, head):
     changed = {}
     # With -z each name is exact; in the lines of a diff git quotes some names, and ends others with a tab.
     for path in git("diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", span, "--", "*.rs").split("\0")[:-1]:
-        for line in git("--literal-pathspecs", "diff", "-U0", "--no-renames", "--no-ext-diff", span, "--", path).split("\n"):
+        for line in git("--literal-pathspecs", "diff", "-U0", "--text", "--no-textconv", "--no-renames", "--no-ext-diff", span, "--", path).split("\n"):
             hunk = HUNK.match(line)
             if hunk:
                 start = int(hunk.group(1))
