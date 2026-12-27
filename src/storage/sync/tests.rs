@@ -4674,6 +4674,59 @@ impl Sender {
             .unwrap();
     }
 
+    /// A sender whose bank and feeds are named, so that a correction can move a feed.
+    fn named() -> Self {
+        let sender = Self::new();
+        sender.name_feed();
+        sender
+    }
+
+    /// Names the bank, and journals the feed that sends from now.
+    fn name_feed(&self) {
+        let setup = &self.setup;
+        setup
+            .raw()
+            .execute(
+                "UPDATE provider_connections SET provider_institution = 'bank-1'",
+                [],
+            )
+            .unwrap();
+        crate::storage::testing::journal_feed(
+            &setup.path,
+            setup.account,
+            setup.connection,
+            &self.account(),
+        );
+    }
+
+    /// Plays `history`, and journals each feed that it starts.
+    fn play_named(&mut self, history: &str) {
+        for step in history.split(" | ") {
+            self.play(step);
+            if matches!(step, "NEW" | "REMOVE") {
+                self.name_feed();
+            }
+        }
+    }
+
+    /// Moves `feed` of `connection` from the account `from` to `to`, or to a new one, and returns that account.
+    fn correct(
+        &self,
+        connection: ConnectionId,
+        feed: &str,
+        from: AccountId,
+        to: Option<AccountId>,
+    ) -> AccountId {
+        let feed = feed.to_owned();
+        let (_, corrected) = self
+            .setup
+            .owner(Operation::CorrectAccount, move |journal| {
+                journal.correct_account(connection, &feed, from, to)
+            })
+            .unwrap();
+        corrected.account
+    }
+
     /// Applies one update of the live feed.
     fn send(&mut self, sent: &[(&str, i64)], withdrawn: &[&str]) {
         self.minute += 1;
@@ -4929,14 +4982,14 @@ proptest! {
 
     /// A new feed may send only some of the purchases, under the identifiers they had. Two identifiers name two purchases for certain unless every feed that sent the one is older than every feed that sent the other. So no purchase that no later identifier can have renamed is lost, whichever feed sent it, and no report the live feed corrected or withdrew stays as it was. The reports of an identifier end together and come back together.
     #[test]
-    fn feeds_that_send_only_a_part_lose_no_purchase_and_leave_no_old_report(steps in prop::collection::vec(part_step(), 2..14)) {
+    fn feeds_that_send_only_a_part_lose_no_purchase_and_leave_no_old_report(
+        steps in prop::collection::vec(part_step(), 2..14),
+        equal in prop::collection::vec(equal_part_step(), 8..=20),
+        again in prop::collection::vec(any::<bool>(), 4),
+    ) {
         play_parts(steps)?;
-    }
-
-    /// The same holds for equal purchases through new connections, and purchases that the bank withdraws and sends again unchanged leave every report and the total as they were.
-    #[test]
-    fn equal_purchases_sent_again_come_back_with_every_report(steps in prop::collection::vec(equal_part_step(), 8..=20), again in prop::collection::vec(any::<bool>(), 4)) {
-        let (mut sender, live) = play_parts(steps)?;
+        // The same holds for equal purchases through new connections, and purchases that the bank withdraws and sends again unchanged leave every report and the total as they were.
+        let (mut sender, live) = play_parts(equal)?;
         let again: Vec<(&str, i64)> = live
             .iter()
             .zip(again)
@@ -5125,6 +5178,17 @@ fn two_names_that_a_new_feed_withdraws_unsent_end_each_on_its_own() {
     }
 }
 
+/// The second feed reports `t-2` on another copy than the third one, and that report comes back too.
+#[test]
+fn a_purchase_sent_again_brings_back_its_own_report_on_another_copy() {
+    let mut sender = Sender::new();
+    let before = sender.play("t-3, t-1 | NEW | t-1, t-2 | NEW | t-3, t-2");
+    assert_eq!(before, [2, 2, 2]);
+    let live = sender.live_reports();
+    assert_eq!(sender.play("x t-2 | t-2"), [2, 2]);
+    assert_eq!(sender.live_reports(), live);
+}
+
 /// Only what ended with a purchase comes back with it: not a purchase that another withdrawal ended at the same time, and not a later name of it.
 #[test]
 fn a_purchase_sent_again_brings_back_no_report_that_did_not_end_with_it() {
@@ -5160,6 +5224,267 @@ fn a_withdrawal_ends_an_earlier_name_on_every_copy() {
         "C, A | NEW | B | C | NEW | A, B | X | x B | x X | x A",
         &[2, 2, 2, 2, 3, 2, 1, 0],
     );
+}
+
+/// A correction says the withdrawal of `t-0` again. When the bank sends it again, every report and every total is as if it had never been withdrawn.
+#[test]
+fn a_purchase_withdrawn_before_a_correction_comes_back_with_every_report() {
+    let corrected = |last: &str| {
+        let mut sender = Sender::named();
+        sender.play("p0, p1, p2, p3");
+        sender.connect_again();
+        sender.name_feed();
+        sender.play("t-0@600, t-1, t-2");
+        sender.replace_feed();
+        sender.name_feed();
+        sender.play(last);
+        let (connection, feed) = (sender.setup.connection, sender.account());
+        let account = sender.setup.account;
+        sender.correct(connection, &feed, account, None);
+        sender
+    };
+    let kept = corrected("t-0, t-3, t-4");
+    let mut again = corrected("t-0, t-3, t-4 | x t-0");
+    assert_ne!(again.live_reports(), kept.live_reports());
+    again.play("t-0");
+    assert_eq!(
+        (again.live_reports(), again.amounts()),
+        (kept.live_reports(), kept.amounts())
+    );
+}
+
+/// Plays `history` after a purchase of 7.00 that only the first connection reports, and returns the counted amounts and the live reports. `CORRECT` moves that purchase to an account of its own when `corrected`; every other step is one of [`Sender::play`].
+fn beside_another_purchase(history: &str, corrected: bool) -> (Vec<i64>, Vec<String>) {
+    let mut sender = Sender::named();
+    let first = sender.setup.connection;
+    let (feed, account) = (sender.account(), sender.setup.account);
+    sender.play("p@700");
+    for step in history.split(" | ") {
+        if step != "CORRECT" {
+            sender.play(step);
+            if matches!(step, "NEW" | "REMOVE") {
+                sender.name_feed();
+            }
+        } else if corrected {
+            sender.correct(first, &feed, account, None);
+        }
+    }
+    (sender.amounts(), sender.live_reports())
+}
+
+/// A correction says every sync of the account again, and each withdrawal ends what it ended in its own sync. So the correction of a purchase that equals no other changes nothing, also when the bank sends a withdrawn one again afterwards.
+#[test]
+fn a_correction_of_another_purchase_changes_nothing() {
+    for (history, counted) in [
+        // `a`, an earlier name of `c`, comes back with it, so `c` does not join `b`, which one feed sent together with `a`.
+        (
+            "REMOVE | a, b | NEW | c | x c | CORRECT | c",
+            &[500, 500, 700][..],
+        ),
+        (
+            "REMOVE | q | REMOVE | a, b | NEW | c | x c | CORRECT | c",
+            &[500, 500, 700],
+        ),
+        (
+            "REMOVE | c, b | NEW | b | NEW | d | x d | d | x d | CORRECT | d",
+            &[500, 500, 700],
+        ),
+        // `b` was an earlier name of `c` when the bank withdrew `c`, and is none any more once the feed of `c` sends it too.
+        (
+            "REMOVE | a | REMOVE | b | NEW | c | x c | b | x b | CORRECT | b",
+            &[500, 700],
+        ),
+    ] {
+        let without = beside_another_purchase(history, false);
+        assert_eq!(without.0, counted, "{history}");
+        assert_eq!(beside_another_purchase(history, true), without, "{history}");
+    }
+}
+
+/// As above, where the report of `d` is live again after the correction, so only the amounts are the same.
+#[test]
+fn a_correction_of_another_purchase_keeps_the_count_when_the_bank_sends_on() {
+    let history =
+        "REMOVE | c, d | NEW | b@600, a | REMOVE | a | NEW | c, b | x a, x c | a | CORRECT | b@600";
+    for corrected in [false, true] {
+        let (amounts, live) = beside_another_purchase(history, corrected);
+        assert_eq!(amounts, [500, 600, 600, 700], "{corrected}: {live:?}");
+    }
+}
+
+/// `c` is a new name of `a`, and the bank withdrew only `c`, before the feed that a correction moves sent it again. In the account of its own feed, `a` was never withdrawn, so it stays there, and the three purchases of the moved feed are counted beside it.
+#[test]
+fn a_moved_feed_leaves_a_purchase_that_the_bank_never_withdrew() {
+    let mut sender = Sender::named();
+    sender.play_named("d, a | REMOVE | b, a | NEW | c | NEW | x c | b, d | c");
+    assert_eq!(sender.amounts(), [500, 500, 500]);
+    let (connection, feed) = (sender.setup.connection, sender.account());
+    let account = sender.setup.account;
+    sender.correct(connection, &feed, account, None);
+    let live = sender.live_reports();
+    assert_eq!(sender.amounts(), [500, 500, 500, 500], "{live:?}");
+}
+
+/// A correction stores again which withdrawn link ended each report. The bank withdraws `t-0`, which ends the report of `p0` too, and a correction moves the feed away and back.
+#[test]
+fn a_correction_stores_what_ended_each_report_again() {
+    let mut sender = Sender::named();
+    sender.play("p0, p1");
+    sender.connect_again();
+    sender.name_feed();
+    let account = sender.setup.account;
+    let (connection, feed) = (sender.setup.connection, sender.account());
+    assert_eq!(sender.play("t-0, t-1"), [2]);
+    let before = sender.live_reports();
+    assert_eq!(sender.play("x t-0"), [1]);
+    let new = sender.correct(connection, &feed, account, None);
+    sender.correct(connection, &feed, new, Some(account));
+
+    let ended = endings(&sender.setup);
+    let (_, withdrawn) = *ended.last().unwrap();
+    let with_it = ended.iter().filter(|(_, by)| *by == withdrawn);
+    assert_eq!(with_it.count(), 2, "{ended:?}");
+    assert_eq!(sender.play("t-0"), [2]);
+    assert_eq!(sender.live_reports(), before);
+}
+
+/// A correction repeats only what the bank itself said. A report that ended or came back along with another purchase is no word of the bank, and the two can stand on two accounts after the correction. `place` is the corrected feed of the connection. Each count is the one of a feed that belonged to the right account from its start.
+#[test]
+fn a_correction_repeats_only_what_the_bank_said() {
+    for (history, place, before, after) in [
+        // The withdrawal of `d` ended `c` too. In the right account `d` was never `c`.
+        ("c | a | NEW | c | NEW | d | x d", 1, 1, 1),
+        // The withdrawal of `d` ended `a`, which the bank never withdrew.
+        ("a | NEW | d | x d", 0, 0, 1),
+        // The bank withdrew `a` itself, and it only came back along with `c`.
+        ("a | NEW | c | x c, x a | c", 0, 1, 1),
+        ("a | NEW | c | x a, x c | c", 0, 1, 1),
+        // The bank withdrew `d` itself after `d` had ended along with `c`.
+        ("b, d | NEW | b, c | x c, b | a, x d", 1, 2, 2),
+    ] {
+        let mut sender = Sender::named();
+        sender.play_named(history);
+        assert_eq!(sender.amounts().len(), before, "{history}");
+        let (connection, account) = (sender.setup.connection, sender.setup.account);
+        sender.correct(connection, &format!("account-1-{place}"), account, None);
+        let live = sender.live_reports();
+        assert_eq!(sender.amounts().len(), after, "{history}: {live:?}");
+    }
+}
+
+/// A journal from before upgrade step 23 does not tell what ended a report, so a correction repeats it as the bank's word, and also that it came back. `later` is what the feeds say after the upgrade.
+#[test]
+fn a_correction_repeats_what_an_older_journal_does_not_tell_as_before() {
+    for (history, later, before, after) in [
+        ("a | NEW | d | x d", "", 0, 0),
+        ("a | NEW | c | x c, x a | c", "", 1, 2),
+        // `a` ended along with `c` before the upgrade and came back along with it after a withdrawal that the journal tells about.
+        ("a, b | NEW | c, e | x c", "x e | c", 1, 3),
+    ] {
+        let mut sender = Sender::named();
+        sender.play_named(history);
+        let raw = sender.setup.raw();
+        raw.execute_batch(
+            "UPDATE transaction_links SET ended_by_link_id = NULL;
+             DROP TRIGGER journal_entries_are_never_deleted;
+             DELETE FROM journal_entries WHERE field IN ('ended_by', 'withdrawn');",
+        )
+        .unwrap();
+        if !later.is_empty() {
+            sender.play_named(later);
+        }
+        assert_eq!(sender.amounts().len(), before, "{history} | {later}");
+        let (connection, account) = (sender.setup.connection, sender.setup.account);
+        sender.correct(connection, "account-1-0", account, None);
+        let live = sender.live_reports();
+        assert_eq!(
+            sender.amounts().len(),
+            after,
+            "{history} | {later}: {live:?}"
+        );
+    }
+}
+
+/// The history shows the withdrawal of a report that had ended before as an entry of the sync, on the link, and the undo of an agent's batch from before it takes back the category alone.
+#[test]
+fn a_journaled_withdrawal_is_shown_and_stands_in_no_way_of_an_undo() {
+    let mut sender = Sender::new();
+    sender.play("a, b");
+    let coffee = add_spending_category(path(&sender.setup), "Test coffee");
+    let (_, agent) = sender
+        .setup
+        .owner(Operation::CreateKey, |journal| {
+            journal.create_key("claude", KeyKind::Full, &[1; 32])
+        })
+        .unwrap();
+    let (batch, _) = sender
+        .setup
+        .by(Actor::Agent(agent), Operation::Classify, move |journal| {
+            journal.classify(TransactionId(1), CategoryId(coffee), None)
+        })
+        .unwrap();
+    let batch = batch.unwrap();
+    sender.play("NEW | c | x c | x a");
+    sender
+        .setup
+        .by(Actor::Agent(agent), Operation::Undo, move |journal| {
+            journal.undo(batch)
+        })
+        .unwrap();
+    let category: Option<i64> = sender
+        .setup
+        .raw()
+        .query_row(
+            "SELECT category_id FROM transactions WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(category, None);
+
+    let history = sender
+        .setup
+        .database
+        .read(|reader| reader.history(&crate::storage::HistoryFilter::default(), None, 100))
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    let withdrawn: Vec<_> = history
+        .iter()
+        .filter(|entry| entry.field.as_deref() == Some("withdrawn"))
+        .collect();
+    assert_eq!(withdrawn.len(), 1);
+    let shown = serde_json::to_value(withdrawn[0]).unwrap();
+    assert_eq!(shown["operation"], "provider_sync", "{shown}");
+    assert_eq!(
+        shown["record"],
+        serde_json::json!({ "transaction_link": 1 }),
+        "{shown}"
+    );
+    assert_eq!(shown["new"], true, "{shown}");
+    assert_eq!(shown["undone_by"], serde_json::Value::Null, "{shown}");
+}
+
+/// The bank withdraws `a` after `a` had ended along with `c`. Nothing changes, and the journal keeps that the bank said so.
+#[test]
+fn a_withdrawal_of_a_report_that_had_ended_along_with_another_is_journaled() {
+    let withdrawals = |history: &str| {
+        let mut sender = Sender::new();
+        sender.play(history);
+        let entries = entries(path(&sender.setup));
+        let entries = entries
+            .into_iter()
+            .filter(|entry| entry.field.as_deref() == Some("withdrawn"));
+        entries
+            .map(|entry| (entry.record, entry.old, entry.new))
+            .collect::<Vec<_>>()
+    };
+    let link = ("transaction_link_id", 1);
+    let entry = vec![(link, None, Some("true".to_owned()))];
+    assert_eq!(withdrawals("a, b | NEW | c | x c | x a"), entry);
+    assert_eq!(withdrawals("a, b | NEW | c | x a, x c"), entry);
+    assert_eq!(withdrawals("a, b | NEW | c | x c"), []);
+    assert_eq!(withdrawals("a, b | NEW | c | x a | x c | x a"), []);
 }
 
 /// After the bank was removed and connected again, a purchase joins its stored copy only with the same account, amount and posted date, so one the bank now sends a day later is counted as a second purchase. #377 checks whether a real bank shifts dates that way: if it leads to another rule, this test changes with it.

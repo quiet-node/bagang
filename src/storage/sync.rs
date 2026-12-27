@@ -739,6 +739,8 @@ impl Journal<'_> {
             if let Some(purchase) = self.withdraw(connection, identifier)? {
                 applied.removed += 1;
                 changed.insert(purchase);
+            } else {
+                self.note_withdrawal(connection, identifier)?;
             }
         }
         let mut unknown = Vec::new();
@@ -977,6 +979,27 @@ impl Journal<'_> {
         Ok(Some(held.facts.purchase()))
     }
 
+    /// Journals that the bank withdrew `identifier` itself, when the withdrawal of another name had ended its report: nothing changes, and a correction repeats only what the bank said (ADR-0006 decision 14).
+    fn note_withdrawal(
+        &mut self,
+        connection: ConnectionId,
+        identifier: &str,
+    ) -> Result<(), StorageError> {
+        let Some(held) = self.held(connection, None, identifier)? else {
+            return Ok(());
+        };
+        let along: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM transaction_links WHERE id = ?1 AND source_identifier <> ?2)",
+            params![held.ended_by.map(|link| link.0), identifier],
+            |row| row.get(0),
+        )?;
+        if along {
+            let link = Record::TransactionLink(held.link);
+            self.record(link, Some("withdrawn"), None, Some(&json!(true)))?;
+        }
+        Ok(())
+    }
+
     /// The identifiers that one update withdrew, a later name of a purchase before its earlier ones, by the first link of each: the withdrawal of a later name ends the earlier ones too, so what ends together does not depend on the order in the bank's list (ADR-0006 decision 14).
     fn later_names_first<'a>(
         &self,
@@ -984,14 +1007,12 @@ impl Journal<'_> {
         withdrawn: impl Iterator<Item = &'a str>,
     ) -> Result<Vec<&'a str>, StorageError> {
         let mut statement = self.tx.prepare(
-            "SELECT min(id) FROM transaction_links WHERE provider_connection_id = ?1 AND source_identifier = ?2 AND id > ?3",
+            "SELECT min(id) FROM transaction_links WHERE provider_connection_id = ?1 AND source_identifier = ?2",
         )?;
         let mut names = Vec::new();
         for identifier in withdrawn {
-            let first: Option<i64> = statement
-                .query_row(params![connection.0, identifier, self.names_after], |row| {
-                    row.get(0)
-                })?;
+            let first: Option<i64> =
+                statement.query_row(params![connection.0, identifier], |row| row.get(0))?;
             names.push((first, identifier));
         }
         names.sort_by_key(|(first, _)| std::cmp::Reverse(*first));
@@ -1231,24 +1252,24 @@ impl Journal<'_> {
         Ok(self.tx.query_row(
             "SELECT NOT EXISTS (
                  SELECT 1 FROM transaction_links AS named
-                 WHERE named.provider_connection_id = ?1 AND named.source_identifier = ?2 AND named.id > ?4
+                 WHERE named.provider_connection_id = ?1 AND named.source_identifier = ?2
                      AND (
                          EXISTS (
                              SELECT 1 FROM transaction_links AS own
                              WHERE own.provider_connection_id = ?1 AND own.source_identifier = ?3
-                                 AND own.provider_account = named.provider_account AND own.id > ?4
+                                 AND own.provider_account = named.provider_account
                          )
                          OR (
                              SELECT min(first.id) FROM transaction_links AS first
                              WHERE first.provider_connection_id = ?1 AND first.source_identifier = ?2
-                                 AND first.provider_account = named.provider_account AND first.id > ?4
+                                 AND first.provider_account = named.provider_account
                          ) > (
                              SELECT min(own.id) FROM transaction_links AS own
-                             WHERE own.provider_connection_id = ?1 AND own.source_identifier = ?3 AND own.id > ?4
+                             WHERE own.provider_connection_id = ?1 AND own.source_identifier = ?3
                          )
                      )
              )",
-            params![connection.0, name, identifier, self.names_after],
+            params![connection.0, name, identifier],
             |row| row.get(0),
         )?)
     }
