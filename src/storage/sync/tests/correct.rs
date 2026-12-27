@@ -5727,38 +5727,50 @@ fn a_correction_leaves_equal_purchases_of_another_account_alone() {
     assert_eq!(amounts, [[500, 500, 600]; 5]);
 }
 
-/// `x` got Food in an account of its own, came back at 6.00, and was withdrawn. `y`, sent under a new identifier, took its place with the Food, and moved to another account with it. A correction of the identifier that sent `x` does not concern `y` any more, so `y` keeps the Food.
+/// `x` got Food in an account of its own, came back at 6.00, and was withdrawn. `y`, sent under a new identifier, took its place with the Food, and moved to another account with it. A correction of the identifier that sent `x` does not concern `y` any more, so `y` keeps the Food. It is the same when `y` was a purchase of 5.00 without a category first, and when the bank withdraws `y` before that correction and sends it again after it.
 #[test]
 fn a_correction_leaves_the_category_of_a_purchase_that_took_the_place_of_another() {
-    let (setup, feeds) = beside_another_purchase(&[
-        say(&["z"]),
-        Word::Say(vec![("z", None)]),
-        Word::Reconnect,
-        say(&["x"]),
-    ]);
-    let (connection, first) = &feeds[2];
-    let (connection, account) = (*connection, setup.account);
-    let send = |sent, withdrawn: &[&str], minute: i64| {
-        let changes = update(sent, vec![], withdrawn, &format!("later-{minute}"));
-        setup.send(connection, "item-3", changes, minute);
-    };
-    let food = add_spending_category(&setup.path, "Food");
-    let (_, apart) = setup.correct(connection, first, account, None).unwrap();
-    setup.categorize(setup.counted(apart, 500)[0], food);
-    send(vec![sent_by(first, "x", 600)], &[], 20);
-    setup
-        .correct(connection, first, apart, Some(account))
-        .unwrap();
-    send(vec![], &["x"], 21);
-    setup.continue_account(account, connection, "account-next");
-    send(vec![sent_by("account-next", "y", 600)], &[], 22);
-    let next = setup.correct(connection, "account-next", account, None);
-    let (_, next) = next.unwrap();
-    assert_eq!(setup.category(next, 600), Some(food));
+    for (first_at_five, sent_again) in [(false, false), (true, false), (false, true)] {
+        let (setup, feeds) = beside_another_purchase(&[
+            say(&["z"]),
+            Word::Say(vec![("z", None)]),
+            Word::Reconnect,
+            say(&["x"]),
+        ]);
+        let (connection, first) = &feeds[2];
+        let (connection, account) = (*connection, setup.account);
+        let send = |sent, withdrawn: &[&str], minute: i64| {
+            let changes = update(sent, vec![], withdrawn, &format!("later-{minute}"));
+            setup.send(connection, "item-3", changes, minute);
+        };
+        let food = add_spending_category(&setup.path, "Food");
+        let (_, apart) = setup.correct(connection, first, account, None).unwrap();
+        setup.categorize(setup.counted(apart, 500)[0], food);
+        send(vec![sent_by(first, "x", 600)], &[], 20);
+        setup
+            .correct(connection, first, apart, Some(account))
+            .unwrap();
+        send(vec![], &["x"], 21);
+        setup.continue_account(account, connection, "account-next");
+        if first_at_five {
+            send(vec![sent_by("account-next", "y", 500)], &[], 30);
+        }
+        send(vec![sent_by("account-next", "y", 600)], &[], 31);
+        let next = setup.correct(connection, "account-next", account, None);
+        let (_, next) = next.unwrap();
+        assert_eq!(setup.category(next, 600), Some(food));
 
-    setup.correct(connection, first, account, None).unwrap();
+        if sent_again {
+            send(vec![], &["y"], 32);
+        }
+        setup.correct(connection, first, account, None).unwrap();
+        if sent_again {
+            send(vec![sent_by("account-next", "y", 600)], &[], 33);
+        }
 
-    assert_eq!(setup.category(next, 600), Some(food));
+        let case = (first_at_five, sent_again);
+        assert_eq!(setup.category(next, 600), Some(food), "{case:?}");
+    }
 }
 
 /// The limit of ADR-0006 decision 14: which of several equal purchases a new identifier stands for is a choice, and a correction that concerns them makes it again. `d` is a new purchase first and the new name of `c` afterwards. The bank can mean either.
