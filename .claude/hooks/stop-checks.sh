@@ -97,9 +97,9 @@ fi
 # Every file in src counts, because the program can compile in any of them, as it does with the upgrade files. Git lists a repository inside src as one entry.
 set -- src build.rs tests benches examples Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain clippy.toml .clippy.toml .cargo
 # Nothing is built unless every git command succeeds. ls-files comes first, because diff does not say why git refuses a repository. Git refuses the repository of another account, because its content could run commands as this user, and a build would run them too.
-# With --no-renames a moved file is listed under its old name too. A warning of git, for example about a folder it cannot read, counts as a change.
+# With --no-renames a moved file is listed under its old name too. With --ignore-submodules=none the removal of a submodule is listed even when a setting tells git to ignore it. A warning of git, for example about a folder it cannot read, counts as a change.
 list() {
-  git ls-files --others --exclude-standard -- "$@" && git diff --name-only --no-renames "$base" -- "$@"
+  git ls-files --others --exclude-standard -- "$@" && git diff --name-only --no-renames --ignore-submodules=none "$base" -- "$@"
 }
 # manifest: prints something when the common commit, the index or a commit since then holds a Cargo.toml. Without a common commit every commit counts.
 manifest() {
