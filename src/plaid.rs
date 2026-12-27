@@ -12,9 +12,9 @@ mod transactions;
 pub(crate) use item::ConnectionState;
 pub(crate) use link::{SessionKind, SessionResult};
 pub(crate) use stand_in::StandIn;
-pub(crate) use transactions::{Changes, History, Refused, Skipped, Transaction};
 #[cfg(test)]
-pub(crate) use transactions::{Refusal, Removed};
+pub(crate) use transactions::{Changes, Refusal, Removed};
+pub(crate) use transactions::{History, Refused, Skipped, Transaction, Update};
 
 use crate::secret::Secret;
 use reqwest::header::HeaderValue;

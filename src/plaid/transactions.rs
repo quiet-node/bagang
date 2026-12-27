@@ -9,7 +9,8 @@ use crate::secret::Secret;
 use jiff::civil::Date;
 use serde::Serialize;
 use serde_json::value::RawValue;
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 /// The most changes one page asks for, Plaid's maximum.
 const PAGE_SIZE: u32 = 500;
@@ -75,7 +76,16 @@ pub(crate) enum History {
     Loading,
 }
 
-/// Every change of one update, and the bookmark to store with them. What a page says about an identifier stands only while no later page sends a readable copy of it or removes it (ADR-0006 decision 6).
+/// One update as the bank sent it.
+#[derive(Debug)]
+pub(crate) struct Update {
+    /// Every page, in order.
+    pages: Vec<Page>,
+    /// What the pages change together. Its transactions, removals, and refusals stay in the pages until [`Self::join`] settles them.
+    pub(crate) changes: Changes,
+}
+
+/// Every change of one update, its pages joined by [`Update::join`], and the bookmark to store with them.
 #[derive(Debug)]
 pub(crate) struct Changes {
     pub(crate) added: Vec<Transaction>,
@@ -312,42 +322,78 @@ fn read_page(body: &[u8]) -> Result<Page, PlaidError> {
     })
 }
 
-impl Changes {
-    /// Joins the next page of the update. Each identifier the page sends in a readable copy or removes is decided by this page alone, so everything earlier pages said about it is dropped (ADR-0006 decision 6). A copy the engine refused changes nothing that is stored, so what earlier pages said stays and the refusal is kept beside it (ADR-0023 decision 36).
-    fn join(&mut self, page: Page) {
-        let sent = page.added.iter().chain(&page.modified);
-        let decided: HashSet<&str> = sent
-            .map(|transaction| transaction.transaction_id.as_str())
-            .chain(
-                page.removed
-                    .iter()
-                    .map(|removed| removed.transaction_id.as_str()),
-            )
-            .collect();
-        for list in [&mut self.added, &mut self.modified] {
-            list.retain(|earlier| !decided.contains(earlier.transaction_id.as_str()));
+impl Update {
+    /// Joins the pages into the changes to apply. `known` tells whether the connection holds an account.
+    ///
+    /// A page says one thing about an identifier: its removal, or else its last copy, a modified copy being later than an added one (ADR-0006 decision 14). The last page that removes the identifier or sends it for a known account decides, and what other pages remove or send for a known account is dropped (ADR-0006 decision 6). A copy the engine refuses, for its amount, for a field it cannot read, or for its unknown account, changes nothing that is stored, so it decides nothing: it is kept beside the decision when it is later, and dropped when it is earlier (ADR-0023 decision 36).
+    pub(crate) fn join(self, known: impl Fn(&str) -> bool) -> Changes {
+        let mut joined = self.changes;
+        for mut page in self.pages {
+            // Each identifier the page removes or sends in a readable copy, and whether that decides it.
+            let mut named: HashMap<String, bool> = page
+                .removed
+                .iter()
+                .map(|removed| (removed.transaction_id.clone(), true))
+                .collect();
+            for list in [&mut page.modified, &mut page.added] {
+                list.reverse();
+                list.retain(|copy| match named.entry(copy.transaction_id.clone()) {
+                    Entry::Occupied(_) => false,
+                    Entry::Vacant(last) => {
+                        last.insert(known(&copy.account_id));
+                        true
+                    }
+                });
+                list.reverse();
+            }
+            for list in [&mut joined.added, &mut joined.modified] {
+                list.retain(|earlier| match named.get(&earlier.transaction_id) {
+                    None => true,
+                    Some(decided) => !decided && known(&earlier.account_id),
+                });
+            }
+            joined
+                .removed
+                .retain(|earlier| named.get(&earlier.transaction_id) != Some(&true));
+            drop_refusals(&mut joined.refused, |id| named.contains_key(id));
+            joined.added.extend(page.added);
+            joined.modified.extend(page.modified);
+            joined.removed.extend(page.removed);
+            joined.refused.extend(page.refused);
         }
-        self.removed
-            .retain(|earlier| !decided.contains(earlier.transaction_id.as_str()));
-        drop_refusals(&mut self.refused, |id| decided.contains(id));
-        self.added.extend(page.added);
-        self.modified.extend(page.modified);
-        self.removed.extend(page.removed);
-        self.refused.extend(page.refused);
-        self.skipped.not_usd += page.skipped.not_usd;
-        self.skipped.unreadable += page.skipped.unreadable;
-        self.cursor = page.next_cursor;
-        self.history = page.history;
+        joined
+    }
+}
+
+/// An update of one page.
+#[cfg(test)]
+impl From<Changes> for Update {
+    fn from(mut changes: Changes) -> Self {
+        let page = Page {
+            added: std::mem::take(&mut changes.added),
+            modified: std::mem::take(&mut changes.modified),
+            removed: std::mem::take(&mut changes.removed),
+            skipped: changes.skipped,
+            refused: std::mem::take(&mut changes.refused),
+            next_cursor: changes.cursor.clone(),
+            has_more: false,
+            history: changes.history,
+        };
+        Self {
+            pages: vec![page],
+            changes,
+        }
     }
 }
 
 impl PlaidClient {
     /// Fetches every page of the update after `cursor`, the stored bookmark, which is empty for a connection never fetched. The pages are held in memory and returned together with the new bookmark. On any failure the pages fetched so far are dropped, and the caller starts again from the bookmark it holds (ADR-0013 decision 3).
-    pub(crate) async fn fetch_changes(
+    pub(crate) async fn fetch_update(
         &self,
         access_token: &Secret,
         cursor: &str,
-    ) -> Result<Changes, PlaidError> {
+    ) -> Result<Update, PlaidError> {
+        let mut pages = Vec::new();
         let mut changes = Changes {
             added: Vec::new(),
             modified: Vec::new(),
@@ -369,11 +415,26 @@ impl PlaidClient {
                 return Err(PlaidError::Unreadable);
             }
             let has_more = page.has_more;
-            changes.join(page);
+            changes.skipped.not_usd += page.skipped.not_usd;
+            changes.skipped.unreadable += page.skipped.unreadable;
+            changes.cursor.clone_from(&page.next_cursor);
+            changes.history = page.history;
+            pages.push(page);
             if !has_more {
-                return Ok(changes);
+                return Ok(Update { pages, changes });
             }
         }
+    }
+
+    /// The changes of [`Self::fetch_update`] for a connection that holds every account they name.
+    #[cfg(test)]
+    pub(crate) async fn fetch_changes(
+        &self,
+        access_token: &Secret,
+        cursor: &str,
+    ) -> Result<Changes, PlaidError> {
+        let update = self.fetch_update(access_token, cursor).await?;
+        Ok(update.join(|_| true))
     }
 }
 
