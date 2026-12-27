@@ -1469,7 +1469,7 @@ fn the_marks_step_counts_every_marked_transaction_again_by_its_live_links() {
 fn the_marks_step_keeps_every_purchase_category_link_and_history_entry() {
     let kept = [
         "SELECT id, account_id, amount, posted_date, authorized_date, description, state, replaced_pending_id, category_id, category_set_by_rule_id, category_set_by_batch_id FROM transactions ORDER BY id",
-        "SELECT * FROM transaction_links ORDER BY id",
+        "SELECT id, transaction_id, file_import_id, provider_connection_id, provider_account, source_identifier, removed_at FROM transaction_links ORDER BY id",
         "SELECT * FROM batches WHERE id <= 12 ORDER BY id",
         "SELECT * FROM journal_entries WHERE batch_id <= 12 ORDER BY id",
     ];
@@ -1580,5 +1580,44 @@ fn step_22_lets_only_a_cancelled_sign_in_hold_an_error_code_and_keeps_every_sign
             .is_err(),
             "{id}"
         );
+    }
+}
+
+/// Step 23 adds the withdrawn link that ended a provider link. A link that ended before it is kept and names none, and only an ended link can name one.
+#[test]
+fn step_23_adds_an_empty_ending_link_and_keeps_every_link() {
+    let (_dir, mut conn) = before_feed_step();
+    run(&mut conn, &before_step(23)).unwrap();
+    let links = |conn: &Connection| -> Vec<String> {
+        let kept = "SELECT json_array(id, transaction_id, provider_connection_id, provider_account, file_import_id, source_identifier, removed_at)
+             FROM transaction_links ORDER BY id";
+        conn.prepare(kept)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let before = links(&conn);
+    assert_eq!(before.len(), 3);
+    run(&mut conn, STEPS).unwrap();
+    assert_eq!(links(&conn), before);
+    let empty: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM transaction_links WHERE ended_by_link_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(empty, 3);
+
+    conn.execute_batch("UPDATE transaction_links SET ended_by_link_id = 2 WHERE id = 2")
+        .unwrap();
+    for refused in [
+        "UPDATE transaction_links SET ended_by_link_id = 2 WHERE id = 1",
+        "UPDATE transaction_links SET ended_by_link_id = 9 WHERE id = 2",
+        "UPDATE transaction_links SET removed_at = NULL WHERE id = 2",
+    ] {
+        assert!(conn.execute_batch(refused).is_err(), "{refused}");
     }
 }

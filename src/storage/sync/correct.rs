@@ -861,6 +861,7 @@ impl Journal<'_> {
             .map(|(reported, transaction)| (reported, *transaction))
             .collect();
         let start = self.newest_link()?;
+        self.names_after = start;
         let mut touched = BTreeSet::new();
         for reported in old.keys() {
             let feed = history.feed(reported.0);
@@ -893,6 +894,7 @@ impl Journal<'_> {
             self.settle_copies(purchase)?;
         }
         self.removed_then = None;
+        self.names_after = 0;
         self.move_categories(history, &old)?;
         history.unsure(from, to, holder)
     }
@@ -922,17 +924,16 @@ impl Journal<'_> {
         let mut changed = BTreeSet::new();
         let mut held = Vec::new();
         let mut others = Vec::new();
-        for (feed, _, statement) in sync {
-            let identifier = statement.reported.1.as_str();
-            if statement.facts.is_some() {
-                continue;
-            }
-            let held = self.held(feed.connection, None, identifier)?;
+        let connection = sync[0].0.connection;
+        let withdrawn = sync
+            .iter()
+            .filter(|(.., statement)| statement.facts.is_none())
+            .map(|(.., statement)| statement.reported.1.as_str());
+        for identifier in self.later_names_first(connection, withdrawn)? {
+            let held = self.held(connection, None, identifier)?;
             if let Some(held) = held.filter(|held| held.removed_at.is_none()) {
                 let decided = Some(held.transaction);
-                for link in self.reports_of(feed.connection, identifier, decided)? {
-                    self.end(link.link)?;
-                }
+                self.end_reports(connection, identifier, held.link, decided)?;
                 changed.insert(held.facts.purchase());
             }
         }
@@ -1020,6 +1021,7 @@ impl Journal<'_> {
                     own: true,
                     transaction: TransactionId(row.get(1)?),
                     removed_at: None,
+                    ended_by: None,
                     facts: Facts {
                         account: row.get(2)?,
                         amount: row.get(3)?,
