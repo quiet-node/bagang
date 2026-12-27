@@ -180,20 +180,16 @@ def timing_sensitive_tests(source):
 
 def changed_lines(base, head):
     """Return {path: set of changed line numbers in head} of the Rust files that differ from the merge base."""
-    diff = git("diff", "-U0", "--no-renames", "--no-ext-diff", f"{base}...{head}", "--", "*.rs")
+    span = f"{base}...{head}"
     changed = {}
-    path = None
-    for line in diff.split("\n"):
-        if line.startswith("+++ "):
-            path = None if line == "+++ /dev/null" else line[6:]
-            if path is not None:
-                changed[path] = set()
-        elif path is not None:
+    # With -z each name is exact; in the lines of a diff git quotes some names, and ends others with a tab.
+    for path in git("diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", span, "--", "*.rs").split("\0")[:-1]:
+        for line in git("--literal-pathspecs", "diff", "-U0", "--no-renames", "--no-ext-diff", span, "--", path).split("\n"):
             hunk = HUNK.match(line)
             if hunk:
                 start = int(hunk.group(1))
                 count = 1 if hunk.group(2) is None else int(hunk.group(2))
-                changed[path].update(range(start, start + max(count, 1)))
+                changed.setdefault(path, set()).update(range(start, start + max(count, 1)))
     return changed
 
 

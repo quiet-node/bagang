@@ -72,7 +72,7 @@ CARGO = os.environ.get("CARGO", "cargo")
 BUILD = [CARGO, "test", "--locked", "--no-run", "--message-format=json"]
 RUNS = 2
 TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
-TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)$")
+TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)\Z", re.DOTALL)  # A file name can hold a line break.
 CODE_FILES = re.compile(r"^(?:src|tests)/")
 # Git attributes that merge a conflicting document by keeping the lines of both versions.
 DOCUMENT_ATTRIBUTES = "*.md merge=union\n/src/** !merge\n"
@@ -446,7 +446,7 @@ def declare_tests_module(directory, path):
 
 def copy_head_tests(repo, head, directory):
     """Copy the head's test files onto the worktree at directory."""
-    for path in git(repo, "ls-tree", "-r", "--name-only", head).split("\n"):
+    for path in git_fields(repo, "ls-tree", "-r", "-z", "--name-only", head):
         if TEST_FILES.match(path):
             target = checkout_path(directory, path)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -516,7 +516,7 @@ def main():
     folder = None
     try:
         merge_base = git(repo, "merge-base", base, head).strip()
-        changed = git(repo, "diff", "--name-only", f"{merge_base}...{head}").split("\n")
+        changed = git_fields(repo, "diff", "-z", "--name-only", f"{merge_base}...{head}")
         tickets = ticket_labels(body)
         # The token only reads the labels; the pull request's build scripts and tests never get it.
         for name in TOKENS:
