@@ -9138,7 +9138,7 @@ struct Deeds {
     accounts: Vec<AccountId>,
     /// Every amount that the bank gave, with the place of the identifier.
     said: Vec<(Bought, usize, i64)>,
-    /// The live reports whose purchase the owner sorted, or that came with a category.
+    /// The live reports that were on a transaction when the owner sorted it. What a sync brings along is not counted here.
     sorted: BTreeSet<Live>,
     categories: [i64; 3],
     connections: usize,
@@ -9187,7 +9187,6 @@ impl Deeds {
     }
 
     fn bank(&mut self, word: &Word, minute: i64) {
-        let before = self.reports();
         let live = self.feeds.len() - 1;
         let (connection, feed, account) = self.feeds[live].clone();
         let next = format!("account-{minute}");
@@ -9222,10 +9221,6 @@ impl Deeds {
         }
         let now = self.reports();
         self.sorted.retain(|report| now.contains_key(report));
-        let arrived = now.into_iter().filter(|(report, (_, category, _))| {
-            category.is_some() && !before.contains_key(report)
-        });
-        self.sorted.extend(arrived.map(|(report, _)| report));
     }
 
     fn sort(&mut self, row: usize, category: usize) {
@@ -9311,7 +9306,7 @@ impl Deeds {
 proptest! {
     #![proptest_config(crate::proptest_cases::config(48))]
 
-    /// However often the owner corrects accounts, a correction changes nothing of a purchase that it does not concern, and no counted purchase loses the category it was given.
+    /// However often the owner corrects accounts, a correction changes nothing of a purchase that it does not concern, and no counted purchase loses the category that the owner gave it. Which category a purchase has is compared by `one_call_leaves_the_same_as_a_call_for_each`.
     #[test]
     fn corrections_in_a_row_leave_other_purchases_and_every_category(deeds in deeds()) {
         let mut history = Deeds::new();
