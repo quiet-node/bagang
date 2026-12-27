@@ -274,6 +274,9 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": IGNORED_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "the old side's verdict is ignored"),
     ("an added should_panic",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an added should_panic whose expected message holds a GitHub command is printed as plain text",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("[should_panic]", '[should_panic(expected = "##[error]x")]')}],
+     {"PR_BRANCH": "fix/1-add"}, 1, 'Lines: #[should_panic(expected = "#\\#[error]x")]'),
     ("a pull request with no new test",
      [{"src/lib.rs": FIXED_LIB}], {"PR_BRANCH": "fix/1-add"}, 1, "adds no test"),
     ("head tests that do not compile on old code, with no stub commit",
@@ -480,6 +483,22 @@ FORGING_NAME = "docs/##[error]x\r\n::error::forged\n.md"
 NOTHING_FORGED = r"\A(?![\s\S]*(?:\n::error::forged|##\[))"
 NOT_BUILT = r"its changes do not apply on the merge base[\s\S]*head tests do not compile on old code or stub commit"
 
+# A test target with its own harness lists a name and prints a panic message that each hold `##[`.
+CUSTOM_CARGO = CARGO_TOML + '\n[[test]]\nname = "custom"\nharness = false\n'
+CUSTOM_BASE = {**BASE, "Cargo.toml": CUSTOM_CARGO, "tests/custom.rs": "fn main() {}\n"}
+CUSTOM_TEST = '''fn main() {
+    if std::env::args().any(|arg| arg == "--list") {
+        println!("##[error]name: test");
+    } else if demo::add(2, 3) == 5 {
+        println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+    } else {
+        println!("panicked at tests/custom.rs:1:1:\\n##[error]message");
+        println!("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out");
+        std::process::exit(101);
+    }
+}
+'''
+
 # Each case: name, commits on the branch before main moves, commits on main, commits on the branch
 # after it merges main, environment, expected exit code, pattern the output must match.
 MERGE_CASES = [
@@ -513,6 +532,11 @@ MERGE_CASES = [
      [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
      r"the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code[\s\S]*"
      r"the documents as [0-9a-f]{40} has them: [^\n]*\n(?:- old run: [^\n]*\n)*- old run: [^\n]*the_document_line_is_right"),
+    ("a name that holds a GitHub command is printed as plain text when its test does not fail with the documents of one side",
+     [{**SUB_STUB, "Cargo.toml": CUSTOM_CARGO, "README.md": DOC_STUB,
+       "tests/custom.rs": CUSTOM_TEST.replace("demo::add(2, 3) == 5", 'include_str!("../README.md").lines().nth(1) == Some("sub subtracts")')}, {"README.md": DOC}],
+     [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
+     NOTHING_FORGED + r"[\s\S]*test:custom #\\#\[error\]name does not fail with the documents as [0-9a-f]{40} has them\."),
     ("a new test that passes with main's own document is refused, though it fails on the merged one",
      [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE % ("last()", "mul multiplies"), "README.md": DOC_STUB}, {"README.md": DOC}],
      [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
@@ -606,6 +630,9 @@ BASE_CASES = [
     ("a build script that deletes the .git file of the old side does not stop the second attempt",
      {**BASE, "build.rs": BUILD_SCRIPT % 'std::fs::remove_file(".git").unwrap();'},
      STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub"}, 0, "| fail/fail | pass/pass |"),
+    ("a test name and a panic message that hold a GitHub command are printed as plain text", CUSTOM_BASE,
+     [{"src/lib.rs": FIXED_LIB, "tests/custom.rs": CUSTOM_TEST}], {"PR_BRANCH": "fix/1-add"}, 0,
+     r"| test:custom #\#[error]name | fail/fail | pass/pass | #\#[error]message | ok |"),
 ]
 
 
@@ -805,7 +832,7 @@ def main():
     for name, base_files, commits, environment, expected, text in BASE_CASES:
         total += 1
         code, output = run_case(commits, environment, base_files=base_files, timeout=300)
-        ok = code == expected and text in output
+        ok = code == expected and text in output and "##[" not in output
         print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
         if not ok:
             failures += 1
