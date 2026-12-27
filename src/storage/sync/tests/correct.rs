@@ -1,7 +1,7 @@
 //! The owner's correction of the stored account that a bank's account belongs to (issue #329).
 
 use super::*;
-
+use crate::storage::journal::Journal;
 use crate::storage::rules::Setter;
 
 use crate::storage::sync::correct::{BankAccount, Corrected};
@@ -2871,9 +2871,8 @@ fn only_a_category_set_while_two_purchases_were_one_is_there_on_both_after_they_
             .find(|row| row.counted && row.category == Some(food.0))
             .unwrap()
             .id;
-        let replace = move |journal: &mut crate::storage::journal::Journal<'_>| {
-            journal.correct_transaction(holds, food, rent)
-        };
+        let replace =
+            move |journal: &mut Journal<'_>| journal.correct_transaction(holds, food, rent);
         match between {
             Between::SetAndUndone => {
                 let (set, _) = setup.by(agent, Operation::Correct, replace).unwrap();
@@ -2926,6 +2925,746 @@ fn only_a_category_set_while_two_purchases_were_one_is_there_on_both_after_they_
         assert_eq!(shown(&setup, wrong), other, "{between:?}");
         assert_eq!(setup.total(), 2_000, "{between:?}");
     }
+}
+
+/// How both copies of a purchase, one of each connection, get a category.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sorted {
+    /// Food by one call for each.
+    Apart,
+    /// Food by one call.
+    AtOnce,
+    /// Food for the older one and Rent for the newer one, by one call.
+    AtOnceInTwo,
+    /// Food by one rule.
+    ByRule,
+    /// Food by the merge of a category that one call for each set.
+    ByMerge,
+}
+
+/// Two copies of a purchase that are two transactions, as the bank connected again with its account wrongly answered as a new one, and what sorts them.
+struct Copies {
+    setup: Setup,
+    second: ConnectionId,
+    wrong: AccountId,
+    agent: KeyId,
+    food: CategoryId,
+    rent: CategoryId,
+    gifts: CategoryId,
+    fuel: CategoryId,
+    /// The calls that sorted them.
+    calls: Vec<BatchId>,
+}
+
+impl Copies {
+    const SORTED: [Sorted; 5] = [
+        Sorted::Apart,
+        Sorted::AtOnce,
+        Sorted::AtOnceInTwo,
+        Sorted::ByRule,
+        Sorted::ByMerge,
+    ];
+
+    fn new() -> Self {
+        let (setup, second, wrong) = posted_again(&[500]);
+        let [food, rent, gifts, fuel] = ["Food", "Rent", "Gifts", "Fuel"]
+            .map(|name| CategoryId(add_spending_category(&setup.path, name)));
+        let (_, agent) = setup
+            .owner(Operation::CreateKey, |journal| {
+                journal.create_key("claude", KeyKind::Full, &[1; 32])
+            })
+            .unwrap();
+        Self {
+            setup,
+            second,
+            wrong,
+            agent,
+            food,
+            rent,
+            gifts,
+            fuel,
+            calls: Vec::new(),
+        }
+    }
+
+    /// Copies that `sorted` gave their categories.
+    fn sorted(sorted: Sorted) -> Self {
+        let mut copies = Self::new();
+        let (food, rent, gifts) = (copies.food, copies.rent, copies.gifts);
+        let accounts = [copies.setup.account, copies.wrong];
+        let [older, newer] = accounts.map(|account| copies.setup.counted(account, 500)[0]);
+        let calls = match sorted {
+            Sorted::Apart => vec![vec![(older, food)], vec![(newer, food)]],
+            Sorted::AtOnce | Sorted::ByRule => vec![vec![(older, food), (newer, food)]],
+            Sorted::AtOnceInTwo => vec![vec![(older, food), (newer, rent)]],
+            Sorted::ByMerge => vec![vec![(older, gifts)], vec![(newer, gifts)]],
+        };
+        for call in calls {
+            copies.classify(call, sorted == Sorted::ByRule);
+        }
+        if sorted == Sorted::ByMerge {
+            copies.merge(gifts, food);
+        }
+        copies
+    }
+
+    /// Sorts transactions into categories by one call, which makes one rule for them if asked.
+    fn classify(&mut self, call: Vec<(TransactionId, CategoryId)>, by_rule: bool) {
+        let agent = Actor::Agent(self.agent);
+        let (batch, ()) = self
+            .setup
+            .by(agent, Operation::Classify, move |journal| {
+                let merchant = by_rule.then(|| BankText::new("SHOP".to_owned()));
+                for (transaction, category) in call {
+                    journal.classify(transaction, category, merchant.as_ref())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        self.calls.extend(batch);
+    }
+
+    /// Merges `category` into `into`.
+    fn merge(&self, category: CategoryId, into: CategoryId) {
+        let (agent, change) = (self.agent, CategoryChange::Merge { category, into });
+        let request = move |journal: &mut Journal<'_>| journal.request_category(agent, &change);
+        let (_, request) = self
+            .setup
+            .by(Actor::Agent(agent), Operation::EditCategories, request)
+            .unwrap();
+        self.setup
+            .owner(Operation::ApproveCategoryRequest, move |journal| {
+                journal.approve_category_request(request, AnsweredBy::OwnerCommand)
+            })
+            .unwrap();
+    }
+
+    /// Gives the one purchase of `account` the category `new`, also in place of another one. Returns the batch, if that changes anything.
+    fn set(&self, account: AccountId, new: CategoryId) -> Option<BatchId> {
+        let transaction = self.setup.counted(account, 500)[0];
+        let old = self.setup.category_of(transaction).map(CategoryId);
+        let agent = Actor::Agent(self.agent);
+        let operation = old.map_or(Operation::Classify, |_| Operation::Correct);
+        let set = self.setup.by(agent, operation, move |journal| {
+            if let Some(old) = old {
+                journal
+                    .correct_transaction(transaction, old, new)
+                    .map(|_| ())
+            } else {
+                journal.classify(transaction, new, None).map(|_| ())
+            }
+        });
+        set.unwrap().0
+    }
+
+    /// Undoes `batch`, and returns the batch that did it.
+    fn undo(&self, batch: BatchId) -> BatchId {
+        let agent = Actor::Agent(self.agent);
+        let undo = self
+            .setup
+            .by(agent, Operation::Undo, move |journal| journal.undo(batch));
+        undo.unwrap().0.unwrap()
+    }
+
+    /// Makes the two copies one transaction of the older account.
+    fn join(&self) {
+        let account = Some(self.setup.account);
+        self.setup
+            .correct(self.second, AGAIN, self.wrong, account)
+            .unwrap();
+    }
+
+    /// Makes them two transactions again.
+    fn part(&self) {
+        let account = self.setup.account;
+        self.setup
+            .correct(self.second, AGAIN, account, Some(self.wrong))
+            .unwrap();
+    }
+
+    /// Moves the purchase of the older connection from `account` to `to`, or to a new account. Returns where it is.
+    fn older(&self, account: AccountId, to: Option<AccountId>) -> AccountId {
+        let connection = self.setup.connection;
+        let moved = self.setup.correct(connection, FIRST_FEED, account, to);
+        moved.unwrap().1
+    }
+
+    /// Moves the purchase of the newer connection from `account` to `to`, or to a new account. Returns where it is.
+    fn newer(&self, account: AccountId, to: Option<AccountId>) -> AccountId {
+        let moved = self.setup.correct(self.second, AGAIN, account, to);
+        moved.unwrap().1
+    }
+
+    /// Removes the newer connection and connects the bank a third time, with its account answered as `account`, or as a new one. Returns both. The bank reports nothing there yet.
+    fn connect_third(&self, account: Option<AccountId>) -> (ConnectionId, AccountId) {
+        let setup = &self.setup;
+        setup.remove(self.second, 60);
+        let third = add_connection(&setup.path, "item-3", "sentinel-access-token-3");
+        let account = if let Some(account) = account {
+            setup.continue_account(account, third, THIRD);
+            account
+        } else {
+            add_account(&setup.path, third, THIRD)
+        };
+        (third, account)
+    }
+
+    /// The same as [`Self::connect_third`], and the bank reports the purchase there again.
+    fn third(&self, account: Option<AccountId>) -> (ConnectionId, AccountId) {
+        let (third, account) = self.connect_third(account);
+        let sent = update(bought(THIRD, "third", &[500]), vec![], &[], "e1");
+        self.setup.send(third, "item-3", sent, 61);
+        (third, account)
+    }
+
+    /// The account of a third connection, where only a file reports the purchase.
+    fn row(&self) -> AccountId {
+        let (_, row) = self.connect_third(None);
+        self.setup.import_into_any(row, &[500]);
+        row
+    }
+
+    /// The names of the categories that the purchases of `account` show.
+    fn names(&self, account: AccountId) -> Vec<&'static str> {
+        let name = |category: Option<i64>| match category.map(CategoryId) {
+            None => "none",
+            Some(category) if category == self.food => "Food",
+            Some(category) if category == self.rent => "Rent",
+            Some(category) if category == self.gifts => "Gifts",
+            Some(_) => "Fuel",
+        };
+        shown(&self.setup, account).into_iter().map(name).collect()
+    }
+
+    /// The names of the categories that the purchases of both accounts show.
+    fn shown(&self) -> [Vec<&'static str>; 2] {
+        [self.setup.account, self.wrong].map(|account| self.names(account))
+    }
+}
+
+/// Both copies of a purchase have a category, and the newer one gets another one later. While a correction makes them one, they show that of the older one, and each has its own again after the way back. It is the same whether one call for each set the first ones, or one call, one rule or one merge set both (issue #329).
+#[test]
+fn copies_sorted_at_once_each_keep_their_own_category() {
+    for sorted in Copies::SORTED {
+        let copies = Copies::sorted(sorted);
+        copies.set(copies.wrong, copies.rent);
+        let apart = [vec!["Food"], vec!["Rent"]];
+        assert_eq!(copies.shown(), apart, "{sorted:?}");
+
+        copies.join();
+        assert_eq!(copies.shown(), [vec!["Food"], vec![]], "{sorted:?}");
+        assert_eq!(copies.setup.total(), 500, "{sorted:?}");
+        copies.part();
+
+        assert_eq!(copies.shown(), apart, "{sorted:?}");
+        assert_eq!(copies.setup.total(), 1_000, "{sorted:?}");
+    }
+}
+
+/// While the copies are one, the category they show is merged into another one. Only the copy that has it follows.
+#[test]
+fn a_merge_does_not_reach_a_copy_that_was_sorted_at_once_and_has_another_category() {
+    for sorted in Copies::SORTED {
+        let copies = Copies::sorted(sorted);
+        copies.set(copies.wrong, copies.rent);
+        copies.join();
+
+        copies.merge(copies.food, copies.fuel);
+        assert_eq!(copies.shown(), [vec!["Fuel"], vec![]], "{sorted:?}");
+        copies.part();
+
+        assert_eq!(copies.shown(), [["Fuel"], ["Rent"]], "{sorted:?}");
+    }
+}
+
+/// The older copy leaves the transaction, which shows the category of the newer one from then on. A third report of the purchase that arrives there has that one, also where it goes later.
+#[test]
+fn a_purchase_that_arrives_has_the_category_its_transaction_shows_and_not_the_one_set_with_it() {
+    for sorted in Copies::SORTED {
+        let copies = Copies::sorted(sorted);
+        copies.set(copies.wrong, copies.rent);
+        copies.join();
+        let (setup, account) = (&copies.setup, copies.setup.account);
+        let first = setup.connection;
+        setup.correct(first, FIRST_FEED, account, None).unwrap();
+        assert_eq!(copies.shown(), [vec!["Rent"], vec![]], "{sorted:?}");
+
+        setup.remove(copies.second, 60);
+        let third = add_connection(&setup.path, "item-3", "sentinel-access-token-3");
+        setup.continue_account(account, third, THIRD);
+        let sent = bought(THIRD, "third", &[500]);
+        setup.send(third, "item-3", update(sent, vec![], &[], "e1"), 61);
+        assert_eq!(copies.shown(), [vec!["Rent"], vec![]], "{sorted:?}");
+        let (_, new) = setup.correct(third, THIRD, account, None).unwrap();
+
+        let rent = Some(copies.rent.0);
+        assert_eq!(shown(setup, new), [rent], "{sorted:?}");
+        assert_eq!(shown(setup, account), [rent], "{sorted:?}");
+    }
+}
+
+/// The older copy leaves the transaction and gets another category. It comes back to the transaction, which shows that of the newer one and keeps it, also when that one was replaced for a while.
+#[test]
+fn a_copy_that_comes_back_does_not_take_the_category_of_the_other_for_its_own() {
+    for sorted in [Sorted::Apart, Sorted::AtOnceInTwo] {
+        for replaced in [false, true] {
+            let copies = Copies::sorted(sorted);
+            copies.join();
+            let (setup, account) = (&copies.setup, copies.setup.account);
+            let first = setup.connection;
+            let (_, new) = setup.correct(first, FIRST_FEED, account, None).unwrap();
+            let shows = copies.shown();
+            if replaced {
+                let set = copies.set(account, copies.gifts).unwrap();
+                copies.undo(set);
+            }
+            copies.set(new, copies.gifts);
+
+            setup
+                .correct(first, FIRST_FEED, new, Some(account))
+                .unwrap();
+
+            let case = format!("{sorted:?}, replaced: {replaced}");
+            assert_eq!(copies.shown(), shows, "{case}");
+            assert_eq!(setup.total(), 500, "{case}");
+        }
+    }
+}
+
+/// While the copies are one, every call that sorted them is undone, and then each of these undos. That gives each copy its own category again, and sets nothing on the other.
+#[test]
+fn an_undo_that_is_undone_gives_each_copy_only_its_own_category() {
+    for sorted in [Sorted::Apart, Sorted::AtOnceInTwo] {
+        let copies = Copies::sorted(sorted);
+        let apart = copies.shown();
+        copies.join();
+
+        let calls = copies.calls.iter().rev();
+        let undos: Vec<BatchId> = calls.map(|call| copies.undo(*call)).collect();
+        assert_eq!(copies.shown(), [vec!["none"], vec![]], "{sorted:?}");
+        for undo in undos.into_iter().rev() {
+            copies.undo(undo);
+        }
+        assert_eq!(copies.shown(), [vec!["Food"], vec![]], "{sorted:?}");
+        copies.part();
+
+        assert_eq!(copies.shown(), apart, "{sorted:?}");
+    }
+}
+
+/// A correction parts a purchase with Food from the row of a file, which keeps Food. Food is merged into Gifts, and the purchase gets Rent. When it comes back to the row, Rent counts, because it was set later, also when the purchase did not show Food at the merge.
+#[test]
+fn a_later_category_counts_also_after_a_merge_of_the_one_the_purchase_left() {
+    for hidden in [false, true] {
+        let copies = Copies::new();
+        copies.setup.import_into_any(copies.wrong, &[500]);
+        copies.set(copies.wrong, copies.food);
+        if hidden {
+            copies.set(copies.setup.account, copies.gifts);
+        }
+        copies.join();
+        let shows = if hidden { "Gifts" } else { "Food" };
+        assert_eq!(copies.shown(), [[shows], ["Food"]], "hidden: {hidden}");
+
+        copies.merge(copies.food, copies.gifts);
+        assert_eq!(copies.shown(), [["Gifts"]; 2], "hidden: {hidden}");
+        copies.set(copies.setup.account, copies.rent);
+        copies.part();
+
+        assert_eq!(copies.shown(), [["Rent"]; 2], "hidden: {hidden}");
+    }
+}
+
+/// The row of a file has Rent and the newer copy has Food when a correction makes them one. In one sync the bank gives that copy another amount and sends a new purchase of the first amount, which has the category of the transaction it arrives on.
+#[test]
+fn a_purchase_sent_together_with_a_change_of_another_one_has_the_category_it_arrived_on() {
+    let copies = Copies::new();
+    let (setup, account) = (&copies.setup, copies.setup.account);
+    setup.import_into_any(account, &[500]);
+    copies.set(account, copies.rent);
+    copies.set(copies.wrong, copies.food);
+    copies.join();
+    let sent = vec![sent_by(AGAIN, "new", 500)];
+    let changed = vec![sent_by(AGAIN, "again-0", 700)];
+    setup.send(copies.second, "item-2", update(sent, changed, &[], "d2"), 3);
+
+    copies.part();
+
+    assert_eq!(setup.category(copies.wrong, 500), Some(copies.rent.0));
+}
+
+/// In one sync the bank withdraws a purchase with Rent and changes another one to the same amount. The changed one has its own category, also when that is none.
+#[test]
+fn a_purchase_the_bank_changed_keeps_its_own_category_beside_one_the_bank_withdrew() {
+    for own in [false, true] {
+        let (setup, second, wrong) = posted_again(&[500, 700]);
+        let [food, rent] = ["Food", "Rent"].map(|name| add_spending_category(&setup.path, name));
+        setup.import_into_any(wrong, &[500, 700]);
+        setup.categorize(setup.counted(wrong, 700)[0], rent);
+        if own {
+            setup.categorize(setup.counted(wrong, 500)[0], food);
+        }
+        let changed = vec![sent_by(AGAIN, "again-0", 700)];
+        let changed = update(vec![], changed, &["again-1"], "d2");
+        setup.send(second, "item-2", changed, 3);
+
+        let (_, new) = setup.correct(second, AGAIN, wrong, None).unwrap();
+
+        assert_eq!(shown(&setup, new), [own.then_some(food)], "own: {own}");
+    }
+}
+
+/// In one sync the bank withdraws a purchase with Rent and sends one of another amount. Both rows of a file stay as they were, and the new purchase has no category when a correction parts it from them.
+#[test]
+fn a_purchase_sent_in_the_sync_that_withdraws_another_one_has_none_of_its_category() {
+    let copies = Copies::new();
+    let (setup, wrong) = (&copies.setup, copies.wrong);
+    copies.set(wrong, copies.rent);
+    setup.import_into_any(wrong, &[500, 700]);
+    let sent = vec![sent_by(AGAIN, "new", 700)];
+    let sent = update(sent, vec![], &["again-0"], "d2");
+    setup.send(copies.second, "item-2", sent, 3);
+
+    let new = copies.newer(wrong, None);
+
+    assert_eq!(setup.category(new, 700), None);
+    assert_eq!(setup.category(wrong, 700), None);
+    assert_eq!(setup.category(wrong, 500), Some(copies.rent.0));
+}
+
+/// A purchase with Food was one with the older copy for a while. One that the bank sends after the two parted has no category.
+#[test]
+fn a_purchase_that_arrives_has_no_category_that_left_the_transaction_before() {
+    let copies = Copies::new();
+    let account = copies.setup.account;
+    copies.set(copies.wrong, copies.food);
+    copies.join();
+    copies.part();
+    assert_eq!(copies.shown(), [["none"], ["Food"]]);
+    let (third, _) = copies.third(Some(account));
+
+    let (_, new) = copies.setup.correct(third, THIRD, account, None).unwrap();
+
+    assert_eq!(copies.names(new), ["none"]);
+}
+
+/// Both copies have Food by one call. The newer one gets Gifts, and Fuel after it was one with a purchase of a third connection for a while. The last one counts when the copies are one again.
+#[test]
+fn a_later_category_counts_also_when_it_replaced_one_that_was_later_too() {
+    let copies = Copies::new();
+    let (account, wrong) = (copies.setup.account, copies.wrong);
+    copies.join();
+    copies.set(account, copies.food);
+    copies.part();
+    let (third, other) = copies.third(None);
+    let moved = |from, to| {
+        copies.setup.correct(third, THIRD, from, Some(to)).unwrap();
+    };
+    moved(other, wrong);
+    copies.set(wrong, copies.gifts);
+    moved(wrong, other);
+    copies.set(other, copies.fuel);
+    assert_eq!(
+        [account, wrong, other].map(|at| copies.names(at)),
+        [["Food"], ["Gifts"], ["Fuel"]]
+    );
+    moved(other, account);
+    assert_eq!(copies.names(account), ["Food"]);
+
+    copies.join();
+
+    assert_eq!(copies.names(account), ["Fuel"]);
+    assert_eq!(copies.setup.total(), 500);
+}
+
+/// Both copies got Food while they were one, and the newer one got Gifts later. They join a purchase that shows its own Fuel. When that one leaves with Fuel, Gifts counts for the two that stay.
+#[test]
+fn a_later_category_counts_when_the_purchase_that_showed_its_own_leaves() {
+    for file in [false, true] {
+        let copies = Copies::new();
+        let (account, wrong) = (copies.setup.account, copies.wrong);
+        copies.join();
+        copies.set(account, copies.food);
+        copies.part();
+        copies.set(wrong, copies.gifts);
+        let (third, other) = copies.third(None);
+        copies.set(other, copies.fuel);
+        if file {
+            copies.setup.import_into_any(other, &[500]);
+        }
+        copies.older(account, Some(other));
+        copies.newer(wrong, Some(other));
+        assert_eq!(copies.names(other), ["Fuel"]);
+
+        let (_, new) = copies.setup.correct(third, THIRD, other, None).unwrap();
+
+        assert_eq!(copies.names(new), ["Fuel"], "file: {file}");
+        if !file {
+            assert_eq!(copies.names(other), ["Gifts"]);
+        }
+    }
+}
+
+/// The older copy joins the row of a file whose own category is undone after that, so the row shows none. The later category of the newer copy counts when that one joins too.
+#[test]
+fn a_later_category_counts_where_the_transaction_shows_none() {
+    let copies = Copies::new();
+    let (account, wrong) = (copies.setup.account, copies.wrong);
+    let row = copies.row();
+    copies.join();
+    copies.set(account, copies.food);
+    copies.part();
+    copies.set(wrong, copies.gifts);
+    let set = copies.set(row, copies.rent).unwrap();
+    copies.older(account, Some(row));
+    copies.undo(set);
+    assert_eq!(copies.names(row), ["none"]);
+
+    copies.newer(wrong, Some(row));
+
+    assert_eq!(copies.names(row), ["Gifts"]);
+}
+
+/// The copies have Food and change accounts. The newer one gets Rent and comes back to the older one, which keeps its own Food. It is the same whether one call for each set Food, or one call, one rule or one merge set both.
+#[test]
+fn a_copy_that_comes_back_leaves_the_category_of_the_other_one() {
+    for sorted in [
+        Sorted::Apart,
+        Sorted::AtOnce,
+        Sorted::ByRule,
+        Sorted::ByMerge,
+    ] {
+        let copies = Copies::sorted(sorted);
+        let (account, wrong) = (copies.setup.account, copies.wrong);
+        copies.older(account, Some(wrong));
+        copies.newer(wrong, Some(account));
+        copies.set(account, copies.rent);
+
+        copies.newer(account, Some(wrong));
+
+        assert_eq!(copies.names(wrong), ["Food"], "{sorted:?}");
+    }
+}
+
+/// The older copy got Food while it was one with the newer one, and Rent after they parted. The newer one got Gifts, which stays when the older one joins it elsewhere.
+#[test]
+fn a_category_that_moves_is_not_the_one_it_replaced() {
+    let copies = Copies::new();
+    let (account, wrong) = (copies.setup.account, copies.wrong);
+    copies.older(account, Some(wrong));
+    copies.set(wrong, copies.food);
+    copies.older(wrong, Some(account));
+    copies.set(account, copies.rent);
+    copies.set(wrong, copies.gifts);
+    let other = copies.newer(wrong, None);
+
+    copies.older(account, Some(other));
+
+    assert_eq!(copies.names(other), ["Gifts"]);
+}
+
+/// The older copy has Food and moves where another purchase shows its own category. The newer copy comes to the transaction the older one left, and shows its Food there. When the older copy moves on, a later category of the newer one does not count for it. It is the same whether one call for each set Food, or one call set both.
+#[test]
+fn a_category_that_moves_is_not_that_of_the_copy_that_took_its_place() {
+    for sorted in [Sorted::Apart, Sorted::AtOnce] {
+        let copies = Copies::sorted(sorted);
+        let (account, wrong) = (copies.setup.account, copies.wrong);
+        let (third, other) = copies.third(None);
+        copies.set(other, copies.gifts);
+        let moved = |from, to| copies.setup.correct(third, THIRD, from, to).unwrap().1;
+        moved(other, Some(account));
+        copies.setup.import_into_any(other, &[500]);
+        copies.set(other, copies.fuel);
+        copies.older(account, Some(other));
+        copies.newer(wrong, Some(account));
+        moved(account, None);
+        copies.older(other, Some(wrong));
+        copies.set(account, copies.rent);
+        assert_eq!(copies.shown(), [["Rent"], ["Food"]], "{sorted:?}");
+
+        copies.newer(account, Some(wrong));
+
+        assert_eq!(copies.names(wrong), ["Food"], "{sorted:?}");
+    }
+}
+
+/// The older copy moves with its Food, and the newer copy shows its own Food on the transaction the older one left. The older one gets another category, and the undo gives Food back. A later category of the newer copy still does not count for it. It is the same whether one call for each set Food, or one call or one rule set both.
+#[test]
+fn an_undo_gives_back_the_category_of_the_purchase_that_is_there() {
+    for sorted in [Sorted::Apart, Sorted::AtOnce, Sorted::ByRule] {
+        let copies = Copies::sorted(sorted);
+        let (account, wrong) = (copies.setup.account, copies.wrong);
+        let (third, other) = copies.third(None);
+        copies.set(other, copies.gifts);
+        let moved = |from, to| copies.setup.correct(third, THIRD, from, to).unwrap().1;
+        moved(other, Some(account));
+        let new = copies.older(account, None);
+        copies.newer(wrong, Some(account));
+        moved(account, None);
+        let set = copies.set(new, copies.fuel).unwrap();
+        copies.undo(set);
+        copies.set(account, copies.rent);
+        assert_eq!(
+            [account, new].map(|at| copies.names(at)),
+            [["Rent"], ["Food"]],
+            "{sorted:?}"
+        );
+
+        copies.newer(account, Some(new));
+
+        assert_eq!(copies.names(new), ["Food"], "{sorted:?}");
+    }
+}
+
+/// A file holds each row, so a correction moves only the purchase. A row showed the Food of the newer copy, then none, then the Gifts of the older one. The undo of Gifts gives it Food, and that is the one of the older copy: a later category of the newer one does not count. It is the same whether one call for each set Food, or one call or one rule set both.
+#[test]
+fn an_undo_reaches_the_row_where_a_correction_carried_the_category() {
+    for sorted in [Sorted::Apart, Sorted::AtOnce, Sorted::ByRule] {
+        let copies = Copies::sorted(sorted);
+        let (account, wrong) = (copies.setup.account, copies.wrong);
+        copies.setup.import_into_any(account, &[500]);
+        copies.setup.import_into_any(wrong, &[500]);
+        let new = copies.newer(wrong, None);
+        copies.setup.import_into_any(new, &[500]);
+        copies.newer(new, Some(wrong));
+        assert_eq!(copies.names(new), ["none"], "{sorted:?}");
+        let set = copies.set(account, copies.gifts).unwrap();
+        copies.older(account, Some(new));
+        assert_eq!(copies.names(new), ["Gifts"], "{sorted:?}");
+        copies.undo(set);
+        copies.set(wrong, copies.rent);
+
+        copies.newer(wrong, Some(new));
+
+        assert_eq!(copies.names(new), ["Food"], "{sorted:?}");
+    }
+}
+
+/// Both copies got Food while they were one, and the older one got Gifts and moved with it, and then Fuel. The undo of Gifts and of Fuel gives it Food back, on a transaction that never showed Food. A later category of the newer copy counts for both.
+#[test]
+fn a_later_category_counts_also_after_undos_gave_back_the_one_both_had() {
+    let copies = Copies::new();
+    let (account, wrong) = (copies.setup.account, copies.wrong);
+    copies.setup.import_into_any(account, &[900]);
+    copies.join();
+    copies.set(account, copies.food);
+    copies.part();
+    let first = copies.set(account, copies.gifts).unwrap();
+    let new = copies.older(account, None);
+    let second = copies.set(new, copies.fuel).unwrap();
+    copies.undo(first);
+    copies.undo(second);
+    assert_eq!(copies.names(new), ["Food"]);
+    copies.set(wrong, copies.rent);
+
+    copies.newer(wrong, Some(new));
+
+    assert_eq!(copies.names(new), ["Rent"]);
+}
+
+/// The bank changes a purchase, which carries the Food of a row of a file along, and it gets Gifts later. Both are undone, and it is one with the older copy until that one leaves. The undo of the first undo gives the purchase its Food back.
+#[test]
+fn a_carried_category_comes_back_after_a_correction_when_its_undo_is_undone() {
+    let copies = Copies::new();
+    let (setup, account, wrong) = (&copies.setup, copies.setup.account, copies.wrong);
+    setup.import_into_any(wrong, &[700]);
+    let row = setup.counted(wrong, 700)[0];
+    let (agent, food) = (Actor::Agent(copies.agent), copies.food);
+    let sort = move |journal: &mut Journal<'_>| journal.classify(row, food, None).map(|_| ());
+    let set = setup.by(agent, Operation::Classify, sort).unwrap().0;
+    for (amount, cursor, minute) in [(700, "d2", 3), (500, "d3", 4)] {
+        let changed = vec![sent_by(AGAIN, "again-0", amount)];
+        let changed = update(vec![], changed, &[], cursor);
+        setup.send(copies.second, "item-2", changed, minute);
+    }
+    assert_eq!(copies.names(wrong), ["Food", "Food"]);
+    let later = copies.set(wrong, copies.gifts).unwrap();
+    let undone = copies.undo(set.unwrap());
+    copies.set(account, copies.rent);
+    copies.newer(wrong, Some(account));
+    copies.undo(later);
+    copies.older(account, None);
+    assert_eq!(copies.shown(), [["none"], ["none"]]);
+
+    copies.undo(undone);
+    copies.newer(account, Some(wrong));
+
+    assert_eq!(copies.names(wrong), ["Food", "Food"]);
+}
+
+/// Both copies got one category while they were one, it was merged into Food, and the newer one got Fuel later. Fuel counts when they are one again, also after the older one moved in between.
+#[test]
+fn a_later_category_counts_also_after_a_merge_and_a_correction() {
+    let copies = Copies::new();
+    let (account, wrong) = (copies.setup.account, copies.wrong);
+    copies.join();
+    copies.set(account, copies.gifts);
+    copies.part();
+    copies.merge(copies.gifts, copies.food);
+    copies.set(wrong, copies.fuel);
+    let other = copies.older(account, None);
+    assert_eq!(copies.names(other), ["Food"]);
+
+    copies.newer(wrong, Some(other));
+
+    assert_eq!(copies.names(other), ["Fuel"]);
+}
+
+/// Both copies got Food while they were one. The bank changes the newer one to another amount and back, which carries Food along. The later Rent of the older one counts when they are one again.
+#[test]
+fn a_later_category_counts_also_after_the_bank_changed_the_other_purchase() {
+    for by_rule in [false, true] {
+        let mut copies = Copies::new();
+        let (account, wrong) = (copies.setup.account, copies.wrong);
+        copies.join();
+        let sorted = vec![(copies.setup.counted(account, 500)[0], copies.food)];
+        copies.classify(sorted, by_rule);
+        copies.part();
+        copies.setup.import_into_any(wrong, &[500]);
+        for (amount, cursor, minute) in [(700, "d2", 3), (500, "d3", 4)] {
+            let changed = vec![sent_by(AGAIN, "again-0", amount)];
+            let changed = update(vec![], changed, &[], cursor);
+            copies.setup.send(copies.second, "item-2", changed, minute);
+        }
+        copies.set(account, copies.rent);
+        let other = copies.newer(wrong, None);
+        assert_eq!(copies.names(other), ["Food"]);
+
+        copies.older(account, Some(other));
+
+        assert_eq!(copies.names(other), ["Rent"], "by rule: {by_rule}");
+    }
+}
+
+/// A purchase leaves the row of a file, which shows its own Rent, for a transaction that shows the category the purchase has. Nothing changes there, so the correction writes no category.
+#[test]
+fn a_correction_leaves_what_set_a_category_when_another_purchase_has_the_same_one() {
+    let copies = Copies::new();
+    let account = copies.setup.account;
+    let row = copies.row();
+    copies.set(row, copies.rent);
+    copies.join();
+    copies.set(account, copies.food);
+    copies.newer(account, Some(row));
+    assert_eq!(
+        [account, row].map(|at| copies.names(at)),
+        [["Food"], ["Rent"]]
+    );
+    copies.merge(copies.food, copies.fuel);
+    let entries = || -> i64 {
+        let count = "SELECT count(*) FROM journal_entries WHERE field = 'category'";
+        let conn = copies.setup.raw();
+        conn.query_row(count, [], |row| row.get(0)).unwrap()
+    };
+    let before = entries();
+
+    copies.newer(row, Some(account));
+
+    assert_eq!(
+        [account, row].map(|at| copies.names(at)),
+        [["Fuel"], ["Rent"]]
+    );
+    assert_eq!(entries(), before);
 }
 
 /// The bank withdraws a purchase that joined another one with a category, and sends it again under a new identifier in a later sync. Nothing tells that the new one is the withdrawn one, so it has the category of the transaction it arrives on, and keeps it when a correction parts the two (ADR-0006 decision 14).
@@ -3348,6 +4087,115 @@ proptest! {
             prop_assert_eq!(Some(setup.counted(savings, 500).len()), most);
         }
     }
+}
+
+/// The bank changes a purchase to equal one whose category a correction brought, and the second one leaves again. The changed one has what it had before, also when that was none.
+#[test]
+fn a_purchase_the_bank_changed_to_equal_a_brought_one_keeps_what_it_had() {
+    for had in [true, false] {
+        let (setup, second, wrong) = posted_again(&[500]);
+        let category = add_spending_category(&setup.path, "Food");
+        setup.remove(second, 3);
+        let third = add_connection(&setup.path, "item-3", "sentinel-access-token-3");
+        let joined = add_account(&setup.path, third, THIRD);
+        let sent = vec![sent_by(THIRD, "third", 900)];
+        setup.send(third, "item-3", update(sent, vec![], &[], "e1"), 4);
+        setup.categorize(setup.counted(wrong, 500)[0], category);
+        if had {
+            setup.categorize(setup.counted(joined, 900)[0], category);
+        }
+        setup.correct(second, AGAIN, wrong, Some(joined)).unwrap();
+        let changed = vec![sent_by(THIRD, "third", 500)];
+        setup.send(third, "item-3", update(vec![], changed, &[], "e2"), 5);
+        assert_eq!(setup.total_of(joined), 500);
+        assert_eq!(setup.category(joined, 500), Some(category));
+
+        setup.correct(second, AGAIN, joined, Some(wrong)).unwrap();
+
+        assert_eq!((setup.total_of(joined), setup.total_of(wrong)), (500, 500));
+        assert_eq!(setup.category(wrong, 500), Some(category));
+        assert_eq!(setup.category(joined, 500), had.then_some(category));
+    }
+}
+
+/// The bank withdraws a purchase and sends another one, which takes the place of the first and gets a category. Then the bank sends the first one again, which has a transaction of its own now. The category belongs to the other one alone, also after a correction and the way back.
+#[test]
+fn a_purchase_sent_again_beside_the_one_that_took_its_place_gets_no_category_from_it() {
+    let (setup, second, wrong) = posted_again(&[500]);
+    let category = add_spending_category(&setup.path, "Food");
+    let withdrawn = update(vec![], vec![], &["again-0"], "d2");
+    setup.send(second, "item-2", withdrawn, 3);
+    let sent = bought(AGAIN, "other", &[500]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d3"), 4);
+    setup.categorize(setup.counted(wrong, 500)[0], category);
+    let sent = bought(AGAIN, "again", &[500]);
+    setup.send(second, "item-2", update(sent, vec![], &[], "d4"), 5);
+    assert_eq!(shown(&setup, wrong), [None, Some(category)]);
+
+    setup
+        .correct(second, AGAIN, wrong, Some(setup.account))
+        .unwrap();
+
+    assert_eq!(shown(&setup, setup.account), [None, Some(category)]);
+    setup
+        .correct(second, AGAIN, setup.account, Some(wrong))
+        .unwrap();
+    assert_eq!(shown(&setup, wrong), [None, Some(category)]);
+    assert_eq!(shown(&setup, setup.account), [None]);
+    assert_eq!(setup.total(), 1_500);
+}
+
+/// The bank withdraws the purchase of the newer connection and sends it again, while it is one with the older connection's.
+#[test]
+fn a_purchase_sent_again_beside_an_older_one_keeps_its_own_category() {
+    for older in [None, Some("Food")] {
+        let (setup, second, wrong) = posted_again(&[500]);
+        let own = add_spending_category(&setup.path, "Gifts");
+        let older = older.map(|name| add_spending_category(&setup.path, name));
+        setup.categorize(setup.counted(wrong, 500)[0], own);
+        if let Some(older) = older {
+            setup.categorize(setup.counted(setup.account, 500)[0], older);
+        }
+        setup
+            .correct(second, AGAIN, wrong, Some(setup.account))
+            .unwrap();
+        let shown = older.or(Some(own));
+        assert_eq!(setup.category(setup.account, 500), shown);
+        let withdrawn = update(vec![], vec![], &["again-0"], "d2");
+        setup.send(second, "item-2", withdrawn, 3);
+        let sent = bought(AGAIN, "again", &[500]);
+        setup.send(second, "item-2", update(sent, vec![], &[], "d3"), 4);
+        assert_eq!(setup.category(setup.account, 500), shown);
+
+        let (_, new) = setup.correct(second, AGAIN, setup.account, None).unwrap();
+
+        assert_eq!((setup.total(), setup.total_of(new)), (1_000, 500));
+        assert_eq!(setup.category(new, 500), Some(own), "older: {older:?}");
+        assert_eq!(setup.category(setup.account, 500), older);
+    }
+}
+
+/// Two purchases with different categories are one transaction, and the bank gives the one whose category is not shown a new identifier.
+#[test]
+fn a_renamed_purchase_has_its_own_category_when_the_transaction_showed_another_one() {
+    let (setup, second, wrong) = posted_again(&[500]);
+    let [shows, hidden] = ["Food", "Rent"].map(|name| add_spending_category(&setup.path, name));
+    let account = setup.account;
+    setup.categorize(setup.counted(account, 500)[0], shows);
+    setup.categorize(setup.counted(wrong, 500)[0], hidden);
+    setup.correct(second, AGAIN, wrong, Some(account)).unwrap();
+    let renamed = bought(AGAIN, "renamed", &[500]);
+    let renamed = update(renamed, vec![], &["again-0"], "d2");
+    setup.send(second, "item-2", renamed, 3);
+    assert_eq!(
+        (setup.total(), shown(&setup, account)),
+        (500, vec![Some(shows)])
+    );
+
+    setup.correct(second, AGAIN, account, Some(wrong)).unwrap();
+
+    assert_eq!(shown(&setup, account), [Some(shows)]);
+    assert_eq!(shown(&setup, wrong), [Some(hidden)]);
 }
 
 /// The total before `feed` of `connection` goes from the account `from` to `to`, after that, and after the way back.
@@ -5051,35 +5899,6 @@ fn a_purchase_that_joined_one_with_a_category_has_its_own_again_in_a_new_account
     }
 }
 
-/// The bank changes a purchase to equal one whose category a correction brought, and the second one leaves again. The changed one has what it had before, also when that was none.
-#[test]
-fn a_purchase_the_bank_changed_to_equal_a_brought_one_keeps_what_it_had() {
-    for had in [true, false] {
-        let (setup, second, wrong) = posted_again(&[500]);
-        let category = add_spending_category(&setup.path, "Food");
-        setup.remove(second, 3);
-        let third = add_connection(&setup.path, "item-3", "sentinel-access-token-3");
-        let joined = add_account(&setup.path, third, THIRD);
-        let sent = vec![sent_by(THIRD, "third", 900)];
-        setup.send(third, "item-3", update(sent, vec![], &[], "e1"), 4);
-        setup.categorize(setup.counted(wrong, 500)[0], category);
-        if had {
-            setup.categorize(setup.counted(joined, 900)[0], category);
-        }
-        setup.correct(second, AGAIN, wrong, Some(joined)).unwrap();
-        let changed = vec![sent_by(THIRD, "third", 500)];
-        setup.send(third, "item-3", update(vec![], changed, &[], "e2"), 5);
-        assert_eq!(setup.total_of(joined), 500);
-        assert_eq!(setup.category(joined, 500), Some(category));
-
-        setup.correct(second, AGAIN, joined, Some(wrong)).unwrap();
-
-        assert_eq!((setup.total_of(joined), setup.total_of(wrong)), (500, 500));
-        assert_eq!(setup.category(wrong, 500), Some(category));
-        assert_eq!(setup.category(joined, 500), had.then_some(category));
-    }
-}
-
 #[test]
 fn a_correction_of_a_purchase_with_no_category_journals_no_category() {
     let setup = setup();
@@ -5322,33 +6141,6 @@ fn the_category_of_a_reported_purchase_shows_before_that_of_a_withdrawn_one() {
     assert_eq!(shown(&setup, setup.account), [Some(rent)]);
 }
 
-/// The bank withdraws a purchase and sends another one, which takes the place of the first and gets a category. Then the bank sends the first one again, which has a transaction of its own now. The category belongs to the other one alone, also after a correction and the way back.
-#[test]
-fn a_purchase_sent_again_beside_the_one_that_took_its_place_gets_no_category_from_it() {
-    let (setup, second, wrong) = posted_again(&[500]);
-    let category = add_spending_category(&setup.path, "Food");
-    let withdrawn = update(vec![], vec![], &["again-0"], "d2");
-    setup.send(second, "item-2", withdrawn, 3);
-    let sent = bought(AGAIN, "other", &[500]);
-    setup.send(second, "item-2", update(sent, vec![], &[], "d3"), 4);
-    setup.categorize(setup.counted(wrong, 500)[0], category);
-    let sent = bought(AGAIN, "again", &[500]);
-    setup.send(second, "item-2", update(sent, vec![], &[], "d4"), 5);
-    assert_eq!(shown(&setup, wrong), [None, Some(category)]);
-
-    setup
-        .correct(second, AGAIN, wrong, Some(setup.account))
-        .unwrap();
-
-    assert_eq!(shown(&setup, setup.account), [None, Some(category)]);
-    setup
-        .correct(second, AGAIN, setup.account, Some(wrong))
-        .unwrap();
-    assert_eq!(shown(&setup, wrong), [None, Some(category)]);
-    assert_eq!(shown(&setup, setup.account), [None]);
-    assert_eq!(setup.total(), 1_500);
-}
-
 /// A purchase with no category of its own joined one that has a category, and keeps that category when the other one leaves. From the next correction on it is its own.
 #[test]
 fn a_category_kept_when_two_purchases_part_goes_along_in_later_corrections() {
@@ -5381,36 +6173,6 @@ fn a_category_kept_when_two_purchases_part_goes_along_in_later_corrections() {
     assert_eq!((setup.total(), setup.total_of(alone)), (6_000, 2_000));
     assert_eq!(setup.category(alone, 2_000), Some(category));
     assert_eq!(setup.category(joined, 2_000), None);
-}
-
-/// The bank withdraws the purchase of the newer connection and sends it again, while it is one with the older connection's.
-#[test]
-fn a_purchase_sent_again_beside_an_older_one_keeps_its_own_category() {
-    for older in [None, Some("Food")] {
-        let (setup, second, wrong) = posted_again(&[500]);
-        let own = add_spending_category(&setup.path, "Gifts");
-        let older = older.map(|name| add_spending_category(&setup.path, name));
-        setup.categorize(setup.counted(wrong, 500)[0], own);
-        if let Some(older) = older {
-            setup.categorize(setup.counted(setup.account, 500)[0], older);
-        }
-        setup
-            .correct(second, AGAIN, wrong, Some(setup.account))
-            .unwrap();
-        let shown = older.or(Some(own));
-        assert_eq!(setup.category(setup.account, 500), shown);
-        let withdrawn = update(vec![], vec![], &["again-0"], "d2");
-        setup.send(second, "item-2", withdrawn, 3);
-        let sent = bought(AGAIN, "again", &[500]);
-        setup.send(second, "item-2", update(sent, vec![], &[], "d3"), 4);
-        assert_eq!(setup.category(setup.account, 500), shown);
-
-        let (_, new) = setup.correct(second, AGAIN, setup.account, None).unwrap();
-
-        assert_eq!((setup.total(), setup.total_of(new)), (1_000, 500));
-        assert_eq!(setup.category(new, 500), Some(own), "older: {older:?}");
-        assert_eq!(setup.category(setup.account, 500), older);
-    }
 }
 
 /// The older purchase becomes one with a purchase that the bank withdrew, so neither counts until the bank sends that one again. Both then show the older one's category or, when it has none, the other one's.
@@ -6270,29 +7032,6 @@ fn a_category_a_rule_set_comes_back_with_its_purchase_alone() {
 
     assert_eq!(shown(&setup, account), [Some(food.0)]);
     assert_eq!(shown(&setup, wrong), [None]);
-}
-
-/// Two purchases with different categories are one transaction, and the bank gives the one whose category is not shown a new identifier.
-#[test]
-fn a_renamed_purchase_has_its_own_category_when_the_transaction_showed_another_one() {
-    let (setup, second, wrong) = posted_again(&[500]);
-    let [shows, hidden] = ["Food", "Rent"].map(|name| add_spending_category(&setup.path, name));
-    let account = setup.account;
-    setup.categorize(setup.counted(account, 500)[0], shows);
-    setup.categorize(setup.counted(wrong, 500)[0], hidden);
-    setup.correct(second, AGAIN, wrong, Some(account)).unwrap();
-    let renamed = bought(AGAIN, "renamed", &[500]);
-    let renamed = update(renamed, vec![], &["again-0"], "d2");
-    setup.send(second, "item-2", renamed, 3);
-    assert_eq!(
-        (setup.total(), shown(&setup, account)),
-        (500, vec![Some(shows)])
-    );
-
-    setup.correct(second, AGAIN, account, Some(wrong)).unwrap();
-
-    assert_eq!(shown(&setup, account), [Some(shows)]);
-    assert_eq!(shown(&setup, wrong), [Some(hidden)]);
 }
 
 /// A purchase arrives on a transaction whose category was replaced before, and then the replacement is undone. It has the category before that one, like the purchase that was there.
