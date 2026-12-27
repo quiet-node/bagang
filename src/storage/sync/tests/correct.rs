@@ -4390,6 +4390,32 @@ fn story_step() -> impl Strategy<Value = StoryStep> {
     ]
 }
 
+/// Steps that set a category before a correction and another one before the way back, on random purchases. A file and other steps can come between.
+fn choices_around_a_correction() -> impl Strategy<Value = Vec<StoryStep>> {
+    let index = any::<Index>;
+    let classify =
+        || (index(), 0..3_usize).prop_map(|(row, category)| StoryStep::Classify(row, category));
+    let others = || prop::collection::vec(story_step(), 0..2);
+    let file = (index(), index()).prop_map(|(account, sent)| StoryStep::Import(account, sent));
+    let correct = (index(), index()).prop_map(|(feed, to)| StoryStep::Correct(feed, to, false));
+    (
+        prop::option::of(file),
+        (classify(), others(), correct),
+        (classify(), others()),
+        others(),
+    )
+        .prop_map(|(file, (first, between, correct), (second, later), last)| {
+            let mut steps = Vec::from_iter(file);
+            steps.push(first);
+            steps.extend(between);
+            steps.extend([correct, second]);
+            steps.extend(later);
+            steps.push(StoryStep::CorrectBack);
+            steps.extend(last);
+            steps
+        })
+}
+
 /// What reports a purchase: an identifier on a connection, or the row of a file, which has the connection 0 and the number of its link.
 type Source = (i64, String);
 
@@ -4608,6 +4634,19 @@ impl Story {
             pending: sent.pending,
             ..sent_by(feed, &sent.identifier, sent.amount)
         }
+    }
+
+    /// Takes the steps one after the other and checks after each.
+    fn play(&mut self, steps: &[StoryStep]) -> Result<(), TestCaseError> {
+        for step in steps {
+            let shown = self.shown();
+            self.take(step)?;
+            if !matches!(step, StoryStep::TakeBack(_)) {
+                self.keeps(&shown, &BTreeMap::new())?;
+            }
+            self.check()?;
+        }
+        Ok(())
     }
 
     /// Takes the step.
@@ -4890,7 +4929,7 @@ impl Story {
         Ok(())
     }
 
-    /// Checks that a step that is no undo loses no category: a purchase that has one shows one, when it showed one before, as in `shown`, or when a correction moved a purchase to or from its transaction. `before` holds the transactions before a correction, and nothing for another step. Only an undo leaves a transaction without a category although a purchase there has one (ADR-0003 decision 5).
+    /// Checks that a step that is no undo loses no category: a purchase that has one shows one, when it showed one before, as in `shown`, or when a correction moved a purchase to or from its transaction. A purchase that a correction moved shows no category of its own that a later one replaced. `before` holds the transactions before a correction, and nothing for another step. Only an undo leaves a transaction without a category although a purchase there has one (ADR-0003 decision 5).
     fn keeps(
         &self,
         shown: &Shown,
@@ -4911,6 +4950,19 @@ impl Story {
                 source,
                 id
             );
+            if let Some(own) = self.set.get(source)
+                && before.get(source).is_some_and(|(left, _)| left != id)
+                && let Some(shows) = self.showing(*id)
+            {
+                prop_assert!(
+                    !live || !own.contains(&shows) || own.last() == Some(&shows),
+                    "the purchase {:?} on transaction {} shows {:?}, an earlier one of {:?}",
+                    source,
+                    id,
+                    shows,
+                    own
+                );
+            }
         }
         Ok(())
     }
@@ -4979,14 +5031,16 @@ proptest! {
         continued in any::<bool>(),
         steps in prop::collection::vec(story_step(), 1..12),
     ) {
-        let mut story = Story::new(purchases, continued);
-        for step in &steps {
-            let shown = story.shown();
-            story.take(step)?;
-            if !matches!(step, StoryStep::TakeBack(_)) {
-                story.keeps(&shown, &BTreeMap::new())?;
-            }
-            story.check()?;
-        }
+        Story::new(purchases, continued).play(&steps)?;
+    }
+
+    /// Of the categories set on a purchase before and after a correction, the later one stays through the way back.
+    #[test]
+    fn choices_around_a_correction_are_kept(
+        purchases in 1..3_usize,
+        continued in any::<bool>(),
+        steps in choices_around_a_correction(),
+    ) {
+        Story::new(purchases, continued).play(&steps)?;
     }
 }
