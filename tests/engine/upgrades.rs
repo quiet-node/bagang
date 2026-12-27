@@ -199,6 +199,30 @@ fn december(overview: &Value) -> Value {
     })
 }
 
+/// Every `table.column` of the database `before` whose values are not the same in `after`, row by row. A column that only `after` has is ignored, so a later upgrade step can add one.
+fn changed_columns(before: &Path, after: &Path) -> Vec<String> {
+    let [before, after] = [before, after].map(|path| Connection::open(path).unwrap());
+    let read = |database: &Connection, sql: &str| -> Vec<String> {
+        let mut query = database.prepare(sql).unwrap();
+        let rows = query.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    // Two kinds of table hold no bank data and change while the engine runs: it records each run of a job in `scheduled_jobs`, and SQLite keeps its own records in the `sqlite_*` tables.
+    let mut columns = read(
+        &before,
+        "SELECT tables.name || '.' || columns.name
+         FROM sqlite_schema AS tables, pragma_table_info(tables.name) AS columns
+         WHERE tables.type = 'table' AND tables.name <> 'scheduled_jobs' AND tables.name NOT GLOB 'sqlite_*'",
+    );
+    assert!(!columns.is_empty(), "no table to compare");
+    columns.retain(|column| {
+        let (table, _) = column.split_once('.').unwrap();
+        let values = format!("SELECT quote({column}) FROM {table} ORDER BY rowid");
+        read(&before, &values) != read(&after, &values)
+    });
+    columns
+}
+
 /// `v0.0.3.sqlite3` is the first stored database with a bank connection. Its test data is in `stored_database.rs`. An upgrade loses, doubles, or changes none of it, the totals stay equal to the cent, and what an agent did can still be undone.
 #[test]
 fn the_bank_data_of_v0_0_3_is_the_same_after_an_upgrade() {
@@ -206,6 +230,11 @@ fn the_bank_data_of_v0_0_3_is_the_same_after_an_upgrade() {
     let (folders, copy) = copy_of(&stored);
     let server = Server::start(&folders);
     point_at(&folders, &server);
+
+    // Read before the test writes anything. The stored file is compared through a copy, because SQLite can write files next to a database that it opens.
+    let (_untouched, original) = copy_of(&stored);
+    assert_eq!(changed_columns(&original, &copy), [""; 0]);
+
     let key = create_key(&folders, "after-upgrade", "full");
     let run = |args: &[&str]| {
         let mut command = folders.command(args);
@@ -265,18 +294,5 @@ fn the_bank_data_of_v0_0_3_is_the_same_after_an_upgrade() {
     totals["uncategorized"] = json!({"total": 10359, "count": 5});
     assert_eq!(december(&run(&month)), totals);
 
-    // No command shows the bookmark, the token, or the bank's identifiers, so they are read from the file.
     assert!(server.stop().success());
-    let database = Connection::open(copy).unwrap();
-    let read = |sql: &str| -> String { database.query_row(sql, [], |row| row.get(0)).unwrap() };
-    assert_eq!(
-        read(
-            "SELECT group_concat(concat_ws(' ', id, environment, provider_item, access_token, cursor, history_complete)) FROM provider_connections"
-        ),
-        "1 sandbox item-placeholder-1 access-token-placeholder-1 cursor-placeholder-2 1"
-    );
-    assert_eq!(
-        read("SELECT group_concat(provider_account, ' ' ORDER BY id) FROM accounts"),
-        "account-checking-1 account-card-1"
-    );
 }

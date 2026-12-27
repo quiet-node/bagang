@@ -42,4 +42,4 @@ BAGANG_STORED_DATABASE=tests/upgrades/v<version>.sqlite3 cargo test --locked --t
 
 It never replaces a file. Two runs give the same content, apart from times, the hashes of the new keys, and the query statistics SQLite keeps for itself.
 
-The release of v0.0.3 is older than this code. Its file was made with only files under `tests/` added to the source of the release, so the program is the same.
+The stored database for v0.0.3 was made from commit `d3867646fd76bbac970f788a69bbb59343a68c50` with only files under `tests/` added. `src/`, `Cargo.toml`, and `Cargo.lock` are the same there as in commit `8749e566c87f595a25ac258b7e665513a80dd9f2`, chosen for the release, so the program is the same.
