@@ -205,6 +205,8 @@ pub(crate) struct Journal<'t> {
     settled: bool,
     /// While a correction says the syncs again, the connections that were removed by then; `None` in every other batch, where the stored records tell. No category is carried while it is set: a correction gives each one at its end.
     pub(super) removed_then: Option<BTreeSet<ConnectionId>>,
+    /// While a correction says a sync again, the provider accounts that the accounts of its connection named then, as a JSON list; `None` in every other batch, where the accounts tell. A feed is live when it is one of them.
+    pub(super) live_then: Option<String>,
 }
 
 impl Journal<'_> {
@@ -338,6 +340,7 @@ fn open_batch<'t>(tx: &'t Transaction<'t>, batch: &NewBatch) -> Result<Journal<'
         entries: 0,
         settled: false,
         removed_then: None,
+        live_then: None,
     })
 }
 

@@ -214,14 +214,14 @@ impl Setup {
         let unchanged: i64 = self.raw().query_row(same, [], |row| row.get(0)).unwrap();
         assert_eq!(unchanged, 0, "an entry of an account that changes nothing");
         if let Ok((Some(batch), _)) = &corrected {
-            // The same category can become that of another purchase, when one batch or one rule set it on both.
+            // The same category can become that of another purchase, when one batch or one rule set it on both. It comes from another transaction then.
             let same = "SELECT count(*) FROM journal_entries AS entry WHERE batch_id = ?1 AND field = 'category'
                  AND json_remove(new_value, '$.carried_from') IS json(old_value)
-                 AND NOT EXISTS (
-                     SELECT 1 FROM journal_entries AS other
-                     WHERE other.field = 'category' AND other.transaction_id <> entry.transaction_id
-                         AND json_extract(other.new_value, '$.set_by') = json_extract(entry.new_value, '$.set_by')
-                         AND json_extract(other.new_value, '$.carried_from') IS NULL
+                 AND json_extract(new_value, '$.carried_from') IS (
+                     SELECT json_extract(earlier.new_value, '$.carried_from') FROM journal_entries AS earlier
+                     WHERE earlier.field = 'category' AND earlier.transaction_id = entry.transaction_id
+                         AND earlier.id < entry.id
+                     ORDER BY earlier.id DESC LIMIT 1
                  )";
             let own = "SELECT count(*) FROM journal_entries WHERE batch_id = ?1 AND json_extract(new_value, '$.carried_from') = transaction_id";
             for entries in [same, own] {
@@ -1624,6 +1624,20 @@ impl Copies {
         set.unwrap().0
     }
 
+    /// Gives both copies, which are two transactions with the category `old`, the category `new` by one call. Returns the batch.
+    fn set_both(&self, old: CategoryId, new: CategoryId) -> BatchId {
+        let accounts = [self.setup.account, self.wrong];
+        let both = accounts.map(|account| self.setup.counted(account, 500)[0]);
+        let agent = Actor::Agent(self.agent);
+        let set = self.setup.by(agent, Operation::Correct, move |journal| {
+            for transaction in both {
+                journal.correct_transaction(transaction, old, new)?;
+            }
+            Ok(())
+        });
+        set.unwrap().0.unwrap()
+    }
+
     /// Undoes `batch`, and returns the batch that did it.
     fn undo(&self, batch: BatchId) -> BatchId {
         let agent = Actor::Agent(self.agent);
@@ -2139,6 +2153,277 @@ fn an_undo_reaches_the_row_where_a_correction_carried_the_category() {
 
         assert_eq!(copies.names(new), ["Food"], "{sorted:?}");
     }
+}
+
+/// The older copy gets another category and moves with it, and the newer copy shows its own Food on the transaction the older one left. The undo gives the older copy its Food back where it never showed it, also when it goes back over two changes. A later category of the newer copy does not count for it. It is the same whether one call for each set Food, or one call or one rule set both.
+#[test]
+fn an_undo_gives_a_purchase_that_moved_its_own_category_back() {
+    for sorted in [Sorted::Apart, Sorted::AtOnce, Sorted::ByRule] {
+        for twice in [false, true] {
+            let copies = Copies::sorted(sorted);
+            let (account, wrong) = (copies.setup.account, copies.wrong);
+            let (third, other) = copies.third(None);
+            let moved = |from, to| copies.setup.correct(third, THIRD, from, to).unwrap().1;
+            moved(other, Some(account));
+            let mut set = copies.set(account, copies.gifts).unwrap();
+            if twice {
+                moved(account, None);
+                copies.setup.import_into_any(account, &[500]);
+                let first = set;
+                set = copies.set(account, copies.fuel).unwrap();
+                copies.undo(first);
+            }
+            let new = copies.older(account, None);
+            copies.newer(wrong, Some(account));
+            if !twice {
+                moved(account, None);
+            }
+            copies.undo(set);
+            copies.set(account, copies.rent);
+            let case = format!("{sorted:?}, twice: {twice}");
+            let names = [account, new].map(|at| copies.names(at));
+            assert_eq!(names, [["Rent"], ["Food"]], "{case}");
+
+            copies.newer(account, Some(new));
+
+            assert_eq!(copies.names(new), ["Food"], "{case}");
+        }
+    }
+}
+
+/// One call gave both copies Food and another one gave both Gifts, and they change accounts. The undo of Gifts gives each its own Food back: a later category of the older copy does not count for the newer one. It is the same when one call for each set Food.
+#[test]
+fn an_undo_of_one_call_for_both_copies_gives_each_its_own_category_back() {
+    for sorted in [Sorted::Apart, Sorted::AtOnce, Sorted::ByRule] {
+        let copies = Copies::sorted(sorted);
+        let (account, wrong) = (copies.setup.account, copies.wrong);
+        let set = copies.set_both(copies.food, copies.gifts);
+        copies.older(account, Some(wrong));
+        copies.newer(wrong, Some(account));
+        copies.undo(set);
+        copies.set(wrong, copies.rent);
+        assert_eq!(copies.shown(), [["Food"], ["Rent"]], "{sorted:?}");
+
+        copies.older(wrong, Some(account));
+
+        assert_eq!(copies.names(account), ["Food"], "{sorted:?}");
+    }
+}
+
+/// One call gave both copies Food, and one gives both and the row of a file Rent. The copies change accounts, so the newer one is now that row, and the undo gives each its Food back. Gifts, set on that row later, stays with the file when the newer copy leaves for the older one, which keeps its Food. It is the same when one call for each set its Food and its Rent.
+#[test]
+fn an_undo_of_one_call_gives_a_purchase_its_own_category_back_on_another_row() {
+    for at_once in [false, true] {
+        let copies = Copies::sorted(if at_once {
+            Sorted::AtOnce
+        } else {
+            Sorted::Apart
+        });
+        let (setup, food, rent) = (&copies.setup, copies.food, copies.rent);
+        let (account, wrong) = (setup.account, copies.wrong);
+        setup.import_into_any(account, &[500]);
+        let rows = [setup.counted(account, 500), setup.counted(wrong, 500)].concat();
+        let size = if at_once { rows.len() } else { 1 };
+        let sets: Vec<_> = rows
+            .chunks(size)
+            .map(|rows| {
+                let rows: Vec<_> = rows
+                    .iter()
+                    .map(|row| (*row, setup.category_of(*row).is_some()))
+                    .collect();
+                let agent = Actor::Agent(copies.agent);
+                let set = setup.by(agent, Operation::Correct, move |journal| {
+                    for (row, has_food) in rows {
+                        if has_food {
+                            journal.correct_transaction(row, food, rent)?;
+                        } else {
+                            journal.classify(row, rent, None)?;
+                        }
+                    }
+                    Ok(())
+                });
+                set.unwrap().0.unwrap()
+            })
+            .collect();
+        copies.older(account, Some(wrong));
+        copies.newer(wrong, Some(account));
+        for set in sets {
+            let agent = Actor::Agent(copies.agent);
+            // An undo that finds nothing to restore saves no batch.
+            setup
+                .by(agent, Operation::Undo, move |journal| journal.undo(set))
+                .unwrap();
+        }
+        assert_eq!(copies.shown(), [["Food"], ["Food"]], "at once: {at_once}");
+        copies.set(account, copies.gifts);
+
+        copies.newer(account, Some(wrong));
+
+        assert_eq!(copies.shown(), [["Gifts"], ["Food"]], "at once: {at_once}");
+    }
+}
+
+/// Both copies got Food while they were one, and one call gave both Gifts after they parted. That is undone, and the undo is undone, so each has its own Gifts again, also where it moved in between. A later category of the older copy does not count for the newer one.
+#[test]
+fn an_undone_undo_gives_each_copy_its_own_category_back() {
+    for moves in [false, true] {
+        let copies = Copies::new();
+        let (account, wrong) = (copies.setup.account, copies.wrong);
+        copies.join();
+        copies.set(account, copies.food);
+        copies.part();
+        let set = copies.set_both(copies.food, copies.gifts);
+        let undo = copies.undo(set);
+        let there = if moves {
+            copies.newer(wrong, None)
+        } else {
+            wrong
+        };
+        copies.undo(undo);
+        copies.set(account, copies.rent);
+        let names = [account, there].map(|at| copies.names(at));
+        assert_eq!(names, [["Rent"], ["Gifts"]], "moves: {moves}");
+
+        copies.older(account, Some(there));
+
+        assert_eq!(copies.names(there), ["Gifts"], "moves: {moves}");
+    }
+}
+
+/// The row of a file showed the Food of the older copy for a while. The bank then changes the newer copy to the purchase of that row, which gets its Food. A later category of the older copy does not count for it. It is the same whether one call for each set Food, or one call or one rule set both.
+#[test]
+fn a_category_that_a_sync_carries_is_that_of_the_purchase_it_comes_with() {
+    for sorted in [Sorted::Apart, Sorted::AtOnce, Sorted::ByRule] {
+        let copies = Copies::sorted(sorted);
+        let (setup, account) = (&copies.setup, copies.setup.account);
+        setup.import_into_any(account, &[500]);
+        let new = copies.older(account, None);
+        setup.import_into_any(new, &[500]);
+        copies.older(new, Some(account));
+        assert_eq!(copies.names(new), ["none"], "{sorted:?}");
+        let send = |amount, cursor, minute| {
+            let changed = vec![sent_by(AGAIN, "again-0", amount)];
+            let sent = update(vec![], changed, &[], cursor);
+            setup.send(copies.second, "item-2", sent, minute);
+        };
+        send(700, "s1", 50);
+        copies.newer(copies.wrong, Some(new));
+        send(500, "s2", 51);
+        assert_eq!(copies.names(new), ["Food"], "{sorted:?}");
+        copies.set(account, copies.rent);
+
+        copies.older(account, Some(new));
+
+        assert_eq!(copies.names(new), ["Food"], "{sorted:?}");
+    }
+}
+
+/// The bank withdraws a purchase and sends it again with another amount, and a sync gives it the Food it had. It joins the row of a file, where Gifts is undone that was set before, and set and undone once more, so the row shows none again. The Food is still that of the purchase when it leaves.
+#[test]
+fn an_undo_of_another_category_leaves_the_one_that_a_sync_carried() {
+    let copies = Copies::new();
+    let (setup, account, wrong) = (&copies.setup, copies.setup.account, copies.wrong);
+    setup.import_into_any(wrong, &[500]);
+    setup.import_into_any(account, &[700]);
+    copies.set(wrong, copies.food);
+    let gone = update(vec![], vec![], &["again-0"], "s1");
+    setup.send(copies.second, "item-2", gone, 50);
+    let again = vec![sent_by(AGAIN, "again-0", 700)];
+    setup.send(
+        copies.second,
+        "item-2",
+        update(again, vec![], &[], "s2"),
+        51,
+    );
+    let (row, gifts) = (setup.counted(account, 700)[0], copies.gifts);
+    let set = || {
+        let agent = Actor::Agent(copies.agent);
+        let set = setup.by(agent, Operation::Classify, move |journal| {
+            journal.classify(row, gifts, None)
+        });
+        set.unwrap().0.unwrap()
+    };
+    let before = set();
+    copies.newer(wrong, Some(account));
+    copies.undo(before);
+    copies.undo(set());
+    assert_eq!(copies.names(account), ["none"]);
+
+    copies.newer(account, Some(wrong));
+
+    assert_eq!(copies.names(wrong), ["Food", "Food"]);
+    assert_eq!(copies.names(account), ["none", "none"]);
+}
+
+/// A rule gives the older copy Food. That one leaves for the account of the newer copy, whose purchase the bank withdraws and sends again, so the rule gives Food on the same transaction once more. A later category of the newer copy does not count for the older one.
+#[test]
+fn a_rule_that_sets_a_transaction_again_makes_another_choice() {
+    let mut copies = Copies::new();
+    let (account, wrong) = (copies.setup.account, copies.wrong);
+    let older = copies.setup.counted(account, 500)[0];
+    copies.classify(vec![(older, copies.food)], true);
+    copies.newer(wrong, Some(account));
+    copies.older(account, Some(wrong));
+    let gone = update(vec![], vec![], &["again-0"], "s1");
+    copies.setup.send(copies.second, "item-2", gone, 50);
+    let again = update(vec![sent_by(AGAIN, "again-0", 500)], vec![], &[], "s2");
+    copies.setup.send(copies.second, "item-2", again, 51);
+    copies.set(account, copies.rent);
+    assert_eq!(copies.shown(), [["Rent"], ["Food"]]);
+
+    copies.newer(account, Some(wrong));
+
+    assert_eq!(copies.names(wrong), ["Food"]);
+}
+
+/// Two copies got Food while they were one. A sync carries the Food of the live one to a new transaction. It is still the Food of both, so a later category of the older one counts when they join again.
+#[test]
+fn a_category_that_a_sync_carries_stays_that_of_both_copies() {
+    let copies = Copies::new();
+    let (setup, account) = (&copies.setup, copies.setup.account);
+    let (third, other) = copies.third(None);
+    let moved = |from, to| setup.correct(third, THIRD, from, to).unwrap().1;
+    moved(other, Some(account));
+    copies.set(account, copies.food);
+    let new = moved(account, None);
+    let send = |amount, cursor, minute| {
+        let changed = vec![sent_by(THIRD, "third-0", amount)];
+        let sent = update(vec![], changed, &[], cursor);
+        setup.send(third, "item-3", sent, minute);
+    };
+    send(700, "s1", 70);
+    setup.import_into_any(new, &[700]);
+    send(500, "s2", 71);
+    assert_eq!(copies.names(new), ["Food", "Food"]);
+    copies.set(account, copies.rent);
+
+    copies.older(account, Some(new));
+
+    assert_eq!(copies.names(new), ["Food", "Rent"]);
+}
+
+/// Both copies got Food while they were one. The older one gets Gifts and then Fuel, and both are undone, the earlier one first. That gives back the Food of both, so a later category of the newer copy counts when they join again.
+#[test]
+fn an_undo_goes_back_over_an_undone_change_to_the_category_of_both() {
+    let copies = Copies::new();
+    let (account, wrong) = (copies.setup.account, copies.wrong);
+    let (third, other) = copies.third(None);
+    let moved = |from, to| copies.setup.correct(third, THIRD, from, to).unwrap().1;
+    copies.join();
+    copies.set(account, copies.food);
+    copies.part();
+    moved(other, Some(account));
+    let first = copies.set(account, copies.gifts).unwrap();
+    moved(account, None);
+    let second = copies.set(account, copies.fuel).unwrap();
+    copies.undo(first);
+    copies.undo(second);
+    assert_eq!(copies.names(account), ["Food"]);
+    copies.set(wrong, copies.rent);
+
+    copies.join();
+
+    assert_eq!(copies.names(account), ["Rent"]);
 }
 
 /// Both copies got Food while they were one, and the older one got Gifts and moved with it, and then Fuel. The undo of Gifts and of Fuel gives it Food back, on a transaction that never showed Food. A later category of the newer copy counts for both.
@@ -5156,6 +5441,192 @@ impl Story {
             .unwrap();
         prop_assert_eq!(&undone, &self.undone);
         Ok(())
+    }
+}
+
+/// What the bank says in one sync, or what happens to the account that it names.
+#[derive(Clone, Debug)]
+enum Word {
+    /// The amount of each purchase, or none when the bank withdraws it, also one that this identifier of its account never reported.
+    Say(Vec<(&'static str, Option<i64>)>),
+    /// The bank gives its account a new identifier on the same connection.
+    NewFeed,
+    /// The owner removes the connection and connects the bank again.
+    Reconnect,
+}
+
+fn words() -> impl Strategy<Value = Vec<Word>> {
+    let said = prop_oneof![6 => Just(Some(500)), 2 => Just(Some(600)), 2 => Just(None)];
+    let said =
+        prop::collection::btree_map(prop::sample::select(vec!["a", "b", "c", "d"]), said, 1..4);
+    let word = prop_oneof![
+        6 => said.prop_map(|said| Word::Say(said.into_iter().collect())),
+        3 => Just(Word::NewFeed),
+        1 => Just(Word::Reconnect),
+    ];
+    prop::collection::vec(word, 3..9)
+}
+
+/// The first connection reported a purchase of 7.00, which equals no other. Then the bank is connected again and says `words` of other purchases in the same account, on up to four connections in all. Returns each connection with an identifier of its account too, in their order.
+fn beside_another_purchase(words: &[Word]) -> (Setup, Vec<(ConnectionId, String)>) {
+    let setup = setup();
+    let account = setup.account;
+    let alone = update(vec![sent_by(FIRST_FEED, "alone", 700)], vec![], &[], "c0");
+    setup.send(setup.connection, "item-1", alone, 0);
+    let mut feeds = vec![(setup.connection, FIRST_FEED.to_owned())];
+    let mut live = (setup.connection, "item-1", FIRST_FEED.to_owned());
+    let mut items = ["item-2", "item-3", "item-4"].iter();
+    for (minute, word) in (1..).zip([&Word::Reconnect].into_iter().chain(words)) {
+        let (mut sent, mut withdrawn) = (Vec::new(), Vec::new());
+        let feed = format!("account-{minute}");
+        match word {
+            Word::Say(said) => {
+                for &(purchase, amount) in said {
+                    match amount {
+                        Some(amount) => sent.push(sent_by(&live.2, purchase, amount)),
+                        None => withdrawn.push(purchase),
+                    }
+                }
+            }
+            Word::NewFeed => {
+                setup.continue_account(account, live.0, &feed);
+                live.2 = feed;
+                feeds.push((live.0, live.2.clone()));
+            }
+            Word::Reconnect => {
+                let Some(&item) = items.next() else { continue };
+                setup.remove(live.0, minute);
+                let connection = add_connection(&setup.path, item, item);
+                setup.continue_account(account, connection, &feed);
+                live = (connection, item, feed);
+                feeds.push((live.0, live.2.clone()));
+            }
+        }
+        let changes = update(sent, vec![], &withdrawn, &format!("c{minute}"));
+        setup.send(live.0, live.1, changes, minute);
+    }
+    (setup, feeds)
+}
+
+/// The counted amounts, in order.
+fn counted_in_order(setup: &Setup) -> Vec<i64> {
+    let mut amounts = setup.counted_amounts();
+    amounts.sort_unstable();
+    amounts
+}
+
+/// Corrects the account that `feed` belongs to, and back again. Returns the counted amounts before, between and after.
+fn moved_and_back(setup: &Setup, (connection, feed): &(ConnectionId, String)) -> [Vec<i64>; 3] {
+    let account = setup.account;
+    let before = counted_in_order(setup);
+    let (_, moved) = setup.correct(*connection, feed, account, None).unwrap();
+    let between = counted_in_order(setup);
+    setup
+        .correct(*connection, feed, moved, Some(account))
+        .unwrap();
+    [before, between, counted_in_order(setup)]
+}
+
+/// One sync that reports each of `purchases` at 5.00.
+fn say(purchases: &[&'static str]) -> Word {
+    Word::Say(
+        purchases
+            .iter()
+            .map(|purchase| (*purchase, Some(500)))
+            .collect(),
+    )
+}
+
+/// A correction says only the purchases again that it concerns. The bank gave the purchase of 7.00 no amount of another one, so all others keep their reports, also where a second look at them would pair them differently.
+#[test]
+fn a_correction_leaves_the_reports_of_other_purchases() {
+    let (setup, feeds) = beside_another_purchase(&[
+        say(&["a", "d"]),
+        Word::NewFeed,
+        say(&["b"]),
+        Word::Say(vec![("a", Some(500)), ("b", Some(600))]),
+    ]);
+
+    let amounts = moved_and_back(&setup, &feeds[0]);
+
+    assert_eq!(amounts, [[500, 500, 600, 700]; 3]);
+}
+
+/// A correction says a withdrawal again with what was known then. One by a feed that never sent the purchase ends only the report under that identifier, and one by the feed that was live then ends the older ones too, also when the bank gave the account another identifier later. The corrected purchase, now 8.00, was equal to the others once.
+#[test]
+fn a_withdrawal_is_said_again_with_what_was_known_then() {
+    use Word::{NewFeed, Reconnect};
+    let once_equal = [say(&["q"]), Word::Say(vec![("q", Some(800))]), Reconnect];
+    let withdrawn = Word::Say(vec![("a", None)]);
+    let by_another_feed = [
+        say(&["b"]),
+        NewFeed,
+        say(&["a"]),
+        NewFeed,
+        withdrawn.clone(),
+    ];
+    let by_the_live_feed = [say(&["b"]), Reconnect, say(&["a"]), withdrawn, NewFeed];
+    for (words, counted) in [
+        (by_another_feed, vec![500, 700, 800]),
+        (by_the_live_feed, vec![700, 800]),
+    ] {
+        let words = [&once_equal[..], &words].concat();
+        let (setup, feeds) = beside_another_purchase(&words);
+
+        let amounts = moved_and_back(&setup, &feeds[1]);
+
+        assert_eq!(amounts, [&counted; 3].map(Clone::clone), "{words:?}");
+    }
+}
+
+/// `c` of the first bank connection and `a` of the second one were equal once, so the second connection reports two purchases of 6.00 now only because `a` was taken for `c`. A correction of the first connection says all of them again, and the way back finds the two again.
+#[test]
+fn a_correction_concerns_every_purchase_that_was_equal_once() {
+    let (setup, feeds) = beside_another_purchase(&[
+        say(&["c"]),
+        Word::Reconnect,
+        say(&["a"]),
+        Word::NewFeed,
+        Word::Say(vec![("c", Some(600))]),
+        Word::Say(vec![("a", Some(600))]),
+    ]);
+
+    let amounts = moved_and_back(&setup, &feeds[1]);
+
+    let apart = vec![500, 600, 600, 700];
+    assert_eq!(amounts, [vec![600, 600, 700], apart, vec![600, 600, 700]]);
+}
+
+/// The limit of ADR-0006 decision 14: which of several equal purchases a new identifier stands for is a choice, and a correction that concerns them makes it again. `d` is a new purchase first and the new name of `c` afterwards. The bank can mean either.
+#[test]
+fn a_correction_can_pair_equal_purchases_of_a_replaced_identifier_differently() {
+    let (setup, feeds) = beside_another_purchase(&[
+        say(&["q"]),
+        Word::Say(vec![("q", Some(800))]),
+        Word::Reconnect,
+        say(&["a", "b", "c"]),
+        Word::NewFeed,
+        say(&["a", "d"]),
+        Word::Say(vec![("b", Some(500)), ("d", Some(600))]),
+    ]);
+
+    let amounts = moved_and_back(&setup, &feeds[1]);
+
+    let again = vec![500, 500, 600, 700, 800];
+    let first = vec![500, 500, 500, 600, 700, 800];
+    assert_eq!(amounts, [first, again.clone(), again]);
+}
+
+proptest! {
+    #![proptest_config(crate::proptest_cases::config(48))]
+
+    /// Whatever the bank says of other purchases in the account, a correction of a purchase that equals none of them changes no count, and neither does the way back.
+    #[test]
+    fn a_correction_of_a_purchase_that_equals_no_other_changes_no_count(words in words()) {
+        let (setup, feeds) = beside_another_purchase(&words);
+        let [before, between, after] = moved_and_back(&setup, &feeds[0]);
+        prop_assert_eq!(&between, &before);
+        prop_assert_eq!(after, before);
     }
 }
 
