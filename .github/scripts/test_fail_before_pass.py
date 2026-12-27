@@ -483,6 +483,22 @@ FORGING_NAME = "docs/##[error]x\r\n::error::forged\n.md"
 NOTHING_FORGED = r"\A(?![\s\S]*(?:\n::error::forged|##\[))"
 NOT_BUILT = r"its changes do not apply on the merge base[\s\S]*head tests do not compile on old code or stub commit"
 
+# A test target with its own harness lists a name and prints a panic message that each hold `##[`.
+CUSTOM_CARGO = CARGO_TOML + '\n[[test]]\nname = "custom"\nharness = false\n'
+CUSTOM_BASE = {**BASE, "Cargo.toml": CUSTOM_CARGO, "tests/custom.rs": "fn main() {}\n"}
+CUSTOM_TEST = '''fn main() {
+    if std::env::args().any(|arg| arg == "--list") {
+        println!("##[error]name: test");
+    } else if demo::add(2, 3) == 5 {
+        println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+    } else {
+        println!("panicked at tests/custom.rs:1:1:\\n##[error]message");
+        println!("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out");
+        std::process::exit(101);
+    }
+}
+'''
+
 # Each case: name, commits on the branch before main moves, commits on main, commits on the branch
 # after it merges main, environment, expected exit code, pattern the output must match.
 MERGE_CASES = [
@@ -516,6 +532,11 @@ MERGE_CASES = [
      [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
      r"the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code[\s\S]*"
      r"the documents as [0-9a-f]{40} has them: [^\n]*\n(?:- old run: [^\n]*\n)*- old run: [^\n]*the_document_line_is_right"),
+    ("a name that holds a GitHub command is printed as plain text when its test does not fail with the documents of one side",
+     [{**SUB_STUB, "Cargo.toml": CUSTOM_CARGO, "README.md": DOC_STUB,
+       "tests/custom.rs": CUSTOM_TEST.replace("demo::add(2, 3) == 5", 'include_str!("../README.md").lines().nth(1) == Some("sub subtracts")')}, {"README.md": DOC}],
+     [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
+     NOTHING_FORGED + r"[\s\S]*test:custom #\\#\[error\]name does not fail with the documents as [0-9a-f]{40} has them\."),
     ("a new test that passes with main's own document is refused, though it fails on the merged one",
      [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE % ("last()", "mul multiplies"), "README.md": DOC_STUB}, {"README.md": DOC}],
      [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
@@ -585,21 +606,6 @@ MERGE_CASES = [
 ]
 
 # Each case: name, base files, commits on the branch, environment, expected exit code, pattern the output must match.
-# A test target with its own harness lists a name and prints a panic message that each hold `##[`.
-CUSTOM_BASE = {**BASE, "Cargo.toml": CARGO_TOML + '\n[[test]]\nname = "custom"\nharness = false\n', "tests/custom.rs": "fn main() {}\n"}
-CUSTOM_TEST = '''fn main() {
-    if std::env::args().any(|arg| arg == "--list") {
-        println!("##[error]name: test");
-    } else if demo::add(2, 3) == 5 {
-        println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
-    } else {
-        println!("panicked at tests/custom.rs:1:1:\\n##[error]message");
-        println!("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out");
-        std::process::exit(101);
-    }
-}
-'''
-
 BASE_CASES = [
     ("a CLI fix proved by an integration test that runs the binary",
      BIN_BASE, [{"src/main.rs": BIN_FIXED, "tests/cli.rs": BIN_PRINTS}], {"PR_BRANCH": "fix/1-cli"}, 0, "| fail/fail | pass/pass |"),
