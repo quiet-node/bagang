@@ -17,4 +17,5 @@ mod server;
 mod skill;
 mod stand_in;
 mod startup;
+mod stored_database;
 mod upgrades;

@@ -3,7 +3,8 @@
 use crate::common::{
     Folders, Server, create_key, newest_schema_version, point_at, set_mode, status, stdout,
 };
-use serde_json::Value;
+use rusqlite::Connection;
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,15 @@ fn user_version(database: &Path) -> u32 {
     u32::from_be_bytes(header[60..64].try_into().unwrap())
 }
 
+/// A data folder with a copy of the stored database `original`, and the path of the copy.
+fn copy_of(original: &Path) -> (Folders, PathBuf) {
+    let folders = Folders::new();
+    let copy = folders.data.join("bagang.db");
+    fs::copy(original, &copy).unwrap();
+    set_mode(&copy, 0o600);
+    (folders, copy)
+}
+
 fn printed(output: &std::process::Output) -> Value {
     assert!(output.status.success(), "{output:?}");
     serde_json::from_str(&stdout(output)).unwrap()
@@ -36,10 +46,7 @@ fn the_stored_database_of_every_release_upgrades_to_the_current_schema() {
     let stored = stored_databases();
     assert!(!stored.is_empty(), "no stored database in tests/upgrades");
     for original in stored {
-        let folders = Folders::new();
-        let copy = folders.data.join("bagang.db");
-        fs::copy(&original, &copy).unwrap();
-        set_mode(&copy, 0o600);
+        let (folders, copy) = copy_of(&original);
 
         let stored_version = user_version(&original);
         assert!(stored_version >= 1, "{}", original.display());
@@ -164,4 +171,112 @@ fn the_stored_database_of_every_release_upgrades_to_the_current_schema() {
             original.display()
         );
     }
+}
+
+/// One line of text for every object in the list `rows`: its fields `names`, separated by spaces.
+fn lines(rows: &Value, names: &str) -> Vec<String> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned)
+    };
+    let line = |row: &Value| {
+        let fields: Vec<String> = names.split(' ').map(|name| text(&row[name])).collect();
+        fields.join(" ")
+    };
+    rows.as_array().unwrap().iter().map(line).collect()
+}
+
+/// The totals of December 2026, the month of all the bank data.
+fn december(overview: &Value) -> Value {
+    json!({
+        "spending": lines(&overview["spending"], "name total"),
+        "income": overview["income"],
+        "transfers": overview["transfers"],
+        "pending": overview["pending"],
+        "uncategorized": overview["uncategorized"],
+        "refused": lines(&overview["refused"], "connection reason count"),
+    })
+}
+
+/// `v0.0.3.sqlite3` is the first stored database with a bank connection. Its test data is in `stored_database.rs`. An upgrade loses, doubles, or changes none of it, the totals stay equal to the cent, and what an agent did can still be undone.
+#[test]
+fn the_bank_data_of_v0_0_3_is_the_same_after_an_upgrade() {
+    let stored = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/upgrades/v0.0.3.sqlite3");
+    let (folders, copy) = copy_of(&stored);
+    let server = Server::start(&folders);
+    point_at(&folders, &server);
+    let key = create_key(&folders, "after-upgrade", "full");
+    let run = |args: &[&str]| {
+        let mut command = folders.command(args);
+        printed(&command.env("BAGANG_API_KEY", &key).output().unwrap())["data"].take()
+    };
+    let month = ["overview", "--from", "2026-12-01", "--to", "2026-12-31"];
+
+    let accounts = printed(&folders.run(&["sync-status", "--owner"]))["data"]["accounts"].take();
+    assert_eq!(
+        lines(&accounts, "id name institution last_four closed"),
+        [
+            "1 Checking Placeholder Bank 0000 false",
+            "2 Credit Card Placeholder Bank null false",
+        ]
+    );
+    for account in accounts.as_array().unwrap() {
+        let connection = json!([account["connection"]]);
+        let live = "id error initial_import_running needs_repair removed_at";
+        assert_eq!(lines(&connection, live), ["1 null false false null"]);
+    }
+
+    // Each posted purchase counts once, the two equal ones too, and the pending one stays pending.
+    assert_eq!(
+        lines(
+            &run(&["find"])["transactions"],
+            "id account amount posted_date state category counted bank_text",
+        ),
+        [
+            "4 1 1200 2026-12-05 pending null false PARKING GARAGE",
+            "6 2 -1000 2026-12-04 posted null true BOOK STORE 22",
+            "5 2 3199 2026-12-03 posted null true BOOK STORE 22",
+            "3 1 475 2026-12-02 posted null true COFFEE SHOP",
+            "2 1 475 2026-12-02 posted null true COFFEE SHOP",
+            "1 1 7210 2026-12-01 posted 1 true GROCERY STORE 1700",
+        ]
+    );
+    let mut totals = json!({
+        "spending": ["Groceries 7210"],
+        "income": 0,
+        "transfers": {"total": 0, "count": 0},
+        "pending": {"total": 1200, "count": 1},
+        "uncategorized": {"total": 3149, "count": 4},
+        "refused": ["1 more_than_two_decimals 1"],
+    });
+    assert_eq!(december(&run(&month)), totals);
+
+    // The category that the sorter key set still names its batch, and the undo of that batch takes it back.
+    let explained = run(&["category", "explain", "1"]);
+    assert_eq!(explained["category"]["name"], "Groceries", "{explained}");
+    let change = &explained["set_by"]["change"];
+    assert_eq!(change["batch"], 10, "{explained}");
+    assert_eq!(change["agent"], "sorter-agent", "{explained}");
+    let undone = run(&["undo", "10"]);
+    assert_eq!(undone["restored"], 1, "{undone}");
+    assert_eq!(undone["left"], json!([]), "{undone}");
+    totals["spending"] = json!([]);
+    totals["uncategorized"] = json!({"total": 10359, "count": 5});
+    assert_eq!(december(&run(&month)), totals);
+
+    // No command shows the bookmark, the token, or the bank's identifiers, so they are read from the file.
+    assert!(server.stop().success());
+    let database = Connection::open(copy).unwrap();
+    let read = |sql: &str| -> String { database.query_row(sql, [], |row| row.get(0)).unwrap() };
+    assert_eq!(
+        read(
+            "SELECT group_concat(concat_ws(' ', id, environment, provider_item, access_token, cursor, history_complete)) FROM provider_connections"
+        ),
+        "1 sandbox item-placeholder-1 access-token-placeholder-1 cursor-placeholder-2 1"
+    );
+    assert_eq!(
+        read("SELECT group_concat(provider_account, ' ' ORDER BY id) FROM accounts"),
+        "account-checking-1 account-card-1"
+    );
 }
