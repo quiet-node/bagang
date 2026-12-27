@@ -73,7 +73,7 @@ def warning_of_removal(name, error):
     def cleanup():
         raise error
     with contextlib.redirect_stdout(io.StringIO()) as output:
-        fbp.remove_old_side(None, SimpleNamespace(name=name, cleanup=cleanup), None)
+        fbp.remove_old_side(None, SimpleNamespace(name=name, cleanup=cleanup))
     return output.getvalue()
 
 

@@ -39,11 +39,14 @@ new test runs alone (`--exact`), twice on each side, and a run that lasts longer
 the old side and pass both times at the head. A test listed under
 `Guard tests:` in the description, with a reason, may pass on the old side.
 
-The old side lives in a temporary folder, as a git worktree. Both are removed when the script
-ends, so the commands it prints for the old side name a folder that is gone. A warning says when
-the removal failed; it does not change the exit code. The code that the script builds and runs can
-delete that folder or put something else in its place, such as a link. The script then stops with exit
-code 2, and it writes and deletes nothing there.
+The old side lives in a temporary folder, as a git worktree that the script makes anew before each
+step that writes in it. Both are removed when the script ends, so the commands it prints for the old
+side name a folder that is gone. A warning says when the removal failed; it does not change the exit
+code. The code that the script builds and runs can put something else in place of the temporary
+folder, such as a link. The script looks for that before each step that writes or deletes there: it
+stops with exit code 2, or, at the removal, leaves what is there and prints the warning. It does not
+notice a change between that look and the step. When a command that it runs is over, the script ends
+the processes that the command left running in its process group.
 
 The script needs Python 3.12 or later.
 
@@ -51,14 +54,16 @@ Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request
 2 when the check could not run.
 """
 
+import contextlib
 import json
 import os
 import re
 import shlex
-import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 CARGO = os.environ.get("CARGO", "cargo")
@@ -197,15 +202,22 @@ def render_table(rows):
 def run(command, cwd, env=None, check=False, timeout=None):
     """Run a command and return the completed process, text decoded leniently.
 
-    A command that runs past timeout seconds is killed and raises subprocess.TimeoutExpired.
+    A command that runs past timeout seconds is killed and raises subprocess.TimeoutExpired. What
+    the command leaves running in its process group is killed too, so that it changes no later step.
     """
-    result = subprocess.run(
-        command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        env=env, timeout=timeout,
-    )
-    if check and result.returncode != 0:
-        raise CheckError(f"`{' '.join(command)}` failed: {result.stdout}{result.stderr}")
-    return result
+    with subprocess.Popen(
+        command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+        env=env, process_group=0,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        finally:
+            # An error says that no process is left, or none that this script may kill.
+            with contextlib.suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+    if check and process.returncode != 0:
+        raise CheckError(f"`{' '.join(command)}` failed: {stdout}{stderr}")
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def quoted(word):
@@ -303,39 +315,59 @@ def run_twice(binaries, label, name, cwd):
     return [run_test(binaries[label], name, cwd) if label in binaries else ("absent", "") for _ in range(RUNS)]
 
 
-def worktree(repo, directory, commit):
-    """Check out commit in a detached worktree at directory."""
-    git(repo, "worktree", "add", "--detach", "--force", str(directory), commit)
+class OwnFolder(tempfile.TemporaryDirectory):
+    """A temporary folder that the script knows by its identity: built code can put something else at its path."""
+
+    def __init__(self):
+        # The name is the folder's real path, by which git lists the worktree in it. Python does not delete
+        # the folder by itself when the script ends: something else can be at its path then.
+        super().__init__(prefix="fail-before-pass-", dir=os.path.realpath(tempfile.gettempdir()), delete=False)
+        self.open()
+
+    def open(self):
+        """Keep the folder open until the script ends, so that no other folder gets the number that identifies it."""
+        self.made = os.open(self.name, os.O_RDONLY)
+
+    def require(self):
+        """Raise an error when something else is at the folder's path, and make the folder again when nothing is."""
+        if not os.path.lexists(self.name):
+            os.mkdir(self.name, 0o700)
+            self.open()
+        if not os.path.samestat(os.lstat(self.name), os.fstat(self.made)):
+            raise CheckError(f"{self.name} is no longer the folder that the check made")
 
 
-def remove_record(repo, directory):
-    """Remove git's record of the worktree at directory, also a locked one, once nothing is left at that path."""
-    if f"worktree {directory}" in git_fields(repo, "worktree", "list", "--porcelain", "-z"):
-        git(repo, "worktree", "remove", "--force", "--force", str(directory))
+def fresh_worktree(repo, folder, commit):
+    """Check out commit in a new detached worktree in the temporary folder and return its path.
 
-
-def require_own(folder, made):
-    """Raise an error unless the path of folder still names the folder that the descriptor made has open.
-
-    Code of the pull request can have put a link or another folder there.
+    The last checkout is moved aside until the folder is removed: a move follows no link that built
+    code put in it or in its place, and cannot fail on what that code left in it.
     """
-    if not os.path.samestat(os.lstat(folder.name), os.fstat(made)):
-        raise CheckError(f"{folder.name} is no longer the folder that the check made")
+    directory = Path(folder.name) / "old"
+    folder.require()
+    if os.path.lexists(directory):
+        directory.rename(f"{directory}-{time.time_ns()}")
+    # Forced twice, git replaces its record of the last checkout, also a locked one.
+    git(repo, "worktree", "add", "--detach", "--force", "--force", str(directory), commit)
+    return directory
 
 
-def remove_old_side(repo, folder, made):
+def remove_old_side(repo, folder):
     """Remove the temporary folder, then git's record of the worktree in it, or print a warning.
 
     No failure raises an error: the check's exit code must stay as it is. When something else is in
     place of the folder, it stays, and so does the record.
     """
+    old_dir = Path(folder.name) / "old"
     try:
         if os.path.lexists(folder.name):
-            require_own(folder, made)
+            folder.require()
         folder.cleanup()
         if os.path.lexists(folder.name):
             raise CheckError("something is still there")
-        remove_record(repo, Path(folder.name) / "old")
+        # Nothing is left at this path, so git removes its record of the worktree, also a locked one, and no file.
+        if f"worktree {old_dir}" in git_fields(repo, "worktree", "list", "--porcelain", "-z"):
+            git(repo, "worktree", "remove", "--force", "--force", str(old_dir))
     except Exception as error:
         warning = inert(f"::warning::The check could not remove {folder.name} or its git worktree: {error}")
         # In ASCII, because printing a character that the output cannot encode would raise an error.
@@ -390,26 +422,21 @@ def apply_first_commit(repo, commit, directory):
     documents = {}
     if not patch:
         return apply, documents
-    patch_file = Path(directory).parent / "first-commit.patch"
-    patch_file.write_bytes(patch)
-    result = run([*apply, str(patch_file)], directory)
-    if result.returncode != 0:
+    if subprocess.run(apply, cwd=directory, input=patch, capture_output=True).returncode != 0:
         conflicts = git_fields(directory, "diff", "-z", "--name-only", "--diff-filter=U")
         # Each renamed file is three fields: the status, the old path, the new path.
         renames = git_fields(repo, *first_commit_diff(commit, "-z", "--name-status", "--diff-filter=R")[1:])
         old_paths = dict(zip(renames[2::3], renames[1::3]))
         documents = {path: old_paths.get(path, path) for path in conflicts}
         git(directory, "reset", "-q", "--hard")
-        attributes = Path(directory).parent / "document-attributes"
-        attributes.write_text(DOCUMENT_ATTRIBUTES, encoding="utf-8")
-        apply = ["git", "-c", f"core.attributesFile={attributes}", "apply", "--3way"]
-        result = run([*apply, str(patch_file)], directory)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="document-attributes-") as attributes:
+            attributes.write(DOCUMENT_ATTRIBUTES)
+            attributes.flush()
+            apply = ["git", "-c", f"core.attributesFile={attributes.name}", "apply", "--3way"]
+            result = subprocess.run(apply, cwd=directory, input=patch, capture_output=True)
         if result.returncode != 0:
-            raise BuildError(f"its changes do not apply on the merge base: {result.stdout}{result.stderr}")
-        print(
-            "The first commit's changes conflict only in documents, so the old side keeps the lines of both versions: "
-            + ", ".join(map(quoted, documents))
-        )
+            output = (result.stdout + result.stderr).decode("utf-8", "replace")
+            raise BuildError(f"its changes do not apply on the merge base: {output}")
     return apply, documents
 
 
@@ -434,7 +461,7 @@ def main():
         print("::error::BASE_SHA and HEAD_SHA are required.")
         return 2
     repo = Path.cwd()
-    folder = made = None
+    folder = None
     try:
         merge_base = git(repo, "merge-base", base, head).strip()
         changed = git(repo, "diff", "--name-only", f"{merge_base}...{head}").split("\n")
@@ -460,21 +487,14 @@ def main():
             return 1
         # The head and the old side build in separate target directories: a test that runs a
         # binary of the crate (CARGO_BIN_EXE_<name>) has the path of that side's binary built in.
-        # The folder's name is its real path, by which git lists the worktree in it.
-        # Python does not delete it by itself when the script ends: something else can be at its path then.
-        folder = tempfile.TemporaryDirectory(prefix="fail-before-pass-", dir=os.path.realpath(tempfile.gettempdir()), delete=False)
-        # Open until the script ends, so that no other folder or link gets the number by which require_own knows this one.
-        made = os.open(folder.name, os.O_RDONLY)
-        scratch = Path(folder.name)
+        folder = OwnFolder()
         head_env = {**os.environ, "CARGO_TARGET_DIR": str(repo / "target")}
-        old_env = {**os.environ, "CARGO_TARGET_DIR": str(scratch / "old-target")}
+        old_env = {**os.environ, "CARGO_TARGET_DIR": str(Path(folder.name) / "old-target")}
         git(repo, "checkout", "--detach", "-q", head)
         head_binaries = build(repo, head_env)
         head_tests = list_tests(head_binaries, repo)
         commands = [f"head build: {shown(repo, BUILD, head_env['CARGO_TARGET_DIR'])}"]
-        old_dir = scratch / "old"
-        require_own(folder, made)
-        worktree(repo, old_dir, merge_base)
+        old_dir = fresh_worktree(repo, folder, merge_base)
         merge_binaries = build(old_dir, old_env)
         merge_tests = list_tests(merge_binaries, old_dir)
         commands.append(f"merge base build: {shown(old_dir, BUILD, old_env['CARGO_TARGET_DIR'])}")
@@ -495,20 +515,19 @@ def main():
         if first and first != head:
             attempts.append((f"the merge base ({merge_base}) with the first commit's changes ({first}) applied", merge_base, True))
             attempts.append((f"the first commit ({first})", first, False))
-        for n, (attempt, checkout, replay) in enumerate(attempts):
+        for attempt, checkout, replay in attempts:
             if old_binaries:
                 break
             documents = {}
             try:
-                require_own(folder, made)
-                if n:
-                    # Not by git, which refuses a checkout whose .git file the built code changed.
-                    if os.path.lexists(old_dir):
-                        shutil.rmtree(old_dir)
-                    remove_record(repo, old_dir)
-                    worktree(repo, old_dir, checkout)
+                fresh_worktree(repo, folder, checkout)
                 if replay:
                     apply, documents = apply_first_commit(repo, first, old_dir)
+                if documents:
+                    print(
+                        "The first commit's changes conflict only in documents, so the old side keeps the lines of both versions: "
+                        + ", ".join(map(quoted, documents))
+                    )
                 copy_head_tests(repo, head, old_dir)
                 old_binaries = build(old_dir, old_env)
                 if replay:
@@ -544,7 +563,9 @@ def main():
             (merge_base, [[*take, merge_base, "--", *base_documents], *copies]),
         ]
         for commit, restore in restores if documents else ():
-            require_own(folder, made)
+            fresh_worktree(repo, folder, merge_base)
+            apply_first_commit(repo, first, old_dir)
+            copy_head_tests(repo, head, old_dir)
             for command in restore:
                 run(command, old_dir, check=True)
             binaries = build(old_dir, old_env)
@@ -572,7 +593,7 @@ def main():
         return 2
     finally:
         if folder:
-            remove_old_side(repo, folder, made)
+            remove_old_side(repo, folder)
     print(render_table(rows))
     for label, name in new_tests:
         commands.append(f"head run: {shown(repo, test_command(head_binaries[label], name))}")
