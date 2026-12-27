@@ -54,6 +54,7 @@ Exit codes: 0 when the check passes or skips, 1 when it refuses the pull request
 2 when the check could not run.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -337,13 +338,16 @@ def fresh_worktree(repo, folder, commit):
 
     The last checkout and the last build are moved aside and deleted, so that nothing that built code
     left there is in the way of the next build. The move and the deletion follow no link in them or in
-    their place. What cannot be deleted stays until the folder is removed.
+    their place. What cannot be deleted stays aside until the folder is removed.
     """
     directory = Path(folder.name) / "old"
     folder.require()
     for last in (directory, directory.with_name("old-target")):
         if os.path.lexists(last):
-            shutil.rmtree(last.rename(f"{last}-{time.time_ns()}"), ignore_errors=True)
+            aside = last.rename(f"{last}-{time.time_ns()}")
+            # An older Python fails on a very deep folder with an error that rmtree does not ignore.
+            with contextlib.suppress(RecursionError):
+                shutil.rmtree(aside, ignore_errors=True)
     # Forced twice, git replaces the first record whose path leads to this directory, also a locked one. That is its
     # record of the last checkout, unless built code put a link at the path of another worktree. Git can be set to
     # ignore upper and lower case there.

@@ -231,6 +231,26 @@ def cargo_that(*actions):
     )
 
 
+# What an older Python does otherwise. Before 3.12, TemporaryDirectory does not know `delete`.
+NO_DELETE_ARGUMENT = """import tempfile
+
+def init(self, suffix=None, prefix=None, dir=None, ignore_cleanup_errors=False):
+    pass
+
+tempfile.TemporaryDirectory.__init__ = init
+"""
+# Python 3.12.3 cannot delete a folder that is very deep. Here that is each folder that the check moved aside.
+NO_DEEP_DELETION = """import os, shutil
+
+def rmtree(path, *args, delete=shutil.rmtree, **more):
+    if os.path.basename(path).startswith("old-"):
+        raise RecursionError("maximum recursion depth exceeded")
+    delete(path, *args, **more)
+
+shutil.rmtree = rmtree
+"""
+
+
 def once(lines):
     """Return shell lines that run these lines and end the stub with exit code 1, but only the first time."""
     return f'if [ ! -e "${{0%/*}}/once" ]; then echo > "${{0%/*}}/once"; {lines}; exit 1; fi'
@@ -329,6 +349,13 @@ E2E_CASES = [
       "STUBS": {"git": REAL_GIT, "cargo": cargo_that(
           (OLD_BUILD_OF_SUB, once('/bin/mkdir -p "$CARGO_TARGET_DIR"; /bin/rm -rf "$CARGO_TARGET_DIR/debug"; /bin/ln -s "${0%/*}/../other/old" "$CARGO_TARGET_DIR/debug"')))}},
      0, "| fail/fail | pass/pass |"),
+    ("an old checkout and a folder of its builds that an older Python cannot delete stay aside, and the next attempt starts in new folders",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub", "OLD_PYTHON": NO_DEEP_DELETION,
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that(
+          (OLD_BUILD_OF_SUB, once('/bin/mkdir -p "$CARGO_TARGET_DIR"; echo > "$CARGO_TARGET_DIR/left"; echo > left')
+           + '; [ -e "$PWD"-[0-9]*/left ] && [ -e "$CARGO_TARGET_DIR"-*/left ] && [ ! -e left ] && [ ! -e "$CARGO_TARGET_DIR" ] || exit 1'))}},
+     0, "| fail/fail | pass/pass |"),
     ("a folder of the old side's builds that cannot be deleted does not stop the next attempt",
      STUB_THEN_FIX,
      {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, once('/bin/mkdir -p "$CARGO_TARGET_DIR/debug"; /bin/chmod 555 "$CARGO_TARGET_DIR"')))}},
@@ -339,7 +366,7 @@ E2E_CASES = [
       "STUBS": {"git": f'[ "$1 $2" = "worktree add" ] && printf "caf\\303\\251" >&2 && exit 128\n{REAL_GIT}'}},
      2, "caf\\xe9"),
     ("a Python older than 3.12 stops the check",
-     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "OLD_PYTHON": "true"}, 2, "needs Python 3.12 or later"),
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "OLD_PYTHON": NO_DELETE_ARGUMENT}, 2, "needs Python 3.12 or later"),
     ("a link in place of the temporary folder between two attempts does not lead the check to the folder of someone else",
      STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, f"{LINK_OTHER}; exit 1"))}},
      "2, temporary files left, git worktrees changed", "could not run"),
@@ -701,11 +728,8 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
             git(repo, "worktree", "add", "--detach", str(Path(tmp) / "away"))
             (Path(tmp) / "away").rename(Path(tmp) / "moved")
         if "OLD_PYTHON" in environment:
-            # Before Python 3.12, TemporaryDirectory does not know `delete`. Python imports this file when it starts.
-            (Path(tmp) / "sitecustomize.py").write_text(
-                "import tempfile\n\ndef init(self, suffix=None, prefix=None, dir=None, ignore_cleanup_errors=False):\n    pass\n\n"
-                "tempfile.TemporaryDirectory.__init__ = init\n"
-            )
+            # Python imports this file when it starts.
+            (Path(tmp) / "sitecustomize.py").write_text(environment["OLD_PYTHON"])
             environment = {**environment, "PYTHONPATH": tmp}
         if "GH_LABELS" in environment:
             # A gh that prints the labels of each ticket, as `gh issue view <n> --json labels` does.
