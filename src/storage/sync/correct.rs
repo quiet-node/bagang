@@ -1,4 +1,4 @@
-//! The owner's correction of which stored account a bank's account belongs to (issue #329). A feed moves to another account, and what the feeds of the two accounts said is said again, in the order the journal holds it, so the purchases are the ones the right answer would have given from the start (ADR-0013 decision 5). Nothing is asked from the bank.
+//! The owner's correction of which stored account a bank's account belongs to (issue #329). A feed moves to another account, and what the feeds said of each purchase that this concerns is said again, in the order the journal holds it, so the purchases are the ones the right answer would have given from the start (ADR-0013 decision 5). Nothing is asked from the bank.
 
 use super::{Applied, ConnectionId, Facts, Feed, Held, LinkId, Purchase, TransactionId, state};
 use crate::storage::accounts::{BANK_ACCOUNT, accounts_of_bank};
@@ -233,18 +233,32 @@ impl History {
         (self.feeds[*place].0, identifier.clone())
     }
 
-    /// The purchases that a correction of `feed` concerns: those the feed ever reported, and in turn each one that ever had the amount and the date of one of them (ADR-0006 decision 14). No other purchase can be taken for one of these, so its reports stay as they are.
-    fn concerned(&self, feed: Feed<'_>) -> BTreeSet<Purchased> {
-        let mut equal: BTreeMap<_, Vec<Purchased>> = BTreeMap::new();
-        let mut had: BTreeMap<Purchased, Vec<_>> = BTreeMap::new();
+    /// The purchases that a correction of `feed`, which leaves the account `from`, concerns: those the feed ever reported, and in turn each one that was ever equal to one of them, with the same amount and date in one account (ADR-0006 decision 14). No other purchase can be taken for one of these, so its reports stay as they are. `holder` is the account each feed belongs to after the correction.
+    fn concerned(
+        &self,
+        feed: Feed<'_>,
+        from: AccountId,
+        holder: impl Fn(usize) -> Option<AccountId>,
+    ) -> BTreeSet<Purchased> {
+        let mut equal: BTreeMap<Purchase, Vec<Purchased>> = BTreeMap::new();
+        let mut had: BTreeMap<Purchased, Vec<Purchase>> = BTreeMap::new();
         for statement in &self.statements {
-            if let Some(facts) = &statement.facts {
-                let (purchased, had_then) = (
-                    self.purchased(&statement.reported),
-                    (facts.amount, facts.posted_date.as_str()),
-                );
-                equal.entry(had_then).or_default().push(purchased.clone());
-                had.entry(purchased).or_default().push(had_then);
+            let Some(facts) = &statement.facts else {
+                continue;
+            };
+            let place = statement.reported.0;
+            let left = (self.feed(place) == feed).then_some(from);
+            for account in holder(place).into_iter().chain(left) {
+                let purchase = Purchase {
+                    account: account.0,
+                    ..facts.purchase()
+                };
+                let purchased = self.purchased(&statement.reported);
+                equal
+                    .entry(purchase.clone())
+                    .or_default()
+                    .push(purchased.clone());
+                had.entry(purchased).or_default().push(purchase);
             }
         }
         let reported = self
@@ -254,8 +268,8 @@ impl History {
         let mut found: Vec<_> = reported.map(|reported| self.purchased(reported)).collect();
         let mut concerned = BTreeSet::new();
         while let Some(purchased) = found.pop() {
-            for facts in had.remove(&purchased).into_iter().flatten() {
-                found.extend(equal.remove(&facts).into_iter().flatten());
+            for purchase in had.remove(&purchased).into_iter().flatten() {
+                found.extend(equal.remove(&purchase).into_iter().flatten());
             }
             concerned.insert(purchased);
         }
@@ -921,7 +935,7 @@ impl Journal<'_> {
         )?)
     }
 
-    /// Says again what the feeds of the accounts `from` and `to` said, with `feed` as one of `to`, and what those of each account said that the bank moved a purchase of these to or from: every report of theirs ends, and what they said is repeated in the order of the syncs, by the rules of a sync, each statement judged by the connections that were removed by then (ADR-0006 decisions 6 and 14). A purchase that the correction does not concern keeps its reports (see [`History::concerned`]). Returns the other accounts that may have reported a purchase of these, as [`History::unsure`] says.
+    /// Says again what the feeds said of each purchase that the move of `feed` from the account `from` to `to` concerns (see [`History::concerned`]): every report of it ends, and what they said is repeated in the order of the syncs, by the rules of a sync, each statement judged by the connections that were removed by then (ADR-0006 decisions 6 and 14). Every other purchase keeps its reports. Returns the other accounts that may have reported a purchase of `from` or `to`, as [`History::unsure`] says.
     fn replay(
         &mut self,
         feed: Feed<'_>,
@@ -936,30 +950,9 @@ impl Journal<'_> {
                 history.holder(&history.feeds[place])
             }
         };
-        let mut holders: BTreeMap<_, BTreeSet<AccountId>> = BTreeMap::new();
-        for statement in &history.statements {
-            let held = holder(statement.reported.0);
-            let holders = holders
-                .entry(history.purchased(&statement.reported))
-                .or_default();
-            holders.extend(held);
-        }
-        let mut accounts = BTreeSet::from([from, to]);
-        loop {
-            let known = accounts.len();
-            for holders in holders.values() {
-                if !holders.is_disjoint(&accounts) {
-                    accounts.extend(holders);
-                }
-            }
-            if accounts.len() == known {
-                break;
-            }
-        }
-        let account = |place: usize| holder(place).filter(|held| accounts.contains(held));
-        let concerned = history.concerned(feed);
+        let concerned = history.concerned(feed, from, holder);
         let moves = |reported: &Reported| {
-            account(reported.0).is_some() && concerned.contains(&history.purchased(reported))
+            holder(reported.0).is_some() && concerned.contains(&history.purchased(reported))
         };
 
         let old: BTreeMap<&Reported, i64> = history
@@ -982,7 +975,7 @@ impl Journal<'_> {
             .filter(|statement| moves(&statement.reported))
             .filter_map(|statement| {
                 let place = statement.reported.0;
-                Some((history.feed(place), account(place)?, statement))
+                Some((history.feed(place), holder(place)?, statement))
             })
             .collect();
         for sync in said.chunk_by(|(.., one), (.., next)| one.batch == next.batch) {

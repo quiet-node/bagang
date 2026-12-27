@@ -221,14 +221,22 @@ impl Setup {
         let unchanged: i64 = self.raw().query_row(same, [], |row| row.get(0)).unwrap();
         assert_eq!(unchanged, 0, "an entry of an account that changes nothing");
         if let Ok((Some(batch), _)) = &corrected {
-            // The same category can become that of another purchase, when one batch or one rule set it on both. It comes from another transaction then.
+            // The same category can become that of another purchase, when one batch or one rule set it on both and it comes from another transaction than before. Any other entry with the same category changes nothing.
             let same = "SELECT count(*) FROM journal_entries AS entry WHERE batch_id = ?1 AND field = 'category'
                  AND json_remove(new_value, '$.carried_from') IS json(old_value)
-                 AND json_extract(new_value, '$.carried_from') IS (
-                     SELECT json_extract(earlier.new_value, '$.carried_from') FROM journal_entries AS earlier
-                     WHERE earlier.field = 'category' AND earlier.transaction_id = entry.transaction_id
-                         AND earlier.id < entry.id
-                     ORDER BY earlier.id DESC LIMIT 1
+                 AND (
+                     json_extract(new_value, '$.carried_from') IS (
+                         SELECT json_extract(earlier.new_value, '$.carried_from') FROM journal_entries AS earlier
+                         WHERE earlier.field = 'category' AND earlier.transaction_id = entry.transaction_id
+                             AND earlier.id < entry.id
+                         ORDER BY earlier.id DESC LIMIT 1
+                     )
+                     OR NOT EXISTS (
+                         SELECT 1 FROM journal_entries AS other
+                         WHERE other.field = 'category' AND other.transaction_id <> entry.transaction_id
+                             AND json_extract(other.new_value, '$.set_by') = json_extract(entry.new_value, '$.set_by')
+                             AND json_extract(other.new_value, '$.carried_from') IS NULL
+                     )
                  )";
             let own = "SELECT count(*) FROM journal_entries WHERE batch_id = ?1 AND json_extract(new_value, '$.carried_from') = transaction_id";
             for entries in [same, own] {
@@ -8666,6 +8674,7 @@ enum Word {
     Reconnect,
 }
 
+/// Random words around a shape in which a second look pairs equal purchases differently: a purchase that two identifiers of the account report, and one between them that changes its amount.
 fn words() -> impl Strategy<Value = Vec<Word>> {
     let said = prop_oneof![6 => Just(Some(500)), 2 => Just(Some(600)), 2 => Just(None)];
     let said =
@@ -8675,12 +8684,33 @@ fn words() -> impl Strategy<Value = Vec<Word>> {
         3 => Just(Word::NewFeed),
         1 => Just(Word::Reconnect),
     ];
-    prop::collection::vec(word, 3..9)
+    let shape = Just(vec!["a", "b", "c", "d"])
+        .prop_shuffle()
+        .prop_map(|names| {
+            vec![
+                say(&names[..2]),
+                Word::NewFeed,
+                say(&names[2..3]),
+                Word::Say(vec![(names[0], Some(500)), (names[2], Some(600))]),
+            ]
+        });
+    let around = || prop::collection::vec(word.clone(), 0..4);
+    (around(), shape, around()).prop_map(|(before, shape, after)| [before, shape, after].concat())
 }
 
 /// The first connection reported a purchase of 7.00, which equals no other. Then the bank is connected again and says `words` of other purchases in the same account, on up to four connections in all. Returns each connection with an identifier of its account too, in their order.
 fn beside_another_purchase(words: &[Word]) -> (Setup, Vec<(ConnectionId, String)>) {
     let setup = setup();
+    let feeds = say_beside(&setup, words, |_| ());
+    (setup, feeds)
+}
+
+/// As [`beside_another_purchase`], where `connected` runs on the second connection before it says `words`.
+fn say_beside(
+    setup: &Setup,
+    words: &[Word],
+    connected: impl Fn(ConnectionId),
+) -> Vec<(ConnectionId, String)> {
     let account = setup.account;
     let alone = update(vec![sent_by(FIRST_FEED, "alone", 700)], vec![], &[], "c0");
     setup.send(setup.connection, "item-1", alone, 0);
@@ -8715,8 +8745,72 @@ fn beside_another_purchase(words: &[Word]) -> (Setup, Vec<(ConnectionId, String)
         }
         let changes = update(sent, vec![], &withdrawn, &format!("c{minute}"));
         setup.send(live.0, live.1, changes, minute);
+        if minute == 1 {
+            connected(live.0);
+        }
     }
-    (setup, feeds)
+    feeds
+}
+
+/// The feed of the account that [`beside_other_accounts`] corrects.
+const WRONG: &str = "account-wrong";
+
+/// As [`beside_another_purchase`], with two more accounts. One, on the first connection, reported a purchase of 9.00 that the bank then moved to the account of the others, and one that it changed from 7.00 to 5.00. The other one, on the second connection with the feed [`WRONG`], reports a purchase of 5.00. Returns these two accounts too.
+fn beside_other_accounts(words: &[Word]) -> (Setup, Vec<(ConnectionId, String)>, [AccountId; 2]) {
+    let setup = setup();
+    let other = add_account(&setup.path, setup.connection, "account-other");
+    let from_other = |purchase, amount| sent_by("account-other", purchase, amount);
+    let sent = [
+        vec![from_other("moved", 900), from_other("changed", 700)],
+        vec![
+            sent_by(FIRST_FEED, "moved", 900),
+            from_other("changed", 500),
+        ],
+    ];
+    for (place, sent) in sent.into_iter().enumerate() {
+        let changes = update(sent, vec![], &[], &format!("b{place}"));
+        setup.send(setup.connection, "item-1", changes, 0);
+    }
+    let feeds = say_beside(&setup, words, |second| {
+        add_account(&setup.path, second, WRONG);
+        let sent = update(vec![sent_by(WRONG, "x", 500)], vec![], &[], "w");
+        setup.send(second, "item-2", sent, 1);
+    });
+    let wrong = setup.raw().query_row(
+        "SELECT id FROM accounts WHERE provider_account = ?1",
+        [WRONG],
+        |row| row.get(0),
+    );
+    (setup, feeds, [other, AccountId(wrong.unwrap())])
+}
+
+/// Corrects the purchase of [`WRONG`] to the other account, and the one of 7.00 to a new account, each there and back. Returns the counted amounts that `words` left in the account of the 7.00, before and after each correction. The 9.00 goes along with the 7.00, as one feed reports both.
+fn corrected_beside(words: &[Word]) -> [Vec<i64>; 5] {
+    let (setup, feeds, [other, wrong]) = beside_other_accounts(words);
+    let others = || {
+        let rows = transactions(&setup.path).into_iter();
+        let rows = rows.filter(|row| row.counted && row.account == setup.account);
+        let mut amounts: Vec<_> = rows
+            .map(|row| row.amount)
+            .filter(|amount| *amount < 700)
+            .collect();
+        amounts.sort_unstable();
+        amounts
+    };
+    let (first, second) = (feeds[0].0, feeds[1].0);
+    let before = others();
+    setup.correct(second, WRONG, wrong, Some(other)).unwrap();
+    let there = others();
+    setup.correct(second, WRONG, other, Some(wrong)).unwrap();
+    let back = others();
+    let (_, moved) = setup
+        .correct(first, FIRST_FEED, setup.account, None)
+        .unwrap();
+    let alone = others();
+    setup
+        .correct(first, FIRST_FEED, moved, Some(setup.account))
+        .unwrap();
+    [before, there, back, alone, others()]
 }
 
 /// The counted amounts, in order.
@@ -8808,6 +8902,42 @@ fn a_correction_concerns_every_purchase_that_was_equal_once() {
     assert_eq!(amounts, [vec![600, 600, 700], apart, vec![600, 600, 700]]);
 }
 
+/// The corrected `q` was once equal to `r`, and `r` later to `b` and `c`, which `q` never equaled. The bank withdraws `c`, so one purchase of 8.00 is left, and that is only found again when `b` and `c` are said again too.
+#[test]
+fn a_correction_concerns_purchases_that_are_equal_only_through_another_one() {
+    let at_eight = |purchase| Word::Say(vec![(purchase, Some(800))]);
+    let (setup, feeds) = beside_another_purchase(&[
+        say(&["q"]),
+        Word::Reconnect,
+        at_eight("b"),
+        say(&["r"]),
+        at_eight("r"),
+        Word::Reconnect,
+        at_eight("c"),
+        Word::Say(vec![("c", None)]),
+    ]);
+
+    let amounts = moved_and_back(&setup, &feeds[1]);
+
+    assert_eq!(
+        amounts,
+        [vec![700, 800], vec![500, 700, 800], vec![700, 800]]
+    );
+}
+
+/// Purchases are equal only in one account. A correction of a 5.00 leaves the purchases of 5.00 in a third account alone, although the bank once moved a 9.00 between that account and the corrected one, and a correction of the 7.00 leaves them alone, although a purchase of another account was 7.00 and 5.00 in turn.
+#[test]
+fn a_correction_leaves_equal_purchases_of_another_account_alone() {
+    let amounts = corrected_beside(&[
+        say(&["a", "d"]),
+        Word::NewFeed,
+        say(&["b"]),
+        Word::Say(vec![("a", Some(500)), ("b", Some(600))]),
+    ]);
+
+    assert_eq!(amounts, [[500, 500, 600]; 5]);
+}
+
 /// The limit of ADR-0006 decision 14: which of several equal purchases a new identifier stands for is a choice, and a correction that concerns them makes it again. `d` is a new purchase first and the new name of `c` afterwards. The bank can mean either.
 #[test]
 fn a_correction_can_pair_equal_purchases_of_a_replaced_identifier_differently() {
@@ -8838,6 +8968,15 @@ proptest! {
         let [before, between, after] = moved_and_back(&setup, &feeds[0]);
         prop_assert_eq!(&between, &before);
         prop_assert_eq!(after, before);
+    }
+
+    /// The same for a purchase of another account that equals some of them, also when the bank moved another purchase between the accounts.
+    #[test]
+    fn a_correction_beside_other_accounts_changes_no_count(words in words()) {
+        let amounts = corrected_beside(&words);
+        for after in &amounts[1..] {
+            prop_assert_eq!(after, &amounts[0]);
+        }
     }
 }
 

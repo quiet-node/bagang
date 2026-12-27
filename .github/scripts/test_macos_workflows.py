@@ -76,7 +76,7 @@ ci.yml:
         matrix:
           os: [ubuntu-latest, macos-latest]
       runs-on: ${{ matrix.os }}
-      timeout-minutes: 20
+      timeout-minutes: 30
       steps:
         - &checkout
           uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
