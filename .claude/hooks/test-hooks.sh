@@ -901,6 +901,26 @@ rm -f "$work/started"
 PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
 check "a repository inside src that origin/main holds is gone from the index and keeps its folder: every test runs, and the failure blocks the stop" 0 stdout "$all"
 no_program "a repository inside src that origin/main holds is gone from the index and keeps its folder"
+# With ignore = all in .gitmodules, git diff leaves the removal of that submodule out of its list unless the hook asks for it. The folder is excluded here, so git ls-files does not name it either.
+for folder in "keeps its folder" "has no folder"; do
+  make_crate b-passes
+  inner src/inner
+  git -c advice.addEmbeddedRepo=false add src/inner
+  printf '[submodule "inner"]\n\tpath = src/inner\n\turl = ./inner\n\tignore = all\n' >.gitmodules
+  git add .gitmodules
+  base
+  echo '/src/inner/' >>.git/info/exclude
+  [ "$folder" = "keeps its folder" ] || rm -rf src/inner
+  git update-index --force-remove src/inner
+  for removal in "in the index" "in a commit"; do
+    [ "$removal" = "in the index" ] || git -c user.name=t -c user.email=t@t.invalid commit -q -m gone
+    rm -f "$work/started"
+    PATH="$fake:$PATH" run stop-checks.sh "$(stop false)"
+    name="a submodule in src with ignore = all is removed $removal and $folder"
+    check "$name: every test runs, and the failure blocks the stop" 0 stdout "$all"
+    no_program "$name"
+  done
+done
 make_crate b-passes
 ln -s . src/link
 inner vendor
@@ -1196,7 +1216,7 @@ bump
 export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 expect_no_build "git refuses the repository of another account" "dubious ownership"
 rm Cargo.toml
-expect_no_build "git refuses the repository of another account, and Cargo.toml is deleted" "git cannot list the changes: fatal: "
+expect_no_build "git refuses the repository of another account, and Cargo.toml is deleted" "dubious ownership"
 unset GIT_TEST_ASSUME_DIFFERENT_OWNER GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL
 # A repository inside src that the index holds blocks the stop in every state, and nothing starts in its folder.
 tracked="git tracks another repository in one of the folders it checks"

@@ -12,7 +12,8 @@ throwaway git repository holding a small crate, applies a change on a branch, ru
 the check as CI does, and expects its exit code (0 passes or skips, 1 refuses, 2
 could not run) and text that the output must hold. Every case, whatever its exit code,
 gives the check an empty temporary directory and fails when the check leaves a file or a
-folder there, or changes which git worktrees the repository lists, unless the case expects it.
+folder there, changes which git worktrees the repository lists, or changes a folder of
+someone else, unless the case expects it.
 The last case fails when this file itself leaves something in its temporary directory.
 """
 
@@ -75,10 +76,58 @@ def warning_of_removal(name, error):
     return output.getvalue()
 
 
+def removal_of_a_folder_that_is_gone():
+    """Return what the removal of the check's folder returns when the folder is no longer there."""
+    folder = fbp.OwnFolder()
+    os.rmdir(folder.name)
+    return folder.cleanup()
+
+
+def removal_while_a_file_goes():
+    """Return whether the check's folder is removed when a file in it is deleted by another during the removal."""
+    folder = fbp.OwnFolder()
+    gone = Path(folder.name, "gone")
+    gone.touch()
+    unlink = os.unlink
+
+    def late(path, **options):
+        if gone.exists():
+            unlink(gone)
+        unlink(path, **options)
+
+    os.unlink = late
+    try:
+        folder.cleanup()
+    except FileNotFoundError:
+        return False
+    finally:
+        os.unlink = unlink
+    return not os.path.exists(folder.name)
+
+
+def refusal_of_a_linked_parent(content):
+    """Return the error of declare_tests_module when the parent module is a link to a file with this content."""
+    with tempfile.TemporaryDirectory() as folder:
+        outside, checkout = Path(folder, "outside"), Path(folder, "old")
+        outside.write_bytes(content)
+        (checkout / "src").mkdir(parents=True)
+        (checkout / "src/part.rs").symlink_to(outside)
+        try:
+            fbp.declare_tests_module(checkout, "src/part/tests.rs")
+        except (fbp.CheckError, ValueError) as error:
+            return str(error)
+        return ""
+
+
 PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
 
 # Each case: name, actual, expected.
 UNIT_CASES = [
+    *((f"a linked parent module {kind} is named and not read", refusal_of_a_linked_parent(content),
+       "src/part.rs is a link in the old checkout, so the check does not read or write there")
+      for kind, content in (("that is not text", b"\xff\xfe"), ("that declares the tests", b"mod tests;\n"))),
+    ("the removal of a folder that is gone does nothing", removal_of_a_folder_that_is_gone(), None),
+    ("the removal goes on when a file goes away under it", removal_while_a_file_goes(), True),
     ("a removal that fails in any way prints one harmless warning and raises nothing",
      warning_of_removal("/tmp/\udcff##[error]", Exception("no \udcff\n::error::x")),
      "::warning::The check could not remove /tmp/\\udcff#\\#[error] or its git worktree: no \\udcff\n| ::error::x\n"),
@@ -128,6 +177,8 @@ UNIT_CASES = [
     ("a crash on old code", fbp.judge(["crashed", "crashed"], ["pass", "pass"], False), "the old side's verdict is crashed"),
     ("an unimplemented panic on old code", fbp.judge(["unimplemented", "unimplemented"], ["pass", "pass"], False), "the old side's verdict is unimplemented"),
     ("a failure at the head", fbp.judge(["fail", "fail"], ["pass", "fail"], False), "the test does not pass at the head (pass, fail)"),
+    ("a closed standard output does not change the exit code of a check that could not run",
+     subprocess.run(["/bin/sh", "-c", 'exec "$0" "$1" >&-', sys.executable, str(CHECK)], env={}).returncode, 2),
     ("a guard does not excuse a refused verdict", fbp.judge(["absent", "absent"], ["pass", "pass"], True), "the old side's verdict is absent"),
 ]
 
@@ -201,11 +252,83 @@ BASE = {
 REAL_GIT = f'exec {shlex.quote(shutil.which("git"))} "$@"'
 NOT_JSON = "echo '{not json'"
 NOT_REMOVED = "::warning::The check could not remove "
-# Shell lines that put a link in place of the check's temporary folder: to the folder of these scripts, and to nothing.
-LINK_HERE, LINK_NOWHERE = (
+# Shell lines that put a link in place of the check's temporary folder: to the folder of these scripts, to the folder of
+# someone else, which holds an `old` too, to a folder in it, which holds none, and to nothing.
+LINK_HERE, LINK_OTHER, LINK_INTO_OTHER, LINK_NOWHERE = (
     f'for folder in "$TMPDIR"/fail-before-pass-*; do /bin/rm -r "$folder"; /bin/ln -s {target} "$folder"; done'
-    for target in ('"${0%/*}"', "/nonexistent")
+    for target in ('"${0%/*}"', '"${0%/*}/../other"', '"${0%/*}/../other/old"', "/nonexistent")
 )
+# A link in place of the old checkout, to that of someone else.
+LINK_OLD = '/bin/rm -r "$PWD"; /bin/ln -s "${0%/*}/../other/old" "$PWD"'
+# Another folder, not a link, in place of the temporary folder.
+MOVE_FOLDER = (
+    'for folder in "$TMPDIR"/fail-before-pass-*; do /bin/mkdir -p "$TMPDIR/moved/old"; echo x > "$TMPDIR/moved/old/work"; '
+    '/bin/rm -r "$folder"; /bin/mv "$TMPDIR/moved" "$folder"; done'
+)
+
+
+def cargo_that(*actions):
+    """Return a stub that is the real cargo, but first runs the shell lines of the first action whose pattern matches.
+
+    Each action is a pattern and its lines. The pattern matches the folder, the text of src/tests.rs and that of README.md.
+    """
+    cases = "".join(f"{pattern}) {lines};;\n" for pattern, lines in actions)
+    return (
+        f'case "$PWD $(/bin/cat src/tests.rs README.md)" in\n{cases}esac\n'
+        f'PATH={shlex.quote(os.environ["PATH"])} exec {shlex.quote(shutil.which("cargo"))} "$@"'
+    )
+
+
+# What an older Python does otherwise. Before 3.12, TemporaryDirectory does not know `delete`.
+NO_DELETE_ARGUMENT = """import tempfile
+
+def init(self, suffix=None, prefix=None, dir=None, ignore_cleanup_errors=False):
+    pass
+
+tempfile.TemporaryDirectory.__init__ = init
+"""
+# Python 3.12.3 cannot delete a folder that is very deep. Here that is each folder that the check moved aside.
+NO_DEEP_DELETION = """import os, shutil
+
+def rmtree(path, *args, delete=shutil.rmtree, **more):
+    if os.path.basename(path).startswith("old-"):
+        raise RecursionError("maximum recursion depth exceeded")
+    delete(path, *args, **more)
+
+shutil.rmtree = rmtree
+"""
+
+
+def once(lines):
+    """Return shell lines that run these lines and end the stub with exit code 1, but only the first time."""
+    return f'if [ ! -e "${{0%/*}}/once" ]; then echo > "${{0%/*}}/once"; {lines}; exit 1; fi'
+
+
+# Links that a commit tracks. From the old checkout they lead to the folder of someone else, from src/ and from a folder in it.
+LINK_TO_SRC, LINK_TO_DOCUMENT = Path("../../../../other/old/src"), Path("../../../../other/old/README.md")
+LINK_FROM_PART = ".." / LINK_TO_DOCUMENT
+# Shell lines that leave a hard link and a link to a folder of someone else behind folders without permissions.
+LOCKED_LINKS = (
+    '/bin/mkdir -p ../locked/in; /bin/ln "${0%/*}/../other/old/README.md" ../locked/in/hard; '
+    '/bin/ln -s "${0%/*}/../other/old/src" ../locked/in/soft; /bin/chmod 500 ../locked/in; /bin/chmod 0 ../locked'
+)
+# A git that, after it checks out the merge base's document, puts a link where the check copies that document's text next.
+LINKS_THE_NEW_NAME = (
+    'case "$*" in *"checkout -q "*GUIDE.md) /bin/ln -sf "${0%/*}/../other/old/README.md" MANUAL.md.link;'
+    f' {REAL_GIT.removeprefix("exec ")} && /bin/mv -f MANUAL.md.link MANUAL.md; exit;; esac\n{REAL_GIT}'
+)
+# A first commit that tracks a link in place of a folder, then the fix, with a real folder and its tests there.
+PART_LINKED_THEN_FIX = [
+    {"src/lib.rs": "pub mod part;\n" + LIB, "src/part": LINK_TO_SRC},
+    {"src/part": None, "src/part/mod.rs": "pub fn one() -> i32 {\n    1\n}\n\n#[cfg(test)]\nmod tests;\n",
+     "src/part/tests.rs": "", "src/tests.rs": TESTS + "\n#[test]\nfn uses_part() {\n    assert_eq!(crate::part::one(), 1);\n}\n"},
+]
+
+
+# The builds at the head, of the head's test on the old side, and of the old side.
+HEAD_BUILD, OLD_BUILD_OF_SUB, OLD_BUILD = '*"/repo "*', '*"/old "*"sub("*', '*"/old "*'
+# A first commit with a stub, then the fix with its test: the old side needs a second attempt.
+STUB_THEN_FIX = [{"src/lib.rs": SUB_STUB_LIB}, {"src/lib.rs": SUB_FIXED_LIB, "src/tests.rs": SUB_TEST}]
 
 # Each case: name, commits on the branch (each {path: text}), environment, expected code of run_case, text the output must hold.
 E2E_CASES = [
@@ -220,6 +343,9 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": IGNORED_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "the old side's verdict is ignored"),
     ("an added should_panic",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
+    ("an added should_panic whose expected message holds a GitHub command is printed as plain text",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("[should_panic]", '[should_panic(expected = "##[error]x")]')}],
+     {"PR_BRANCH": "fix/1-add"}, 1, 'Lines: #[should_panic(expected = "#\\#[error]x")]'),
     ("a pull request with no new test",
      [{"src/lib.rs": FIXED_LIB}], {"PR_BRANCH": "fix/1-add"}, 1, "adds no test"),
     ("head tests that do not compile on old code, with no stub commit",
@@ -270,6 +396,94 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": WORKTREE_BREAKING_TEST}], {"PR_BRANCH": "fix/1-add"}, 0, "| fail/fail | pass/pass |"),
     ("another worktree whose folder is away during the run stays registered",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "WORKTREE_AWAY": "true"}, 0, "| fail/fail | pass/pass |"),
+    ("another worktree whose folder is away stays registered when the old side needs a second attempt",
+     STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "WORKTREE_AWAY": "true"}, 0, "| fail/fail | pass/pass |"),
+    ("a path of another worktree that a build leads to the old checkout stops the check before git drops its record",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub", "WORKTREE_AWAY": "true",
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, '/bin/ln -s "$PWD" "${0%/*}/../away"; exit 1'))}},
+     2, "/away leads to "),
+    ("such a path that differs only in upper and lower case stops the check too, because git can be set to ignore that",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub", "WORKTREE_AWAY": "true",
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that(
+          (OLD_BUILD_OF_SUB, '"${0%/*}/git" config core.ignorecase true; /bin/ln -s "${PWD%/old}/OLD" "${0%/*}/../away"; exit 1'))}},
+     2, "/away leads to "),
+    ("a link in place of the folder of the old side's builds does not lead the next build to the folder of someone else",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub",
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that(
+          (OLD_BUILD_OF_SUB, once('/bin/rm -rf "$CARGO_TARGET_DIR"; /bin/ln -s "${0%/*}/../other/old" "$CARGO_TARGET_DIR"')))}},
+     0, "| fail/fail | pass/pass |"),
+    ("a link inside the folder of the old side's builds does not lead the next build to the folder of someone else",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub",
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that(
+          (OLD_BUILD_OF_SUB, once('/bin/mkdir -p "$CARGO_TARGET_DIR"; /bin/rm -rf "$CARGO_TARGET_DIR/debug"; /bin/ln -s "${0%/*}/../other/old" "$CARGO_TARGET_DIR/debug"')))}},
+     0, "| fail/fail | pass/pass |"),
+    ("an old checkout and a folder of its builds that an older Python cannot delete stay aside, and the next attempt starts in new folders",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub", "OLD_PYTHON": NO_DEEP_DELETION,
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that(
+          (OLD_BUILD_OF_SUB, once('/bin/mkdir -p "$CARGO_TARGET_DIR"; echo > "$CARGO_TARGET_DIR/left"; echo > left')
+           + '; [ -e "$PWD"-[0-9]*/left ] && [ -e "$CARGO_TARGET_DIR"-*/left ] && [ ! -e left ] && [ ! -e "$CARGO_TARGET_DIR" ] || exit 1'))}},
+     0, "| fail/fail | pass/pass |"),
+    ("a folder of the old side's builds that cannot be deleted does not stop the next attempt",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, once('/bin/mkdir -p "$CARGO_TARGET_DIR/debug"; /bin/chmod 555 "$CARGO_TARGET_DIR"')))}},
+     0, "| fail/fail | pass/pass |"),
+    ("an error text that the output cannot encode does not change the exit code",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add", "PYTHONIOENCODING": "ascii:strict",
+      "STUBS": {"git": f'[ "$1 $2" = "worktree add" ] && printf "caf\\303\\251" >&2 && exit 128\n{REAL_GIT}'}},
+     2, "caf\\xe9"),
+    ("a Python older than 3.12 stops the check",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}], {"PR_BRANCH": "fix/1-add", "OLD_PYTHON": NO_DELETE_ARGUMENT}, 2, "needs Python 3.12 or later"),
+    ("a link in place of the temporary folder between two attempts does not lead the check to the folder of someone else",
+     STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, f"{LINK_OTHER}; exit 1"))}},
+     "2, temporary files left, git worktrees changed", "could not run"),
+    ("such a link between two attempts to a folder that holds no old checkout does not lead the check there",
+     STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, f"{LINK_INTO_OTHER}; exit 1"))}},
+     "2, temporary files left, git worktrees changed", "could not run"),
+    ("such a link before the first checkout does not lead the check there",
+     STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((HEAD_BUILD, LINK_INTO_OTHER))}},
+     "2, temporary files left", "could not run"),
+    ("such a link before the first attempt does not lead the check there",
+     STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, ":"), (OLD_BUILD, f"{LINK_OTHER}; exit 0"))}},
+     "2, temporary files left, git worktrees changed", "could not run"),
+    ("another folder in place of the temporary folder between two attempts stays",
+     STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, f"{MOVE_FOLDER}; exit 1"))}},
+     "2, temporary files left, git worktrees changed", "could not run"),
+    ("a link in place of the old checkout between two attempts does not lead the check to the folder of someone else",
+     STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, f"{LINK_OLD}; exit 1"))}},
+     1, "head tests do not compile on old code or stub commit"),
+    ("an old checkout that is gone does not stop the next attempt",
+     STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, '/bin/rm -r "$PWD"; exit 1'))}},
+     1, "head tests do not compile on old code or stub commit"),
+    ("a temporary folder that is gone does not stop the next attempt",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub",
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, once('/bin/rm -r "${PWD%/*}"')))}},
+     0, "| fail/fail | pass/pass |"),
+    ("a link in place of the old checkout before the first attempt does not lead the check to the folder of someone else",
+     STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, ":"), (OLD_BUILD, f"{LINK_OLD}; exit 0"))}},
+     1, "tests::subtracts | fail/fail | pass/pass |"),
+    ("a link in place of a folder in the old checkout before the first attempt does not lead the check there",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub",
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, ":"), (OLD_BUILD, '/bin/rm -r src; /bin/ln -s "${0%/*}/../other/old/src" src; exit 0'))}},
+     1, "tests::subtracts | fail/fail | pass/pass |"),
+    ("a link with the name of a file that the check once wrote does not lead the check to the file that it names",
+     STUB_THEN_FIX,
+     {"PR_BRANCH": "fix/1-sub",
+      "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, '/bin/ln -s "${0%/*}/../other/old/first-commit.patch" ..; exit 1'))}},
+     1, "head tests do not compile on old code or stub commit"),
+    ("a link that the first commit tracks in place of a folder of a test file is not written through",
+     PART_LINKED_THEN_FIX, {"PR_BRANCH": "fix/1-part"}, 2, "src/part is a link"),
+    ("a removal leaves the mode of what a hard link and a link in the temporary folder name",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD, LOCKED_LINKS))}},
+     0, "| fail/fail | pass/pass |"),
 ]
 
 BUILD = "cargo test --locked --no-run --message-format=json"
@@ -313,6 +527,8 @@ HANG_FIXED = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\
 HANG_TESTS = "use super::*;\n\n#[test]\nfn compiles() {}\n"
 HANG_TEST = HANG_TESTS + "\n#[test]\nfn adds() {\n    assert_eq!(add(2, 3), 5);\n}\n"
 HANG_BASE = {"Cargo.toml": CARGO_TOML, "Cargo.lock": CARGO_LOCK, "src/lib.rs": HANG_LIB, "src/tests.rs": HANG_TESTS}
+# A build script that runs the given code in the old checkout, where .git is a file.
+BUILD_SCRIPT = 'fn main() {\n    if std::path::Path::new(".git").is_file() {\n        %s\n    }\n}\n'
 GUARD_SUBTRACTS = "Closes #1\n\nGuard tests:\n- tests::subtracts: it holds by design\n"
 
 # A branch whose first commit adds a stub and a new test in a file of its own, and a change on
@@ -341,6 +557,22 @@ MAIN_MUL_NEXT_TO_STUB = {"src/lib.rs": LIB_MUL_NEXT_TO_STUB, "src/tests.rs": MAI
 FORGING_NAME = "docs/##[error]x\r\n::error::forged\n.md"
 NOTHING_FORGED = r"\A(?![\s\S]*(?:\n::error::forged|##\[))"
 NOT_BUILT = r"its changes do not apply on the merge base[\s\S]*head tests do not compile on old code or stub commit"
+
+# A test target with its own harness lists a name and prints a panic message that each hold `##[`.
+CUSTOM_CARGO = CARGO_TOML + '\n[[test]]\nname = "custom"\nharness = false\n'
+CUSTOM_BASE = {**BASE, "Cargo.toml": CUSTOM_CARGO, "tests/custom.rs": "fn main() {}\n"}
+CUSTOM_TEST = '''fn main() {
+    if std::env::args().any(|arg| arg == "--list") {
+        println!("##[error]name: test");
+    } else if demo::add(2, 3) == 5 {
+        println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+    } else {
+        println!("panicked at tests/custom.rs:1:1:\\n##[error]message");
+        println!("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out");
+        std::process::exit(101);
+    }
+}
+'''
 
 # Each case: name, commits on the branch before main moves, commits on main, commits on the branch
 # after it merges main, environment, expected exit code, pattern the output must match.
@@ -375,6 +607,11 @@ MERGE_CASES = [
      [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
      r"the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code[\s\S]*"
      r"the documents as [0-9a-f]{40} has them: [^\n]*\n(?:- old run: [^\n]*\n)*- old run: [^\n]*the_document_line_is_right"),
+    ("a name that holds a GitHub command is printed as plain text when its test does not fail with the documents of one side",
+     [{**SUB_STUB, "Cargo.toml": CUSTOM_CARGO, "README.md": DOC_STUB,
+       "tests/custom.rs": CUSTOM_TEST.replace("demo::add(2, 3) == 5", 'include_str!("../README.md").lines().nth(1) == Some("sub subtracts")')}, {"README.md": DOC}],
+     [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
+     NOTHING_FORGED + r"[\s\S]*test:custom #\\#\[error\]name does not fail with the documents as [0-9a-f]{40} has them\."),
     ("a new test that passes with main's own document is refused, though it fails on the merged one",
      [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE % ("last()", "mul multiplies"), "README.md": DOC_STUB}, {"README.md": DOC}],
      [{**MAIN_MUL, "README.md": DOC_MAIN}], [{**SUB_FIX, "README.md": DOC_STUB + "mul multiplies\n"}], {"PR_BRANCH": "fix/1-sub"}, 1,
@@ -390,6 +627,11 @@ MERGE_CASES = [
      {"PR_BRANCH": "fix/1-sub"}, 1,
      r"both versions: MANUAL\.md\n[\s\S]*subtracts \| fail/fail \| pass/pass \| [^\n]* \| ok \|\n"
      r"[^\n]*the_document_line_is_right \| pass/pass \| pass/pass \| - \| the test passes on the old code"),
+    ("the text of a renamed document is not written through a link that has taken its place",
+     [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE.replace("README", "MANUAL") % ("last()", "mul multiplies"),
+       "GUIDE.md": None, "MANUAL.md": GUIDE + "sub subtracts\n"}, {"GUIDE.md": GUIDE, "MANUAL.md": None}],
+     [{**MAIN_MUL, "GUIDE.md": GUIDE + "mul multiplies\n"}], [{**SUB_FIX, "MANUAL.md": GUIDE + "sub subtracts\nmul multiplies\n"}],
+     {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": LINKS_THE_NEW_NAME}}, 2, "MANUAL.md is a link"),
     ("a new test that passes with main's own document is refused, though the first commit renamed another document to its name",
      [{**SUB_STUB, "tests/sub.rs": SUB_TEST_FILE + READS_DOC_LINE.replace("README", "MANUAL") % ("last()", "main manual"),
        "GUIDE.md": None, "MANUAL.md": GUIDE + "sub subtracts\n"}, {"MANUAL.md": None, "GUIDE.md": GUIDE}],
@@ -430,6 +672,14 @@ MERGE_CASES = [
     ("a conflict in a Markdown file inside src stops the replay",
      [{**SUB_STUB, "src/notes.md": DOC_STUB}, {"src/notes.md": None}], [{**MAIN_MUL, "src/notes.md": DOC_MAIN}], [SUB_FIX],
      {"PR_BRANCH": "fix/1-sub"}, 1, NOT_BUILT),
+    ("a link in place of the temporary folder before the documents are restored does not lead the check to the folder of someone else",
+     [{**SUB_STUB, "src/lib.rs": SUB_RIGHT_LIB, "README.md": DOC_STUB}, {"README.md": DOC}], [{**MAIN_MUL, "README.md": DOC_MAIN}], [SUB_FIX],
+     {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((f'*"/old "*"}}\n{DOC_STUB.strip()}"', f"{LINK_OTHER}; exit 0"))}},
+     "2, temporary files left, git worktrees changed", "could not run"),
+    ("a link in place of the old checkout before the documents are restored does not lead the check there",
+     [{**SUB_STUB, "src/lib.rs": SUB_RIGHT_LIB, "README.md": DOC_STUB}, {"README.md": DOC}], [{**MAIN_MUL, "README.md": DOC_MAIN}], [SUB_FIX],
+     {"PR_BRANCH": "fix/1-sub", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((f'*"/old "*"}}\n{DOC_STUB.strip()}"', f"{LINK_OLD}; exit 0"))}},
+     1, r"subtracts \| pass/pass \| pass/pass \|"),
     ("a document that main deleted stops the replay",
      [{**SUB_STUB, "README.md": DOC_STUB}, {"README.md": DOC}], [{**MAIN_MUL, "README.md": None}], [SUB_FIX],
      {"PR_BRANCH": "fix/1-sub"}, 1, NOT_BUILT),
@@ -437,6 +687,18 @@ MERGE_CASES = [
 
 # Each case: name, base files, commits on the branch, environment, expected exit code, pattern the output must match.
 BASE_CASES = [
+    ("a link that the merge base tracks in place of a folder of a test file is not written through",
+     {**BASE, "src/part": LINK_TO_SRC},
+     [{"src/part": None, "src/part/tests.rs": "", "src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add"}, 2, "src/part is a link"),
+    ("a link that the merge base tracks in place of a test file is not written through",
+     {**BASE, "src/part/tests.rs": LINK_FROM_PART},
+     [{"src/part/tests.rs": "", "src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add"}, 2, "src/part/tests.rs is a link"),
+    ("a link that the merge base tracks in place of the file that gets `mod tests;` is not written through",
+     {**BASE, "src/part.rs": LINK_TO_DOCUMENT},
+     [{"src/part.rs": "", "src/part/tests.rs": "", "src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add"}, 2, "src/part.rs is a link"),
     ("a CLI fix proved by an integration test that runs the binary",
      BIN_BASE, [{"src/main.rs": BIN_FIXED, "tests/cli.rs": BIN_PRINTS}], {"PR_BRANCH": "fix/1-cli"}, 0, "| fail/fail | pass/pass |"),
     ("a one-commit pull request whose tests need a new function, with no guard",
@@ -454,6 +716,15 @@ BASE_CASES = [
     ("a fix for a test that never returns",
      HANG_BASE, [{"src/lib.rs": HANG_FIXED, "src/tests.rs": HANG_TEST}], {"PR_BRANCH": "fix/1-hang", "TEST_TIMEOUT": "5"}, 0,
      "| fail/fail | pass/pass | timed out after 5 s |"),
+    ("a build script that locks the old side's worktree and breaks its .git file does not stop the second attempt",
+     {**BASE, "build.rs": BUILD_SCRIPT % 'std::process::Command::new("git").args(["worktree", "lock", "."]).status().unwrap(); std::fs::write(".git", "x").unwrap();'},
+     STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub"}, 0, "| fail/fail | pass/pass |"),
+    ("a build script that deletes the .git file of the old side does not stop the second attempt",
+     {**BASE, "build.rs": BUILD_SCRIPT % 'std::fs::remove_file(".git").unwrap();'},
+     STUB_THEN_FIX, {"PR_BRANCH": "fix/1-sub"}, 0, "| fail/fail | pass/pass |"),
+    ("a test name and a panic message that hold a GitHub command are printed as plain text", CUSTOM_BASE,
+     [{"src/lib.rs": FIXED_LIB, "tests/custom.rs": CUSTOM_TEST}], {"PR_BRANCH": "fix/1-add"}, 0,
+     r"| test:custom #\#[error]name | fail/fail | pass/pass | #\#[error]message | ok |"),
 ]
 
 
@@ -480,14 +751,24 @@ def worktrees(repo):
     return set(re.findall(r"^worktree (.+)", git(repo, "worktree", "list", "--porcelain"), re.MULTILINE))
 
 
+def contents(folder):
+    """Return {path: (mode, owner, content)} of everything under folder, with None as the content of what is not a file."""
+    return {path: (path.lstat().st_mode, path.lstat().st_uid, path.read_bytes() if path.is_file() else None) for path in folder.rglob("*")}
+
+
 def write(repo, files):
-    """Write each file into repo, or delete it when its text is None."""
+    """Write each file into repo, or delete it when its text is None, or make it a link when its text is a Path."""
     for path, text in files.items():
         if text is None:
             git(repo, "rm", "-q", "--", path)
             continue
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
-        (repo / path).write_text(text)
+        if (repo / path).is_symlink():
+            (repo / path).unlink()
+        if isinstance(text, Path):
+            (repo / path).symlink_to(text)
+        else:
+            (repo / path).write_text(text)
 
 
 def commit_all(repo, commits):
@@ -504,7 +785,8 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
     base_files replaces BASE as the base commit. main_commits land on main after the branch's
     commits; the branch then merges main and adds after_merge, and the base is main's tip. A run
     that exceeds timeout seconds returns the code "timeout", and a run that leaves something in its
-    temporary directory, or adds or removes a git worktree, returns its exit code with words that say so.
+    temporary directory, or adds or removes a git worktree, or changes the folder of someone else,
+    returns its exit code with words that say so.
     """
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp) / "repo"
@@ -569,6 +851,10 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
             # Another worktree whose folder is not there, as on a disk that is not mounted.
             git(repo, "worktree", "add", "--detach", str(Path(tmp) / "away"))
             (Path(tmp) / "away").rename(Path(tmp) / "moved")
+        if "OLD_PYTHON" in environment:
+            # Python imports this file when it starts.
+            (Path(tmp) / "sitecustomize.py").write_text(environment["OLD_PYTHON"])
+            environment = {**environment, "PYTHONPATH": tmp}
         if "GH_LABELS" in environment:
             # A gh that prints the labels of each ticket, as `gh issue view <n> --json labels` does.
             bin_dir = Path(tmp) / "bin"
@@ -579,7 +865,12 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
             environment = {key: value for key, value in environment.items() if key != "GH_LABELS"}
             environment["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
         env = {**os.environ, "BASE_SHA": base, "HEAD_SHA": head, "PR_BODY": "Closes #1\n", "TICKET_LABELS": "bug", "TMPDIR": str(Path(tmp) / "link"), **environment}
-        before = worktrees(repo)
+        # The folder of someone else: a worktree with changes, where the check's own folder has its old checkout, and in it
+        # files with the names of some that the check writes or once wrote.
+        other = Path(tmp) / "other"
+        git(repo, "worktree", "add", "-q", "--detach", str(other / "old"))
+        write(other / "old", dict.fromkeys(["README.md", "src/tests.rs", "first-commit.patch"], "not committed"))
+        before, others = worktrees(repo), contents(other)
         try:
             result = subprocess.run(
                 [sys.executable, str(CHECK), *args], cwd=repo, capture_output=True, text=True, timeout=timeout,
@@ -588,7 +879,8 @@ def run_case(commits, environment, args=(), base_files=None, timeout=900, main_c
         except subprocess.TimeoutExpired:
             return "timeout", ""
         output = result.stdout + result.stderr
-        traces = {"temporary files left": os.listdir(temporary), "git worktrees changed": sorted(before ^ worktrees(repo))}
+        traces = {"temporary files left": os.listdir(temporary), "git worktrees changed": sorted(before ^ worktrees(repo)),
+                  "folder of someone else changed": sorted({str(path) for path, _ in others.items() ^ contents(other).items()})}
         if any(traces.values()):
             return ", ".join([str(result.returncode), *(trace for trace, names in traces.items() if names)]), f"{output}{traces}\n"
         return result.returncode, output
@@ -637,7 +929,7 @@ def main():
     for name, base_files, commits, environment, expected, text in BASE_CASES:
         total += 1
         code, output = run_case(commits, environment, base_files=base_files, timeout=300)
-        ok = code == expected and text in output
+        ok = code == expected and text in output and "##[" not in output
         print(f"{'ok' if ok else 'FAIL':4} expected {expected}, got {code}: {name}")
         if not ok:
             failures += 1
