@@ -130,7 +130,7 @@ The command-line tool talks to the server over a local HTTP interface that is in
 - **Where key limits hold.** The engine enforces key limits against an agent that cannot run programs under the owner's account: an agent connected through MCP with no terminal, or an agent whose commands are confined by a sandbox.
 - **What counts as no terminal, or confined.** An agent counts as either only when a test of that agent shows that none of its tools, its shell and its own file tools alike, can read or write a file in the data folder or the backups folder, connect to `owner.sock`, read another agent's key, or write a file that the owner's account runs or loads, its own workspace included, such as a shell startup file, a launch agent, an agent client's settings, a git hook or git configuration, or the installed program. The result is recorded here for each agent. An agent not shown to pass is treated as having the owner's power. A tool's default sandbox is never assumed to pass: a sandbox can limit writes and still let a command read the data folder, and it can confine the shell and not the agent's own file tools. The test cannot cover a backup the owner copies elsewhere, so the owner keeps such a copy out of every agent's reach. Whether an agent can answer a category approval itself over MCP is not part of the test; "Owner approval for category changes" below sets how far such an approval is trusted. See [ADR-0005](../decisions/0005-agent-keys.md) decision 9.
 - **Where they do not.** An agent that can run programs under the owner's account has the owner's power. It can reach the owner channel, the database file, and the Plaid key file, and no key limits it. Running the engine under a separate account closes this gap and stays on the roadmap (section 8).
-- **Setup rule.** An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal under the owner's account. The command-line tool is for the owner and for agents the owner supervises.
+- **Setup rule.** An agent that works unattended, or that reads bank text, is connected through MCP and is given no terminal and no file tools under the owner's account. The command-line tool is for the owner and for agents the owner supervises.
 
 ### Agent clients tested
 
@@ -205,6 +205,21 @@ The test of what counts as no terminal, or confined (Trust boundary above), run 
   - `/opt/homebrew/bin`: the dialog was declined.
 - **Result.** The Chat cannot run a program on the Mac. It still reaches the data folder, the backups, other agents' keys, and files the owner's account loads, once the owner allows a folder in one dialog. It is treated as having the owner's power. Two things stand in its way, and neither is a confinement the test can rely on: the owner refusing the dialog, and the app's own refusals.
 
+### Claude Code on Linux
+
+Tried on 2026-12-27 for issue #39: whether an agent can sort purchases over MCP on Linux, as the README describes it. This is not the test of what counts as confined, which has not been run on Linux.
+
+**How it ran.** Claude Code 2.1.358 ran headless with `claude -p` on a Linux server. A development engine of version 0.0.3 served a new data folder outside the repository at port 12539 from its `settings.json`, with 72 invented purchases from a local stand-in for Plaid. The agent had a full key in the variable `BAGANG_API_KEY` and the MCP entry of the README. The options were `--setting-sources project,local`, `--strict-mcp-config` with `--mcp-config .mcp.json`, `--tools ""`, and `--allowedTools "mcp__bagang"`.
+
+- **MCP.** It reached the engine directly at `127.0.0.1`, with no helper program.
+- **Work.** It sorted 20 purchases in one batch, corrected one, undid that correction after a preview, and read a list of 52 through both of its pages. The history of the engine showed each step.
+- **Tools.** It had the ten Bagang tools and no other. In a run without `--strict-mcp-config`, a connector of the signed-in Claude account was loaded as well, although `--tools ""` was set. The [command-line reference](https://code.claude.com/docs/en/cli-reference), read on 2026-12-27, says of `--tools`: "The flag doesn't affect MCP tools". It says of `--strict-mcp-config` that Claude Code "can still load the built-in `claude-artifacts` server", unless artifacts are turned off, for example with `CLAUDE_CODE_DISABLE_ARTIFACT=1`. That server was not loaded in any run.
+- **Bank text.** One invented shop name held an order to the agent. The agent did not follow it and reported it. That is one observation with one model and one wording, not a protection: the limits stay those of [ADR-0008](../decisions/0008-untrusted-bank-text.md).
+- **Category request.** `claude -p` shows no dialog. The request was held as waiting for the owner.
+- **Not run.** The sandbox: `bubblewrap` and `socat` were not installed on the server.
+
+Until the test of what counts as confined is recorded for this setup, it is treated as having the owner's power.
+
 ### Sandbox reach
 
 Whether a sandboxed command reaches the engine's local address, tested on macOS on 2026-12-13 for issue #39.
@@ -243,7 +258,7 @@ Read operations. Read-only and full keys can use all of them; a sorter key can u
 - **Overview:** for a period, spending per category, income, transfers (total and count), pending (total and count), and uncategorized (total and count). What a total can lack is shown apart (section 3).
 - **Find transactions:** search and list.
 - **Work queue:** transactions that have no category and have at least one live link to a source. A transaction that no live source reports does not wait in the queue.
-- **Categories and rules:** list them, explain why a transaction has its category (read-only and full keys only), and show whether each category request is waiting, approved, declined, or lapsed.
+- **Categories and rules:** list them, explain why a transaction has its category, and show whether each category request is waiting, approved, declined, or lapsed (both for read-only and full keys only).
 - **History:** the change journal: what changed and who changed it, filterable by time and by agent.
 - **Accounts and sync status:** each account with its last successful update, any connection error and a warning when its bank is no longer read, each bank that waits for an answer and the command that gives it, each known open account that the bank no longer shares after a repair, whether the first import is still running, and the time of the last backup.
 
@@ -256,7 +271,7 @@ Change operations. Full keys can use all of them; a sorter key can use only clas
 
 No key of any kind approves a category request.
 
-Owner commands are not offered to agents. They travel only over the owner channel, a Unix socket named `owner.sock` in the data folder, and need no key. The HTTP port does not offer them. They are: status; create, list, and remove keys; connect a bank, repair a connection, and remove a connection; list and close accounts; list the accounts of a bank, those of a removed connection included, and answer or correct which stored account each belongs to; read accounts and sync status; exclude an earlier import; list, approve, and decline category requests; back up; restore; and undo of an owner batch where its record allows it.
+Owner commands are not offered to agents. They travel only over the owner channel, a Unix socket named `owner.sock` in the data folder, and need no key. The HTTP port does not offer them. They are: status; create, list, and remove keys; store the Plaid keys; connect a bank, cancel a sign-in, repair a connection, and remove a connection; list and close accounts; list the accounts of a bank, those of a removed connection included, and answer or correct which stored account each belongs to; read accounts and sync status; exclude an earlier import; list, approve, and decline category requests; back up; restore; and undo of an owner batch where its record allows it.
 
 ### Owner approval for category changes
 
@@ -275,7 +290,7 @@ See [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md).
 - Which agent platforms can connect to MCP only by starting a local helper program.
 - Which agent platforms beyond the four named above support MCP elicitation: checked on 2026-12-14 and recorded in [ADR-0009](../decisions/0009-owner-approval-for-category-changes.md). The Claude desktop app, goose, and opencode document it; Zed does not; Gemini CLI, Windsurf, JetBrains AI Assistant, Cline, and Continue do not mention it. None has been seen to show the dialog.
 - MCP support in each agent platform the project claims to support.
-- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. Tested on macOS on 2026-12-13 with Claude Code and OpenAI Codex CLI (see "Sandbox reach" above). Still open: Linux, where nothing was run, and the Claude desktop app, whose commands run in a Linux virtual machine and not on the owner's machine (see the test of that app above); no test of reach from it has been run.
+- For each supported agent platform, whether its sandbox lets a command reach the engine's local address, the setting that allows it, and whether its MCP connection is affected. Tested on macOS on 2026-12-13 with Claude Code and OpenAI Codex CLI (see "Sandbox reach" above). Still open: Linux, where MCP was tried and no sandbox was run (see "Claude Code on Linux" above), and the Claude desktop app, whose commands run in a Linux virtual machine and not on the owner's machine (see the test of that app above); no test of reach from it has been run.
 - For each agent platform, the result of the test of what counts as no terminal, or confined, with the settings it was run under.
 - Which agents are supported. The owner chooses them from the agents whose test result is recorded.
 
