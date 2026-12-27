@@ -12,7 +12,7 @@ mod transactions;
 pub(crate) use item::ConnectionState;
 pub(crate) use link::{SessionKind, SessionResult};
 pub(crate) use stand_in::StandIn;
-pub(crate) use transactions::{Changes, History, List, Refused, Skipped, Transaction};
+pub(crate) use transactions::{Changes, History, Refused, Skipped, Transaction};
 #[cfg(test)]
 pub(crate) use transactions::{Refusal, Removed};
 

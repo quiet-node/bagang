@@ -473,7 +473,7 @@ fn history_hides_the_merchant_text_of_a_rule_and_names_the_rule() {
 /// A refusal's journal entry is shown as a refused transaction record with the values the sync wrote, and its text is left as written.
 #[test]
 fn history_shows_a_refused_transaction_as_its_refusal_with_the_journaled_values() {
-    use crate::plaid::{Changes, History, List, Refusal, Refused, Skipped};
+    use crate::plaid::{Changes, History, Refusal, Refused, Skipped};
     let (dir, database) = database();
     let path = dir.path().join(DATABASE_FILE);
     let connection = crate::storage::testing::add_connection(&path, "item-1", "token");
@@ -489,8 +489,6 @@ fn history_shows_a_refused_transaction_as_its_refusal_with_the_journaled_values(
             amount_text: Some("12.345".to_owned()),
             date: Some("2026-12-01".parse().unwrap()),
             reason: Refused::MoreThanTwoDecimals,
-            list: List::Added,
-            place: 0,
         }],
         cursor: "c1".to_owned(),
         history: History::Complete,

@@ -5,7 +5,7 @@ use super::refusals::{self, NewRefusal, Resolution};
 use super::rules::Setter;
 use super::undo::Category;
 use super::{AccountId, BatchId, CategoryId, Database, Reader, Reply, StorageError};
-use crate::plaid::{Changes, Environment, History, List};
+use crate::plaid::{Changes, Environment, History};
 use crate::secret::Secret;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -690,7 +690,7 @@ fn value(value: serde_json::Value) -> Option<serde_json::Value> {
 }
 
 impl Journal<'_> {
-    /// Applies one update (ADR-0006 decision 6). First its removals, so a purchase the update removes and sends again under a new identifier is matched once its old report has ended, as in two separate updates. Then each transaction it sends, those the connection still links before the others: one it links, or linked before, is applied to the transaction that holds it, as [`Self::report`] does; any other is linked to the copy it matches, which keeps its category, or stored as a new transaction (ADR-0006 decisions 2 to 7 and 10). A removal wins over an addition or a modification of the same identifier in the update: that transaction is not stored or changed, and its removal ends only a link held before the update. An identifier the update sends twice, in its added and its modified transactions or twice in one of them, is applied once, from its later copy, its added transactions taken before its modified ones (ADR-0006 decision 14). Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), and applies the rules to each transaction this update supplied anew that still has no category (ADR-0004 decision 1): no rule runs for a purchase the connection still reported before the update.
+    /// Applies one update (ADR-0006 decision 6). First its removals, so a purchase the update removes and sends again under a new identifier is matched once its old report has ended, as in two separate updates. Then each transaction it sends, those the connection still links before the others: one it links, or linked before, is applied to the transaction that holds it, as [`Self::report`] does; any other is linked to the copy it matches, which keeps its category, or stored as a new transaction (ADR-0006 decisions 2 to 7 and 10). The client has settled what a later page of the update says over an earlier one, so an identifier that `changes` names twice stands twice on one page. There a removal wins over an addition or a modification: that transaction is not stored or changed, and its removal ends only a link held before the update. An identifier sent twice, in the added and the modified transactions or twice in one of them, is applied once, from its later copy, the added transactions taken before the modified ones (ADR-0006 decision 14). Then it links each posted transaction to the pending one it replaced (ADR-0023 decision 28), and applies the rules to each transaction this update supplied anew that still has no category (ADR-0004 decision 1): no rule runs for a purchase the connection still reported before the update.
     ///
     /// Last, each purchase the update changed, as it was before and as it is after, is settled, so as many copies are counted as the live source that reports the most of them reports, as [`Self::settle_copies`] does. The category of a copy no longer counted is read only then, once the pending categories have carried over and the rules have run, so after the update the counted copy of a purchase holds the category its other copy ends the update with.
     fn apply(
@@ -781,26 +781,8 @@ impl Journal<'_> {
                 replacing.push((id, pending_id));
             }
         }
-        // A refusal is kept unless the bank removed its identifier or sent a readable copy after it in this update; refusals are stored once every readable copy has resolved what it resolves. A refusal at place `at` came before the readable copy at `at`.
-        let position = |list: List, place: usize| match list {
-            List::Added => place,
-            List::Modified => changes.added.len() + place,
-        };
-        let mut last_refused = std::collections::HashMap::new();
+        // Each refusal is later than every readable copy and every removal of its identifier in the update, so refusals are stored once those have resolved what they resolve.
         for refusal in &changes.refused {
-            let at = position(refusal.list, refusal.place);
-            if let Some(identifier) = refusal.transaction_id.as_deref() {
-                last_refused.insert(identifier, at);
-            }
-        }
-        for refusal in &changes.refused {
-            let at = position(refusal.list, refusal.place);
-            if let Some(identifier) = refusal.transaction_id.as_deref()
-                && (removed.contains(identifier)
-                    || later.get(identifier).is_some_and(|place| *place >= at))
-            {
-                continue;
-            }
             applied.refused += 1;
             self.refuse(
                 connection,
@@ -814,12 +796,11 @@ impl Journal<'_> {
             )?;
         }
         for transaction in unknown {
-            let identifier = transaction.transaction_id.as_str();
-            // A refused copy sent after this one is the bank's latest word.
-            if last_refused
-                .get(identifier)
-                .zip(later.get(identifier))
-                .is_some_and(|(refused, sent)| refused > sent)
+            // A refused copy of the same identifier is later, so it is the bank's latest word.
+            if changes
+                .refused
+                .iter()
+                .any(|refusal| refusal.transaction_id.as_ref() == Some(&transaction.transaction_id))
             {
                 continue;
             }

@@ -55,13 +55,6 @@ pub(crate) enum Refused {
     Unreadable,
 }
 
-/// The list of an update a transaction came in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum List {
-    Added,
-    Modified,
-}
-
 /// A transaction the engine refused, with what could be read of it and no description (ADR-0023 decision 36).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Refusal {
@@ -71,9 +64,6 @@ pub(crate) struct Refusal {
     pub(crate) amount_text: Option<String>,
     pub(crate) date: Option<Date>,
     pub(crate) reason: Refused,
-    pub(crate) list: List,
-    /// How many readable transactions of its list the whole update holds before it.
-    pub(crate) place: usize,
 }
 
 /// Whether Plaid has loaded the connection's whole history (ADR-0013 decision 9).
@@ -84,13 +74,14 @@ pub(crate) enum History {
     Loading,
 }
 
-/// Every change of one update, and the bookmark to store with them.
+/// Every change of one update, and the bookmark to store with them. What a page says about an identifier stands only while no later page sends a readable copy of it or removes it (ADR-0006 decision 6).
 #[derive(Debug)]
 pub(crate) struct Changes {
     pub(crate) added: Vec<Transaction>,
     pub(crate) modified: Vec<Transaction>,
     pub(crate) removed: Vec<Removed>,
     pub(crate) skipped: Skipped,
+    /// The refusals the update leaves, each later than every readable copy and every removal of its identifier in the update (ADR-0023 decision 36).
     pub(crate) refused: Vec<Refusal>,
     pub(crate) cursor: String,
     pub(crate) history: History,
@@ -240,7 +231,7 @@ fn plainly_not_usd(fields: &WireFields<'_>) -> bool {
 }
 
 /// Keeps what can be read of a refused transaction: never its description.
-fn refusal(raw: &RawValue, reason: Refused, list: List, place: usize) -> Refusal {
+fn refusal(raw: &RawValue, reason: Refused) -> Refusal {
     let fields = read_fields(raw).unwrap_or_default();
     let amount_text = fields.amount.map(RawValue::get).filter(|text| {
         (1..=AMOUNT_TEXT_MAX).contains(&text.len())
@@ -254,39 +245,49 @@ fn refusal(raw: &RawValue, reason: Refused, list: List, place: usize) -> Refusal
         amount_text: amount_text.map(str::to_owned),
         date: text_field(fields.date).and_then(|text| text.parse::<Date>().ok()),
         reason,
-        list,
-        place,
     }
 }
 
-/// Reads the transactions of one list of a page, counting those it skips and keeping those it refuses.
+/// Drops each refusal of an identifier for which `decided` is true. One whose identifier could not be read stays.
+fn drop_refusals(refused: &mut Vec<Refusal>, decided: impl Fn(&str) -> bool) {
+    refused.retain(|refusal| !refusal.transaction_id.as_deref().is_some_and(&decided));
+}
+
+/// Reads the transactions of one list of a page, counting those it skips and keeping those it refuses. A readable copy drops the refusals of its identifier before it.
 fn read_list(
     raws: &[&RawValue],
-    list: List,
     skipped: &mut Skipped,
     refused: &mut Vec<Refusal>,
 ) -> Vec<Transaction> {
     let mut kept = Vec::with_capacity(raws.len());
     for raw in raws {
         match read_transaction(raw) {
-            Read::Kept(transaction) => kept.push(transaction),
+            Read::Kept(transaction) => {
+                drop_refusals(refused, |id| id == transaction.transaction_id);
+                kept.push(transaction);
+            }
             Read::NotUsd => skipped.not_usd += 1,
             Read::Refused(reason) => {
                 skipped.unreadable += 1;
-                refused.push(refusal(raw, reason, list, kept.len()));
+                refused.push(refusal(raw, reason));
             }
         }
     }
     kept
 }
 
-/// Reads one page. A page missing its bookmark, its paging flag, or a readable list of changes cannot be read at all.
+/// Reads one page, its added transactions before its modified ones. A removal drops every refusal of its identifier in the page. A page missing its bookmark, its paging flag, or a readable list of changes cannot be read at all.
 fn read_page(body: &[u8]) -> Result<Page, PlaidError> {
     let wire: WirePage<'_> = serde_json::from_slice(body).map_err(|_| PlaidError::Unreadable)?;
     let mut skipped = Skipped::default();
     let mut refused = Vec::new();
-    let added = read_list(&wire.added, List::Added, &mut skipped, &mut refused);
-    let modified = read_list(&wire.modified, List::Modified, &mut skipped, &mut refused);
+    let added = read_list(&wire.added, &mut skipped, &mut refused);
+    let modified = read_list(&wire.modified, &mut skipped, &mut refused);
+    drop_refusals(&mut refused, |id| {
+        wire.removed
+            .iter()
+            .any(|removed| removed.transaction_id == id)
+    });
     let history = if wire.transactions_update_status.as_deref() == Some(HISTORY_COMPLETE) {
         History::Complete
     } else {
@@ -308,6 +309,20 @@ fn read_page(body: &[u8]) -> Result<Page, PlaidError> {
         has_more: wire.has_more,
         history,
     })
+}
+
+impl Changes {
+    /// Joins the next page of the update to the pages before it.
+    fn join(&mut self, page: Page) {
+        self.added.extend(page.added);
+        self.modified.extend(page.modified);
+        self.removed.extend(page.removed);
+        self.refused.extend(page.refused);
+        self.skipped.not_usd += page.skipped.not_usd;
+        self.skipped.unreadable += page.skipped.unreadable;
+        self.cursor = page.next_cursor;
+        self.history = page.history;
+    }
 }
 
 impl PlaidClient {
@@ -337,25 +352,9 @@ impl PlaidClient {
             if page.has_more && page.next_cursor == changes.cursor {
                 return Err(PlaidError::Unreadable);
             }
-            let (added_before, modified_before) = (changes.added.len(), changes.modified.len());
-            changes
-                .refused
-                .extend(page.refused.into_iter().map(|refusal| Refusal {
-                    place: refusal.place
-                        + match refusal.list {
-                            List::Added => added_before,
-                            List::Modified => modified_before,
-                        },
-                    ..refusal
-                }));
-            changes.added.extend(page.added);
-            changes.modified.extend(page.modified);
-            changes.removed.extend(page.removed);
-            changes.skipped.not_usd += page.skipped.not_usd;
-            changes.skipped.unreadable += page.skipped.unreadable;
-            changes.cursor = page.next_cursor;
-            changes.history = page.history;
-            if !page.has_more {
+            let has_more = page.has_more;
+            changes.join(page);
+            if !has_more {
                 return Ok(changes);
             }
         }
