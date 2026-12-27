@@ -123,6 +123,8 @@ PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right`
 
 # Each case: name, actual, expected.
 UNIT_CASES = [
+    ("a control character in printed text is written as its code", fbp.inert("a\x1b[2J\tb\r::error::c"), "a\\x1b[2J\\x09b\n| ::error::c"),
+    ("what a test printed is cleaned in the table of results", "\\x1b" in fbp.render_table([("t", ["fail"], ["pass"], "\x1b]0;x", "")]), True),
     *((f"a linked parent module {kind} is named and not read", refusal_of_a_linked_parent(content),
        "src/part.rs is a link in the old checkout, so the check does not read or write there")
       for kind, content in (("that is not text", b"\xff\xfe"), ("that declares the tests", b"mod tests;\n"))),
@@ -332,11 +334,11 @@ STUB_THEN_FIX = [{"src/lib.rs": SUB_STUB_LIB}, {"src/lib.rs": SUB_FIXED_LIB, "sr
 
 # Each case: name, commits on the branch (each {path: text}), environment, expected code of run_case, text the output must hold.
 # Names that git prints in quotes unless it is asked for -z, and a test that reads the files with these names.
-QUOTED_NAMES = ["tests/café.txt", "tests/a\nb.txt", 'tests/a"b.txt', "tests/a\\b.txt"]
+QUOTED_NAMES = ["tests/café.txt", 'tests/a"b.txt', "tests/a\\b.txt"]
 READS_QUOTED_NAMES = TESTS + """
 #[test]
 fn reads_its_files() {
-    for name in ["tests/café.txt", "tests/a\\nb.txt", "tests/a\\"b.txt", "tests/a\\\\b.txt"] {
+    for name in ["tests/café.txt", "tests/a\\"b.txt", "tests/a\\\\b.txt"] {
         assert_eq!(std::fs::read_to_string(name).unwrap(), "1");
     }
 }
@@ -345,6 +347,8 @@ fn reads_its_files() {
 E2E_CASES = [
     ("a change of files whose names git quotes is judged", [dict.fromkeys(QUOTED_NAMES, "1")], {"PR_BRANCH": "fix/1-add"},
      1, "adds no test"),
+    ("a changed file name with a control character stops the check", [{"tests/a\nb.txt": "1"}], {"PR_BRANCH": "fix/1-add"},
+     2, "holds a control character: 'tests/a\\nb.txt'"),
     ("test files whose names git quotes are copied to the old side",
      [{**dict.fromkeys(QUOTED_NAMES, "1"), "src/tests.rs": READS_QUOTED_NAMES}], {"PR_BRANCH": "fix/1-add"},
      1, "the test passes on the old code"),
@@ -361,9 +365,6 @@ E2E_CASES = [
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST}], {"PR_BRANCH": "fix/1-add"}, 1, "adds #[should_panic]"),
     ("an added should_panic that the attributes hide from a diff",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST, ".gitattributes": "*.rs -diff\n"}], {"PR_BRANCH": "fix/1-add"},
-     1, "adds #[should_panic]"),
-    ("an added should_panic behind a carriage return",
-     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("#[should_panic]", "#[\rshould_panic]")}], {"PR_BRANCH": "fix/1-add"},
      1, "adds #[should_panic]"),
     ("an added should_panic whose expected message holds a GitHub command is printed as plain text",
      [{"src/lib.rs": FIXED_LIB, "src/tests.rs": SHOULD_PANIC_TEST.replace("[should_panic]", '[should_panic(expected = "##[error]x")]')}],

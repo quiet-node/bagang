@@ -72,8 +72,9 @@ CARGO = os.environ.get("CARGO", "cargo")
 BUILD = [CARGO, "test", "--locked", "--no-run", "--message-format=json"]
 RUNS = 2
 TEST_TIMEOUT = int(os.environ.get("TEST_TIMEOUT", "120"))
-TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)\Z", re.DOTALL)  # A file name can hold a line break.
+TEST_FILES = re.compile(r"^(?:src/(?:.+/)?tests\.rs|tests/.+)$")
 CODE_FILES = re.compile(r"^(?:src|tests)/")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # Git attributes that merge a conflicting document by keeping the lines of both versions.
 DOCUMENT_ATTRIBUTES = "*.md merge=union\n/src/** !merge\n"
 RESULT = re.compile(
@@ -197,8 +198,8 @@ def render_table(rows):
     """Return the table of test, old verdict, head verdict, panic message, and result."""
     lines = ["| test | old | head | panic on old | result |", "|---|---|---|---|---|"]
     for name, old, head, panic, result in rows:
-        lines.append(f"| {name} | {'/'.join(old)} | {'/'.join(head)} | {panic or '-'} | {result or 'ok'} |")
-    return plain("\n".join(lines))
+        lines.append(f"| {inert(name)} | {'/'.join(old)} | {'/'.join(head)} | {inert(panic) or '-'} | {inert(result) or 'ok'} |")
+    return "\n".join(lines)
 
 
 def run(command, cwd, env=None, check=False, timeout=None):
@@ -229,17 +230,14 @@ def quoted(word):
     ) + "'"
 
 
-def plain(text):
-    """Return text with no `##[`, which GitHub reads as a command anywhere in a line."""
-    return text.replace("##[", "#\\#[")
-
-
 def inert(text):
-    """Return text so that no line after its first starts a command that GitHub would run.
+    """Return text of the pull request so that it starts no command for GitHub.
 
-    What a tool prints can hold a file name of the pull request, and a line break in that name.
+    Each line after the first gets a prefix, every other control character is written as its code, and `##[`,
+    which GitHub reads as a command anywhere in a line, is broken up.
     """
-    return plain("\n| ".join(text.splitlines()))
+    lines = (CONTROL.sub(lambda char: f"\\x{ord(char[0]):02x}", line) for line in text.splitlines())
+    return "\n| ".join(lines).replace("##[", "#\\#[")
 
 
 def shown(cwd, command, target_dir=None):
@@ -518,6 +516,9 @@ def main():
         merge_base = git(repo, "merge-base", base, head).strip()
         # A moved file counts under its old name too.
         changed = git_fields(repo, "diff", "-z", "--name-only", "--no-renames", f"{merge_base}...{head}")
+        for name in changed:
+            if CODE_FILES.match(name) and CONTROL.search(name):
+                raise CheckError(f"a changed file name holds a control character: {name!r}")
         tickets = ticket_labels(body)
         # The token only reads the labels; the pull request's build scripts and tests never get it.
         for name in TOKENS:
@@ -534,12 +535,10 @@ def main():
                 with open(output, "a", encoding="utf-8") as handle:
                     handle.write(f"labels={labels}\ntriggered=true\n")
             return 0
-        # The lines of every file, whatever the attributes call it, in bytes: reading text would break a line at a
-        # carriage return, and the second half would not count as added.
-        lines = ["git", "diff", "-U0", "--text", "--no-textconv", "--no-ext-diff", f"{merge_base}...{head}", "--", "src", "tests"]
-        added = added_should_panic(subprocess.run(lines, cwd=repo, capture_output=True, check=True).stdout.decode("utf-8", "replace"))
+        # With --text, no attribute and no NUL byte hides the lines of a file.
+        added = added_should_panic(git(repo, "diff", "-U0", "--text", "--no-textconv", f"{merge_base}...{head}", "--", "src", "tests"))
         if added:
-            print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + plain("; ".join(added)))
+            print("::error::The pull request adds #[should_panic]; it hides the failure that proves the bug. Lines: " + inert("; ".join(added)))
             return 1
         # The head and the old side build in separate target directories: a test that runs a
         # binary of the crate (CARGO_BIN_EXE_<name>) has the path of that side's binary built in.
@@ -638,7 +637,7 @@ def main():
                     again = run_twice(binaries, label, name, old_dir)
                     commands.append(f"old run: {shown(old_dir, test_command(binaries[label], name))}")
                     if {verdict for verdict, _ in again} != {"fail"}:
-                        print(plain(f"{label} {name} does not fail with the documents as {commit} has them."))
+                        print(inert(f"{label} {name} does not fail with the documents as {commit} has them."))
                         old_runs[label, name] = again
         guards = guard_tests(body)
         rows, failed = [], False
@@ -660,7 +659,7 @@ def main():
     print(f"Commands (each run command runs {RUNS} times, and an old run uses the old side build listed before it):\n" + "\n".join(f"- {command}" for command in commands))
     unused = sorted(set(guards) - {name for _, name in new_tests})
     if unused:
-        print("::warning::Guard tests that are not new tests: " + ", ".join(unused))
+        print("::warning::Guard tests that are not new tests: " + inert(", ".join(unused)))
     return 1 if failed else 0
 
 

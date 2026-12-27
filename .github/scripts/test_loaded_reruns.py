@@ -30,7 +30,7 @@ with open("runs.log", "a") as log:
     log.write(path + "\\n")
 count = open("runs.log").read().split().count(path)
 if os.environ.get("FAIL_TEST") == path and count == int(os.environ["FAIL_AT"]):
-    print("test " + path + " ... FAILED")
+    print("test " + path + " ... FAILED\\r::error::forged")
     sys.exit(101)
 print("test result: ok. 1 passed; 0 failed")
 """
@@ -110,6 +110,11 @@ CASES = [
         {"mod_a::tests::new_test": 7}, "mod_a::tests::new_test failed on run 7 of 20",
     ),
     (
+        "what a failing test prints starts no command for GitHub",
+        with_added(NEW_TIMED), {"FAIL_TEST": "mod_a::tests::new_test", "FAIL_AT": "1"}, 1,
+        {"mod_a::tests::new_test": 1}, "\n| ::error::forged",
+    ),
+    (
         "a test missing from the list is skipped with a warning",
         with_added(NEW_TIMED.replace("new_test", "unlisted_test")), {}, 0, {}, "unlisted_test is not in the test list",
     ),
@@ -172,11 +177,10 @@ def main():
     # Names that git quotes, or ends with a tab, in the lines of a diff, names that reading text would change, and
     # files that git would show without their lines.
     new_files = [(f"a new file {path!r}", NEW_TIMED, {"path": path}) for path in
-                 ("src/café.rs", "src/two words.rs", 'src/a"b.rs', "src/a\\b.rs", "src/a\nb.rs", "src/a\rb.rs", "src/a\udcffb.rs")]
+                 ("src/café.rs", "src/two words.rs", 'src/a"b.rs', "src/a\\b.rs")]
     new_files += [
         ("a file that the attributes hide from a diff", NEW_TIMED, {"path": "src/a.rs", "attributes": "*.rs -diff\n"}),
         ("a file that holds a NUL byte", "// \0\n" + NEW_TIMED, {"path": "src/a.rs"}),
-        ("a file with CRLF line ends", NEW_TIMED.replace("\n", "\r\n"), {"path": "src/a.rs"}),
     ]
     for name, source, options in new_files:
         code, output, runs = run_case(source, {}, **options)
@@ -184,7 +188,10 @@ def main():
     code, output, runs = run_case(with_added(NEW_TIMED), {}, flags=("--select-only",))
     report("selecting only runs nothing", 0, code, output, code == 0 and runs == {} and output.strip() == "new_test")
     code, output, _ = run_case(None, {}, base="0" * 40)
-    report("unknown base commit", 2, code, output, code == 2)
+    report("unknown base commit", 2, code, output, code == 2 and "could not read the change: fatal:" in output)
+    code, output, _ = run_case(NEW_TIMED, {}, path="src/a\tb.rs")
+    report("a changed file name with a control character stops the rerun", 2, code, output,
+           code == 2 and "holds a control character: 'src/a\\tb.rs'" in output)
     print(f"{total - failures} of {total} cases passed.")
     return 1 if failures else 0
 

@@ -32,16 +32,26 @@ RUNS = 20
 KEYWORDS = re.compile(r"tokio::time|thread::sleep|\bInstant\b|\breqwest\b|\bTcpListener\b")
 TEST_ATTRIBUTE = re.compile(r"^\s*#\[(?:[A-Za-z_]+::)*test(?:[(\]])")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 CARGO = os.environ.get("CARGO", "cargo")
 
 
 def git(*args):
-    """Run git and return its standard output, raising when git fails.
+    """Run git and return its standard output, raising when git fails."""
+    return subprocess.run(
+        ["git", *args], capture_output=True, text=True, check=True, encoding="utf-8", errors="replace"
+    ).stdout
 
-    A carriage return stays one, and a byte that is not UTF-8 is kept, so that a file name stays exact.
+
+def inert(text):
+    """Return text of the pull request so that it starts no command for GitHub.
+
+    Each line after the first gets a prefix, every other control character is written as its code, and `##[`,
+    which GitHub reads as a command anywhere in a line, is broken up.
     """
-    return subprocess.run(["git", *args], capture_output=True, check=True).stdout.decode("utf-8", "surrogateescape")
+    lines = (CONTROL.sub(lambda char: f"\\x{ord(char[0]):02x}", line) for line in text.splitlines())
+    return "\n| ".join(lines).replace("##[", "#\\#[")
 
 
 def blank_comments_and_strings(text):
@@ -185,6 +195,8 @@ def changed_lines(base, head):
     changed = {}
     # With -z each name is exact; in the lines of a diff git quotes some names, and ends others with a tab.
     for path in git("diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", span, "--", "*.rs").split("\0")[:-1]:
+        if CONTROL.search(path):
+            raise ValueError(f"a changed file name holds a control character: {path!r}")
         for line in git("--literal-pathspecs", "diff", "-U0", "--text", "--no-textconv", "--no-renames", "--no-ext-diff", span, "--", path).split("\n"):
             hunk = HUNK.match(line)
             if hunk:
@@ -211,7 +223,7 @@ def listed_tests():
         [CARGO, "test", "--locked", "--", "--list"], capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
     if result.returncode != 0:
-        print(result.stdout + result.stderr)
+        print(inert(result.stdout + result.stderr))
         raise RuntimeError("the tests could not be built or listed")
     return [line[: -len(": test")] for line in result.stdout.split("\n") if line.endswith(": test")]
 
@@ -250,26 +262,26 @@ def main(argv):
     base, head = args
     try:
         names = selected_tests(base, head)
-    except subprocess.CalledProcessError as error:
-        print(f"::error::The loaded rerun could not read the change: {error.stderr or error}")
+    except (subprocess.CalledProcessError, ValueError) as error:
+        print(f"::error::The loaded rerun could not read the change: {inert(getattr(error, 'stderr', None) or str(error))}")
         return 2
     if select_only:
-        print("\n".join(names))
+        print("\n".join(map(inert, names)))
         return 0
     if not names:
         print("The change adds or alters no timing-sensitive test. Nothing to rerun.")
         return 0
-    print(f"Timing-sensitive tests the change adds or alters: {', '.join(names)}")
+    print(f"Timing-sensitive tests the change adds or alters: {inert(', '.join(names))}")
     try:
         listed = listed_tests()
     except RuntimeError as error:
-        print(f"::error::The loaded rerun could not run: {error}.")
+        print(f"::error::The loaded rerun could not run: {inert(str(error))}.")
         return 2
     paths = []
     for name in names:
         matches = [path for path in listed if path == name or path.endswith("::" + name)]
         if not matches:
-            print(f"::warning::{name} is not in the test list of this platform, so it is not rerun.")
+            print(f"::warning::{inert(name)} is not in the test list of this platform, so it is not rerun.")
         paths.extend(matches)
     load = start_load()
     failed = []
@@ -278,15 +290,15 @@ def main(argv):
             for run in range(1, RUNS + 1):
                 passed, output, ran = run_once(path)
                 if not passed:
-                    print(output)
-                    print(f"::error::{path} failed on run {run} of {RUNS} under CPU load.")
+                    print(inert(output))
+                    print(f"::error::{inert(path)} failed on run {run} of {RUNS} under CPU load.")
                     failed.append(path)
                     break
                 if not ran:
-                    print(f"::warning::{path} did not run (it may be ignored), so it is not rerun.")
+                    print(f"::warning::{inert(path)} did not run (it may be ignored), so it is not rerun.")
                     break
             else:
-                print(f"{path}: {RUNS} runs passed under CPU load.")
+                print(f"{inert(path)}: {RUNS} runs passed under CPU load.")
     finally:
         for process in load:
             process.kill()
