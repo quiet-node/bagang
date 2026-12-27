@@ -1086,6 +1086,51 @@ async fn a_repair_of_a_connection_removed_meanwhile_ends_with_no_batch() {
 }
 
 #[tokio::test]
+async fn a_repair_of_a_removed_connection_never_ends_another_sign_in_of_the_same_identifier() {
+    let (captured, _guard) = capture();
+    let setup = setup();
+    let connection = add_connection(&setup.path, "item-old", ACCESS_TOKEN);
+    let session = setup.repairing(connection, LATER).await;
+    let other = rusqlite::Connection::open(&setup.path).unwrap();
+    other
+        .execute(
+            "UPDATE provider_connections SET removed_at = ?1 WHERE id = ?2",
+            rusqlite::params![jiff::Timestamp::now().as_millisecond(), connection.0],
+        )
+        .unwrap();
+    // The restore has to land after the repair was found removed and before it is ended. The write lock keeps the first of those two writes from finishing while the repair is polled once, so the second is not asked for yet.
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut ending = std::pin::pin!(super::repaired(
+        &setup.database,
+        &session,
+        jiff::Timestamp::now()
+    ));
+    tokio::select! {
+        biased;
+        _ = &mut ending => panic!("the repair ended while the database was locked"),
+        () = std::future::ready(()) => {}
+    }
+    other.execute_batch("COMMIT").unwrap();
+    // Writes run in the order asked, so the first one is done when this one is.
+    setup
+        .database
+        .record_repair_needed(
+            connection,
+            "needs repair".to_owned(),
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    setup.replace_sign_in();
+    ending.await;
+    assert_eq!(sign_ins(&setup.path), [("waiting".to_owned(), false)]);
+    // The line is written only when the repair was ended for its removed connection.
+    let logged = captured.text();
+    assert!(logged.contains("removed while it was repaired"), "{logged}");
+}
+
+#[tokio::test]
 async fn no_token_or_key_appears_in_a_log_line_answer_or_error_of_a_repair_or_a_removal() {
     let (captured, _guard) = capture();
 
