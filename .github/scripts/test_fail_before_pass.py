@@ -76,10 +76,18 @@ def warning_of_removal(name, error):
     return output.getvalue()
 
 
+def removal_of_a_folder_that_is_gone():
+    """Return what the removal of the check's folder returns when the folder is no longer there."""
+    folder = fbp.OwnFolder()
+    os.rmdir(folder.name)
+    return folder.cleanup()
+
+
 PANIC = "thread 'a' (1) panicked at src/tests.rs:3:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
 
 # Each case: name, actual, expected.
 UNIT_CASES = [
+    ("the removal of a folder that is gone does nothing", removal_of_a_folder_that_is_gone(), None),
     ("a removal that fails in any way prints one harmless warning and raises nothing",
      warning_of_removal("/tmp/\udcff##[error]", Exception("no \udcff\n::error::x")),
      "::warning::The check could not remove /tmp/\\udcff#\\#[error] or its git worktree: no \\udcff\n| ::error::x\n"),
@@ -256,6 +264,22 @@ def once(lines):
     return f'if [ ! -e "${{0%/*}}/once" ]; then echo > "${{0%/*}}/once"; {lines}; exit 1; fi'
 
 
+# Links that a commit tracks. From the old checkout they lead to the folder of someone else, from src/ and from a folder in it.
+LINK_TO_SRC, LINK_TO_DOCUMENT = Path("../../../../other/old/src"), Path("../../../../other/old/README.md")
+LINK_FROM_PART = ".." / LINK_TO_DOCUMENT
+# Shell lines that leave a hard link and a link to a folder of someone else behind folders without permissions.
+LOCKED_LINKS = (
+    '/bin/mkdir -p ../locked/in; /bin/ln "${0%/*}/../other/old/README.md" ../locked/in/hard; '
+    '/bin/ln -s "${0%/*}/../other/old/src" ../locked/in/soft; /bin/chmod 500 ../locked/in; /bin/chmod 0 ../locked'
+)
+# A first commit that tracks a link in place of a folder, then the fix, with a real folder and its tests there.
+PART_LINKED_THEN_FIX = [
+    {"src/lib.rs": "pub mod part;\n" + LIB, "src/part": LINK_TO_SRC},
+    {"src/part": None, "src/part/mod.rs": "pub fn one() -> i32 {\n    1\n}\n\n#[cfg(test)]\nmod tests;\n",
+     "src/part/tests.rs": "", "src/tests.rs": TESTS + "\n#[test]\nfn uses_part() {\n    assert_eq!(crate::part::one(), 1);\n}\n"},
+]
+
+
 # The builds at the head, of the head's test on the old side, and of the old side.
 HEAD_BUILD, OLD_BUILD_OF_SUB, OLD_BUILD = '*"/repo "*', '*"/old "*"sub("*', '*"/old "*'
 # A first commit with a stub, then the fix with its test: the old side needs a second attempt.
@@ -409,6 +433,12 @@ E2E_CASES = [
      {"PR_BRANCH": "fix/1-sub",
       "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD_OF_SUB, '/bin/ln -s "${0%/*}/../other/old/first-commit.patch" ..; exit 1'))}},
      1, "head tests do not compile on old code or stub commit"),
+    ("a link that the first commit tracks in place of a folder of a test file is not written through",
+     PART_LINKED_THEN_FIX, {"PR_BRANCH": "fix/1-part"}, 2, "src/part is a link"),
+    ("a removal leaves the mode of what a hard link and a link in the temporary folder name",
+     [{"src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add", "STUBS": {"git": REAL_GIT, "cargo": cargo_that((OLD_BUILD, LOCKED_LINKS))}},
+     0, "| fail/fail | pass/pass |"),
 ]
 
 BUILD = "cargo test --locked --no-run --message-format=json"
@@ -607,6 +637,18 @@ MERGE_CASES = [
 
 # Each case: name, base files, commits on the branch, environment, expected exit code, pattern the output must match.
 BASE_CASES = [
+    ("a link that the merge base tracks in place of a folder of a test file is not written through",
+     {**BASE, "src/part": LINK_TO_SRC},
+     [{"src/part": None, "src/part/tests.rs": "", "src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add"}, 2, "src/part is a link"),
+    ("a link that the merge base tracks in place of a test file is not written through",
+     {**BASE, "src/part/tests.rs": LINK_FROM_PART},
+     [{"src/part/tests.rs": "", "src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add"}, 2, "src/part/tests.rs is a link"),
+    ("a link that the merge base tracks in place of the file that gets `mod tests;` is not written through",
+     {**BASE, "src/part.rs": LINK_TO_DOCUMENT},
+     [{"src/part.rs": "", "src/part/tests.rs": "", "src/lib.rs": FIXED_LIB, "src/tests.rs": FAILING_TEST}],
+     {"PR_BRANCH": "fix/1-add"}, 2, "src/part.rs is a link"),
     ("a CLI fix proved by an integration test that runs the binary",
      BIN_BASE, [{"src/main.rs": BIN_FIXED, "tests/cli.rs": BIN_PRINTS}], {"PR_BRANCH": "fix/1-cli"}, 0, "| fail/fail | pass/pass |"),
     ("a one-commit pull request whose tests need a new function, with no guard",
@@ -660,18 +702,23 @@ def worktrees(repo):
 
 
 def contents(folder):
-    """Return {path: content} of everything under folder, with None for what is not a file."""
-    return {path: path.read_bytes() if path.is_file() else None for path in folder.rglob("*")}
+    """Return {path: (mode, owner, content)} of everything under folder, with None as the content of what is not a file."""
+    return {path: (path.lstat().st_mode, path.lstat().st_uid, path.read_bytes() if path.is_file() else None) for path in folder.rglob("*")}
 
 
 def write(repo, files):
-    """Write each file into repo, or delete it when its text is None."""
+    """Write each file into repo, or delete it when its text is None, or make it a link when its text is a Path."""
     for path, text in files.items():
         if text is None:
             git(repo, "rm", "-q", "--", path)
             continue
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
-        (repo / path).write_text(text)
+        if (repo / path).is_symlink():
+            (repo / path).unlink()
+        if isinstance(text, Path):
+            (repo / path).symlink_to(text)
+        else:
+            (repo / path).write_text(text)
 
 
 def commit_all(repo, commits):

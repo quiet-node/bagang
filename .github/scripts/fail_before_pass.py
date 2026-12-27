@@ -42,7 +42,9 @@ the old side and pass both times at the head. A test listed under
 The old side lives in a temporary folder, as a git worktree that the script makes anew before each
 step that writes in it. Each of its builds starts with an empty target directory. All of it is
 removed when the script ends, so the commands it prints for the old side name a folder that is gone.
-A warning says when the removal failed; it does not change the exit code. The code that the script
+A warning says when the removal failed; it does not change the exit code. The removal changes the mode
+of folders only. The script writes no test code through a link in the old side, such as one that a
+commit tracks: it stops with exit code 2 and names the link. The code that the script
 builds and runs can put something else in place of the temporary folder, such as a link. The script
 looks for that before each step that writes or deletes there: it stops with exit code 2, or, at the
 removal, leaves what is there and prints the warning. It does not notice a change between that look
@@ -337,6 +339,24 @@ class OwnFolder(tempfile.TemporaryDirectory):
         if not os.path.samestat(os.lstat(self.name), os.fstat(self.made)):
             raise CheckError(f"{self.name} is no longer the folder that the check made")
 
+    def cleanup(self):
+        """Remove the folder, after letting its owner list and write every folder in it.
+
+        The method of TemporaryDirectory sets the mode of what it cannot delete, also of a file,
+        and a file in the folder can be a hard link to one elsewhere. A link to a folder is left as it is.
+        """
+        def unlock(path):
+            if not os.path.islink(path):
+                with contextlib.suppress(OSError):  # What stays locked makes the removal fail.
+                    os.chmod(path, 0o700)
+
+        if os.path.exists(self.name):
+            unlock(self.name)
+            for path, folders, _ in os.walk(self.name):
+                for name in folders:
+                    unlock(os.path.join(path, name))
+            shutil.rmtree(self.name)
+
 
 def fresh_worktree(repo, folder, commit):
     """Check out commit in a new detached worktree in the temporary folder and return its path.
@@ -386,6 +406,16 @@ def remove_old_side(repo, folder):
         print(warning.encode("ascii", "backslashreplace").decode())
 
 
+def refuse_link(directory, path):
+    """Raise an error when path, in the checkout at directory, leads through a link: a write would change what it names."""
+    part = Path(directory)
+    for name in Path(path).parts:
+        part = part / name
+        if part.is_symlink():
+            link = part.relative_to(directory).as_posix()
+            raise CheckError(f"{link} is a link in the old checkout, so the check cannot write test code there")
+
+
 def declare_tests_module(directory, path):
     """Declare `mod tests;` in the parent module of a copied src/**/tests.rs, when the old code does not.
 
@@ -400,6 +430,7 @@ def declare_tests_module(directory, path):
         if parent.is_file():
             text = parent.read_text(encoding="utf-8")
             if not re.search(r"\bmod\s+tests\b", text):
+                refuse_link(directory, parent.relative_to(directory))
                 parent.write_text(text.rstrip("\n") + "\n\n#[cfg(test)]\nmod tests;\n", encoding="utf-8")
             return
 
@@ -408,6 +439,7 @@ def copy_head_tests(repo, head, directory):
     """Copy the head's test files onto the worktree at directory."""
     for path in git(repo, "ls-tree", "-r", "--name-only", head).split("\n"):
         if TEST_FILES.match(path):
+            refuse_link(directory, path)
             target = Path(directory) / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(subprocess.run(["git", "show", f"{head}:{path}"], cwd=repo, capture_output=True, check=True).stdout)
