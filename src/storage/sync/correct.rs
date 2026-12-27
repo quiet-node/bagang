@@ -1179,16 +1179,12 @@ impl Journal<'_> {
             }
             here.entry(now).or_default().push((lives, reporter));
         }
-        // A purchase that this correction does not concern can be on one of these transactions too, when an earlier correction moved it there.
-        for transaction in &touched {
-            for reported in history.reports.get(transaction).into_iter().flatten() {
-                if !old.contains_key(reported) {
-                    let lives = history.live.contains_key(reported);
-                    let stays = (lives, Reporter::Feed(reported.clone()));
-                    here.entry(*transaction).or_default().push(stays);
-                }
-            }
-        }
+        // A live purchase that this correction does not concern can be on one of these transactions too, when an earlier correction moved it there. It keeps what its transaction shows.
+        touched.retain(|transaction| {
+            let reports = history.reports.get(transaction).into_iter().flatten();
+            let mut others = reports.filter(|reported| !old.contains_key(reported));
+            !others.any(|reported| history.live.contains_key(reported))
+        });
         let mut given = BTreeMap::new();
         let mut giving_up = Vec::new();
         for transaction in touched {
