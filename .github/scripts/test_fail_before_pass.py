@@ -615,7 +615,7 @@ MERGE_CASES = [
      [{"src/lib.rs": SUB_STUB_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
      {"PR_BRANCH": "fix/1-sub"}, 0,
      r"(?=[\s\S]*\| fail/fail \| pass/pass \|)[\s\S]*do not build on the merge base \(([0-9a-f]{40})\)[\s\S]*"
-     r"old side apply, the first commit's changes to other files on the merge base \1: cd \S+ && git diff --binary '([0-9a-f]{40})\^' \2 "
+     r"old side apply, the first commit's changes to other files on the merge base \1: cd \S+ && git diff --no-color --binary '([0-9a-f]{40})\^' \2 "
      r"[^\n]*\| git apply --3way\n- old side build, the head's test files on the merge base \(\1\) with the first commit's changes \(\2\) applied: "),
     ("a first commit whose new test already passes, then a merge of main that changed a test file",
      [{"src/lib.rs": SUB_RIGHT_LIB, "tests/sub.rs": SUB_TEST_FILE}], [MAIN_MUL], [{"src/lib.rs": MUL + SUB_FIXED_LIB}],
