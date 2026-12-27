@@ -920,13 +920,16 @@ impl Journal<'_> {
                  WHERE links.provider_connection_id = ?1 AND source_identifier = ?3
                  ORDER BY removed_at IS NOT NULL,
                      removed_at IS NULL AND links.provider_account IS ?2 DESC,
-                     removed_at IS NULL AND EXISTS (
-                         SELECT 1 FROM accounts
-                         WHERE accounts.provider_connection_id = ?1 AND accounts.provider_account = links.provider_account
-                     ) DESC,
+                     removed_at IS NULL AND CASE
+                         WHEN ?4 IS NULL THEN EXISTS (
+                             SELECT 1 FROM accounts
+                             WHERE accounts.provider_connection_id = ?1 AND accounts.provider_account = links.provider_account
+                         )
+                         ELSE links.provider_account IN (SELECT value FROM json_each(?4))
+                     END DESC,
                      links.id DESC
                  LIMIT 1",
-                params![connection.0, feed, identifier],
+                params![connection.0, feed, identifier, self.live_then],
                 |row| {
                     Ok(Held {
                         link: LinkId(row.get(0)?),
@@ -960,12 +963,15 @@ impl Journal<'_> {
             return Ok(None);
         };
         let live_feed: bool = self.tx.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM transaction_links AS links JOIN accounts
-                     ON accounts.provider_connection_id = links.provider_connection_id AND accounts.provider_account = links.provider_account
-                 WHERE links.id = ?1
-             )",
-            params![held.link.0],
+            "SELECT CASE
+                 WHEN ?2 IS NULL THEN EXISTS (
+                     SELECT 1 FROM accounts
+                     WHERE accounts.provider_connection_id = links.provider_connection_id AND accounts.provider_account = links.provider_account
+                 )
+                 ELSE links.provider_account IN (SELECT value FROM json_each(?2))
+             END
+             FROM transaction_links AS links WHERE links.id = ?1",
+            params![held.link.0, self.live_then],
             |row| row.get(0),
         )?;
         let decided = live_feed.then_some(held.transaction);
